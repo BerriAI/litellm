@@ -1379,3 +1379,43 @@ describe("modelPatchUpdateCall", () => {
     );
   });
 });
+
+describe("team member add error messages", () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  const rejectWith = (body: unknown) => {
+    const rejected = {
+      ok: false,
+      status: 400,
+      headers: new Headers(),
+      text: async () => JSON.stringify(body),
+    };
+    global.fetch = vi.fn().mockResolvedValue(rejected) as unknown as typeof global.fetch;
+  };
+
+  const member: Networking.Member = { role: "user", user_id: "oid-123" };
+
+  it.each([
+    ["teamMemberAddCall", () => Networking.teamMemberAddCall("token", "team-f", member), "Failed to add team member"],
+    [
+      "teamBulkMemberAddCall",
+      () => Networking.teamBulkMemberAddCall("token", "team-f", [member]),
+      "Failed to bulk add team members",
+    ],
+  ])("%s surfaces the server's reason from either error body shape", async (_name, addMember, fallback) => {
+    rejectWith({
+      error: { message: "User already in team. Member: user_id=oid-123", type: "team_member_already_in_team" },
+    });
+    await expect(addMember()).rejects.toThrow("User already in team. Member: user_id=oid-123");
+
+    rejectWith({ detail: { error: "Team not found" } });
+    await expect(addMember()).rejects.toThrow("Team not found");
+
+    rejectWith({});
+    await expect(addMember()).rejects.toThrow(fallback);
+  });
+});

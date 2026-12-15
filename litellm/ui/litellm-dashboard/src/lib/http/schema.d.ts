@@ -2518,9 +2518,9 @@ export interface paths {
          *     - tpm_limit: Optional[int] - The tokens per minute limit for the budget.
          *     - rpm_limit: Optional[int] - The requests per minute limit for the budget.
          *     - tpd_limit: Optional[int] - The tokens per day limit for the budget. Charged by batch submissions instead of tpm_limit/rpm_limit.
-         *     - model_max_budget: Optional[dict] - Specify max budget for a given model. Example: {"openai/gpt-4o-mini": {"max_budget": 100.0, "budget_duration": "1d", "tpm_limit": 100000, "rpm_limit": 100000}}
-         *     - model_tpm_limit: Optional[dict] - Max tokens per minute per model, shared by everything on this budget. Example: {"gpt-4o": 400000}
-         *     - model_rpm_limit: Optional[dict] - Max requests per minute per model, shared by everything on this budget. Example: {"gpt-4o": 200}
+         *     - model_max_budget: Optional[dict] - Specify max budget for a given model. Null or {} clears it (stored as {}). Example: {"openai/gpt-4o-mini": {"max_budget": 100.0, "budget_duration": "1d", "tpm_limit": 100000, "rpm_limit": 100000}}
+         *     - model_tpm_limit: Optional[dict] - Max tokens per minute per model, shared by everything on this budget. Null or {} clears it. Example: {"gpt-4o": 400000}
+         *     - model_rpm_limit: Optional[dict] - Max requests per minute per model, shared by everything on this budget. Null or {} clears it. Example: {"gpt-4o": 200}
          *     - budget_reset_at: Optional[datetime] - Update the Datetime when the budget was last reset.
          */
         post: operations["update_budget_budget_update_post"];
@@ -15393,6 +15393,29 @@ export interface paths {
         get: operations["open_public_artifact_public_artifact_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/public/artifact/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upload Artifact Files
+         * @description Upload the exact files reserved by litellm_publish_files within five minutes.
+         *
+         *     Send one files field per file in the declared order. Do not send gateway credentials.
+         *     To publish, pass the returned upload_id back to the same MCP tool as the original caller.
+         */
+        post: operations["upload_artifact_files_public_artifact_upload_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -30103,6 +30126,24 @@ export interface components {
             updated_at: string | null;
             visibility: components["schemas"]["ArtifactVisibility"];
         };
+        /** ArtifactDomains */
+        ArtifactDomains: {
+            /**
+             * Allowed Data Origins
+             * @default []
+             */
+            allowed_data_origins: string[];
+            /**
+             * Allowed Image Domains
+             * @default []
+             */
+            allowed_image_domains: string[];
+            /**
+             * Allowed Link Domains
+             * @default []
+             */
+            allowed_link_domains: string[];
+        };
         /** ArtifactListResponse */
         ArtifactListResponse: {
             /** Allow Public Links */
@@ -30113,6 +30154,11 @@ export interface components {
             artifacts: components["schemas"]["Artifact"][];
             /** Has More */
             has_more: boolean;
+            /**
+             * Managed Viewer Fields
+             * @default []
+             */
+            managed_viewer_fields: string[];
             /** Next Offset */
             next_offset?: number | null;
             /**
@@ -30120,6 +30166,7 @@ export interface components {
              * @default false
              */
             recommend_object_storage: boolean;
+            viewer_policy?: components["schemas"]["ArtifactDomains"] | null;
         };
         /** ArtifactRecipient */
         ArtifactRecipient: {
@@ -30201,10 +30248,7 @@ export interface components {
         AuditLogResponse: {
             /** Action */
             action: string;
-            /** Before Value */
-            before_value?: {
-                [key: string]: unknown;
-            } | null;
+            before_value?: components["schemas"]["JsonValue"];
             /** Changed By */
             changed_by: string;
             /** Changed By Api Key */
@@ -30220,10 +30264,7 @@ export interface components {
              * Format: date-time
              */
             updated_at: string;
-            /** Updated Values */
-            updated_values?: {
-                [key: string]: unknown;
-            } | null;
+            updated_values?: components["schemas"]["JsonValue"];
         };
         /** AutoRouterAllowance */
         AutoRouterAllowance: {
@@ -33814,6 +33855,11 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** Completion */
+        Completion: {
+            /** Upload Id */
+            upload_id: string;
+        };
         /**
          * ComplexityRouterConfigValidationRequest
          * @description A complexity-router config to validate without saving, so a form can surface the
@@ -34800,10 +34846,9 @@ export interface components {
             use_google_kms?: boolean | null;
             /**
              * Use Spend Logs Ledger
-             * @description Apply request accounting from stored SpendLogs deliveries. Set to false to roll back to the previous in-memory and Redis spend queues.
-             * @default true
+             * @description Apply request accounting from stored SpendLogs deliveries for every request. Unset or false, only the Rust gateway and customer usage requests do, and every other request uses the in-memory and Redis spend queues.
              */
-            use_spend_logs_ledger: boolean;
+            use_spend_logs_ledger?: boolean | null;
             /**
              * Use Spend Logs Partitioning
              * @description If True and LiteLLM_SpendLogs has been converted to a range-partitioned table (litellm/scripts/db/partition_spend_logs.sql), retention cleanup drops expired partitions instead of deleting rows, and pre-creates upcoming partitions. Default is False.
@@ -45670,6 +45715,7 @@ export interface components {
             title: string;
             /** Updated At */
             updated_at: string | null;
+            viewer_policy?: components["schemas"]["ArtifactDomains"] | null;
             visibility: components["schemas"]["ArtifactVisibility"];
         };
         /**
@@ -67936,7 +67982,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["UnblockUsersResponse"];
                 };
             };
             /** @description Validation Error */
@@ -81952,6 +81998,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OpenedArtifact"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_artifact_files_public_artifact_upload_post: {
+        parameters: {
+            query: {
+                upload_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": {
+                    /** Files */
+                    files: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Completion"];
                 };
             };
             /** @description Validation Error */

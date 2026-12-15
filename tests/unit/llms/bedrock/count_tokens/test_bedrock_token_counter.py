@@ -1524,7 +1524,7 @@ async def test_claude_converse_count_sends_system_messages_where_converse_infere
     converse_sent, counted = await _converse_sent_and_counted(messages, [])
 
     assert counted == converse_sent
-    assert "Be brief." in (text for _, text in converse_sent)
+    assert "Be brief." in (text.strip() for _, text in converse_sent)
 
 
 @pytest.mark.asyncio

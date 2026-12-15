@@ -81,6 +81,17 @@ if TYPE_CHECKING:
 
 router: Final = APIRouter()
 _WRITE_VALUES: Final = TypeAdapter(Mapping[str, object])
+_MODEL_LIMIT_COLUMNS: Final = frozenset({"model_tpm_limit", "model_rpm_limit"})
+
+
+def _with_json_nulls(data: Mapping[str, object]) -> Mapping[str, object]:
+    from prisma import Json
+
+    def cleared(key: str) -> object:
+        # a JSON null on the budget's model_max_budget shadows the key's own value in the key view's COALESCE
+        return "{}" if key == "model_max_budget" else Json(None) if key in _MODEL_LIMIT_COLUMNS else None
+
+    return {key: cleared(key) if value is None else value for key, value in data.items()}
 
 
 class _BudgetUpdateTx(BudgetLimitsTransaction, Protocol):
@@ -316,9 +327,9 @@ async def update_budget(
     - tpm_limit: Optional[int] - The tokens per minute limit for the budget.
     - rpm_limit: Optional[int] - The requests per minute limit for the budget.
     - tpd_limit: Optional[int] - The tokens per day limit for the budget. Charged by batch submissions instead of tpm_limit/rpm_limit.
-    - model_max_budget: Optional[dict] - Specify max budget for a given model. Example: {"openai/gpt-4o-mini": {"max_budget": 100.0, "budget_duration": "1d", "tpm_limit": 100000, "rpm_limit": 100000}}
-    - model_tpm_limit: Optional[dict] - Max tokens per minute per model, shared by everything on this budget. Example: {"gpt-4o": 400000}
-    - model_rpm_limit: Optional[dict] - Max requests per minute per model, shared by everything on this budget. Example: {"gpt-4o": 200}
+    - model_max_budget: Optional[dict] - Specify max budget for a given model. Null or {} clears it (stored as {}). Example: {"openai/gpt-4o-mini": {"max_budget": 100.0, "budget_duration": "1d", "tpm_limit": 100000, "rpm_limit": 100000}}
+    - model_tpm_limit: Optional[dict] - Max tokens per minute per model, shared by everything on this budget. Null or {} clears it. Example: {"gpt-4o": 400000}
+    - model_rpm_limit: Optional[dict] - Max requests per minute per model, shared by everything on this budget. Null or {} clears it. Example: {"gpt-4o": 200}
     - budget_reset_at: Optional[datetime] - Update the Datetime when the budget was last reset.
     """
     from litellm.proxy.proxy_server import litellm_proxy_admin_name, prisma_client, user_api_key_cache
@@ -356,12 +367,14 @@ async def update_budget(
         except ValueError as e:
             raise HTTPException(status_code=400, detail={"error": str(e)})
 
-    budget_obj_jsonified: Final = _WRITE_VALUES.validate_python(
-        jsonify_object(
-            {
-                **budget_obj.model_dump(exclude_unset=True),
-                "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
-            }
+    budget_obj_jsonified: Final = _with_json_nulls(
+        _WRITE_VALUES.validate_python(
+            jsonify_object(
+                {
+                    **budget_obj.model_dump(exclude_unset=True),
+                    "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
+                }
+            )
         )
     )
 

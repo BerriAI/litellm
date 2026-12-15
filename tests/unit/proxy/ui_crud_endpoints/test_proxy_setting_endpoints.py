@@ -89,6 +89,61 @@ async def test_admin_can_enable_artifacts_without_storing_models_in_the_database
 
 
 @pytest.mark.asyncio
+async def test_artifact_domain_updates_are_admin_only_private_and_cannot_override_yaml(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.config_resolvers import SettingsStore
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import get_ui_settings, update_ui_settings
+
+    prisma: Final = _ui_settings_prisma()
+    row: Final = SimpleNamespace(ui_settings={"artifacts_enabled": True})
+    table: Final = prisma.db.litellm_uisettings
+    table.find_unique = AsyncMock(return_value=row)
+    table.upsert = AsyncMock()
+    settings: Final = SettingsStore("general_settings")
+    settings.load_yaml({"artifact_settings": {"allowed_link_domains": []}})
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    reader: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER)
+    destinations: Final[dict[str, object]] = {
+        "artifact_allowed_image_domains": ["Images.Example.org", "images.example.org"],
+        "artifact_allowed_data_origins": ["https://data.example.org"],
+    }
+    with pytest.raises(HTTPException) as denied:
+        await update_ui_settings(destinations, reader)
+    assert denied.value.status_code == 403
+    with pytest.raises(HTTPException) as locked:
+        await update_ui_settings({"artifact_allowed_link_domains": ["*"], **destinations}, admin)
+    assert locked.value.status_code == 409
+    with pytest.raises(HTTPException) as invalid:
+        await update_ui_settings({"artifact_allowed_image_domains": ["*"]}, admin)
+    assert invalid.value.status_code == 422
+    table.upsert.assert_not_awaited()
+
+    await update_ui_settings(destinations, admin)
+    row.ui_settings = json.loads(table.upsert.await_args.kwargs["data"]["create"]["ui_settings"])
+    assert row.ui_settings == {
+        "artifacts_enabled": True,
+        "artifact_allowed_image_domains": ["images.example.org"],
+        "artifact_allowed_data_origins": ["https://data.example.org"],
+    }
+    assert not destinations.keys() & (await get_ui_settings()).values.keys()
+    settings.load_yaml({"artifact_settings": {"allowed_data_origins": []}})
+    with pytest.raises(HTTPException) as locked_data:
+        await update_ui_settings(destinations, admin)
+    assert locked_data.value.status_code == 409
+    table.upsert.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_sso_settings_without_prisma_reports_database_not_connected(monkeypatch: pytest.MonkeyPatch) -> None:
     import runpy
     import sys
@@ -4943,6 +4998,8 @@ class TestMoyaiUrlSetting:
     ("usage_default_time_range", None, "last_30_days", "month_to_date"),
     ("usage_default_time_range", "last_7_days", "month_to_date", "month_to_date"),
     ("usage_default_time_range", None, "year_to_date", "month_to_date"),
+    ("show_agents_and_mcp_on_public_ai_hub", None, True, False),
+    ("show_agents_and_mcp_on_public_ai_hub", True, False, False),
     ("disable_aria", None, False, False),
     ("disable_aria", None, True, False),
     ("disable_aria", False, True, False),
@@ -4993,7 +5050,9 @@ def test_ui_setting_round_trips_without_overwriting_other_settings(
 
 
 @pytest.mark.parametrize("submitted", ["invalid", None, 7])
-@pytest.mark.parametrize("setting", ("usage_default_time_range", "disable_aria", "aria_internal_user_access"))
+@pytest.mark.parametrize("setting", (
+    "usage_default_time_range", "disable_aria", "aria_internal_user_access", "show_agents_and_mcp_on_public_ai_hub",
+))
 def test_ui_setting_rejects_invalid_values_without_writing(
     mock_auth: None, monkeypatch: pytest.MonkeyPatch, submitted: object, setting: str,
 ) -> None:
@@ -5018,7 +5077,10 @@ def test_ui_setting_rejects_invalid_values_without_writing(
 
 
 @pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY])
-@pytest.mark.parametrize("setting,value", (("usage_default_time_range", "month_to_date"), ("disable_aria", True), ("aria_internal_user_access", "none")))
+@pytest.mark.parametrize("setting,value", (
+    ("usage_default_time_range", "month_to_date"), ("disable_aria", True), ("aria_internal_user_access", "none"),
+    ("show_agents_and_mcp_on_public_ai_hub", True),
+))
 def test_ui_setting_cannot_be_changed_by_non_admins(
     mock_auth: None, monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles, setting: str, value: str | bool,
 ) -> None:
@@ -5041,14 +5103,16 @@ def test_ui_setting_cannot_be_changed_by_non_admins(
         app.dependency_overrides.clear()
 
 
-@pytest.mark.parametrize("setting,stored,configured", (
-    ("usage_default_time_range", "today", "month_to_date"),
-    ("disable_aria", False, True),
-    ("disable_aria", True, False),
-    ("aria_internal_user_access", "own_and_team_usage", "none"),
+@pytest.mark.parametrize("setting,stored,configured,expected", (
+    ("usage_default_time_range", "today", "month_to_date", "month_to_date"),
+    ("show_agents_and_mcp_on_public_ai_hub", False, "true", True),
+    ("show_agents_and_mcp_on_public_ai_hub", True, "false", False),
+    ("disable_aria", False, True, True),
+    ("disable_aria", True, False, False),
+    ("aria_internal_user_access", "own_and_team_usage", "none", "none"),
 ))
 def test_ui_setting_reports_config_precedence(
-    mock_auth: None, monkeypatch: pytest.MonkeyPatch, setting: str, stored: str | bool, configured: str | bool,
+    mock_auth: None, monkeypatch: pytest.MonkeyPatch, setting: str, stored: str | bool, configured: str | bool, expected: str | bool,
 ) -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
@@ -5065,7 +5129,7 @@ def test_ui_setting_reports_config_precedence(
     monkeypatch.setattr(proxy_server.proxy_config, "settings", settings)
     response: Final = client.get("/get/ui_settings")
     assert response.status_code == 200, response.text
-    assert response.json()["values"][setting] == configured
+    assert response.json()["values"][setting] == expected
     assert response.json()["source"][setting] == "config"
 
 
