@@ -16,6 +16,7 @@ from fractions import Fraction
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final
 
+import httpx
 import pytest
 import redis
 from pydantic import TypeAdapter
@@ -35,6 +36,7 @@ from litellm.integrations.custom_logger_v2.outcomes import Abort, Patch
 from litellm.integrations.custom_logger_v2.patches import apply_patch
 from litellm.integrations.custom_logger_v2.rust import RustState
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
+from litellm.llms.gemini.empty_image_response import ImageRefusalError
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_request_processing import (
     _release_pre_call_hold,  # pyright: ignore[reportPrivateUsage]  # the proxy's fallback walk releases holds through it
@@ -42,17 +44,16 @@ from litellm.proxy.common_request_processing import (
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.hooks import parallel_request_limiter_v3
-from litellm.proxy.hooks.dynamic_rate_limiter_v3 import (
-    _PROXY_DynamicRateLimitHandlerV3,  # pyright: ignore[reportPrivateUsage]  # the class has no public alias
-)
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     PARALLEL_REQUEST_SLOT_TTL_SECONDS,
     PROXY_MaxParallelRequestsHandler_v3,
     RateLimitDescriptor,
+    RequestTokenEstimate,
     _request_stash,
     atomic_check_and_increment_by_n,
     current_time,
     estimate_input_and_output_tokens,
+    estimate_tokens_and_unpriced_media,
     estimate_tokens_for_request,
     fallback_target_allowed,
     get_request_stash,
@@ -75,6 +76,7 @@ from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, C
 from litellm.types.utils import CallTypes, ModelResponse, Usage
 from tests._support.parallel_request_limiter_golden import Golden, Ttl
 from tests._support.rust_parallel_request_limiter import declared_reads
+from tests.unit.proxy.hooks.native_capacity_handler import NativeDynamicRateLimitHandler
 
 pytest.importorskip("litellm.rust_bridge._native")
 
@@ -144,7 +146,7 @@ class Side:
     datas: dict[int, dict[str, object]] = field(default_factory=dict)
     responses: dict[int, object] = field(default_factory=dict)
     states: dict[int, object] = field(default_factory=dict)
-    dynamic: _PROXY_DynamicRateLimitHandlerV3 | None = None
+    dynamic: NativeDynamicRateLimitHandler | None = None
     logged_payloads: dict[int, object] = field(default_factory=dict)
 
 
@@ -206,7 +208,7 @@ def _side(clock: Clock, port: int | None = None, ceiling: PTUTeamCeiling | None 
     )
 
 
-def _dynamic(monkeypatch: pytest.MonkeyPatch, clock: Clock, port: int | None) -> _PROXY_DynamicRateLimitHandlerV3:
+def _dynamic(monkeypatch: pytest.MonkeyPatch, clock: Clock, port: int | None) -> NativeDynamicRateLimitHandler:
     from litellm import Router
     from litellm.types.utils import PriorityReservationSettings
 
@@ -226,11 +228,11 @@ def _dynamic(monkeypatch: pytest.MonkeyPatch, clock: Clock, port: int | None) ->
     )
     monkeypatch.setattr("litellm.callbacks", ["dynamic_rate_limiter_v3"])
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
-    handler: Final = _PROXY_DynamicRateLimitHandlerV3(
+    handler: Final = NativeDynamicRateLimitHandler(
         DualCache() if port is None else DualCache(redis_cache=RedisCache(host="127.0.0.1", port=port)),
         time_provider=clock.now,
     )
-    assert handler.v3_limiter.native_companion is not None
+    assert handler.logger.delegate.post_call.native is not None
     handler.update_variables(llm_router=router)
     return handler
 
@@ -1033,7 +1035,7 @@ async def test_the_dynamic_limiters_private_limiter_runs_on_the_engine(
     )
 
     handler: Final = _PROXY_DynamicRateLimitHandlerV3(DualCache())
-    assert handler.v3_limiter.native_companion is not None
+    assert handler.delegate.post_call.native is not None
 
 
 def _with_dynamic(
@@ -1647,6 +1649,41 @@ async def test_the_real_dispatcher_registers_one_native_and_limits_like_python(
     )
 
 
+@pytest.mark.asyncio
+async def test_a_billed_image_refusal_without_output_keeps_its_tokens_on_the_key_through_the_real_dispatcher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    proxy_logging._add_proxy_hooks()  # pyright: ignore[reportPrivateUsage]  # the startup registration under test
+    limiter: Final = next(
+        callback for callback in litellm.callbacks if isinstance(callback, PROXY_MaxParallelRequestsHandler_v3)
+    )
+    auth: Final = _auth(tpm_limit=10_000)
+    data: Final = {**_CHAT, "litellm_call_id": "call-refused"}
+    refusal: Final = ImageRefusalError(
+        message="Gemini refused to return an image, finishReason=IMAGE_SAFETY",
+        model="gemini-3.1-flash-image",
+        llm_provider="gemini",
+        response=httpx.Response(400, request=httpx.Request("POST", "https://generativelanguage.googleapis.com")),
+        provider_specific_fields={},
+        billed_answer=None,
+    )
+    context: Final = contextvars.copy_context()
+    await asyncio.create_task(proxy_logging.pre_call_hook(auth, data, "acompletion"), context=context)
+    await asyncio.create_task(
+        proxy_logging.post_call_failure_hook(
+            {**data, "combined_usage_object": Usage(prompt_tokens=777, completion_tokens=0, total_tokens=777)},
+            refusal,
+            auth,
+        ),
+        context=context,
+    )
+
+    tokens: Final = limiter.rate_limits.local((RateLimitScope("api_key", _KEY).counter("tokens"),))[0]
+    assert int(tokens or 0) == 777
+
+
 async def _capped_through_proxy_logging(monkeypatch: pytest.MonkeyPatch) -> object:
     monkeypatch.setattr(litellm, "callbacks", [])
     proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
@@ -1768,13 +1805,13 @@ _IMAGE_CHAT: Final = {
 async def test_tokens_are_estimated_only_after_the_first_pass_admits_like_python(
     raises: bool, backend: int | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def failing(**kwargs: object) -> tuple[int, int]:
+    def failing(**kwargs: object) -> RequestTokenEstimate:
         if raises:
             raise RuntimeError("tokenizer failed")
-        return estimate_input_and_output_tokens(**kwargs)  # pyright: ignore[reportArgumentType]  # forwarded as the host passed them
+        return estimate_tokens_and_unpriced_media(**kwargs)  # pyright: ignore[reportArgumentType]  # forwarded as the host passed them
 
     # An image's tokens are priced by the Python estimator the native's media host call runs.
-    monkeypatch.setattr("litellm.proxy.hooks.parallel_request_limiter_v3.estimate_input_and_output_tokens", failing)
+    monkeypatch.setattr("litellm.proxy.hooks.parallel_request_limiter_v3.estimate_tokens_and_unpriced_media", failing)
     auth: Final = _auth(rpm_limit=2, tpm_limit=4000)
     observed: Final = await _differential(
         [Request(auth, {**_IMAGE_CHAT, "max_tokens": 30}) for _ in range(4)], [("api_key", _KEY)], backend
@@ -1852,6 +1889,20 @@ class _Lines(logging.Handler):
         self.lines.append((record.levelname, record.getMessage()))
 
 
+async def _logged(handler: _Lines, step: Awaitable[object]) -> list[tuple[str, str]]:
+    """The lines one step logs. A Rust record from a runtime task reaches Python's logging from a background
+    queue, after the call that logged it has returned, so this waits for as many lines as were recorded."""
+    recorded: Final = _GOLDEN.upcoming()
+    assert isinstance(recorded, list)
+    already: Final = len(handler.lines)
+    await step
+    for _ in range(500):
+        if len(handler.lines) - already >= len(recorded):
+            break
+        await asyncio.sleep(0.01)
+    return handler.lines[already:]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fail_closed", (False, True))
 async def test_redis_failures_are_logged_like_python(fail_closed: bool, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1860,18 +1911,17 @@ async def test_redis_failures_are_logged_like_python(fail_closed: bool, monkeypa
     )
     clock: Final = Clock()
     request: Final = Request(_auth(rpm_limit=5, tpm_limit=4000, max_parallel_requests=2), {**_CHAT, "max_tokens": 20})
-    logged: Final[list[list[tuple[str, str]]]] = []
-    for side in (_side(clock, port=_free_port()),):
-        handler = _Lines()
-        verbose_proxy_logger.addHandler(handler)
-        try:
-            await _run(side, 0, _admit, request)
-            await _run(side, 0, _end, request)
-        finally:
-            verbose_proxy_logger.removeHandler(handler)
-        logged.append(handler.lines)
-    _GOLDEN.agree(logged[0])
-    assert logged[0] != []
+    side: Final = _side(clock, port=_free_port())
+    handler: Final = _Lines()
+    verbose_proxy_logger.addHandler(handler)
+    try:
+        admitted: Final = await _logged(handler, _run(side, 0, _admit, request))
+        _GOLDEN.agree(admitted)
+        ended: Final = await _logged(handler, _run(side, 0, _end, request))
+        _GOLDEN.agree(ended)
+    finally:
+        verbose_proxy_logger.removeHandler(handler)
+    assert admitted != [] and ended != []
 
 
 @pytest.mark.asyncio
