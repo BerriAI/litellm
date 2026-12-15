@@ -1353,3 +1353,116 @@ async def test_native_count_sends_the_instructions_responses_generation_sends(
 
     assert isinstance(sent, dict)
     assert sent.get("instructions") == generated.get("instructions")
+
+
+PERSISTENT_REASONING: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+PERSISTENT_TURN_RESPONSE: Final = {
+    "id": "resp_persistent",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "gpt-6.3-astra",
+    "output": [
+        {"type": "reasoning_deadline", "id": "rd_1", "deadline": "2026-12-16T16:00:00Z", "reason": "activated"},
+        {"type": "current_time_reminder", "id": "ctr_1", "current_time": "2026-12-15T16:00:00Z"},
+        {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "gAAAA_blob"},
+        {
+            "id": "msg_persistent",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Blue", "annotations": []}],
+        },
+    ],
+    "usage": {"input_tokens": 280, "output_tokens": 1, "total_tokens": 281},
+}
+FIRST_QUESTION: Final = {"role": "user", "content": "What colour is the sky?"}
+
+
+def _persistent_router(configured: Mapping[str, object]) -> litellm.Router:
+    params: Final = {"model": "openai/gpt-6.3-astra", "api_key": "<API_KEY>", **configured}
+    return litellm.Router(model_list=[{"model_name": "astra", "litellm_params": params}], num_retries=0)
+
+
+async def _persistent_conversation(with_history: bool) -> list[dict[str, object]]:
+    if not with_history:
+        return [FIRST_QUESTION]
+    with respx.mock:
+        respx.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=PERSISTENT_TURN_RESPONSE)
+        )
+        answer: Final = await _persistent_router({"reasoning_effort": PERSISTENT_REASONING}).aanthropic_messages(
+            model="astra", max_tokens=64, messages=[FIRST_QUESTION]
+        )
+    assert isinstance(answer, dict)
+    return [FIRST_QUESTION, {"role": "assistant", "content": answer["content"]}, {"role": "user", "content": "Again?"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "with_history"),
+    [
+        pytest.param({"reasoning_effort": PERSISTENT_REASONING}, False, id="persistent-first-turn"),
+        pytest.param({"reasoning_effort": PERSISTENT_REASONING}, True, id="persistent-history"),
+        pytest.param({}, True, id="persistent-history-on-a-deployment-without-it"),
+    ],
+)
+async def test_count_sends_the_persistent_reasoning_setup_messages_generation_sends(
+    monkeypatch: pytest.MonkeyPatch, configured: Mapping[str, object], with_history: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    messages: Final = await _persistent_conversation(with_history)
+    with respx.mock:
+        generation: Final = respx.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=PERSISTENT_TURN_RESPONSE)
+        )
+        await _persistent_router(configured).aanthropic_messages(model="astra", max_tokens=64, messages=messages)
+        route: Final = respx.post(COUNT_URL).mock(return_value=httpx.Response(200, json={"input_tokens": 280}))
+        result: Final = await OpenAITokenCounter().count_tokens(
+            model_to_use="gpt-6.3-astra",
+            messages=messages,
+            contents=None,
+            deployment={"litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "<API_KEY>", **configured}},
+            request_model="openai/gpt-6.3-astra",
+            messages_format="anthropic",
+        )
+    generated: Final = json.loads(generation.calls.last.request.content)
+    counted: Final = json.loads(route.calls.last.request.content)
+
+    assert result is not None and (result.total_tokens, result.error) == (280, False)
+    assert {field: counted.get(field) for field in ("input", "tools", "reasoning")} == {
+        field: generated.get(field) for field in ("input", "tools", "reasoning")
+    }
+
+
+@pytest.mark.asyncio
+async def test_native_count_sends_the_persistent_reasoning_setup_responses_generation_sends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    replayed: Final = [
+        {"role": "user", "content": "What colour is the sky?"},
+        *PERSISTENT_TURN_RESPONSE["output"],
+        {"role": "user", "content": "Again?"},
+    ]
+    caller_body: Final = {"model": "astra", "input": replayed, "reasoning": {"effort": "high"}}
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock:
+        generation: Final = respx.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=PERSISTENT_TURN_RESPONSE)
+        )
+        await _persistent_router({"reasoning_effort": PERSISTENT_REASONING}).aresponses(**caller_body)
+        route: Final = respx.post(COUNT_URL).mock(return_value=httpx.Response(200, json={"input_tokens": 457}))
+        result: Final = await OpenAITokenCounter().count_responses_request(
+            model_to_use="gpt-6.3-astra",
+            request=caller_body,
+            policy=_KEEP_ALL,
+            deployment={"litellm_params": {"api_key": "<API_KEY>", "reasoning_effort": PERSISTENT_REASONING}},
+            request_model="astra",
+        )
+    generated: Final = json.loads(generation.calls.last.request.content)
+    counted: Final = json.loads(route.calls.last.request.content)
+
+    assert result is not None and (result.total_tokens, result.error) == (457, False)
+    assert {field: counted.get(field) for field in ("input", "tools", "reasoning")} == {
+        field: generated.get(field) for field in ("input", "tools", "reasoning")
+    }

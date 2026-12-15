@@ -80,6 +80,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     is_hosted_clock_tool,
     persistent_reasoning_over_effort,
     requests_persistent_reasoning,
+    with_deployment_persistent_reasoning,
     with_hosted_clock,
 )
 from litellm.llms.azure_ai.common_utils import is_foundry_v1_model_router
@@ -3297,23 +3298,6 @@ def _first_ws_frame_with_routed_input(first_message: str, routed_input: object) 
     return json.dumps({**frame, "input": routed_input})
 
 
-def _with_deployment_persistent_reasoning(
-    persistent: Mapping[str, object], turn: Mapping[str, object], connection_timing: Sequence[Mapping[str, object]]
-) -> Mapping[str, object]:
-    current: Final = turn.get("reasoning")
-    if requests_persistent_reasoning(current):
-        return turn
-    shaped: Final = with_hosted_clock(
-        {**turn, "reasoning": persistent if current is None else persistent_reasoning_over_effort(current, persistent)}
-    )
-    if "input" not in shaped or shaped.get("previous_response_id") is not None:
-        return shaped
-    return {
-        **shaped,
-        "input": input_with_reasoning_deadline(shaped["input"], shaped, known_timing=connection_timing),
-    }
-
-
 def _build_responses_websocket_request_defaults(kwargs: Mapping[str, object]) -> ResponsesWebSocketRequestDefaults:
     deployment_effort: Final = kwargs.get("reasoning_effort")
     persistent: Final = (
@@ -3330,9 +3314,7 @@ def _build_responses_websocket_request_defaults(kwargs: Mapping[str, object]) ->
     return ResponsesWebSocketRequestDefaults(
         fill_missing=MappingProxyType(dict(fill_missing)),
         overrides=MappingProxyType(_JSON_OBJECT_ADAPTER.validate_python(kwargs.get("extra_body")) or {}),
-        **(
-            {"shape_turn": partial(_with_deployment_persistent_reasoning, persistent)} if persistent is not None else {}
-        ),
+        **({"shape_turn": partial(with_deployment_persistent_reasoning, persistent)} if persistent is not None else {}),
     )
 
 

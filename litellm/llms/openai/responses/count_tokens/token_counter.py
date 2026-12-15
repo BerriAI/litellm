@@ -15,6 +15,11 @@ from typing_extensions import assert_never
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.reasoning_effort_utils import (
+    persistent_reasoning_setting,
+    with_deployment_persistent_reasoning,
+    with_persistent_reasoning_requirements,
+)
 from litellm.litellm_core_utils.tool_fields import DropPolicy
 from litellm.llms.anthropic.messages.context_management import AnthropicContextManagementError
 from litellm.llms.anthropic.messages.convertible_blocks import deployment_drops_params, unconvertible_blocks_error
@@ -104,6 +109,22 @@ def _generation_kwargs(deployment: Mapping[str, object] | None) -> Mapping[str, 
         "custom_llm_provider": LlmProviders.OPENAI.value,
         "model_info": None if deployment is None else deployment.get("model_info"),
     }
+
+
+def _with_sent_persistent_reasoning(
+    parts: ResponsesCountRequestParts, persistent: Mapping[str, object] | None
+) -> tuple[ResponsesCountRequestParts, Mapping[str, object] | None]:
+    input_items, instructions, tools, text = parts
+    request: Final = {"input": list(input_items), "tools": None if tools is None else list(tools)}
+    sent: Final = (
+        with_persistent_reasoning_requirements(request)
+        if persistent is None
+        else with_deployment_persistent_reasoning(persistent, request)
+    )
+    return (
+        OpenAICountTokensConfig.count_request_parts(sent.get("input"), instructions, sent.get("tools"), text),
+        as_str_mapping(sent.get("reasoning")),
+    )
 
 
 def _sent_request_parts(parts: ResponsesCountRequestParts, keeps_instructions: bool) -> ResponsesCountRequestParts:
@@ -334,21 +355,25 @@ class OpenAITokenCounter(BaseTokenCounter):
         if isinstance(resolved, OpenAIError):
             return _count_error(model_to_use, request_model, resolved.message, resolved.status_code)
 
-        input_items, instructions, counted_tools, text = self._responses_request_parts(
+        generation_kwargs: Final = _generation_kwargs(deployment)
+        request_parts: Final = self._responses_request_parts(
             model_to_use=model_to_use,
             messages=sent_messages,
             tools=tools,
             system=system,
             messages_format=messages_format,
             output_format=output_format,
-            request_params=_generation_kwargs(deployment),
+            request_params=generation_kwargs,
             chat_params=chat_params,
             count_options=count_options,
         )
 
         # If no input items were produced (e.g., system-only messages), fall back to local counting
-        if not input_items:
+        if not request_parts[0]:
             return None
+        (input_items, instructions, counted_tools, text), reasoning = _with_sent_persistent_reasoning(
+            request_parts, persistent_reasoning_setting({**generation_kwargs, **chat_params})
+        )
 
         return await self._counted(
             resolved,
@@ -360,6 +385,7 @@ class OpenAITokenCounter(BaseTokenCounter):
                 tools=counted_tools,
                 instructions=instructions,
                 text=text,
+                reasoning=reasoning,
                 timeout=resolved.timeout,
             ),
             model_to_use,
@@ -377,7 +403,11 @@ class OpenAITokenCounter(BaseTokenCounter):
         resolved: Final = _count_credential(deployment, request_model or model_to_use)
         if isinstance(resolved, OpenAIError):
             return _count_error(model_to_use, request_model, resolved.message, resolved.status_code)
-        body: Final = native_count_request(request, model_to_use, policy)
+        native_body: Final = native_count_request(request, model_to_use, policy)
+        persistent: Final = persistent_reasoning_setting(_generation_kwargs(deployment))
+        body: Final = (
+            native_body if persistent is None else with_deployment_persistent_reasoning(persistent, native_body)
+        )
         return await self._counted(
             resolved,
             lambda api_key, api_base: openai_count_tokens_handler.post_count_request(

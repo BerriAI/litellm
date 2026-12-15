@@ -317,6 +317,30 @@ def persistent_reasoning_over_effort(reasoning: object, persistent: object) -> o
     return {**{key: value for key, value in target.items() if key != "effort"}, **override}
 
 
+def persistent_reasoning_setting(request: Mapping[str, object]) -> Mapping[str, object] | None:
+    sent: Final = as_str_mapping(_sent_reasoning(request))
+    return sent if requests_persistent_reasoning(sent) else None
+
+
+def with_deployment_persistent_reasoning(
+    persistent: Mapping[str, object],
+    turn: Mapping[str, object],
+    connection_timing: Sequence[Mapping[str, object]] = (),
+) -> Mapping[str, object]:
+    current: Final = turn.get("reasoning")
+    if requests_persistent_reasoning(current):
+        return turn
+    shaped: Final = with_hosted_clock(
+        {**turn, "reasoning": persistent if current is None else persistent_reasoning_over_effort(current, persistent)}
+    )
+    if "input" not in shaped or shaped.get("previous_response_id") is not None:
+        return shaped
+    return {
+        **shaped,
+        "input": input_with_reasoning_deadline(shaped["input"], shaped, known_timing=connection_timing),
+    }
+
+
 def non_numeric_thinking_budget_error(budget: object) -> UnsupportedParamsError:
     return UnsupportedParamsError(
         message=(
