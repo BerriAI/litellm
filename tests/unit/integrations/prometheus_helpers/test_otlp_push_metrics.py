@@ -266,6 +266,41 @@ def test_a_stop_called_while_another_is_stopping_waits_for_the_last_push() -> No
     assert exporter.shutdowns == 1
 
 
+class HeldShutdownExporter(RecordingExporter):
+    """An exporter whose shutdown waits to be released, so a test can act while it is shutting down."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.shutting_down: Final = threading.Event()
+        self.released: Final = threading.Event()
+
+    def shutdown(self) -> None:
+        self.shutting_down.set()
+        assert self.released.wait(10), "the held shutdown was never released"
+        super().shutdown()
+
+
+def test_a_stop_called_while_the_exporter_is_shutting_down_waits_for_the_shutdown() -> None:
+    store: Final = PushedSeriesStore()
+    exporter: Final = HeldShutdownExporter()
+    pusher: Final = _pusher(store, exporter)
+    PushedCounter("t_stop_shutdown", "s", push_store=store, keeps_prometheus=False).inc(2)
+    first: Final = threading.Thread(target=pusher.stop)
+    second: Final = threading.Thread(target=pusher.stop)
+
+    first.start()
+    assert exporter.shutting_down.wait(10), "the first stop never reached the exporter shutdown"
+    second.start()
+    second.join(0.2)
+    was_waiting: Final = second.is_alive()
+    exporter.released.set()
+    first.join(10)
+    second.join(10)
+
+    assert was_waiting, "the second stop returned before the exporter had shut down"
+    assert exporter.shutdowns == 1
+
+
 def test_stop_pushes_the_last_window_once_and_shuts_the_exporter_down() -> None:
     store: Final = PushedSeriesStore()
     exporter: Final = RecordingExporter()
