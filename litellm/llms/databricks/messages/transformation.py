@@ -7,7 +7,10 @@ import httpx
 import litellm
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items, loads_json_object
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.llms.anthropic.common_utils import without_unsupported_server_side_fallback_beta
+from litellm.llms.anthropic.common_utils import (
+    without_unsupported_per_turn_effort_betas,
+    without_unsupported_server_side_fallback_beta,
+)
 from litellm.llms.anthropic.messages.native.transformation import (
     AnthropicMessagesConfig,
 )
@@ -68,11 +71,17 @@ def _without_invocation_metrics(sse_line: bytes) -> bytes:
 def _kept_anthropic_beta(sent: str | None, model: str, litellm_params: Mapping[str, object]) -> str | None:
     if sent is None:
         return None
-    kept_betas: Final = without_unsupported_server_side_fallback_beta(
-        tuple(beta.strip() for beta in sent.split(",") if beta.strip()),
+    kept_betas: Final = without_unsupported_per_turn_effort_betas(
+        without_unsupported_server_side_fallback_beta(
+            tuple(beta.strip() for beta in sent.split(",") if beta.strip()),
+            model=model,
+            custom_llm_provider="databricks",
+            model_info=as_str_mapping(litellm_params.get("model_info")),
+            drop_params=litellm_params.get("drop_params"),
+        ),
         model=model,
         custom_llm_provider="databricks",
-        model_info=as_str_mapping(litellm_params.get("model_info")),
+        litellm_params=litellm_params,
         drop_params=litellm_params.get("drop_params"),
     )
     return ",".join(kept_betas) or None
