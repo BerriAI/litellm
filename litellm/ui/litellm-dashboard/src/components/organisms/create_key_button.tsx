@@ -873,6 +873,29 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
       }
     </MountedFormField>
   );
+  const ownerEmailField = keyOwner === "another_user" && (
+    <MountedFormField
+      label={
+        <span>
+          {t("createKey.sendInviteEmail.label")}{" "}
+          <SimpleTooltip content={t("createKey.sendInviteEmail.tooltip")}>
+            <Info className="ml-1 inline size-3.5 align-text-bottom" />
+          </SimpleTooltip>
+        </span>
+      }
+      name="send_invite_email"
+      className="mt-4"
+    >
+      {(control) => (
+        <Switch
+          id={control.id}
+          checked={control.value === true}
+          onCheckedChange={control.onChange}
+          aria-describedby={control["aria-describedby"]}
+        />
+      )}
+    </MountedFormField>
+  );
 
   return (
     <div>
@@ -936,6 +959,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                 </Field>
 
                 {!ownerLimitedToTeamMembers && ownerField}
+                {!ownerLimitedToTeamMembers && ownerEmailField}
                 {keyOwner === "agent" && (
                   <div className="mt-4 p-4 bg-purple-50 border border-purple-200 rounded-md dark:bg-purple-950 dark:border-purple-800">
                     <div className="mb-3">
@@ -1007,6 +1031,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                   )}
                 </MountedFormField>
                 {ownerLimitedToTeamMembers && ownerField}
+                {ownerLimitedToTeamMembers && ownerEmailField}
                 <MountedFormField
                   label={
                     <span>

@@ -231,6 +231,12 @@ const openModal = async (props: Partial<React.ComponentProps<typeof CreateKey>> 
 const userSearchInput = (): Promise<HTMLElement> =>
   screen.findByPlaceholderText("Type email or user ID to search for users");
 
+const pickAlice = async () => {
+  vi.mocked(userFilterUICall).mockResolvedValue([{ user_id: "alice", user_email: "alice@example.com" }] as never);
+  await userEvent.type(await userSearchInput(), "alice");
+  await userEvent.click(await screen.findByRole("option", { name: "alice@example.com (alice)" }));
+};
+
 const BUDGET_AND_RATE_LIMIT_SECTIONS = ["Budget Settings", "Advanced Budget Settings", "Rate Limit Settings"];
 
 const openSection = async (name: RegExp) => {
@@ -1069,6 +1075,35 @@ describe("CreateKey", () => {
       await userEvent.click(screen.getByRole("radio", { name: "Another User" }));
 
       expect(await userSearchInput()).toBeInTheDocument();
+    });
+
+    it("keeps send_invite_email out of the payload for another user while the switch is off", async () => {
+      await openModal();
+      await nameTheKey();
+      await userEvent.click(screen.getByRole("radio", { name: "Another User" }));
+      await pickAlice();
+      await submit();
+
+      const payload = await createdPayload();
+      expect(payload.user_id).toBe("alice");
+      expect(payload.send_invite_email).not.toBe(true);
+    });
+
+    it("sends send_invite_email for another user once the email switch is on", async () => {
+      await openModal();
+      await nameTheKey();
+      await userEvent.click(screen.getByRole("radio", { name: "Another User" }));
+      await pickAlice();
+      await userEvent.click(await screen.findByRole("switch", { name: /Email the key to this user/ }));
+      await submit();
+
+      expect(await createdPayload()).toMatchObject({ user_id: "alice", send_invite_email: true });
+    });
+
+    it("does not offer the email switch for a key owned by you", async () => {
+      await openModal();
+
+      expect(screen.queryByRole("switch", { name: /Email the key to this user/ })).not.toBeInTheDocument();
     });
 
     it("hides the Another User option from a non-admin", async () => {
