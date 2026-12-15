@@ -1006,6 +1006,15 @@ class DBSpendUpdateWriter:
                             **(customer_hierarchy.entities() if customer_hierarchy is not None else {}),
                             "agent_id": payload["agent_id"],
                             "proxy_budget_name": litellm_proxy_budget_name if litellm.max_budget > 0 else None,
+                            **(
+                                {
+                                    "user_budget_exempt": "true"
+                                    if is_team_key_exempt_from_user_budget(team_id)
+                                    else "false"
+                                }
+                                if team_id
+                                else {}
+                            ),
                         },
                         model_access_groups=debitable_model_access_groups(
                             get_request_model_access_groups(request_fields), payload["model_id"], llm_router

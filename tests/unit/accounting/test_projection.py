@@ -918,3 +918,73 @@ def test_team_key_ledger_projection_exempts_user_table_and_user_windows(
     if team_id:
         assert "LiteLLM_TeamTable" in tables
         assert "LiteLLM_TeamMembership" in tables
+
+
+@pytest.mark.parametrize(
+    ("recorded_exempt", "current_toggle", "expect_user_projection"),
+    [
+        ("true", True, False),
+        ("false", False, True),
+    ],
+)
+def test_project_honors_recorded_user_budget_exempt_even_after_toggle_flips(
+    monkeypatch: pytest.MonkeyPatch,
+    recorded_exempt: str,
+    current_toggle: bool,
+    expect_user_projection: bool,
+) -> None:
+    import litellm.proxy.proxy_server as ps
+
+    monkeypatch.setitem(ps.general_settings, "apply_user_budget_to_team_keys", current_toggle)
+    row: Final[dict[str, object]] = {
+        "request_id": "req-queued-flip",
+        "call_type": "acompletion",
+        "api_key": "hashed-key",
+        "spend": 2.5,
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "startTime": _NOW.isoformat(),
+        "model": "gpt-4o",
+        "model_group": "gpt-4o",
+        "custom_llm_provider": "openai",
+        "user": "user-1",
+        "team_id": "team-1",
+        "end_user": "eu-1",
+        "metadata": {
+            "accounting_entities": {
+                "api_key": "hashed-key",
+                "user": "user-1",
+                "team_id": "team-1",
+                "end_user": "eu-1",
+                "proxy_budget_name": "litellm-proxy-budget",
+                "user_budget_exempt": recorded_exempt,
+            },
+            "accounting_windows": [
+                {
+                    "entity_type": "user",
+                    "entity_id": "user-1",
+                    "window_duration": "7d",
+                    "window_start": _NOW.isoformat(),
+                    "reset_at": None,
+                },
+                {
+                    "entity_type": "team",
+                    "entity_id": "team-1",
+                    "window_duration": "7d",
+                    "window_start": _NOW.isoformat(),
+                    "reset_at": None,
+                },
+            ],
+        },
+    }
+    contributions: Final = project(row)
+    user_table_ids: Final = {
+        dict(item.key)["user_id"] for item in contributions if item.table == "LiteLLM_UserTable"
+    }
+    window_entity_types: Final = {
+        dict(item.key)["entity_type"] for item in contributions if item.table == "LiteLLM_BudgetWindowSpend"
+    }
+    assert ("user-1" in user_table_ids) is expect_user_projection
+    assert ("user" in window_entity_types) is expect_user_projection
+    assert "litellm-proxy-budget" in user_table_ids
+    assert "team" in window_entity_types

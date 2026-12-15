@@ -716,6 +716,19 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             "proxy_budget_name".to_owned(),
             settings.proxy_budget_name.clone(),
         ));
+        if identity.team_id.as_deref().is_some_and(|id| !id.is_empty()) {
+            entities.push((
+                "user_budget_exempt".to_owned(),
+                Some(
+                    if settings.apply_user_budget_to_team_keys {
+                        "false"
+                    } else {
+                        "true"
+                    }
+                    .to_owned(),
+                ),
+            ));
+        }
         let charges = billable.is_some_and(|cost| cost != 0.0);
         let columns = row.ledger_columns(&LedgerInput {
             billable_cost: billable,
