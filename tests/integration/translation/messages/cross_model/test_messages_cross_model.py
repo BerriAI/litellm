@@ -139,5 +139,5 @@ def test_messages_metadata_does_not_leak_unsupported_prompt_cache_key_to_vertex_
             "stop_reason": "end_turn",
             "stop_details": None,
             "stop_sequence": None,
-            "usage": {"input_tokens": 10, "output_tokens": 2},
+            "usage": {"input_tokens": 10, "output_tokens": 2, "output_tokens_details": {"thinking_tokens": 0}},
         }

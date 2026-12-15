@@ -41,6 +41,7 @@ from litellm.caching.caching import Cache
 from litellm.constants import CONTROL_OPTIONS_KEY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_prompt_management import CustomPromptManagement
+from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
 from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
@@ -10005,3 +10006,327 @@ async def test_converse_fallback_prices_the_current_attempt(
     else:
         client.close()
     configuration.reset_rust_configuration()
+
+
+_WEB_SEARCH_BRIDGE_ANSWER: Final = json.dumps(
+    {
+        "id": "resp_web_search",
+        "object": "response",
+        "created_at": 1734366691,
+        "status": "completed",
+        "model": "web-search-bridge-model",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_1",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+            }
+        ],
+        "parallel_tool_calls": True,
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        "tool_choice": "auto",
+        "tools": [],
+    }
+).encode()
+
+
+@pytest.fixture
+def web_search_responses_bridge(
+    restore_model_registry, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> Callable[[str], tuple[str, Mapping[str, str], respx.Route]]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.register_model(
+        {
+            "perplexity/web-search-bridge-model": {
+                "litellm_provider": "perplexity",
+                "mode": "responses",
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+            },
+        },
+        persist_across_reloads=False,
+    )
+    backends: Final = {
+        "azure": (
+            "azure/responses/web-search-bridge-model",
+            "https://test.openai.azure.com/",
+            {"api_base": "https://test.openai.azure.com", "api_key": "fake-key"},
+        ),
+        "openai": (
+            "openai/responses/gpt-5.6",
+            "https://api.openai.com/v1/responses",
+            {"api_base": "https://api.openai.com/v1", "api_key": "fake-key"},
+        ),
+        "perplexity": (
+            "perplexity/web-search-bridge-model",
+            "https://api.perplexity.ai/v1/responses",
+            {"api_key": "fake-key"},
+        ),
+        "fireworks_ai": (
+            "fireworks_ai/responses/accounts/fireworks/models/web-search-bridge-model",
+            "https://api.fireworks.ai/inference/v1/responses",
+            {"api_key": "fake-key"},
+        ),
+    }
+
+    def route_backend(backend: str) -> tuple[str, Mapping[str, str], respx.Route]:
+        model, url, kwargs = backends[backend]
+        route: Final = respx_mock.post(url__startswith=url).respond(
+            content=_WEB_SEARCH_BRIDGE_ANSWER, headers={"content-type": "application/json"}
+        )
+        return model, kwargs, route
+
+    return route_backend
+
+
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_azure_responses_bridge_sends_web_search_options_as_the_web_search_tool(
+    drop_params: bool,
+    web_search_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = web_search_responses_bridge("azure")
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        web_search_options={"search_context_size": "low"},
+        drop_params=drop_params,
+        **kwargs,
+    )
+
+    assert json.loads(route.calls[0].request.content)["tools"] == [{"type": "web_search", "search_context_size": "low"}]
+
+
+@pytest.mark.parametrize("backend", ["perplexity", "fireworks_ai"])
+def test_responses_bridge_drops_web_search_options_under_drop_params_where_web_search_is_unverified(
+    backend: str,
+    web_search_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = web_search_responses_bridge(backend)
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        web_search_options={"search_context_size": "low"},
+        drop_params=True,
+        **kwargs,
+    )
+
+    assert "tools" not in json.loads(route.calls[0].request.content)
+
+
+@pytest.mark.parametrize("backend", ["perplexity", "fireworks_ai"])
+def test_responses_bridge_rejects_web_search_options_without_drop_params_where_web_search_is_unverified(
+    backend: str,
+    web_search_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = web_search_responses_bridge(backend)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="web_search_options") as raised:
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hello"}],
+            web_search_options={"search_context_size": "low"},
+            **kwargs,
+        )
+
+    assert raised.value.status_code == 400
+    assert route.called is False
+
+
+def test_responses_bridge_drops_web_search_options_under_drop_params_where_web_search_is_intercepted(
+    monkeypatch: pytest.MonkeyPatch,
+    web_search_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    model, kwargs, route = web_search_responses_bridge("openai")
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        web_search_options={"search_context_size": "low"},
+        drop_params=True,
+        **kwargs,
+    )
+
+    assert route.call_count == 1
+    assert "tools" not in json.loads(route.calls[0].request.content)
+
+
+def test_responses_bridge_rejects_web_search_options_without_drop_params_where_web_search_is_intercepted(
+    monkeypatch: pytest.MonkeyPatch,
+    web_search_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    model, kwargs, route = web_search_responses_bridge("openai")
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="web_search_options") as raised:
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hello"}],
+            web_search_options={"search_context_size": "low"},
+            **kwargs,
+        )
+
+    assert raised.value.status_code == 400
+    assert route.called is False
+
+
+def test_responses_bridge_sends_web_search_options_once_web_search_interception_is_switched_off(
+    monkeypatch: pytest.MonkeyPatch,
+    web_search_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    for copied_list in ("success_callback", "_async_success_callback", "failure_callback", "_async_failure_callback"):
+        monkeypatch.setattr(litellm, copied_list, [])
+    model, kwargs, route = web_search_responses_bridge("openai")
+    litellm.completion(model=model, messages=[{"role": "user", "content": "hello"}], **kwargs)
+    litellm.logging_callback_manager.remove_callbacks_by_type(litellm.callbacks, WebSearchInterceptionLogger)
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        web_search_options={"search_context_size": "low"},
+        **kwargs,
+    )
+
+    assert route.call_count == 2
+    assert [tool["type"] for tool in json.loads(route.calls[1].request.content)["tools"]] == ["web_search"]
+
+
+@pytest.fixture
+def openai_chat_route(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> respx.Route:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    return respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=_mocked_openai_chat_response("gpt-5.4")
+    )
+
+
+@pytest.fixture
+def openai_responses_route(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> respx.Route:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    return respx_mock.post("https://api.openai.com/v1/responses").respond(
+        content=_WEB_SEARCH_BRIDGE_ANSWER, headers={"content-type": "application/json"}
+    )
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_function_tools_with_a_top_level_reasoning_object_bridge_to_the_responses_api(
+    drop_params: bool, openai_chat_route: respx.Route, openai_responses_route: respx.Route
+):
+    litellm.completion(
+        model="openai/gpt-5.4",
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}],
+        reasoning={"effort": "low"},
+        drop_params=drop_params,
+        api_key="fake-key",
+    )
+
+    assert openai_chat_route.called is False
+    assert json.loads(openai_responses_route.calls[0].request.content)["reasoning"]["effort"] == "low"
+
+
+def test_a_dropped_top_level_reasoning_object_keeps_function_tools_on_chat(
+    openai_chat_route: respx.Route, openai_responses_route: respx.Route
+):
+    litellm.completion(
+        model="openai/gpt-5.4",
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}],
+        reasoning={"effort": "low"},
+        additional_drop_params=["reasoning"],
+        api_key="fake-key",
+    )
+
+    assert openai_responses_route.called is False
+    assert "reasoning" not in json.loads(openai_chat_route.calls[0].request.content)
+
+
+@pytest.mark.parametrize("additional_drop_params", [["extra_body"], ["extra_body.reasoningSummary"]])
+def test_a_top_level_summary_alias_dropped_with_extra_body_does_not_bridge(
+    additional_drop_params: list[str],
+    openai_chat_route: respx.Route,
+    openai_responses_route: respx.Route,
+):
+    litellm.completion(
+        model="openai/gpt-5.4",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort="low",
+        reasoningSummary="auto",
+        additional_drop_params=additional_drop_params,
+        api_key="fake-key",
+    )
+
+    assert openai_responses_route.called is False
+    request_body: Final = json.loads(openai_chat_route.calls[0].request.content)
+    assert request_body["reasoning_effort"] == "low"
+    assert "reasoningSummary" not in request_body
+
+
+_WEB_SEARCH_TOOL: Final = {"type": "web_search", "search_context_size": "low"}
+
+
+@pytest.mark.parametrize(
+    ("effort_kwargs", "drop_params", "sent_tools"),
+    [
+        ({"reasoning_effort": "minimal"}, True, None),
+        ({"reasoning_effort": {"effort": "minimal"}}, True, None),
+        ({"reasoning": {"effort": "minimal"}}, True, None),
+        ({"reasoning_effort": "minimal"}, False, [_WEB_SEARCH_TOOL]),
+        ({"reasoning_effort": "low"}, True, [_WEB_SEARCH_TOOL]),
+    ],
+)
+@pytest.mark.parametrize(
+    ("model", "bridge_kwargs"),
+    [("openai/responses/gpt-5-nano", {}), ("openai/gpt-5-nano", {"reasoning_summary": "auto"})],
+    ids=["responses-deployment", "bridged-chat-deployment"],
+)
+def test_openai_responses_routes_drop_web_search_the_effort_refuses_only_under_drop_params(
+    model: str,
+    bridge_kwargs: Mapping[str, str],
+    effort_kwargs: Mapping[str, object],
+    drop_params: bool,
+    sent_tools: list[Mapping[str, str]] | None,
+    openai_responses_route: respx.Route,
+):
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        web_search_options={"search_context_size": "low"},
+        drop_params=drop_params,
+        api_key="fake-key",
+        **effort_kwargs,
+        **bridge_kwargs,
+    )
+
+    assert json.loads(openai_responses_route.calls[0].request.content).get("tools") == sent_tools
+
+
+@pytest.mark.parametrize(("drop_params", "sent_tools"), [(True, None), (False, [_WEB_SEARCH_TOOL])])
+def test_azure_responses_bridge_drops_web_search_at_minimal_effort_only_under_drop_params(
+    drop_params: bool,
+    sent_tools: list[Mapping[str, str]] | None,
+    web_search_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = web_search_responses_bridge("azure")
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        web_search_options={"search_context_size": "low"},
+        reasoning_effort="minimal",
+        drop_params=drop_params,
+        **kwargs,
+    )
+
+    sent: Final = json.loads(route.calls[0].request.content)
+    assert sent["reasoning"]["effort"] == "minimal"
+    assert sent.get("tools") == sent_tools

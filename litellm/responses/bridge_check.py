@@ -1,10 +1,12 @@
 from collections.abc import Mapping, Sequence
+from functools import reduce
 from typing import Final, cast  # noqa: TID251  # moved unchanged from litellm/main.py
 from urllib.parse import urlsplit
 
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value, is_nested_path
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     get_llm_provider,
     resolve_model_and_provider_for_metadata,
@@ -26,7 +28,10 @@ from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager, get_model_info_helper
 
 _OPENAI_DEFAULT_API_BASE: Final = "https://api.openai.com/v1"
+RESPONSES_WEB_SEARCH_PROVIDERS: Final = frozenset({"openai", "azure"})
 _OPENAI_API_HOST: Final = "api.openai.com"
+_SDK_MERGED_REASONING_KEYS: Final = ("reasoning",)
+_EXTRA_BODY_FOLDED_KEYS: Final = (*_SDK_MERGED_REASONING_KEYS, "reasoningSummary", "reasoning_summary")
 
 
 def _is_openai_backed_api_base(api_base: str) -> bool:
@@ -56,14 +61,82 @@ def str_keyed_mapping(value: object) -> Mapping[str, object] | None:
     )
 
 
+def _folded_into_dropped_extra_body(key: str, dropped: frozenset[str]) -> bool:
+    return key in _EXTRA_BODY_FOLDED_KEYS and ("extra_body" in dropped or f"extra_body.{key}" in dropped)
+
+
+def bridge_check_request_params(request_params: Mapping[str, object]) -> Mapping[str, object]:
+    raw_dropped: Final = request_params.get("additional_drop_params")
+    dropped_params: Final = (
+        cast(Sequence[object], raw_dropped)  # cast-ok: isinstance only narrows to Sequence[Unknown]
+        if isinstance(raw_dropped, Sequence) and not isinstance(raw_dropped, str)
+        else ()
+    )
+    dropped: Final = frozenset(param for param in dropped_params if isinstance(param, str))
+    kept: Final = {
+        key: value
+        for key, value in request_params.items()
+        if key not in dropped and not _folded_into_dropped_extra_body(key, dropped)
+    }
+    extra_body: Final = str_keyed_mapping(kept.get("extra_body"))
+    if extra_body is None:
+        return kept
+    kept_extra_body: Final = {key: value for key, value in extra_body.items() if key not in dropped}
+    nested_paths: Final = tuple(path for path in dropped if is_nested_path(path))
+    return {**kept, **reduce(delete_nested_value, nested_paths, {"extra_body": kept_extra_body})}
+
+
+def bridge_allowed_params(*, bridges_to_responses_api: bool, custom_llm_provider: str) -> tuple[str, ...]:
+    if not bridges_to_responses_api:
+        return ()
+    if custom_llm_provider in RESPONSES_WEB_SEARCH_PROVIDERS and not _intercepts_web_search(custom_llm_provider):
+        return ("reasoning_effort", "web_search_options")
+    return ("reasoning_effort",)
+
+
+def _intercepts_web_search(custom_llm_provider: str) -> bool:
+    from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
+
+    return any(
+        isinstance(callback, WebSearchInterceptionLogger) and custom_llm_provider in callback.enabled_providers
+        for callback in litellm.callbacks
+    )
+
+
+def extra_body_as_sent(route_params: Mapping[str, object]) -> Mapping[str, object] | None:
+    extra_body: Final = str_keyed_mapping(route_params.get("extra_body"))
+    sdk_merged: Final = {
+        key: value for key in _SDK_MERGED_REASONING_KEYS if (value := route_params.get(key)) is not None
+    }
+    if not sdk_merged:
+        return extra_body
+    return {**(extra_body or {}), **sdk_merged}
+
+
+def _reaches_openai(custom_llm_provider: str, api_base: str | None) -> bool:
+    resolved_api_base: Final = _resolve_openai_api_base(api_base).strip()
+    return custom_llm_provider == "openai" and (
+        resolved_api_base == "" or _is_openai_backed_api_base(resolved_api_base)
+    )
+
+
 def bridge_reasoning_effort(
-    reasoning_effort: str | Mapping[str, object] | None, extra_body: object
+    reasoning_effort: str | Mapping[str, object] | None,
+    extra_body: object,
+    *,
+    custom_llm_provider: str,
+    api_base: str | None,
 ) -> str | Mapping[str, object] | None:
     nested_body: Final = str_keyed_mapping(extra_body)
     if reasoning_effort is not None or nested_body is None:
         return reasoning_effort
     nested_effort: Final = nested_body.get("reasoning_effort")
-    return nested_effort if isinstance(nested_effort, str) else str_keyed_mapping(nested_effort)
+    if isinstance(nested_effort, str):
+        return nested_effort
+    nested_object: Final = str_keyed_mapping(nested_effort)
+    if nested_object is not None or not _reaches_openai(custom_llm_provider, api_base):
+        return nested_object
+    return str_keyed_mapping(nested_body.get("reasoning"))
 
 
 def chat_target_accepts_reasoning_summary(model: str, custom_llm_provider: str | None) -> bool:

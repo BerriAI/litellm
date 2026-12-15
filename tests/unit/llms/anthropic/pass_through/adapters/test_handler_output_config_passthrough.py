@@ -312,6 +312,40 @@ def test_mcp_servers_reach_routes_that_carry_them_and_answer_400_elsewhere(
     assert completion_kwargs["mcp_servers"] == [_DEEPWIKI_SERVER]
 
 
+@pytest.mark.parametrize(
+    ("route", "request_drop_params", "global_drop_params", "forwards"),
+    [
+        ("azure", True, False, False),
+        ("groq", False, True, False),
+        ("azure", False, False, True),
+        ("litellm_proxy", True, False, True),
+        ("litellm_proxy", False, True, True),
+    ],
+)
+def test_inference_geo_drops_only_under_drop_params_and_always_reaches_litellm_proxy(
+    monkeypatch: pytest.MonkeyPatch, route: str, request_drop_params: bool, global_drop_params: bool, forwards: bool
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", global_drop_params)
+
+    completion_kwargs, _ = _call_prepare(
+        extra_kwargs={"inference_geo": "us", "custom_llm_provider": route, "drop_params": request_drop_params},
+        model="some-model",
+    )
+
+    assert completion_kwargs.get("inference_geo") == ("us" if forwards else None)
+
+
+@pytest.mark.parametrize("route", ["azure", "litellm_proxy"])
+def test_speed_reaches_the_shared_chat_param_check(monkeypatch: pytest.MonkeyPatch, route: str) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    completion_kwargs, _ = _call_prepare(
+        extra_kwargs={"speed": "fast", "custom_llm_provider": route, "drop_params": True}, model="some-model"
+    )
+
+    assert completion_kwargs["speed"] == "fast"
+
+
 _DEEPWIKI_TOOLSET: Final = {"type": "mcp_toolset", "mcp_server_name": "deepwiki"}
 _WEATHER_TOOL: Final = {
     "name": "get_weather",
@@ -365,6 +399,64 @@ def test_drop_params_drops_mcp_servers_instead_of_forwarding_them(
 
     assert "mcp_servers" not in completion_kwargs
     assert completion_kwargs["messages"] == MESSAGES
+
+
+_CHAT_ROUTES_FORWARDING_UNKNOWN_PARAMS: Final = pytest.mark.parametrize(
+    ("route", "model"),
+    [
+        ("azure", "gpt-5.4"),
+        ("openai", "gpt-5.4"),
+        ("groq", "openai/gpt-oss-120b"),
+        ("mistral", "mistral-medium-latest"),
+        ("openrouter", "anthropic/claude-sonnet-4.6"),
+        ("azure_ai", "Kimi-K2.5"),
+    ],
+)
+
+
+@pytest.mark.parametrize("drop_params", list(_DROP_FORMS))
+@_CHAT_ROUTES_FORWARDING_UNKNOWN_PARAMS
+def test_drop_params_drops_mcp_servers_and_their_toolsets_on_every_chat_route(
+    monkeypatch: pytest.MonkeyPatch, route: str, model: str, drop_params: str
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", drop_params == "global")
+    completion_kwargs, _ = _call_prepare(
+        extra_kwargs={"mcp_servers": [_DEEPWIKI_SERVER], "custom_llm_provider": route, **_DROP_FORMS[drop_params]},
+        model=model,
+        tools=[_DEEPWIKI_TOOLSET, _WEATHER_TOOL],
+    )
+
+    assert "mcp_servers" not in completion_kwargs
+    assert [tool["function"]["name"] for tool in completion_kwargs["tools"]] == ["get_weather"]
+
+
+@_CHAT_ROUTES_FORWARDING_UNKNOWN_PARAMS
+def test_chat_routes_forward_mcp_servers_without_drop_params(
+    monkeypatch: pytest.MonkeyPatch, route: str, model: str
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    completion_kwargs, _ = _call_prepare(
+        extra_kwargs={"mcp_servers": [_DEEPWIKI_SERVER], "custom_llm_provider": route}, model=model
+    )
+
+    assert completion_kwargs["mcp_servers"] == [_DEEPWIKI_SERVER]
+
+
+@pytest.mark.parametrize("drop_params", list(_DROP_FORMS))
+def test_drop_params_forwards_mcp_servers_to_a_litellm_proxy_that_may_run_them(
+    monkeypatch: pytest.MonkeyPatch, drop_params: str
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", drop_params == "global")
+    completion_kwargs, _ = _call_prepare(
+        extra_kwargs={
+            "mcp_servers": [_DEEPWIKI_SERVER],
+            "custom_llm_provider": "litellm_proxy",
+            **_DROP_FORMS[drop_params],
+        },
+        model="claude-sonnet-4-6",
+    )
+
+    assert completion_kwargs["mcp_servers"] == [_DEEPWIKI_SERVER]
 
 
 @pytest.mark.parametrize("mcp_servers", [None, []], ids=["absent", "empty"])

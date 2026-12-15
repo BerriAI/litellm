@@ -859,7 +859,9 @@ def test_function_tools_bridge_only_when_chat_rejects_the_effective_effort(
         model=model,
         custom_llm_provider=provider,
         tools=[_FUNCTION_TOOL],
-        reasoning_effort=bridge_reasoning_effort(effort, extra_body),
+        reasoning_effort=bridge_reasoning_effort(
+            effort, extra_body, custom_llm_provider=provider, api_base="https://api.openai.com/v1"
+        ),
         api_base="https://api.openai.com/v1",
     )
     assert info.get("mode") == expected

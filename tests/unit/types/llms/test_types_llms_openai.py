@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Mapping
 from typing import Final, Optional
 from unittest.mock import AsyncMock, patch
 
@@ -8,10 +9,14 @@ import json
 
 import litellm
 from litellm.types.llms.openai import (
+    ContentPartDoneEvent,
+    ContentPartDonePartOutputText,
     HttpxBinaryResponseContent,
+    OpenAIChatCompletionLogprobsContent,
     OpenAIModerationResponse,
     OpenAIVideoObject,
     OutputTextDeltaEvent,
+    OutputTextDoneEvent,
     ResponseCompletedEvent,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
@@ -76,6 +81,38 @@ def test_output_item_added_event():
     assert event.sequence_number == 4
     assert event.output_index == 1
     assert event.item is None
+
+
+@pytest.mark.parametrize(
+    ("include_logprobs", "logprobs"),
+    (
+        (False, None),
+        (True, None),
+        (True, []),
+        (True, [{"token": "hello", "logprob": -0.5, "top_logprobs": []}]),
+    ),
+    ids=("missing", "null", "empty", "values"),
+)
+def test_content_part_done_preserves_typed_text_with_optional_logprobs(
+    include_logprobs: bool, logprobs: list[OpenAIChatCompletionLogprobsContent] | None
+) -> None:
+    event: Final = ContentPartDoneEvent.model_validate(
+        {
+            "type": "response.content_part.done",
+            "item_id": "msg_test",
+            "output_index": 0,
+            "content_index": 0,
+            "part": {
+                "type": "output_text",
+                "text": "hello",
+                "annotations": [],
+                **({"logprobs": logprobs} if include_logprobs else {}),
+            },
+        }
+    )
+    assert isinstance(event.part, ContentPartDonePartOutputText)
+    assert event.part.text == "hello"
+    assert event.part.logprobs == logprobs
 
 
 class TestResponsesAPIResponseOutputText:
@@ -717,3 +754,32 @@ def test_stream_event_dict_reads_still_miss_absent_keys():
     assert "sequence_number" not in event
     with pytest.raises(KeyError):
         event["sequence_number"]
+
+
+@pytest.mark.parametrize(
+    "logprob",
+    (
+        {"token": "hi", "logprob": -0.1},
+        {"token": "hi", "logprob": -0.1, "top_logprobs": None},
+        {"token": "hi", "logprob": -0.1, "top_logprobs": [{"token": None, "logprob": None}]},
+    ),
+    ids=("no_top_logprobs", "null_top_logprobs", "null_top_entry"),
+)
+@pytest.mark.parametrize(
+    ("event_type", "text_fields"),
+    (
+        (OutputTextDeltaEvent, {"type": "response.output_text.delta", "delta": "hi"}),
+        (OutputTextDoneEvent, {"type": "response.output_text.done", "text": "hi"}),
+    ),
+    ids=("delta", "done"),
+)
+def test_text_events_accept_every_logprob_shape_the_openai_sdk_allows(
+    event_type: type[OutputTextDeltaEvent] | type[OutputTextDoneEvent],
+    text_fields: Mapping[str, str],
+    logprob: Mapping[str, object],
+) -> None:
+    event: Final = event_type.model_validate(
+        {**text_fields, "item_id": "msg_1", "output_index": 0, "content_index": 0, "logprobs": [logprob]}
+    )
+
+    assert event.model_dump()["logprobs"] == [logprob]

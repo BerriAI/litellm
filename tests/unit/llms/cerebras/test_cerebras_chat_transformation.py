@@ -39,6 +39,16 @@ def test_core_openai_params_still_supported() -> None:
         assert expected in params, f"{expected!r} unexpectedly missing from Cerebras supported params: {params!r}"
 
 
+def test_parallel_tool_calls_false_reaches_cerebras_without_drop_params() -> None:
+    result = CerebrasConfig().map_openai_params(
+        non_default_params={"parallel_tool_calls": False},
+        optional_params={},
+        model="gpt-oss-120b",
+        drop_params=False,
+    )
+    assert result.get("parallel_tool_calls") is False
+
+
 def test_map_openai_params_preserves_max_retries() -> None:
     config = CerebrasConfig()
     result = config.map_openai_params(
