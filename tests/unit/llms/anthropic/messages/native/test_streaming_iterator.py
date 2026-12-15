@@ -1122,7 +1122,7 @@ async def test_client_disconnect_partial_billing_prices_recovered_tokens(monkeyp
 
     enqueued: list = []
 
-    def _capture(async_coroutine):
+    def _capture(async_coroutine, on_discard=None):
         enqueued.append(async_coroutine)
 
     with patch.object(  # test-quality-ok: GLOBAL_LOGGING_WORKER is a process-global singleton with no injection seam
@@ -1177,7 +1177,7 @@ async def test_proxy_disconnect_closing_upstream_prices_recovered_tokens():
     )
     enqueued: list = []
 
-    def _capture(async_coroutine):
+    def _capture(async_coroutine, on_discard=None):
         enqueued.append(async_coroutine)
 
     with patch.object(  # test-quality-ok: GLOBAL_LOGGING_WORKER is a process-global singleton with no injection seam
@@ -1545,7 +1545,7 @@ class _RecordingLoggingWorker:
     def __init__(self):
         self.enqueued = []
 
-    def ensure_initialized_and_enqueue(self, async_coroutine):
+    def ensure_initialized_and_enqueue(self, async_coroutine, on_discard=None):
         self.enqueued.append(async_coroutine)
 
     def close_enqueued(self):

@@ -129,7 +129,7 @@ from litellm.litellm_core_utils.get_supported_openai_params import (
     get_supported_openai_params,
 )
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
-from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch, tracked_stream_success_log
+from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch, enqueue_tracked_stream_success_log
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
     get_response_headers,
@@ -5795,12 +5795,12 @@ class ProxyBaseLLMRequestProcessing:
         async def _on_deferred_native_stream_complete(*args: object) -> None:
             match args:
                 case (BilledRoundsDispatch(dispatch=logging_coroutine),):
-                    GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
-                        async_coroutine=tracked_stream_success_log(_captured_native_logging_obj, logging_coroutine)
+                    enqueue_tracked_stream_success_log(
+                        GLOBAL_LOGGING_WORKER, _captured_native_logging_obj, logging_coroutine
                     )
                 case (logging_coroutine,) if asyncio.iscoroutine(logging_coroutine):
-                    GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
-                        async_coroutine=tracked_stream_success_log(_captured_native_logging_obj, logging_coroutine)
+                    enqueue_tracked_stream_success_log(
+                        GLOBAL_LOGGING_WORKER, _captured_native_logging_obj, logging_coroutine
                     )
                 case _ if (success := parked_success(args)) is not None:
                     await success.dispatch(_captured_native_logging_obj)

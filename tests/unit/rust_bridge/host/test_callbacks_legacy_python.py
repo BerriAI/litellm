@@ -554,7 +554,9 @@ async def test_a_proxy_stream_abandoned_mid_cancel_bills_after_the_disconnect_cl
 
     events: Final[list[str]] = []
     monkeypatch.setattr(PassThroughStreamingHandler, "_route_streaming_logging_to_handler", lambda **_: billing())
-    monkeypatch.setattr(legacy, "enqueue_logging", lambda coroutine: (events.append("billed"), coroutine.close()))
+    monkeypatch.setattr(
+        legacy, "enqueue_tracked_logging", lambda tracked: (events.append("billed"), tracked.coroutine.close())
+    )
     started: Final = asyncio.Event()
     now: Final = datetime.datetime.now()
 
@@ -576,6 +578,36 @@ async def test_a_proxy_stream_abandoned_mid_cancel_bills_after_the_disconnect_cl
     await asyncio.sleep(0)
 
     assert events == ["disconnect recorded", "billed"]
+
+
+@pytest.mark.asyncio
+async def test_a_failure_does_not_wait_for_a_stream_success_log_the_logging_worker_discards_at_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils import logging_worker
+    from litellm.proxy.pass_through_endpoints.streaming_handler import PassThroughStreamingHandler
+
+    logger: Final = _messages_logger()
+    logger.update_environment_variables(
+        litellm_params={"metadata": {}, "proxy_server_request": {"url": "/v1/messages"}}, optional_params={}
+    )
+    billed: Final[list[str]] = []
+
+    async def billing() -> None:
+        billed.append("billed")
+
+    worker: Final = logging_worker.LoggingWorker()
+    monkeypatch.setattr(PassThroughStreamingHandler, "_route_streaming_logging_to_handler", lambda **_: billing())
+    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
+    now: Final = datetime.datetime.now()
+
+    legacy.stream_success(logger, "/v1/messages", "anthropic", {}, [b"event: ping\n\n"], now, now, None, False)
+    in_flight_before_shutdown: Final = logger.stream_success_log_in_flight
+    await worker.stop(discard_pending=True)
+    await asyncio.wait_for(logger.stream_success_logged(), timeout=2)
+
+    assert in_flight_before_shutdown
+    assert billed == []
 
 
 @pytest.mark.asyncio

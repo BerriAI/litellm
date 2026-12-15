@@ -371,6 +371,7 @@ if TYPE_CHECKING:
     from litellm.integrations.otel.logger import OpenTelemetryV2
     from litellm.integrations.otel.model.config import ExporterSpec, OpenTelemetryV2Config
     from litellm.integrations.shadow_eval_logger import GuardrailRequestSnapshot
+    from litellm.litellm_core_utils.logging_worker import LoggingWorker
     from litellm.llms.anthropic.chat.transformation import AnthropicConfig
     from litellm.llms.base_llm.passthrough.transformation import PassthroughStreamCollector
     from litellm.proxy.hooks.autorouter_baseline_cache import BaselineCacheContext, CapturedBaselineObservation
@@ -877,15 +878,33 @@ async def _settle_when_logged(success_log: Coroutine[object, None, None], logged
         logged.set_result(None)
 
 
+@dataclass(frozen=True, slots=True)
+class TrackedStreamSuccessLog:
+    coroutine: Coroutine[object, object, None]
+    success_log: Coroutine[object, None, None]
+    logged: "asyncio.Future[object]"
+
+    def on_discard(self) -> None:
+        self.success_log.close()
+        self.logged.set_result(None)
+
+
 def tracked_stream_success_log(
     logging_obj: "Logging", success_log: Coroutine[object, None, None]
-) -> Coroutine[object, object, None]:
+) -> TrackedStreamSuccessLog:
     logged: Final[asyncio.Future[object]] = asyncio.get_running_loop().create_future()
     logging_obj.track_stream_success_log(logged)
     settled: Final = _settle_when_logged(success_log, logged)
     if isinstance(success_log, CoroutineType):
         settled.__qualname__ = success_log.__qualname__
-    return settled
+    return TrackedStreamSuccessLog(coroutine=settled, success_log=success_log, logged=logged)
+
+
+def enqueue_tracked_stream_success_log(
+    worker: "LoggingWorker", logging_obj: "Logging", success_log: Coroutine[object, None, None]
+) -> None:
+    tracked: Final = tracked_stream_success_log(logging_obj, success_log)
+    worker.ensure_initialized_and_enqueue(async_coroutine=tracked.coroutine, on_discard=tracked.on_discard)
 
 
 @dataclass(frozen=True, slots=True)

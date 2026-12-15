@@ -81,6 +81,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     StandardLoggingPayloadSetup,
     _extract_response_obj_and_hidden_params,
     _get_status_fields,
+    enqueue_tracked_stream_success_log,
     get_standard_logging_object_payload,
     set_callbacks,
     tracked_stream_success_log,
@@ -19855,7 +19856,7 @@ async def test_a_failure_waits_for_a_success_log_that_is_tracked_before_its_runn
     waiting: Final = asyncio.ensure_future(logging_obj.stream_success_logged())
     await asyncio.sleep(0.05)
     waited_before_the_runner_started_it: Final = not waiting.done()
-    running: Final = asyncio.ensure_future(tracked)
+    running: Final = asyncio.ensure_future(tracked.coroutine)
     released.set()
     await asyncio.wait_for(waiting, timeout=2)
     logged_when_the_wait_ended: Final = tuple(logged)
@@ -19878,9 +19879,7 @@ async def test_a_failure_waits_for_a_success_log_that_a_tracked_stream_task_hand
         logged.append("success")
 
     async def stream_task() -> None:
-        worker.ensure_initialized_and_enqueue(
-            async_coroutine=tracked_stream_success_log(logging_obj, handed_off_success_log())
-        )
+        enqueue_tracked_stream_success_log(worker, logging_obj, handed_off_success_log())
 
     logging_obj.track_stream_success_log(asyncio.ensure_future(stream_task()))
     waiting: Final = asyncio.ensure_future(logging_obj.stream_success_logged())
@@ -19893,6 +19892,25 @@ async def test_a_failure_waits_for_a_success_log_that_a_tracked_stream_task_hand
 
     assert waited_past_the_hand_off
     assert logged_when_the_wait_ended == ("success",)
+
+
+async def test_a_failure_does_not_wait_for_a_tracked_success_log_the_logging_worker_discards_before_it_starts(
+    logging_obj: LitellmLogging,
+) -> None:
+    worker: Final = LoggingWorker()
+    logged: Final[list[str]] = []
+
+    async def success_log() -> None:
+        logged.append("success")
+
+    discarded_log: Final = success_log()
+    enqueue_tracked_stream_success_log(worker, logging_obj, discarded_log)
+    await worker.stop(discard_pending=True)
+    await asyncio.wait_for(logging_obj.stream_success_logged(), timeout=2)
+
+    assert logged == []
+    assert inspect.getcoroutinestate(discarded_log) == inspect.CORO_CLOSED
+    assert not logging_obj.stream_success_log_in_flight
 
 
 async def test_a_tracked_success_log_that_times_out_on_the_logging_worker_keeps_its_own_name_in_the_warning(
@@ -19914,7 +19932,7 @@ async def test_a_tracked_success_log_that_times_out_on_the_logging_worker_keeps_
 
     verbose_logger.addHandler(warnings)
     try:
-        worker.ensure_initialized_and_enqueue(async_coroutine=tracked_stream_success_log(logging_obj, slow_success_log()))
+        enqueue_tracked_stream_success_log(worker, logging_obj, slow_success_log())
         await asyncio.wait_for(logging_obj.stream_success_logged(), timeout=2)
         await asyncio.sleep(0.05)
         await worker.stop()
