@@ -92,6 +92,17 @@ def test_excessive_state_is_rejected() -> None:
     assert open_state("x" * 65537, purpose="pagination", now=100) == Error(StateTokenError.TOO_LARGE)
 
 
+def test_compact_listing_round_trip_obeys_expiry_and_size_limits() -> None:
+    value: Final = "listing-page-" * 4200
+    sealed: Final = seal_state(value, purpose="pagination", expires_at=200, now=100, compact_listing=True)
+    assert isinstance(sealed, Ok)
+    assert len(sealed.ok) <= 65536
+    assert open_state(sealed.ok, purpose="pagination", now=199) == Ok(value)
+    assert open_state(sealed.ok, purpose="pagination", now=200) == Error(StateTokenError.EXPIRED)
+    oversized: Final = seal_state(value * 2, purpose="pagination", expires_at=200, now=100, compact_listing=True)
+    assert oversized == Error(StateTokenError.TOO_LARGE)
+
+
 def test_empty_purpose_cannot_mint_state() -> None:
     assert seal_state("private", purpose="", expires_at=200, now=100) == Error(StateTokenError.INVALID)
 
