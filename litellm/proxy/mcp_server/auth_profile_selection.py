@@ -93,6 +93,10 @@ class RejectedToken:
     profile_id: str
     is_outage: bool = False
 
+    @classmethod
+    def from_tag(cls, server_id: str, profile_id: str, tag: str) -> "RejectedToken":
+        return cls(server_id, profile_id, is_outage=tag == "upstream_unavailable")
+
 
 ProfileRefusal: TypeAlias = (
     MissingProfile | IncompleteProfile | UnreadableProfiles | UnsupportedProfileHost | AmbiguousProfile
@@ -267,6 +271,13 @@ class ProfileUnavailable(HTTPException):
         super().__init__(status_code=unusable_profile_status(unusable), detail=unusable_profile_detail(unusable))
 
 
+class ProfileTokenError(HTTPException):
+    """A token request failed while opening a client, after any catalog preflight."""
+
+    def __init__(self, failure: RejectedToken) -> None:
+        super().__init__(status_code=unusable_profile_status(failure), detail=unusable_profile_detail(failure))
+
+
 def raise_unusable_profile(unusable: UnusableProfile) -> NoReturn:
     verbose_proxy_logger.warning("MCP auth profile unavailable: %s", single_log_line(unusable_profile_detail(unusable)))
     raise ProfileUnavailable(unusable)
@@ -340,9 +351,7 @@ async def verify_profile_token(server: MCPServer, caller: UserAPIKeyAuth | None)
         return server
     token_failure: Final = await _token_failure(server, caller)
     if token_failure is not None:
-        raise_unusable_profile(
-            RejectedToken(server.server_id, server.auth_profile_id, is_outage=token_failure == "upstream_unavailable")
-        )
+        raise_unusable_profile(RejectedToken.from_tag(server.server_id, server.auth_profile_id, token_failure))
     return server
 
 
@@ -373,7 +382,7 @@ async def _resolve_with_grants(
     token_failure: Final = await _token_failure(effective, caller)
     if token_failure is None:
         return effective
-    return RejectedToken(server.server_id, selection.id, is_outage=token_failure == "upstream_unavailable")
+    return RejectedToken.from_tag(server.server_id, selection.id, token_failure)
 
 
 async def _token_failure(server: MCPServer, caller: UserAPIKeyAuth | None) -> str | None:
