@@ -8,6 +8,7 @@ from datetime import datetime
 from itertools import chain
 from types import SimpleNamespace
 from typing import Final
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -129,6 +130,7 @@ async def _complete(
     backend: Callable[[httpx.Request], httpx.Response],
     is_async: bool,
     stream: bool,
+    call_id: str | None = None,
 ) -> str:
     kwargs: Final = {
         "model": MODEL,
@@ -137,6 +139,8 @@ async def _complete(
         "stream": stream,
         "api_key": "unit-test-key",
     }
+    if call_id is not None:
+        kwargs["litellm_call_id"] = call_id
     response: Final = (
         await litellm.acompletion(**kwargs, client=AsyncHTTPHandler(transport=httpx.MockTransport(backend)))
         if is_async
@@ -507,18 +511,20 @@ async def test_signature_after_the_cached_prefix_is_resent_with_the_cache_kept(i
 
 
 class _RecoveredErrorCallback(CustomLogger):
-    def __init__(self) -> None:
+    def __init__(self, call_id: str | None = None) -> None:
         super().__init__()
+        self.call_id = call_id
         self.events: list[dict[str, object]] = []
         self._received = threading.Event()
 
     def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        if self.call_id is not None and kwargs.get("litellm_call_id") != self.call_id:
+            return
         self.events.append(dict(kwargs))
         self._received.set()
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
-        self.events.append(dict(kwargs))
-        self._received.set()
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
 
     async def wait_for_event(self) -> dict[str, object]:
         await asyncio.sleep(0)
@@ -549,7 +555,8 @@ async def test_thought_signature_retry_reports_recovered_error_preserves_pre_cal
     is_async: bool,
     stream: bool,
 ) -> None:
-    recorder: Final = _RecoveredErrorCallback()
+    call_id: Final = str(uuid4())
+    recorder: Final = _RecoveredErrorCallback(call_id)
     monkeypatch.setattr(litellm, "callbacks", [recorder])
     sent: Final[list[dict[str, object]]] = []
     with caplog.at_level(logging.WARNING, logger="LiteLLM"):
@@ -558,6 +565,7 @@ async def test_thought_signature_retry_reports_recovered_error_preserves_pre_cal
             _replay((_rejected(AI_STUDIO_REJECTION), _answer(stream)), sent),
             is_async,
             stream,
+            call_id=call_id,
         )
 
     assert answer == "Berlin is 12C."
