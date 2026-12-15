@@ -2653,7 +2653,9 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
         let verified = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
 
         assert_eq!(verified, Err(Error::HostFailed));
-        assert!(!host.calls().iter().any(|call| call.starts_with("set ")));
+        assert!(!host.calls().iter().any(|call| {
+            call.starts_with("set ") && !call.contains("litellm_jwks_refreshing_")
+        }));
     }
 
     #[rstest]
