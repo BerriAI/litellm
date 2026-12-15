@@ -305,7 +305,26 @@ async def test_aresponses_drops_the_clock_tool_with_persistent_reasoning_a_model
     assert request_body.get("reasoning") == expected_reasoning
 
 
+@pytest.mark.asyncio
+async def test_aresponses_forwards_persistent_reasoning_to_a_backend_that_ignores_unknown_reasoning_fields(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("XAI_API_KEY", "fake-api-key")
+    monkeypatch.delenv("XAI_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.x.ai/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_xai", "grok-4.7-latest"))
+    )
+
+    await litellm.aresponses(model="xai/grok-4.7-latest", input="hi", reasoning=_PERSISTENT_REASONING)
+
+    assert json.loads(upstream.calls[0].request.read())["reasoning"] == _PERSISTENT_REASONING
+
+
 _LOOKUP_TOOL: Final = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+_WEB_SEARCH_TOOL: Final = {"type": "web_search"}
+_DOCS_MCP_TOOL: Final = {"type": "mcp", "server_label": "docs", "server_url": "https://mcp.example.com/sse"}
 
 
 @pytest.mark.asyncio
@@ -318,10 +337,29 @@ _LOOKUP_TOOL: Final = {"type": "function", "name": "lookup", "parameters": {"typ
             [_LOOKUP_TOOL, {"type": "clock"}],
             {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "lookup"}]},
         ),
+        (
+            {"reasoning_effort": _PERSISTENT_REASONING},
+            {"tools": [_LOOKUP_TOOL, _WEB_SEARCH_TOOL, _DOCS_MCP_TOOL], "tool_choice": "required"},
+            [_LOOKUP_TOOL, _WEB_SEARCH_TOOL, _DOCS_MCP_TOOL, {"type": "clock"}],
+            {
+                "type": "allowed_tools",
+                "mode": "required",
+                "tools": [
+                    {"type": "function", "name": "lookup"},
+                    {"type": "web_search"},
+                    {"type": "mcp", "server_label": "docs"},
+                ],
+            },
+        ),
         ({"reasoning_effort": _PERSISTENT_REASONING}, {}, [{"type": "clock"}], None),
         ({}, {"reasoning": _PERSISTENT_REASONING, "tools": [_LOOKUP_TOOL]}, [_LOOKUP_TOOL], None),
     ],
-    ids=["deployment-with-tool-choice", "deployment-without-tools", "client-reasoning-as-sent"],
+    ids=[
+        "deployment-with-tool-choice",
+        "deployment-with-hosted-tools",
+        "deployment-without-tools",
+        "client-reasoning-as-sent",
+    ],
 )
 async def test_aresponses_adds_the_clock_only_for_persistent_reasoning_litellm_translated(
     monkeypatch: pytest.MonkeyPatch,

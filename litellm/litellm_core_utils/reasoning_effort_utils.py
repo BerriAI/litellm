@@ -171,9 +171,17 @@ def _sent_reasoning(request: Mapping[str, object]) -> object:
 
 def _allowed_tool(tool: object) -> Mapping[str, object] | None:
     fields: Final = as_str_mapping(tool) or {}
-    kind: Final = fields.get("type")
-    name: Final = fields.get("name")
-    return {"type": kind, "name": name} if kind in ("function", "custom") and isinstance(name, str) else None
+    match fields.get("type"), fields.get("name"), fields.get("server_label"):
+        case ("function" | "custom") as kind, str() as name, _:
+            return {"type": kind, "name": name}
+        case "mcp", _, str() as server_label:
+            return {"type": "mcp", "server_label": server_label}
+        case (("function" | "custom" | "mcp"), _, _):
+            return None
+        case str() as kind, _, _:
+            return {"type": kind}
+        case _:
+            return None
 
 
 def _tool_choice_without_clock(tool_choice: object, tools: Sequence[object]) -> object:

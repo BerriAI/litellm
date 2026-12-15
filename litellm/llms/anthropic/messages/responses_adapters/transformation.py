@@ -31,6 +31,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
 from litellm.litellm_core_utils.reasoning_effort_utils import (
     ANTHROPIC_DEFAULT_EFFORT,
     is_hosted_clock_tool,
+    persistent_reasoning_item,
     persistent_reasoning_items,
     reasoning_effort_from_thinking,
     requested_reasoning_effort_or,
@@ -362,12 +363,24 @@ def _output_item_mapping(item: object) -> Mapping[str, object]:
     return as_str_mapping(item) or MappingProxyType({})
 
 
-def _persistent_reasoning_items_before(
+def _persistent_run_before(
     output_items: Sequence[Mapping[str, object]], position: int
 ) -> tuple[Mapping[str, object], ...]:
-    earlier_reasoning: Final = (index for index in range(position) if output_items[index].get("type") == "reasoning")
-    start: Final = max(earlier_reasoning, default=-1) + 1
+    breaks: Final = (index for index in range(position) if persistent_reasoning_item(output_items[index]) is None)
+    start: Final = max(breaks, default=-1) + 1
     return persistent_reasoning_items(output_items[start:position])
+
+
+def _persistent_run_without_reasoning(
+    output_items: Sequence[Mapping[str, object]], position: int
+) -> tuple[Mapping[str, object], ...]:
+    following: Final = output_items[position + 1 : position + 2]
+    run_goes_on: Final = any(
+        item.get("type") == "reasoning" or persistent_reasoning_item(item) is not None for item in following
+    )
+    if run_goes_on or persistent_reasoning_item(output_items[position]) is None:
+        return ()
+    return _persistent_run_before(output_items, position + 1)
 
 
 def _tool_input(arguments: object) -> object:
@@ -679,14 +692,27 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         text: Final = REASONING_SUMMARY_PART_SEPARATOR.join(
             part_text for part in summary if (part_text := cls._summary_part_text(part))
         )
-        if not isinstance(encrypted_content, str) or not encrypted_content:
-            if not text:
-                return None
-            return AnthropicResponseContentBlockThinking(type="thinking", thinking=text, signature="").model_dump()
-        signature: Final = encrypted_reasoning_signature(encrypted_content, carried)
-        if not text:
-            return AnthropicResponseContentBlockRedactedThinking(type="redacted_thinking", data=signature).model_dump()
-        return AnthropicResponseContentBlockThinking(type="thinking", thinking=text, signature=signature).model_dump()
+        signature: Final = cls.reasoning_signature(encrypted_content, carried)
+        if text:
+            return AnthropicResponseContentBlockThinking(
+                type="thinking", thinking=text, signature=signature
+            ).model_dump()
+        if not signature:
+            return None
+        return AnthropicResponseContentBlockRedactedThinking(type="redacted_thinking", data=signature).model_dump()
+
+    @staticmethod
+    def reasoning_signature(encrypted_content: object, carried: Sequence[Mapping[str, object]]) -> str:
+        encrypted: Final = encrypted_content if isinstance(encrypted_content, str) else ""
+        return encrypted_reasoning_signature(encrypted, carried) if encrypted or carried else ""
+
+    @staticmethod
+    def persistent_reasoning_carrier_block(
+        carried: Sequence[Mapping[str, object]],
+    ) -> dict[str, object]:  # mutable-ok: API message payload
+        return AnthropicResponseContentBlockRedactedThinking(
+            type="redacted_thinking", data=encrypted_reasoning_signature("", carried)
+        ).model_dump()
 
     @staticmethod
     def _assistant_block_group_key(indexed_block: tuple[int, Mapping[str, object]]) -> str:
@@ -1390,10 +1416,12 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
                 reasoning_block = self.thinking_block_from_reasoning_item(
                     iter_items(item.get("summary") or item.get("content") or ()),
                     item.get("encrypted_content"),
-                    _persistent_reasoning_items_before(output_items, position),
+                    _persistent_run_before(output_items, position),
                 )
                 if reasoning_block is not None:
                     content.append(reasoning_block)
+            elif carried := _persistent_run_without_reasoning(output_items, position):
+                content.append(self.persistent_reasoning_carrier_block(carried))
             elif item_type == "function_call":
                 content.append(
                     AnthropicResponseContentBlockToolUse.model_validate(

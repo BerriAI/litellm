@@ -1632,7 +1632,8 @@ def _declared_values(values: Sequence[str] | None) -> frozenset[str | None] | No
     return None if values is None else frozenset(values)
 
 
-_REFUSABLE_REASONING_FIELDS: Final = frozenset({"mode", "context", "experimental"})
+_REFUSABLE_REASONING_FIELDS: Final = frozenset({"mode", "context"})
+_REFUSABLE_WITH_PERSISTENT_REASONING: Final = _REFUSABLE_REASONING_FIELDS | {"experimental"}
 
 
 def _openai_reasoning_field_values(model: str) -> ReasoningFieldValues:
@@ -1799,19 +1800,26 @@ def _judge_reasoning(
     custom_llm_provider: str,
     responses_config: BaseResponsesAPIConfig | None,
     deployment_model_info: Mapping[str, object] | None,
+    collapses_to_effort: bool,
 ) -> _ReasoningVerdict:
     values_by_field: Final = _with_declared_reasoning_values(
         defaults, model, custom_llm_provider, deployment_model_info
     )
     accepted: Final = sent if values_by_field is None else _accepted_reasoning(sent, values_by_field)
+    ignores_unsupported: Final = (
+        responses_config is not None and responses_config.ignores_unsupported_reasoning_fields()
+    )
+    refusable: Final = (
+        _REFUSABLE_REASONING_FIELDS
+        if ignores_unsupported and not collapses_to_effort
+        else _REFUSABLE_WITH_PERSISTENT_REASONING
+    )
     return _ReasoningVerdict(
         accepted=accepted,
         refused=tuple(
-            key
-            for key, value in sent.items()
-            if key in _REFUSABLE_REASONING_FIELDS and key not in accepted and value is not None
+            key for key, value in sent.items() if key in refusable and key not in accepted and value is not None
         ),
-        backend_stays_silent=responses_config is not None and responses_config.ignores_unsupported_reasoning_fields(),
+        backend_stays_silent=collapses_to_effort or ignores_unsupported,
     )
 
 
@@ -1850,6 +1858,7 @@ def native_reasoning(
         custom_llm_provider=custom_llm_provider,
         responses_config=responses_config,
         deployment_model_info=deployment_model_info,
+        collapses_to_effort=False,
     )
     if not verdict.refused:
         return requested
@@ -1899,9 +1908,9 @@ def bridge_reasoning(
         custom_llm_provider=custom_llm_provider,
         responses_config=responses_config,
         deployment_model_info=deployment_model_info,
+        collapses_to_effort=collapses_to_effort,
     )
-    backend_stays_silent: Final = collapses_to_effort or verdict.backend_stays_silent
-    if verdict.refused and not drop_params and backend_stays_silent:
+    if verdict.refused and not drop_params and verdict.backend_stays_silent:
         return RefusedReasoningFields(verdict.refused)
     return (verdict.accepted if drop_params else sent) or None
 

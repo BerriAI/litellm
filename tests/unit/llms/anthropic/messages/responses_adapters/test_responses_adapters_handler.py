@@ -41,6 +41,7 @@ from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LEN
 from litellm.router import Router
 from litellm.utils import is_generalized_model_info
 from litellm.litellm_core_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
+from litellm.litellm_core_utils.reasoning_effort_utils import PERSISTENT_REASONING_ITEM_TYPES
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS, converted_stream_requested
 from litellm.types.llms.anthropic import AnthropicOutputConfig
 
@@ -2539,18 +2540,31 @@ OPENAI_DEADLINE: Final = {
     "reason": "activated",
 }
 OPENAI_REMINDER: Final = {"type": "current_time_reminder", "id": "ctr_openai", "current_time": "2026-12-15T00:00:00Z"}
-PERSISTENT_ANSWER: Final = (
-    OPENAI_DEADLINE,
-    OPENAI_REMINDER,
-    {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc-1"},
-    {
-        "type": "message",
-        "id": "msg_1",
-        "status": "completed",
-        "role": "assistant",
-        "content": [{"type": "output_text", "text": "hi", "annotations": []}],
-    },
-)
+OPENAI_REASONING: Final = {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc-1"}
+REPLAYED_REASONING: Final = {"type": "reasoning", "summary": [], "encrypted_content": "enc-1"}
+OPENAI_CLOCK_CALL: Final = {"type": "clock_call", "id": "cc_openai", "call_id": "call_clock"}
+OPENAI_CLOCK_OUTPUT: Final = {
+    "type": "clock_call_output",
+    "id": "cco_openai",
+    "call_id": "call_clock",
+    "output": "2026-12-15T00:00:05Z",
+}
+OPENAI_TEXT: Final = {
+    "type": "message",
+    "id": "msg_1",
+    "status": "completed",
+    "role": "assistant",
+    "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+}
+OPENAI_LOOKUP_CALL: Final = {
+    "type": "function_call",
+    "id": "fc_1",
+    "call_id": "call_lookup",
+    "name": "lookup",
+    "arguments": "{}",
+    "status": "completed",
+}
+PERSISTENT_ANSWER: Final = (OPENAI_DEADLINE, OPENAI_REMINDER, OPENAI_REASONING, OPENAI_TEXT)
 
 
 def _persistent_response(output: tuple[Mapping[str, object], ...]) -> dict[str, object]:
@@ -2605,8 +2619,24 @@ def _streamed_content(chunks: Iterator[bytes]) -> list[dict[str, object]]:
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+@pytest.mark.parametrize(
+    ("answer", "replayed"),
+    [
+        (PERSISTENT_ANSWER, [OPENAI_DEADLINE, OPENAI_REMINDER, REPLAYED_REASONING]),
+        (
+            (OPENAI_DEADLINE, OPENAI_REMINDER, OPENAI_REASONING, OPENAI_CLOCK_CALL, OPENAI_CLOCK_OUTPUT, OPENAI_TEXT),
+            [OPENAI_DEADLINE, OPENAI_REMINDER, REPLAYED_REASONING, OPENAI_CLOCK_CALL, OPENAI_CLOCK_OUTPUT],
+        ),
+        ((OPENAI_DEADLINE, OPENAI_REMINDER, OPENAI_LOOKUP_CALL), [OPENAI_DEADLINE, OPENAI_REMINDER]),
+    ],
+    ids=["timing-before-reasoning", "clock-after-reasoning", "tool-call-without-reasoning"],
+)
 def test_messages_replays_the_deadline_openai_sent_instead_of_minting_a_new_one(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    answer: tuple[Mapping[str, object], ...],
+    replayed: list[Mapping[str, object]],
 ) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "sk-persistent-test")
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
@@ -2616,9 +2646,9 @@ def test_messages_replays_the_deadline_openai_sent_instead_of_minting_a_new_one(
     _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
     litellm.in_memory_llm_clients_cache.flush_cache()
     first_reply: Final = (
-        httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=_persistent_sse(PERSISTENT_ANSWER))
+        httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=_persistent_sse(answer))
         if stream
-        else httpx.Response(200, json=_persistent_response(PERSISTENT_ANSWER))
+        else httpx.Response(200, json=_persistent_response(answer))
     )
     upstream: Final = respx_mock.post("https://api.openai.com/v1/responses")
     upstream.side_effect = [first_reply, httpx.Response(200, json=TEXT_RESPONSE)]
@@ -2639,9 +2669,10 @@ def test_messages_replays_the_deadline_openai_sent_instead_of_minting_a_new_one(
     request(messages=[first_user, {"role": "assistant", "content": content}, {"role": "user", "content": "again"}])
 
     items: Final = cast(list[dict[str, object]], json.loads(upstream.calls[1].request.content)["input"])
-    timing: Final = [item for item in items if item.get("type") in ("reasoning_deadline", "current_time_reminder")]
-    assert items[1:4] == [OPENAI_DEADLINE, OPENAI_REMINDER, {"type": "reasoning", "summary": [], "encrypted_content": "enc-1"}]
-    assert timing == [OPENAI_DEADLINE, OPENAI_REMINDER]
+    assert items[1 : 1 + len(replayed)] == replayed
+    assert [item for item in items if item.get("type") in PERSISTENT_REASONING_ITEM_TYPES] == [
+        item for item in replayed if item["type"] in PERSISTENT_REASONING_ITEM_TYPES
+    ]
 
 
 @pytest.mark.asyncio
