@@ -1,0 +1,137 @@
+# How a deployment says what its calls cost. One that names another model's prices with `base_model`,
+# in `litellm_params` or `model_info`, is priced by the Rust route as Python prices it: from that
+# model's row under the deployment's provider, else from its own row under another provider the Rust
+# route prices. A `base_model` the Rust route finds no such row for goes to Python for every caller,
+# which prices the call its own way and writes its spend log row. A deployment with prices of its own
+# goes to Python, since the Rust app builds no cost map row under its id, and so does a group that
+# falls back to one.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+    - model_name: claude-priced-as-another-model
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+      model_info:
+        base_model: claude-sonnet-5-5
+    - model_name: claude-priced-as-another-model-in-params
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+        base_model: claude-sonnet-5-5
+    - model_name: claude-priced-as-an-unlisted-model
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+      model_info:
+        base_model: claude-unlisted-9
+    - model_name: bedrock-claude-priced-as-anthropics-model
+      litellm_params:
+        model: bedrock/us.anthropic.claude-sonnet-5-5
+        aws_region_name: us-west-2
+      model_info:
+        base_model: claude-opus-5-5
+    - model_name: claude-priced-as-vertex-ais-model
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+      model_info:
+        base_model: vertex_ai/claude-opus-5-5
+    - model_name: claude-priced-as-a-gemini-model
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+      model_info:
+        base_model: gemini/gemini-3.1-pro-preview
+    - model_name: claude-priced-in-params
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+        input_cost_per_token: 0.000001
+        output_cost_per_token: 0.000005
+    - model_name: claude-priced-in-model-info
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+      model_info:
+        input_cost_per_token: 0.000001
+    - model_name: claude-backed
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  router_settings:
+    fallbacks:
+      - claude-backed: [claude-priced-in-params]
+  general_settings:
+    master_key: gateway-key
+    disable_budget_reservation: true
+
+database: true
+
+keys:
+  sk-budget: {max_budget: 10.0}
+
+requests:
+  - name: priced from the cost map
+    headers: {authorization: Bearer sk-budget}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: another model's prices by model_info.base_model
+    headers: {authorization: Bearer sk-budget}
+    body: {model: claude-priced-as-another-model, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: another model's prices by litellm_params.base_model
+    headers: {authorization: Bearer sk-budget}
+    body: {model: claude-priced-as-another-model-in-params, max_tokens: 16, messages: []}
+    expect: rust
+
+
+  - name: a base_model only Anthropic's own row prices, on Bedrock
+    headers: {authorization: Bearer sk-budget}
+    body: {model: bedrock-claude-priced-as-anthropics-model, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a base_model only Vertex AI's own row prices, on Anthropic
+    headers: {authorization: Bearer sk-budget}
+    body: {model: claude-priced-as-vertex-ais-model, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a base_model no cost map row names, for a caller with no budget
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-priced-as-an-unlisted-model, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: unpriced model_list.litellm_params.model anthropic/claude-haiku-5-5
+
+  - name: a base_model only Gemini's row prices, for a caller with no budget
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-priced-as-a-gemini-model, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: unpriced model_list.litellm_params.model anthropic/claude-haiku-5-5
+
+  - name: its own token prices in litellm_params
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-priced-in-params, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: model_list.litellm_params.input_cost_per_token
+
+  - name: its own token price in model_info
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-priced-in-model-info, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: model_list.model_info.input_cost_per_token
+
+  - name: a group that falls back to one with its own prices
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-backed, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: 'router_settings fallback to claude-priced-in-params: model_list.litellm_params.input_cost_per_token'

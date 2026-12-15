@@ -7,8 +7,9 @@
 //! | [`Truthy`] | `bool(value)` |
 //! | [`StrBool`] | a bool as is, or `str_to_bool(text) is True` for text |
 //! | [`Lenient`] | the value when it has the expected shape, otherwise ignored |
-//! | [`LaxBoolOr`] | `TypeAdapter(bool).validate_python(value)`, or the fallback where pydantic raises |
+//! | [`ValidatedBoolOr`] | `TypeAdapter(bool).validate_python(value)`, or the fallback where pydantic raises |
 //! | [`LaxBool`] | `core_helpers.lax_bool(value)` |
+//! | [`LaxInt`] | an integer as is, `int(text)` for text, unset for `None` and where `int` raises |
 //! | [`UintOrUnset`] | `get_env_int_or_none(name)`, unset for a negative value too |
 //! | [`LimitOrUnset`] | `get_env_int_or_none(name)` for a limit `<= 0` turns off, a negative value as 0 |
 //! | [`FloatOrUnset`] | `get_env_float_or_none(name)` |
@@ -28,7 +29,7 @@ use crate::{
     Value, flags,
     flags::str_to_bool,
     number::{float, int},
-    pydantic::lax_bool,
+    pydantic::validate_bool,
 };
 
 /// `value is True`: only a boolean `true` is true. `"true"`, `1` and anything else are false.
@@ -48,13 +49,13 @@ impl<'de> DeserializeAs<'de, bool> for IsTrue {
 }
 
 /// Pydantic's lax `bool`, with `FALLBACK` for a value pydantic refuses, `null` included.
-pub struct LaxBoolOr<const FALLBACK: bool>;
+pub struct ValidatedBoolOr<const FALLBACK: bool>;
 
-impl<'de, const FALLBACK: bool> DeserializeAs<'de, bool> for LaxBoolOr<FALLBACK> {
+impl<'de, const FALLBACK: bool> DeserializeAs<'de, bool> for ValidatedBoolOr<FALLBACK> {
     fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
         Ok(Value::deserialize(deserializer)
             .ok()
-            .and_then(|value| lax_bool(&value))
+            .and_then(|value| validate_bool(&value))
             .unwrap_or(FALLBACK))
     }
 }
@@ -67,6 +68,29 @@ impl<'de> DeserializeAs<'de, Option<bool>> for LaxBool {
         Ok(Value::deserialize(deserializer)
             .ok()
             .and_then(|value| flags::lax_bool(&value)))
+    }
+}
+
+/// An integer as written, or text as `int(text)` reads it, and `None` for `null`, for text `int`
+/// refuses, and for an integer past `i64`. Any other value is an error, so the item holding it is
+/// refused rather than read without it.
+pub struct LaxInt;
+
+impl<'de> DeserializeAs<'de, Option<i64>> for LaxInt {
+    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Int(i64),
+            Text(String),
+            Null(()),
+        }
+
+        Ok(match Raw::deserialize(deserializer)? {
+            Raw::Int(value) => Some(value),
+            Raw::Text(text) => int(&text).and_then(|value| i64::try_from(&value).ok()),
+            Raw::Null(()) => None,
+        })
     }
 }
 
