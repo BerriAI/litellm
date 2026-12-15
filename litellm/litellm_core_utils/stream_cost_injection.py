@@ -140,6 +140,16 @@ def openai_stream_usage(usage: Mapping[str, object]) -> Usage:
     )
 
 
+def interactions_stream_usage(usage: Mapping[str, object]) -> Usage:
+    prompt_tokens: Final = _token_count(usage.get("total_input_tokens"))
+    completion_tokens: Final = _token_count(usage.get("total_output_tokens"))
+    return Usage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=_token_count(usage.get("total_tokens")) or (prompt_tokens + completion_tokens),
+    )
+
+
 def stream_usage_for_event(obj: Mapping[str, object], usage: Mapping[str, object]) -> Usage | None:
     # Anthropic reports input_tokens excluding cache tokens, so reuse the non-streaming
     # transformation to total the prompt and keep the 5m/1h cache creation split
@@ -147,6 +157,8 @@ def stream_usage_for_event(obj: Mapping[str, object], usage: Mapping[str, object
         return AnthropicConfig().calculate_usage(usage_object=usage, reasoning_content=None)
     if obj.get("object") == "chat.completion.chunk":
         return openai_stream_usage(usage)
+    if obj.get("event_type") == "interaction.completed":
+        return interactions_stream_usage(usage)
     return None
 
 

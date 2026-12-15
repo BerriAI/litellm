@@ -74,6 +74,46 @@ def _isolate_callbacks():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("include_cost", [True, False])
+async def test_completed_interaction_usage_carries_cost_when_requested(monkeypatch, include_cost):
+    monkeypatch.setattr(litellm, "include_cost_in_streaming_usage", include_cost)
+    logging_obj = LitellmLogging(
+        model="gemini/gemini-2.5-flash",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="ainteraction",
+        start_time=time.time(),
+        litellm_call_id="interactions-cost-test",
+        function_id="interactions-cost-test",
+    )
+    monkeypatch.setattr(logging_obj, "response_cost_calculator", lambda result: 0.002)
+    iterator = InteractionsAPIStreamingIterator(
+        response=httpx.Response(200),
+        model="gemini/gemini-2.5-flash",
+        interactions_api_config=GoogleAIStudioInteractionsConfig(),
+        logging_obj=logging_obj,
+    )
+    monkeypatch.setattr(iterator, "_handle_logging_completed_response", lambda: None)
+    event = {
+        "event_type": "interaction.completed",
+        "interaction": {
+            "id": "interaction-1",
+            "usage": {
+                "total_input_tokens": 6,
+                "total_output_tokens": 5,
+                "total_tokens": 312,
+            },
+        },
+    }
+    result = iterator._process_chunk("data: " + json.dumps(event))
+    usage = result.interaction["usage"]
+    if include_cost:
+        assert usage["cost"] == 0.002
+    else:
+        assert "cost" not in usage
+
+
+@pytest.mark.asyncio
 async def test_custom_logger_only_never_submits_sync_success_handler(monkeypatch):
     recording_executor = RecordingExecutor(thread_pool_executor_module.executor)
     monkeypatch.setattr(thread_pool_executor_module, "executor", recording_executor)

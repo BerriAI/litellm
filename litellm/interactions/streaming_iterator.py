@@ -17,7 +17,13 @@ from pydantic import ConfigDict, TypeAdapter
 from litellm._logging import verbose_logger
 from litellm.constants import STREAM_SSE_DONE_STRING
 from litellm.litellm_core_utils.asyncify import run_async_function
-from litellm.litellm_core_utils.core_helpers import process_response_headers, require_attributes
+from litellm.litellm_core_utils.core_helpers import (
+    process_response_headers,
+    proxy_request_headers,
+    require_attributes,
+    stream_cost_injection_requested,
+)
+from litellm.litellm_core_utils.stream_cost_injection import inject_cost_into_usage_dict
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.thread_pool_executor import executor
@@ -124,6 +130,7 @@ class BaseInteractionsAPIStreamingIterator:
                     or getattr(streaming_response, "event_type", None) == "interaction.completed"
                 ):
                     self.completed_response = streaming_response
+                    self._inject_usage_cost(streaming_response)
                     self._handle_logging_completed_response()
 
                 return streaming_response
@@ -133,6 +140,40 @@ class BaseInteractionsAPIStreamingIterator:
             # If we can't parse the chunk, continue
             verbose_logger.debug("Failed to parse streaming chunk: %s...", stripped_chunk[:200])
             return None
+
+    def _cost_injection_headers(self) -> Mapping[str, object] | None:
+        if self.litellm_metadata:
+            headers: Final = proxy_request_headers(self.litellm_metadata)
+            if headers:
+                return headers
+        call_details: Final = getattr(self.logging_obj, "model_call_details", None)
+        params: Final = call_details.get("litellm_params") if isinstance(call_details, Mapping) else None
+        return proxy_request_headers(params) if isinstance(params, Mapping) else None
+
+    @staticmethod
+    def _usage_dict_for_cost(response: InteractionsAPIStreamingResponse) -> dict[str, object] | None:
+        usage: Final = getattr(response, "usage", None)
+        if isinstance(usage, dict):
+            return usage
+        interaction: Final = getattr(response, "interaction", None)
+        if isinstance(interaction, dict):
+            nested: Final = interaction.get("usage")
+            if isinstance(nested, dict):
+                return nested
+        return None
+
+    def _inject_usage_cost(self, response: InteractionsAPIStreamingResponse) -> None:
+        if not stream_cost_injection_requested(self._cost_injection_headers()):
+            return
+        usage: Final = self._usage_dict_for_cost(response)
+        if usage is None:
+            return
+        priced: Final = inject_cost_into_usage_dict(
+            {"event_type": "interaction.completed", "usage": usage}, self.model or "", self.logging_obj
+        )
+        priced_usage: Final = priced.get("usage") if isinstance(priced, Mapping) else None
+        if isinstance(priced_usage, Mapping) and "cost" in priced_usage:
+            usage["cost"] = priced_usage["cost"]
 
     def _handle_logging_completed_response(self):
         """Base implementation - should be overridden by subclasses."""
