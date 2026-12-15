@@ -464,22 +464,41 @@ async def test_aresponses_sends_a_declared_level_the_model_map_disables(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "deployment, base_model, reasoning, sampling_reaching_azure",
+    "deployment, base_model, reasoning, fields_reaching_azure",
     [
-        ("responses-deployment", "azure/gpt-5.6-terra", {"effort": "low"}, {}),
-        ("responses-deployment", "azure/gpt-5.6-terra", {"effort": "none"}, {"temperature": 0.5, "top_p": 0.9}),
-        ("responses-deployment", "gpt-5.6-terra", {"effort": "low"}, {}),
-        ("gpt-5.6-terra", "custom-pricing-key", {"effort": "low"}, {}),
-        ("gpt-5-traffic-split", "azure/gpt-4.1", None, {"temperature": 0.5, "top_p": 0.9}),
-        ("gpt-5-traffic-split", "azure/o3", None, {}),
+        ("responses-deployment", "azure/gpt-5.6-terra", {"effort": "low"}, {"reasoning": {"effort": "low"}}),
+        (
+            "responses-deployment",
+            "azure/gpt-5.6-terra",
+            {"effort": "none"},
+            {"reasoning": {"effort": "none"}, "temperature": 0.5, "top_p": 0.9},
+        ),
+        ("responses-deployment", "azure/gpt-5.6-terra", {"effort": "minimal"}, {}),
+        ("responses-deployment", "gpt-5.6-terra", {"effort": "low"}, {"reasoning": {"effort": "low"}}),
+        (
+            "responses-deployment",
+            "custom-pricing-key",
+            {"effort": "low"},
+            {"reasoning": {"effort": "low"}, "temperature": 0.5, "top_p": 0.9},
+        ),
+        ("responses-deployment", "azure/o3", None, {"temperature": 0.5, "top_p": 0.9}),
+        (
+            "gpt-5.6-terra",
+            "azure/gpt-5",
+            {"effort": "none"},
+            {"reasoning": {"effort": "none"}, "temperature": 0.5, "top_p": 0.9},
+        ),
+        ("gpt-5-traffic-split", "azure/gpt-4.1", None, {}),
     ],
     ids=[
         "alias-of-gpt-5-reasoning",
         "alias-of-gpt-5-not-reasoning",
+        "alias-of-gpt-5-with-an-effort-it-lacks",
         "alias-with-unprefixed-base-model",
-        "gpt-5-name-with-uncatalogued-base-model",
-        "gpt-5-lookalike-name-over-a-sampling-model",
-        "gpt-5-name-over-o-series-keeps-the-name-rules",
+        "alias-with-uncatalogued-base-model",
+        "alias-of-o-series-keeps-the-name-rules",
+        "gpt-5-name-keeps-its-own-effort-levels",
+        "gpt-5-name-keeps-its-own-sampling-rules",
     ],
 )
 @pytest.mark.parametrize("base_model_from", ["model_info", "base_model"])
@@ -490,7 +509,7 @@ async def test_azure_responses_sampling_check_reads_the_deployment_base_model(
     deployment: str,
     base_model: str,
     reasoning: dict[str, str] | None,
-    sampling_reaching_azure: dict[str, float],
+    fields_reaching_azure: dict[str, object],
     base_model_from: str,
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -510,14 +529,17 @@ async def test_azure_responses_sampling_check_reads_the_deployment_base_model(
         temperature=0.5,
         top_p=0.9,
         **({} if reasoning is None else {"reasoning": reasoning}),
-        **({"model_info": {"base_model": base_model}} if base_model_from == "model_info" else {"base_model": base_model}),
+        **(
+            {"model_info": {"base_model": base_model}}
+            if base_model_from == "model_info"
+            else {"base_model": base_model}
+        ),
     )
 
     assert json.loads(upstream.calls[0].request.read()) == {
         "model": deployment,
         "input": "hi",
-        **({} if reasoning is None else {"reasoning": reasoning}),
-        **sampling_reaching_azure,
+        **fields_reaching_azure,
     }
 
 

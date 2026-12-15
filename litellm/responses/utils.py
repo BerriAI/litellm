@@ -231,13 +231,16 @@ def _provider_mapped_params(
 
 
 def _param_mapping_model(config: BaseResponsesAPIConfig, model: str, base_model: str | None) -> str:
-    """The catalogued base model of a deployment whose name is not its model, else the name itself.
+    """The catalogued base model of a deployment whose name says nothing about its model, else the name itself.
 
-    An o-series base model keeps the name, because Azure picks its o-series config from the deployment name.
+    A GPT-5 name keeps its own rules, and so does an o-series base model, because Azure picks its o-series config
+    from the deployment name.
     """
     from litellm.utils import has_catalog_entry
 
     if not base_model or not config.deployment_names_wrap_openai_models():
+        return model
+    if litellm.AzureOpenAIGPT5Config.is_model_gpt_5_model(model):
         return model
     if litellm.openaiOSeriesConfig.is_model_o_series_model(model=base_model):
         return model
