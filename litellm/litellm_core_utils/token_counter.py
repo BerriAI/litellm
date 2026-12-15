@@ -69,7 +69,7 @@ from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEnc
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding, HuggingFace
 from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models, deployment_pricing_models
-from litellm.litellm_core_utils.url_utils import safe_get
+from litellm.litellm_core_utils.url_utils import is_web_url, safe_get
 from litellm.llms.custom_httpx.http_handler import get_httpx_client, header_value
 from litellm.rust_bridge.tokenizer import get_encoding
 from litellm.types.llms.anthropic import (
@@ -732,7 +732,7 @@ def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None,
     cohere_policy: Final = _COHERE_EMBED_IMAGE_POLICIES.get(family)
     if cohere_policy is not None:
         return _cohere_image_tokens(dimensions, cohere_policy)
-    sized: Final = _SMALLEST_IMAGE if dimensions is None and data.startswith(("https://", "http://")) else dimensions
+    sized: Final = _SMALLEST_IMAGE if dimensions is None and is_web_url(data) else dimensions
     grid: Final = _GRID_IMAGE_TOKEN_COSTS.get(family)
     if grid is not None:
         return _grid_image_tokens(grid, sized, data)

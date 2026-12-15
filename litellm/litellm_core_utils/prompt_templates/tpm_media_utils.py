@@ -6,6 +6,7 @@ from itertools import chain
 from typing import Final, cast  # noqa: TID251  # Existing casts retained unchanged in this pure move
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.url_utils import is_web_url
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,7 +202,7 @@ def _tpm_embedding_file_block(part: Mapping[str, object]) -> _TPMMediaProjection
 def _inline_image_url(value: object) -> str | None:
     if not isinstance(value, str) or not value:
         return None
-    if value.startswith(("https://", "http://")):
+    if is_web_url(value):
         return value
     data_uri: Final = value if value.startswith("data:") else f"data:application/octet-stream;base64,{value}"
     return data_uri if _is_base64_data_uri(data_uri) else None

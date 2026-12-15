@@ -105,6 +105,10 @@ class SSRFError(ValueError):
     """Raised when a URL targets a blocked network."""
 
 
+def is_web_url(value: str) -> bool:
+    return value[:8].lower().startswith(("https://", "http://"))
+
+
 def is_https_url_with_host(url: str) -> bool:
     try:
         parsed_url: Final = urlsplit(url)

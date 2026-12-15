@@ -2320,12 +2320,13 @@ def _jina_deployment(name_part: str) -> dict[str, object]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name_part", ["clip", "omni"])
+@pytest.mark.parametrize("url", [_IMAGE_URL, _IMAGE_URL.replace("https", "HTTPS")], ids=["lowercase", "capitalized"])
 async def test_a_jina_image_url_object_counts_at_least_as_much_as_the_smallest_image_toward_itpm(
-    name_part: str,
+    name_part: str, url: str
 ) -> None:
     deployment: Final = _jina_deployment(name_part)
 
-    assert await _itpm_reserved([{"image": _IMAGE_URL}], deployment) >= await _itpm_reserved(
+    assert await _itpm_reserved([{"image": url}], deployment) >= await _itpm_reserved(
         [_png_data_uri(100, 100)], deployment
     )
 
@@ -2406,9 +2407,13 @@ async def test_a_data_uri_counts_toward_itpm_as_text_in_a_plain_string_and_as_an
     ("url_item", "deployment"),
     [
         ({"content": [{"type": "image_url", "image_url": _IMAGE_URL}]}, _voyage_deployment(20_000)),
+        (
+            {"content": [{"type": "image_url", "image_url": _IMAGE_URL.replace("https", "HTTPS")}]},
+            _voyage_deployment(20_000),
+        ),
         ({"image": _IMAGE_URL}, _jina_omni_deployment(1_000)),
     ],
-    ids=["voyage", "jina_omni"],
+    ids=["voyage", "voyage_capitalized_scheme", "jina_omni"],
 )
 async def test_an_image_given_only_by_url_is_admitted_under_an_itpm_an_ordinary_photo_fits_under(
     url_item: Mapping[str, object], deployment: Mapping[str, object]
