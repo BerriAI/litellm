@@ -1591,6 +1591,96 @@ async def test_logger_opted_out_of_message_logging_leaves_the_next_logger_its_pr
     )
 
 
+class _HookOutputRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.seen: tuple[tuple[object, ...], ...] = ()
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.seen = (
+            *self.seen,
+            (
+                kwargs.get("hook_tag"),
+                response_obj.system_fingerprint,
+                kwargs["messages"][0]["content"],
+                response_obj.choices[0].message.content,
+            ),
+        )
+        self.logged.set()
+
+
+class _TaggingHookOutputRecorder(_HookOutputRecorder):
+    async def async_logging_hook(self, kwargs, result, call_type):
+        return {**kwargs, "hook_tag": "added-by-hook"}, result.model_copy(update={"system_fingerprint": "added-by-hook"})
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_gets_its_own_hook_output_and_the_next_logger_does_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    opted_out_logger: Final = _TaggingHookOutputRecorder(message_logging=False)
+    compliant_logger: Final = _HookOutputRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [opted_out_logger, compliant_logger])
+
+    _ = await litellm.acompletion(
+        model="gpt-5-mini", messages=[{"role": "user", "content": "hi"}], mock_response="hello"
+    )
+    _ = await asyncio.wait_for(
+        asyncio.gather(opted_out_logger.logged.wait(), compliant_logger.logged.wait()), timeout=5
+    )
+
+    assert (opted_out_logger.seen, compliant_logger.seen) == (
+        (("added-by-hook", "added-by-hook", REDACTED_BY_LITELLM, REDACTED_BY_LITELLM),),
+        ((None, None, "hi", "hello"),),
+    )
+
+
+class _StreamEventHookOutputRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__(message_logging=False)
+        self.seen: tuple[object, ...] = ()
+
+    async def async_logging_hook(self, kwargs, result, call_type):
+        return kwargs, {**result, "hook_tag": "added-by-hook"}
+
+    async def async_log_stream_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.seen = (*self.seen, response_obj)
+
+
+@pytest.mark.usefixtures("isolate_litellm_state")
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_gets_its_own_hook_output_on_a_mid_stream_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    recorder: Final = _StreamEventHookOutputRecorder()
+    logging_obj: Final = Logging(
+        model="gpt-5-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="mid-stream",
+        function_id="mid-stream",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5-mini",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": "mid-stream", "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    chunk: Final = ModelResponseStream(choices=[{"index": 0, "delta": {"role": "assistant", "content": "hel"}}])
+
+    await logging_obj.async_success_handler(result=chunk, start_time=datetime.now(), end_time=datetime.now())
+
+    assert recorder.seen == ({"text": REDACTED_BY_LITELLM, "hook_tag": "added-by-hook"},)
+
+
 class _OptedOutShadowEvalRecorder(ShadowEvalLogger):
     message_logging = False
 

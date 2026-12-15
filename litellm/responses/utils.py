@@ -123,8 +123,9 @@ def _reasoning_tokens(usage: Mapping[str, object]) -> int:
     return reasoning or 0
 
 
-def _split_total(total: int, estimated_input: int) -> Mapping[str, int]:
-    input_tokens: Final = min(estimated_input, total)
+def _split_total(total: int, estimated_input: int, estimated_output: int) -> Mapping[str, int]:
+    estimated_total: Final = estimated_input + estimated_output
+    input_tokens: Final = 0 if estimated_total == 0 else round(total * estimated_input / estimated_total)
     return {"input_tokens": input_tokens, "output_tokens": total - input_tokens, "total_tokens": total}
 
 
@@ -132,7 +133,7 @@ def _filled_counts(
     known: _KnownCounts, estimated: Callable[[], ResponseAPIUsage], reasoning_tokens: int
 ) -> Mapping[str, int]:
     if known.input_tokens is None and known.output_tokens is None and known.total_tokens is not None:
-        return _split_total(known.total_tokens, estimated().input_tokens)
+        return _split_total(known.total_tokens, estimated().input_tokens, estimated().output_tokens + reasoning_tokens)
     input_tokens: Final = estimated().input_tokens if known.input_tokens is None else known.input_tokens
     output_tokens: Final = (
         estimated().output_tokens + reasoning_tokens if known.output_tokens is None else known.output_tokens

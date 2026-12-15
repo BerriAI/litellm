@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime as dt_object
 from functools import lru_cache
 from types import MappingProxyType, TracebackType
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, Protocol, TypeVar, cast
 
 from httpx import Response
 from pydantic import AllowInfNan, BaseModel, JsonValue, NonNegativeFloat, TypeAdapter, ValidationError
@@ -120,6 +120,7 @@ from litellm.litellm_core_utils.logging_utils import (
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
+    opted_out_of_message_logging,
     redact_message_input_output_from_custom_logger,
     redact_message_input_output_from_logging,
     redacted_model_call_details_for_custom_logger,
@@ -626,6 +627,21 @@ class BilledRoundsSpend:
 class BilledRoundsDispatch:
     dispatch: Coroutine[object, object, None]
     spend: BilledRoundsSpend
+
+
+@dataclass(frozen=True, slots=True)
+class _OwnLoggingHookOutput:
+    kwargs: Mapping[str, object]
+    result: object
+
+
+class _LoggingHook(Protocol):
+    async def async_logging_hook(
+        self,
+        kwargs: dict[str, object],  # mutable-ok: mirrors the public CustomLogger.async_logging_hook kwargs dict
+        result: object,
+        call_type: str,
+    ) -> tuple[Mapping[str, object], object]: ...
 
 
 def configured_callbacks(configured: object) -> tuple[str | Callable[..., object] | CustomLogger, ...] | None:
@@ -4055,10 +4071,15 @@ class Logging(LiteLLMLoggingBaseClass):
 
         ## LOGGING HOOK ##
 
+        own_hook_outputs: Mapping[int, _OwnLoggingHookOutput] = MappingProxyType({})  # rebind-ok: per opted-out hook
         for callback in callbacks:
             try:
                 if isinstance(callback, CustomGuardrail):
                     result = await self._run_guardrail_logging_hook(callback, result)
+                elif isinstance(callback, CustomLogger) and opted_out_of_message_logging(callback):
+                    own_hook_outputs = MappingProxyType(
+                        {**own_hook_outputs, id(callback): await self._own_logging_hook_output(callback, result)}
+                    )
                 elif isinstance(callback, CustomLogger):
                     result = await self._run_custom_logger_logging_hook(callback, result)
             except Exception:  # noqa: BLE001  # one failing hook must not skip later callbacks (slot release)
@@ -4108,10 +4129,18 @@ class Logging(LiteLLMLoggingBaseClass):
                 if isinstance(callback, CustomLogger):  # custom logger class
                     from litellm.integrations.shadow_eval_logger import ShadowEvalLogger
 
+                    own_hooked = own_hook_outputs.get(id(callback))
                     model_call_details: dict = (
-                        self._model_call_details_with_request_messages()
+                        dict(own_hooked.kwargs)
+                        if own_hooked is not None
+                        else self._model_call_details_with_request_messages()
                         if callback.exempt_from_message_redaction()
                         else self.model_call_details
+                    )
+                    logger_result = (
+                        own_hooked.result
+                        if own_hooked is not None
+                        else redact_message_input_output_from_custom_logger(result, callback)
                     )
                     ##################################
                     # call redaction hook for custom logger
@@ -4129,7 +4158,7 @@ class Logging(LiteLLMLoggingBaseClass):
                             kwargs=model_call_details,
                             response_obj=model_call_details["async_complete_streaming_response"]
                             if self.stream
-                            else redact_message_input_output_from_custom_logger(result, callback),
+                            else logger_result,
                             start_time=start_time,
                             end_time=end_time,
                             guardrail_snapshot=self.shadow_eval_request_snapshot,
@@ -4145,14 +4174,14 @@ class Logging(LiteLLMLoggingBaseClass):
                         else:
                             await callback.async_log_stream_event(  # [TODO]: move this to being an async log stream event function
                                 kwargs=model_call_details,
-                                response_obj=redact_message_input_output_from_custom_logger(result, callback),
+                                response_obj=logger_result,
                                 start_time=start_time,
                                 end_time=end_time,
                             )
                     else:
                         await callback.async_log_success_event(
                             kwargs=model_call_details,
-                            response_obj=redact_message_input_output_from_custom_logger(result, callback),
+                            response_obj=logger_result,
                             start_time=start_time,
                             end_time=end_time,
                         )
@@ -4211,17 +4240,19 @@ class Logging(LiteLLMLoggingBaseClass):
                 self._handle_callback_failure(callback=callback)
         await flush_post_call_redis_batches()
 
+    async def _own_logging_hook_output(self, callback: CustomLogger, result: object) -> _OwnLoggingHookOutput:
+        """A logger that opted out of message logging runs its hook on redacted copies, and what the hook returns
+        reaches only that logger's success event, so the callbacks after it still get the request and the reply
+        unredacted."""
+        hook: Final[_LoggingHook] = callback
+        hooked_kwargs, hooked_result = await hook.async_logging_hook(
+            kwargs=redacted_model_call_details_for_custom_logger(self.model_call_details, callback),
+            result=redact_message_input_output_from_custom_logger(result, callback),
+            call_type=self.call_type,
+        )
+        return _OwnLoggingHookOutput(hooked_kwargs, hooked_result)
+
     async def _run_custom_logger_logging_hook(self, callback: CustomLogger, result: object) -> object:
-        """A logger that opted out of message logging runs its hook on redacted copies, and what it returns
-        stays with it, so the callbacks after it still get the request and the reply unredacted."""
-        hook_kwargs: Final = redacted_model_call_details_for_custom_logger(self.model_call_details, callback)
-        if hook_kwargs is not self.model_call_details:
-            _ = await callback.async_logging_hook(
-                kwargs=hook_kwargs,
-                result=redact_message_input_output_from_custom_logger(result, callback),
-                call_type=self.call_type,
-            )
-            return result
         self.model_call_details, hooked_result = await callback.async_logging_hook(
             kwargs=self.model_call_details,
             result=result,

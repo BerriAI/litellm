@@ -406,8 +406,8 @@ class TestResponseAPILoggingUtils:
             ({"input_tokens": "many", "output_tokens": 6, "total_tokens": 30, "cost": 0.0042}, (24, 6, 30, 0, 0.0042)),
             ({"input_tokens": None, "output_tokens": 30, "total_tokens": None, "cost": 0.0042}, (5, 30, 35, 0, 0.0042)),
             ({"input_tokens": 12, "output_tokens": 2.5, "total_tokens": 10, "cost": 0.0042}, (12, 7, 19, 0, 0.0042)),
-            ({"input_tokens": None, "output_tokens": None, "total_tokens": 30}, (5, 25, 30, 0, None)),
-            ({"input_tokens": None, "output_tokens": None, "total_tokens": 3}, (3, 0, 3, 0, None)),
+            ({"input_tokens": None, "output_tokens": None, "total_tokens": 30}, (12, 18, 30, 0, None)),
+            ({"input_tokens": None, "output_tokens": None, "total_tokens": 3}, (1, 2, 3, 0, None)),
             ({"input_tokens": 12, "output_tokens": None, "total_tokens": 5}, (12, 7, 19, 0, None)),
             ({"input_tokens": None, "output_tokens": 30, "total_tokens": 20}, (5, 30, 35, 0, None)),
             (
@@ -503,6 +503,31 @@ class TestResponseAPILoggingUtils:
         assert result is not None
         cached: Final = 0 if result.input_tokens_details is None else result.input_tokens_details.cached_tokens
         assert (result.input_tokens, result.output_tokens, result.total_tokens, cached, result.cost) == filled
+
+    @pytest.mark.parametrize(
+        ("estimate", "usage", "split"),
+        [
+            ((90, 10), {}, (27, 3)),
+            ((90, 0), {"output_tokens_details": {"reasoning_tokens": 10}}, (27, 3)),
+            ((0, 0), {}, (0, 30)),
+        ],
+        ids=["input_estimate_above_the_total", "reasoning_tokens_count_as_output", "nothing_estimated"],
+    )
+    def test_usage_with_only_a_total_splits_it_by_the_estimated_input_and_output_shares(
+        self, estimate: tuple[int, int], usage: dict[str, object], split: tuple[int, int]
+    ) -> None:
+        estimated_input, estimated_output = estimate
+        result: Final = ResponseAPILoggingUtils.usage_with_missing_counts_filled(
+            {"input_tokens": None, "output_tokens": None, "total_tokens": 30, **usage},
+            lambda: ResponseAPIUsage(
+                input_tokens=estimated_input,
+                output_tokens=estimated_output,
+                total_tokens=estimated_input + estimated_output,
+            ),
+        )
+
+        assert result is not None
+        assert (result.input_tokens, result.output_tokens, result.total_tokens) == (*split, 30)
 
     @pytest.mark.parametrize(
         ("usage", "needs_estimate"),

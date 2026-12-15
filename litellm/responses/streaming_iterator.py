@@ -623,7 +623,7 @@ class BaseResponsesAPIStreamingIterator:
         except Exception as e:
             self._handle_failure(e)
             raise
-        return _terminal_chunk
+        return _served_terminal_event(event, _billed_response) or _terminal_chunk
 
     @cached_property
     def _usage_estimate(self) -> ResponseAPIUsage | None:
@@ -640,16 +640,6 @@ class BaseResponsesAPIStreamingIterator:
         response: Final[object] = getattr(logging_response, "response", None)
         if not isinstance(response, ResponsesAPIResponse):
             return logging_coroutine
-        reported_usage: Final = _usage_as_model(response.usage) or self._filled_usage(response.usage)
-        served_call_type: Final[object] = getattr(self.logging_obj, "call_type", None)
-        reported_cost: Final = (
-            reported_usage.cost
-            if served_call_type == CallTypes.aresponses.value and reported_usage is not None
-            else None
-        )
-        if reported_cost is not None and not self._completed_response_cache_hit:
-            self._record_price_map_cost_breakdown(response)
-        set_response_cost_in_hidden_params(response, reported_cost)
         cost: Final = (
             0.0 if self._completed_response_cache_hit else self.logging_obj.response_cost_calculator(result=response)
         )
@@ -660,8 +650,20 @@ class BaseResponsesAPIStreamingIterator:
         )
         return BilledRoundsDispatch(logging_coroutine, spend)
 
-    def _record_price_map_cost_breakdown(self, response: ResponsesAPIResponse) -> None:
-        _ = self.logging_obj.response_cost_calculator(result=response)
+    def _bill_reported_cost(self, logging_response: object) -> None:
+        """A provider-reported cost is billed as sent, next to the price-map breakdown of the same counts, so the
+        row matches whichever path dispatches it and whether or not the provider left a count out."""
+        response: Final[object] = getattr(logging_response, "response", None)
+        if not isinstance(response, ResponsesAPIResponse):
+            return
+        reported_usage: Final = _usage_as_model(response.usage) or self._filled_usage(response.usage)
+        reported_cost: Final = reported_usage.cost if reported_usage is not None else None
+        if reported_cost is None:
+            return
+        if not self._completed_response_cache_hit:
+            _ = self.logging_obj.response_cost_calculator(result=response)
+        if getattr(self.logging_obj, "call_type", None) == CallTypes.aresponses.value:
+            set_response_cost_in_hidden_params(response, reported_cost)
 
     def _log_completed_response(self, *, is_async: bool) -> None:
         if self._completed_response_logged:
@@ -673,6 +675,7 @@ class BaseResponsesAPIStreamingIterator:
 
         logging_response: Final[object] = self._with_missing_usage_counts_filled(_logging_copy(self.completed_response))
         self._restore_provider_response_headers(logging_response)
+        self._bill_reported_cost(logging_response)
 
         end_time: Final = datetime.now()
         if is_async:
@@ -2003,6 +2006,17 @@ def _billed_terminal_response(
     usage: Final = fields.get("usage")
     return responses_api_response_keeping_valid_fields(fields).model_copy(
         update={"usage": usage if usage is not None or estimate is None else estimate()}
+    )
+
+
+def _served_terminal_event(
+    event: ResponsesAPIStreamingResponse, billed: ResponsesAPIResponse | None
+) -> ResponsesAPIStreamingResponse | None:
+    sent: Final = as_str_mapping(getattr(event, "response", None))
+    if sent is None or billed is None:
+        return None
+    return event.model_copy(
+        update={"response": ResponsesAPIResponse.model_construct(None, **{**sent, "usage": billed.usage})}
     )
 
 

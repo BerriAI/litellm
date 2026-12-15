@@ -815,6 +815,52 @@ async def test_guarded_chat_stream_bridged_to_the_responses_api_logs_a_chat_comp
     assert rows.rows == (("success", "chat.completion", *billed, False),)
 
 
+async def _unguarded_bridged_chat_stream_row(call_id: str) -> StandardLoggingPayload:
+    recorder: Final = _RecordingLogger()
+    logging_obj: Final = Logging(
+        model=_RESPONSES_DEPLOYMENT,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id=call_id,
+        function_id=call_id,
+        dynamic_async_success_callbacks=[recorder],
+    )
+    response: Final = await litellm.acompletion(
+        model=_RESPONSES_DEPLOYMENT,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        api_key="<API_KEY>",
+        litellm_logging_obj=logging_obj,
+    )
+    async for _ in response:
+        pass
+    await _wait_until(lambda: recorder.standard_logging_object is not None)
+    assert recorder.standard_logging_object is not None
+    return recorder.standard_logging_object
+
+
+@pytest.mark.asyncio
+async def test_bridged_chat_stream_missing_its_output_count_reports_the_breakdown_of_the_counts_it_bills(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _send_provider_calls_through_respx(monkeypatch)
+    respx_mock.post("https://api.openai.com/v1/responses").mock(
+        side_effect=[
+            _responses_sse_stream(_REPORTED_USAGE),
+            _responses_sse_stream({**_REPORTED_USAGE, "output_tokens": None}),
+        ]
+    )
+
+    counted: Final = await _unguarded_bridged_chat_stream_row("bridged-chat-counted")
+    missing: Final = await _unguarded_bridged_chat_stream_row("bridged-chat-missing")
+
+    counted_breakdown: Final = counted["cost_breakdown"]
+    assert counted_breakdown is not None and counted_breakdown["total_cost"] > 0
+    assert (missing["response_cost"], missing["cost_breakdown"]) == (pytest.approx(0.0042), counted_breakdown)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("cached_text", "provider_calls", "logged"),

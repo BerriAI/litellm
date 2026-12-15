@@ -43,13 +43,13 @@ else:
     LiteLLMLoggingObject = Any
 
 
-def _opted_out_of_message_logging(custom_logger: CustomLogger) -> bool:
+def opted_out_of_message_logging(custom_logger: CustomLogger) -> bool:
     return hasattr(custom_logger, "message_logging") and custom_logger.message_logging is not True
 
 
 def redact_message_input_output_from_custom_logger(result: object, custom_logger: CustomLogger) -> object:
     """A redacted copy of the result when the custom logger has opted out of message logging, else the result."""
-    if _opted_out_of_message_logging(custom_logger):
+    if opted_out_of_message_logging(custom_logger):
         return perform_redaction({}, result, redact_streaming_responses=False)
     return result
 
@@ -62,7 +62,7 @@ def redacted_model_call_details_for_custom_logger(
     redacted when the custom logger has opted out of message logging. The shared model_call_details is left
     untouched so other callbacks and the spend log still receive the unredacted values.
     """
-    if not _opted_out_of_message_logging(custom_logger):
+    if not opted_out_of_message_logging(custom_logger):
         return model_call_details
     redacted_details: Final = {
         **model_call_details,
