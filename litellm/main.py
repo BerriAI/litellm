@@ -211,7 +211,7 @@ from litellm.types.litellm_params import (
     prompt_template_applied,
 )
 from litellm.types.llms.openai import AllMessageValues
-from litellm.types.router import GenericLiteLLMParams, validate_litellm_params_strictly
+from litellm.types.router import ForwardedClientHeaders, GenericLiteLLMParams, validate_litellm_params_strictly
 from litellm.types.utils import (
     AgenticLoopParams,
     BaseUrlRoutingHint,
@@ -4828,6 +4828,7 @@ _MODEL_INFO_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_HEADERS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _REQUEST_KWARGS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _FORWARDED_HEADERS_ADAPTER: Final = TypeAdapter[Mapping[str, object] | None](Mapping[str, object] | None)
+_PROXY_SERVER_REQUEST_ADAPTER: Final = TypeAdapter(object)
 _PROVIDER_ROUTING_HINTS: Final = TypeAdapter(ProviderRoutingHints)
 _BASE_URL_HINT: Final = TypeAdapter(BaseUrlRoutingHint)
 _OPAQUE_VALUE_ADAPTER: Final = TypeAdapter(object)
@@ -9942,13 +9943,16 @@ def speech(
             or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
         )
 
-        forwarded_headers: Final = headers or litellm.headers
+        forwarded_stamp: Final = (
+            as_str_mapping(_PROXY_SERVER_REQUEST_ADAPTER.validate_python(proxy_server_request)) or {}
+        ).get("forwarded_client_headers")
+        proxy_forwarded: Final = (
+            ForwardedClientHeaders.model_validate(forwarded_stamp) if forwarded_stamp is not None else None
+        )
         request_headers: Final = {
             name: value
-            for name, value in oauth_credential_free_headers(
-                forwarded_headers if isinstance(forwarded_headers, Mapping) else None
-            ).items()
-            if isinstance(value, str)
+            for name, value in oauth_credential_free_headers(as_str_mapping(headers)).items()
+            if isinstance(value, str) and proxy_forwarded is not None and proxy_forwarded.still_forwarded(name, value)
         }
 
         response = openai_chat_completions.audio_speech(
