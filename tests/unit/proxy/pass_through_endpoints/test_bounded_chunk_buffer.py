@@ -204,3 +204,19 @@ def test_buffer_keeps_a_large_final_event_when_chunks_split_it():
         buffer.append(stream[start : start + 13])
 
     assert b"".join(buffer).endswith(completed)
+
+
+def test_default_limit_keeps_the_completed_event_after_a_large_output_item():
+    # a 9 MiB output item followed by a 9 MiB response.completed must not lose the usage in the completed event
+    mib = 1024 * 1024
+    first = _frame("response.created", {"n": 0})
+    output_item = _frame("response.output_item.done", {"output": "o" * (9 * mib)})
+    completed = _frame("response.completed", {"usage": {"output_tokens": 9}, "output": "o" * (9 * mib)})
+    buffer = BoundedChunkBuffer(max_bytes=litellm.pass_through_max_logged_stream_bytes)
+
+    for event in (first, output_item, completed):
+        for start in range(0, len(event), 64 * 1024):
+            buffer.append(event[start : start + 64 * 1024])
+
+    assert b"".join(buffer).endswith(completed)
+    assert buffer.retained_bytes <= litellm.pass_through_max_logged_stream_bytes * 3 // 2 + len(first)
