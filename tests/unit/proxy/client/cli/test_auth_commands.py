@@ -7,8 +7,9 @@ import json
 import os
 import stat
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -896,6 +897,7 @@ class TestCLIKeyRegenerationFlow:
             "user_id": "test-user-456",
             "team_id": "team-beta",
             "teams": ["team-alpha", "team-beta", "team-gamma"],
+            "expires_in": 3600,
         }
 
         # Simulate user selecting team #2 (team-beta)
@@ -910,7 +912,9 @@ class TestCLIKeyRegenerationFlow:
             patch("litellm.proxy.client.cli.interface.show_commands") as mock_show_commands,
             patch("click.prompt", return_value="2"),
         ):  # User selects index 2
+            before = time.time()
             result = self.runner.invoke(login, obj=mock_context.obj)
+            after = time.time()
 
             assert result.exit_code == 0
             assert "Login successful!" in result.output
@@ -941,6 +945,7 @@ class TestCLIKeyRegenerationFlow:
             saved_data = mock_save.call_args[0][0]
             assert saved_data.key == "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.team-beta.jwt"
             assert saved_data.user_id == "test-user-456"
+            assert before + 3600 <= saved_data.expires_at <= after + 3600
 
             mock_show_commands.assert_called_once()
 
@@ -1266,6 +1271,33 @@ class TestPrintTokenCommand:
         assert result.stderr == "Token expired. Run 'lite login --pkce' again.\n"
         assert len(responses.calls) == 0
 
+    @pytest.mark.parametrize(
+        ("seconds_left", "expected_exit_code", "expected_stdout", "expected_stderr"),
+        [
+            (60, 0, "sk-plain-login\n", ""),
+            (-60, 1, "", "Token expired. Run 'lite login --pkce' again.\n"),
+        ],
+    )
+    @responses.activate
+    def test_plain_login_key_is_printed_until_the_expiry_the_proxy_reported(
+        self, seconds_left, expected_exit_code, expected_stdout, expected_stderr
+    ):
+        with patch(
+            "litellm.proxy.client.cli.commands.auth.read_cli_token",
+            return_value=CliTokenRecord(
+                base_url="http://localhost:4000",
+                key="sk-plain-login",
+                timestamp=time.time() - 3600,
+                expires_at=time.time() + seconds_left,
+            ),
+        ):
+            result: Final = self.runner.invoke(print_token, obj={})
+
+        assert result.exit_code == expected_exit_code
+        assert result.stdout == expected_stdout
+        assert result.stderr == expected_stderr
+        assert len(responses.calls) == 0
+
 
 class TestPrintTokenWithConfigFile:
     """A config-file base_url is a drop-in replacement for exporting
@@ -1371,7 +1403,14 @@ class TestKeychainBackedCommands:
     def setup_method(self):
         self.runner = CliRunner()
 
-    def _login(self, vault, base_url="https://test.example.com", key="sk-minted", args=()):
+    def _login(
+        self,
+        vault,
+        base_url="https://test.example.com",
+        key="sk-minted",
+        args=(),
+        poll_extras: Mapping[str, object] = MappingProxyType({}),
+    ):
         poll_response = Mock()
         poll_response.status_code = 200
         poll_response.json.return_value = {
@@ -1380,6 +1419,7 @@ class TestKeychainBackedCommands:
             "user_id": "test-user-123",
             "team_id": "team-1",
             "teams": ["team-1"],
+            **poll_extras,
         }
         with (
             patch("webbrowser.open"),
@@ -1388,6 +1428,27 @@ class TestKeychainBackedCommands:
             patch("litellm.proxy.client.cli.interface.show_commands"),
         ):
             return self.runner.invoke(login, list(args), obj={"base_url": base_url, "secret_vault": vault})
+
+    @pytest.mark.parametrize(
+        ("poll_extras", "expected_expiry_lines"),
+        [
+            ({"expires_in": 7200}, ["Key expires in: 2.0 hours"]),
+            ({}, []),
+            ({"expires_in": 0}, []),
+            ({"expires_in": True}, []),
+            ({"expires_in": "7200"}, []),
+        ],
+    )
+    def test_whoami_shows_when_a_plain_login_key_expires_once_the_proxy_reports_it(
+        self, isolated_home, secret_vault_factory, poll_extras, expected_expiry_lines
+    ):
+        vault = secret_vault_factory()
+        login_result = self._login(vault, poll_extras=poll_extras)
+        result = self.runner.invoke(whoami, obj={"base_url": "https://test.example.com", "secret_vault": vault})
+
+        expiry_lines = [line for line in result.output.splitlines() if line.startswith("Key expires in")]
+        assert login_result.exit_code == 0, login_result.output
+        assert expiry_lines == expected_expiry_lines
 
     def test_login_puts_the_secret_in_the_keychain_and_not_in_the_file(self, isolated_home, secret_vault_factory):
         vault = secret_vault_factory()

@@ -4,6 +4,7 @@ import logging
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Final, Literal
 from urllib.parse import parse_qs, urlparse
@@ -34,7 +35,9 @@ from litellm.proxy._types import (
     SSOUserDefinedValues,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.auth_checks import LITELLM_SESSION_TOKEN_PREFIX
 from litellm.proxy.auth.jwt import ClaimReading
+from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_bearer_token
 from litellm.proxy.management_endpoints.sso import CustomMicrosoftSSO
 from litellm.proxy.management_endpoints.types import CustomOpenID
 from litellm.proxy.management_endpoints.ui_sso import (
@@ -4925,6 +4928,45 @@ class TestCLIKeyRegenerationFlow:
         assert kwargs["team_id"] is None
         assert kwargs["team_models"] == ()
         assert kwargs["user_info"].models == ["personal-only"]
+
+    @pytest.mark.asyncio
+    async def test_cli_poll_key_reports_the_lifetime_the_minted_key_carries(self, monkeypatch):
+        """The poll reply's expires_in is the lifetime sealed in the key, so the CLI can show when it ends."""
+        from litellm.proxy.management_endpoints.ui_sso import (
+            _hash_cli_sso_secret,
+            cli_poll_key,
+        )
+
+        monkeypatch.setenv("LITELLM_SALT_KEY", MASTER_KEY)
+        mock_cache = MagicMock(redis_cache=None)
+        mock_cache.get_cache.return_value = {
+            "poll_secret_hash": _hash_cli_sso_secret("poll-secret"),
+            "sso_complete": True,
+            "user_code_verified": True,
+            "session_data": {
+                "user_id": "lifetime-user",
+                "user_role": "internal_user",
+                "teams": [],
+                "team_details": [],
+                "models": [],
+            },
+        }
+
+        before = datetime.now(timezone.utc)
+        with patch("litellm.proxy.proxy_server.cli_sso_session_cache", mock_cache):
+            result = await cli_poll_key(
+                key_id="cli-session-lifetime",
+                team_id=None,
+                x_litellm_cli_poll_secret="poll-secret",
+            )
+        after = datetime.now(timezone.utc)
+
+        decrypted = decrypt_bearer_token(result["key"], prefix=LITELLM_SESSION_TOKEN_PREFIX)
+        assert decrypted is not None
+        expires = datetime.fromisoformat(json.loads(decrypted)["expires"])
+        lifetime = timedelta(seconds=result["expires_in"])
+        assert result["expires_in"] > 0
+        assert before + lifetime - timedelta(milliseconds=1) <= expires <= after + lifetime
 
     @pytest.mark.asyncio
     async def test_cli_poll_key_does_not_cap_session_when_user_has_budget(self):

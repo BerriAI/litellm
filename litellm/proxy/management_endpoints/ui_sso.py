@@ -51,6 +51,7 @@ from litellm._uuid import uuid
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
 from litellm.constants import (
+    CLI_JWT_EXPIRATION_HOURS,
     CLI_SSO_CLAIM_MAP,
     CLI_SSO_CLAIM_MAX_SCALAR_LENGTH,
     CLI_SSO_SESSION_CACHE_KEY_PREFIX,
@@ -3349,6 +3350,7 @@ async def cli_poll_key(
                 models=session_data.get("models", []),
             )
 
+            lifetime_seconds: Final = CLI_JWT_EXPIRATION_HOURS * 3600
             jwt_token: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
                 user_info=user_info,
                 team_id=team_id,
@@ -3356,6 +3358,7 @@ async def cli_poll_key(
                 team_models=selected_team.team_models,
                 team_model_aliases=selected_team.team_model_aliases,
                 max_budget=None,
+                expires_in_seconds=lifetime_seconds,
             )
 
             # Delete cache entry (single-use)
@@ -3371,6 +3374,7 @@ async def cli_poll_key(
                 # Echo back any team details we have so clients can
                 # present nicer information if needed.
                 "team_details": user_team_details,
+                "expires_in": lifetime_seconds,
             }
             attribution_metadata = _cli_poll_attribution_metadata_from_session(session_data)
             if attribution_metadata:
