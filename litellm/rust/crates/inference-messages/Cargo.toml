@@ -45,7 +45,7 @@ litellm-cost = { workspace = true, features = ["serde", "test-support"] }
 litellm-error.workspace = true
 litellm-auth-gcp = { workspace = true, features = ["test-support"] }
 litellm-cache-memory.workspace = true
-litellm-host-native.workspace = true
+litellm-host-rust.workspace = true
 litellm-http = { workspace = true, features = ["test-support"] }
 litellm-inference-testing.workspace = true
 litellm-model-catalog.workspace = true

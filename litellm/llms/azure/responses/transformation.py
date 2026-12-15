@@ -127,6 +127,9 @@ class AzureOpenAIResponsesAPIConfig(OpenAIResponsesAPIConfig):
     def custom_llm_provider(self) -> LlmProviders:
         return LlmProviders.AZURE
 
+    def starts_background_runs(self, model: str, api_base: str | None) -> bool:
+        return True
+
     @staticmethod
     def _is_gpt_5_model(model: str) -> bool:
         return AzureOpenAIGPT5Config.is_model_gpt_5_model(model)
@@ -442,3 +445,9 @@ class AzureOpenAIResponsesAPIConfig(OpenAIResponsesAPIConfig):
 
             raise AzureOpenAIError(message=raw_response.text, status_code=raw_response.status_code)
         return ResponsesAPIResponse.model_validate(raw_response_json)
+
+
+def __getattr__(name: str) -> object:
+    from litellm._lazy_imports import resolve_lazy_attribute
+
+    return resolve_lazy_attribute(__name__, name)

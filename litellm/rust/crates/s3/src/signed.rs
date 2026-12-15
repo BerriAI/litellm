@@ -80,10 +80,10 @@ pub async fn send(
     if !request.body.is_empty() || request.method == Method::PUT {
         builder = builder.body(request.body.clone());
     }
-    let mut response = timed(request.read_timeout, builder.send()).await?;
+    let mut response = with_read_timeout(request.read_timeout, builder.send()).await?;
     let status = response.status().as_u16();
     let mut body = Vec::new();
-    while let Some(chunk) = timed(request.read_timeout, response.chunk()).await? {
+    while let Some(chunk) = with_read_timeout(request.read_timeout, response.chunk()).await? {
         body.extend_from_slice(&chunk);
     }
     Ok(Reply {
@@ -92,7 +92,7 @@ pub async fn send(
     })
 }
 
-async fn timed<T>(
+async fn with_read_timeout<T>(
     limit: Option<Duration>,
     pending: impl Future<Output = Result<T, reqwest::Error>>,
 ) -> Result<T, SendError> {

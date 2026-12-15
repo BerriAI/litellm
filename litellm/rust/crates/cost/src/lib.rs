@@ -19,7 +19,7 @@ mod testing;
 mod tokens;
 pub mod usage;
 
-pub use bound::bound;
+pub use bound::estimate_cost_bound;
 pub use calculate::calculate;
 pub use engine::price;
 pub use error::*;

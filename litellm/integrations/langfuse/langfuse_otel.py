@@ -22,6 +22,7 @@ from litellm._logging import verbose_logger
 from litellm.constants import FAILED_PROMPT_TOKEN_ESTIMATE_KEY, REDACTED_BY_LITELLM
 from litellm.integrations._types.open_inference import ErrorAttributes
 from litellm.integrations.arize import _utils
+from litellm.integrations.langfuse.langfuse import caller_tag_list
 from litellm.integrations.langfuse.langfuse_otel_attributes import (
     LangfuseLLMObsOTELAttributes,
     serialize_langfuse_datetime,
@@ -97,17 +98,6 @@ def _preset_cache_key(kwargs: Mapping[str, object]) -> object:
 def _mask_flag(value: object) -> bool:
     parsed: Final = str_to_bool(value) if isinstance(value, str) else None
     return bool(value) if parsed is None else parsed
-
-
-def _caller_tag_list(value: object) -> tuple[str, ...]:
-    parsed: Final = (
-        safe_json_loads(value, default=value) if isinstance(value, str) and value.strip().startswith("[") else value
-    )
-    if isinstance(parsed, list):
-        return tuple(tag if isinstance(tag, str) else json.dumps(tag, default=str) for tag in parsed)
-    if isinstance(parsed, str) and parsed:
-        return tuple(tag.strip() for tag in parsed.split(",")) if "," in parsed else (parsed,)
-    return ()
 
 
 def _parent_of(span: object) -> trace.SpanContext | None:
@@ -436,7 +426,7 @@ class LangfuseOtelLogger(OpenTelemetry):
 
         expanded: Final = tuple(_default_tag(key) for key in default_tags) if isinstance(default_tags, list) else ()
         candidates: Final = (
-            _caller_tag_list(caller_tags)
+            caller_tag_list(caller_tags)
             + (tuple(tag for tag in request_tags if isinstance(tag, str)) if isinstance(request_tags, list) else ())
             + tuple(tag for tag in expanded if tag is not None)
         )

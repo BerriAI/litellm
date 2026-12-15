@@ -1,4 +1,3 @@
-import json
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -12,7 +11,7 @@ from pydantic import JsonValue, TypeAdapter
 
 from tests.integration._support.client import Gateway, eventually, string_value
 from tests.integration._support.database import read_rows
-from tests.integration._support.process import owned_proxy, owned_proxy_process
+from tests.integration._support.process import OwnedState, owned_proxy, owned_proxy_process
 
 pytestmark: Final = pytest.mark.shares_worker_state
 
@@ -26,8 +25,8 @@ def _day(days_ago: int) -> str:
     return (datetime.now(timezone.utc) - timedelta(days=days_ago)).strftime("%Y-%m-%d")
 
 
-def _seed_daily_tag_spend(tag: str, days: tuple[str, ...]) -> None:
-    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as connection:
+def _seed_daily_tag_spend(tag: str, days: tuple[str, ...], *, database_url: str | None = None) -> None:
+    with psycopg.connect(database_url or os.environ["DATABASE_URL"], autocommit=True) as connection:
         for day in days:
             connection.execute(
                 'INSERT INTO "LiteLLM_DailyTagSpend" (id, tag, date, api_key, model, spend, updated_at) '
@@ -50,36 +49,15 @@ def _delete_daily_tag_spend(tag: str) -> None:
         connection.execute('DELETE FROM "LiteLLM_DailyTagSpend" WHERE tag = %s', (tag,))
 
 
-def _remaining_days(tag: str) -> tuple[str, ...]:
-    rows: Final = read_rows('SELECT date FROM "LiteLLM_DailyTagSpend" WHERE tag = %s ORDER BY date', (tag,))
+def _remaining_days(tag: str, *, database_url: str | None = None) -> tuple[str, ...]:
+    rows: Final = read_rows(
+        'SELECT date FROM "LiteLLM_DailyTagSpend" WHERE tag = %s ORDER BY date', (tag,), database_url=database_url
+    )
     return tuple(str(row["date"]) for row in rows)
 
 
 def _spend_log_present(request_id: str) -> bool:
     return bool(read_rows('SELECT request_id FROM "LiteLLM_SpendLogs" WHERE request_id = %s', (request_id,)))
-
-
-def _stored_retention_setting() -> JsonValue:
-    rows: Final = read_rows(
-        'SELECT param_value -> %s AS value FROM "LiteLLM_Config" WHERE param_name = %s',
-        (RETENTION_SETTING, "general_settings"),
-    )
-    return rows[0]["value"] if rows else None
-
-
-def _store_retention_setting(value: JsonValue) -> None:
-    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as connection:
-        if value is None:
-            connection.execute(
-                'UPDATE "LiteLLM_Config" SET param_value = param_value - %s WHERE param_name = %s',
-                (RETENTION_SETTING, "general_settings"),
-            )
-            return
-        connection.execute(
-            'UPDATE "LiteLLM_Config" SET param_value = jsonb_set(param_value, ARRAY[%s], %s::jsonb) '
-            "WHERE param_name = %s",
-            (RETENTION_SETTING, json.dumps(value), "general_settings"),
-        )
 
 
 def _listed_retention_value(gateway: Gateway) -> JsonValue:
@@ -132,26 +110,25 @@ def test_daily_tag_spend_retention_prunes_only_rows_older_than_the_period(gatewa
 def test_config_update_turns_on_daily_tag_spend_cleanup_without_a_restart(gateway: Gateway, tmp_path: Path) -> None:
     tag: Final = f"integration-retention-{uuid.uuid4().hex}"
     expired, yesterday_of_cutoff, on_the_cutoff, today = _day(200), _day(31), _day(30), _day(0)
-    _seed_daily_tag_spend(tag, (expired, yesterday_of_cutoff, on_the_cutoff, today))
-    previously_stored: Final = _stored_retention_setting()
-    _store_retention_setting(None)
-    try:
-        config: Final = _cleanup_config(tmp_path, {})
-        with owned_proxy(gateway, tmp_path, {}, config=config, workers=2) as owned, owned.scenario() as scenario:
-            model: Final = scenario.model()
-            assert _listed_retention_value(owned) is None
-            owned.post("/config/update", {"general_settings": {RETENTION_SETTING: "30d"}})
-            assert _listed_retention_value(owned) == "30d"
-            remaining: Final = eventually(
-                lambda: _remaining_days(tag),
-                lambda days: yesterday_of_cutoff not in days,
-                seconds=150,
-            )
-            assert remaining == (on_the_cutoff, today), remaining
-            assert _completion_id(owned, model).startswith("chatcmpl-")
-    finally:
-        _store_retention_setting(previously_stored)
-        _delete_daily_tag_spend(tag)
+    config: Final = _cleanup_config(tmp_path, {})
+    with (
+        owned_proxy(gateway, tmp_path, {}, config=config, workers=2, state=OwnedState.PRIVATE) as owned,
+        owned.scenario() as scenario,
+    ):
+        model: Final = scenario.model()
+        _seed_daily_tag_spend(
+            tag, (expired, yesterday_of_cutoff, on_the_cutoff, today), database_url=owned.database_url
+        )
+        assert _listed_retention_value(owned) is None
+        owned.post("/config/update", {"general_settings": {RETENTION_SETTING: "30d"}})
+        assert _listed_retention_value(owned) == "30d"
+        remaining: Final = eventually(
+            lambda: _remaining_days(tag, database_url=owned.database_url),
+            lambda days: yesterday_of_cutoff not in days,
+            seconds=150,
+        )
+        assert remaining == (on_the_cutoff, today), remaining
+        assert _completion_id(owned, model).startswith("chatcmpl-")
 
 
 @pytest.mark.timeout(240)

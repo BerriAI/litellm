@@ -4,6 +4,9 @@ Mock tests for LiteLLMA2ACardResolver.
 Tests that the card resolver tries both old and new well-known paths.
 """
 
+import importlib.util
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Final
 from unittest.mock import MagicMock, patch
@@ -541,3 +544,25 @@ async def test_card_resolver_probes_only_once_when_the_agent_url_is_the_origin()
 
     assert httpx_client.calls == ["/.well-known/agent-card.json", "/.well-known/agent.json", "/agentCard/v1.0"]
 
+
+def test_card_resolver_imports_without_a2a_sdk_and_raises_import_error_on_init(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _BlockA2AFinder:
+        def find_spec(self, fullname: str, _path: object, _target: object = None) -> None:
+            if fullname == "a2a" or fullname.startswith("a2a."):
+                raise ModuleNotFoundError("No module named 'a2a'")
+
+    for name in list(sys.modules):
+        if name == "a2a" or name.startswith("a2a."):
+            monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(sys, "meta_path", [_BlockA2AFinder(), *sys.meta_path])
+
+    module_path: Final = Path(__file__).resolve().parents[3] / "litellm" / "a2a_protocol" / "card_resolver.py"
+    spec: Final = importlib.util.spec_from_file_location("_test_card_resolver_no_a2a", module_path)
+    assert spec is not None and spec.loader is not None
+    module: Final = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    with pytest.raises(ImportError, match="a2a-sdk"):
+        module.LiteLLMA2ACardResolver(httpx_client=MagicMock(), base_url=_FOUNDRY_BASE_URL)
