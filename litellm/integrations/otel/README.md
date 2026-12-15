@@ -183,9 +183,9 @@ matching the FastAPI server span); only a genuine error sets `ERROR`.
   and extracts inbound `traceparent` headers, unless `OTEL_IGNORE_CONTEXT_PROPAGATION` is `true`
   in any letter case (`ignores_context_propagation` in `plumbing/named_trace.py`). That flag starts
   every HTTP server span as the root of a new trace, lets a `trace_id` in the request metadata name
-  the Langfuse trace, swaps a caller `traceparent` that a pass-through relay copied upstream for
-  the proxy's own and leaves the caller's `baggage` out of the headers a relay copies
-  (`without_ignored_caller_baggage` in `litellm/proxy/pass_through_endpoints/pass_through_endpoints.py`),
+  the Langfuse trace, leaves the caller's `traceparent`, `tracestate` and `baggage` out of the headers
+  a pass-through relay copies, so the relay sends the proxy's own trace instead
+  (`without_ignored_caller_trace_context` in `litellm/proxy/pass_through_endpoints/pass_through_endpoints.py`),
   keeps the MCP SDK's spans off a message's
   `_meta` trace context, and runs the request without the caller's `baggage` (`_WithoutCallerBaggage`
   in `mount.py`), so the baggage processor copies none of its entries onto spans, its `user.id` does
@@ -193,7 +193,8 @@ matching the FastAPI server span); only a genuine error sets `ERROR`.
   (`_session_id_from_baggage` in `litellm/proxy/litellm_pre_call_utils.py`). Explicit choices still
   read or send it: `request_tag_mappings` still map baggage entries to request tags, and a route's
   `preserve_trace_context`, an `x-pass-baggage` header, or a `baggage` named in a route's, MCP
-  server's or A2A agent's headers still goes upstream as configured, whatever the caller sent. LiteLLM's
+  server's or A2A agent's headers still goes upstream as configured, whatever the caller sent, and so
+  does a `traceparent` the operator configures, with its `tracestate`. LiteLLM's
   request trace ID still takes the `traceparent` trace ID, as it does with the flag off. This package does **not** create
   server spans. It renames passthrough server spans, sets `litellm.call_id` on
   them, and returns each sampled server span to the client in a `traceresponse`

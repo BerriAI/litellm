@@ -3,6 +3,7 @@ import uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 
 import httpx
@@ -28,6 +29,10 @@ SERVER: Final = 2
 CALLER_SPAN: Final = "00f067aa0ba902b7"
 CALLER_STATE: Final = "vendor=caller"
 CALLER_BAGGAGE: Final = "litellm.team.id=team-from-caller,session.id=session-from-caller"
+CONFIGURED_TRACE_ID: Final = "4bf92f3577b34da6a3ce929d0e0e4736"
+CONFIGURED_TRACE_CONTEXT: Final = MappingProxyType(
+    {"traceparent": f"00-{CONFIGURED_TRACE_ID}-{CALLER_SPAN}-01", "tracestate": CALLER_STATE, "baggage": CALLER_BAGGAGE}
+)
 MESSAGE: Final = {
     "model": "claude-sonnet-4-5-20250929",
     "max_tokens": 8,
@@ -66,8 +71,8 @@ def _with_relays(config: Path, upstream: str, environment_variables: Mapping[str
         {"path": "/relay/forward", "forward_headers": True},
         {"path": "/relay/plain", "forward_headers": False},
         {"path": "/relay/preserve", "forward_headers": True, "preserve_trace_context": True},
-        {"path": "/relay/forward-with-baggage", "forward_headers": True, "headers": {"baggage": CALLER_BAGGAGE}},
-        {"path": "/relay/plain-with-baggage", "forward_headers": False, "headers": {"baggage": CALLER_BAGGAGE}},
+        {"path": "/relay/forward-configured", "forward_headers": True, "headers": dict(CONFIGURED_TRACE_CONTEXT)},
+        {"path": "/relay/plain-configured", "forward_headers": False, "headers": dict(CONFIGURED_TRACE_CONTEXT)},
     ]
     general: Final = {
         **settings["general_settings"],
@@ -276,19 +281,20 @@ def test_a_relay_sends_the_trace_a_route_or_caller_chose_upstream_unchanged_when
         assert sent["baggage"] == "tenant=explicit", sent
 
 
-@pytest.mark.parametrize("route", ["/relay/forward-with-baggage", "/relay/plain-with-baggage"])
-def test_a_relay_sends_the_baggage_its_route_configures_even_when_the_caller_sends_the_same_one(
+@pytest.mark.parametrize("route", ["/relay/forward-configured", "/relay/plain-configured"])
+def test_a_relay_sends_the_trace_context_its_route_configures_even_when_the_caller_sends_the_same_one(
     rig: Rig, route: str
 ) -> None:
-    response: Final = rig.proxy.request(
-        "POST",
-        route,
-        MESSAGE,
-        headers={"traceparent": _caller_traceparent(uuid.uuid4().hex), "baggage": CALLER_BAGGAGE},
-    )
+    response: Final = rig.proxy.request("POST", route, MESSAGE, headers=dict(CONFIGURED_TRACE_CONTEXT))
     assert response.status_code == 200, response.text
 
-    assert _sent_upstream(response)["baggage"] == CALLER_BAGGAGE, _sent_upstream(response)
+    sent: Final = _sent_upstream(response)
+    if rig.ignores:
+        assert sent == dict(CONFIGURED_TRACE_CONTEXT), sent
+    else:
+        _, sent_trace, sent_span, _ = str(sent["traceparent"]).split("-")
+        assert (sent_trace, sent_span != CALLER_SPAN) == (CONFIGURED_TRACE_ID, True), sent
+        assert (sent["tracestate"], sent["baggage"]) == (CALLER_STATE, CALLER_BAGGAGE), sent
 
 
 def test_a_metadata_trace_id_names_the_langfuse_trace_of_a_request_with_a_traceparent_when_ignoring_propagation(

@@ -62,7 +62,6 @@ from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.constants import (
     MAXIMUM_TRACEBACK_LINES_TO_LOG,
-    PASS_THROUGH_HEADER_PREFIX,
     PASSTHROUGH_UPSTREAM_ERROR_BODY_MAX_LOG_CHARS,
     PROXY_STAMPED_AGENT_METADATA_KEYS,
     REDACTED_BY_LITELLM,
@@ -3200,7 +3199,7 @@ async def _relay_request_headers(
     tracestate: Final = request.headers.getlist("tracestate") if preserve_trace_context else ()
     cached: Final = safe_get_request_headers(request)
     incoming: Final = await passthrough_request_headers(
-        request, cached if preserve_trace_context else without_ignored_caller_baggage(cached)
+        request, cached if preserve_trace_context else without_ignored_caller_trace_context(cached)
     )
     request_headers: Final = {**incoming, "tracestate": ",".join(tracestate)} if len(tracestate) > 1 else incoming
     relay_headers: Final = (
@@ -3215,9 +3214,7 @@ async def _relay_request_headers(
     )
     filtered_headers: Final = upstream_headers_filter(forwarded_headers)
     return (
-        filtered_headers
-        if preserve_trace_context
-        else _with_trace_context(filtered_headers, parent_span=parent_span, inbound=cached)
+        filtered_headers if preserve_trace_context else _with_trace_context(filtered_headers, parent_span=parent_span)
     )
 
 
@@ -3235,41 +3232,29 @@ def _with_caller_trace_headers(
     }
 
 
-def _with_trace_context(
-    headers: Mapping[str, str], parent_span: object, inbound: Mapping[str, str] = MappingProxyType({})
-) -> dict[str, str]:
+def _with_trace_context(headers: Mapping[str, str], parent_span: object) -> dict[str, str]:
     try:
         from litellm.integrations.otel.plumbing.context import inject_trace_context
-        from litellm.integrations.otel.plumbing.named_trace import ignores_context_propagation
     except ImportError:
         return dict(headers)
-    return inject_trace_context(
-        headers,
-        parent_span=parent_span,
-        ignored=_callers_trace_context(inbound) if ignores_context_propagation() else MappingProxyType({}),
-    )
+    return inject_trace_context(headers, parent_span=parent_span)
 
 
-def without_ignored_caller_baggage(caller_headers: Mapping[str, str]) -> Mapping[str, str]:
-    """The caller's request headers a relay copies upstream, less its ``baggage`` while the proxy ignores context
-    propagation."""
+_CALLER_TRACE_CONTEXT_HEADERS: Final = frozenset(("traceparent", "tracestate", "baggage"))
+
+
+def without_ignored_caller_trace_context(caller_headers: Mapping[str, str]) -> Mapping[str, str]:
+    """The caller's request headers a relay copies upstream, less its ``traceparent``, ``tracestate`` and ``baggage``
+    while the proxy ignores context propagation."""
     try:
         from litellm.integrations.otel.plumbing.named_trace import ignores_context_propagation
     except ImportError:
         return caller_headers
     if not ignores_context_propagation():
         return caller_headers
-    return MappingProxyType({name: value for name, value in caller_headers.items() if name.lower() != "baggage"})
-
-
-def _callers_trace_context(inbound: Mapping[str, str]) -> Mapping[str, str]:
-    """The caller's ``traceparent`` and ``tracestate``, less any the caller also sends upstream on purpose through an
-    ``x-pass-`` header of the same name."""
-    return {
-        name: inbound[name]
-        for name in ("traceparent", "tracestate")
-        if name in inbound and PASS_THROUGH_HEADER_PREFIX + name not in inbound
-    }
+    return MappingProxyType(
+        {name: value for name, value in caller_headers.items() if name.lower() not in _CALLER_TRACE_CONTEXT_HEADERS}
+    )
 
 
 @dataclass(frozen=True, slots=True)

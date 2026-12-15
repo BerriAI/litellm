@@ -57,16 +57,25 @@ def otel_v2(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> 
     ids=["ignoring", "honouring", "otel-v1"],
 )
 @pytest.mark.usefixtures("otel_v2")
-async def test_a_built_in_relay_copies_the_callers_baggage_only_while_the_proxy_honours_context_propagation(
+async def test_a_built_in_relay_copies_the_callers_trace_context_only_while_the_proxy_honours_its_propagation(
     monkeypatch: pytest.MonkeyPatch, setting: str, copied: bool
 ) -> None:
     monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
+    trace_context: Final = {
+        "traceparent": "00-11111111111111111111111111111111-2222222222222222-01",
+        "tracestate": "vendor=caller",
+        "baggage": "tenant=caller",
+    }
     request: Final = Request(
-        {"type": "http", "headers": [(b"baggage", b"tenant=caller"), (b"x-api-key", b"provider-key")]}
+        {
+            "type": "http",
+            "headers": [(name.encode(), value.encode()) for name, value in trace_context.items()]
+            + [(b"x-api-key", b"provider-key")],
+        }
     )
 
     assert await caller_headers_without_litellm_secrets(request, UserAPIKeyAuth(), frozenset()) == (
-        {"baggage": "tenant=caller", "x-api-key": "provider-key"} if copied else {"x-api-key": "provider-key"}
+        {**trace_context, "x-api-key": "provider-key"} if copied else {"x-api-key": "provider-key"}
     )
 
 

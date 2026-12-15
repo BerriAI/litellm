@@ -489,24 +489,19 @@ def _propagated_context(headers: Mapping[str, str], request_context: Context) ->
     return caller
 
 
-def inject_trace_context(
-    headers: Mapping[str, str], parent_span: object = None, ignored: Mapping[str, str] = MappingProxyType({})
-) -> dict[str, str]:
+def inject_trace_context(headers: Mapping[str, str], parent_span: object = None) -> dict[str, str]:
     """``headers`` plus W3C ``traceparent``/``tracestate`` for this request's span.
 
     Parent preference: ``parent_span`` (the request span auth stashed on the key), then
     the anchored request root span, then the ambient active span. Only trace context is
     injected, never Baggage. Unchanged when no valid span exists anywhere. A ``traceparent``
-    already in ``headers`` from a different trace is forwarded as-is instead of replaced,
-    unless it is a copy of the one in ``ignored``, the caller's own trace context that a
-    proxy ignoring context propagation replaces with its own.
+    already in ``headers`` from a different trace is forwarded as-is instead of replaced.
     """
     context: Final = _outgoing_trace_context(parent_span)
     if context is None:
         return dict(headers)
     carrier: Final = {key: value for key, value in headers.items() if key.lower() not in _W3C_TRACE_HEADERS}
-    chosen: Final = {key: value for key, value in headers.items() if ignored.get(key.lower()) != value}
-    _PROPAGATOR.inject(carrier, context=_propagated_context(chosen, context))
+    _PROPAGATOR.inject(carrier, context=_propagated_context(headers, context))
     return carrier
 
 

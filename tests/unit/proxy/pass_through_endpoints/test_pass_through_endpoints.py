@@ -6787,24 +6787,12 @@ def _upstream_trace_headers(headers: Mapping[str, str]) -> dict[str, str]:
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("otel_v2")
 @pytest.mark.parametrize("setting, ignored", [("true", True), ("false", False)])
-@pytest.mark.parametrize(
-    "forward_headers, custom_headers",
-    [(True, {}), (False, _CALLER_TRACE_HEADERS)],
-    ids=["forward_headers", "route_copies_caller_headers"],
-)
 async def test_pass_through_request_sends_the_proxy_trace_upstream_in_place_of_a_copied_caller_trace_when_ignoring_it(
-    monkeypatch: pytest.MonkeyPatch,
-    setting: str,
-    ignored: bool,
-    forward_headers: bool,
-    custom_headers: Mapping[str, str],
+    monkeypatch: pytest.MonkeyPatch, setting: str, ignored: bool
 ):
     monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
     upstream_headers, span = await _relay_with_trace_headers(
-        dict(_CALLER_TRACE_HEADERS),
-        forward_headers=forward_headers,
-        custom_headers=custom_headers,
-        proxy_starts_its_own_trace=True,
+        dict(_CALLER_TRACE_HEADERS), forward_headers=True, proxy_starts_its_own_trace=True
     )
 
     proxy: Final = span.get_span_context()
@@ -6813,6 +6801,24 @@ async def test_pass_through_request_sends_the_proxy_trace_upstream_in_place_of_a
         if ignored
         else dict(_CALLER_TRACE_HEADERS)
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("otel_v2")
+@pytest.mark.parametrize("setting", ["true", "false"])
+@pytest.mark.parametrize("forward_headers", [True, False])
+async def test_pass_through_request_sends_a_route_configured_trace_equal_to_the_callers_upstream_as_configured(
+    monkeypatch: pytest.MonkeyPatch, setting: str, forward_headers: bool
+):
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
+    upstream_headers, _ = await _relay_with_trace_headers(
+        dict(_CALLER_TRACE_HEADERS),
+        forward_headers=forward_headers,
+        custom_headers=_CALLER_TRACE_HEADERS,
+        proxy_starts_its_own_trace=True,
+    )
+
+    assert _upstream_trace_headers(upstream_headers) == dict(_CALLER_TRACE_HEADERS)
 
 
 @pytest.mark.asyncio
