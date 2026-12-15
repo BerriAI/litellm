@@ -14,6 +14,7 @@ import copy
 import itertools
 import json
 import math
+import re
 import traceback
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -113,6 +114,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     await_inflight_team_membership_load,
     cache_team_object,
     can_org_access_model,
+    check_model_access_helper,
     delete_cache_key_objects,
     delete_cache_team_object,
     evict_budget_windows_absent_marker,
@@ -1374,6 +1376,7 @@ async def _check_org_team_limits(
     org_table: LiteLLM_OrganizationTable,
     data: NewTeamRequest | UpdateTeamRequest,
     prisma_client: PrismaClient,
+    llm_router: Router | None = None,
 ) -> None:
     """
     Check organization team limits including:
@@ -1403,7 +1406,19 @@ async def _check_org_team_limits(
             pass
         else:
             for m in data.models:
-                if m not in org_table.models:
+                if isinstance(m, str) and m in org_table.models:
+                    continue
+                is_allowed = False
+                if isinstance(m, str) and "*" not in m:
+                    try:
+                        is_allowed = check_model_access_helper(
+                            model=m,
+                            llm_router=llm_router,
+                            models=org_table.models,
+                        )
+                    except re.error:
+                        is_allowed = False
+                if not is_allowed:
                     raise HTTPException(
                         status_code=400,
                         detail={
@@ -2084,6 +2099,7 @@ async def new_team(
                 org_table=org_table,
                 data=data,
                 prisma_client=prisma_client,
+                llm_router=llm_router,
             )
 
         if (
@@ -3015,6 +3031,7 @@ async def update_team(
                     org_table=org_table,
                     data=data,
                     prisma_client=prisma_client,
+                    llm_router=llm_router,
                 )
 
         # A team admin grows its own team's spend ceiling only when granted raise_max_budget, and then
