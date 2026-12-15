@@ -10670,6 +10670,91 @@ async def test_websocket_passthrough_meters_only_client_text_the_upstream_accept
     assert logging_obj.model_call_details["response_cost"] == len("hello") * 0.5
 
 
+def _refuses_frames_naming_another_voice(client_frame: str | bytes) -> str | None:
+    return "this session is authorized for voice-1 only" if b"voice-2" in _as_bytes(client_frame) else None
+
+
+def _as_bytes(client_frame: str | bytes) -> bytes:
+    return client_frame if isinstance(client_frame, bytes) else client_frame.encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refused_frame",
+    [
+        pytest.param({"type": "websocket.receive", "text": "use voice-2"}, id="text frame"),
+        pytest.param({"type": "websocket.receive", "bytes": b"use voice-2"}, id="binary frame"),
+    ],
+)
+async def test_websocket_passthrough_closes_instead_of_relaying_a_client_frame_the_route_refuses(
+    refused_frame: Mapping[str, object],
+):
+    """A refused frame never reaches the upstream and is never metered, the socket closes as a policy violation with
+    the route's reason, and the text delivered before it is still billed."""
+    upstream_ws: Final = RecordingUpstreamWebSocket()
+    websocket: Final = _client_websocket(
+        AsyncMock(
+            side_effect=[
+                {"type": "websocket.receive", "text": "hello"},
+                refused_frame,
+                {"type": "websocket.receive", "text": "sent after the refusal"},
+                {"type": "websocket.disconnect"},
+            ]
+        )
+    )
+
+    with (
+        _patched_websocket_passthrough_environment(upstream_ws),
+        patch(SUCCESS_HANDLER, new_callable=AsyncMock) as success_handler,
+    ):
+        await websocket_passthrough_request(
+            websocket=websocket,
+            target="wss://upstream.example/v1/stream",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            forward_headers=False,
+            endpoint="/provider/v1/stream",
+            accept_websocket=False,
+            meter=_LengthMeter(rate=0.5),
+            client_frame_refusal=_refuses_frames_naming_another_voice,
+        )
+
+    logging_obj: Final = success_handler.call_args.kwargs["logging_obj"]
+    assert [call.args[0] for call in upstream_ws.send.await_args_list] == ["hello"]
+    websocket.close.assert_awaited_once_with(code=1008, reason="this session is authorized for voice-1 only")
+    assert logging_obj.model_call_details["response_cost"] == len("hello") * 0.5
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_relays_every_upstream_frame_but_logs_only_the_ones_the_route_keeps():
+    """An upstream that sends audio as base64 inside JSON would otherwise hold every chunk in memory until the socket
+    closes and then hand them all to the logging callbacks."""
+    ready: Final = json.dumps({"type": "ready", "request_id": "req-1"})
+    audio: Final = json.dumps({"type": "audio", "audio": "AAAA"})
+    end_of_stream: Final = json.dumps({"type": "end_of_stream"})
+    upstream_ws: Final = FakeUpstreamWebSocket(ready, audio, audio, end_of_stream)
+    websocket: Final = _client_websocket(_pending_receive)
+
+    with (
+        _patched_websocket_passthrough_environment(upstream_ws),
+        patch(SUCCESS_HANDLER, new_callable=AsyncMock) as success_handler,
+    ):
+        await websocket_passthrough_request(
+            websocket=websocket,
+            target="wss://upstream.example/v1/stream",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            forward_headers=False,
+            endpoint="/provider/v1/stream",
+            accept_websocket=False,
+            logs_upstream_frame=lambda frame: frame.get("type") != "audio",
+        )
+
+    logged_frames: Final = success_handler.call_args.kwargs["response_body"]
+    assert [call.args[0] for call in websocket.send_text.await_args_list] == [ready, audio, audio, end_of_stream]
+    assert logged_frames == [{"type": "ready", "request_id": "req-1"}, {"type": "end_of_stream"}]
+
+
 @pytest.mark.asyncio
 async def test_websocket_passthrough_vertex_live_setup_ack_names_the_model_but_is_not_billed_as_usage():
     """Vertex Live keeps its special first frame: the setup acknowledgement is forwarded verbatim, read for the

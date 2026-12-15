@@ -13,7 +13,7 @@ from litellm.llms.base_llm.text_to_speech.transformation import (
     TextToSpeechRequestData,
 )
 
-from ..common_utils import GradiumException
+from ..common_utils import GRADIUM_TTS_ENDPOINT_PATH, GradiumException, gradium_tts_url
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -36,7 +36,7 @@ class _GradiumSpeechRequest(BaseModel):
 class GradiumTextToSpeechConfig(BaseTextToSpeechConfig):
     supports_streaming = True
 
-    TTS_ENDPOINT_PATH = "/api/speech/tts"
+    TTS_ENDPOINT_PATH = GRADIUM_TTS_ENDPOINT_PATH
     DEFAULT_OUTPUT_FORMAT = "wav"
 
     VOICE_MAPPINGS: ClassVar[Mapping[str, str]] = {
@@ -203,8 +203,7 @@ class GradiumTextToSpeechConfig(BaseTextToSpeechConfig):
                 model=model,
             )
 
-        root: Final = api_base.rstrip("/").removesuffix("/api")
-        return f"{root}{self.TTS_ENDPOINT_PATH}"
+        return gradium_tts_url(api_base)
 
     def transform_text_to_speech_request(
         self,

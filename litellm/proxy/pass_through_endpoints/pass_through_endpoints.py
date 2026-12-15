@@ -3619,6 +3619,23 @@ def _metered_client_text(meter: WebSocketSessionMeter | None, client_text: str) 
     return 0 if meter is None else meter.measure(client_text)
 
 
+WebsocketClientFrameRefusal: TypeAlias = Callable[[str | bytes], str | None]
+WebsocketUpstreamFrameFilter: TypeAlias = Callable[[Mapping[str, object]], bool]
+
+
+async def _refuses_client_frame(
+    websocket: WebSocket, message: Mapping[str, object], client_frame_refusal: WebsocketClientFrameRefusal | None
+) -> bool:
+    client_frame: Final = message.get("bytes") if message.get("text") is None else message.get("text")
+    if client_frame_refusal is None or not isinstance(client_frame, (str, bytes)):
+        return False
+    reason: Final = client_frame_refusal(client_frame)
+    if reason is None:
+        return False
+    await websocket.close(code=CloseCode.POLICY_VIOLATION, reason=truncated_close_reason(reason))
+    return True
+
+
 def _log_session_usage(logging_obj: LiteLLMLoggingObj, usage: WebSocketSessionUsage) -> None:
     logging_obj.model = usage.model  # rebind-ok: the spend logger reads model and cost off the shared logging object
     logging_obj.model_call_details["model"] = usage.model  # rebind-ok: same shared logging object
@@ -3642,6 +3659,8 @@ async def websocket_passthrough_request(
     builtin_provider_route: bool = False,
     model: str | None = None,
     meter: WebSocketSessionMeter | None = None,
+    client_frame_refusal: WebsocketClientFrameRefusal | None = None,
+    logs_upstream_frame: WebsocketUpstreamFrameFilter | None = None,
 ):
     """
     WebSocket passthrough request handler.
@@ -3663,6 +3682,10 @@ async def websocket_passthrough_request(
         builtin_provider_route: Whether a built-in provider route serves the connection, so its URL names the provider
         model: The model the caller named before connecting, logged on a failure before the setup frame arrives
         meter: Prices the session from the client text frames delivered upstream, for an upstream that reports no usage
+        client_frame_refusal: Optional check of every client frame before it is relayed, returning the reason to close
+            the socket with a policy violation instead of relaying it
+        logs_upstream_frame: Optional choice of the upstream JSON frames kept for logging, for an upstream whose frames
+            carry payloads too large to hold for the length of a session
     """
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.proxy.proxy_server import general_settings_view, proxy_config, proxy_logging_obj
@@ -3927,7 +3950,9 @@ async def websocket_passthrough_request(
                     while True:
                         message = await websocket.receive()
                         message_type = message.get("type")
-                        if message_type == "websocket.disconnect":
+                        if message_type == "websocket.disconnect" or await _refuses_client_frame(
+                            websocket, message, client_frame_refusal
+                        ):
                             break
 
                         text_data: str | None = message.get("text")
@@ -4047,7 +4072,7 @@ async def websocket_passthrough_request(
 
             def record_upstream_frame(upstream_message: str | bytes) -> None:
                 message_data: Final = _json_object_frame(upstream_message)
-                if message_data is None:
+                if message_data is None or (logs_upstream_frame is not None and not logs_upstream_frame(message_data)):
                     return
                 if is_vertex_live and next(json_frame_ordinal) == 0:
                     _extract_vertex_live_model_from_setup_response(message_data)

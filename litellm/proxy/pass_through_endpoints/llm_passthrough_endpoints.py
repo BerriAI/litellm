@@ -100,6 +100,14 @@ from litellm.llms.deepgram.common_utils import (
     deepgram_speak_requested_model,
     deepgram_speak_websocket_target,
 )
+from litellm.llms.gradium.common_utils import (
+    GradiumTTSSession,
+    gradium_tts_character_rate,
+    gradium_tts_logs_upstream_frame,
+    gradium_tts_registry_key,
+    gradium_tts_requested_model,
+    gradium_tts_websocket_target,
+)
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
 from litellm.llms.openai.common_utils import OpenAIError as LiteLLMOpenAIError
 from litellm.llms.openai.common_utils import is_openai_agents_api_path, openai_api_resource
@@ -187,11 +195,13 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     STORED_PROMPT_PROBE_MODEL,
     HttpPassThroughEndpointHelpers,
     UpstreamRequest,
+    WebsocketClientFrameRefusal,
     WebsocketFrameModelAllowed,
     WebsocketFrameModelGate,
     WebsocketFrameModelRefused,
     WebsocketFrameModelVerdict,
     WebsocketUpstreamFrameClassifier,
+    WebsocketUpstreamFrameFilter,
     YieldsToConfiguredPassThroughRoute,
     create_pass_through_route,
     create_websocket_passthrough_route,
@@ -4330,6 +4340,8 @@ class _WebsocketRelay(Protocol):
         client_frame_model_gate: WebsocketFrameModelGate | None = None,
         upstream_frame_kind: WebsocketUpstreamFrameClassifier | None = None,
         meter: WebSocketSessionMeter | None = None,
+        client_frame_refusal: WebsocketClientFrameRefusal | None = None,
+        logs_upstream_frame: WebsocketUpstreamFrameFilter | None = None,
     ) -> None: ...
 
 
@@ -4630,6 +4642,67 @@ async def deepgram_speak_websocket_route(
         endpoint=websocket.url.path,
         accept_websocket=False,
         meter=DeepgramSpeakMeter(target, character_rate),
+    )
+
+
+_GRADIUM_WS_MISSING_KEY_REASON: Final = (
+    "Required 'GRADIUM_API_KEY' in environment to make pass-through calls to Gradium."
+)
+_GRADIUM_WS_MISSING_BASE_REASON: Final = (
+    "Required 'GRADIUM_API_BASE' in environment to make pass-through calls to Gradium."
+)
+_GRADIUM_WS_UNPRICED_REASON: Final = (
+    "No character price for '{registry_key}': add it to the model cost map to enable it"
+)
+
+
+async def gradium_tts_user_api_key_auth(websocket: WebSocket) -> UserAPIKeyAuth:
+    return await user_api_key_auth_websocket_for_model(
+        websocket, model=gradium_tts_registry_key(gradium_tts_requested_model(websocket.url.query))
+    )
+
+
+@router.websocket("/gradium/api/speech/tts")
+async def gradium_tts_websocket_route(
+    websocket: WebSocket,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(gradium_tts_user_api_key_auth)],
+    relay: Annotated[_WebsocketRelay, Depends(_websocket_relay)],
+) -> None:
+    credentials: Final = passthrough_endpoint_router.get_proxy_wide_credentials(
+        custom_llm_provider=litellm.LlmProviders.GRADIUM.value
+    )
+    if credentials is None:
+        await websocket.close(code=1011, reason=_GRADIUM_WS_MISSING_KEY_REASON)
+        return
+    api_base: Final = credentials.api_base or get_secret_str("GRADIUM_API_BASE")
+    if not api_base:
+        await websocket.close(code=1011, reason=_GRADIUM_WS_MISSING_BASE_REASON)
+        return
+
+    await websocket.accept(subprotocol=_negotiated_websocket_subprotocol(websocket))
+    model: Final = gradium_tts_requested_model(websocket.url.query)
+    character_rate: Final = gradium_tts_character_rate(model)
+    if character_rate is None:
+        await websocket.close(
+            code=1008,
+            reason=truncated_close_reason(
+                _GRADIUM_WS_UNPRICED_REASON.format(registry_key=gradium_tts_registry_key(model))
+            ),
+        )
+        return
+
+    session: Final = GradiumTTSSession(model, character_rate)
+    await relay(
+        websocket=websocket,
+        target=gradium_tts_websocket_target(api_base),
+        custom_headers={"x-api-key": credentials.api_key},
+        user_api_key_dict=user_api_key_dict,
+        forward_headers=False,
+        endpoint=websocket.url.path,
+        accept_websocket=False,
+        meter=session,
+        client_frame_refusal=session.refusal,
+        logs_upstream_frame=gradium_tts_logs_upstream_frame,
     )
 
 
