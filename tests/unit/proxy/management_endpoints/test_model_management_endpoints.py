@@ -10918,7 +10918,10 @@ class TestTeamMemberAutoRouterWrites:
         database.transaction.litellm_proxymodeltable.update.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_write_slot_reads_a_row_holding_an_encrypted_format_checked_param(self) -> None:
+    async def test_write_slot_reads_a_row_holding_an_encrypted_format_checked_param(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy import proxy_server
         from litellm.proxy.management_endpoints.model_management_endpoints import _auto_router_capability_slot
         from litellm.proxy.management_helpers.auto_router_permissions import (
             MemberAutoRouterWrite,
@@ -10942,11 +10945,13 @@ class TestTeamMemberAutoRouterWrites:
             default_model="allowed",
         )
 
-        with self._environment(database, row):
-            async with _auto_router_capability_slot(
-                database, effective_params={}, model_id=grant.model_id, member_write=grant
-            ) as table:
-                await table.update(where={"model_id": row.model_id}, data={"updated_by": "owner"})
+        monkeypatch.setattr(proxy_server, "llm_router", self._catalog())
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+
+        async with _auto_router_capability_slot(
+            database, effective_params={}, model_id=grant.model_id, member_write=grant
+        ) as table:
+            await table.update(where={"model_id": row.model_id}, data={"updated_by": "owner"})
 
         database.transaction.litellm_proxymodeltable.update.assert_awaited_once_with(
             where={"model_id": row.model_id}, data={"updated_by": "owner"}
