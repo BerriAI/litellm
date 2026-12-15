@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, TypeAlias, runtime_checkable
 
 from litellm.types.guardrails import PresidioPerRequestConfig
@@ -78,6 +78,7 @@ class ResponsesWebSocketRequestDefaults:
 
     fill_missing: Mapping[str, object]
     overrides: Mapping[str, object]
+    shape_turn: Callable[[Mapping[str, object]], Mapping[str, object]] = field(default=dict)
 
     def merged_into(self, request: Mapping[str, object]) -> dict[str, object]:
-        return {**self.fill_missing, **request, **self.overrides}
+        return dict(self.shape_turn({**self.fill_missing, **request, **self.overrides}))

@@ -3182,6 +3182,27 @@ def test_chat_sends_persistent_reasoning_to_responses_with_one_clock_tool(
     assert response.choices[0].message.content == "hi"
 
 
+def test_chat_sends_persistent_reasoning_to_responses_on_a_custom_api_base_the_deployment_flags(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route], respx_mock: respx.MockRouter
+):
+    gateway_route: Final = respx_mock.post("https://llm-egress.example/v1/responses").respond(
+        content=_BRIDGED_RESPONSE_ANSWER, headers={"content-type": "application/json"}
+    )
+
+    litellm.completion(
+        model="openai/gpt-6.3-transient",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=_PERSISTENT_REASONING,
+        api_base="https://llm-egress.example/v1",
+        model_info={"supports_persistent_reasoning": True},
+        api_key="fake-key",
+    )
+
+    request_body: Final = json.loads(gateway_route.calls[0].request.content)
+    assert request_body["reasoning"] == _PERSISTENT_REASONING
+    assert request_body["tools"] == [{"type": "clock"}]
+
+
 def test_chat_without_persistent_reasoning_adds_no_clock_tool(
     persistent_reasoning_routes: tuple[respx.Route, respx.Route],
 ):

@@ -427,8 +427,13 @@ _TOOL_TURN_HISTORY: Final = (
     [
         ({"reasoning_effort": _PERSISTENT_REASONING}, {"reasoning": {"effort": "low", "summary": "auto"}}, True),
         ({}, {"reasoning": _PERSISTENT_REASONING}, False),
+        (
+            {"reasoning_effort": _PERSISTENT_REASONING},
+            {"reasoning": {"effort": "low"}, "previous_response_id": "resp_stored"},
+            False,
+        ),
     ],
-    ids=["deployment-over-client-effort", "client-reasoning-as-sent"],
+    ids=["deployment-over-client-effort", "client-reasoning-as-sent", "stored-continuation"],
 )
 async def test_aresponses_adds_a_deadline_to_history_sent_back_without_one_only_for_deployment_persistence(
     monkeypatch: pytest.MonkeyPatch,

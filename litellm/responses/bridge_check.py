@@ -612,12 +612,11 @@ def responses_api_bridge_check(
         and not isinstance(supported_endpoints, str)
         and "/v1/responses" in supported_endpoints
     )
-    chat_rejects_persistent_reasoning: Final = (
-        requests_persistent_reasoning(reasoning_effort)
-        and (on_constraint_enforcing_endpoint or on_foundry_openai_endpoint)
-        and (
-            series_row.get("supports_persistent_reasoning") is True
-            or (deployment_model_info or {}).get("supports_persistent_reasoning") is True
+    chat_rejects_persistent_reasoning: Final = requests_persistent_reasoning(reasoning_effort) and (
+        (deployment_model_info or {}).get("supports_persistent_reasoning") is True
+        or (
+            (on_constraint_enforcing_endpoint or on_foundry_openai_endpoint)
+            and series_row.get("supports_persistent_reasoning") is True
         )
     )
     if (

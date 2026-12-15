@@ -4732,6 +4732,109 @@ class TestNativeWebSocketDeploymentDefaults:
         assert dict(defaults.fill_missing) == {"reasoning": {"effort": reasoning_effort}}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("turn", "expected_input_types"),
+        [
+            (
+                {
+                    "input": [
+                        {"role": "user", "content": "Run date"},
+                        {"type": "function_call", "call_id": "call_date", "name": "shell", "arguments": "{}"},
+                        {"type": "function_call_output", "call_id": "call_date", "output": "2026-12-15"},
+                    ]
+                },
+                ["message", "reasoning_deadline", "current_time_reminder", "function_call", "function_call_output"],
+            ),
+            (
+                {
+                    "previous_response_id": "resp_stored",
+                    "input": [{"type": "function_call_output", "call_id": "call_date", "output": "2026-12-15"}],
+                },
+                ["function_call_output"],
+            ),
+        ],
+        ids=["history-sent-back", "stored-continuation"],
+    )
+    async def test_persistent_deployment_turn_gets_persistent_reasoning_and_the_clock_like_http(
+        self, turn: dict[str, object], expected_input_types: list[str]
+    ):
+        from litellm.responses.main import _build_responses_websocket_request_defaults
+
+        persistent: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+        shell_tool: Final = {"type": "function", "name": "shell", "parameters": {"type": "object"}}
+        handler: Final = _make_streaming(
+            authorized_model="gpt-6.3-astra",
+            request_defaults=_build_responses_websocket_request_defaults(
+                {"model": "gpt-6.3-astra", "reasoning_effort": persistent}
+            ),
+        )
+
+        forwarded: Final = json.loads(
+            await handler._mask_response_create(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-6.3-astra",
+                        "reasoning": {"effort": "low", "summary": "auto"},
+                        "tools": [shell_tool],
+                        **turn,
+                    }
+                )
+            )
+        )
+
+        assert forwarded["reasoning"] == {**persistent, "summary": "auto"}
+        assert forwarded["tools"] == [shell_tool, {"type": "clock"}]
+        assert [item.get("type", "message") for item in forwarded["input"]] == expected_input_types
+
+    @pytest.mark.asyncio
+    async def test_persistent_deployment_turn_without_client_reasoning_gets_the_clock(self):
+        from litellm.responses.main import _build_responses_websocket_request_defaults
+
+        persistent: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+        handler: Final = _make_streaming(
+            authorized_model="gpt-6.3-astra",
+            request_defaults=_build_responses_websocket_request_defaults(
+                {"model": "gpt-6.3-astra", "reasoning_effort": persistent}
+            ),
+        )
+
+        forwarded: Final = json.loads(
+            await handler._mask_response_create(
+                json.dumps({"type": "response.create", "model": "gpt-6.3-astra", "input": "hi"})
+            )
+        )
+
+        assert forwarded == {
+            "type": "response.create",
+            "model": "gpt-6.3-astra",
+            "input": "hi",
+            "reasoning": persistent,
+            "tools": [{"type": "clock"}],
+        }
+
+    @pytest.mark.asyncio
+    async def test_persistent_deployment_leaves_a_client_persistent_turn_as_sent(self):
+        from litellm.responses.main import _build_responses_websocket_request_defaults
+
+        handler: Final = _make_streaming(
+            authorized_model="gpt-6.3-astra",
+            request_defaults=_build_responses_websocket_request_defaults(
+                {"model": "gpt-6.3-astra", "reasoning_effort": {"experimental": {"persistent": {"deadline": "24h"}}}}
+            ),
+        )
+        frame: Final = json.dumps(
+            {
+                "type": "response.create",
+                "model": "gpt-6.3-astra",
+                "input": "hi",
+                "reasoning": {"experimental": {"persistent": {"deadline": "2h"}}},
+            }
+        )
+
+        assert await handler._mask_response_create(frame) is frame
+
+    @pytest.mark.asyncio
     async def test_extra_body_type_key_never_replaces_the_frame_type(self):
         from types import MappingProxyType
 

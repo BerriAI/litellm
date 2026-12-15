@@ -2108,7 +2108,7 @@ def responses(
             ResponsesAPIOptionalRequestParams, checked_optional_params
         )
         deployment_persistent_params: Final[Mapping[str, object]] = (
-            checked_optional_params if reasoning_sent_as == "reasoning_effort" else {}
+            checked_optional_params if reasoning_sent_as == "reasoning_effort" and previous_response_id is None else {}
         )
 
         _file_search_dispatch: Final = _responses_try_dispatch_emulated_file_search(
@@ -3297,8 +3297,28 @@ def _first_ws_frame_with_routed_input(first_message: str, routed_input: object) 
     return json.dumps({**frame, "input": routed_input})
 
 
+def _with_deployment_persistent_reasoning(
+    persistent: Mapping[str, object], turn: Mapping[str, object]
+) -> Mapping[str, object]:
+    current: Final = turn.get("reasoning")
+    if requests_persistent_reasoning(current):
+        return turn
+    shaped: Final = with_hosted_clock(
+        {**turn, "reasoning": persistent if current is None else persistent_reasoning_over_effort(current, persistent)}
+    )
+    if "input" not in shaped or shaped.get("previous_response_id") is not None:
+        return shaped
+    return {**shaped, "input": input_with_reasoning_deadline(shaped["input"], shaped)}
+
+
 def _build_responses_websocket_request_defaults(kwargs: Mapping[str, object]) -> ResponsesWebSocketRequestDefaults:
-    default_reasoning: Final = _deployment_reasoning_default(kwargs)
+    deployment_effort: Final = kwargs.get("reasoning_effort")
+    persistent: Final = (
+        _JSON_OBJECT_ADAPTER.validate_python(deployment_effort)
+        if requests_persistent_reasoning(deployment_effort)
+        else None
+    )
+    default_reasoning: Final = None if persistent is not None else _deployment_reasoning_default(kwargs)
     candidate_params: Final[dict[str, object]] = {
         **kwargs,
         **({"reasoning": default_reasoning} if default_reasoning is not None else {}),
@@ -3307,6 +3327,9 @@ def _build_responses_websocket_request_defaults(kwargs: Mapping[str, object]) ->
     return ResponsesWebSocketRequestDefaults(
         fill_missing=MappingProxyType(dict(fill_missing)),
         overrides=MappingProxyType(_JSON_OBJECT_ADAPTER.validate_python(kwargs.get("extra_body")) or {}),
+        **(
+            {"shape_turn": partial(_with_deployment_persistent_reasoning, persistent)} if persistent is not None else {}
+        ),
     )
 
 
