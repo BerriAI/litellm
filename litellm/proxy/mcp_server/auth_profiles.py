@@ -7,6 +7,7 @@ from typing import Final
 from pydantic import SecretStr, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
+from litellm.types.mcp import MCPAuth, MCPAuthType, MCPTransport, MCPTransportType
 from litellm.types.mcp_server.auth_profile import (
     ClientCredentialsAuthProfile,
     MCPAuthProfile,
@@ -52,15 +53,48 @@ def parse_auth_profiles(server: str, raw: object) -> tuple[MCPAuthProfile, ...] 
     return profiles
 
 
+def supports_profile_transport(*, transport: MCPTransportType | None, is_byok: bool, spec_path: str | None) -> bool:
+    return transport != MCPTransport.stdio and not is_byok and not spec_path
+
+
+def takes_profiles(
+    *, transport: MCPTransportType | None, is_byok: bool, spec_path: str | None, auth_type: MCPAuthType, delegated: bool
+) -> bool:
+    return (
+        supports_profile_transport(transport=transport, is_byok=is_byok, spec_path=spec_path)
+        and auth_type not in (MCPAuth.true_passthrough, MCPAuth.oauth_delegate)
+        and not delegated
+    )
+
+
+def profile_host_error(
+    server: str,
+    *,
+    transport: MCPTransportType | None,
+    is_byok: bool,
+    spec_path: str | None,
+    auth_type: MCPAuthType,
+    delegated: bool,
+) -> InvalidAuthProfiles | None:
+    if takes_profiles(
+        transport=transport, is_byok=is_byok, spec_path=spec_path, auth_type=auth_type, delegated=delegated
+    ):
+        return None
+    return InvalidAuthProfiles(
+        f"MCP server '{server}' cannot have additional_auth with stdio, BYOK or OpenAPI, or client-managed authentication"
+    )
+
+
 def _missing_credentials(profile: MCPAuthProfile) -> tuple[str, ...]:
     match profile:
         case StaticAuthProfile():
-            return () if profile.authentication_token else ("authentication_token",)
+            token: Final = profile.authentication_token
+            return () if token and token.get_secret_value().strip() else ("authentication_token",)
         case ClientCredentialsAuthProfile():
             fields: Final = (
                 ("client_id", profile.client_id),
                 ("client_secret", profile.client_secret),
-                ("token_url", profile.token_url),
+                ("token_url", (profile.token_url or "").strip()),
             )
             return tuple(name for name, value in fields if not value)
         case _:  # pragma: no cover - exhaustiveness guard, unreachable while the union holds
