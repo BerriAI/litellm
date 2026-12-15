@@ -427,7 +427,8 @@ lives in [`plumbing/`](./plumbing):
   value, an escaped dot (`a\.b`) reads a key that holds the dot and keeps the backslash in
   the attribute name, numbers and booleans are stamped as text, and a request refused at
   auth gets none of them. An entry not written `spend_logs_metadata.<key>` is logged and
-  ignored, and so is a setting that is not a list. The one
+  ignored. A string setting is read as a comma-separated list, `null` as an empty one, and
+  any other setting that is not a list is logged and ignored. The one
   way onto metrics is a `requester_metadata.<key>` the operator lists in
   `metric_metadata_keys` (`LITELLM_OTEL_METRIC_METADATA_KEYS`). Each listed key is added on top of the
   ceiling, after the filter, as `litellm.metadata.<key>`. A worker keeps the first 100
