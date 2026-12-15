@@ -8,6 +8,7 @@ import { useTranslation } from "react-i18next";
 import { useZodForm } from "@/lib/forms/useZodForm";
 
 import { TagsInput } from "@/app/(dashboard)/guardrails/_components/content_filter/TagsInput";
+import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { FormField } from "@/components/shared/form/FormField";
 import { UtcDateTimeInput } from "@/components/shared/form/UtcDateTimeInput";
 import { Badge } from "@/components/ui/badge";
@@ -192,6 +193,7 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
   teams,
 }) => {
   const { t } = useTranslation();
+  const { premiumUser } = useAuthorized();
   // Neither RHF's blur-based touchedFields nor its resettable dirtyFields matches antd's touched-on-change.
   const [{ has: isFieldTouched, mark: markTouched, clear: clearTouched }] = React.useState(createPricingTouches);
 
@@ -410,6 +412,12 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
               t("modelInfoEditForm.fields.streamTimeout.label"),
               t("modelInfoEditForm.fields.streamTimeout.placeholder"),
               localModelData.litellm_params?.stream_timeout,
+            )}
+            {numberField(
+              "keepalive_timeout",
+              t("modelInfoEditForm.fields.keepaliveTimeout.label"),
+              t("modelInfoEditForm.fields.keepaliveTimeout.placeholder"),
+              localModelData.litellm_params?.keepalive_timeout,
             )}
 
             <div>
@@ -681,11 +689,21 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
             </div>
 
             <div>
-              <FieldLabel>{t("modelInfoEditForm.fields.team.label")}</FieldLabel>
+              <FieldLabel>
+                {t("modelInfoEditForm.fields.team.label")}
+                {!premiumUser && <Hint text={t("addModel.addModelForm.teamByokEnterpriseOnly")} />}
+              </FieldLabel>
               {isEditing ? (
                 <FormField control={form.control} name="team_id">
                   {({ id, value, onChange, onBlur }) => (
-                    <ModelTeamSelect id={id} value={value} onChange={onChange} onBlur={onBlur} teams={teams} />
+                    <ModelTeamSelect
+                      id={id}
+                      value={value}
+                      onChange={onChange}
+                      onBlur={onBlur}
+                      teams={teams}
+                      disabled={!premiumUser}
+                    />
                   )}
                 </FormField>
               ) : (

@@ -57,7 +57,8 @@
     "logger",
     "logged_body",
     "body",
-    "reasons"
+    "reasons",
+    "recovered_error"
   ],
   "record_api_window": [
     "logger",

@@ -11,6 +11,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._internal_context import (
     a_round_of_its_parent_row,
+    applying_global_retries,
     billed_separately,
     internal_sub_call,
     is_internal_call,
@@ -96,7 +97,8 @@ async def bill_first_round_on_failure(
     dispatch: Awaitable[_DispatchResult], *, logging_obj: object, response: object, stream: bool
 ) -> _DispatchResult:
     try:
-        return await dispatch
+        with applying_global_retries():
+            return await dispatch
     except Exception as error:
         if stream or not isinstance(logging_obj, LiteLLMLoggingObject):
             mark_agentic_followup_failure(error, rounds_served_before(error))

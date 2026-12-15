@@ -2380,6 +2380,7 @@ async def test_non_stream_auto_execute_failing_every_retry_bills_each_paid_first
             model="gpt-5.6",
             request_input=logging_obj.model_call_details.get("messages"),
             system_input=None,
+            tools=logging_obj.model_call_details.get("optional_params", {}).get("tools"),
         )
         if not retried_first_rounds
         else None
@@ -2430,7 +2431,8 @@ def _serve_the_demo_mcp_listing(monkeypatch: pytest.MonkeyPatch) -> _ListingReco
         by_name=False,
     )
     demo_server: Final = SimpleNamespace(
-        server_id="demo", name="demo", alias="demo", server_name="demo", auth_type=None, extra_headers=None
+        server_id="demo", name="demo", alias="demo", server_name="demo", auth_type=None, extra_headers=None,
+        uses_auth_profile=False, additional_auth=None, auth_profiles_unreadable=False,
     )
     monkeypatch.setitem(
         sys.modules, "litellm.proxy.proxy_server", SimpleNamespace(proxy_logging_obj=None, prisma_client=None)
@@ -3126,10 +3128,12 @@ async def test_stream_auto_execute_blocked_by_a_post_call_guardrail_keeps_both_r
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.litellm_core_utils.service_tier_utils import get_served_service_tier
     from litellm.proxy.utils import ProxyLogging
 
     monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
-    _serve_responses(respx_mock, monkeypatch, (_streamed(_ROUND_ONE_BODY), _streamed(_ROUND_TWO_BODY)))
+    served_on_the_default_tier: Final = MappingProxyType({**_ROUND_TWO_BODY, "service_tier": "default"})
+    _serve_responses(respx_mock, monkeypatch, (_streamed(_ROUND_ONE_BODY), _streamed(served_on_the_default_tier)))
     recorder: Final = _RoundRecorder()
     logging_obj: Final = _rounds_logging_obj(recorder, "mcp-stream-rounds-blocked")
     blocked: Final = GuardrailRaisedException(guardrail_name="output-policy", message="blocked")
@@ -3153,6 +3157,7 @@ async def test_stream_auto_execute_blocked_by_a_post_call_guardrail_keeps_both_r
     assert (row["prompt_tokens"], row["completion_tokens"]) == (71 + 149, 19 + 5)
     assert row["response_cost"] == pytest.approx(charged_once)
     assert row["cost_breakdown"]["total_cost"] == pytest.approx(charged_once)
+    assert get_served_service_tier(row) == "default"
     client: Final = _final_response(events)
     assert "message" in _output_types(client.output)
     assert "function_call" not in _output_types(client.output)
