@@ -56,6 +56,7 @@ def _record(kwargs):
         "raw_request": (kwargs.get("additional_args") or {}).get("complete_input_dict"),
         "raw_response": kwargs.get("original_response"),
         "served_output": kwargs.get("served_output_texts"),
+        "hidden_params": ((kwargs.get("litellm_params") or {}).get("metadata") or {}).get("hidden_params"),
     }
     with _CAPTURED.open("a") as captured:
         captured.write(json.dumps(record, default=str) + "\\n")
@@ -118,6 +119,23 @@ def _upstream(request: Request) -> Reply:
                 }
             ).encode()
         )
+    if request.target.endswith("/completions") and "/chat/" not in request.target:
+        return Reply(
+            body=json.dumps(
+                {
+                    "id": "cmpl-" + uuid.uuid4().hex,
+                    "object": "text_completion",
+                    "created": 1,
+                    "model": "gpt-3.5-turbo-instruct",
+                    "choices": [{"text": f"answer to {marker}", "index": 0, "logprobs": None, "finish_reason": "stop"}],
+                    "usage": {
+                        "prompt_tokens": _PROMPT_TOKENS,
+                        "completion_tokens": _COMPLETION_TOKENS,
+                        "total_tokens": _PROMPT_TOKENS + _COMPLETION_TOKENS,
+                    },
+                }
+            ).encode()
+        )
     if json.loads(request.body).get("stream") is True:
         return chat_reply("chatcmpl-" + uuid.uuid4().hex, "gpt-4o-mini", f"answer to {marker}", stream=True)
     return Reply(
@@ -163,6 +181,8 @@ def _body(endpoint: str, model: str, marker: str) -> Mapping[str, JsonValue]:
             return {"model": model, "input": marker}
         case "/v1/messages":
             return {"model": model, "max_tokens": 50, "messages": [{"role": "user", "content": marker}]}
+        case "/v1/completions":
+            return {"model": model, "prompt": marker}
         case _:
             return {"model": model, "messages": [{"role": "user", "content": marker}], "cache": {"no-cache": True}}
 
@@ -182,6 +202,7 @@ class _Rig:
     collector: Wire
     bucket: Wire
     model: str
+    text_model: str
     batches: list[Request]  # mutable-ok: drain() consumes the sink queue, later polls must keep earlier batches
     exported: list[Request]  # mutable-ok: drain() consumes the collector queue, later polls must keep earlier spans
     uploads: list[Request]  # mutable-ok: drain() consumes the bucket queue, later polls must keep earlier objects
@@ -199,12 +220,13 @@ class _Rig:
     ) -> _Call:
         alias: Final = f"integration-no-log-mode-{uuid.uuid4().hex}"
         marker: Final = (_REJECTED_PREFIX if rejected else "") + f"prompt-marker-{uuid.uuid4().hex}"
-        key: Final = self.scenario.key(key_alias=alias, models=[self.model], **key_fields)
+        model: Final = self.text_model if endpoint == "/v1/completions" else self.model
+        key: Final = self.scenario.key(key_alias=alias, models=[model], **key_fields)
         response: Final = self.proxy.request(
             "POST",
             endpoint,
             {
-                **_body(endpoint, self.model, marker),
+                **_body(endpoint, model, marker),
                 **({"no-log": True} if no_log else {}),
                 **({"stream": True} if stream else {}),
             },
@@ -314,6 +336,12 @@ def _rig(
             model: Final = scenario.model(
                 api_base=provider.url + "/v1", input_cost_per_token=_INPUT_COST, output_cost_per_token=_OUTPUT_COST
             )
+            text_model: Final = scenario.model(
+                model="text-completion-openai/gpt-3.5-turbo-instruct",
+                api_base=provider.url + "/v1",
+                input_cost_per_token=_INPUT_COST,
+                output_cost_per_token=_OUTPUT_COST,
+            )
             yield _Rig(
                 proxy=proxy,
                 scenario=scenario,
@@ -321,6 +349,7 @@ def _rig(
                 collector=collector,
                 bucket=bucket,
                 model=model,
+                text_model=text_model,
                 batches=[],
                 exported=[],
                 uploads=[],
@@ -426,6 +455,21 @@ def test_redact_mode_keeps_the_raw_prompt_and_answer_of_a_no_log_request_out_of_
         "an ordinary request must reach it with its raw request and answer"
     )
     assert no_log.marker not in no_log_record, no_log_record
+
+
+@pytest.mark.timeout(300)
+def test_redact_mode_keeps_the_answer_of_a_no_log_text_completion_out_of_a_custom_callback_and_spend_logs(
+    redact_rig: _Rig,
+) -> None:
+    rig: Final = redact_rig
+    plain: Final = rig.call(no_log=False, endpoint="/v1/completions")
+    no_log: Final = rig.call(no_log=True, endpoint="/v1/completions")
+
+    plain_record: Final = eventually(lambda: rig.raw_records(plain), lambda found: len(found) == 1, seconds=60)[0]
+    no_log_record: Final = eventually(lambda: rig.raw_records(no_log), lambda found: len(found) == 1, seconds=60)[0]
+    assert f"answer to {plain.marker}" in plain_record, "an ordinary text completion must reach it with its answer"
+    assert no_log.marker not in no_log_record, no_log_record
+    rig.assert_redacted_everywhere(no_log)
 
 
 @pytest.mark.timeout(300)

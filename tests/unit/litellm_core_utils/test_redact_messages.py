@@ -1895,8 +1895,15 @@ def test_redaction_drops_the_raw_provider_request_and_response_of_a_no_log_reque
     logged: tuple[object, str, str],
 ) -> None:
     monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    metadata: Final[dict[str, object]] = {
+        "hidden_params": {"original_response": _RAW_RESPONSE, "model_id": "deployment"}
+    }
     details: Final[dict[str, object]] = {
-        "litellm_params": {"no-log": False, "proxy_server_request": {"body": {"model": "gpt-4o", **client_body}}},
+        "litellm_params": {
+            "no-log": False,
+            "metadata": metadata,
+            "proxy_server_request": {"body": {"model": "gpt-4o", "metadata": metadata, **client_body}},
+        },
         "additional_args": {
             "api_base": "https://api.openai.com/v1",
             "complete_input_dict": provider_request,
@@ -1911,10 +1918,16 @@ def test_redaction_drops_the_raw_provider_request_and_response_of_a_no_log_reque
 
     perform_redaction(details, None)
 
-    assert (details["additional_args"], details["original_response"], details["raw_request_typed_dict"]) == (
+    assert (
+        details["additional_args"],
+        details["original_response"],
+        details["raw_request_typed_dict"],
+        metadata["hidden_params"],
+    ) == (
         {"api_base": "https://api.openai.com/v1", "complete_input_dict": logged[0], "request_str": logged[2]},
         logged[1],
         {"raw_request_api_base": "https://api.openai.com/v1", "raw_request_body": logged[0]},
+        {"original_response": logged[1], "model_id": "deployment"},
     )
 
 

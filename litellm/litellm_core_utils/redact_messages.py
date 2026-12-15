@@ -1095,6 +1095,22 @@ def _redact_hidden_provider_specific_fields(params: Mapping[str, object]) -> Non
             }
 
 
+def _hidden_params_with_redacted_original_response(metadata: object) -> Mapping[str, object] | None:
+    hidden_params: Final = _as_mapping((_as_mapping(metadata) or {}).get("hidden_params"))
+    if hidden_params is None or hidden_params.get("original_response") is None:
+        return None
+    return {**hidden_params, "original_response": REDACTED_BY_LITELLM}
+
+
+def _redact_hidden_original_response(params: Mapping[str, object]) -> None:
+    """Redact the raw provider response copied into metadata hidden_params, keeping each metadata dict."""
+    for metadata in (params.get("metadata"), params.get("litellm_metadata")):
+        if (redacted := _hidden_params_with_redacted_original_response(metadata)) is not None and isinstance(
+            metadata, dict
+        ):
+            metadata["hidden_params"] = redacted
+
+
 def redacted_litellm_params(params: Mapping[str, object], *, redact_request_body: bool = True) -> dict[str, object]:
     """
     Copy of litellm_params without classifier audit fields or baseline route request parameters.
@@ -1133,6 +1149,8 @@ def perform_redaction(
     if params is not None:
         if redact_streaming_responses:
             _redact_hidden_provider_specific_fields(params)
+            if is_redacted_no_log_call(params):
+                _redact_hidden_original_response(params)
         model_call_details["litellm_params"] = redacted_litellm_params(
             params, redact_request_body=redact_streaming_responses
         )
