@@ -5698,7 +5698,7 @@ class PrometheusLogger(CustomLogger):
         otherwise returns None.
         """
         if isinstance(start_time, datetime) and isinstance(end_time, datetime):
-            return (end_time - start_time).total_seconds()
+            return end_time.timestamp() - start_time.timestamp()
         return None
 
     @staticmethod
