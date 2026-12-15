@@ -44,6 +44,21 @@ def test_unchanged_tools_come_back_as_the_original_objects():
     assert all(merged_tool is original_tool for merged_tool, original_tool in zip(merged, original))
 
 
+@pytest.mark.parametrize("namespaced", [False, True], ids=["function", "namespace-member"])
+def test_merge_keeps_type_only_tool_schema_edits(namespaced: bool) -> None:
+    function: Final = {**_function("lookup"), "parameters": {"type": "object", "properties": {"value": {"enum": [1]}}}}
+    original: Final = [{"type": "namespace", "name": "ns", "tools": [function]}] if namespaced else [function]
+    groups: Final = _groups(original)
+    rewritten: Final = copy.deepcopy(_flat(groups))
+    rewritten[0]["function"]["parameters"]["properties"]["value"]["enum"][0] = True
+
+    merged: Final = merge_guardrailed_tools(original, groups, rewritten)
+
+    assert merged is not None
+    merged_function: Final = merged[0]["tools"][0] if namespaced else merged[0]
+    assert merged_function["parameters"]["properties"]["value"]["enum"][0] is True
+
+
 def test_guardrail_reordering_unchanged_tools_keeps_request_order():
     original = [_function("a"), {"type": "namespace", "name": "ns", "tools": [_function("x")]}, {"type": "web_search"}]
     groups = _groups(original)

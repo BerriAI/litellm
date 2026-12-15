@@ -10,7 +10,11 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.llms.base_llm.guardrail_translation.utils import merge_returned_tools_into_request_tools, openai_tool_name
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    guardrail_payloads_equal,
+    merge_returned_tools_into_request_tools,
+    openai_tool_name,
+)
 from litellm.responses.litellm_completion_transformation.custom_tools import custom_tool_grammar_suffix
 from litellm.responses.litellm_completion_transformation.transformation import (
     NAMESPACE_DESCRIPTION_SEPARATOR,
@@ -102,7 +106,10 @@ def _leaves(tool: Tool) -> Mapping[str, object]:
 def _difference(left: Tool, right: Tool) -> int:
     left_leaves: Final = _leaves(_comparable(left, with_description=True))
     right_leaves: Final = _leaves(_comparable(right, with_description=True))
-    return sum(left_leaves.get(key) != right_leaves.get(key) for key in left_leaves.keys() | right_leaves.keys())
+    return sum(
+        not guardrail_payloads_equal(left_leaves.get(key), right_leaves.get(key))
+        for key in left_leaves.keys() | right_leaves.keys()
+    )
 
 
 Anchor: TypeAlias = tuple[int, int]
@@ -187,7 +194,9 @@ def _class_resolution(
         )
     if any(rebuildable[candidate] is None for candidate in candidates):
         return None
-    rebuilt: Final = any(rebuildable[candidate] != rebuildable[candidates[0]] for candidate in candidates)
+    rebuilt: Final = any(
+        not guardrail_payloads_equal(rebuildable[candidate], rebuildable[candidates[0]]) for candidate in candidates
+    )
     claimed: Final = claim(kept, candidates)
     taken: Final = frozenset(claimed)
     return _Resolution(
@@ -371,14 +380,14 @@ def _rebuilt_member(member: Tool, flattened: Tool, guardrailed: Tool, namespace_
         {
             key: _member_description(key, value, prefix, suffix)
             for key, value in _function_fields(guardrailed).items()
-            if flattened_function.get(key) != value
+            if not guardrail_payloads_equal(flattened_function.get(key), value)
         }
     )
     changed_extras: Final = MappingProxyType(
         {
             key: value
             for key, value in guardrailed.items()
-            if key not in _CHAT_TOOL_TOP_LEVEL_KEYS and flattened.get(key) != value
+            if key not in _CHAT_TOOL_TOP_LEVEL_KEYS and not guardrail_payloads_equal(flattened.get(key), value)
         }
     )
     return {**member, **changed_extras, **changed_function}
@@ -395,7 +404,7 @@ def _rebuilt_flattened_members(
         None
         if key not in guardrailed_by_key
         else member
-        if guardrailed_by_key[key] == flattened
+        if guardrail_payloads_equal(flattened, guardrailed_by_key[key])
         else _rebuilt_member(member, flattened, guardrailed_by_key[key], namespace_description)
         for member, flattened, key in zip(flattened_members, flattened_group, group_keys)
     )
@@ -438,7 +447,7 @@ def _merged_original(
     if not group_keys:
         return (original,)
     guardrailed_group: Final = tuple(guardrailed_by_key[key] for key in group_keys if key in guardrailed_by_key)
-    if guardrailed_group == tuple(flattened_group) and rebuilt_keys.isdisjoint(group_keys):
+    if rebuilt_keys.isdisjoint(group_keys) and guardrail_payloads_equal(tuple(flattened_group), guardrailed_group):
         return (original,)
     members: Final = _namespace_members(original) if original.get("type") == "namespace" else ()
     if members and sum(map(_has_chat_tool, members)) == len(flattened_group):
@@ -451,7 +460,7 @@ def _merged_original(
 
 
 def _rebuilds_from_chat_tools(original: Tool, group: Sequence[Tool]) -> bool:
-    return original.get("type") == "function" or tuple(group) == (original,)
+    return original.get("type") == "function" or guardrail_payloads_equal((original,), tuple(group))
 
 
 def _rebuildable_originals(
