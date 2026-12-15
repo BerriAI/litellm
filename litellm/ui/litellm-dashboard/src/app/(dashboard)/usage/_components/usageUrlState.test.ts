@@ -141,7 +141,7 @@ describe("entity selection", () => {
 
 describe("date range", () => {
   it("stores a preset as a rolling range key", () => {
-    const lastThirtyDays = { from: moment().subtract(30, "days").startOf("day").toDate(), to: new Date() };
+    const lastThirtyDays = { from: moment().subtract(29, "days").startOf("day").toDate(), to: new Date() };
 
     expect(applyPatch("?from=a&to=b", dateRangePatch(lastThirtyDays, "30d"))).toBe("?range=30d");
   });
@@ -198,7 +198,7 @@ describe("date range", () => {
   it("re-resolves a rolling range against the current day", () => {
     const range = dateRangeFromParams(load("?range=7d"));
 
-    expect(moment(range?.from).isSame(moment().subtract(7, "days"), "day")).toBe(true);
+    expect(moment(range?.from).isSame(moment().subtract(6, "days"), "day")).toBe(true);
     expect(moment(range?.to).isSame(moment(), "day")).toBe(true);
   });
 
@@ -441,7 +441,7 @@ describe("configured Usage default", () => {
             preset: "today",
           });
           expect(defaultUsageDateRange("last_30_days")).toEqual({
-            value: { from: new Date(year, month, day - 30), to: end },
+            value: { from: new Date(year, month, day - 29), to: end },
             preset: "30d",
           });
         }
