@@ -60,6 +60,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
 )
 from litellm.proxy.management_endpoints.organization_endpoints import organization_member_add
 from litellm.proxy.management_helpers.access_group_team_sync import TEAM_ADVISORY_LOCK_SQL
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import auth_profile_grant_refusal
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     set_object_permission,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # shared with /user/new; result validated below
@@ -220,6 +221,8 @@ def _requested_teams(item: BulkNewUserItem) -> tuple[NewUserRequestTeam, ...]:
 
 
 def _row_error(item: BulkNewUserItem, user_api_key_dict: UserAPIKeyAuth) -> str | None:
+    if (grant_error := auth_profile_grant_refusal("user", item.object_permission)) is not None:
+        return grant_error
     if (
         item.user_role in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
         and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
