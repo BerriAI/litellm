@@ -1037,6 +1037,38 @@ async def test_aresponses_injection_point_sends_nothing_extra_below_gpt_5_6():
         assert "cache_control" not in json.dumps(body)
 
 
+@pytest.mark.asyncio
+async def test_aresponses_ignores_a_client_sent_base_model_stamp_on_an_injection_point(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    api_base: Final = "https://example.databricks.test/serving-endpoints"
+    upstream: Final = respx_mock.post(f"{api_base}/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_forged", "databricks-gpt-oss-20b"))
+    )
+
+    for point in (_SYSTEM_POINT, {**_SYSTEM_POINT, "_litellm_base_model": "databricks/databricks-claude-sonnet-4-5"}):
+        await litellm.aresponses(
+            model="databricks/databricks-gpt-oss-20b",
+            api_base=api_base,
+            api_key="fake-databricks-api-key",
+            input=[
+                {"role": "system", "content": [{"type": "input_text", "text": "You are terse."}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Hello", "prompt_cache_breakpoint": {"mode": "explicit"}}
+                    ],
+                },
+            ],
+            cache_control_injection_points=[point],
+        )
+
+    plain_request, stamped_request = (json.loads(call.request.read())["input"] for call in upstream.calls)
+    assert stamped_request == plain_request
+
+
 @pytest.fixture
 def _no_openai_api_base_override(monkeypatch):
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
