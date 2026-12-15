@@ -346,6 +346,8 @@ def _redaction_opt_in_lifted_from_litellm_metadata(
 
 
 def _redaction_the_request_turned_on(request_fields: ObjectMapping) -> ObjectMapping:
+    if litellm.no_log_mode != "redact":
+        return {}
     flag: Final = request_fields.get("turn_off_message_logging")
     if flag is True or (isinstance(flag, str) and str_to_bool(flag) is True):
         return {"standard_callback_dynamic_params": {"turn_off_message_logging": True}}

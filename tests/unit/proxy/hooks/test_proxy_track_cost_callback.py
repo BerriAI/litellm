@@ -2375,11 +2375,12 @@ async def test_async_post_call_failure_hook_propagates_trace_id_from_logging_obj
 
 
 @pytest.mark.parametrize(
-    ("request_fields", "code_word_is_stored"),
+    ("no_log_mode", "request_fields", "code_word_is_stored"),
     [
-        pytest.param({"turn_off_message_logging": True}, False, id="request-redacts"),
-        pytest.param({"turn_off_message_logging": "true"}, False, id="request-redacts-as-text"),
+        pytest.param("redact", {"turn_off_message_logging": True}, False, id="request-redacts"),
+        pytest.param("redact", {"turn_off_message_logging": "true"}, False, id="request-redacts-as-text"),
         pytest.param(
+            "redact",
             {
                 "turn_off_message_logging": True,
                 "standard_callback_dynamic_params": {"turn_off_message_logging": False},
@@ -2387,16 +2388,18 @@ async def test_async_post_call_failure_hook_propagates_trace_id_from_logging_obj
             False,
             id="request-redacts-over-a-caller-sent-choice",
         ),
-        pytest.param({"turn_off_message_logging": False}, True, id="request-keeps-messages"),
-        pytest.param({"turn_off_message_logging": "False"}, True, id="request-keeps-messages-as-text"),
-        pytest.param({}, True, id="request-says-nothing"),
+        pytest.param("redact", {"turn_off_message_logging": False}, True, id="request-keeps-messages"),
+        pytest.param("redact", {"turn_off_message_logging": "False"}, True, id="request-keeps-messages-as-text"),
+        pytest.param("redact", {}, True, id="request-says-nothing"),
+        pytest.param("skip", {"turn_off_message_logging": True}, True, id="skip-mode-keeps-the-row-as-before"),
     ],
 )
 @pytest.mark.asyncio
 async def test_failure_spend_row_drops_the_prompt_when_the_request_turned_redaction_on(
-    monkeypatch: pytest.MonkeyPatch, request_fields: dict[str, object], code_word_is_stored: bool
+    monkeypatch: pytest.MonkeyPatch, no_log_mode: str, request_fields: dict[str, object], code_word_is_stored: bool
 ) -> None:
     monkeypatch.setenv("STORE_PROMPTS_IN_SPEND_LOGS", "true")
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
     writer: Final = MagicMock(spec=DBSpendUpdateWriter)
     writer.update_database = AsyncMock()
     prompt: Final = "The code word is VERMILION-42. Reply OK."

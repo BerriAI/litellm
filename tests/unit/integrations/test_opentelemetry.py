@@ -2276,15 +2276,17 @@ class TestOpenTelemetry(unittest.TestCase):
 
 
 @pytest.mark.parametrize(
-    ("dynamic_params", "prompt_is_exported"),
+    ("no_log_mode", "dynamic_params", "prompt_is_exported"),
     [
-        pytest.param({"turn_off_message_logging": True}, False, id="request-redacts"),
-        pytest.param({}, True, id="request-keeps-messages"),
+        pytest.param("redact", {"turn_off_message_logging": True}, False, id="request-redacts"),
+        pytest.param("redact", {}, True, id="request-keeps-messages"),
+        pytest.param("skip", {"turn_off_message_logging": True}, True, id="skip-mode-keeps-the-span-as-before"),
     ],
 )
 def test_raw_provider_span_is_left_out_for_a_request_that_redacts_its_messages(
-    monkeypatch: pytest.MonkeyPatch, dynamic_params: dict[str, object], prompt_is_exported: bool
+    monkeypatch: pytest.MonkeyPatch, no_log_mode: str, dynamic_params: dict[str, object], prompt_is_exported: bool
 ) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
     monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
     monkeypatch.setattr(litellm, "turn_off_message_logging", False)
     spans: Final = InMemorySpanExporter()

@@ -1695,7 +1695,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
         if not self._capture_in_span():
             return
-        if should_redact_message_logging(kwargs):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is untyped
+        if litellm.no_log_mode == "redact" and should_redact_message_logging(kwargs):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is untyped
             return
 
         litellm_params: Final = kwargs.get("litellm_params", {})
