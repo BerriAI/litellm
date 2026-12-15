@@ -185,12 +185,18 @@ async def test_disconnect_closes_the_live_response_without_another_request() -> 
 
 
 async def test_bridge_uses_one_opaque_context_for_send_and_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime, timezone
+    from unittest.mock import MagicMock
+
     import respx
 
     import litellm
     from litellm.a2a_protocol.litellm_completion_bridge.handler import A2ACompletionBridgeHandler
     from litellm.a2a_protocol.providers.claude_managed_agents.config import GatewayParams
+    from litellm.a2a_protocol.streaming_iterator import A2AStreamingIterator
+    from litellm.a2a_protocol.utils import A2ARequestUtils
     from litellm.litellm_core_utils.core_helpers import as_str_mapping
+    from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.models.credentials import CredentialItem
 
     credential: Final = CredentialItem(
@@ -218,14 +224,15 @@ async def test_bridge_uses_one_opaque_context_for_send_and_stream(monkeypatch: p
         upstream.post(sessions).mock(side_effect=create)
         upstream.get(sessions + "/sesn_private").mock(return_value=httpx.Response(200, json={"status": "idle"}))
         upstream.post(events).mock(return_value=httpx.Response(200, json={"data": [_INPUT]}))
-        upstream.get(events + "/stream").mock(
-            side_effect=[_stream(_INPUT, _OUTPUT, _IDLE), _stream(_INPUT, _OUTPUT, _IDLE)]
-        )
+        blocks: Final = ("hello", " world", "!")
+        output: Final = {**_OUTPUT, "content": tuple({"type": "text", "text": block} for block in blocks)}
+        upstream.get(events + "/stream").mock(side_effect=[_stream(_INPUT, output, _IDLE) for _ in range(2)])
         first: Final = await A2ACompletionBridgeHandler.handle_non_streaming(
             "rpc", {"message": message}, litellm_params=gateway, api_base=None
         )
         reply: Final = as_str_mapping(first["result"])
-        assert reply is not None and reply["parts"] == [{"kind": "text", "text": "hello"}]
+        text: Final = "".join(blocks)
+        assert reply is not None and reply["parts"] == [{"kind": "text", "text": text}]
         context: Final = reply["contextId"]
         assert isinstance(context, str) and context and context != "sesn_private"
         stream: Final = A2ACompletionBridgeHandler.handle_streaming(
@@ -234,13 +241,29 @@ async def test_bridge_uses_one_opaque_context_for_send_and_stream(monkeypatch: p
             litellm_params=gateway,
             api_base=None,
         )
-        results: Final = tuple([as_str_mapping(event["result"]) async for event in stream])
-        assert len(results) == 4
+        logger: Final = Logging(
+            model="a2a_agent/research",
+            messages=[],
+            stream=True,
+            call_type="asend_message_streaming",
+            start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            litellm_call_id="managed-agent",
+            function_id="managed-agent",
+        )
+        tracked: Final = A2AStreamingIterator(stream, MagicMock(params=None), logger)
+        results: Final = tuple(
+            [as_str_mapping(event["result"]) async for event in tracked if isinstance(event, Mapping)]
+        )
+        usage: Final = litellm.Usage.model_validate(logger.model_call_details.get("usage"))
+        assert usage.completion_tokens == A2ARequestUtils.count_tokens(text)
+        assert len(results) == len(blocks) + 3
         assert all(result is not None and result["contextId"] == context for result in results)
         assert results[0] is not None and results[0]["kind"] == "task"
-        assert results[2] is not None
-        artifact: Final = as_str_mapping(results[2]["artifact"])
-        assert artifact is not None and artifact["parts"] == reply["parts"]
+        for index, block in enumerate(blocks):
+            update: Final = results[index + 2]
+            assert update is not None and update.get("append", False) is (index > 0)
+            artifact: Final = as_str_mapping(update["artifact"])
+            assert artifact is not None and artifact["parts"] == [{"kind": "text", "text": block}]
         assert len(upstream.calls) == 6
 
 

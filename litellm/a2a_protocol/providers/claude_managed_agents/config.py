@@ -1,5 +1,6 @@
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from contextlib import aclosing, asynccontextmanager
+from itertools import count
 from typing import Final, Literal
 from uuid import uuid4
 
@@ -102,7 +103,11 @@ class ClaudeManagedAgentConfig(BaseA2AProviderConfig):
             ctx: Final = A2AStreamingContext(request_id, as_str_mapping(params["message"]) or {}, context_id=context)
             yield A2ACompletionBridgeTransformation.create_task_event(ctx)
             yield A2ACompletionBridgeTransformation.create_status_update_event(ctx, "working")
+            artifact_id: Final = str(uuid4())
+            blocks: Final = count()
             async for part in turn:
                 if isinstance(part, str):
-                    yield A2ACompletionBridgeTransformation.create_artifact_update_event(ctx, part)
+                    yield A2ACompletionBridgeTransformation.create_artifact_update_event(
+                        ctx, part, artifact_id=artifact_id, append=next(blocks) > 0
+                    )
         yield A2ACompletionBridgeTransformation.create_status_update_event(ctx, "completed", final=True)

@@ -294,6 +294,9 @@ class A2ACompletionBridgeTransformation:
     def create_artifact_update_event(
         ctx: A2AStreamingContext,
         text: str,
+        *,
+        artifact_id: str | None = None,
+        append: bool = False,
     ) -> dict[str, object]:
         """
         Create an artifact update event with content.
@@ -301,18 +304,21 @@ class A2ACompletionBridgeTransformation:
         Args:
             ctx: Streaming context
             text: The text content for the artifact
+            artifact_id: Reuse this ID for all blocks of a single artifact.
+            append: Add this block to the existing artifact.
         """
         return {
             "id": ctx.request_id,
             "jsonrpc": "2.0",
             "result": {
                 "artifact": {
-                    "artifactId": str(uuid4()),
+                    "artifactId": artifact_id or str(uuid4()),
                     "name": "response",
                     "parts": [{"kind": "text", "text": text}],
                 },
                 "contextId": ctx.context_id,
                 "kind": "artifact-update",
+                **({"append": True} if append else {}),
                 "taskId": ctx.task_id,
             },
         }

@@ -109,7 +109,7 @@ def managed_gateway(
             frames: Final = (
                 f'data: {{"id":"input{turn}","type":"user.message"}}\n\n'
                 f'data: {{"id":"reply{turn}","type":"agent.message",'
-                f'"content":[{{"type":"text","text":"answer {turn}"}}]}}\n\n'
+                f'"content":[{{"type":"text","text":"answer "}},{{"type":"text","text":"{turn}"}}]}}\n\n'
                 f'data: {{"id":"idle{turn}","type":"session.status_idle","stop_reason":{{"type":"end_turn"}}}}\n\n'
             ).encode()
             return Reply(
@@ -306,7 +306,11 @@ def test_registered_agent_alternates_send_and_stream_on_one_bedrock_session(
         assert history["messageId"] == "second" and history["taskId"] == task["id"]
         assert all(update["taskId"] == task["id"] for update in results[1:])
         assert object_value(results[1]["status"])["state"] == "working"
-        assert object_value(list_value(object_value(results[2]["artifact"])["parts"])[0])["text"] == "answer 1"
+        updates: Final = results[2:-1]
+        artifacts: Final = tuple(object_value(update["artifact"]) for update in updates)
+        assert tuple(object_value(list_value(item["parts"])[0])["text"] for item in artifacts) == ("answer ", "1")
+        assert artifacts[0]["artifactId"] == artifacts[1]["artifactId"]
+        assert not updates[0].get("append") and updates[1]["append"] is True
         assert results[-1]["final"] and object_value(results[-1]["status"])["state"] == "completed"
         assert {string_value(part["contextId"]) for part in results} == {context}
 
