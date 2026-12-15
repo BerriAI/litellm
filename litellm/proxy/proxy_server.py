@@ -20333,6 +20333,11 @@ async def model_settings():
 #### ALERTING MANAGEMENT ENDPOINTS ####
 
 
+class _AlertingFieldInfo(_FieldWithDefault, Protocol):
+    @property
+    def description(self) -> str | None: ...
+
+
 def _nested_setting_source(
     settings: SettingsStore,
     db_values: Mapping[str, JsonValue],
@@ -20377,7 +20382,7 @@ def _alerting_field_response(
     config_values: Mapping[str, JsonValue],
     allowed_args: Mapping[str, str],
     field_name: str,
-    field_info: _FieldWithDefault,
+    field_info: _AlertingFieldInfo,
 ) -> ConfigList:
     field_default: Final[JsonValue] = _get_field_default(field_info)
     field_source: Final[FieldSource] = _nested_setting_source(
