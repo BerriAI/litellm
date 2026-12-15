@@ -483,7 +483,11 @@ class AzureAIStudioConfig(OpenAIConfig):
             **foundry_effort,
         }
         mapped_params: Final = _without_rejected_params(openai_params, model, base_model)
-        if "gpt-5-chat" not in model.rsplit("/", 1)[-1] or "max_tokens" not in mapped_params:
+        if (
+            "gpt-5-chat" not in model.rsplit("/", 1)[-1]
+            or "max_tokens" not in mapped_params
+            or _lacks_capability(model, base_model, "supports_max_completion_tokens")
+        ):
             return mapped_params
         return {
             **{param: value for param, value in mapped_params.items() if param != "max_tokens"},
