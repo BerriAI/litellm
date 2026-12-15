@@ -40,6 +40,7 @@ from litellm.litellm_core_utils.redact_messages import (
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.main import mock_responses_api_response
 from litellm.responses.utils import responses_api_response_keeping_valid_fields
+from litellm.types.llms.openai import ResponseCompletedEvent
 from litellm.types.router import BaselineRouteStamp
 from litellm.types.utils import (
     ModelResponse,
@@ -1679,6 +1680,194 @@ async def test_logger_opted_out_of_message_logging_gets_its_own_hook_output_on_a
     await logging_obj.async_success_handler(result=chunk, start_time=datetime.now(), end_time=datetime.now())
 
     assert recorder.seen == ({"text": REDACTED_BY_LITELLM, "hook_tag": "added-by-hook"},)
+
+
+HOOK_NOTE: Final = "added-by-hook"
+METADATA_KEYS: Final = ("metadata", "litellm_metadata")
+STREAMED_REPLY_KEYS: Final = ("complete_streaming_response", "async_complete_streaming_response", "complete_response")
+
+
+def _logging_with_callbacks(call_type: str, *, stream: bool, callbacks: list[CustomLogger]) -> Logging:
+    is_async: Final = call_type.startswith("a")
+    return Logging(
+        model="gpt-5-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+        call_type=call_type,
+        start_time=datetime.now(),
+        litellm_call_id=call_type,
+        function_id=call_type,
+        dynamic_success_callbacks=None if is_async else callbacks,
+        dynamic_async_success_callbacks=callbacks if is_async else None,
+    )
+
+
+async def _log_success(logging_obj: Logging, call_type: str, result: object) -> None:
+    if call_type.startswith("a"):
+        await logging_obj.async_success_handler(result=result, start_time=datetime.now(), end_time=datetime.now())
+        return
+    logging_obj.success_handler(result=result, start_time=datetime.now(), end_time=datetime.now())
+
+
+def _metadata_by_location(kwargs: Mapping[str, object]) -> Mapping[str, dict[str, object]]:
+    params: Final = kwargs["litellm_params"]
+    return {
+        **{key: kwargs[key] for key in METADATA_KEYS if isinstance(kwargs.get(key), dict)},
+        **{f"litellm_params.{key}": params[key] for key in METADATA_KEYS if isinstance(params.get(key), dict)},
+    }
+
+
+def _noted_locations(kwargs: Mapping[str, object]) -> tuple[str, ...]:
+    return tuple(
+        sorted(
+            location
+            for location, metadata in _metadata_by_location(kwargs).items()
+            if metadata.get("hook_note") == HOOK_NOTE
+        )
+    )
+
+
+class _MetadataNoteRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.seen: tuple[tuple[str, ...], ...] = ()
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.seen = (*self.seen, _noted_locations(kwargs))
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+class _MetadataNotingRecorder(_MetadataNoteRecorder):
+    def logging_hook(self, kwargs, result, call_type):
+        for metadata in _metadata_by_location(kwargs).values():
+            metadata["hook_note"] = HOOK_NOTE
+        return kwargs, result
+
+    async def async_logging_hook(self, kwargs, result, call_type):
+        return self.logging_hook(kwargs, result, call_type)
+
+
+@pytest.mark.usefixtures("isolate_litellm_state")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_keeps_its_hook_metadata_writes_from_the_next_logger(
+    call_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    opted_out_logger: Final = _MetadataNotingRecorder(message_logging=False)
+    plain_logger: Final = _MetadataNoteRecorder()
+    logging_obj: Final = _logging_with_callbacks(call_type, stream=False, callbacks=[opted_out_logger, plain_logger])
+    logging_obj.update_environment_variables(
+        model="gpt-5-mini",
+        user=None,
+        optional_params={},
+        litellm_params={
+            "litellm_call_id": call_type,
+            "metadata": {"user_api_key_alias": "team-key"},
+            "litellm_metadata": {"user_api_key_alias": "team-key"},
+        },
+        custom_llm_provider="openai",
+        metadata={"request_tag": "nightly"},
+        litellm_metadata={"request_tag": "nightly"},
+    )
+    reply: Final = litellm.ModelResponse(
+        choices=[litellm.Choices(message=litellm.Message(content="hello", role="assistant"))]
+    )
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert (opted_out_logger.seen, plain_logger.seen) == (
+        (("litellm_metadata", "litellm_params.litellm_metadata", "litellm_params.metadata", "metadata"),),
+        ((),),
+    )
+
+
+class _StreamedReplyRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: tuple[object, ...] = ()
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.seen = (*self.seen, response_obj.id)
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+class _StreamedReplyTaggingRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__(message_logging=False)
+        self.returned: tuple[object, ...] = ()
+        self.seen: tuple[frozenset[int], ...] = ()
+
+    def logging_hook(self, kwargs, result, call_type):
+        if not isinstance(result, (ModelResponse, ResponsesAPIResponse)):
+            return kwargs, result
+        tagged = result.model_copy(update={"id": HOOK_NOTE})
+        self.returned = (*self.returned, tagged)
+        return kwargs, tagged
+
+    async def async_logging_hook(self, kwargs, result, call_type):
+        return self.logging_hook(kwargs, result, call_type)
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        streamed_replies = (kwargs[key] for key in STREAMED_REPLY_KEYS if key in kwargs)
+        self.seen = (*self.seen, frozenset(map(id, (response_obj, *streamed_replies))))
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+def _chat_stream_end() -> tuple[object, str]:
+    reply: Final = litellm.ModelResponse(
+        choices=[litellm.Choices(message=litellm.Message(content="hello", role="assistant"))]
+    )
+    return reply, reply.id
+
+
+def _responses_stream_end() -> tuple[object, str]:
+    reply: Final = mock_responses_api_response("hello")
+    return ResponseCompletedEvent(type="response.completed", response=reply), reply.id
+
+
+@pytest.mark.usefixtures("isolate_litellm_state")
+@pytest.mark.parametrize(
+    ("call_type", "stream_end"),
+    [
+        ("completion", _chat_stream_end),
+        ("acompletion", _chat_stream_end),
+        ("responses", _responses_stream_end),
+        ("aresponses", _responses_stream_end),
+    ],
+)
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_gets_the_streamed_reply_its_hook_returned(
+    call_type: str, stream_end, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    opted_out_logger: Final = _StreamedReplyTaggingRecorder()
+    plain_loggers: Final = (_StreamedReplyRecorder(), _StreamedReplyRecorder())
+    logging_obj: Final = _logging_with_callbacks(
+        call_type, stream=True, callbacks=[plain_loggers[0], opted_out_logger, plain_loggers[1]]
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5-mini",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    last_event, served_id = stream_end()
+
+    await _log_success(logging_obj, call_type, last_event)
+
+    assert len(opted_out_logger.returned) == 1
+    assert (opted_out_logger.seen, tuple(logger.seen for logger in plain_loggers)) == (
+        (frozenset({id(opted_out_logger.returned[0])}),),
+        ((served_id,), (served_id,)),
+    )
 
 
 class _OptedOutShadowEvalRecorder(ShadowEvalLogger):

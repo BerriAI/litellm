@@ -60,12 +60,16 @@ def redacted_model_call_details_for_custom_logger(
     """
     Returns a copy of model_call_details with the request messages, request fields and streaming responses
     redacted when the custom logger has opted out of message logging. The shared model_call_details is left
-    untouched so other callbacks and the spend log still receive the unredacted values.
+    untouched so other callbacks and the spend log still receive the unredacted values, and the metadata dicts are
+    the logger's own so a hook writing into them reaches no other callback.
     """
     if not opted_out_of_message_logging(custom_logger):
         return model_call_details
+    params: Final = _as_mapping(model_call_details.get("litellm_params"))
     redacted_details: Final = {
         **model_call_details,
+        **_metadata_copies(model_call_details),
+        **({"litellm_params": {**params, **_metadata_copies(params)}} if params is not None else {}),
         **{
             streaming_key: _redacted_streaming_response_copy(model_call_details[streaming_key])
             for streaming_key in ("complete_streaming_response", "async_complete_streaming_response")
@@ -74,6 +78,13 @@ def redacted_model_call_details_for_custom_logger(
     }
     perform_redaction(redacted_details, None, redact_streaming_responses=False)
     return redacted_details
+
+
+_METADATA_KEYS: Final = ("metadata", "litellm_metadata")
+
+
+def _metadata_copies(details: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: dict(metadata) for key in _METADATA_KEYS if (metadata := _as_mapping(details.get(key))) is not None}
 
 
 def _redacted_streaming_response_copy(streaming_response):
