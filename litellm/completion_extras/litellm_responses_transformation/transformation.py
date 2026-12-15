@@ -2834,13 +2834,14 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             )
         elif event_type == ResponsesAPIStreamEvents.OUTPUT_TEXT_ANNOTATION_ADDED.value:
             annotation: Final = require_attributes(stream_event, _StreamEvent, "get").get("annotation")
+            citation: Final = _STREAM_ITEM.validate_python(annotation) if isinstance(annotation, dict) else None
             return ModelResponseStream(
                 choices=[
                     StreamingChoices(
                         index=0,
                         delta=Delta(
-                            annotations=[_shift_annotation(_STREAM_ITEM.validate_python(annotation), annotation_offset)]
-                            if isinstance(annotation, dict)
+                            annotations=[_shift_annotation(citation, annotation_offset)]
+                            if citation is not None and citation.get("type") == "url_citation"
                             else None
                         ),
                         finish_reason=None,

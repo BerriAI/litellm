@@ -1550,6 +1550,14 @@ def test_bridged_chat_stream_carries_the_annotations_the_non_stream_reply_has(
         *itertools.chain.from_iterable(
             (
                 *_cited_message_events(index, message),
+                {
+                    "type": "response.output_text.annotation.added",
+                    "output_index": index,
+                    "item_id": message["id"],
+                    "content_index": 0,
+                    "annotation_index": 1,
+                    "annotation": {"type": "file_citation", "file_id": "file_1", "filename": "a.txt", "index": 0},
+                },
                 {"type": "response.output_item.done", "output_index": index, "item": message},
             )
             for index, message in enumerate(messages)
