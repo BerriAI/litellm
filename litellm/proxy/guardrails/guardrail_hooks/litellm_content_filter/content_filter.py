@@ -1192,11 +1192,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                     # Use word boundary for single words to avoid false positives
                     if " " in block_word:
                         # Multi-word phrase
-                        if (
-                            _contains_whole_phrase(block_word, sentence_lower)
-                            if match_whole_words
-                            else block_word in sentence_lower
-                        ):
+                        if block_word in sentence_lower:
                             block_word_found = block_word
                             break
                     else:
