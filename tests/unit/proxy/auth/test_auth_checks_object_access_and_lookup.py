@@ -6106,6 +6106,42 @@ async def test_runtime_alert_checks_skip_non_ascii_digit_thresholds_without_rais
 
 
 @pytest.mark.asyncio
+async def test_configured_personal_key_teams_keeps_over_budget_team_without_budget_side_effects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.auth import auth_checks
+
+    cache: Final = UserApiKeyCache()
+    logging_obj: Final = ProxyLogging(user_api_key_cache=cache)
+    owner: Final = LiteLLM_UserTable(user_id="owner", teams=["team-a"])
+    team: Final = LiteLLM_TeamTable(team_id="team-a")
+    membership: Final = LiteLLM_TeamMembership(
+        user_id="owner",
+        team_id="team-a",
+        spend=10.0,
+        litellm_budget_table=LiteLLM_BudgetTable(max_budget=5.0),
+    )
+    budget_check: Final = AsyncMock(side_effect=AssertionError("configured teams must not run budget checks"))
+
+    monkeypatch.setattr(auth_checks, "get_user_object", AsyncMock(return_value=owner))
+    monkeypatch.setattr(auth_checks, "get_team_object", AsyncMock(return_value=team))
+    monkeypatch.setattr(auth_checks, "get_team_membership", AsyncMock(return_value=membership))
+    monkeypatch.setattr(auth_checks, "_personal_key_team_within_budget", budget_check)
+
+    result: Final = await auth_checks.configured_personal_key_teams(
+        valid_token=UserAPIKeyAuth(api_key="<API_KEY>", user_id="owner"),
+        prisma_client=MagicMock(),
+        user_api_key_cache=cache,
+        proxy_logging_obj=logging_obj,
+    )
+
+    assert tuple(candidate.team_id for candidate in result.teams) == ("team-a",)
+    assert result.withheld == ()
+    assert result.unreadable is False
+    budget_check.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_personal_key_owner_teams_reports_over_budget_and_blocked_teams(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
