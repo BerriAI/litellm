@@ -1,0 +1,17 @@
+load      base_off_ec9332f412c   n= 600 c= 50 statuses={'200': 600} p50=125.3 p95=533.8 max=1538.2 rps=237.8 tr={'caller': 600, 'new': 0, 'absent': 0}
+load      head_off_ec9332f412c   n= 600 c= 50 statuses={'200': 600} p50=173.1 p95=693.0 max=1308.5 rps=191.1 tr={'caller': 600, 'new': 0, 'absent': 0}
+load      base_env_ec9332f412c   n= 600 c= 50 statuses={'200': 600} p50=93.4 p95=580.3 max=1325.9 rps=246.4 tr={'caller': 600, 'new': 0, 'absent': 0}
+load      head_env_ec9332f412c   n= 600 c= 50 statuses={'200': 600} p50=128.0 p95=484.3 max=1116.1 rps=251.6 tr={'caller': 0, 'new': 600, 'absent': 0}
+load      base_cfg_ec9332f412c   n= 600 c= 50 statuses={'200': 600} p50=129.3 p95=552.6 max=947.6 rps=257.0 tr={'caller': 600, 'new': 0, 'absent': 0}
+load      head_cfg_ec9332f412c   n= 600 c= 50 statuses={'200': 600} p50=137.6 p95=462.0 max=1402.2 rps=256.7 tr={'caller': 0, 'new': 600, 'absent': 0}
+spike     base_env_ec9332f412c   n=  60 c= 60 statuses={'200': 60} p50=1104.9 p95=1293.7 max=1546.0 rps=38.3 tr={'caller': 60, 'new': 0, 'absent': 0}
+spike     head_env_ec9332f412c   n=  60 c= 60 statuses={'200': 60} p50=1070.3 p95=1298.4 max=1658.6 rps=35.6 tr={'caller': 0, 'new': 60, 'absent': 0}
+spike     head_cfg_ec9332f412c   n=  60 c= 60 statuses={'200': 60} p50=1039.1 p95=1290.8 max=1420.0 rps=41.4 tr={'caller': 0, 'new': 60, 'absent': 0}
+spike     head_off_ec9332f412c   n=  60 c= 60 statuses={'200': 60} p50=1232.2 p95=1570.6 max=1894.1 rps=31.0 tr={'caller': 60, 'new': 0, 'absent': 0}
+cancel    base_off_ec9332f412c   n=  40 c= 40 statuses={'200-dropped': 40} p50=800.8 p95=955.7 max=1018.5 rps=38.3 tr={'caller': 40, 'new': 0, 'absent': 0}
+cancel    head_off_ec9332f412c   n=  40 c= 40 statuses={'200-dropped': 40} p50=725.9 p95=953.0 max=1006.4 rps=38.9 tr={'caller': 40, 'new': 0, 'absent': 0}
+cancel    head_env_ec9332f412c   n=  40 c= 40 statuses={'200-dropped': 40} p50=780.4 p95=1058.0 max=1078.1 rps=36.4 tr={'caller': 0, 'new': 40, 'absent': 0}
+cancel    head_cfg_ec9332f412c   n=  40 c= 40 statuses={'200-dropped': 40} p50=1039.6 p95=1275.0 max=1433.3 rps=27.4 tr={'caller': 0, 'new': 40, 'absent': 0}
+ws_abort  head_off_ec9332f412c   n=  20 c= 20 statuses={'101': 20} p50=91.7 p95=128.8 max=131.3 rps=115.0 tr={'caller': 0, 'new': 0, 'absent': 20}
+ws_abort  head_env_ec9332f412c   n=  20 c= 20 statuses={'101': 20} p50=61.4 p95=85.8 max=89.2 rps=166.4 tr={'caller': 0, 'new': 0, 'absent': 20}
+ws_abort  head_cfg_ec9332f412c   n=  20 c= 20 statuses={'101': 20} p50=64.9 p95=87.5 max=90.4 rps=164.5 tr={'caller': 0, 'new': 0, 'absent': 20}
