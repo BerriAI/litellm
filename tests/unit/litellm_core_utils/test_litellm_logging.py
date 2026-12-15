@@ -1529,6 +1529,34 @@ def test_use_custom_pricing_not_detected_litellm_metadata_no_pricing():
     assert use_custom_pricing_for_model(litellm_params) is False
 
 
+class _ReadCountingDict(dict[str, object]):
+    reads: ClassVar[int] = 0
+
+    def get(self, key: str, default: object = None) -> object:
+        type(self).reads += 1
+        return super().get(key, default)
+
+    def __getitem__(self, key: str) -> object:
+        type(self).reads += 1
+        return super().__getitem__(key)
+
+
+def test_use_custom_pricing_check_reads_only_the_fields_the_request_carries(monkeypatch: pytest.MonkeyPatch):
+    from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
+
+    monkeypatch.setattr(_ReadCountingDict, "reads", 0)
+    model_info = _ReadCountingDict(id="some-id", db_model=False)
+    litellm_params = _ReadCountingDict(
+        custom_llm_provider="openai", api_base=None, metadata=_ReadCountingDict(model_info=model_info)
+    )
+
+    assert use_custom_pricing_for_model(litellm_params) is False
+    carried_fields = len(litellm_params) + len(litellm_params["metadata"]) + len(model_info)
+    assert _ReadCountingDict.reads <= carried_fields, (
+        f"{_ReadCountingDict.reads} reads for a request carrying {carried_fields - 1} fields and no pricing"
+    )
+
+
 def test_response_cost_calculator_uses_router_model_id_from_litellm_metadata():
     """response_cost_calculator should extract router_model_id from
     litellm_params.litellm_metadata.model_info.id when the result object
