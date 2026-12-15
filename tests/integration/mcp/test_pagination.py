@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Final, Literal
@@ -8,11 +8,19 @@ import httpx
 import pytest
 import yaml
 from integration._support.client import Gateway
-from integration._support.mcp import McpPeer, paginated_mcp_peer
+from integration._support.mcp import McpPeer, paginated_mcp_peer, tool_calls
 from integration._support.process import owned_proxy
 from mcp import ClientSession, MCPError
+from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamable_http_client
-from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, DiscoverResult, PaginatedRequestParams
+from mcp.types import (
+    CallToolRequest,
+    CallToolRequestParams,
+    CallToolResult,
+    DiscoverResult,
+    PaginatedRequestParams,
+    TextContent,
+)
 
 from litellm.mcp_client.client import MCPClient
 from litellm.types.mcp import MCPTransport
@@ -36,8 +44,11 @@ async def catalog_session(
                 yield session
 
 
-def config_file(directory: Path, upstream: str | Mapping[str, str], protocol: str | None = None) -> Path:
+def config_file(
+    directory: Path, upstream: str | Mapping[str, str], protocol: str | None = None, *, advertise_modern: bool = False
+) -> Path:
     servers: Final = {"pages": upstream} if isinstance(upstream, str) else upstream
+    modern: Final = advertise_modern or protocol == "2026-07-28"
     config = directory / "proxy.yaml"
     config.write_text(
         yaml.safe_dump(
@@ -47,11 +58,26 @@ def config_file(directory: Path, upstream: str | Mapping[str, str], protocol: st
                     name: {"url": url, "transport": "http", **({"protocol_version": protocol} if protocol else {})}
                     for name, url in servers.items()
                 },
-                "general_settings": {"master_key": MASTER_KEY, "store_model_in_db": False, **({"mcp_advertised_versions": ["2025-11-25", "2026-07-28"]} if protocol == "2026-07-28" else {})},
+                "general_settings": {
+                    "master_key": MASTER_KEY,
+                    "store_model_in_db": False,
+                    **({"mcp_advertised_versions": ["2025-11-25", "2026-07-28"]} if modern else {}),
+                },
             }
         )
     )
     return config
+
+
+def wait_for_startup_mapping_sessions(peer: McpPeer, worker_count: int) -> None:
+    def events() -> Iterator[dict[str, object]]:
+        yield from peer.drain()
+        while True:
+            yield peer.calls.get(timeout=30)
+
+    completed: Final = (event for event in events() if event.get("method") == "DELETE")
+    for _ in range(worker_count):
+        next(completed)
 
 
 REMOVE_DATABASE = ("DATABASE_URL", "DATABASE_URL_READ_REPLICA", "LITELLM_LICENSE", "LITELLM_LICENSE_PATH")
@@ -228,7 +254,14 @@ def test_continuations_reauthorize_and_reject_registry_changes(
             config = tmp_path / "database-proxy.yaml"
             config.write_text(
                 yaml.safe_dump(
-                    {"model_list": [], "general_settings": {"master_key": seed.key, "store_model_in_db": True, "mcp_advertised_versions": ["2025-11-25", "2026-07-28"]}}
+                    {
+                        "model_list": [],
+                        "general_settings": {
+                            "master_key": seed.key,
+                            "store_model_in_db": True,
+                            "mcp_advertised_versions": ["2025-11-25", "2026-07-28"],
+                        },
+                    }
                 )
             )
             environment = {
@@ -432,7 +465,9 @@ def test_failed_upstream_continuation_requires_restart_for_every_catalog(tmp_pat
 
 
 @pytest.mark.parametrize("foreign", [{"foreign": {"status": "error", "message": "foreign outcome"}}, "malformed"])
-def test_optional_catalog_ignores_upstream_gateway_outcomes(tmp_path: Path, foreign: Mapping[str, object] | str) -> None:
+def test_optional_catalog_ignores_upstream_gateway_outcomes(
+    tmp_path: Path, foreign: Mapping[str, object] | str
+) -> None:
     from litellm.proxy.mcp_server.faults.list_outcomes import SERVER_OUTCOMES_META_KEY
 
     async def exercise(gateway):
@@ -489,35 +524,85 @@ def test_complete_initial_page_keeps_bare_routes_with_a_cached_database_revision
     with scratch_database() as database_url:
         monkeypatch.setenv("DATABASE_URL", database_url)
         subprocess.run(
-            [sys.executable, "-I", "-m", "prisma", "db", "push", "--schema",
-             "litellm/proxy/schema.prisma", "--skip-generate"],
-            check=True, capture_output=True, text=True,
+            [
+                sys.executable,
+                "-I",
+                "-m",
+                "prisma",
+                "db",
+                "push",
+                "--schema",
+                "litellm/proxy/schema.prisma",
+                "--skip-generate",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
         )
         subprocess.run(
-            [sys.executable, "-I", "-m", "prisma", "db", "execute", "--schema",
-             "litellm/proxy/schema.prisma", "--file",
-             "litellm/proxy-extras/litellm_proxy_extras/migrations/20260923000000_add_mcp_catalog_revision_trigger/migration.sql"],
-            check=True, capture_output=True, text=True,
+            [
+                sys.executable,
+                "-I",
+                "-m",
+                "prisma",
+                "db",
+                "execute",
+                "--schema",
+                "litellm/proxy/schema.prisma",
+                "--file",
+                "litellm/proxy-extras/litellm_proxy_extras/migrations/20260923000000_add_mcp_catalog_revision_trigger/migration.sql",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
         )
-        with paginated_mcp_peer(page_size=3) as first, paginated_mcp_peer(page_size=3) as second, httpx.Client() as client:
+        with (
+            paginated_mcp_peer(page_size=3) as first,
+            paginated_mcp_peer(page_size=3) as second,
+            httpx.Client() as client,
+        ):
             seed: Final = Gateway(client, MASTER_KEY, first.url)
             config = tmp_path / "database-proxy.yaml"
-            config.write_text(yaml.safe_dump({
-                "model_list": [], "general_settings": {"master_key": seed.key, "store_model_in_db": True},
-            }))
-            environment = {"DATABASE_URL": database_url, "DISABLE_SCHEMA_UPDATE": "true", "LITELLM_SALT_KEY": "shared-pagination-test"}
-            with owned_proxy(
-                seed, tmp_path / "proxy", environment, config=config, database_setup=(),
-                remove_environment=("DATABASE_URL_READ_REPLICA", "LITELLM_LICENSE", "LITELLM_LICENSE_PATH"),
-            ) as gateway, gateway.scenario() as scenario:
+            config.write_text(
+                yaml.safe_dump(
+                    {
+                        "model_list": [],
+                        "general_settings": {"master_key": seed.key, "store_model_in_db": True},
+                    }
+                )
+            )
+            environment = {
+                "DATABASE_URL": database_url,
+                "DISABLE_SCHEMA_UPDATE": "true",
+                "LITELLM_SALT_KEY": "shared-pagination-test",
+            }
+            with (
+                owned_proxy(
+                    seed,
+                    tmp_path / "proxy",
+                    environment,
+                    config=config,
+                    database_setup=(),
+                    remove_environment=("DATABASE_URL_READ_REPLICA", "LITELLM_LICENSE", "LITELLM_LICENSE_PATH"),
+                ) as gateway,
+                gateway.scenario() as scenario,
+            ):
                 first_id = register_mcp(scenario, first, "first")
                 second_id = register_mcp(scenario, second, "second")
                 owner = scenario.key(object_permission={"mcp_servers": [second_id]})
-                warm = gateway.client.get("/mcp-rest/tools/list", headers={"Authorization": "Bearer " + gateway.key}, params={"server_id": first_id})
+                warm = gateway.client.get(
+                    "/mcp-rest/tools/list",
+                    headers={"Authorization": "Bearer " + gateway.key},
+                    params={"server_id": first_id},
+                )
                 assert warm.status_code == 200, warm.text
                 # A no-op SQL writer bumps the trigger revision without changing either server.
                 write_rows('UPDATE "LiteLLM_MCPServerTable" SET "alias" = "alias" WHERE "server_id" = %s', (first_id,))
-                warm = gateway.client.get("/mcp-rest/tools/list", headers={"Authorization": "Bearer " + gateway.key}, params={"server_id": first_id})
+                warm = gateway.client.get(
+                    "/mcp-rest/tools/list",
+                    headers={"Authorization": "Bearer " + gateway.key},
+                    params={"server_id": first_id},
+                )
                 assert warm.status_code == 200, warm.text
                 query = 'SELECT "reload_revision" FROM "LiteLLM_Config" WHERE "param_name" = %s'
                 revision = read_rows(query, ("mcp_catalog",))
@@ -540,18 +625,46 @@ def test_missing_user_keeps_explicit_key_and_team_grants(
     with scratch_database() as database_url:
         monkeypatch.setenv("DATABASE_URL", database_url)
         subprocess.run(
-            [sys.executable, "-I", "-m", "prisma", "db", "push", "--schema",
-             "litellm/proxy/schema.prisma", "--skip-generate"],
-            check=True, capture_output=True, text=True,
+            [
+                sys.executable,
+                "-I",
+                "-m",
+                "prisma",
+                "db",
+                "push",
+                "--schema",
+                "litellm/proxy/schema.prisma",
+                "--skip-generate",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
         )
-        with paginated_mcp_peer(page_size=3) as allowed, paginated_mcp_peer(page_size=3) as private, httpx.Client() as client:
+        with (
+            paginated_mcp_peer(page_size=3) as allowed,
+            paginated_mcp_peer(page_size=3) as private,
+            httpx.Client() as client,
+        ):
             seed: Final = Gateway(client, MASTER_KEY, allowed.url)
             config = tmp_path / "database-proxy.yaml"
-            config.write_text(yaml.safe_dump({
-                "model_list": [], "general_settings": {"master_key": seed.key, "store_model_in_db": True},
-            }))
-            environment = {"DATABASE_URL": database_url, "DISABLE_SCHEMA_UPDATE": "true", "LITELLM_SALT_KEY": "shared-pagination-test"}
-            options = dict(config=config, database_setup=(), remove_environment=("DATABASE_URL_READ_REPLICA", "LITELLM_LICENSE", "LITELLM_LICENSE_PATH"))
+            config.write_text(
+                yaml.safe_dump(
+                    {
+                        "model_list": [],
+                        "general_settings": {"master_key": seed.key, "store_model_in_db": True},
+                    }
+                )
+            )
+            environment = {
+                "DATABASE_URL": database_url,
+                "DISABLE_SCHEMA_UPDATE": "true",
+                "LITELLM_SALT_KEY": "shared-pagination-test",
+            }
+            options = dict(
+                config=config,
+                database_setup=(),
+                remove_environment=("DATABASE_URL_READ_REPLICA", "LITELLM_LICENSE", "LITELLM_LICENSE_PATH"),
+            )
             with (
                 owned_proxy(seed, tmp_path / "a", environment, **options) as a,
                 owned_proxy(seed, tmp_path / "b", environment, **options) as b,
@@ -666,7 +779,9 @@ def continuation_sessions(peer: McpPeer) -> tuple[tuple[str, str | None], ...]:
     return tuple(
         (event["body"]["params"]["cursor"], event["headers"].get(b"mcp-session-id", b"").decode() or None)
         for event in peer.drain()
-        if event["body"].get("method") == "tools/list" and (event["body"].get("params") or {}).get("cursor")
+        if isinstance(event.get("body"), Mapping)
+        and event["body"].get("method") == "tools/list"
+        and (event["body"].get("params") or {}).get("cursor")
     )
 
 
@@ -679,9 +794,6 @@ def continuation_sessions(peer: McpPeer) -> tuple[tuple[str, str | None], ...]:
 )
 @pytest.mark.parametrize("route", ["aggregate", "single-server"])
 def test_tool_listing_walks_session_bound_upstream_cursors(tmp_path: Path, route: str, session_bound: bool) -> None:
-    if session_bound:
-        pytest.skip("BUG: tools/list continues a session-bound upstream cursor on a fresh upstream session (LIT-11169)")
-
     async def exercise(gateway: Gateway) -> tuple[tuple[str, ...], MCPError | None]:
         async with catalog_session(gateway, path="/mcp/" if route == "aggregate" else "/bound/mcp") as session:
             return await list_pages(session, None, MAX_PAGES)
@@ -697,6 +809,7 @@ def test_tool_listing_walks_session_bound_upstream_cursors(tmp_path: Path, route
             "STORE_MODEL_IN_DB": "False",
             "DISABLE_SCHEMA_UPDATE": "true",
             "LITELLM_SALT_KEY": "session-bound-cursor-test",
+            "LITELLM_MCP_SESSION_BOUND_LISTING_SERVERS": "bound",
         }
         with owned_proxy(
             seed, tmp_path / "proxy", environment, config=config, database_setup=(), remove_environment=REMOVE_DATABASE
@@ -769,3 +882,76 @@ def test_aggregate_tool_listing_isolates_failed_continuation_while_single_server
     assert len(failing_list_calls) == 4  # 2 aggregate (page 1 + failed page 2, not page 3) + 2 single-server
     assert single_error is not None
     assert "Upstream continuation failed; start a fresh listing" in str(single_error)
+
+
+def test_discovery_does_not_consume_listing_slots(tmp_path: Path) -> None:
+    async def exercise(gateway: Gateway) -> None:
+        for _ in range(10):
+            async with catalog_session(gateway, "2026-07-28") as session:
+                assert session.server_capabilities is not None
+                assert session.server_capabilities.tools is not None
+        async with catalog_session(gateway) as session:
+            first: Final = await session.list_tools()
+            assert first.next_cursor
+            last: Final = await session.list_tools(params=PaginatedRequestParams(cursor=first.next_cursor))
+            assert [tool.name for tool in (*first.tools, *last.tools)] == ["pages-add0", "pages-add1", "pages-add2"]
+            assert last.next_cursor is None
+
+    with paginated_mcp_peer(page_size=2, total_tools=3, session_bound=True) as peer, httpx.Client() as client:
+        config: Final = config_file(tmp_path, peer.url, "2025-11-25", advertise_modern=True)
+        environment: Final = {
+            "STORE_MODEL_IN_DB": "False",
+            "DISABLE_SCHEMA_UPDATE": "true",
+            "LITELLM_SALT_KEY": "discovery-test",
+            "LITELLM_MCP_SESSION_BOUND_LISTING_SERVERS": "pages",
+        }
+        seed: Final = Gateway(client, MASTER_KEY, peer.url)
+        with owned_proxy(
+            seed, tmp_path / "proxy", environment, config=config, database_setup=(), remove_environment=REMOVE_DATABASE
+        ) as gateway:
+            asyncio.run(exercise(gateway))
+
+
+@pytest.mark.parametrize("legacy_sse", [False, True], ids=["http", "sse"])
+def test_sdk_result_validation_can_list_after_retained_slots_fill(tmp_path: Path, legacy_sse: bool) -> None:
+    async def exercise(gateway: Gateway) -> None:
+        url: Final = str(gateway.client.base_url).rstrip("/")
+        headers: Final = {"x-litellm-api-key": gateway.key}
+        async with catalog_session(gateway) as session:
+            first: Final = await session.list_tools()
+            assert first.next_cursor
+        for number in range(10):
+            async with httpx.AsyncClient(headers=headers) as client:
+                transport: Final = (
+                    sse_client(url + "/mcp/sse", headers=headers)
+                    if legacy_sse
+                    else streamable_http_client(url + "/mcp/", http_client=client)
+                )
+                async with transport as streams, ClientSession(streams[0], streams[1]) as session:
+                    await session.initialize()
+                    called: Final = await session.call_tool("pages-add0", {"a": number, "b": 4})
+                    assert not called.is_error
+                    assert isinstance(called.content[0], TextContent)
+                    assert called.content[0].text == str(number + 4)
+        async with catalog_session(gateway) as session:
+            complete: Final = await session.list_tools()
+            assert [tool.name for tool in complete.tools] == ["pages-add0", "pages-add1"]
+            assert complete.next_cursor is None
+            last: Final = await session.list_tools(params=PaginatedRequestParams(cursor=first.next_cursor))
+            assert [tool.name for tool in last.tools] == ["pages-add1"]
+            assert last.next_cursor is None
+
+    with paginated_mcp_peer(page_size=1, total_tools=2, session_bound=True) as peer, httpx.Client() as client:
+        config: Final = config_file(tmp_path, peer.url, "2025-11-25")
+        environment: Final = {
+            "STORE_MODEL_IN_DB": "False",
+            "DISABLE_SCHEMA_UPDATE": "true",
+            "LITELLM_SALT_KEY": "validation-stub",
+            "LITELLM_MCP_SESSION_BOUND_LISTING_SERVERS": "pages",
+        }
+        seed: Final = Gateway(client, MASTER_KEY, peer.url)
+        with owned_proxy(
+            seed, tmp_path / "proxy", environment, config=config, database_setup=(), remove_environment=REMOVE_DATABASE
+        ) as gateway:
+            asyncio.run(exercise(gateway))
+            assert len(tool_calls(peer.drain())) == 10

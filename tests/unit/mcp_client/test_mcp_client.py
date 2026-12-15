@@ -6746,3 +6746,120 @@ async def test_listing_requires_a_shared_hold_before_dispatching_a_continuation(
         assert not tracker.is_active(key)
     finally:
         tracker.discard(key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("elapsed", (0.0, 0.5, 1.0))
+@pytest.mark.parametrize("shared", (False, True))
+async def test_aggregate_replay_returns_a_cursor_only_while_the_session_is_open(
+    monkeypatch: pytest.MonkeyPatch,
+    elapsed: float,
+    shared: bool,
+) -> None:
+    from litellm.proxy.mcp_server import catalog
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "shared-test-key")
+    clock: Final = _ControlledTimerLoop(asyncio.get_running_loop())
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(clock)
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: tracker)
+    url: Final = "https://example.com/mcp"
+    closed: Final = asyncio.Event()
+    replay: Final = asyncio.Event()
+    fast_done: Final = asyncio.Event()
+
+    if shared:
+        cache: Final = MagicMock()
+        cache.check_and_fix_namespace.side_effect = str
+        cache.init_async_client.return_value.eval = AsyncMock(return_value=0)
+        cache.init_async_client.return_value.set = AsyncMock()
+        cache.async_batch_get_counts = AsyncMock(
+            side_effect=lambda keys: [1 if closed.is_set() else None for _ in keys]
+        )
+        coordinator: Final = catalog._RedisToolListingSessionLeaseCoordinator(cache)
+        monkeypatch.setattr(catalog, "_runtime_listing_session_lease_coordinator", lambda: coordinator)
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "POST" and closed.is_set():
+            return httpx2.Response(404)
+        assert request.method == "DELETE"
+        closed.set()
+        return httpx2.Response(204)
+
+    client: Final = MCPClient(server_url=url, upstream_transport=httpx2.MockTransport(respond))
+
+    async def fetch(server_id: str, cursor: str | None) -> ListToolsResult:
+        if server_id == "slow" and replay.is_set() and not closed.is_set():
+            await fast_done.wait()
+            if elapsed == 0:
+                tracker.pause_expiration((url, "fast"), page=2)
+            await clock.advance(elapsed)
+            assert closed.is_set() == (elapsed >= 1)
+        return ListToolsResult(tools=[], nextCursor={None: "second", "second": "third"}.get(cursor))
+
+    async def session_fetch(server_id: str, cursor: str | None, session: ToolListingSession) -> ListToolsResult:
+        if server_id == "slow":
+            return await fetch(server_id, cursor)
+        if cursor is None:
+            session.session_id = server_id
+            return await fetch(server_id, cursor)
+        if closed.is_set():
+            return await client.list_tools_page(PaginatedRequestParams(cursor=cursor), listing_session=session)
+        session.final_page_retry_window_seconds = 1
+        async with httpx2.AsyncClient() as http_client:
+            await client._pause_listing_session_expiration(http_client, session)
+            session.retain_for_page(had_cursor=True, has_next_cursor=cursor == "second")
+            assert await client._finalize_listing_session(http_client, session) is None
+        if replay.is_set():
+            fast_done.set()
+        return await fetch(server_id, cursor)
+
+    async def page(cursor: str | None) -> str | None:
+        _, following, _ = await catalog.paginate_catalog(
+            method="tools/list",
+            cursor=cursor,
+            caller_scope="caller",
+            snapshot="snapshot",
+            server_ids=("fast", "slow"),
+            fetch=fetch,
+            session_fetch=session_fetch,
+            now=100,
+        )
+        return following
+
+    second: Final = await page(None)
+    third: Final = await page(second)
+    assert second and third
+    await clock.advance(0)
+    if elapsed > 0:
+        assert await page(third) is None
+        await clock.advance(0)
+    replay.set()
+    if elapsed == 0:
+        assert await page(second) is not None
+        tracker.release_active((url, "fast"))
+        tracker.discard((url, "fast"))
+        return
+    if elapsed < 1:
+        assert await page(second) is not None
+        await clock.advance(1 - elapsed)
+        assert closed.is_set()
+    else:
+        with pytest.raises(mcp_client_module.MCPError, match="start a fresh listing"):
+            await page(second)
+    with pytest.raises(mcp_client_module.MCPToolListingSessionError, match="start a fresh listing"):
+        await page(second)
+
+
+@pytest.mark.asyncio
+async def test_closed_shared_listing_requests_a_restart_before_dispatch() -> None:
+    lease: Final = AsyncMock()
+    lease.hold_active.return_value = False
+    session: Final = ToolListingSession("closed", "2025-11-25", lease_coordinator=lease, page=1)
+    client: Final = MCPClient(
+        server_url="https://example.com/mcp",
+        upstream_transport=httpx2.MockTransport(lambda request: pytest.fail("closed listing reached upstream")),
+    )
+    with pytest.raises(mcp_client_module.MCPToolListingSessionError, match="start a fresh listing") as rejected:
+        await client.list_tools_page(PaginatedRequestParams(cursor="second"), listing_session=session)
+    assert rejected.value.code == INVALID_PARAMS
+    lease.release_active.assert_not_awaited()
