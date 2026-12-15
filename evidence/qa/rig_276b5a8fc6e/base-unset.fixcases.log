@@ -1,0 +1,67 @@
++ curl -sS http://127.0.0.1:15790/v1/chat/completions -H 'Authorization: Bearer <redacted>' -H 'Content-Type: application/json' -H 'traceparent: 00-3f51367abfc9867a5ac8484daeb81889-8290b9ace2a17595-01' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "Say ok"}], "max_tokens": 16, "metadata": {"spend_logs_metadata": {"caller_tag": "dot-1", "gr_detail": {"rule": "caller-nested"}, "gr_detail.rule": "forged"}}}' -w '\nHTTP %{http_code}\n'
+{"id":"chatcmpl-EvEjLu4e7eNW4z7f7r9rDS7KyiU7Z","created":1797310027,"model":"gpt-real","object":"chat.completion","system_fingerprint":"fp_d40d7c32d8","choices":[{"finish_reason":"stop","index":0,"message":{"content":"Ok!","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":2,"prompt_tokens":9,"total_tokens":11,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200
++ curl -sS http://127.0.0.1:15790/v1/chat/completions -H 'Authorization: Bearer <redacted>' -H 'Content-Type: application/json' -H 'traceparent: 00-840121763c43c4fadcb2597a84b2c7c0-8290b9ace2a17595-01' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "Say ok"}], "max_tokens": 16, "metadata": {"spend_logs_metadata": {"caller_tag": "dot-2", "gr_detail.rule": "forged", "gr_detail": {"rule": "caller-nested"}}}}' -w '\nHTTP %{http_code}\n'
+{"id":"chatcmpl-EvEjM13AurtNBu1REF34gpz2iCzys","created":1797310028,"model":"gpt-real","object":"chat.completion","system_fingerprint":"fp_d40d7c32d8","choices":[{"finish_reason":"stop","index":0,"message":{"content":"Ok!","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":2,"prompt_tokens":9,"total_tokens":11,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200
++ curl -sS http://127.0.0.1:15790/v1/chat/completions -H 'Authorization: Bearer <redacted>' -H 'Content-Type: application/json' -H 'traceparent: 00-ead36ecdbd3ddc248a16cdc0b75b0c93-8290b9ace2a17595-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "dot-3", "gr_detail": {"rule": "caller-nested"}, "gr_detail.rule": "forged"}' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "Say ok"}], "max_tokens": 16}' -w '\nHTTP %{http_code}\n'
+{"id":"chatcmpl-EvEjNQSLDKRk9OVPDoq7wJXyiNCbP","created":1797310029,"model":"gpt-real","object":"chat.completion","system_fingerprint":"fp_d40d7c32d8","choices":[{"finish_reason":"stop","index":0,"message":{"content":"Ok!","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":2,"prompt_tokens":9,"total_tokens":11,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200
++ curl -sS http://127.0.0.1:15790/v1/chat/completions -H 'Authorization: Bearer <redacted>' -H 'Content-Type: application/json' -H 'traceparent: 00-2229397dda888a5785048e4d09690c3f-8290b9ace2a17595-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "dot-4", "gr_detail.rule": "forged", "gr_detail": {"rule": "caller-nested"}}' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "Say ok"}], "max_tokens": 16}' -w '\nHTTP %{http_code}\n'
+{"id":"chatcmpl-EvEjNrXSXhRIS5qMNNf31mbACzdgc","created":1797310029,"model":"gpt-real","object":"chat.completion","system_fingerprint":"fp_d40d7c32d8","choices":[{"finish_reason":"stop","index":0,"message":{"content":"Ok!","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":2,"prompt_tokens":9,"total_tokens":11,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200
++ curl -sS http://127.0.0.1:15790/v1/chat/completions -H 'Authorization: Bearer sk-not-a-real-key' -H 'Content-Type: application/json' -H 'traceparent: 00-bc03de474313945520929dbe6492e787-8290b9ace2a17595-01' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "Say ok"}], "max_tokens": 16, "metadata": {"spend_logs_metadata": {"caller_tag": "badkey-1", "gr_decision": "allow:forged"}}}' -w '\nHTTP %{http_code}\n'
+{"error":{"message":"Authentication Error, Invalid API key provided.","type":"token_not_found_in_db","param":"key","code":"401"}}
+HTTP 401
++ curl -sS http://127.0.0.1:15790/v1/chat/completions -H 'Authorization: Bearer sk-not-a-real-key' -H 'Content-Type: application/json' -H 'traceparent: 00-822a7baa4dbe7eaba1373df50736d6e6-8290b9ace2a17595-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "badkey-2", "gr_decision": "allow:forged"}' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "Say ok"}], "max_tokens": 16}' -w '\nHTTP %{http_code}\n'
+{"error":{"message":"Authentication Error, Invalid API key provided.","type":"token_not_found_in_db","param":"key","code":"401"}}
+HTTP 401
++ sleep 10
++ for T in $T1 $T2 $T3 $T4 $T5 $T6
++ curl -s http://127.0.0.1:15796/api/traces/3f51367abfc9867a5ac8484daeb81889
++ jq -c '.data[0].spans[] | select(any(.tags[]; .key == "span.kind" and .value == "server")) | {span: .operationName, status: ([.tags[] | select(.key == "http.status_code" or .key == "http.response.status_code") | .value] | first), spend_logs_metadata_tags: ([.tags[] | select(.key | contains("spend_logs_metadata")) | {(.key): .value}] | add // {})}'
+{"span":"POST /v1/chat/completions","status":200,"spend_logs_metadata_tags":{}}
++ for T in $T1 $T2 $T3 $T4 $T5 $T6
++ curl -s http://127.0.0.1:15796/api/traces/840121763c43c4fadcb2597a84b2c7c0
++ jq -c '.data[0].spans[] | select(any(.tags[]; .key == "span.kind" and .value == "server")) | {span: .operationName, status: ([.tags[] | select(.key == "http.status_code" or .key == "http.response.status_code") | .value] | first), spend_logs_metadata_tags: ([.tags[] | select(.key | contains("spend_logs_metadata")) | {(.key): .value}] | add // {})}'
+{"span":"POST /v1/chat/completions","status":200,"spend_logs_metadata_tags":{}}
++ for T in $T1 $T2 $T3 $T4 $T5 $T6
++ curl -s http://127.0.0.1:15796/api/traces/ead36ecdbd3ddc248a16cdc0b75b0c93
++ jq -c '.data[0].spans[] | select(any(.tags[]; .key == "span.kind" and .value == "server")) | {span: .operationName, status: ([.tags[] | select(.key == "http.status_code" or .key == "http.response.status_code") | .value] | first), spend_logs_metadata_tags: ([.tags[] | select(.key | contains("spend_logs_metadata")) | {(.key): .value}] | add // {})}'
+{"span":"POST /v1/chat/completions","status":200,"spend_logs_metadata_tags":{}}
++ for T in $T1 $T2 $T3 $T4 $T5 $T6
++ curl -s http://127.0.0.1:15796/api/traces/2229397dda888a5785048e4d09690c3f
++ jq -c '.data[0].spans[] | select(any(.tags[]; .key == "span.kind" and .value == "server")) | {span: .operationName, status: ([.tags[] | select(.key == "http.status_code" or .key == "http.response.status_code") | .value] | first), spend_logs_metadata_tags: ([.tags[] | select(.key | contains("spend_logs_metadata")) | {(.key): .value}] | add // {})}'
+{"span":"POST /v1/chat/completions","status":200,"spend_logs_metadata_tags":{}}
++ for T in $T1 $T2 $T3 $T4 $T5 $T6
++ curl -s http://127.0.0.1:15796/api/traces/bc03de474313945520929dbe6492e787
++ jq -c '.data[0].spans[] | select(any(.tags[]; .key == "span.kind" and .value == "server")) | {span: .operationName, status: ([.tags[] | select(.key == "http.status_code" or .key == "http.response.status_code") | .value] | first), spend_logs_metadata_tags: ([.tags[] | select(.key | contains("spend_logs_metadata")) | {(.key): .value}] | add // {})}'
+{"span":"POST /v1/chat/completions","status":401,"spend_logs_metadata_tags":{}}
++ for T in $T1 $T2 $T3 $T4 $T5 $T6
++ curl -s http://127.0.0.1:15796/api/traces/822a7baa4dbe7eaba1373df50736d6e6
++ jq -c '.data[0].spans[] | select(any(.tags[]; .key == "span.kind" and .value == "server")) | {span: .operationName, status: ([.tags[] | select(.key == "http.status_code" or .key == "http.response.status_code") | .value] | first), spend_logs_metadata_tags: ([.tags[] | select(.key | contains("spend_logs_metadata")) | {(.key): .value}] | add // {})}'
+{"span":"POST /v1/chat/completions","status":401,"spend_logs_metadata_tags":{}}
++ for T in $T1 $T2 $T3 $T4 $T5 $T6
++ curl -s http://127.0.0.1:15796/api/traces/3f51367abfc9867a5ac8484daeb81889
++ jq -c '[.data[0].spans[] | select(any(.tags[]; (.value | tostring) | test("forged|badkey-"))) | .operationName]'
+[]
++ for T in $T1 $T2 $T3 $T4 $T5 $T6
++ curl -s http://127.0.0.1:15796/api/traces/840121763c43c4fadcb2597a84b2c7c0
++ jq -c '[.data[0].spans[] | select(any(.tags[]; (.value | tostring) | test("forged|badkey-"))) | .operationName]'
+[]
++ for T in $T1 $T2 $T3 $T4 $T5 $T6
++ curl -s http://127.0.0.1:15796/api/traces/ead36ecdbd3ddc248a16cdc0b75b0c93
++ jq -c '[.data[0].spans[] | select(any(.tags[]; (.value | tostring) | test("forged|badkey-"))) | .operationName]'
+[]
++ for T in $T1 $T2 $T3 $T4 $T5 $T6
++ curl -s http://127.0.0.1:15796/api/traces/2229397dda888a5785048e4d09690c3f
++ jq -c '[.data[0].spans[] | select(any(.tags[]; (.value | tostring) | test("forged|badkey-"))) | .operationName]'
+[]
++ for T in $T1 $T2 $T3 $T4 $T5 $T6
++ curl -s http://127.0.0.1:15796/api/traces/bc03de474313945520929dbe6492e787
++ jq -c '[.data[0].spans[] | select(any(.tags[]; (.value | tostring) | test("forged|badkey-"))) | .operationName]'
+[]
++ for T in $T1 $T2 $T3 $T4 $T5 $T6
++ curl -s http://127.0.0.1:15796/api/traces/822a7baa4dbe7eaba1373df50736d6e6
++ jq -c '[.data[0].spans[] | select(any(.tags[]; (.value | tostring) | test("forged|badkey-"))) | .operationName]'
+[]

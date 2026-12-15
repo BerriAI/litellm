@@ -1,0 +1,19 @@
++ curl -sS http://127.0.0.1:15791/v1/chat/completions -H 'Authorization: Bearer <redacted>' -H 'Content-Type: application/json' -H 'traceparent: 00-1acb9977aca0f50ab5a9ed07f63f3b0c-bfc2424a7f5c1b1e-01' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "Say ok"}], "max_tokens": 16, "metadata": {"spend_logs_metadata": {"caller_tag": "tag-1", "caller_private": "unlisted"}}, "guardrails": ["post-call-decision-guardrail"]}' -w '\nHTTP %{http_code}, x-litellm-applied-guardrails: %header{x-litellm-applied-guardrails}\n'
+{"id":"chatcmpl-EvEkzS38EeJRjo7uTFg7rZizySow2","created":1797310129,"model":"gpt-real","object":"chat.completion","system_fingerprint":"fp_d40d7c32d8","choices":[{"finish_reason":"stop","index":0,"message":{"content":"Ok! How can I assist you today?","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":9,"prompt_tokens":9,"total_tokens":18,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200, x-litellm-applied-guardrails: decision-guardrail,post-call-decision-guardrail
++ curl -sS http://127.0.0.1:15791/v1/chat/completions -H 'Authorization: Bearer <redacted>' -H 'Content-Type: application/json' -H 'traceparent: 00-a720a9fd249126ce1368bed20122e396-a7abb532966b347f-01' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "Say ok"}], "max_tokens": 16, "metadata": {"spend_logs_metadata": {"caller_tag": "block-1", "caller_private": "unlisted"}}}' -w '\nHTTP %{http_code}\n'
+{"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provider_specific_fields":{"error":"blocked by the decision guardrail","guardrail_name":"decision-guardrail","guardrail_mode":"pre_call"}}}
+HTTP 400
++ sleep 10
++ curl -s http://127.0.0.1:15796/api/traces/1acb9977aca0f50ab5a9ed07f63f3b0c
++ jq -c '.data[0].spans[] | select(any(.tags[]; .key == "span.kind" and .value == "server")) | {span: .operationName, spend_logs_metadata_tags: ([.tags[] | select(.key | contains("spend_logs_metadata")) | {(.key): .value}] | add // {})}'
+{"span":"POST /v1/chat/completions","spend_logs_metadata_tags":{"litellm.metadata.spend_logs_metadata.caller_tag":"tag-1","litellm.metadata.spend_logs_metadata.gr_decision":"allow:tag-1","litellm.metadata.spend_logs_metadata.gr_detail.rule":"pii","litellm.metadata.spend_logs_metadata.post_decision":"passed:tag-1"}}
++ curl -s http://127.0.0.1:15796/api/traces/1acb9977aca0f50ab5a9ed07f63f3b0c
++ jq -c '[.data[0].spans[] | select(any(.tags[]; .key | contains("spend_logs_metadata")) and (any(.tags[]; .key == "span.kind" and .value == "server") | not)) | .operationName]'
+[]
++ curl -s http://127.0.0.1:15796/api/traces/a720a9fd249126ce1368bed20122e396
++ jq -c '.data[0].spans[] | select(any(.tags[]; .key == "span.kind" and .value == "server")) | {span: .operationName, spend_logs_metadata_tags: ([.tags[] | select(.key | contains("spend_logs_metadata")) | {(.key): .value}] | add // {})}'
+{"span":"POST /v1/chat/completions","spend_logs_metadata_tags":{"litellm.metadata.spend_logs_metadata.caller_tag":"block-1","litellm.metadata.spend_logs_metadata.gr_decision":"block:block-1","litellm.metadata.spend_logs_metadata.gr_detail.rule":"pii"}}
++ curl -s http://127.0.0.1:15796/api/traces/a720a9fd249126ce1368bed20122e396
++ jq -c '[.data[0].spans[] | select(any(.tags[]; .key | contains("spend_logs_metadata")) and (any(.tags[]; .key == "span.kind" and .value == "server") | not)) | .operationName]'
+[]
