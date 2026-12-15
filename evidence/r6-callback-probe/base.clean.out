@@ -1,0 +1,17 @@
+readiness 200
+chat no-log -> {"id":"chatcmpl-EvFj00AF1b3xF8S4hHfPS6Nmf0LE0","created":1797313850,"model":"gpt-mini","object":"chat.completi  call_id=fb57df77-a452-4c1e-a348-925938fbdd7d
+chat stream no-log -> ated":1797313852,"model":"gpt-mini","object":"chat.completion.chunk","choices":[{"finish_reason":"stop","index  data: [DONE]  call_id=26ba71eb-bcb5-41ab-bad8-49255773fbcc
+responses no-log -> {"id":"resp_41tUuGE5AqKPq5T7qN0yg9IQ3oYWedhRhTI-GsHDORNELom9cGrC6PZv7ZieNE8AJykgyc-2DttbewnmhjnWHo6qUfgKdE0lRQ  call_id=21d49984-3386-4cff-b714-eb150ca9221a
+messages no-log -> {"id":"resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDpmMGVhYWU3YmRiNmQzY2JiMDcwZDRjNWVhMjBkM2  call_id=4be5eccb-01d4-4a7a-a3ef-e373c0f0c1d0
+messages stream no-log -> ta data: {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"input_  event: message_stop data: {"type": "message_stop"}  call_id=39830a49-1322-4fe9-9e8c-58d34407088a
+chat plain -> {"id":"chatcmpl-EvFj6jcW0I30WJxpQ6SKKE20knFud","created":1797313856,"model":"gpt-mini","object":"chat.completi  call_id=5eab1a16-c0c4-45a9-8603-5ffe5ba20b4f
+chat redaction header -> {"id":"chatcmpl-EvFj6jd0JMa4Dl9F5Ky648xYwvBTu","created":1797313856,"model":"gpt-mini","object":"chat.completi  call_id=4201d36b-cab3-42e7-9382-967a29fe59d4
+--- what the callback received (prompt = the request's marker, answer = 'ok' text in the raw response)
+chat no-log            events=0
+chat stream no-log     events=0
+responses no-log       events=0
+messages no-log        events=0
+messages stream no-log events=0
+chat plain             events=1 status=success messages_prompt=True raw_request_prompt=True raw_response_redacted=False raw_request_dict_prompt=True served_output_has_text=True served_output=[["ok", null]] raw_request={"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "Reply with t raw_response={"id": "chatcmpl-EvFj6jcW0I30WJxpQ6SKKE20knFud", "
+chat redaction header  events=1 status=success messages_prompt=False raw_request_prompt=True raw_response_redacted=False raw_request_dict_prompt=True served_output_has_text=False served_output=null raw_request={"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "Reply with t raw_response={"id": "chatcmpl-EvFj6jd0JMa4Dl9F5Ky648xYwvBTu", "
+leftover proxy processes: 0
