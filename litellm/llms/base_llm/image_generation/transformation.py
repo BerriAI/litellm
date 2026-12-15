@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
@@ -40,7 +40,7 @@ class BaseImageGenerationConfig(ABC):
         api_base: str | None,
         api_key: str | None,
         model: str,
-        optional_params: dict,
+        optional_params: dict[str, object],
         litellm_params: dict[str, object],
         stream: bool | None = None,
     ) -> str:
@@ -58,7 +58,7 @@ class BaseImageGenerationConfig(ABC):
         headers: dict,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
+        optional_params: dict[str, object],
         litellm_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
@@ -76,7 +76,7 @@ class BaseImageGenerationConfig(ABC):
         self,
         model: str,
         prompt: str,
-        optional_params: dict,
+        optional_params: dict[str, object],
         litellm_params: dict[str, object],
         headers: dict,
     ) -> dict[str, object]:  # mutable-ok: inherited contract
@@ -91,7 +91,7 @@ class BaseImageGenerationConfig(ABC):
         model_response: ImageResponse,
         logging_obj: LiteLLMLoggingObj,
         request_data: dict[str, object],
-        optional_params: dict,
+        optional_params: dict[str, object],
         litellm_params: dict[str, object],
         encoding: "Tokenizer | None",
         api_key: str | None = None,
@@ -134,6 +134,12 @@ class BaseImageGenerationConfig(ABC):
         Override for providers that return one image per call, so a caller's `n` still yields `n` images.
         """
         return 1
+
+    def get_native_response_format(self, model: str) -> Literal["b64_json", "url"] | None:
+        """
+        The only `response_format` this provider ever returns, so a caller asking for it is already satisfied.
+        """
+        return None
 
     def use_multipart_form_data(self) -> bool:
         """

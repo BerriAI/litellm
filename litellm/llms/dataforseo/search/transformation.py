@@ -56,6 +56,12 @@ class DataForSEOSearchConfig(BaseSearchConfig):
     def ui_friendly_name() -> str:
         return "DataForSEO"
 
+    def domain_filter_params(self) -> frozenset[str]:
+        return frozenset(("search_domain_filter", "domain", "target"))
+
+    def max_search_domain_filter_entries(self) -> int | None:
+        return 0
+
     def get_http_method(self) -> Literal["GET", "POST"]:
         """
         DataForSEO uses POST requests with JSON body.
@@ -64,11 +70,11 @@ class DataForSEOSearchConfig(BaseSearchConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
         **kwargs: object,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Validate DataForSEO environment and set up authentication.
 

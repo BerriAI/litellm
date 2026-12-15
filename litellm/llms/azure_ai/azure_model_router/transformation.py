@@ -32,10 +32,10 @@ class AzureModelRouterConfig(AzureAIStudioConfig):
         self,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
-    ) -> dict:
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        headers: dict[str, object],
+    ) -> dict[str, object]:
         """
         Transform request for Model Router.
 
@@ -55,10 +55,10 @@ class AzureModelRouterConfig(AzureAIStudioConfig):
         raw_response: Response,
         model_response: ModelResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
+        request_data: dict[str, object],
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         encoding: "Tokenizer | None",
         api_key: str | None = None,
         json_mode: bool | None = None,
@@ -127,7 +127,7 @@ class AzureModelRouterConfig(AzureAIStudioConfig):
         Returns:
             Dictionary with additional costs, or None if not applicable.
         """
-        from litellm.llms.azure_ai.cost_calculator import (
+        from litellm.cost.chat.providers.azure_ai import (
             calculate_azure_model_router_flat_cost,
         )
 

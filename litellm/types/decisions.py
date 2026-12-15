@@ -112,6 +112,17 @@ DecisionsAssetReference: TypeAlias = Annotated[str, Field(pattern=r"\S"), AfterV
 DecisionsAssets: TypeAlias = Mapping[DecisionsAssetReference, DecisionsAsset]
 
 
+class DecisionsUploadedAsset(LiteLLMPydanticObjectBase):
+    type: Literal["image"] | None = None
+    part: Annotated[str, Field(description="The name of the multipart part holding the image's bytes")]
+    format: Annotated[
+        Literal["png", "jpg", "jpeg"] | None,
+        Field(description="The image's format, in lowercase. The proxy reads it from the bytes when they show it"),
+    ] = None
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
 class DecisionsBase64Audio(LiteLLMPydanticObjectBase):
     content_type: Annotated[str, Field(pattern=r"^audio/\S+$", description="An audio/* media type, such as audio/wav")]
     base64: Annotated[str, Field(min_length=1, description="Base64-encoded audio bytes")]
@@ -154,7 +165,7 @@ class DecisionsMediaBody(LiteLLMPydanticObjectBase):
         return () if value is None else value
 
 
-class DecisionsRequestBody(DecisionsMediaBody):
+class _DecisionsRequestFields(DecisionsMediaBody):
     state: Annotated[
         DecisionsJSON,
         Field(description="The thing being judged, such as a support ticket, a document or a chat transcript"),
@@ -167,6 +178,11 @@ class DecisionsRequestBody(DecisionsMediaBody):
         Sequence[DecisionsImage] | None,
         Field(description="Images as data URLs or content_type plus base64, for providers that look at images"),
     ] = None
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+
+class DecisionsRequestBody(_DecisionsRequestFields):
     assets: Annotated[
         DecisionsAssets | None,
         Field(
@@ -177,11 +193,22 @@ class DecisionsRequestBody(DecisionsMediaBody):
         ),
     ] = None
 
-    model_config = ConfigDict(extra="allow", frozen=True)
-
 
 class DecisionsRequest(DecisionsRequestBody):
     model: Annotated[str, Field(description="A decision model from the proxy model_list")]
+
+
+class DecisionsFormRequest(_DecisionsRequestFields):
+    model: Annotated[str, Field(description="A decision model from the proxy model_list")]
+    assets: Annotated[
+        Mapping[DecisionsAssetReference, DecisionsUploadedAsset | DecisionsAsset] | None,
+        Field(
+            description=(
+                "TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names "
+                "or inline. Write the reference in state, instructions or criteria where the image belongs"
+            )
+        ),
+    ] = None
 
 
 @with_config(ConfigDict(extra="allow"))

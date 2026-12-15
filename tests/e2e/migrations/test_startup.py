@@ -1,5 +1,4 @@
 from contextlib import ExitStack
-from itertools import accumulate, repeat
 from typing import Final
 
 import pytest
@@ -11,20 +10,17 @@ from .checks import (
     GATED_WITH_SHORT_LOCK_TIMEOUT,
     assert_completed,
     assert_completed_after_lock_timeouts,
+    blocked_through_two_retries,
+    rolled_back_by_another_replica,
     start_replicas,
 )
-from .containers import Containers, failed, ready, until, waiting
-from .database import COORDINATOR_LOCK, GATE_KEY, PRISMA_LOCK, Database, Databases, restricted_user
+from .containers import Containers, failed, ready, until
+from .database import COORDINATOR_LOCK, PRISMA_LOCK, Database, Databases, restricted_user
 from .startup_models import Migration
 from e2e_metadata import Domain, Subject, meta
 
 pytestmark: Final = [pytest.mark.e2e, pytest.mark.migration_startup]
-
-
-def union_waiting_identities(
-    observed: frozenset[str], snapshot: frozenset[str]
-) -> frozenset[str]:
-    return observed | snapshot
+BOOT_SECONDS: Final = 300
 
 
 class TestMigrationStartup:
@@ -62,28 +58,43 @@ class TestMigrationStartup:
     ) -> None:
         with ExitStack() as stack:
             with database.lock():
-                owner: Final = stack.enter_context(containers.start(database, (GATED,)))
-                until("owner blocked in migration SQL", lambda: bool(database.blocked()))
-                followers: Final = start_replicas(stack, containers, database, (GATED,), count=2)
-                waiting_identities: Final = accumulate(
-                    (database.waiting_identities((PRISMA_LOCK, GATE_KEY)) for _ in repeat(None)),
-                    union_waiting_identities,
-                    initial=frozenset(),
-                )
-                follower_identities: Final = frozenset(follower.identity for follower in followers)
+                with database.lock(PRISMA_LOCK):
+                    replicas: Final = start_replicas(stack, containers, database, (GATED,))
+                    until(
+                        "every replica waiting for the Prisma migration lock",
+                        lambda: all("Waiting for the Prisma migration lock" in replica.logs() for replica in replicas),
+                        BOOT_SECONDS,
+                    )
+                rolled_back_by_another_replica(database, replicas)
+                blocked_through_two_retries(database, replicas)
+            ready(replicas, database)
+            assert_completed_after_lock_timeouts(database, GATED)
+
+    @meta(
+        Subject(
+            domain=Domain.DB,
+        )
+    )
+    def test_replicas_joining_mid_migration_retry_lock_timeouts_until_contention_clears(
+        self, containers: Containers, database: Database
+    ) -> None:
+        with ExitStack() as stack:
+            with database.lock():
+                first: Final = start_replicas(stack, containers, database, (GATED,), count=1)
                 until(
-                    "both followers entered migration locking",
-                    lambda: follower_identities <= next(waiting_identities),
+                    "the first replica's migration lock timeout",
+                    lambda: "timed out waiting for a table lock" in first[0].logs(),
                 )
-                until(
-                    "a replica logged a migration lock-timeout retry",
-                    lambda: any(
-                        "timed out waiting for a table lock" in replica.logs()
-                        for replica in (owner, *followers)
-                    ),
-                )
-                waiting((owner, *followers), 20)
-            ready((owner, *followers), database)
+                with database.lock(PRISMA_LOCK):
+                    joiners: Final = start_replicas(stack, containers, database, (GATED,), count=2)
+                    until(
+                        "both joining replicas waiting for the Prisma migration lock",
+                        lambda: all("Waiting for the Prisma migration lock" in replica.logs() for replica in joiners),
+                        BOOT_SECONDS,
+                    )
+                replicas: Final = first + joiners
+                blocked_through_two_retries(database, replicas)
+            ready(replicas, database)
             assert_completed_after_lock_timeouts(database, GATED)
 
     @meta(

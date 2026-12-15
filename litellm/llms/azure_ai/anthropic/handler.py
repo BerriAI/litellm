@@ -13,10 +13,12 @@ from litellm.anthropic_beta_gated_fields import strip_beta_gated_request_body
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.chat.handler import AnthropicChatCompletion
 from litellm.llms.anthropic.chat.transformation import JsonModeRequest
+from litellm.llms.anthropic.common_utils import supports_per_turn_effort
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
 )
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 from litellm.utils import CustomStreamWrapper
 
@@ -38,7 +40,7 @@ class AzureAnthropicChatCompletion(AnthropicChatCompletion):
     def completion(
         self,
         model: str,
-        messages: list,
+        messages: list[AllMessageValues],
         api_base: str,
         custom_llm_provider: str,
         custom_prompt_dict: dict,
@@ -49,7 +51,7 @@ class AzureAnthropicChatCompletion(AnthropicChatCompletion):
         logging_obj: LiteLLMLoggingObj,
         optional_params: dict,
         timeout: float | httpx.Timeout,
-        litellm_params: dict,
+        litellm_params: dict[str, object],
         acompletion: object = None,
         logger_fn: object = None,
         headers: dict[str, object] = {},
@@ -93,6 +95,7 @@ class AzureAnthropicChatCompletion(AnthropicChatCompletion):
                 drop_params=litellm_params.get("drop_params"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # litellm_params is the handler's bare dict
                 model=model,
                 provider=custom_llm_provider,
+                supports_per_turn_effort=supports_per_turn_effort(model, custom_llm_provider, litellm_params),
             )
         )
 
