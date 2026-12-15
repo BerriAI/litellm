@@ -1,0 +1,25 @@
+$ ps eww 65421 | grep -o -E '(LITELLM_OTEL_V2|OTEL_IGNORE_CONTEXT_PROPAGATION)=[^ ]*'
+LITELLM_OTEL_V2=true
+OTEL_IGNORE_CONTEXT_PROPAGATION=true
+
+$ curl -s -D rig/legs/head_on_4de629315c4/headline.headers -o rig/legs/head_on_4de629315c4/headline.body http://127.0.0.1:15830/v1/chat/completions -H "Authorization: Bearer $VKEY" -H 'Content-Type: application/json' -H 'traceparent: 00-0a8b4db831d24f6faf1d1e0a2e08ef35-00f067aa0ba902b7-01' -H 'baggage: litellm.team.id=team-from-caller,user.id=user-from-caller,session.id=sess-7f1b83e5-1972-4254-bdd2-36933014886e,litellm.metadata.user_api_key_alias=alias-from-caller,qa.tenant=acme' -d '{"model":"live-nano","user":"end-user-97c1e368-4744-446f-beb8-385972aedc23","messages":[{"role":"user","content":"Say hi in one word"}]}'; grep -i -E '^(HTTP/|traceresponse|x-litellm-call-id)' rig/legs/head_on_4de629315c4/headline.headers
+HTTP/1.1 200 OK
+x-litellm-call-id: 75c7619f-0a77-4aea-bc5d-e0daf622bd78
+traceresponse: 00-6454f984a2b05f8b467257fcfd29b918-e6acc0ad495fd6ad-03
+
+$ python3 rig/jaeger_spans.py 6454f984a2b05f8b467257fcfd29b918
+POST /v1/chat/completions      parent=none (root)                  litellm.team.id=70541358-b416-4f35-bb1d-343c7471f6b0   alias=qa-own-alias       user.id=-
+auth /v1/chat/completions      parent=POST /v1/chat/completions    litellm.team.id=-                                      alias=-                  user.id=-
+route live-nano                parent=POST /v1/chat/completions    litellm.team.id=70541358-b416-4f35-bb1d-343c7471f6b0   alias=qa-own-alias       user.id=-
+chat live-nano                 parent=POST /v1/chat/completions    litellm.team.id=70541358-b416-4f35-bb1d-343c7471f6b0   alias=qa-own-alias       user.id=-
+
+$ grep 6454f984a2b05f8b467257fcfd29b918 rig/legs/head_on_4de629315c4/mixpanel.jsonl | python3 -c 'import json,sys; [print(r["name"], "user.id =", r["attrs"].get("user.id")) for r in map(json.loads, sys.stdin)]'
+chat live-nano user.id = end-user-97c1e368-4744-446f-beb8-385972aedc23
+
+$ curl -s 'http://127.0.0.1:15830/spend/logs?request_id=75c7619f-0a77-4aea-bc5d-e0daf622bd78' -H "Authorization: Bearer $LITELLM_MASTER_KEY" | python3 -c 'import json,sys; r=json.load(sys.stdin)[0]; print({k: r.get(k) for k in ("session_id", "end_user", "request_tags")})'
+{'session_id': 'sess-7f1b83e5-1972-4254-bdd2-36933014886e', 'end_user': 'end-user-97c1e368-4744-446f-beb8-385972aedc23', 'request_tags': ['tenant:acme', 'User-Agent: curl', 'User-Agent: curl/8.7.1']}
+
+$ curl -s -u "$LF_PK:$LF_SK" http://127.0.0.1:15890/api/public/traces/6454f984a2b05f8b467257fcfd29b918 | python3 -c 'import json,sys; print("langfuse sessionId:", json.load(sys.stdin).get("sessionId"))'
+langfuse sessionId: sess-7f1b83e5-1972-4254-bdd2-36933014886e
+
+own team id for this key: 70541358-b416-4f35-bb1d-343c7471f6b0
