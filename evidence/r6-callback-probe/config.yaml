@@ -1,0 +1,9 @@
+model_list:
+  - model_name: gpt-mini
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY}
+litellm_settings:
+  log_raw_request_response: true
+  callbacks: custom_capture.capture_instance
+  no_log_mode: redact
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
