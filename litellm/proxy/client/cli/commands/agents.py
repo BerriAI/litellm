@@ -1126,11 +1126,13 @@ def codex_model_sync_args(
 
 _OPENCODE_STATUS_TIMEOUT_SECONDS: Final = 10.0
 _OPENCODE_RESTART_TIMEOUT_SECONDS: Final = 30.0
+_OPENCODE_CONFIG_LOAD_TIMEOUT_SECONDS: Final = 30.0
 _OPENCODE_SERVERLESS_FLAGS: Final = frozenset(
     {"--standalone", "--server", "--help", "-h", "--version", "-v", "--completions"}
 )
 _OPENCODE_SERVERLESS_COMMANDS: Final = frozenset({"acp", "pair", "serve", "service", "uninstall", "update", "upgrade"})
-_OPENCODE_VALUE_FLAGS: Final = frozenset({"--prompt", "-p", "--session", "-s", "--log-level"})
+_OPENCODE_PROMPT_FLAGS: Final = frozenset({"--prompt", "-p"})
+_OPENCODE_VALUE_FLAGS: Final = frozenset({*_OPENCODE_PROMPT_FLAGS, "--session", "-s", "--log-level"})
 _JSON_ADAPTER: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 
 
@@ -1154,10 +1156,12 @@ def _write_fingerprint(path_of: Callable[[], Path], fingerprint: str) -> None:
         return
 
 
-def _uses_opencode_service(args: Sequence[str]) -> bool:
-    if any(arg.split("=", 1)[0] in _OPENCODE_SERVERLESS_FLAGS for arg in args):
-        return False
-    subcommand: Final = next(
+def _has_opencode_flag(args: Sequence[str], flags: frozenset[str]) -> bool:
+    return any(arg.split("=", 1)[0] in flags for arg in args)
+
+
+def _opencode_subcommand(args: Sequence[str]) -> str | None:
+    return next(
         (
             arg
             for previous, arg in zip(("", *args), args)
@@ -1165,7 +1169,12 @@ def _uses_opencode_service(args: Sequence[str]) -> bool:
         ),
         None,
     )
-    return subcommand not in _OPENCODE_SERVERLESS_COMMANDS
+
+
+def _uses_opencode_service(args: Sequence[str]) -> bool:
+    if _has_opencode_flag(args, _OPENCODE_SERVERLESS_FLAGS):
+        return False
+    return _opencode_subcommand(args) not in _OPENCODE_SERVERLESS_COMMANDS
 
 
 def _canonical_json(text: str) -> str:
@@ -1185,29 +1194,32 @@ def _opencode_server_fingerprint(env: Mapping[str, str]) -> str:
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
-def _run_opencode_service(
+def _run_opencode(
     binary: str,
-    action: str,
+    subcommand: Sequence[str],
     env: Mapping[str, str],
     *,
     run: Callable[..., subprocess.CompletedProcess[str]],
     stdout: int,
     timeout: float,
+    cwd: str | None = None,
 ) -> subprocess.CompletedProcess[str] | str:
+    shown: Final = " ".join(("opencode", *subcommand))
     try:
         return run(
-            _windows_command(binary, (binary, "service", action)),
+            _windows_command(binary, (binary, *subcommand)),
             env=dict(env),
             stdin=subprocess.DEVNULL,
             stdout=stdout,
             stderr=subprocess.DEVNULL,
             text=True,
             timeout=timeout,
+            cwd=cwd,
         )
     except OSError as error:
-        return f"`opencode service {action}` could not run: {error}"
+        return f"`{shown}` could not run: {error}"
     except subprocess.TimeoutExpired:
-        return f"`opencode service {action}` did not finish within {timeout:g} s"
+        return f"`{shown}` did not finish within {timeout:g} s"
 
 
 def _restart_failed(reason: str) -> str:
@@ -1228,8 +1240,8 @@ def restart_opencode_service(
     fingerprint: Final = _opencode_server_fingerprint(env)
     if _read_fingerprint(fingerprint_path) == fingerprint:
         return
-    status: Final = _run_opencode_service(
-        binary, "status", env, run=run, stdout=subprocess.PIPE, timeout=_OPENCODE_STATUS_TIMEOUT_SECONDS
+    status: Final = _run_opencode(
+        binary, ("service", "status"), env, run=run, stdout=subprocess.PIPE, timeout=_OPENCODE_STATUS_TIMEOUT_SECONDS
     )
     if isinstance(status, str):
         warn(_restart_failed(status))
@@ -1237,8 +1249,13 @@ def restart_opencode_service(
     if status.returncode != 0 or status.stdout.strip() == "stopped":
         _write_fingerprint(fingerprint_path, fingerprint)
         return
-    restarted: Final = _run_opencode_service(
-        binary, "restart", env, run=run, stdout=subprocess.DEVNULL, timeout=_OPENCODE_RESTART_TIMEOUT_SECONDS
+    restarted: Final = _run_opencode(
+        binary,
+        ("service", "restart"),
+        env,
+        run=run,
+        stdout=subprocess.DEVNULL,
+        timeout=_OPENCODE_RESTART_TIMEOUT_SECONDS,
     )
     if isinstance(restarted, str):
         warn(_restart_failed(restarted))
@@ -1247,6 +1264,33 @@ def restart_opencode_service(
         warn(_restart_failed(f"`opencode service restart` exited with {restarted.returncode}"))
         return
     _write_fingerprint(fingerprint_path, fingerprint)
+
+
+def load_opencode_config_before_prompt(
+    binary: str,
+    env: Mapping[str, str],
+    args: Sequence[str],
+    *,
+    run: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    """Have OpenCode's background server load the config of the directory a `--prompt` runs in.
+
+    OpenCode 2.x sends the first `--prompt` after its server starts with its
+    built-in default model instead of the configured one, since that directory's
+    config is not loaded yet; `opencode models` run there loads it.
+    """
+    if not _uses_opencode_service(args) or not _has_opencode_flag(args, _OPENCODE_PROMPT_FLAGS):
+        return
+    target: Final = _opencode_subcommand(args)
+    _ = _run_opencode(
+        binary,
+        ("models",),
+        env,
+        run=run,
+        stdout=subprocess.DEVNULL,
+        timeout=_OPENCODE_CONFIG_LOAD_TIMEOUT_SECONDS,
+        cwd=None if target in (None, "mini") else target,
+    )
 
 
 def agent_model_sync_env(
@@ -1508,6 +1552,7 @@ def run_agent(
     args: Final = (*extra_args, *settings_args, *forwarded)
     if os.path.basename(command[0]) == "opencode":
         restart_opencode_service(binary, env, args, run=run, fingerprint_path=opencode_fingerprint_path, warn=warn)
+        load_opencode_config_before_prompt(binary, env, args, run=run)
     if reattach_terminal is not None:
         reattach_terminal()
     launcher(binary, [command[0], *args], env)

@@ -18,8 +18,11 @@ _LITE: Final = (
 _RECORD_INVOCATION: Final = """
 import hashlib, json, os, sys
 key = os.environ.get("OPENAI_API_KEY", "")
+entry = {"argv": sys.argv[1:], "key_sha256": hashlib.sha256(key.encode()).hexdigest()}
+if sys.argv[1:] == ["models"]:
+    entry["cwd"] = os.getcwd()
 with open(os.environ["STAND_IN_LOG"], "a") as log:
-    log.write(json.dumps({"argv": sys.argv[1:], "key_sha256": hashlib.sha256(key.encode()).hexdigest()}) + "\\n")
+    log.write(json.dumps(entry) + "\\n")
 if sys.argv[1:] == ["service", "status"]:
     print(os.environ["STAND_IN_STATUS"])
 if sys.argv[1:] == ["service", "restart"]:
@@ -132,3 +135,18 @@ def test_a_failed_restart_is_reported_and_retried_on_the_next_launch(launch_lite
     assert retried == restart_then_launch
     assert "could not restart" not in stderr
     assert launch_lite_opencode("sk-key", "run", "x")[0] == [_launch("sk-key", "run", "x")]
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the stand-in opencode is a POSIX shell script")
+def test_a_prompt_for_another_directory_has_the_server_load_that_directorys_config_first(
+    launch_lite_opencode: _Launch, tmp_path: Path
+):
+    project: Final = tmp_path / "project"
+    project.mkdir()
+    events, _ = launch_lite_opencode("sk-key", str(project), "-p", "hi")
+    assert events == [
+        _service("status", "sk-key"),
+        _service("restart", "sk-key"),
+        {"argv": ["models"], "key_sha256": _sha256("sk-key"), "cwd": str(project.resolve())},
+        _launch("sk-key", str(project), "-p", "hi"),
+    ]

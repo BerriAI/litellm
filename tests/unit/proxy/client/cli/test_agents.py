@@ -2670,11 +2670,12 @@ class TestRunAgent:
 _RUNNING = "http://127.0.0.1:4096\n"
 _STATUS = ("/usr/local/bin/opencode", "service", "status")
 _RESTART = ("/usr/local/bin/opencode", "service", "restart")
+_MODELS = ("/usr/local/bin/opencode", "models")
 
 
 class _OpencodeService:
-    def __init__(self, status=(0, _RUNNING), restart=0):
-        self.outcomes = {"status": status, "restart": restart}
+    def __init__(self, status=(0, _RUNNING), restart=0, models=0):
+        self.outcomes = {"status": status, "restart": restart, "models": models}
         self.calls = []
 
     def __call__(self, args, **kwargs):
@@ -2695,7 +2696,7 @@ def _launch_recording_order(
     events = []
 
     def recording_run(args, **kwargs):
-        events.append(("run", tuple(args), dict(kwargs["env"])))
+        events.append(("run", tuple(args), dict(kwargs["env"]), kwargs["cwd"]))
         return run(args, **kwargs)
 
     run_agent(
@@ -2732,8 +2733,6 @@ class TestOpencodeServiceRestart:
             [],
             ["~/proj"],
             ["--model", "litellm/gpt", "models"],
-            ["--prompt", "update"],
-            ["-p", "upgrade"],
             ["-s", "serve"],
             ["--session", "pair"],
             ["--log-level", "debug", "run", "x"],
@@ -2743,8 +2742,6 @@ class TestOpencodeServiceRestart:
             "tui",
             "tui_in_directory",
             "models",
-            "prompt_named_like_a_subcommand",
-            "short_prompt_named_like_a_subcommand",
             "session_named_like_a_subcommand",
             "long_session_named_like_a_subcommand",
             "log_level_before_run",
@@ -2760,6 +2757,52 @@ class TestOpencodeServiceRestart:
         assert status[2] == restart[2] == launch_env
         assert launch_env["OPENAI_API_KEY"] == "sk-current"
         assert launch_env["OPENCODE_CONFIG_CONTENT"] == '{"provider":{}}'
+
+    @pytest.mark.parametrize(
+        "user_args",
+        [
+            ["-p", "x"],
+            ["--prompt", "x"],
+            ["--prompt=x"],
+            ["mini", "-p", "x"],
+            ["--prompt", "update"],
+            ["-p", "upgrade"],
+            ["--log-level", "debug", "-p", "x"],
+        ],
+        ids=[
+            "short",
+            "long",
+            "long_with_equals",
+            "mini",
+            "prompt_named_like_a_subcommand",
+            "short_prompt_named_like_a_subcommand",
+            "log_level_before_prompt",
+        ],
+    )
+    def test_a_prompt_launch_has_the_server_load_its_config_after_the_restart_and_every_time_after(
+        self, user_args, fingerprint
+    ):
+        run = _OpencodeService()
+        events = _launch_recording_order(["opencode", *user_args], run, fingerprint[1])
+        assert run.calls == [_STATUS, _RESTART, _MODELS]
+        (_, _, load_env, load_cwd), (launch_kind, launch_args, launch_env) = events[2:]
+        assert (launch_kind, launch_args) == ("launch", ("opencode", *user_args))
+        assert load_env == launch_env and load_cwd is None
+        _launch_recording_order(["opencode", *user_args], run, fingerprint[1])
+        assert run.calls == [_STATUS, _RESTART, _MODELS, _MODELS]
+
+    def test_a_prompt_for_another_directory_loads_that_directorys_config(self, fingerprint):
+        events = _launch_recording_order(["opencode", "/work/proj", "-p", "x"], _OpencodeService(), fingerprint[1])
+        assert [event[3] for event in events if event[:2] == ("run", _MODELS)] == ["/work/proj"]
+
+    @pytest.mark.parametrize(
+        "outcome",
+        [1, OSError("not a directory"), subprocess.TimeoutExpired("opencode", 30)],
+        ids=["fails", "cannot_run", "times_out"],
+    )
+    def test_a_failed_config_load_still_launches_the_prompt(self, outcome, fingerprint):
+        events = _launch_recording_order(["opencode", "-p", "x"], _OpencodeService(models=outcome), fingerprint[1])
+        assert _kinds(events) == ["run", "run", "run", "launch"]
 
     @pytest.mark.parametrize(
         "user_args",
