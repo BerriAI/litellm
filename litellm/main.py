@@ -9943,6 +9943,9 @@ def speech(
         )
 
         headers = headers or litellm.headers
+        request_headers: Final[Mapping[str, object]] = {**(headers or {}), **(extra_headers or {})}
+        if request_headers:
+            optional_params["extra_headers"] = request_headers
 
         response = openai_chat_completions.audio_speech(
             model=model,

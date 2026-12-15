@@ -12940,6 +12940,36 @@ async def test_speech_openai_returns_binary_audio(
     assert response.content == b"ID3-fake-mp3"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_speech_openai_forwards_client_headers(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+):
+    """Headers the proxy forwards (forward_client_headers_to_llm_api) reach an OpenAI-compatible TTS backend."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://tts.example.internal/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=b"ID3-fake-mp3")
+    )
+
+    speech_kwargs: Final = {
+        "model": "openai/my-tts",
+        "input": SPEECH_INPUT,
+        "voice": "alloy",
+        "api_key": "fake-key",
+        "api_base": "https://tts.example.internal/v1",
+        "headers": {"x-request-id": "test-rid-102"},
+        "extra_headers": {"x-tenant": "acme"},
+    }
+    response: Final = litellm.speech(**speech_kwargs) if sync_mode else await litellm.aspeech(**speech_kwargs)
+
+    assert route.call_count == 1
+    request: Final = route.calls[0].request
+    assert request.headers["x-request-id"] == "test-rid-102"
+    assert request.headers["x-tenant"] == "acme"
+    assert json.loads(request.content) == {"model": "my-tts", "input": SPEECH_INPUT, "voice": "alloy"}
+    assert response.content == b"ID3-fake-mp3"
+
+
 class _SignallingCache(Cache):
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         super().__init__()
