@@ -1008,7 +1008,7 @@ def _tool_call_post(spans: tuple[Span, ...]) -> Span | None:
     found: Span | None = next(
         (span for span in spans if span["attributes"].get("mcp.method.name") == "tools/call"), None
     )
-    while found is not None and found["kind"] != SERVER_KIND:
+    while found is not None and not (found["kind"] == SERVER_KIND and found["name"].startswith("POST ")):
         found = by_id.get(found["parent_span_id"])
     return found
 
