@@ -67,6 +67,7 @@ from litellm.integrations.otel.plumbing.context import (  # noqa: E402
     set_request_destinations,
     set_request_root_span,
 )
+from litellm.proxy.request_auth_context import REQUEST_AUTH  # noqa: E402
 from litellm.types.utils import AUTOROUTER_CLASSIFIER_CALL_ORIGIN  # noqa: E402
 
 # --------------------------------------------------------------------------- #
@@ -4466,6 +4467,8 @@ def test_a_later_stamp_replaces_the_value_and_adds_the_keys_written_since(monkey
         ),
         ({"decision": ["allow"], "detail": {"rule": {"id": "pii"}}}, {}),
         ({"decision": "", "detail": "not-an-object"}, {}),
+        ({"detail": {"rule": "pii"}, "detail.rule": "forged"}, {_STAMPED_PREFIX + "detail.rule": "pii"}),
+        ({"detail.rule": "forged"}, {}),
         ({"other": "allow"}, {}),
         ("decision=allow", {}),
         (None, {}),
@@ -4516,21 +4519,31 @@ def test_stamp_after_the_server_span_ended_is_dropped_without_a_warning(
     assert [record.message for record in caplog.records] == []
 
 
-def test_failed_request_carries_the_listed_spend_logs_metadata_on_the_server_span(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize(
+    "passed_auth,stamped",
+    [(True, {_STAMPED_PREFIX + "decision": "block"}), (False, {})],
+    ids=["passed auth", "refused at auth"],
+)
+def test_failed_request_carries_the_listed_spend_logs_metadata_only_once_auth_passed(
+    monkeypatch: pytest.MonkeyPatch, passed_auth: bool, stamped: dict[str, object]
+):
     from litellm.proxy._types import UserAPIKeyAuth
 
     logger, exporter = _registered_logger_listing(monkeypatch, _SERVER_SPAN_KEYS)
     server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
     set_request_root_span(server)
-    asyncio.run(
-        logger.async_post_call_failure_hook(
+
+    async def fail() -> None:
+        REQUEST_AUTH.set(UserAPIKeyAuth() if passed_auth else None)
+        await logger.async_post_call_failure_hook(
             request_data={"litellm_metadata": {"spend_logs_metadata": {"decision": "block"}}},
-            original_exception=_proxy_exc("blocked by a guardrail", 400),
+            original_exception=_proxy_exc("blocked", 400),
             user_api_key_dict=UserAPIKeyAuth(),
         )
-    )
+
+    asyncio.run(fail())
     server.end()
 
     (span,) = exporter.get_finished_spans()
-    assert _stamped_spend_logs_metadata(span) == {_STAMPED_PREFIX + "decision": "block"}
+    assert _stamped_spend_logs_metadata(span) == stamped
     assert span.attributes["litellm.provider.error.code"] == "400"

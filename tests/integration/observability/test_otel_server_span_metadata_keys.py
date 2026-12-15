@@ -1,7 +1,7 @@
 """OTel v2 stamps the ``spend_logs_metadata`` keys an operator lists in ``callback_settings.otel.server_span_metadata_keys``
 onto the request's SERVER span as ``litellm.metadata.spend_logs_metadata.<key>``, read after the guardrails ran, so a
-value a guardrail wrote after auth sits next to the caller's. Nothing unlisted is stamped, and with no list
-no span carries any of it."""
+value a guardrail wrote after auth sits next to the caller's. Nothing unlisted is stamped, a dotted key reads only a
+nested value, a request refused at auth carries none of it, and with no list no span carries any of it."""
 
 from __future__ import annotations
 
@@ -160,11 +160,16 @@ class Rig:
         stream: bool = False,
         prompt: str = "hi",
         guardrails: tuple[str, ...] = (),
+        extra_metadata: Mapping[str, JsonValue] | None = None,
     ) -> Sent:
         """One request whose caller sets ``spend_logs_metadata.caller_tag``, in the body on chat completions and in
         the ``x-litellm-spend-logs-metadata`` header on the endpoints whose body has no free-form metadata."""
         trace_id: Final = uuid.uuid4().hex
-        spend_logs_metadata: Final[dict[str, JsonValue]] = {"caller_tag": caller_tag, "caller_private": "unlisted"}
+        spend_logs_metadata: Final[dict[str, JsonValue]] = {
+            "caller_tag": caller_tag,
+            "caller_private": "unlisted",
+            **(extra_metadata or {}),
+        }
         in_body: Final = endpoint == "/v1/chat/completions"
         response: Final = self.proxy.request(
             "POST",
@@ -285,6 +290,33 @@ def test_post_call_guardrail_value_is_on_the_server_span(rig: Rig) -> None:
     assert [_stamped(span) for span in _server_spans(spans)] == [
         {CALLER_TAG: tag, DECISION: "allow:" + tag, RULE: "pii", POST_DECISION: "passed:" + tag}
     ], [(span["name"], sorted(span["attributes"])) for span in spans]
+
+
+def test_caller_dotted_key_never_replaces_the_nested_value_a_guardrail_wrote(rig: Rig) -> None:
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model(api_base=rig.upstream.url + "/v1")
+        key: Final = scenario.key()
+        tag: Final = "tag-" + uuid.uuid4().hex
+        since: Final = recorded_spans(rig.sink)[0]
+        sent: Final = rig.send(key, model, tag, extra_metadata={"gr_detail": "caller", "gr_detail.rule": "forged"})
+        assert sent.response.status_code == 200, sent.response.text
+        spans: Final = rig.spans(since, sent.trace_id)
+
+    assert [_stamped(span) for span in _server_spans(spans)] == [
+        {CALLER_TAG: tag, DECISION: "allow:" + tag, RULE: "pii"}
+    ], [(span["name"], sorted(span["attributes"])) for span in spans]
+
+
+def test_request_refused_at_auth_carries_none_of_the_caller_values(rig: Rig) -> None:
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model(api_base=rig.upstream.url + "/v1")
+        tag: Final = "tag-" + uuid.uuid4().hex
+        since: Final = recorded_spans(rig.sink)[0]
+        sent: Final = rig.send("sk-" + uuid.uuid4().hex, model, tag)
+        assert sent.response.status_code == 401, sent.response.text
+        spans: Final = rig.spans(since, sent.trace_id, with_model_call=False)
+
+    assert [(span["name"], _stamped(span)) for span in spans if _stamped(span)] == []
 
 
 @pytest.mark.parametrize("endpoint", ENDPOINTS)

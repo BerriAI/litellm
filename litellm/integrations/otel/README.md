@@ -413,7 +413,10 @@ lives in [`plumbing/`](./plumbing):
   at auth and puts it on every span. `server_span_metadata_keys`
   (`LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS`) puts a listed `spend_logs_metadata.<key>`
   on the server span alone, as `litellm.metadata.spend_logs_metadata.<key>`, read
-  after the guardrails ran, so a value a guardrail wrote after auth is included. Values over 128 characters are dropped. The one
+  after the guardrails ran, so a value a guardrail wrote after auth is included. A post-call
+  guardrail on a streaming response runs after that span ended, so its value is not. A dotted
+  key reads a nested value, never a key that itself holds a dot, and a request refused at auth
+  gets none of them. Values over 128 characters are dropped. The one
   way onto metrics is a `requester_metadata.<key>` the operator lists in
   `metric_metadata_keys` (`LITELLM_OTEL_METRIC_METADATA_KEYS`). Each listed key is added on top of the
   ceiling, after the filter, as `litellm.metadata.<key>`. A worker keeps the first 100

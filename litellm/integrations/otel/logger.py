@@ -45,7 +45,6 @@ from litellm.integrations.otel.model.metadata import (
     LLMCallEvent,
     RequestIdentity,
     auth_metadata,
-    flatten_metadata,
     metadata_from_request_data,
     model_from_request_data,
 )
@@ -101,6 +100,8 @@ from litellm.integrations.otel.plumbing.providers import (
 )
 from litellm.integrations.otel.plumbing.routing import TenantTracerCache
 from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
+from litellm.litellm_core_utils.dot_notation_indexing import get_nested_value
+from litellm.proxy.request_auth_context import REQUEST_AUTH
 from litellm.types.utils import captures_span_content
 
 if TYPE_CHECKING:
@@ -908,7 +909,8 @@ class OpenTelemetryV2(CustomLogger):
 
         The span takes attributes only until the response's last byte is sent, so this
         runs on the request's own task: when the model call returns, after the post-call
-        guardrails of a non-streaming response, and when the request fails.
+        guardrails of a non-streaming response, and when a request that passed auth fails.
+        Each key is read by walking its dotted path through the nested values.
         """
         keys: Final = self.config.server_span_metadata_keys
         span: Final = request_root_span()
@@ -916,7 +918,11 @@ class OpenTelemetryV2(CustomLogger):
             return
         data: Final = as_str_mapping(request_data) or {}
         logged: Final = as_str_mapping(data.get(get_metadata_variable_name_from_kwargs(data))) or {}
-        values: Final = dict(flatten_metadata({"spend_logs_metadata": logged.get("spend_logs_metadata")}))
+        scope: Final[Mapping[str, object]] = {"spend_logs_metadata": logged.get("spend_logs_metadata")}
+        resolved: Final[Mapping[str, object]] = {key: get_nested_value(scope, key) for key in keys}
+        values: Final = {
+            key: str(value) for key, value in resolved.items() if isinstance(value, (str, bool, int, float))
+        }
         span.set_attributes(
             {
                 name: value
@@ -991,7 +997,8 @@ class OpenTelemetryV2(CustomLogger):
         gateway published for this specific message. Without that, a failed tool
         call aimed its error at the ``initialize`` request's finished span and the
         SDK dropped it, leaving the POST that actually failed unmarked."""
-        self.stamp_server_span_metadata(request_data)
+        if REQUEST_AUTH.get() is not None:
+            self.stamp_server_span_metadata(request_data)
         span: Final = mcp_message_transport_span() or request_root_span() or user_api_key_dict.parent_otel_span
         if span is None or not is_recordable_span(span):
             return
