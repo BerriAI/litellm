@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import traceback
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -28,7 +29,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
-from starlette.datastructures import FormData
+from starlette.datastructures import FormData, Headers
 
 from litellm.redis.stores.auth_cache import AuthObject
 import litellm
@@ -52,7 +53,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_request_processing import OPENAI_LATE_SSE_FRAMING, ProxyBaseLLMRequestProcessing
 from litellm.proxy.proxy_server import UserApiKeyCache
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     BaseOpenAIPassThroughHandler,
@@ -366,6 +367,7 @@ class TestVertexAIPassThroughHandler:
                 is_streaming_request=False,
                 upstream_headers_filter=mock.ANY,
                 upstream_request_filter=mock.ANY,
+                late_sse_framing=OPENAI_LATE_SSE_FRAMING,
             )
 
     @pytest.mark.asyncio
@@ -459,6 +461,7 @@ class TestVertexAIPassThroughHandler:
                 is_streaming_request=False,
                 upstream_headers_filter=mock.ANY,
                 upstream_request_filter=mock.ANY,
+                late_sse_framing=OPENAI_LATE_SSE_FRAMING,
             )
 
     @pytest.mark.parametrize(
@@ -552,6 +555,7 @@ class TestVertexAIPassThroughHandler:
                 is_streaming_request=False,
                 upstream_headers_filter=mock.ANY,
                 upstream_request_filter=mock.ANY,
+                late_sse_framing=OPENAI_LATE_SSE_FRAMING,
             )
 
     @pytest.mark.asyncio
@@ -4727,7 +4731,9 @@ def test_deleting_a_tracked_background_response_still_forwards_when_settling_it_
             id="still_running",
         ),
         pytest.param("v1/responses/resp_untracked", FINISHED_BACKGROUND_RESPONSE, 0, id="untracked"),
-        pytest.param(f"v1/responses/{DELETED_RESPONSE_ID}/input_items", FINISHED_BACKGROUND_RESPONSE, 0, id="sub_route"),
+        pytest.param(
+            f"v1/responses/{DELETED_RESPONSE_ID}/input_items", FINISHED_BACKGROUND_RESPONSE, 0, id="sub_route"
+        ),
     ],
 )
 def test_a_delete_with_nothing_finished_to_settle_bills_nobody_and_forwards(
@@ -7159,6 +7165,30 @@ class TestTranscribeProxyRoute:
 LIVE_RESOURCE_PATH = "projects/proj-db/locations/global/publishers/google/models/gemini-live-2.5-flash"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured_header", [None, "Content-Type"])
+async def test_vertex_http_uses_first_repeated_header_value_and_drops_proxy_header(monkeypatch, configured_header):
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_vertex_ai_allowed_incoming_headers
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"litellm_key_header_name": configured_header})
+    request = Request(
+        {
+            "type": "http",
+            "headers": [
+                (b"anthropic-beta", b"first"),
+                (b"content-type", b"application/json"),
+                (b"anthropic-beta", b"second"),
+                (b"content-type", b"text/plain"),
+            ],
+        }
+    )
+
+    expected = {"anthropic-beta": "first"}
+    if configured_header is None:
+        expected["content-type"] = "application/json"
+    assert await get_vertex_ai_allowed_incoming_headers(request) == expected
+
+
 class TestVertexAILiveWebsocketPassthrough:
     def _websocket(self):
         from starlette.websockets import WebSocketState
@@ -7497,12 +7527,12 @@ class TestVertexAILiveWebsocketPassthrough:
         monkeypatch.setattr(passthrough_module.passthrough_endpoint_router, "deployment_key_to_vertex_credentials", {})
         self._clear_vertex_env(monkeypatch)
 
-    async def _open_live(self, query: Mapping[str, str]):
+    async def _open_live(self, query: Mapping[str, str], *, websocket=None):
         from litellm.proxy.pass_through_endpoints import (
             llm_passthrough_endpoints as passthrough_module,
         )
 
-        websocket = self._websocket()
+        websocket = self._websocket() if websocket is None else websocket
         ensure_token = AsyncMock(
             side_effect=lambda credentials, project_id, custom_llm_provider: ("token-abc", project_id or "proj-env")
         )
@@ -7517,6 +7547,34 @@ class TestVertexAILiveWebsocketPassthrough:
                 **query,
             )
         return websocket, ensure_token, ws_passthrough
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_iap", [False, True], ids=["non-iap", "iap"])
+    async def test_vertex_live_only_forwards_first_values_and_filters_iap_credentials(self, monkeypatch, with_iap):
+        self._use_default_vertex_config(monkeypatch, {}, vertex_location="europe-west4")
+        key = uuid.uuid4().hex
+        monkeypatch.setattr("litellm.proxy.proxy_server.master_key", key)
+        websocket = self._websocket()
+        websocket.state.iap_authenticated = with_iap
+        websocket.headers = Headers(
+            raw=[
+                (b"x-goog-api-key", b"provider-key"),
+                (b"x-goog-request-reason", b"first"),
+                (b"x-goog-api-key", key.encode()),
+                (b"x-goog-request-reason", b"second"),
+                (b"x-goog-api-key", b"other-provider-key"),
+            ]
+        )
+
+        _, _, ws_passthrough = await self._open_live({}, websocket=websocket)
+
+        headers = ws_passthrough.await_args.kwargs["custom_headers"]
+        if with_iap:
+            assert "x-goog-api-key" not in headers
+        else:
+            assert headers["x-goog-api-key"] == "provider-key"
+        assert headers["x-goog-request-reason"] == "first"
+        assert headers["Authorization"].startswith("Bearer ")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -9937,9 +9995,7 @@ async def test_bedrock_native_count_tokens_counts_a_mantle_deployment_once_on_th
         respx_mock,
         httpx.Response(400, json={"message": "The provided model identifier is invalid."}),
         Response(),
-        model_list=(
-            _bedrock_count_deployment(_BEDROCK_COUNT_ALIAS, deployment_model, {"id": "mantle-deployment"}),
-        ),
+        model_list=(_bedrock_count_deployment(_BEDROCK_COUNT_ALIAS, deployment_model, {"id": "mantle-deployment"}),),
     )
 
     assert result == {"input_tokens": 20}
@@ -10029,7 +10085,9 @@ async def test_bedrock_native_count_tokens_signs_a_mantle_count_for_the_region_o
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("deployment_model", ("bedrock/mantle/openai.gpt-oss-120b", "bedrock_mantle/openai.gpt-oss-120b"))
+@pytest.mark.parametrize(
+    "deployment_model", ("bedrock/mantle/openai.gpt-oss-120b", "bedrock_mantle/openai.gpt-oss-120b")
+)
 async def test_bedrock_native_count_tokens_keeps_a_non_claude_mantle_deployment_on_the_runtime_count_path(
     monkeypatch: pytest.MonkeyPatch,
     httpx_transport: None,
@@ -10043,9 +10101,7 @@ async def test_bedrock_native_count_tokens_keeps_a_non_claude_mantle_deployment_
         respx_mock,
         httpx.Response(200, json={"inputTokens": 12}),
         Response(),
-        model_list=(
-            _bedrock_count_deployment(_BEDROCK_COUNT_ALIAS, deployment_model, {"id": "mantle-deployment"}),
-        ),
+        model_list=(_bedrock_count_deployment(_BEDROCK_COUNT_ALIAS, deployment_model, {"id": "mantle-deployment"}),),
     )
 
     assert result == {"input_tokens": 12}

@@ -21,6 +21,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 import pytest_asyncio
+from openai import AsyncOpenAI
 from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
@@ -72,6 +73,7 @@ def _provider_fields() -> dict[str, object]:
         "reasoning_content": SECRET,
         "reasoning": SECRET,
         "reasoning_text": SECRET,
+        "json_mode_preamble_text": SECRET,
         "reasoning_details": [{"type": "reasoning.text", "text": SECRET, "index": 0, "format": "unknown"}],
         "thinking_blocks": [{"type": "thinking", "thinking": SECRET}],
         "reasoningContentBlocks": [{"reasoningText": {"text": SECRET}}],
@@ -150,7 +152,9 @@ def _reasoning_items() -> list[dict[str, object]]:
 
 def _message_response() -> ModelResponse:
     return ModelResponse(
-        choices=[{"index": 0, "message": {"role": "assistant", "content": "answer", "reasoning_items": _reasoning_items()}}]
+        choices=[
+            {"index": 0, "message": {"role": "assistant", "content": "answer", "reasoning_items": _reasoning_items()}}
+        ]
     )
 
 
@@ -182,7 +186,12 @@ def test_redaction_hides_reasoning_item_summaries(details: dict[str, object], re
 
 
 def test_an_opted_out_callback_gets_a_text_completion_with_its_answer_redacted() -> None:
-    logprobs: Final = {"tokens": [SECRET], "token_logprobs": [-0.1], "text_offset": [0], "top_logprobs": [{SECRET: -0.1}]}
+    logprobs: Final = {
+        "tokens": [SECRET],
+        "token_logprobs": [-0.1],
+        "text_offset": [0],
+        "top_logprobs": [{SECRET: -0.1}],
+    }
     response: Final = TextCompletionResponse(
         choices=[{"index": 0, "text": SECRET, "logprobs": logprobs, "finish_reason": "stop"}]
     )
@@ -2211,6 +2220,72 @@ async def test_responses_redaction_removes_request_instructions_from_logged_kwar
     assert SECRET not in json.dumps({key: kwargs.get(key) for key in logged_keys}, default=str)
 
 
+_REFUSAL_PIECES: Final = ("I can't share ", SECRET)
+
+
+def _chat_chunk(delta: Mapping[str, object], finish_reason: str | None) -> str:
+    chunk: Final = {
+        "id": "chatcmpl-refusal",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "gpt-4.1",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+    }
+    return f"data: {json.dumps(chunk)}\n\n"
+
+
+def _openai_refusal_reply(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content).get("stream"):
+        deltas: Final = ({"role": "assistant", "refusal": ""}, *({"refusal": piece} for piece in _REFUSAL_PIECES))
+        sse: Final = "".join(_chat_chunk(delta, None) for delta in deltas) + _chat_chunk({}, "stop") + "data: [DONE]\n\n"
+        return httpx.Response(200, request=request, headers={"content-type": "text/event-stream"}, content=sse)
+    message: Final = {"role": "assistant", "content": None, "refusal": "".join(_REFUSAL_PIECES)}
+    return httpx.Response(
+        200,
+        request=request,
+        json={
+            "id": "chatcmpl-refusal",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "gpt-4.1",
+            "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+        },
+    )
+
+
+async def _caller_refusal(response: object) -> str | None:
+    if isinstance(response, litellm.CustomStreamWrapper):
+        return "".join([getattr(chunk.choices[0].delta, "refusal", None) or "" async for chunk in response])
+    assert isinstance(response, ModelResponse)
+    return getattr(response.choices[0].message, "refusal", None)  # pyright: ignore[reportAttributeAccessIssue]  # choices is a Choices | StreamingChoices union
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_redaction_hides_a_refusal_from_loggers_but_not_from_the_caller(
+    stream: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test_custom_logger: Final = TestCustomLogger()
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    monkeypatch.setattr(litellm, "callbacks", [test_custom_logger])
+    client: Final = AsyncOpenAI(
+        api_key="fake-key", http_client=httpx.AsyncClient(transport=httpx.MockTransport(_openai_refusal_reply))
+    )
+
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-4.1", messages=[{"role": "user", "content": "hi"}], stream=stream, client=client
+    )
+    caller_refusal: Final = await _caller_refusal(response)
+
+    await asyncio.wait_for(test_custom_logger.logged.wait(), timeout=LOGGING_WORKER_DRAIN_TIMEOUT_SECONDS)
+    logged: Final = test_custom_logger.logged_standard_logging_payload
+    assert caller_refusal == "".join(_REFUSAL_PIECES)
+    assert logged is not None
+    assert logged["response"]["choices"][0]["message"]["refusal"] == "redacted-by-litellm"
+    assert SECRET not in json.dumps(logged["response"], default=str)
+
+
 @pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
 @pytest.mark.asyncio
 async def test_one_callback_opting_out_redacts_instructions_only_for_itself(
@@ -2785,7 +2860,9 @@ def _token_ids_answer(content: str) -> dict[str, object]:
 def test_token_data_checked_fields_checks_each_patch_on_a_plain_mapping(
     patched_answer: str, served_token_ids: object
 ) -> None:
-    fields = TokenDataCheckedFields(MappingProxyType({Field.response: _token_ids_answer("The capital of France is Paris.")}))
+    fields = TokenDataCheckedFields(
+        MappingProxyType({Field.response: _token_ids_answer("The capital of France is Paris.")})
+    )
 
     patched = fields.apply(Patch().set(Field.response, _token_ids_answer(patched_answer)))
 
@@ -2854,3 +2931,65 @@ def test_answer_responses_keep_their_type_and_usage_but_drop_answer_content(
     assert redacted.model == response.model
     assert redacted.hidden_params["response_cost"] == 0.25
     assert SECRET in response.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["perform_redaction", "perform_redaction_opted_out_hook", "custom_logger"],
+)
+def test_retried_request_body_is_redacted_when_message_logging_is_off(mode: str) -> None:
+    recovered: Final[list[dict[str, object]]] = [
+        {
+            "attempt": 1,
+            "status_code": 400,
+            "trigger": "thinking_strip",
+            "error_type": "invalid_request_error",
+            "error_message": f"provider echoed {SECRET}",
+        }
+    ]
+    details: Final[dict[str, object]] = {
+        "messages": [{"role": "user", "content": SECRET}],
+        "retried_request_body": {
+            "model": "claude-sonnet-5-5",
+            "messages": [{"role": "user", "content": SECRET}],
+        },
+        "recovered_provider_errors": recovered,
+        "standard_logging_object": {
+            "messages": [{"role": "user", "content": SECRET}],
+            "recovered_provider_errors": recovered,
+        },
+    }
+    expected_recovered: Final[list[dict[str, object]]] = [
+        {
+            "attempt": 1,
+            "status_code": 400,
+            "trigger": "thinking_strip",
+            "error_type": "invalid_request_error",
+            "error_message": REDACTED_BY_LITELLM,
+        }
+    ]
+    if mode == "custom_logger":
+        redacted: Final = redacted_model_call_details_for_custom_logger(details, CustomLogger(message_logging=False))
+        assert redacted["retried_request_body"] == REDACTED_BY_LITELLM
+        assert SECRET not in str(redacted["retried_request_body"])
+        assert SECRET in str(details["retried_request_body"])
+        assert redacted["recovered_provider_errors"] == expected_recovered
+        slo: Final = redacted["standard_logging_object"]
+        assert isinstance(slo, Mapping)
+        assert slo["recovered_provider_errors"] == expected_recovered
+        assert SECRET in str(details["recovered_provider_errors"])
+    elif mode == "perform_redaction_opted_out_hook":
+        perform_redaction(details, None, redact_streaming_responses=False)
+        assert SECRET in str(details["retried_request_body"])
+        assert details["recovered_provider_errors"] == recovered
+        slo_shared: Final = details["standard_logging_object"]
+        assert isinstance(slo_shared, Mapping)
+        assert slo_shared["recovered_provider_errors"] == recovered
+    else:
+        perform_redaction(details, None, redact_streaming_responses=True)
+        assert details["retried_request_body"] == REDACTED_BY_LITELLM
+        assert SECRET not in str(details["retried_request_body"])
+        assert details["recovered_provider_errors"] == expected_recovered
+        slo_in_place: Final = details["standard_logging_object"]
+        assert isinstance(slo_in_place, Mapping)
+        assert slo_in_place["recovered_provider_errors"] == expected_recovered
