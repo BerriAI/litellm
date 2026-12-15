@@ -379,7 +379,7 @@ class _ListingReleases:
         self.page = 0
         self.completed = False
         self.outstanding = 0
-        self.retry_delay = 0.0
+        self.retry_deadline = 0.0
 
 
 class _ToolListingSessionTracker:
@@ -448,7 +448,15 @@ class _ToolListingSessionTracker:
             return False
         existing, deferred = self._pop_cancel(session_key), self._pop_cancel(session_key, deferred=True)
         carried: Final = self._remaining_delay(prior, loop) if (prior := existing or deferred) is not None else None
-        delay: Final = carried if preserve_delay and carried is not None else max(0.0, delay_seconds)
+        group: Final = self._releases.get(session_key)
+        capped: Final = max(0.0, delay_seconds)
+        delay: Final = (
+            min(carried, capped)
+            if carried is not None and group is not None and group.completed
+            else carried
+            if preserve_delay and carried is not None
+            else capped
+        )
         entry: Final = _RetainedListingSession(owner_key, terminate, None, delay)
         if self._active_counts.get(session_key, 0) > 0:
             self._entries[session_key] = entry
@@ -477,7 +485,9 @@ class _ToolListingSessionTracker:
         if session_key in self.closing:
             raise MCPToolListingSessionExpired()
         previous: Final = self._releases.get(session_key)
-        duplicate: Final = previous is not None and 0 < page <= previous.page
+        duplicate: Final = previous is not None and (
+            (0 < page <= previous.page) or (page == 0 and previous.page == 0 and previous.completed)
+        )
         if not self.is_active(session_key) and not duplicate:
             self._releases.pop(session_key, None)
         self._active_counts[session_key] = self._active_counts.get(session_key, 0) + 1
@@ -653,7 +663,14 @@ class _ToolListingSessionTracker:
                 return
             released = True  # rebind-ok: ignore repeated cleanup of the same response
             group.outstanding -= 1
-            group.retry_delay = max(group.retry_delay, delay)
+            if (loop := self._active_loop()) is None:
+                return
+            target: Final = loop.time() + max(0.0, delay)
+            group.retry_deadline = (
+                min(group.retry_deadline, target)
+                if group.completed and group.retry_deadline > 0
+                else max(group.retry_deadline, target)
+            )
             self.expire_if_abandoned(key)
 
         return abandon
@@ -674,8 +691,10 @@ class _ToolListingSessionTracker:
 
     def expire_if_abandoned(self, key: _SessionKey) -> None:
         group: Final = self._releases.get(key)
-        if group is not None and group.outstanding == 0 and not self.is_active(key):
-            self.expire_in(key, group.retry_delay)
+        if group is None or group.outstanding or self.is_active(key):
+            return
+        if (loop := self._active_loop()) is not None:
+            self.expire_in(key, group.retry_deadline - loop.time())
 
     def superseded(self, key: _SessionKey, page: int) -> bool:
         group: Final = self._releases.get(key)
@@ -821,7 +840,7 @@ class MCPToolListingSessionLimitError(MCPToolListingSessionError):
 
 @runtime_checkable
 class _ListingRetries(Protocol):
-    async def finish_retry(self, server_url: str, session_id: str, token: str, worker: str, delay: float) -> None: ...
+    async def finish_retry(self, server_url: str, session_id: str, token: str, worker: str, delay: float) -> float: ...
 
 
 @runtime_checkable
@@ -1323,6 +1342,7 @@ class MCPClient:
         # A pre-resolved httpx2.Auth (e.g. from the v2 credential resolver) attached to the
         # upstream client's auth= slot, taking precedence over the SigV4 aws_auth.
         self._resolved_auth: httpx2.Auth | None = resolved_auth
+        self.received_initialize_result: bool = False
         self._last_initialize_instructions: str | None = None
         self._sampling_callback: Callable | None = sampling_callback
         self._elicitation_callback: ElicitationCallback | None = elicitation_callback
@@ -1604,6 +1624,7 @@ class MCPClient:
                                 if isinstance(http_client, _MCPHTTPClient)
                                 else await prepare()
                             )
+                            self.received_initialize_result = True
                             instructions: Final = getattr(init_result, "instructions", None)
                             self._last_initialize_instructions = (
                                 instructions.strip() or None if isinstance(instructions, str) else None
@@ -1684,6 +1705,7 @@ class MCPClient:
         capacity_error: MCPError | None = None
         in_flight_error: BaseException | None = None
         try:
+            self.received_initialize_result = False
             self._last_initialize_instructions = None
             transport_ctx, http_client = (  # rebind-ok: retain the created client for bounded cleanup
                 self._create_transport_context(listing_session)
@@ -1929,15 +1951,15 @@ class MCPClient:
 
     async def _shorten_listing_session_lease(
         self,
-        shorten: Callable[[float], Awaitable[None]],
+        shorten: Callable[[float], Awaitable[float | None]],
         delay_seconds: float,
         release: Callable[[float], None],
     ) -> None:
         try:
-            await asyncio.wait_for(shorten(delay_seconds), 1.0)
+            remaining: Final = await asyncio.wait_for(shorten(delay_seconds), 1.0)
         except Exception:  # noqa: BLE001  # fail-open: leave cursor-TTL expiry intact when Redis release fails
             return
-        release(delay_seconds)
+        release(remaining if isinstance(remaining, (int, float)) else delay_seconds)
 
     async def _reject_listing_session(
         self, http_client: httpx2.AsyncClient, listing_session: ToolListingSession, retry_delete: Callable[[], bool]
