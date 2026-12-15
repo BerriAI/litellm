@@ -388,16 +388,6 @@ describe("configured Usage default", () => {
     });
   });
 
-  it("preserves the rolling seven-day range when explicitly configured", () => {
-    vi.useFakeTimers();
-    const now = new Date(2026, 9, 24, 12, 34, 56, 789);
-    vi.setSystemTime(now);
-    expect(defaultUsageDateRange("last_7_days")).toEqual({
-      value: { from: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000), to: now },
-      preset: null,
-    });
-  });
-
   it.each([
     ["America/Los_Angeles", 2, 9],
     ["Europe/London", 2, 30],
@@ -439,6 +429,10 @@ describe("configured Usage default", () => {
           expect(defaultUsageDateRange("today")).toEqual({
             value: { from: new Date(year, month, day), to: end },
             preset: "today",
+          });
+          expect(defaultUsageDateRange("last_7_days")).toEqual({
+            value: { from: new Date(year, month, day - 6), to: end },
+            preset: "7d",
           });
           expect(defaultUsageDateRange("last_30_days")).toEqual({
             value: { from: new Date(year, month, day - 29), to: end },
