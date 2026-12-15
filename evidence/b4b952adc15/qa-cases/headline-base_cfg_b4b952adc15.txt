@@ -1,0 +1,31 @@
+$ grep -A1 -E '^environment_variables' /Users/yucheng/rigs/lit11969-qa/legs/base_cfg_b4b952adc15/config.yaml
+environment_variables:
+  OTEL_IGNORE_CONTEXT_PROPAGATION: "true"
+
+$ ps eww 90408 | grep -o -E '(LITELLM_OTEL_V2|OTEL_IGNORE_CONTEXT_PROPAGATION)=[^ ]*'
+LITELLM_OTEL_V2=true
+
+### 1. chat whose only session id is the caller's baggage session.id
+$ curl -s -D /Users/yucheng/rigs/lit11969-qa/legs/base_cfg_b4b952adc15/headline.headers -o /Users/yucheng/rigs/lit11969-qa/legs/base_cfg_b4b952adc15/headline.body http://127.0.0.1:15846/v1/chat/completions -H "Authorization: Bearer $VKEY" -H 'Content-Type: application/json' -H 'traceparent: 00-13614f2221a44e32b8605245074cd556-00f067aa0ba902b7-01' -H 'baggage: session.id=sess-bag-4900922c-be38-4046-b8ac-549611a0b002,user.id=user-from-caller,qa.tenant=acme' -d '{"model":"live-nano","max_tokens":16,"messages":[{"role":"user","content":"Say ok"}]}'; grep -i -E '^(HTTP|x-litellm-call-id|traceresponse)' /Users/yucheng/rigs/lit11969-qa/legs/base_cfg_b4b952adc15/headline.headers
+HTTP/1.1 200 OK
+x-litellm-call-id: 9d0799d0-0f3e-4a06-afc2-6c7195852f80
+traceresponse: 00-13614f2221a44e32b8605245074cd556-43873dcf33564a13-01
+
+caller baggage session.id sent: sess-bag-4900922c-be38-4046-b8ac-549611a0b002   caller trace id sent: 13614f2221a44e32b8605245074cd556   proxy trace (traceresponse): 13614f2221a44e32b8605245074cd556
+$ curl -s 'http://127.0.0.1:15846/spend/logs?request_id=9d0799d0-0f3e-4a06-afc2-6c7195852f80' -H "Authorization: Bearer $LITELLM_MASTER_KEY" | python3 -c 'import json,sys; r=json.load(sys.stdin)[0]; print({k: r.get(k) for k in ("session_id", "request_tags")})'
+{'session_id': 'sess-bag-4900922c-be38-4046-b8ac-549611a0b002', 'request_tags': ['tenant:acme', 'User-Agent: curl', 'User-Agent: curl/8.7.1']}
+
+$ curl -s http://127.0.0.1:15812/api/traces/13614f2221a44e32b8605245074cd556 | python3 -c 'import json,sys; [print(s["operationName"], t["key"], "=", t["value"]) for s in json.load(sys.stdin)["data"][0]["spans"] for t in s["tags"] if t["key"] in ("gen_ai.conversation.id", "session.id")] or print("no gen_ai.conversation.id or session.id on any span")'
+POST /v1/chat/completions session.id = sess-bag-4900922c-be38-4046-b8ac-549611a0b002
+chat live-nano gen_ai.conversation.id = sess-bag-4900922c-be38-4046-b8ac-549611a0b002
+
+$ curl -s -u "$LF_PK:$LF_SK" http://127.0.0.1:15890/api/public/traces/13614f2221a44e32b8605245074cd556 | python3 -c 'import json,sys; print("langfuse sessionId:", json.load(sys.stdin).get("sessionId"))'
+langfuse sessionId: sess-bag-4900922c-be38-4046-b8ac-549611a0b002
+
+### 2. /relay/forward (forward_headers: true) with a caller baggage
+$ curl -s -o /dev/null -w 'HTTP %{http_code}\n' http://127.0.0.1:15846/relay/forward -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -H 'traceparent: 00-13614f2221a44e32b8605245074cd556-00f067aa0ba902b7-01' -H 'tracestate: vendor=caller' -H 'baggage: session.id=sess-bag-4900922c-be38-4046-b8ac-549611a0b002,user.id=user-from-caller,qa.cell=qaba50281b2ad4' -d '{"model":"gpt-5.4-nano","max_completion_tokens":16,"messages":[{"role":"user","content":"Say ok qaba50281b2ad4"}]}'
+HTTP 200
+
+$ grep qaba50281b2ad4 /Users/yucheng/rigs/lit11969-qa/legs/base_cfg_b4b952adc15/upstream.jsonl | python3 -c 'import json,sys; [print({k: r[k] for k in ("path", "traceparent", "tracestate", "baggage")}) for r in map(json.loads, sys.stdin)]'
+{'path': '/v1/chat/completions', 'traceparent': ['00-13614f2221a44e32b8605245074cd556-49b492c5aa93228e-01'], 'tracestate': ['vendor=caller'], 'baggage': ['session.id=sess-bag-4900922c-be38-4046-b8ac-549611a0b002,user.id=user-from-caller,qa.cell=qaba50281b2ad4']}
+
