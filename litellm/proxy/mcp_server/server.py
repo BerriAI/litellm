@@ -758,8 +758,8 @@ if MCP_AVAILABLE:
 
         return middleware
 
-    wrapped: Final = tuple(_sdk_middleware_without_ignored_trace_context(sdk) for sdk in server.middleware)
-    server.middleware[:] = wrapped  # rebind-ok: the SDK reads its middleware from this list
+    # The SDK takes extra middleware as in-place changes to `server.middleware`, its documented extension point.
+    server.middleware[:] = [_sdk_middleware_without_ignored_trace_context(sdk) for sdk in server.middleware]
     server.middleware.extend((finish_scope_response, GatewayVersionPolicy(), _log_sdk_rejection))
     server.create_initialization_options = types.MethodType(_gateway_create_initialization_options, server)
     sse: Final[SseServerTransport] = SseServerTransport("/sse/messages")
