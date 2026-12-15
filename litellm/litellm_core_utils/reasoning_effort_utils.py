@@ -26,7 +26,8 @@ _NON_NUMERIC_BUDGET_REASON: Final = "it is not a number. Send budget_tokens as a
 _NON_STRING_EFFORT_REASON: Final = (
     "it is not a string. Send reasoning_effort as a level name such as 'high' to set a reasoning level."
 )
-_REASONING_PARAMS: Final = ("reasoning", "reasoning_effort", "thinking")
+REASONING_PARAMS: Final = ("reasoning", "reasoning_effort", "thinking")
+_REASONING_PARAMS: Final = REASONING_PARAMS
 _CHAT_TEMPLATE_THINKING_SWITCHES: Final = ("thinking", "enable_thinking")
 OPAQUE_VALUE: Final = TypeAdapter(object)
 

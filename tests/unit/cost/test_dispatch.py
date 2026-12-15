@@ -30,7 +30,7 @@ from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.cost.dispatch import cost_per_token
 from litellm.cost.realtime.calculator import handle_realtime_stream_cost_calculation
 from litellm.cost.entry import response_cost_calculator
-from litellm.cost.shared.utils import parse_prompt_tokens_details
+from litellm.cost.shared.token_details import parse_prompt_tokens_details
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.fallback_generalizations import (
     get_fallback_generalization_rules,
@@ -2909,6 +2909,35 @@ def _transcription_lasting(seconds: float | None, response_ms: float = 2000) -> 
             id="rerank-per-query",
         ),
         pytest.param(
+            "cohere/rerank-v5.0-pro",
+            {"input_cost_per_token": 3e-6},
+            "rerank",
+            lambda: RerankResponse(id="rerank", results=[], meta={"billed_units": {"input_tokens": 42}}),
+            "",
+            42 * 3e-6,
+            id="rerank-per-token-cohere",
+        ),
+        pytest.param(
+            "azure_ai/cohere-rerank-v5-pro",
+            {"input_cost_per_token": 3e-6},
+            "rerank",
+            lambda: RerankResponse(id="rerank", results=[], meta={"billed_units": {"input_tokens": 42}}),
+            "",
+            42 * 3e-6,
+            id="rerank-per-token-azure-ai",
+        ),
+        pytest.param(
+            "cohere/rerank-v4.0-pro",
+            {"input_cost_per_query": 0.0125, "input_cost_per_token": 3e-6},
+            "rerank",
+            lambda: RerankResponse(
+                id="rerank", results=[], meta={"billed_units": {"search_units": 2, "input_tokens": 42}}
+            ),
+            "",
+            2 * 0.0125,
+            id="rerank-per-query-wins-over-per-token",
+        ),
+        pytest.param(
             "mistral/mistral-ocr-latest",
             {"ocr_cost_per_page": 0.01, "input_cost_per_token": 1e-6},
             "ocr",
@@ -3003,6 +3032,118 @@ def test_cross_provider_deployment_takes_the_discount_of_the_provider_serving_th
     )
 
     assert cost == pytest.approx((1000 * 2e-6 + 200 * 8e-6) * 0.5)
+
+
+def test_image_generation_cost_takes_the_provider_discount_then_margin(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openai/discounted-image-model",
+        {"mode": "image_generation", "litellm_provider": "openai", "output_cost_per_image": 0.5},
+    )
+    monkeypatch.setattr(litellm, "cost_discount_config", {"openai": 0.1})
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": 0.2})
+
+    logger: Final = Logging(
+        model="discounted-image-model",
+        messages=[],
+        stream=False,
+        call_type="image_generation",
+        start_time=datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="image-discount-test",
+        function_id="image-discount-test",
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(url="https://example.com/img.png")]),
+        model="discounted-image-model",
+        custom_llm_provider="openai",
+        call_type="image_generation",
+        litellm_logging_obj=logger,
+    )
+
+    assert cost == pytest.approx(0.5 * 0.9 * 1.2)
+
+    breakdown: Final = logger.cost_breakdown
+    assert breakdown is not None
+    assert {
+        field: breakdown.get(field)
+        for field in (
+            "total_cost",
+            "original_cost",
+            "discount_percent",
+            "discount_amount",
+            "margin_percent",
+            "margin_total_amount",
+        )
+    } == pytest.approx(
+        {
+            "total_cost": cost,
+            "original_cost": 0.5,
+            "discount_percent": 0.1,
+            "discount_amount": 0.5 * 0.1,
+            "margin_percent": 0.2,
+            "margin_total_amount": 0.5 * 0.9 * 0.2,
+        }
+    )
+
+
+def test_video_generation_cost_takes_the_provider_discount_then_margin(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openai/discounted-video-model",
+        {"mode": "video_generation", "litellm_provider": "openai", "output_cost_per_video_per_second": 0.25},
+    )
+    monkeypatch.setattr(litellm, "cost_discount_config", {"openai": 0.1})
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": 0.2})
+
+    logger: Final = Logging(
+        model="discounted-video-model",
+        messages=[],
+        stream=False,
+        call_type="create_video",
+        start_time=datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="video-discount-test",
+        function_id="video-discount-test",
+    )
+
+    cost: Final = completion_cost(
+        completion_response=VideoObject(
+            id="video_1", object="video", status="queued", model="discounted-video-model", usage={"duration_seconds": 4}
+        ),
+        model="discounted-video-model",
+        custom_llm_provider="openai",
+        call_type="create_video",
+        litellm_logging_obj=logger,
+    )
+
+    assert cost == pytest.approx(4 * 0.25 * 0.9 * 1.2)
+
+    breakdown: Final = logger.cost_breakdown
+    assert breakdown is not None
+    assert {
+        field: breakdown.get(field)
+        for field in (
+            "total_cost",
+            "original_cost",
+            "discount_percent",
+            "discount_amount",
+            "margin_percent",
+            "margin_total_amount",
+        )
+    } == pytest.approx(
+        {
+            "total_cost": cost,
+            "original_cost": 4 * 0.25,
+            "discount_percent": 0.1,
+            "discount_amount": 4 * 0.25 * 0.1,
+            "margin_percent": 0.2,
+            "margin_total_amount": 4 * 0.25 * 0.9 * 0.2,
+        }
+    )
 
 
 @pytest.mark.parametrize("declared_provider", (None, "azure"))
@@ -3393,6 +3534,28 @@ def test_rerank_cost_prefers_caller_set_prices_over_the_reported_cost(
     model: str, pricing: dict[str, object], expected: float, _priced_test_reranker: None
 ) -> None:
     assert _rerank_cost(_provider_usage_rerank({"cost": 0.5}), model, **pricing) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("billed_units", "billed_queries"),
+    [
+        pytest.param({"search_units": 0}, 0, id="reported-zero"),
+        pytest.param({"search_units": 4}, 4, id="reported-four"),
+        pytest.param({"search_units": None}, 1, id="null-count"),
+        pytest.param({}, 1, id="omitted-count"),
+    ],
+)
+def test_rerank_caller_set_output_price_bills_a_reported_zero_search_units_as_no_queries(
+    billed_units: dict[str, int | None], billed_queries: int, _priced_test_reranker: None
+) -> None:
+    output_price: Final = 0.01
+
+    cost: Final = _rerank_cost(
+        RerankResponse(id="rerank-zero-units", results=[], meta={"billed_units": billed_units}),
+        custom_cost_per_token={"input_cost_per_token": 0.0, "output_cost_per_token": output_price},
+    )
+
+    assert cost == pytest.approx(billed_queries * output_price), f"billed_units={billed_units}"
 
 
 @pytest.mark.parametrize("usage", [None, {"search_units": _SEARCH_UNITS}, {"cost": "n/a"}])
@@ -3828,7 +3991,7 @@ def test_gemini_25_explicit_caching_cost_direct_usage():
     This test reproduces the issue from #11156 where cached tokens should receive
     a 75% discount.
     """
-    from litellm.cost.shared.utils import generic_cost_per_token
+    from litellm.cost.shared.token_cost import generic_cost_per_token
     from litellm.types.utils import (
         CompletionTokensDetailsWrapper,
         PromptTokensDetailsWrapper,
@@ -3894,7 +4057,7 @@ def test_azure_ai_cache_cost_calculation(_local_model_cost_map):
     will have their cache_creation_input_token_cost and cache_read_input_token_cost
     applied correctly.
     """
-    from litellm.cost.shared.utils import generic_cost_per_token
+    from litellm.cost.shared.token_cost import generic_cost_per_token
     from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 
     # Register a custom azure_ai model with cache pricing
