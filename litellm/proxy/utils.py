@@ -4140,7 +4140,7 @@ class ProxyLogging:
             raise ValueError("guardrails_only and skip_guardrails are mutually exclusive")
 
         if not guardrails_only:
-            self._init_response_taking_too_long_task(data=data)
+            self._init_response_taking_too_long_task(data=data, user_api_key_dict=user_api_key_dict)
 
         if data is None:
             return None
@@ -5222,8 +5222,8 @@ class ProxyLogging:
         else:
             error_message = str(original_exception)
         if isinstance(traceback_str, str):
-            error_message += traceback_str[:1000]
-        error_message = redact_string(error_message)
+            error_message += redact_string(traceback_str)[-1000:]
+        error_message = redact_string(f"{type(original_exception).__name__}: {error_message}")
         asyncio.create_task(
             self.alerting_handler(
                 message=f"DB read/write call failed: {error_message}",
@@ -7077,7 +7077,9 @@ class ProxyLogging:
             return
         await _enforce_mcp_server_rate_limits(limiter, user_api_key_dict, server)
 
-    def _init_response_taking_too_long_task(self, data: dict[str, object] | None = None):
+    def _init_response_taking_too_long_task(
+        self, data: dict[str, object] | None = None, user_api_key_dict: UserAPIKeyAuth | None = None
+    ):
         """
         Initialize the response taking too long task if user is using slack alerting
 
@@ -7087,7 +7089,11 @@ class ProxyLogging:
         """
         ## ALERTING ###
         if self.slack_alerting_instance and self.slack_alerting_instance.alerting is not None:
-            asyncio.create_task(self.slack_alerting_instance.response_taking_too_long(request_data=data))
+            asyncio.create_task(
+                self.slack_alerting_instance.response_taking_too_long(
+                    request_data=data, user_api_key_dict=user_api_key_dict
+                )
+            )
 
 
 ### DB CONNECTOR ###
@@ -7655,14 +7661,13 @@ class PrismaClient:
             ]
             required_view: Final = "LiteLLM_VerificationTokenView"
             expected_views_str: Final = ", ".join(f"'{view}'" for view in expected_views)
-            pg_schema: Final = os.getenv("DATABASE_SCHEMA", "public")
             ret: Final = await query_raw_rows(
                 self.db,
                 f"""
                 WITH existing_views AS (
-                    SELECT viewname
+                    SELECT DISTINCT viewname
                     FROM pg_views
-                    WHERE schemaname = '{pg_schema}' AND viewname IN (
+                    WHERE schemaname = ANY(current_schemas(false)) AND viewname IN (
                         {expected_views_str}
                     )
                 )

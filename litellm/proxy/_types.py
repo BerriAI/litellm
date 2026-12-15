@@ -324,19 +324,6 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/fine_tuning/jobs",
         "/fine_tuning/jobs/{fine_tuning_job_id}/cancel",
         "/v1/fine_tuning/jobs/{fine_tuning_job_id}/cancel",
-        # assistants-related routes
-        "/assistants",
-        "/v1/assistants",
-        "/v1/assistants/{assistant_id}",
-        "/assistants/{assistant_id}",
-        "/threads",
-        "/v1/threads",
-        "/threads/{thread_id}",
-        "/v1/threads/{thread_id}",
-        "/threads/{thread_id}/messages",
-        "/v1/threads/{thread_id}/messages",
-        "/threads/{thread_id}/runs",
-        "/v1/threads/{thread_id}/runs",
         # models
         *MODEL_LIST_ROUTES,
         # token counter
@@ -2455,6 +2442,13 @@ class PassThroughGenericEndpoint(LiteLLMPydanticObjectBase):
         description="Forward caller traceparent and tracestate even when forward_headers is disabled, "
         "without injecting LiteLLM trace context on this HTTP endpoint.",
     )
+    strip_litellm_params: bool = Field(
+        default=True,
+        description="Remove top-level request body keys that share a name with a LiteLLM parameter "
+        "(litellm.types.utils.all_litellm_params, e.g. metadata, tags, order, id) before forwarding. "
+        "Set to False to send the target those keys as the client sent them. "
+        "LiteLLM reads them for its own use either way.",
+    )
     auth: bool = Field(
         default=True,
         description="Whether authentication is required for the pass-through endpoint. Defaults to True so a pass-through silently created without an explicit value still requires a valid LiteLLM API key — set to False only if the endpoint is meant to be a public forwarder (e.g. an unauthenticated webhook target).",
@@ -2714,9 +2708,9 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     def validate_access_group_rules(cls, value: object) -> tuple[AccessGroupRule, ...] | None:
         return _validate_rules(value) if value is not None else None
 
-    use_spend_logs_ledger: bool = Field(
-        True,
-        description="Apply request accounting from stored SpendLogs deliveries. Set to false to roll back to the previous in-memory and Redis spend queues.",
+    use_spend_logs_ledger: bool | None = Field(
+        None,
+        description="Apply request accounting from stored SpendLogs deliveries for every request. Unset or false, only the Rust gateway and customer usage requests do, and every other request uses the in-memory and Redis spend queues.",
     )
     disable_spend_logs: bool = Field(
         False,
@@ -3574,6 +3568,7 @@ class UserInfoV2Response(LiteLLMPydanticObjectBase):
     effective_max_budget: float | None = Field(default=None, exclude_if=lambda value: value is None)
     tpm_limit: int | None = None
     rpm_limit: int | None = None
+    max_parallel_requests: int | None = None
     models: list[str] = []
     budget_duration: str | None = None
     budget_reset_at: datetime | None = None
@@ -5015,7 +5010,7 @@ class UserManagementEndpointParamDocStringEnums(str, enum.Enum):
     permissions_doc_str = (
         """Optional[dict] - [Not Implemented Yet] User-specific permissions, eg. turning off pii masking."""
     )
-    metadata_doc_str = """Optional[dict] - Metadata for user, store information for user. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }"""
+    metadata_doc_str = """Optional[dict] - Metadata for user, store information for user. Example metadata = {"team": "core-infra", "app": "app2", "email": "bob@example.com" }"""
     max_parallel_requests_doc_str = """Optional[int] - Rate limit a user based on the number of parallel requests. Raises 429 error, if user's parallel requests > x."""
     model_max_budget_doc_str = """Optional[dict] - Model-specific max budget for user. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-budgets-to-keys)"""
     model_rpm_limit_doc_str = """Optional[float] - Model-specific rpm limit for user. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-limits-to-keys)"""
@@ -5713,12 +5708,22 @@ class DefaultInternalUserParams(LiteLLMPydanticObjectBase):
         default=None,
         description="Default budget duration for new users (e.g. 'daily', 'weekly', 'monthly')",
     )
+    max_parallel_requests: int | None = Field(
+        default=None, ge=0, le=2_147_483_647, description="Default maximum parallel requests for new users"
+    )
     models: list[str] | None = Field(default=None, description="Default list of models that new users can access")
 
     teams: list[str] | list[NewUserRequestTeam] | None = Field(
         default=None,
         description="Default teams for new users created",
     )
+
+
+class StoredDefaultInternalUserParams(DefaultInternalUserParams):
+    __doc__ = DefaultInternalUserParams.__doc__
+    model_config = ConfigDict(frozen=True)
+
+    _read_parallel_limit = field_validator("max_parallel_requests", mode="wrap")(_none_when_invalid)
 
 
 class BaseDailySpendTransaction(TypedDict):

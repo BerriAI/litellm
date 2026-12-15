@@ -632,24 +632,6 @@ class CallTypes(str, Enum):
     pass_through = "pass_through_endpoint"
     anthropic_messages = "anthropic_messages"
     aanthropic_messages = "aanthropic_messages"
-    get_assistants = "get_assistants"
-    aget_assistants = "aget_assistants"
-    create_assistants = "create_assistants"
-    acreate_assistants = "acreate_assistants"
-    delete_assistant = "delete_assistant"
-    adelete_assistant = "adelete_assistant"
-    acreate_thread = "acreate_thread"
-    create_thread = "create_thread"
-    aget_thread = "aget_thread"
-    get_thread = "get_thread"
-    a_add_message = "a_add_message"
-    add_message = "add_message"
-    aget_messages = "aget_messages"
-    get_messages = "get_messages"
-    arun_thread = "arun_thread"
-    run_thread = "run_thread"
-    arun_thread_stream = "arun_thread_stream"
-    run_thread_stream = "run_thread_stream"
     afile_retrieve = "afile_retrieve"
     file_retrieve = "file_retrieve"
     afile_delete = "afile_delete"
@@ -976,58 +958,6 @@ API_ROUTE_TO_CALL_TYPES: Final[Mapping[str, Sequence[CallTypes]]] = {
     ],
     "/files/{file_id}/content": [CallTypes.afile_content, CallTypes.file_content],
     "/v1/files/{file_id}/content": [CallTypes.afile_content, CallTypes.file_content],
-    # Assistants
-    "/assistants": [
-        CallTypes.aget_assistants,
-        CallTypes.get_assistants,
-        CallTypes.acreate_assistants,
-        CallTypes.create_assistants,
-    ],
-    "/v1/assistants": [
-        CallTypes.aget_assistants,
-        CallTypes.get_assistants,
-        CallTypes.acreate_assistants,
-        CallTypes.create_assistants,
-    ],
-    "/assistants/{assistant_id}": [
-        CallTypes.adelete_assistant,
-        CallTypes.delete_assistant,
-    ],
-    "/v1/assistants/{assistant_id}": [
-        CallTypes.adelete_assistant,
-        CallTypes.delete_assistant,
-    ],
-    # Threads
-    "/threads": [CallTypes.acreate_thread, CallTypes.create_thread],
-    "/v1/threads": [CallTypes.acreate_thread, CallTypes.create_thread],
-    "/threads/{thread_id}": [CallTypes.aget_thread, CallTypes.get_thread],
-    "/v1/threads/{thread_id}": [CallTypes.aget_thread, CallTypes.get_thread],
-    # Thread Messages
-    "/threads/{thread_id}/messages": [
-        CallTypes.a_add_message,
-        CallTypes.add_message,
-        CallTypes.aget_messages,
-        CallTypes.get_messages,
-    ],
-    "/v1/threads/{thread_id}/messages": [
-        CallTypes.a_add_message,
-        CallTypes.add_message,
-        CallTypes.aget_messages,
-        CallTypes.get_messages,
-    ],
-    # Thread Runs
-    "/threads/{thread_id}/runs": [
-        CallTypes.arun_thread,
-        CallTypes.run_thread,
-        CallTypes.arun_thread_stream,
-        CallTypes.run_thread_stream,
-    ],
-    "/v1/threads/{thread_id}/runs": [
-        CallTypes.arun_thread,
-        CallTypes.run_thread,
-        CallTypes.arun_thread_stream,
-        CallTypes.run_thread_stream,
-    ],
     # Fine-tuning Jobs
     "/fine_tuning/jobs": [
         CallTypes.acreate_fine_tuning_job,
@@ -2928,18 +2858,18 @@ def _parse_image_svg_usage(value: object) -> ImageSVGUsage | None:
 
 
 class ImageUsageInputTokensDetails(BaseLiteLLMOpenAIResponseObject):
-    image_tokens: int
+    image_tokens: int = 0
     """The number of image tokens in the input prompt."""
 
-    text_tokens: int
+    text_tokens: int = 0
     """The number of text tokens in the input prompt."""
 
     cached_tokens: int = 0
     cached_tokens_details: CachedTokensDetails | None = None
 
-    @field_validator("cached_tokens", mode="before")
+    @field_validator("image_tokens", "text_tokens", "cached_tokens", mode="before")
     @classmethod
-    def normalize_null_cached_tokens(cls, value: object) -> object:
+    def normalize_null_token_counts(cls, value: object) -> object:
         return 0 if value is None else value
 
 
@@ -5059,6 +4989,16 @@ LITELLM_EXECUTED_BATCH_PROVIDERS: Final[frozenset[str]] = frozenset({LlmProvider
 ListBatchesSupportedProvider = Literal["openai", "azure", "hosted_vllm", "litellm_proxy", "vertex_ai", "xai"]
 
 LIST_BATCHES_SUPPORTED_PROVIDERS: Final[frozenset[str]] = frozenset(get_args(ListBatchesSupportedProvider))
+
+CANCEL_BATCH_SUPPORTED_PROVIDERS: Final[frozenset[str]] = frozenset(
+    {
+        *OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS,
+        LlmProviders.AZURE.value,
+        LlmProviders.VERTEX_AI.value,
+        LlmProviders.BEDROCK.value,
+        LlmProviders.XAI.value,
+    }
+)
 
 
 class SearchProviders(str, Enum):

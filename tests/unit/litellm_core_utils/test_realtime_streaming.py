@@ -2,6 +2,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import logging
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -11,12 +12,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import TypeAdapter
+from starlette.websockets import WebSocketDisconnect
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 from websockets.exceptions import ConnectionClosed
 from websockets.frames import Close
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
+from litellm.cost.realtime.calculator import RealtimeAPITokenUsageProcessor
 from litellm.constants import (
     BEDROCK_REALTIME_PENDING_OPENING_MESSAGE_SCOPE_KEY,
     REALTIME_LAZY_SETUP_DEADLINE_SECONDS,
@@ -24,6 +28,7 @@ from litellm.constants import (
     REALTIME_SESSION_ENDED_ABNORMALLY_KEY,
     REALTIME_SESSION_FAILURE_LOGGED_KEY,
     REALTIME_SESSION_REFUSAL_KEY,
+    REALTIME_SESSION_SLOT_RELEASED_KEY,
     REALTIME_SESSION_SUCCESS_LOGGED_KEY,
     REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
 )
@@ -1108,6 +1113,7 @@ async def test_a_non_string_transcript_fails_the_session_when_a_transcript_guard
     monkeypatch.setattr(litellm, "callbacks", [_transcription_guardrail()])
     client_ws: Final = MagicMock()
     client_ws.send_text = AsyncMock()
+    client_ws.close = AsyncMock()
     transcript_event: Final = json.dumps(
         {"type": "conversation.item.input_audio_transcription.completed", "transcript": transcript, "item_id": "i"}
     )
@@ -1125,7 +1131,8 @@ async def test_a_non_string_transcript_fails_the_session_when_a_transcript_guard
 
     assert close.code == 1011
     sent_types: Final = [json.loads(call.args[0])["type"] for call in client_ws.send_text.call_args_list]
-    assert sent_types == ["conversation.item.input_audio_transcription.completed"]
+    assert sent_types == ["conversation.item.input_audio_transcription.completed", "error"]
+    assert client_ws.close.await_args.kwargs["code"] == 1011
     backend_ws.send.assert_not_called()
 
 
@@ -3178,6 +3185,78 @@ async def test_default_mode_acknowledges_each_held_session_update_before_any_bac
     ]
     assert acks[1]["session"]["instructions"] == "Be brief."
     backend_ws.send.assert_not_awaited()
+
+
+def _input_rate_update(rate: int, **session_fields: object) -> str:
+    return json.dumps(
+        {
+            "type": "session.update",
+            "session": {**session_fields, "audio": {"input": {"format": {"type": "audio/pcm", "rate": rate}}}},
+        }
+    )
+
+
+_AUDIO_APPEND: Final = json.dumps(
+    {"type": "input_audio_buffer.append", "audio": base64.b64encode(b"\x00" * 320).decode()}
+)
+
+
+_AUDIO_COMMIT: Final = json.dumps({"type": "input_audio_buffer.commit"})
+
+
+def _audio_mime_types_sent_to_backend(backend_ws: MagicMock) -> list[str]:
+    frames: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
+    return [frame["realtimeInput"]["audio"]["mimeType"] for frame in frames if "audio" in frame.get("realtimeInput", {})]
+
+
+@pytest.mark.asyncio
+async def test_default_mode_applies_an_input_rate_declared_after_the_setup_but_before_the_first_audio(monkeypatch):
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [_input_rate_update(16000), _TEXT_ITEM_CREATE, _RESPONSE_CREATE, _input_rate_update(8000), _AUDIO_APPEND, _AUDIO_COMMIT],
+        model="gemini-live-2.5-flash",
+    )
+
+    await streaming.client_ack_messages()
+
+    assert [event["type"] for event in _events_sent_to_client(streaming) if event["type"] == "error"] == []
+    assert _audio_mime_types_sent_to_backend(backend_ws) == ["audio/pcm;rate=8000"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_rate", [8000, 16000])
+async def test_default_mode_keeps_the_input_rate_once_audio_was_sent(monkeypatch, late_rate):
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [_input_rate_update(16000), _AUDIO_APPEND, _AUDIO_COMMIT, _input_rate_update(late_rate), _AUDIO_APPEND],
+        model="gemini-live-2.5-flash",
+    )
+
+    await streaming.client_ack_messages()
+
+    assert [event["type"] for event in _events_sent_to_client(streaming) if event["type"] == "error"] == []
+    assert _audio_mime_types_sent_to_backend(backend_ws) == ["audio/pcm;rate=16000", "audio/pcm;rate=16000"]
+
+
+@pytest.mark.asyncio
+async def test_default_mode_keeps_the_input_rate_when_a_late_session_update_is_rejected(monkeypatch):
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [
+            _input_rate_update(16000),
+            _AUDIO_APPEND,
+            _AUDIO_COMMIT,
+            _input_rate_update(8000, instructions="Be brief."),
+            _AUDIO_APPEND,
+        ],
+        model="gemini-live-2.5-flash",
+    )
+
+    await streaming.client_ack_messages()
+
+    errors: Final = [event["error"]["code"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
+    assert errors == ["session_update_not_applied"]
+    assert _audio_mime_types_sent_to_backend(backend_ws) == ["audio/pcm;rate=16000", "audio/pcm;rate=16000"]
 
 
 _LATE_INSTRUCTIONS_UPDATE = json.dumps(
@@ -5445,6 +5524,45 @@ async def test_a_rejected_transcription_session_update_sends_an_error_and_ends_o
     ]
     assert client_ws.receive_text.await_count == client_frames_read
     assert (append in [call.args[0] for call in backend_ws.send.await_args_list]) is audio_reaches_backend
+
+
+def _silent_backend_ws(send_error: Exception | None = None) -> MagicMock:
+    backend_ws: Final = MagicMock()
+    backend_ws.recv = AsyncMock(side_effect=_wait_forever)
+    backend_ws.send = AsyncMock(side_effect=send_error)
+    return backend_ws
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_deferred_setup_reaches_the_client_as_one_error_then_a_1011_close():
+    client_ws: Final = _client_ws_that_never_sends()
+    client_ws.receive_text = AsyncMock(
+        side_effect=[json.dumps({"type": "session.update", "session": {"type": "transcription"}})]
+    )
+    session: Final = _relay_session(
+        client_ws, _silent_backend_ws(), _TranscriptionConfigRejectingSessionUpdates(defers_setup=True)
+    )
+
+    await session.run()
+
+    assert _error_events_sent_to(client_ws) == [
+        {"type": "error", "error": {"type": "invalid_request_error", "message": "requires pcm16 input audio"}}
+    ]
+    assert [call.kwargs["code"] for call in client_ws.close.await_args_list] == [1011]
+
+
+@pytest.mark.asyncio
+async def test_a_failure_forwarding_a_client_message_tells_the_client_the_proxy_failed_not_the_upstream():
+    client_ws: Final = _client_ws_that_never_sends()
+    client_ws.receive_text = AsyncMock(side_effect=[json.dumps({"type": "input_audio_buffer.commit"})])
+    session: Final = _relay_session(client_ws, _silent_backend_ws(RuntimeError("relay bug")))
+
+    await session.run()
+
+    assert _error_events_sent_to(client_ws) == [
+        {"type": "error", "error": {"type": "server_error", "message": "proxy failed while relaying a client message"}}
+    ]
+    assert [call.kwargs["code"] for call in client_ws.close.await_args_list] == [1011]
 
 
 @pytest.mark.asyncio
@@ -8687,3 +8805,444 @@ async def test_gemini_live_session_closing_mid_cancelled_turn_still_bills_its_to
         ("cancelled", 0),
         ("cancelled", 30),
     ], billed_responses
+
+
+def _text_delta(response_id: str) -> str:
+    return json.dumps({"type": "response.output_text.delta", "response_id": response_id, "delta": "The"})
+
+
+def _finished_response(response_id: str, status: str, input_tokens: int, output_tokens: int) -> str:
+    usage: Final = {
+        "total_tokens": input_tokens + output_tokens,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "input_token_details": {"text_tokens": input_tokens, "audio_tokens": 0, "cached_tokens": 0},
+        "output_token_details": {"text_tokens": output_tokens, "audio_tokens": 0},
+    }
+    return json.dumps({"type": "response.done", "response": {"id": response_id, "status": status, "usage": usage}})
+
+
+class _OpenAIRealtimeBackend:
+    def __init__(self, frames: Sequence[str], answers_to_cancel: Mapping[str, Sequence[str | Exception]]) -> None:
+        self._frames: Final[asyncio.Queue[str | Exception]] = asyncio.Queue()
+        self._answers_to_cancel: Final = answers_to_cancel
+        self.cancelled: tuple[str, ...] = ()
+        for frame in frames:
+            self._frames.put_nowait(frame)
+
+    def deliver(self, frame: str) -> None:
+        self._frames.put_nowait(frame)
+
+    async def recv(self, decode: bool | None = None) -> str:
+        frame: Final = await self._frames.get()
+        if isinstance(frame, Exception):
+            raise frame
+        return frame
+
+    async def send(self, message: str) -> None:
+        event: Final = json.loads(message)
+        if event["type"] != "response.cancel":
+            return
+        self.cancelled = (*self.cancelled, event["response_id"])
+        asyncio.get_running_loop().call_later(0.05, self._answer_cancel, event["response_id"])
+
+    def _answer_cancel(self, response_id: str) -> None:
+        for frame in self._answers_to_cancel.get(response_id, ()):
+            self._frames.put_nowait(frame)
+
+
+class _ClientHangingUp:
+    def __init__(self, after_event_type: str, after_count: int, relay_notices_first: bool) -> None:
+        self.headers: Final = {}
+        self.scope: Final = {"headers": []}
+        self._after_event_type: Final = after_event_type
+        self._after_count: Final = after_count
+        self._relay_notices_first: Final = relay_notices_first
+        self._hung_up: Final = asyncio.Event()
+        self._client_loop_notices: Final = asyncio.Event()
+        self.received: tuple[str, ...] = ()
+
+    async def send_text(self, text: str) -> None:
+        if self._hung_up.is_set() and self._relay_notices_first:
+            self._client_loop_notices.set()
+            raise WebSocketDisconnect(code=1006)
+        self.received = (*self.received, json.loads(text)["type"])
+        if self.received.count(self._after_event_type) == self._after_count:
+            self._hung_up.set()
+            if not self._relay_notices_first:
+                self._client_loop_notices.set()
+
+    async def receive_text(self) -> str:
+        await self._client_loop_notices.wait()
+        raise WebSocketDisconnect(code=1000)
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        return None
+
+
+class _ClientHangingUpBeforeItsReadLoopNotices(_ClientHangingUp):
+    async def receive_text(self) -> str:
+        return await _wait_forever()
+
+
+class _BackendFailingOnClientMessages(_OpenAIRealtimeBackend):
+    async def send(self, message: str) -> None:
+        if json.loads(message)["type"] != "response.cancel":
+            raise RuntimeError("relay bug")
+        await super().send(message)
+
+
+class _ClientSendingMidResponse:
+    def __init__(self, message: str) -> None:
+        self.headers: Final = {}
+        self.scope: Final = {"headers": []}
+        self._message: Final = message
+        self._response_streaming: Final = asyncio.Event()
+        self._sent: Final = asyncio.Event()
+        self.closed: Final = asyncio.Event()
+        self.close_codes: tuple[int, ...] = ()
+
+    async def send_text(self, text: str) -> None:
+        if json.loads(text)["type"] == "response.output_text.delta":
+            self._response_streaming.set()
+
+    async def receive_text(self) -> str:
+        if self._sent.is_set():
+            return await _wait_forever()
+        await self._response_streaming.wait()
+        self._sent.set()
+        return self._message
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        self.close_codes = (*self.close_codes, code)
+        self.closed.set()
+
+
+@dataclass(slots=True)
+class _ParallelSlotTurnLimiter(_ScriptedTurnLimiter):
+    release_error: Exception | None = None
+    charges_when_released: tuple[int, ...] = ()
+
+    async def release_realtime_session_slot(self, user_api_key_dict: UserAPIKeyAuth) -> None:
+        self.charges_when_released = (*self.charges_when_released, len(self.charges))
+        if self.release_error is not None:
+            raise self.release_error
+
+
+@dataclass(frozen=True, slots=True)
+class _HungUpSession:
+    relay: _RelaySession
+    limiter: _ScriptedTurnLimiter
+
+    def billed_usage(self) -> Usage:
+        (logged_session,) = self.relay.logging.logged_sessions
+        return RealtimeAPITokenUsageProcessor.collect_and_combine_usage_from_realtime_stream_results(
+            list(logged_session)
+        )
+
+
+def _hung_up_session(
+    backend: _OpenAIRealtimeBackend,
+    client: _ClientHangingUp | _ClientSendingMidResponse | MagicMock,
+    *,
+    listens_only: bool = False,
+    open_response_usage_wait_seconds: float = 5.0,
+    usage_meter: XAIRealtimeUsageMeter | None = None,
+    limiter: _ScriptedTurnLimiter | None = None,
+) -> _HungUpSession:
+    logging: Final = _RecordingLogging()
+    logging.model_call_details["litellm_call_id"] = "call-hung-up"
+    worker: Final = _InlineLoggingWorker()
+    session_limiter: Final = _ScriptedTurnLimiter() if limiter is None else limiter
+    streaming: Final = RealTimeStreaming(
+        client,
+        backend,
+        logging,
+        model="gpt-realtime",
+        logging_worker=worker,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        turn_limiters=lambda: (session_limiter,),
+        listens_only=listens_only,
+        open_response_usage_wait_seconds=open_response_usage_wait_seconds,
+        event_normalizer=None if usage_meter is None else XAIRealtimeNormalizer(),
+        usage_meter=usage_meter,
+    )
+    return _HungUpSession(
+        relay=_RelaySession(streaming=streaming, logging=logging, worker=worker), limiter=session_limiter
+    )
+
+
+_STREAMING_RESPONSE: Final = (_response_created("resp_1"), *(_text_delta("resp_1") for _ in range(3)))
+
+
+async def _client_closed_while_waiting_on_usage(
+    session: _HungUpSession, backend: _OpenAIRealtimeBackend, client_closed: asyncio.Event, usage_frame: str
+) -> bool:
+    relay_run: Final = asyncio.ensure_future(session.relay.run())
+    await asyncio.wait_for(client_closed.wait(), timeout=1)
+    still_waiting: Final = not relay_run.done()
+    backend.deliver(usage_frame)
+    await relay_run
+    return still_waiting
+
+
+async def _warnings_while_running(session: _HungUpSession, caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+            await session.relay.run()
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
+    return tuple(dict.fromkeys(record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("relay_notices_first", [False, True], ids=["client_loop_notices", "relay_send_fails"])
+async def test_a_client_hanging_up_mid_response_is_billed_for_the_cancelled_response(relay_notices_first: bool):
+    backend: Final = _OpenAIRealtimeBackend(
+        _STREAMING_RESPONSE,
+        {
+            "resp_1": (
+                json.dumps({"type": "rate_limits.updated"}),
+                "not json",
+                _finished_response("resp_1", "cancelled", 133, 49),
+            )
+        },
+    )
+    session: Final = _hung_up_session(
+        backend, _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=relay_notices_first)
+    )
+
+    await session.relay.run()
+
+    assert backend.cancelled == ("resp_1",)
+    usage: Final = session.billed_usage()
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (133, 49, 182)
+    assert [charge[1] for charge in session.limiter.charges] == [182]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frames, answers_to_cancel, hang_up_after, billed_tokens",
+    [
+        (
+            _STREAMING_RESPONSE,
+            {"resp_1": (_finished_response("resp_1", "cancelled", 133, 49),)},
+            "response.output_text.delta",
+            182,
+        ),
+        (
+            (
+                _response_created("resp_1"),
+                _finished_response("resp_1", "completed", 133, 583),
+                json.dumps({"type": "rate_limits.updated"}),
+            ),
+            {},
+            "response.done",
+            716,
+        ),
+    ],
+    ids=["mid_response", "between_responses"],
+)
+async def test_a_hang_up_only_a_failed_send_reveals_ends_the_session_cleanly(
+    frames: Sequence[str],
+    answers_to_cancel: Mapping[str, Sequence[str]],
+    hang_up_after: str,
+    billed_tokens: int,
+):
+    client: Final = _ClientHangingUpBeforeItsReadLoopNotices(hang_up_after, 1, relay_notices_first=True)
+    session: Final = _hung_up_session(_OpenAIRealtimeBackend(frames, answers_to_cancel), client)
+
+    await asyncio.wait_for(session.relay.run(), timeout=5)
+
+    assert session.billed_usage().total_tokens == billed_tokens
+    assert REALTIME_SESSION_ENDED_ABNORMALLY_KEY not in session.relay.logging.model_call_details
+    assert session.relay.logging.logged_failures == ()
+
+
+@pytest.mark.asyncio
+async def test_a_response_started_while_the_hung_up_session_drains_is_cancelled_and_billed_too():
+    backend: Final = _OpenAIRealtimeBackend(
+        _STREAMING_RESPONSE,
+        {
+            "resp_1": (_response_created("resp_2"), _finished_response("resp_1", "cancelled", 133, 49)),
+            "resp_2": (_finished_response("resp_2", "cancelled", 140, 0),),
+        },
+    )
+    session: Final = _hung_up_session(
+        backend, _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=False)
+    )
+
+    await session.relay.run()
+
+    assert backend.cancelled == ("resp_1", "resp_2")
+    assert session.billed_usage().total_tokens == 182 + 140
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("release_error", [None, RuntimeError("redis down")], ids=["released", "release_failed"])
+async def test_a_hung_up_session_frees_its_parallel_slot_before_waiting_on_the_cut_off_usage(
+    release_error: Exception | None,
+):
+    backend: Final = _OpenAIRealtimeBackend(
+        _STREAMING_RESPONSE, {"resp_1": (_finished_response("resp_1", "cancelled", 133, 49),)}
+    )
+    limiter: Final = _ParallelSlotTurnLimiter(release_error=release_error)
+    session: Final = _hung_up_session(
+        backend, _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=False), limiter=limiter
+    )
+
+    await session.relay.run()
+
+    assert limiter.charges_when_released == (0,)
+    assert session.billed_usage().total_tokens == 182
+    assert (REALTIME_SESSION_SLOT_RELEASED_KEY in session.relay.logging.model_call_details) is (release_error is None)
+
+
+@pytest.mark.asyncio
+async def test_a_client_hanging_up_between_responses_ends_the_session_without_a_cancel():
+    backend: Final = _OpenAIRealtimeBackend(
+        (_response_created("resp_1"), _text_delta("resp_1"), _finished_response("resp_1", "completed", 133, 583)), {}
+    )
+    limiter: Final = _ParallelSlotTurnLimiter()
+    session: Final = _hung_up_session(
+        backend, _ClientHangingUp("response.done", 1, relay_notices_first=False), limiter=limiter
+    )
+
+    await session.relay.run()
+
+    assert backend.cancelled == ()
+    assert limiter.charges_when_released == ()
+    assert session.billed_usage().total_tokens == 716
+
+
+@pytest.mark.asyncio
+async def test_a_hung_up_session_is_logged_once_the_usage_wait_passes_when_the_backend_never_answers_the_cancel(
+    caplog: pytest.LogCaptureFixture,
+):
+    backend: Final = _OpenAIRealtimeBackend(_STREAMING_RESPONSE, {})
+    session: Final = _hung_up_session(
+        backend,
+        _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=False),
+        open_response_usage_wait_seconds=0.1,
+    )
+
+    warnings: Final = await _warnings_while_running(session, caplog)
+
+    assert backend.cancelled == ("resp_1",)
+    assert session.billed_usage().total_tokens == 0
+    assert [warning for warning in warnings if "call-hung-up (gpt-realtime)" in warning] == [
+        "Realtime session call-hung-up (gpt-realtime): the provider did not report usage for 1 cut-off response(s)"
+        " within 0.1 s, so the session is logged without it"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_provider_closing_before_it_reports_the_cut_off_usage_logs_the_session_at_once_with_a_warning(
+    caplog: pytest.LogCaptureFixture,
+):
+    backend: Final = _OpenAIRealtimeBackend(_STREAMING_RESPONSE, {"resp_1": (ConnectionClosed(None, None),)})
+    session: Final = _hung_up_session(
+        backend, _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=False)
+    )
+
+    warnings: Final = await _warnings_while_running(session, caplog)
+
+    assert backend.cancelled == ("resp_1",)
+    assert session.billed_usage().total_tokens == 0
+    assert [warning.split(":")[0] for warning in warnings if "closed the connection before reporting" in warning] == [
+        "Realtime session call-hung-up (gpt-realtime)"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_zero_usage_wait_ends_a_hung_up_session_without_a_cancel_or_a_warning(
+    caplog: pytest.LogCaptureFixture,
+):
+    backend: Final = _OpenAIRealtimeBackend(_STREAMING_RESPONSE, {})
+    session: Final = _hung_up_session(
+        backend,
+        _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=False),
+        open_response_usage_wait_seconds=0,
+    )
+
+    warnings: Final = await _warnings_while_running(session, caplog)
+
+    assert backend.cancelled == ()
+    assert session.billed_usage().total_tokens == 0
+    assert warnings == ()
+
+
+@pytest.mark.asyncio
+async def test_a_listener_hanging_up_never_cancels_the_response_of_the_call_it_listens_to():
+    backend: Final = _OpenAIRealtimeBackend(
+        _STREAMING_RESPONSE, {"resp_1": (_finished_response("resp_1", "cancelled", 133, 49),)}
+    )
+    session: Final = _hung_up_session(
+        backend, _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=False), listens_only=True
+    )
+
+    await session.relay.run()
+
+    assert backend.cancelled == ()
+    assert len(session.relay.logging.logged_sessions) == 1
+
+
+def _audio_delta(response_id: str, seconds: float) -> str:
+    pcm16_24khz: Final = base64.b64encode(b"x" * int(seconds * 48000)).decode()
+    return json.dumps({"type": "response.output_audio.delta", "response_id": response_id, "delta": pcm16_24khz})
+
+
+@pytest.mark.asyncio
+async def test_an_xai_session_hung_up_mid_response_ends_at_once_without_cancelling_the_metered_response():
+    backend: Final = _OpenAIRealtimeBackend(
+        (_response_created("resp_1"), _audio_delta("resp_1", 0.5), _audio_delta("resp_1", 0.5)),
+        {"resp_1": (_audio_delta("resp_1", 0.5), _finished_response("resp_1", "cancelled", 0, 0))},
+    )
+    session: Final = _hung_up_session(
+        backend,
+        _ClientHangingUp("response.output_audio.delta", 2, relay_notices_first=False),
+        usage_meter=XAIRealtimeUsageMeter(),
+    )
+
+    await session.relay.run()
+
+    assert backend.cancelled == ()
+    metered: Final = session.relay.logging.model_call_details[REALTIME_METERED_USAGE_KEY]
+    assert isinstance(metered, RealtimeMeteredUsage)
+    assert metered.audio_seconds_received == 1.0
+
+
+@pytest.mark.asyncio
+async def test_an_internal_error_forwarding_a_client_message_mid_response_closes_the_client_then_bills_the_response():
+    backend: Final = _BackendFailingOnClientMessages(_STREAMING_RESPONSE, {})
+    client: Final = _ClientSendingMidResponse(json.dumps({"type": "input_audio_buffer.commit"}))
+    session: Final = _hung_up_session(backend, client)
+
+    closed_while_waiting: Final = await _client_closed_while_waiting_on_usage(
+        session, backend, client.closed, _finished_response("resp_1", "cancelled", 133, 49)
+    )
+
+    assert closed_while_waiting
+    assert client.close_codes == (1011,)
+    assert backend.cancelled == ("resp_1",)
+    assert session.billed_usage().total_tokens == 182
+
+
+@pytest.mark.asyncio
+async def test_an_internal_relay_error_mid_response_closes_the_client_at_once_then_bills_the_response():
+    backend: Final = _OpenAIRealtimeBackend(_STREAMING_RESPONSE, {})
+    client_ws: Final = _client_ws_that_never_sends()
+    client_ws.send_text = AsyncMock(side_effect=[None, RuntimeError("relay bug"), None])
+    client_closed: Final = asyncio.Event()
+    client_ws.close = AsyncMock(side_effect=lambda **_: client_closed.set())
+    session: Final = _hung_up_session(backend, client_ws)
+
+    closed_while_waiting: Final = await _client_closed_while_waiting_on_usage(
+        session, backend, client_closed, _finished_response("resp_1", "cancelled", 133, 49)
+    )
+
+    assert closed_while_waiting
+    assert [call.kwargs["code"] for call in client_ws.close.await_args_list] == [1011]
+    assert backend.cancelled == ("resp_1",)
+    assert session.billed_usage().total_tokens == 182
