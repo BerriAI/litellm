@@ -9942,11 +9942,13 @@ def speech(
             or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
         )
 
-        caller_extra_headers: Final = _FORWARDED_HEADERS_ADAPTER.validate_python(extra_headers) or {}
-        overridden_names: Final = {name.lower() for name in caller_extra_headers}
+        forwarded_headers: Final = headers or litellm.headers
         request_headers: Final = {
-            **{k: str(v) for k, v in (headers or litellm.headers or {}).items() if k.lower() not in overridden_names},
-            **{k: str(v) for k, v in caller_extra_headers.items()},
+            name: value
+            for name, value in oauth_credential_free_headers(
+                forwarded_headers if isinstance(forwarded_headers, Mapping) else None
+            ).items()
+            if isinstance(value, str)
         }
 
         response = openai_chat_completions.audio_speech(

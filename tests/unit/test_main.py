@@ -12941,7 +12941,7 @@ async def test_speech_openai_returns_binary_audio(
 
 
 @pytest.mark.parametrize("sync_mode", [True, False])
-async def test_speech_sends_caller_headers_to_an_openai_compatible_backend(
+async def test_speech_sends_forwarded_headers_to_an_openai_compatible_backend_without_replacing_its_key(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -12955,19 +12955,38 @@ async def test_speech_sends_caller_headers_to_an_openai_compatible_backend(
         "voice": "alloy",
         "api_key": "fake-key",
         "api_base": "https://tts.example.internal/v1",
-        "headers": {"X-Request-Id": "from-headers", "x-tenant": "acme", "x-attempt": 5},
-        "extra_headers": {"x-request-id": "from-extra-headers", "x-trace": "abc"},
+        "headers": {"X-Request-Id": "test-rid", "x-tenant": "acme", "x-attempt": 5, "Authorization": "from-caller"},
     }
     response: Final = litellm.speech(**speech_kwargs) if sync_mode else await litellm.aspeech(**speech_kwargs)
 
     sent: Final = route.calls[0].request.headers
-    assert {name: sent.get_list(name) for name in ("x-request-id", "x-tenant", "x-trace", "x-attempt")} == {
-        "x-request-id": ["from-extra-headers"],
+    assert {name: sent.get_list(name) for name in ("x-request-id", "x-tenant", "x-attempt", "authorization")} == {
+        "x-request-id": ["test-rid"],
         "x-tenant": ["acme"],
-        "x-trace": ["abc"],
-        "x-attempt": ["5"],
+        "x-attempt": [],
+        "authorization": [f"Bearer {speech_kwargs['api_key']}"],
     }
     assert json.loads(route.calls[0].request.content) == {"model": "my-tts", "input": SPEECH_INPUT, "voice": "alloy"}
+    assert response.content == b"ID3-fake-mp3"
+
+
+async def test_speech_ignores_headers_that_are_not_a_mapping(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://tts.example.internal/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=b"ID3-fake-mp3")
+    )
+
+    response: Final = await litellm.aspeech(
+        model="openai/my-tts",
+        input=SPEECH_INPUT,
+        voice="alloy",
+        api_key="fake-key",
+        api_base="https://tts.example.internal/v1",
+        headers="not-a-mapping",
+    )
+
     assert response.content == b"ID3-fake-mp3"
 
 
