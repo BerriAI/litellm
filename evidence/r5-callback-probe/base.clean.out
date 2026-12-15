@@ -1,0 +1,17 @@
+tree /home/yucheng_berri_ai/w/lit11195-base4-8fd34e30/litellm/__init__.py ABSENT
+readiness 200
+chat no-log -> {"id":"chatcmpl-EvEaTt0TJzbU91KrWtuLqJ1jqwQzK","created":1797309477,"model":"gpt-mini","object":"chat.completi  call_id=414ce150-78bf-459e-9947-2b6b1bbfec2c
+chat stream no-log -> ated":1797309479,"model":"gpt-mini","object":"chat.completion.chunk","choices":[{"finish_reason":"stop","index  data: [DONE]  call_id=56e3a7ac-8646-41a9-8dad-b010cb5c7727
+responses no-log -> {"id":"resp_ObbQ6dccnFuKIEk_PHjpdumLULIJ_iuVAXGEjLlp6BK5f2Hi7jdc3bE-mOWRG_x9YeCPHdz2XvsjD0mmjtj_1OovPmfY3HFbHX  call_id=660b523e-32e8-4648-b3e0-efda3a576d49
+messages no-log -> {"id":"resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDpmMGVhYWU3YmRiNmQzY2JiMDcwZDRjNWVhMjBkM2  call_id=aa801f4e-1ae8-4b9b-8062-b859cf529d60
+chat plain -> {"id":"chatcmpl-EvEaXKozk0kNhFV1fiImbsyUmEEUR","created":1797309481,"model":"gpt-mini","object":"chat.completi  call_id=ff509d5a-d2ad-4352-bdf6-186a1dc6521b
+chat redaction header -> {"id":"chatcmpl-EvEaXyyDPjCzns4PdanZoHtMG5beR","created":1797309481,"model":"gpt-mini","object":"chat.completi  call_id=15a2b439-1385-48f7-9244-970e88cb7aba
+--- what the callback received (prompt = the request's marker, answer = 'ok' text in the raw response)
+chat no-log            events=0
+chat stream no-log     events=0
+responses no-log       events=0
+messages no-log        events=0
+chat plain             events=1 status=success messages_prompt=True raw_request_prompt=True raw_response_redacted=False raw_request={"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "Reply with t raw_response={"id": "chatcmpl-EvEaXKozk0kNhFV1fiImbsyUmEEUR", "
+chat redaction header  events=1 status=success messages_prompt=False raw_request_prompt=True raw_response_redacted=False raw_request={"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "Reply with t raw_response={"id": "chatcmpl-EvEaXyyDPjCzns4PdanZoHtMG5beR", "
+leftover proxy processes: 0
+cvm exit=0
