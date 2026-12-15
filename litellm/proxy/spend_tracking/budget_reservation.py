@@ -92,6 +92,9 @@ from litellm.redis.stores.spend_counters import (
     user_window_counter,
 )
 from litellm.redis.stores.spend_counters.types import customer_window_counter
+from litellm.responses.litellm_completion_transformation.compaction_items import (
+    without_gemini_web_search_calls_since_newest_compaction,
+)
 from litellm.responses.main import will_bridge_to_chat_completions
 from litellm.router import Router
 from litellm.router_api import RoutingContext
@@ -315,7 +318,9 @@ async def reserve_budget_for_request(
     if not counters:
         return None
 
-    sent_bodies: Final = _sent_generate_content_bodies(_WINDOW_OBJECT.validate_python(request_body), route)
+    sent_bodies: Final = _sent_generate_content_bodies(
+        _sent_responses_body(_WINDOW_OBJECT.validate_python(request_body), route), route
+    )
     estimates: Final = await asyncio.gather(
         *(
             _estimate_hold(
@@ -349,6 +354,12 @@ async def reserve_budget_for_request(
         fail_closed_budget_enforcement=fail_closed_budget_enforcement,
         proxy_logging_obj=proxy_logging_obj,
     )
+
+
+def _sent_responses_body(request_body: Mapping[str, object], route: str) -> Mapping[str, object]:
+    if "input" not in request_body or route not in _RESPONSES_CREATE_ROUTES:
+        return request_body
+    return {**request_body, "input": without_gemini_web_search_calls_since_newest_compaction(request_body["input"])}
 
 
 def _sent_generate_content_bodies(request_body: Mapping[str, object], route: str) -> tuple[Mapping[str, object], ...]:
@@ -1765,6 +1776,7 @@ def _largest_int(values: Iterable[object]) -> int | None:
 
 
 _RESPONSES_CALL_TYPES: Final = frozenset({CallTypes.aresponses, CallTypes.responses})
+_RESPONSES_CREATE_ROUTES: Final = frozenset({"/responses", "/v1/responses", "/openai/v1/responses"})
 _ANTHROPIC_MESSAGES_CALL_TYPES: Final = frozenset({CallTypes.anthropic_messages, CallTypes.aanthropic_messages})
 _COMPLETION_CALL_TYPES: Final = frozenset(
     {CallTypes.acompletion, CallTypes.completion, CallTypes.atext_completion, CallTypes.text_completion}

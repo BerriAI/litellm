@@ -13,8 +13,8 @@ use crate::{
     keys::{self, Kwarg, RejectWhen},
 };
 
-/// Every setting the resolver reads. A setting is `None` when it is unset, null or empty, except that a null
-/// `tls.cert_reqs` is kept because redis-py reads `ssl_cert_reqs=None` as `CERT_NONE`.
+/// Most settings drop null and empty values. Redis channels distinguish an empty namespace
+/// from an omitted one, and redis-py reads `ssl_cert_reqs=None` as `CERT_NONE`.
 pub(super) struct Options {
     pub(super) url: Option<Entry>,
     pub(super) host: Option<Entry>,
@@ -139,7 +139,7 @@ impl Options {
                 key_password: get(Kwarg::SslPassword),
                 check_hostname: get(Kwarg::SslCheckHostname),
             },
-            namespace: get(Kwarg::Namespace),
+            namespace: lookup(Kwarg::Namespace),
             socket_timeout: get(Kwarg::SocketTimeout),
             socket_connect_timeout: get(Kwarg::SocketConnectTimeout),
             health_check_interval: get(Kwarg::HealthCheckInterval),
@@ -170,7 +170,7 @@ pub(super) fn refuse_unenforceable<'a>(
         })
 }
 
-// Python reads most of these with `x or fallback`, so an empty value counts as unset everywhere
+// Python reads most of these with `x or fallback`, so an empty value counts as unset.
 pub fn is_present(value: &Value) -> bool {
     match value {
         Value::Null => false,

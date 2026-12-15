@@ -6,6 +6,7 @@ WebSocket session route, with a client that never speaks.
 """
 
 import asyncio
+import logging
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, TypeAlias
@@ -13,6 +14,7 @@ from typing import Final, TypeAlias
 from starlette.datastructures import URL, Headers
 from starlette.websockets import WebSocketDisconnect
 
+from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, json_loaded
 from litellm.litellm_core_utils.realtime_errors import refused_handshake_status
 
@@ -20,6 +22,7 @@ SIDEBAND_ATTACH_TIMEOUT_SECONDS: Final = 10.0
 _SIDEBAND_WIND_DOWN_SECONDS: Final = 5.0
 _SIDEBAND_REJOIN_DELAYS_SECONDS: Final = (1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 30.0)
 _RETRYABLE_REFUSALS: Final = frozenset({408, 429})
+_CALL_ENDED_STATUS: Final = 404
 _SIDEBAND_MAX_REJOINS: Final = 10
 _SIDEBAND_MAX_OWN_REFUSALS: Final = 3
 
@@ -64,6 +67,19 @@ def _is_session_event(data: str) -> bool:
     return _event_type(data) not in (None, "error")
 
 
+def _error_message(text: str) -> str:
+    """The message an error frame carries, or the text as it is when it is no error frame, such as a close reason."""
+    error: Final = as_str_mapping(_event(text).get("error"))
+    message: Final = None if error is None else error.get("message")
+    return message if isinstance(message, str) else text
+
+
+@dataclass(frozen=True, slots=True)
+class _Settlement:
+    joined: bool
+    reason: str
+
+
 class SidebandClientWebSocket:
     """Stands in for the caller's socket on a session the proxy only listens to."""
 
@@ -73,7 +89,7 @@ class SidebandClientWebSocket:
         self.url: Final = URL(path)
         self._closed: Final = asyncio.Event()
         self._settled: Final = asyncio.Event()
-        self._joined: Final[list[bool]] = []  # mutable-ok: written once, when the first frame or the close arrives
+        self._settlement: Final[list[_Settlement]] = []  # mutable-ok: written once, by the first frame or the close
         self._ended: Final = asyncio.Event()
         self._gone: Final = asyncio.Event()
         self._refused_by_proxy: Final = asyncio.Event()
@@ -92,7 +108,12 @@ class SidebandClientWebSocket:
     @property
     def refused(self) -> bool:
         """Whether the session ended or was turned away before its relay to the provider ran."""
-        return self._joined == [False]
+        return bool(self._settlement) and not self._settlement[0].joined
+
+    @property
+    def refusal(self) -> str | None:
+        """Why the session was turned away, as the route said it, or None when it was not."""
+        return _error_message(self._settlement[0].reason) if self.refused else None
 
     @property
     def billed_seconds(self) -> float:
@@ -107,9 +128,9 @@ class SidebandClientWebSocket:
         """Whether the provider said the session is over, so there is nothing left to rejoin."""
         return self._ended.is_set()
 
-    def settle(self, joined: bool) -> None:
+    def settle(self, joined: bool, reason: str = "") -> None:
         if not self._settled.is_set():
-            self._joined.append(joined)
+            self._settlement.append(_Settlement(joined=joined, reason=reason))
             self._settled.set()
 
     async def joined(self, timeout: float = SIDEBAND_ATTACH_TIMEOUT_SECONDS) -> bool:
@@ -118,7 +139,7 @@ class SidebandClientWebSocket:
             await asyncio.wait_for(self._settled.wait(), timeout)
         except asyncio.TimeoutError:
             return False
-        return self._joined == [True]
+        return self._settlement[0].joined
 
     async def receive_text(self) -> str:
         # The relay reads its client only once the provider accepted the connection.
@@ -133,11 +154,11 @@ class SidebandClientWebSocket:
             self._gone.set()
         if _says_proxy_refused(data):
             self._refused_by_proxy.set()
-        self.settle(_is_session_event(data))
+        self.settle(_is_session_event(data), data)
 
     async def close(self, code: int = 1000, reason: str | None = None) -> None:
         self._closed.set()
-        self.settle(False)
+        self.settle(False, reason or f"closed with code {code}")
 
 
 SidebandSession: TypeAlias = Callable[[SidebandClientWebSocket, float], Coroutine[object, object, None]]
@@ -173,15 +194,30 @@ async def _joined_session(
     task: Final = asyncio.create_task(start(client, metered_seconds))
     _SIDEBAND_TASKS.add(task)
     task.add_done_callback(_SIDEBAND_TASKS.discard)
-    task.add_done_callback(lambda _finished: client.settle(False))
+    task.add_done_callback(lambda _finished: client.settle(False, "the session ended before it started"))
     if await client.joined(timeout):
         return _JoinedSession(client=client, task=task)
     refused: Final = client.refused
-    await client.close()
+    await client.close(reason=f"the session did not start within {timeout:g}s")
     finished, _ = await asyncio.wait({task}, timeout=wind_down if refused else 0)
     if not finished:
         _ = task.cancel()
     return client
+
+
+@dataclass(frozen=True, slots=True)
+class _GaveUp:
+    last_refusal: str
+
+
+@dataclass(frozen=True, slots=True)
+class _TurnedAway:
+    last_refusal: str
+
+
+@dataclass(frozen=True, slots=True)
+class _CallGone:
+    refusal: str
 
 
 async def _rejoined(
@@ -190,14 +226,18 @@ async def _rejoined(
     metered_seconds: float,
     delays: Sequence[float],
     own_refusals_left: int = _SIDEBAND_MAX_OWN_REFUSALS,
-) -> _JoinedSession | None:
+    last_refusal: str = "no rejoin was tried",
+) -> _JoinedSession | _GaveUp | _TurnedAway | _CallGone:
     """Try to rejoin the call after each delay, until one try joins, the provider says the call is gone, or none are left.
 
-    A try the proxy refuses itself never asks the provider whether the call is still running, and a call that
-    ended looks the same as one that dropped. So only `own_refusals_left` such tries are made.
+    A try the proxy refuses itself never asks the provider whether the call is still running, and a call that ended
+    looks the same as one that dropped. So only `own_refusals_left` such tries are made, and running out of them
+    leaves it unknown whether the call ended.
     """
-    if not delays or own_refusals_left <= 0:
-        return None
+    if own_refusals_left <= 0:
+        return _TurnedAway(last_refusal=last_refusal)
+    if not delays:
+        return _GaveUp(last_refusal=last_refusal)
     await asyncio.sleep(delays[0])
     attempt: Final = await _joined_session(
         path, start, metered_seconds, SIDEBAND_ATTACH_TIMEOUT_SECONDS, _SIDEBAND_WIND_DOWN_SECONDS
@@ -205,14 +245,30 @@ async def _rejoined(
     if isinstance(attempt, _JoinedSession):
         return attempt
     if attempt.call_gone:
-        return None
+        return _CallGone(refusal=attempt.refusal or "")
     return await _rejoined(
-        path, start, metered_seconds, delays[1:], own_refusals_left - (1 if attempt.refused_by_proxy else 0)
+        path,
+        start,
+        metered_seconds,
+        delays[1:],
+        own_refusals_left - (1 if attempt.refused_by_proxy else 0),
+        attempt.refusal or last_refusal,
+    )
+
+
+def _log_gave_up(call_id: str, path: str, why: str, level: int = logging.WARNING) -> None:
+    verbose_proxy_logger.log(
+        level,
+        "The proxy's sideband stopped rejoining %s on %s, so the call is not metered if it is still running: %s",
+        call_id,
+        path,
+        why,
     )
 
 
 async def _stay_joined(
     path: str,
+    call_id: str,
     start: SidebandSession,
     joined: _JoinedSession,
     metered_seconds: float,
@@ -222,22 +278,42 @@ async def _stay_joined(
     """Rejoin the call each time its metering session drops, until the provider says the call is over.
 
     The call runs between the caller and the provider, so a dropped sideband does not end it, and the proxy
-    never ends it either. A provider that refuses the rejoin no longer has the call.
+    never ends it either. A provider that answers a rejoin with 404 no longer has the call, which is how calls end,
+    so that refusal stops the rejoins quietly. A stop the proxy makes without asking the provider, at its own limits
+    or after its last rejoin, is logged at info, since a call that just ended looks the same.
 
     A session is told the seconds the sessions before it billed, since a provider that bills by the second
     reports a running total for the whole call.
     """
     _ = await asyncio.wait({joined.task})
-    if joined.client.session_ended or rejoins_left <= 0:
+    if joined.client.session_ended:
+        return
+    if rejoins_left <= 0:
+        _log_gave_up(call_id, path, f"it dropped again after {_SIDEBAND_MAX_REJOINS} rejoins", logging.INFO)
         return
     now_metered_seconds: Final = metered_seconds + joined.client.billed_seconds
-    rejoined: Final = await _rejoined(path, start, now_metered_seconds, rejoin_delays)
-    if rejoined is not None:
-        await _stay_joined(path, start, rejoined, now_metered_seconds, rejoins_left - 1, rejoin_delays)
+    match await _rejoined(path, start, now_metered_seconds, rejoin_delays):
+        case _JoinedSession() as rejoined:
+            await _stay_joined(path, call_id, start, rejoined, now_metered_seconds, rejoins_left - 1, rejoin_delays)
+        case _GaveUp(last_refusal=last_refusal):
+            _log_gave_up(call_id, path, last_refusal)
+        case _TurnedAway(last_refusal=last_refusal):
+            verbose_proxy_logger.info(
+                "The proxy's own limits turned away the sideband's rejoins of %s on %s, "
+                "so the call has either ended or is running unmetered: %s",
+                call_id,
+                path,
+                last_refusal,
+            )
+        case _CallGone(refusal=refusal) if refused_handshake_status(refusal) != _CALL_ENDED_STATUS:
+            _log_gave_up(call_id, path, refusal)
+        case _CallGone():
+            return
 
 
 async def join_sideband(
     path: str,
+    call_id: str,
     start: SidebandSession,
     timeout: float = SIDEBAND_ATTACH_TIMEOUT_SECONDS,
     wind_down: float = _SIDEBAND_WIND_DOWN_SECONDS,
@@ -253,9 +329,12 @@ async def join_sideband(
     """
     joined: Final = await _joined_session(path, start, 0.0, timeout, wind_down)
     if not isinstance(joined, _JoinedSession):
+        verbose_proxy_logger.warning(
+            "The proxy's sideband could not join %s on %s to meter it: %s", call_id, path, joined.refusal
+        )
         return False
     supervisor: Final = asyncio.create_task(
-        _stay_joined(path, start, joined, 0.0, _SIDEBAND_MAX_REJOINS, rejoin_delays)
+        _stay_joined(path, call_id, start, joined, 0.0, _SIDEBAND_MAX_REJOINS, rejoin_delays)
     )
     _SIDEBAND_SUPERVISORS.add(supervisor)
     supervisor.add_done_callback(_SIDEBAND_SUPERVISORS.discard)

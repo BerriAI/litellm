@@ -259,6 +259,7 @@ from litellm.proxy.utils import (
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import team_counter, team_window_counter
 from litellm.repositories.access_group_repository import AccessGroupRepository
+from litellm.repositories.base_repository import SupportsDict, SupportsModelDump
 from litellm.repositories.budget_limits_repository import BudgetLimitsTransaction, rebase_budget_limits_update
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.chunked_in import delete_many_in, find_many_in, update_many_in
@@ -419,6 +420,9 @@ class _TeamListMembershipRow(Protocol):
 
 
 class _CacheableTeamRow(_TeamIdRow, _ModelDumpRow, Protocol): ...
+
+
+class _DumpableKeyRow(SupportsModelDump, SupportsDict, Protocol): ...
 
 
 class _ObjectPermissionRow(Protocol):
@@ -2673,7 +2677,7 @@ async def update_team(
     - team_id: str - The team id of the user. Required param.
     - team_alias: Optional[str] - User defined team alias
     - team_member_permissions: Optional[List[str]] - A list of routes that non-admin team members can access. example: ["/key/generate", "/key/update", "/key/delete"]
-    - metadata: Optional[dict] - Metadata for team, store information for team. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }
+    - metadata: Optional[dict] - Metadata for team, store information for team. Example metadata = {"team": "core-infra", "app": "app2", "email": "bob@example.com" }
     - tpm_limit: Optional[int] - The TPM (Tokens Per Minute) limit for this team - all keys with this team_id will have at max this TPM limit
     - rpm_limit: Optional[int] - The RPM (Requests Per Minute) limit for this team - all keys associated with this team_id will have at max this RPM limit
     - tpd_limit: Optional[int] - The TPD (Tokens Per Day) limit for this team. Batch submissions are charged against it instead of tpm_limit/rpm_limit
@@ -4082,7 +4086,7 @@ async def team_member_add(
     curl -X POST 'http://0.0.0.0:4000/team/member_add' \
     -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
     -H 'Content-Type: application/json' \
-    -d '{"team_id": "45e3e396-ee08-4a61-a88e-16b3ce7e0849", "member": {"role": "user", "user_id": "krrish247652@berri.ai"}}'
+    -d '{"team_id": "45e3e396-ee08-4a61-a88e-16b3ce7e0849", "member": {"role": "user", "user_id": "alice@example.com"}}'
 
     ```
     """
@@ -4275,7 +4279,7 @@ async def team_member_delete(
 
     -d '{
         "team_id": "45e3e396-ee08-4a61-a88e-16b3ce7e0849",
-        "user_id": "krrish247652@berri.ai"
+        "user_id": "alice@example.com"
     }'
     ```
     """
@@ -5825,16 +5829,14 @@ async def team_info(
         )
 
         ## GET ALL KEYS ##
-        keys = await prisma_client.get_data(
+        key_rows: Final = await prisma_client.get_data(
             team_id=team_id,
             table_name="key",
             query_type="find_all",
             expires=datetime.now(),
             limit=key_limit,
         )
-
-        if keys is None:
-            keys = []
+        keys: Final = list[_DumpableKeyRow](key_rows if key_rows is not None else ())
 
         if team_info is None:
             ## make sure we still return a total spend ##

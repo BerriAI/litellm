@@ -1326,6 +1326,7 @@ class TestDerivedTraceFields:
         [
             ("single", ["single", "req"]),
             ("h1, h2", ["h1", "h2", "req"]),
+            ("h1,, h2,", ["h1", "h2", "req"]),
             ('["j1", "j2"]', ["j1", "j2", "req"]),
             (["x", 1], ["x", "1", "req"]),
             ("", ["req"]),
