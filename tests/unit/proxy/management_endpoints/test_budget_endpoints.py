@@ -942,12 +942,16 @@ async def test_delete_budget_evicts_cached_teams_it_unlinked(
     admin_client: tuple[TestClient, MagicMock, MagicMock], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client, mock_prisma, _ = admin_client
-    mock_prisma.tx.return_value.__aenter__.return_value.query_raw = AsyncMock(return_value=[{"team_id": "unlinked"}])
+    mock_prisma.tx.return_value.__aenter__.return_value.query_raw = AsyncMock(
+        return_value=[{"team_id": "unlinked", "team_alias": "unlinked-alias"}, {"team_id": "no-alias", "team_alias": None}]
+    )
     cache: Final = UserApiKeyCache()
     unlinked_key: Final = AuthObject.team("unlinked")
+    alias_key: Final = AuthObject.team_alias("unlinked-alias")
     other_key: Final = AuthObject.team("other")
     default_budget_key: Final = AuthObject.team_member_default_budget("tpl-1")
     cache.set_cache(unlinked_key, {"stale": True}, local_only=True)
+    cache.set_cache(alias_key, {"stale": True}, local_only=True)
     cache.set_cache(other_key, {"kept": True}, local_only=True)
     cache.set_cache(default_budget_key, {"stale": True}, local_only=True)
     monkeypatch.setattr(ps, "user_api_key_cache", cache)
@@ -956,6 +960,7 @@ async def test_delete_budget_evicts_cached_teams_it_unlinked(
 
     assert resp.status_code == 200, resp.text
     assert cache.get_cache(unlinked_key, local_only=True) is None
+    assert cache.get_cache(alias_key, local_only=True) is None
     assert cache.get_cache(default_budget_key, local_only=True) is None
     assert cache.get_cache(other_key, local_only=True) == {"kept": True}
 

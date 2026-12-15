@@ -24,7 +24,7 @@ from typing import (
 )
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm._internal_context import service_target
 from litellm._logging import verbose_proxy_logger
@@ -82,8 +82,15 @@ if TYPE_CHECKING:
 router: Final = APIRouter()
 _WRITE_VALUES: Final = TypeAdapter(Mapping[str, object])
 _UNLINK_TEAM_MEMBER_BUDGET: Final = """UPDATE "LiteLLM_TeamTable" SET metadata = metadata - 'team_member_budget_id'
-WHERE metadata->>'team_member_budget_id' = $1 RETURNING team_id"""
-_UNLINKED_TEAM_ROWS: Final = TypeAdapter(tuple[Mapping[str, str], ...])
+WHERE metadata->>'team_member_budget_id' = $1 RETURNING team_id, team_alias"""
+
+
+class _UnlinkedTeam(BaseModel, frozen=True):
+    team_id: str
+    team_alias: str | None
+
+
+_UNLINKED_TEAM_ROWS: Final = TypeAdapter(tuple[_UnlinkedTeam, ...])
 _MODEL_LIMIT_COLUMNS: Final = frozenset({"model_tpm_limit", "model_rpm_limit"})
 
 
@@ -651,7 +658,8 @@ async def delete_budget(
         )
     await evict_and_broadcast(
         (
-            *(AuthObject.team(team["team_id"]).key for team in unlinked_teams),
+            *(AuthObject.team(team.team_id).key for team in unlinked_teams),
+            *(AuthObject.team_alias(team.team_alias).key for team in unlinked_teams if team.team_alias),
             AuthObject.team_member_default_budget(data.id).key,
         ),
         user_api_key_cache,
