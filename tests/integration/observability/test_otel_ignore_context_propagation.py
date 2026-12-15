@@ -66,6 +66,8 @@ def _with_relays(config: Path, upstream: str, environment_variables: Mapping[str
         {"path": "/relay/forward", "forward_headers": True},
         {"path": "/relay/plain", "forward_headers": False},
         {"path": "/relay/preserve", "forward_headers": True, "preserve_trace_context": True},
+        {"path": "/relay/forward-with-baggage", "forward_headers": True, "headers": {"baggage": CALLER_BAGGAGE}},
+        {"path": "/relay/plain-with-baggage", "forward_headers": False, "headers": {"baggage": CALLER_BAGGAGE}},
     ]
     general: Final = {
         **settings["general_settings"],
@@ -272,6 +274,21 @@ def test_a_relay_sends_the_trace_a_route_or_caller_chose_upstream_unchanged_when
     else:
         assert str(sent["traceparent"]).split("-")[1] == caller_trace_id, sent
         assert sent["baggage"] == "tenant=explicit", sent
+
+
+@pytest.mark.parametrize("route", ["/relay/forward-with-baggage", "/relay/plain-with-baggage"])
+def test_a_relay_sends_the_baggage_its_route_configures_even_when_the_caller_sends_the_same_one(
+    rig: Rig, route: str
+) -> None:
+    response: Final = rig.proxy.request(
+        "POST",
+        route,
+        MESSAGE,
+        headers={"traceparent": _caller_traceparent(uuid.uuid4().hex), "baggage": CALLER_BAGGAGE},
+    )
+    assert response.status_code == 200, response.text
+
+    assert _sent_upstream(response)["baggage"] == CALLER_BAGGAGE, _sent_upstream(response)
 
 
 def test_a_metadata_trace_id_names_the_langfuse_trace_of_a_request_with_a_traceparent_when_ignoring_propagation(

@@ -3199,7 +3199,9 @@ async def _relay_request_headers(
 ) -> Mapping[str, str]:
     tracestate: Final = request.headers.getlist("tracestate") if preserve_trace_context else ()
     cached: Final = safe_get_request_headers(request)
-    incoming: Final = await passthrough_request_headers(request, cached)
+    incoming: Final = await passthrough_request_headers(
+        request, cached if preserve_trace_context else without_ignored_caller_baggage(cached)
+    )
     request_headers: Final = {**incoming, "tracestate": ",".join(tracestate)} if len(tracestate) > 1 else incoming
     relay_headers: Final = (
         _with_caller_trace_headers(custom_headers, request_headers)
@@ -3241,26 +3243,31 @@ def _with_trace_context(
         from litellm.integrations.otel.plumbing.named_trace import ignores_context_propagation
     except ImportError:
         return dict(headers)
-    ignored: Final[Mapping[str, str]] = (
-        _callers_trace_context(inbound) if ignores_context_propagation() else MappingProxyType({})
-    )
     return inject_trace_context(
-        {
-            name: value
-            for name, value in headers.items()
-            if name.lower() != "baggage" or ignored.get("baggage") != value
-        },
+        headers,
         parent_span=parent_span,
-        ignored=ignored,
+        ignored=_callers_trace_context(inbound) if ignores_context_propagation() else MappingProxyType({}),
     )
+
+
+def without_ignored_caller_baggage(caller_headers: Mapping[str, str]) -> Mapping[str, str]:
+    """The caller's request headers a relay copies upstream, less its ``baggage`` while the proxy ignores context
+    propagation."""
+    try:
+        from litellm.integrations.otel.plumbing.named_trace import ignores_context_propagation
+    except ImportError:
+        return caller_headers
+    if not ignores_context_propagation():
+        return caller_headers
+    return MappingProxyType({name: value for name, value in caller_headers.items() if name.lower() != "baggage"})
 
 
 def _callers_trace_context(inbound: Mapping[str, str]) -> Mapping[str, str]:
-    """The caller's ``traceparent``, ``tracestate`` and ``baggage``, less any the caller also sends upstream on purpose
-    through an ``x-pass-`` header of the same name."""
+    """The caller's ``traceparent`` and ``tracestate``, less any the caller also sends upstream on purpose through an
+    ``x-pass-`` header of the same name."""
     return {
         name: inbound[name]
-        for name in ("traceparent", "tracestate", "baggage")
+        for name in ("traceparent", "tracestate")
         if name in inbound and PASS_THROUGH_HEADER_PREFIX + name not in inbound
     }
 

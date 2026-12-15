@@ -184,17 +184,17 @@ matching the FastAPI server span); only a genuine error sets `ERROR`.
   in any letter case (`ignores_context_propagation` in `plumbing/named_trace.py`). That flag starts
   every HTTP server span as the root of a new trace, lets a `trace_id` in the request metadata name
   the Langfuse trace, swaps a caller `traceparent` that a pass-through relay copied upstream for
-  the proxy's own and drops a copied caller `baggage`, keeps the MCP SDK's spans off a message's
+  the proxy's own and leaves the caller's `baggage` out of the headers a relay copies
+  (`without_ignored_caller_baggage` in `litellm/proxy/pass_through_endpoints/pass_through_endpoints.py`),
+  keeps the MCP SDK's spans off a message's
   `_meta` trace context, and runs the request without the caller's `baggage` (`_WithoutCallerBaggage`
   in `mount.py`), so the baggage processor copies none of its entries onto spans, its `user.id` does
   not name the request's user, and its `session.id` does not set the request's session ID
   (`_session_id_from_baggage` in `litellm/proxy/litellm_pre_call_utils.py`). Explicit choices still
   read or send it: `request_tag_mappings` still map baggage entries to request tags, and a route's
   `preserve_trace_context`, an `x-pass-baggage` header, or a `baggage` named in a route's, MCP
-  server's or A2A agent's headers still goes upstream. A relay tells a copy by its value, because built-in
-  relays such as `/anthropic` hand it the caller's headers as their own, so a route's configured `baggage`
-  that matches the caller's byte for byte is dropped as well, as a matching configured `traceparent` is
-  swapped. LiteLLM's request trace ID still takes the `traceparent` trace ID, as it does with the flag off. This package does **not** create
+  server's or A2A agent's headers still goes upstream as configured, whatever the caller sent. LiteLLM's
+  request trace ID still takes the `traceparent` trace ID, as it does with the flag off. This package does **not** create
   server spans. It renames passthrough server spans, sets `litellm.call_id` on
   them, and returns each sampled server span to the client in a `traceresponse`
   response header (`trace_response.py`). A relayed upstream `traceresponse` is

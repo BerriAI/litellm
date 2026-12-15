@@ -6873,24 +6873,12 @@ _CALLER_BAGGAGE: Final = "litellm.team.id=team-from-caller,session.id=session-fr
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("otel_v2")
 @pytest.mark.parametrize("setting, ignored", [("true", True), ("false", False)])
-@pytest.mark.parametrize(
-    "forward_headers, custom_headers",
-    [(True, {}), (False, {"baggage": _CALLER_BAGGAGE})],
-    ids=["forward_headers", "route_copies_caller_headers"],
-)
-async def test_pass_through_request_drops_a_copied_caller_baggage_only_when_ignoring_context_propagation(
-    monkeypatch: pytest.MonkeyPatch,
-    setting: str,
-    ignored: bool,
-    forward_headers: bool,
-    custom_headers: Mapping[str, str],
+async def test_a_forward_headers_route_drops_the_callers_baggage_only_when_ignoring_context_propagation(
+    monkeypatch: pytest.MonkeyPatch, setting: str, ignored: bool
 ):
     monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
     upstream_headers, _ = await _relay_with_trace_headers(
-        {**_CALLER_TRACE_HEADERS, "baggage": _CALLER_BAGGAGE},
-        forward_headers=forward_headers,
-        custom_headers=custom_headers,
-        proxy_starts_its_own_trace=True,
+        {**_CALLER_TRACE_HEADERS, "baggage": _CALLER_BAGGAGE}, forward_headers=True, proxy_starts_its_own_trace=True
     )
 
     assert upstream_headers.get("baggage") == (None if ignored else _CALLER_BAGGAGE)
@@ -6903,10 +6891,11 @@ async def test_pass_through_request_drops_a_copied_caller_baggage_only_when_igno
     "inbound, custom_headers, preserve_trace_context, sent",
     [
         ({"baggage": _CALLER_BAGGAGE}, {"baggage": "tenant=operator"}, False, "tenant=operator"),
+        ({"baggage": _CALLER_BAGGAGE}, {"baggage": _CALLER_BAGGAGE}, False, _CALLER_BAGGAGE),
         ({"baggage": _CALLER_BAGGAGE, "x-pass-baggage": "tenant=explicit"}, {}, False, "tenant=explicit"),
         ({"baggage": _CALLER_BAGGAGE}, {"baggage": _CALLER_BAGGAGE}, True, _CALLER_BAGGAGE),
     ],
-    ids=["route-configured", "x-pass-baggage", "preserve_trace_context"],
+    ids=["route-configured", "route-configured-same-as-the-callers", "x-pass-baggage", "preserve_trace_context"],
 )
 async def test_pass_through_request_ignoring_context_propagation_still_sends_a_baggage_someone_chose(
     monkeypatch: pytest.MonkeyPatch,
