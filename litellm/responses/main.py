@@ -891,11 +891,23 @@ def _chat_bridge_prompt_kwargs(
     )
 
 
+def _azure_config_selecting_model(model: str, custom_llm_provider: str, base_model: str | None) -> str:
+    from litellm.utils import has_catalog_entry
+
+    if custom_llm_provider != litellm.LlmProviders.AZURE.value or not base_model:
+        return model
+    if not has_catalog_entry(base_model, custom_llm_provider):
+        return model
+    return base_model.removeprefix(f"{custom_llm_provider}/")
+
+
 def _resolve_responses_api_provider_config(
-    model: str, custom_llm_provider: str, model_info: object, api_base: str | None
+    model: str, custom_llm_provider: str, model_info: object, api_base: str | None, base_model: str | None = None
 ) -> BaseResponsesAPIConfig | None:
     provider_config: Final = ProviderConfigManager.get_provider_responses_api_config(
-        model=model, provider=custom_llm_provider, api_base=api_base
+        model=_azure_config_selecting_model(model, custom_llm_provider, base_model),
+        provider=custom_llm_provider,
+        api_base=api_base,
     )
     if provider_config is not None or not _deployment_passes_through_responses(model_info):
         return provider_config
@@ -2011,7 +2023,11 @@ def responses(
             responses_api_provider_config = None
         else:
             responses_api_provider_config = _resolve_responses_api_provider_config(
-                model, custom_llm_provider, deployment_model_info, litellm_params.api_base
+                model,
+                custom_llm_provider,
+                deployment_model_info,
+                litellm_params.api_base,
+                _deployment_base_model(kwargs, deployment_model_info),
             )
 
         if (

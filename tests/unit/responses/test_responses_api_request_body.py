@@ -464,13 +464,15 @@ async def test_aresponses_sends_a_declared_level_the_model_map_disables(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "deployment, base_model, reasoning, sampling_reaches_azure",
+    "deployment, base_model, reasoning, sampling_reaching_azure",
     [
-        ("responses-deployment", "azure/gpt-5.1-2025-11-13", {"effort": "low"}, False),
-        ("responses-deployment", "azure/gpt-5.1-2025-11-13", {"effort": "none"}, True),
-        ("responses-deployment", "gpt-5.1-2025-11-13", {"effort": "low"}, False),
-        ("gpt-5.1-2025-11-13", "custom-pricing-key", {"effort": "low"}, False),
-        ("gpt-5-traffic-split", "azure/gpt-4.1", None, True),
+        ("responses-deployment", "azure/gpt-5.1-2025-11-13", {"effort": "low"}, {}),
+        ("responses-deployment", "azure/gpt-5.1-2025-11-13", {"effort": "none"}, {"temperature": 0.5, "top_p": 0.9}),
+        ("responses-deployment", "gpt-5.1-2025-11-13", {"effort": "low"}, {}),
+        ("gpt-5.1-2025-11-13", "custom-pricing-key", {"effort": "low"}, {}),
+        ("gpt-5-traffic-split", "azure/gpt-4.1", None, {"temperature": 0.5, "top_p": 0.9}),
+        ("responses-deployment", "azure/o3", None, {"top_p": 0.9}),
+        ("gpt-5-traffic-split", "azure/o3", None, {"top_p": 0.9}),
     ],
     ids=[
         "alias-of-gpt-5-reasoning",
@@ -478,6 +480,8 @@ async def test_aresponses_sends_a_declared_level_the_model_map_disables(
         "alias-with-unprefixed-base-model",
         "gpt-5-name-with-uncatalogued-base-model",
         "gpt-5-lookalike-name-over-a-sampling-model",
+        "alias-of-o-series",
+        "gpt-5-lookalike-name-over-o-series",
     ],
 )
 @pytest.mark.parametrize("base_model_from", ["model_info", "base_model"])
@@ -488,7 +492,7 @@ async def test_azure_responses_sampling_check_reads_the_deployment_base_model(
     deployment: str,
     base_model: str,
     reasoning: dict[str, str] | None,
-    sampling_reaches_azure: bool,
+    sampling_reaching_azure: dict[str, float],
     base_model_from: str,
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -498,8 +502,6 @@ async def test_azure_responses_sampling_check_reads_the_deployment_base_model(
     upstream: Final = respx_mock.post(url__regex=rf"{api_base}/.*responses.*").mock(
         return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_azure_sampling", deployment))
     )
-    sampling: Final = {"temperature": 0.5, "top_p": 0.9}
-
     await litellm.aresponses(
         model=f"azure/{deployment}",
         api_base=api_base,
@@ -507,7 +509,8 @@ async def test_azure_responses_sampling_check_reads_the_deployment_base_model(
         api_key="fake-api-key",
         input="hi",
         drop_params=True,
-        **sampling,
+        temperature=0.5,
+        top_p=0.9,
         **({} if reasoning is None else {"reasoning": reasoning}),
         **({"model_info": {"base_model": base_model}} if base_model_from == "model_info" else {"base_model": base_model}),
     )
@@ -516,7 +519,7 @@ async def test_azure_responses_sampling_check_reads_the_deployment_base_model(
         "model": deployment,
         "input": "hi",
         **({} if reasoning is None else {"reasoning": reasoning}),
-        **(sampling if sampling_reaches_azure else {}),
+        **sampling_reaching_azure,
     }
 
 
