@@ -46,7 +46,7 @@ NO_FIELDS: Final[Mapping[str, JsonValue]] = MappingProxyType({})
 Route = Literal["chat", "chat_litellm_metadata", "messages", "responses"]
 CallerTag = Literal["none", "header", "metadata_json_with_header", "litellm_metadata"]
 PassThrough = Literal["custom", "anthropic", "vllm"]
-RejectedClientTag = Literal["none", "header", "body", "metadata_json", "litellm_metadata"]
+RejectedClientTag = Literal["none", "header", "body", "metadata_json", "litellm_metadata", "root_tags"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -953,6 +953,8 @@ def _rejected_client_tag(client_tag: RejectedClientTag, tag: str) -> tuple[Mappi
             return {"metadata": json.dumps({"tags": [tag]})}, {}
         case "litellm_metadata":
             return {"litellm_metadata": {"tags": [tag]}}, {}
+        case "root_tags":
+            return {"tags": [tag]}, {}
 
 
 @pytest.mark.parametrize(
@@ -963,7 +965,10 @@ def _rejected_client_tag(client_tag: RejectedClientTag, tag: str) -> tuple[Mappi
         ("body", True, (400,)),
         ("metadata_json", True, (200, 400)),
         ("metadata_json", False, (200, 400)),
-        ("litellm_metadata", True, (200,)),
+        ("litellm_metadata", True, (400,)),
+        ("litellm_metadata", False, (400,)),
+        ("root_tags", True, (400,)),
+        ("root_tags", False, (400,)),
     ],
     ids=[
         "baggage_only",
@@ -972,6 +977,9 @@ def _rejected_client_tag(client_tag: RejectedClientTag, tag: str) -> tuple[Mappi
         "metadata_json_tag",
         "metadata_json_tag_unmapped_baggage",
         "litellm_metadata_tag",
+        "litellm_metadata_tag_unmapped_baggage",
+        "root_tags",
+        "root_tags_unmapped_baggage",
     ],
 )
 def test_reject_clientside_metadata_tags_with_baggage(

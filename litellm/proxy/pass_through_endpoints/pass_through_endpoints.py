@@ -174,6 +174,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     _key_or_team_allows_client_pricing_override,  # pyright: ignore[reportPrivateUsage]  # reuse the proxy's pricing trust policy
     _strip_client_pricing_overrides,  # pyright: ignore[reportPrivateUsage]  # sanitize before trusted hooks add guardrail costs
     check_customer_request_model_access,
+    client_sent_tags,
     configured_proxy_key_header,
     filter_iap_provider_headers,
     filter_iap_provider_query,
@@ -181,6 +182,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     matches_proxy_key_header,
     passthrough_request_headers,
     redact_credential_headers,
+    request_header_tags,
     resolve_customer_request_usage,
     strip_client_guardrail_information,
 )
@@ -2714,6 +2716,17 @@ def _update_metadata_with_tags_in_header(request: Request, metadata: dict) -> di
     Used for google and vertex JS SDKs, and Azure passthrough
     Checks both 'tags' and 'x-litellm-tags' headers
     """
+    from litellm.proxy.proxy_server import general_settings_view
+
+    reject_client_tags: Final = general_settings_view().get("reject_clientside_metadata_tags", False)
+    if reject_client_tags and client_sent_tags({}, request_header_tags(request, "tags")):
+        raise ProxyException(
+            message=f"Client-side 'tags' header not allowed in request. 'reject_clientside_metadata_tags'={reject_client_tags}. Tags can only be set via key or team metadata, or by configured request_tag_mappings.",
+            type=ProxyErrorTypes.bad_request_error,
+            param="tags",
+            code=status.HTTP_400_BAD_REQUEST,
+        )
+
     tags_to_add: Final[list[str]] = []
 
     # Check for 'tags' header first
@@ -3669,6 +3682,18 @@ async def websocket_passthrough_request(
     from litellm.types.passthrough_endpoints.pass_through_endpoints import (
         PassthroughStandardLoggingPayload,
     )
+
+    if general_settings_view().get("reject_clientside_metadata_tags", False) and any(
+        client_sent_tags({}, request_header_tags(websocket, header)) for header in ("tags", "x-litellm-tags")
+    ):
+        verbose_proxy_logger.warning(
+            "WebSocket passthrough (%s): refused, client-side tags header with reject_clientside_metadata_tags on",
+            endpoint,
+        )
+        if accept_websocket:
+            await websocket.accept()  # a close before accept is an HTTP 403 that drops the code and reason
+        await websocket.close(code=CloseCode.POLICY_VIOLATION, reason="Client-side tags header not allowed")
+        return
 
     # Initialize tracking variables
     start_time: Final = datetime.now()
