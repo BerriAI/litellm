@@ -1,25 +1,54 @@
 import datetime
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Final
 
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.logging_utils import logged_request_messages
 
 _REQUEST_MESSAGES: Final = TypeAdapter(object)
 _REQUEST_MESSAGE_KEYS: Final = ("messages", "input")
 
 
-def _logged_request(kwargs: dict[str, object]) -> dict[str, object]:  # mutable-ok: serialized with json.dumps
+def _logged_keys(source: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: merged into the logged request
     return {
-        **kwargs,
-        **{
-            key: logged_request_messages(_REQUEST_MESSAGES.validate_python(kwargs[key]))
-            for key in _REQUEST_MESSAGE_KEYS
-            if key in kwargs
-        },
+        key: logged_request_messages(_REQUEST_MESSAGES.validate_python(source[key]))
+        for key in _REQUEST_MESSAGE_KEYS
+        if key in source
     }
+
+
+def _logged_provider_args(kwargs: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: merged into the request
+    additional_args: Final = as_str_mapping(kwargs.get("additional_args"))
+    complete_input: Final = as_str_mapping(additional_args.get("complete_input_dict")) if additional_args else None
+    if additional_args is None or complete_input is None:
+        return {}
+    return {
+        "additional_args": {
+            **additional_args,
+            "complete_input_dict": {**complete_input, **_logged_keys(complete_input)},
+        }
+    }
+
+
+def _logged_client_request(kwargs: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: merged into the request
+    litellm_params: Final = as_str_mapping(kwargs.get("litellm_params"))
+    proxy_request: Final = as_str_mapping(litellm_params.get("proxy_server_request")) if litellm_params else None
+    body: Final = as_str_mapping(proxy_request.get("body")) if proxy_request else None
+    if litellm_params is None or proxy_request is None or body is None:
+        return {}
+    return {
+        "litellm_params": {
+            **litellm_params,
+            "proxy_server_request": {**proxy_request, "body": {**body, **_logged_keys(body)}},
+        }
+    }
+
+
+def _logged_request(kwargs: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: serialized with json.dumps
+    return {**kwargs, **_logged_keys(kwargs), **_logged_provider_args(kwargs), **_logged_client_request(kwargs)}
 
 
 class AthinaLogger:

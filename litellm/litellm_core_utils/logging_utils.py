@@ -218,6 +218,7 @@ _ATTACHMENT_PART_TYPES: Final = frozenset(
 
 
 _PART_LIST_KEYS: Final = ("content", "output", "images")
+_IMAGE_LIST_KEY: Final = "images"
 
 
 _LoggedValue = TypeVar("_LoggedValue")
@@ -268,7 +269,7 @@ def strip_file_parts_from_messages(
             parts = as_object_list(value)
             if parts is None:
                 continue
-            kept = tuple(_copy_of(part) for part in parts if not _is_attachment_part(part))
+            kept = tuple(_copy_of(part) for part in parts if key != _IMAGE_LIST_KEY and not _is_attachment_part(part))
             holder[key] = [copy for copy, _ in kept]
             stack.extend(nested for _, nested in kept if nested is not None)
     return [copy for copy, _ in copies]

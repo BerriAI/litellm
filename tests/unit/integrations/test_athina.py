@@ -241,17 +241,30 @@ def test_athina_prompt_drops_attachments_only_when_strip_base64_files_from_logs_
     )
     logged: Final[list[str]] = []
     messages: Final = [{"role": "user", "content": [_TEXT_PART, _IMAGE_PART]}]
-    kwargs: Final = {"model": "gpt-4o", "messages": messages, "input": messages, "stream": False}
+    kwargs: Final = {
+        "model": "gpt-4o",
+        "messages": messages,
+        "input": messages,
+        "stream": False,
+        "additional_args": {"complete_input_dict": {"model": "gpt-4o", "messages": messages}},
+        "litellm_params": {"proxy_server_request": {"url": "/v1/chat/completions", "body": {"messages": messages}}},
+    }
 
     AthinaLogger().log_event(kwargs, None, _CALL_TIME, _CALL_TIME, logged.append)
 
     assert len(sent) == 1, logged
     body: Final = json.loads(sent[0])
     expected: Final = [{"role": "user", "content": logged_content}]
+    request: Final = body["request"]
     assert body["prompt"] == expected
-    assert body["request"]["messages"] == expected
-    assert body["request"]["input"] == expected
-    assert kwargs["messages"][0]["content"] == [_TEXT_PART, _IMAGE_PART]
+    assert request["messages"] == expected
+    assert request["input"] == expected
+    assert request["additional_args"]["complete_input_dict"] == {"model": "gpt-4o", "messages": expected}
+    assert request["litellm_params"]["proxy_server_request"] == {
+        "url": "/v1/chat/completions",
+        "body": {"messages": expected},
+    }
+    assert messages[0]["content"] == [_TEXT_PART, _IMAGE_PART]
 
 
 if __name__ == "__main__":
