@@ -14,7 +14,8 @@ from tests.integration._support.asgi import asgi_server
 
 
 @pytest.mark.parametrize("method", ["GET", "POST"])
-def test_quiet_mcp_stream_delivers_headers_before_first_event(method: str) -> None:
+@pytest.mark.parametrize("encoding", ["gzip", "identity"])
+def test_quiet_mcp_stream_delivers_headers_before_first_event(method: str, encoding: str) -> None:
     release_body: Final = threading.Event()
     event: Final = b": heartbeat\r\n\r\n"
 
@@ -33,7 +34,7 @@ def test_quiet_mcp_stream_delivers_headers_before_first_event(method: str) -> No
 
     app: Final = Starlette(routes=[Mount("/mcp", app=endpoint)])
     body: Final = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "echo"}}
-    headers: Final = {"Accept": "application/json, text/event-stream", "Accept-Encoding": "gzip"}
+    headers: Final = {"Accept": "application/json, text/event-stream", "Accept-Encoding": encoding}
     with asgi_server(GZipBufferedResponseMiddleware(app), before_stop=release_body.set) as url:
         with httpx.stream(
             method,
