@@ -1,0 +1,37 @@
+{
+ "leg": "b-cfg",
+ "n": 60,
+ "wall_s": 37.53,
+ "routes": {
+  "/relay/eqbag": {
+   "sent": 20,
+   "statuses": {
+    "200": 20
+   },
+   "upstream_seen": 20,
+   "baggage": {
+    "EQ x1": 20
+   }
+  },
+  "/relay/eqbag-plain": {
+   "sent": 20,
+   "statuses": {
+    "200": 20
+   },
+   "upstream_seen": 20,
+   "baggage": {
+    "EQ x1": 20
+   }
+  },
+  "/relay/forward": {
+   "sent": 20,
+   "statuses": {
+    "200": 20
+   },
+   "upstream_seen": 20,
+   "baggage": {
+    "caller x1": 20
+   }
+  }
+ }
+}
