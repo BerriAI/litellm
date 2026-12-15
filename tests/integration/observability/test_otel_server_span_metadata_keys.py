@@ -283,8 +283,6 @@ def _request_body(endpoint: Endpoint, model: str, prompt: str, stream: bool) -> 
 
 @dataclass(frozen=True, slots=True)
 class Route:
-    """A route outside chat completions, messages and responses, with the model it calls and how its body is sent."""
-
     name: str
     path: str
     model: Callable[[str], dict[str, JsonValue]] | None
@@ -462,7 +460,6 @@ class Rig:
         return Sent(response, trace_id)
 
     def send_route(self, route: Route, key: str, model: str, caller_tag: str, text: str) -> Sent:
-        """One request on ``route`` whose ``x-litellm-spend-logs-metadata`` header sets ``caller_tag``."""
         trace_id: Final = uuid.uuid4().hex
         headers: Final = {
             "Authorization": f"Bearer {key}",

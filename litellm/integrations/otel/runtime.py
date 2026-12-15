@@ -118,7 +118,6 @@ def phase_attributes(attributes: PhaseAttributes) -> None:
 
 
 def stamp_server_span_metadata(request_data: object) -> None:
-    """Stamp the request's listed ``spend_logs_metadata`` keys on its server span (no-op without V2)."""
     runtime: Final = _otel_runtime()
     if runtime is None:
         return
