@@ -516,7 +516,7 @@ class _RegistryHost(Protocol):
         self, team_model_name: str | None, team_id: str, custom_llm_provider: str | None = None
     ) -> str | None: ...
 
-    def _core_routing_group_has_alternatives(self, model_group: str | None) -> bool: ...
+    def _core_routing_group_has_alternatives(self, model_group: str | None, refused_id: str | None = None) -> bool: ...
 
     def _core_routable_model_group(self, model_name: str) -> str: ...
 
@@ -1064,6 +1064,7 @@ class RouterRegistry:
         team_id: str | None = None,
         custom_llm_provider: str | None = None,
         served_model: str | None = None,
+        refused_id: str | None = None,
     ) -> bool: ...
 
     @overload
@@ -1085,6 +1086,7 @@ class RouterRegistry:
         team_id: str | None = None,
         custom_llm_provider: str | None = None,
         served_model: str | None = None,
+        refused_id: str | None = None,
     ) -> str | bool | Sequence[object] | None:
         """
         Resolve a requested name. ``kind``:
@@ -1103,7 +1105,8 @@ class RouterRegistry:
           (was ``is_model_access_group_for_wildcard_route``)
         - ``team_model_alternatives``: whether a team deployment has siblings to fall back to
           (was ``team_model_has_alternatives``)
-        - ``routing_group_alternatives``: (was ``routing_group_has_alternatives``)
+        - ``routing_group_alternatives``: whether a routing group holds another deployment that could take
+          ``refused_id``'s place (was ``routing_group_has_alternatives``)
         - ``search_tool_support``: per routable deployment, whether it answers Codex's client
           ``tool_search`` (was ``get_search_tool_support``)
         - ``upstreams``: per routable deployment, its upstream model and the provider it declares, read
@@ -1117,7 +1120,7 @@ class RouterRegistry:
                 raise TypeError("registry().resolve(kind='team_model') needs a team_id")
             return r._core_map_team_model(name, team_id, custom_llm_provider=custom_llm_provider)
         if kind == "routing_group_alternatives":
-            return r._core_routing_group_has_alternatives(name)
+            return r._core_routing_group_has_alternatives(name, refused_id)
         if name is None:
             raise TypeError(f"registry().resolve(kind={kind!r}) needs a name")
         if kind == "group":

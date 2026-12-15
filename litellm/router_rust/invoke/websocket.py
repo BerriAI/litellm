@@ -192,7 +192,7 @@ async def admit_deployment_turn(
             ) from e
     await _admit_turn_through_routing_strategy(core, model_group, deployment, request_kwargs)
     await core.router.async_routing_strategy_pre_call_checks(
-        deployment=dict(without_io_token_limits(deployment)), parent_otel_span=None
+        deployment=dict(without_io_token_limits(deployment)), parent_otel_span=None, requested_model_group=model_group
     )
     return io_token_admission
 
