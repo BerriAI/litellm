@@ -6,9 +6,11 @@ Wipes all .db files and admitted-series files on startup so workers start with a
 
 from __future__ import annotations
 
+import atexit
 import glob
 import os
 import re
+import shutil
 import tempfile
 from collections.abc import Mapping, MutableMapping, Sequence
 from typing import Final
@@ -39,11 +41,20 @@ def configured_directory(environ: Mapping[str, str]) -> str | None:
     return environ.get("PROMETHEUS_MULTIPROC_DIR") or environ.get("prometheus_multiproc_dir") or None
 
 
-def _default_directory() -> str | None:
+def _remove_created_directory(directory: str, creator_pid: int) -> None:
+    if os.getpid() == creator_pid:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def _create_directory() -> str | None:
+    """A new directory only this boot uses, removed when the process that created it exits. A name shared by
+    every boot would let a second proxy on the host wipe the files a running one is still writing."""
     try:
-        return os.path.join(tempfile.gettempdir(), "litellm_prometheus_multiproc")
+        directory: Final = tempfile.mkdtemp(prefix="litellm_prometheus_multiproc_")
     except FileNotFoundError:
         return None
+    atexit.register(_remove_created_directory, directory, os.getpid())
+    return directory
 
 
 def prepare_shared_directory(
@@ -53,7 +64,7 @@ def prepare_shared_directory(
     create it and wipe it, so every process started after this writes its samples there from a clean slate.
     Returns ``None`` and exports nothing when the operator set none and the host has no usable temp directory."""
     configured: Final = configured_directory(environ)
-    directory: Final = configured or _default_directory()
+    directory: Final = configured or _create_directory()
     if directory is None:
         return None
     environ["PROMETHEUS_MULTIPROC_DIR"] = directory  # rebind-ok: exported to every process started after this

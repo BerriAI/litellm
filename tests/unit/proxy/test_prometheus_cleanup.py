@@ -114,6 +114,20 @@ class TestMarkWorkerExit:
                 mock_mark.assert_called_once_with(99)
 
 
+_BOOT_THEN_FORK_A_WORKER: Final = """
+import os, sys
+from litellm.proxy.proxy_cli import ProxyInitializationHelpers
+directory = ProxyInitializationHelpers.maybe_setup_prometheus_multiproc_dir(
+    num_workers=2, litellm_settings={"callbacks": ["prometheus"]}
+)
+worker = os.fork()
+if worker == 0:
+    sys.exit(0)
+os.waitpid(worker, 0)
+print(directory)
+print(os.path.isdir(directory))
+"""
+
 class TestMaybeSetupPrometheusMultiprocDir:
     def test_respects_existing_env_var(self, tmp_path):
         """When PROMETHEUS_MULTIPROC_DIR is already set, don't override it."""
@@ -307,3 +321,41 @@ class TestMaybeSetupPrometheusMultiprocDir:
             assert os.environ["PROMETHEUS_MULTIPROC_DIR"] == str(tmp_path)
         assert not admitted.exists()
         assert not samples.exists()
+
+    def test_a_second_boot_on_the_host_keeps_the_first_proxys_samples(self) -> None:
+        litellm_settings: Final = {"callbacks": ["prometheus"]}
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
+            os.environ.pop("prometheus_multiproc_dir", None)
+            first: Final = ProxyInitializationHelpers.maybe_setup_prometheus_multiproc_dir(
+                num_workers=2, litellm_settings=litellm_settings
+            )
+            assert first is not None
+            live_samples: Final = Path(first) / "counter_101.db"
+            live_samples.write_text("live")
+
+            os.environ.pop("PROMETHEUS_MULTIPROC_DIR")
+            second: Final = ProxyInitializationHelpers.maybe_setup_prometheus_multiproc_dir(
+                num_workers=2, litellm_settings=litellm_settings
+            )
+
+        assert second is not None
+        assert second != first
+        assert live_samples.read_text() == "live"
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+    def test_auto_created_dir_outlives_forked_workers_and_is_removed_when_the_proxy_exits(self) -> None:
+        boot: Final = subprocess.run(
+            [sys.executable, "-I", "-c", _BOOT_THEN_FORK_A_WORKER],
+            env={
+                key: value for key, value in os.environ.items() if key.upper() != "PROMETHEUS_MULTIPROC_DIR"
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=120,
+        )
+        directory, is_kept_after_worker_exit = boot.stdout.splitlines()[-2:]
+
+        assert is_kept_after_worker_exit == "True"
+        assert not os.path.exists(directory)
