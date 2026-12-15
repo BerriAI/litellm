@@ -300,6 +300,29 @@ class TestPanwAirsInitialization:
         scan_request: Final = json.loads(transport.call_args.args[0].content)
         assert scan_request.get("ai_profile") == expected_ai_profile, scan_request
 
+    @pytest.mark.parametrize(
+        ("environ", "config_api_key", "config_profile_name", "expect_warning"),
+        [
+            pytest.param(ENV_KEY_AND_PROFILE, None, None, False, id="env_profile_applies"),
+            pytest.param(ENV_KEY_AND_PROFILE, "other-tenant-key", None, True, id="env_profile_skipped_for_another_key"),
+            pytest.param(ENV_KEY_AND_PROFILE, None, "config-profile", False, id="config_profile"),
+            pytest.param({}, "test_api_key", None, True, id="no_profile"),
+        ],
+    )
+    def test_missing_profile_warning_at_startup(
+        self,
+        caplog: pytest.LogCaptureFixture,
+        environ: Mapping[str, str],
+        config_api_key: str | None,
+        config_profile_name: str | None,
+        expect_warning: bool,
+    ) -> None:
+        with patch.dict("os.environ", environ, clear=True), caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+            make_handler(api_key=config_api_key, profile_name=config_profile_name)
+
+        warned: Final = any("No profile_name configured" in record.getMessage() for record in caplog.records)
+        assert warned is expect_warning, caplog.text
+
 
 class TestPanwAirsPromptScanning:
     """Test prompt scanning functionality."""
