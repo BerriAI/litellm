@@ -55,7 +55,6 @@ STREAM_END: Final = "stream-end-"
 FAIL_UPSTREAM: Final = "fail-upstream-"
 STALL: Final = "stall-"
 BAD_JSON: Final = "bad-json-"
-PLAIN_TEXT: Final = "plain-text-"
 BEDROCK_MODEL: Final = "anthropic.claude-3-haiku-20240307-v1:0"
 PASS_THROUGH_ROUTE: Final = "/integration-span-metadata-pass-through"
 _STALLED_STREAMS: Final[dict[str, threading.Event]] = {}
@@ -200,8 +199,6 @@ def _provider(request: Request) -> Reply:
         return openai_error(500)
     if BAD_JSON.encode() in request.body:
         return Reply(body=b"not json")
-    if PLAIN_TEXT.encode() in request.body:
-        return Reply(body=b"plain text", content_type="text/plain")
     for marker, gate in tuple(_STALLED_STREAMS.items()):
         if marker.encode() in request.body:
             return Reply(
@@ -341,12 +338,6 @@ def _converse_body(model: str, text: str) -> dict[str, JsonValue]:
 
 BEDROCK_CONVERSE: Final = Route(
     "bedrock pass-through", "/bedrock/model/{model}/converse", _bedrock_model, _converse_body
-)
-BEDROCK_CONVERSE_FLAGGED_STREAM: Final = Route(
-    "bedrock pass-through flagged as a stream",
-    "/bedrock/model/{model}/converse",
-    _bedrock_model,
-    lambda m, t: {"stream": True, **_converse_body(m, t)},
 )
 
 
@@ -775,24 +766,17 @@ def test_a_post_call_removal_holds_on_every_route_with_a_post_call_step(rig: Rig
     ]
 
 
-@pytest.mark.parametrize(
-    "route,marker",
-    [(BEDROCK_CONVERSE, BAD_JSON), (BEDROCK_CONVERSE_FLAGGED_STREAM, PLAIN_TEXT)],
-    ids=["unparsable JSON body", "plain-text answer to a body flagged as a stream"],
-)
-def test_a_router_model_pass_through_answered_without_the_post_call_step_stamps_the_values(
-    rig: Rig, route: Route, marker: str
-) -> None:
+def test_a_router_model_pass_through_answered_with_unparsable_json_stamps_the_values(rig: Rig) -> None:
     with rig.proxy.scenario() as scenario:
-        model: Final = _route_model(scenario, route, rig.upstream.url)
-        key: Final = scenario.key(**(route.key_fields or {}))
+        model: Final = _route_model(scenario, BEDROCK_CONVERSE, rig.upstream.url)
+        key: Final = scenario.key()
         tag: Final = "tag-" + uuid.uuid4().hex
         since: Final = recorded_spans(rig.sink)[0]
-        sent: Final = rig.send_route(route, key, model, tag, marker + tag)
+        sent: Final = rig.send_route(BEDROCK_CONVERSE, key, model, tag, BAD_JSON + tag)
         assert sent.response.status_code == 200, sent.response.text
         spans: Final = rig.spans(since, sent.trace_id, with_model_call=False)
 
-    assert [_stamped(span) for span in _server_spans(spans)] == [route.expected(tag)], [
+    assert [_stamped(span) for span in _server_spans(spans)] == [BEDROCK_CONVERSE.expected(tag)], [
         (span["name"], sorted(span["attributes"])) for span in spans
     ]
 

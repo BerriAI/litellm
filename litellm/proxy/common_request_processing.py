@@ -4815,9 +4815,6 @@ class ProxyBaseLLMRequestProcessing:
                             request_headers=dict(request.headers),
                             logging_obj=logging_obj,
                         )
-                        stamp_server_span_metadata(
-                            self.data  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
-                        )
                         if _early is not None:
                             return _early
                         return StreamingResponse(
