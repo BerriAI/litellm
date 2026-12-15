@@ -14,6 +14,11 @@ from litellm.images.fan_out import image_request_count
 from litellm.images.utils import ImageEditRequestUtils
 from litellm.llms.base_llm.image_edit.transformation import BaseImageEditConfig
 from litellm.llms.gemini.empty_image_response import empty_image_response_error
+from litellm.llms.gemini.image_edit_references import (
+    image_reference_parts,
+    image_reference_urls,
+    with_downloaded_image_references,
+)
 from litellm.llms.gemini.image_usage_transformation import transform_gemini_image_usage
 from litellm.llms.vertex_ai.common_utils import (
     get_vertex_base_url,
@@ -36,6 +41,7 @@ from litellm.types.llms.vertex_ai import (
     GenerateContentResponseBody,
     HttpxContentType,
     HttpxPartType,
+    PartType,
 )
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import FileTypes, ImageObject, ImageResponse
@@ -60,6 +66,13 @@ def _generate_content_payload(response: _GenerateContentSource) -> GenerateConte
     return response.json()
 
 
+def _explicit_vertex_credentials(litellm_params: GenericLiteLLMParams) -> str | None:
+    credentials: Final = litellm_params.get("vertex_credentials")
+    if isinstance(credentials, str):
+        return credentials
+    return json.dumps(credentials) if isinstance(credentials, dict) else None
+
+
 class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
     """
     Vertex AI Gemini Image Edit Configuration
@@ -75,6 +88,7 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
         "aspect_ratio",
         "imageSize",
         "image_size",
+        "images",
     ]
 
     def __init__(self) -> None:
@@ -97,7 +111,14 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
         image_params: Final = map_vertex_gemini_image_params(params, model, drop_params)
         if isinstance(image_params, UnsupportedImageParam):
             raise_unsupported_image_param(image_params, model)
-        return {**({"n": params["n"]} if "n" in params else {}), **image_params}
+        references: Final = image_reference_urls(params, drop_params)
+        if isinstance(references, UnsupportedImageParam):
+            raise_unsupported_image_param(references, model)
+        return {
+            **({"n": params["n"]} if "n" in params else {}),
+            **image_params,
+            **({"images": references} if references else {}),
+        }
 
     def get_request_count(self, model: str, image_edit_optional_request_params: Mapping[str, object]) -> int:
         return image_request_count(image_edit_optional_request_params.get("n"), model=model, llm_provider="vertex_ai")
@@ -200,7 +221,14 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
         for name in caller_labels_header_names(headers):
             del headers[name]  # rebind-ok: the handler posts this dict, so a caller-set labels header must go
         inline_parts: Final = self._prepare_inline_image_parts(image) if image else []
-        if not inline_parts:
+        reference_parts: Final = image_reference_parts(
+            image_edit_optional_request_params,
+            model=model,
+            custom_llm_provider="vertex_ai",
+            vertex_project=litellm_params.vertex_project,
+            vertex_credentials=_explicit_vertex_credentials(litellm_params),
+        )
+        if not inline_parts and not reference_parts:
             raise litellm.BadRequestError(
                 message="Vertex AI Gemini image edit requires at least one image.",
                 model=model,
@@ -208,8 +236,10 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
             )
 
         # Build parts list with image and prompt (if provided)
-        text_parts: Final[list[HttpxPartType]] = [{"text": prompt}] if prompt is not None and prompt != "" else []
-        parts: Final[list[HttpxPartType]] = [*inline_parts, *text_parts]
+        text_parts: Final[tuple[HttpxPartType, ...]] = (
+            ({"text": prompt},) if prompt is not None and prompt != "" else ()
+        )
+        parts: Final[tuple[HttpxPartType | PartType, ...]] = (*inline_parts, *reference_parts, *text_parts)
 
         # Correct format for Vertex AI Gemini image editing
         contents: Final[dict[str, object]] = {"role": "USER", "parts": parts}
@@ -234,6 +264,26 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
         payload: Final = json.dumps(request_body)
         empty_files: Final = cast(RequestFiles, [])
         return cast(tuple[dict[str, object], RequestFiles | None], (payload, empty_files))
+
+    async def async_transform_image_edit_request(
+        self,
+        model: str,
+        prompt: str | None,
+        image: FileTypes | Sequence[FileTypes | None] | None,
+        image_edit_optional_request_params: Mapping[str, object],
+        litellm_params: GenericLiteLLMParams,
+        headers: Mapping[str, object],
+    ) -> tuple[dict[str, object], RequestFiles]:
+        return await super().async_transform_image_edit_request(
+            model=model,
+            prompt=prompt,
+            image=image,
+            image_edit_optional_request_params=await with_downloaded_image_references(
+                image_edit_optional_request_params, "vertex_ai"
+            ),
+            litellm_params=litellm_params,
+            headers=headers,
+        )
 
     def transform_image_edit_response(
         self,

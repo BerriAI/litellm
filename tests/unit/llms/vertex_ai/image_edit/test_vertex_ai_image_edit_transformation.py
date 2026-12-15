@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import re
+import uuid
 from collections.abc import Mapping
 from datetime import datetime
 from io import BytesIO
@@ -15,13 +16,15 @@ from pydantic import JsonValue, TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.gemini.common_utils import map_openai_size_to_gemini_image_config
+from litellm.llms.vertex_ai.gemini import transformation as vertex_gemini_media
 from litellm.llms.vertex_ai.image_edit.vertex_gemini_transformation import (
     VertexAIGeminiImageEditConfig,
 )
 from litellm.types.images.main import ImageEditOptionalRequestParams
 from litellm.types.router import GenericLiteLLMParams
+from tests.unit.conftest import AsyncOnlyImageFetch
 
 
 @pytest.mark.parametrize("traffic_type", ("ON_DEMAND_PRIORITY", "", None))
@@ -560,3 +563,170 @@ def test_vertex_gemini_edit_leaves_out_output_compression_without_failing_the_ca
 
 def test_vertex_gemini_edit_auto_size_keeps_the_input_image_shape() -> None:
     assert _sent_gemini_edit_generation_config(size="auto") == {"responseModalities": ["IMAGE"]}
+
+
+_REFERENCE_PNG: Final = b"\x89PNG\r\n\x1a\nreference"
+_REFERENCE_DATA_URL: Final = "data:image/png;base64," + base64.b64encode(_REFERENCE_PNG).decode()
+_EDITED_IMAGE_REPLY: Final = MappingProxyType(
+    {"candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}]}
+)
+
+
+def _sent_gemini_json_edit(**params: object) -> Mapping[str, object]:
+    sent: Final[list[httpx.Request]] = []  # mutable-ok: MockTransport hands each request to a callback
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=dict(_EDITED_IMAGE_REPLY))
+
+    response: Final = litellm.image_edit(
+        model="vertex_ai/gemini-3-pro-image",
+        prompt="add a red hat",
+        api_base="https://vertex.test/edit",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(reply))),
+        **params,
+    )
+    assert response.data[0].b64_json == "aW1n"
+    return _SENT_BODY.validate_json(sent[0].content)
+
+
+def _sent_parts(body: Mapping[str, object]) -> object:
+    return _SENT_BODY.validate_python(body["contents"])["parts"]
+
+
+def test_vertex_gemini_edit_sends_json_image_url_references() -> None:
+    linked_png: Final = "https://images.example/subject.png"
+
+    body: Final = _sent_gemini_json_edit(images=[{"image_url": _REFERENCE_DATA_URL}, {"image_url": linked_png}])
+
+    assert _sent_parts(body) == [
+        {"inline_data": {"data": base64.b64encode(_REFERENCE_PNG).decode(), "mime_type": "image/png"}},
+        {"file_data": {"mime_type": "image/png", "file_uri": linked_png}},
+        {"text": "add a red hat"},
+    ]
+
+
+def test_vertex_gemini_edit_sends_uploaded_images_before_json_references() -> None:
+    body: Final = _sent_gemini_edit_request(images=[{"image_url": _REFERENCE_DATA_URL}])
+
+    assert _sent_parts(body) == [
+        {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(b"\x89PNG\r\n\x1a\nimage").decode()}},
+        {"inline_data": {"data": base64.b64encode(_REFERENCE_PNG).decode(), "mime_type": "image/png"}},
+        {"text": "mountains"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "credentials",
+    (
+        {"type": "external_account", "credential_source": {"file": "/var/run/qa-token"}},
+        "/var/secrets/vertex-qa.json",
+    ),
+)
+def test_vertex_gemini_edit_types_extensionless_gcs_references_with_the_deployments_credentials(
+    monkeypatch: pytest.MonkeyPatch, credentials: object
+) -> None:
+    lookups: Final[list[tuple[str, object]]] = []  # mutable-ok: the fake metadata lookup records each call
+
+    def content_type(image_url: str, vertex_project: str | None = None, vertex_credentials: object = None) -> str:
+        lookups.append(
+            (
+                image_url,
+                json.loads(vertex_credentials)
+                if isinstance(vertex_credentials, str) and isinstance(credentials, dict)
+                else vertex_credentials,
+            )
+        )
+        return "image/png"
+
+    monkeypatch.setattr(vertex_gemini_media, "_get_gcs_object_content_type", content_type)
+
+    body: Final = _sent_gemini_json_edit(images=[{"image_url": "gs://qa-bucket/subject"}], vertex_credentials=credentials)
+
+    assert _sent_parts(body) == [
+        {"file_data": {"mime_type": "image/png", "file_uri": "gs://qa-bucket/subject"}},
+        {"text": "add a red hat"},
+    ]
+    assert lookups == [("gs://qa-bucket/subject", credentials)]
+
+
+@pytest.mark.asyncio
+async def test_vertex_gemini_async_edit_downloads_extensionless_references_off_the_event_loop(
+    async_only_image_fetch: AsyncOnlyImageFetch,
+) -> None:
+    rendered: Final = f"https://images.example/render/{uuid.uuid4()}"
+    sent: Final[list[httpx.Request]] = []  # mutable-ok: MockTransport hands each request to a callback
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=dict(_EDITED_IMAGE_REPLY))
+
+    await litellm.aimage_edit(
+        image=None,
+        model="vertex_ai/gemini-3-pro-image",
+        prompt="add a red hat",
+        images=[{"image_url": rendered}],
+        api_base="https://vertex.test/edit",
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(reply)),
+    )
+
+    assert async_only_image_fetch.fetched == [rendered]
+    assert _sent_parts(_SENT_BODY.validate_json(sent[0].content)) == [
+        {"inline_data": {"data": async_only_image_fetch.base64_png, "mime_type": "image/png"}},
+        {"text": "add a red hat"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_vertex_gemini_async_edit_links_extension_references_without_downloading_them(
+    async_only_image_fetch: AsyncOnlyImageFetch,
+) -> None:
+    linked_png: Final = f"https://images.example/{uuid.uuid4()}.png"
+    sent: Final[list[httpx.Request]] = []  # mutable-ok: MockTransport hands each request to a callback
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=dict(_EDITED_IMAGE_REPLY))
+
+    await litellm.aimage_edit(
+        image=None,
+        model="vertex_ai/gemini-3-pro-image",
+        prompt="add a red hat",
+        images=[{"image_url": linked_png}],
+        api_base="https://vertex.test/edit",
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(reply)),
+    )
+
+    assert async_only_image_fetch.fetched == []
+    assert _sent_parts(_SENT_BODY.validate_json(sent[0].content)) == [
+        {"file_data": {"mime_type": "image/png", "file_uri": linked_png}},
+        {"text": "add a red hat"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "images",
+    (
+        [{"file_id": "file-abc"}],
+        [{"image_url": "ftp://images.example/subject.png"}],
+        ["https://images.example/subject.png"],
+        {"image_url": "https://images.example/subject.png"},
+    ),
+)
+def test_vertex_gemini_edit_rejects_unusable_json_images_unless_dropping_params(images: object) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError, match="`images` takes only a list of"):
+        _sent_gemini_json_edit(images=images)
+
+    with pytest.raises(litellm.BadRequestError, match="requires at least one image"):
+        _sent_gemini_json_edit(images=images, drop_params=True)
+
+
+def test_vertex_gemini_edit_drops_only_the_unusable_json_images_when_dropping_params() -> None:
+    body: Final = _sent_gemini_json_edit(
+        images=[{"file_id": "file-abc"}, {"image_url": _REFERENCE_DATA_URL}], drop_params=True
+    )
+
+    assert _sent_parts(body) == [
+        {"inline_data": {"data": base64.b64encode(_REFERENCE_PNG).decode(), "mime_type": "image/png"}},
+        {"text": "add a red hat"},
+    ]
