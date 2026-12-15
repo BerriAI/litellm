@@ -21,6 +21,7 @@ from collections.abc import Callable, Generator, Mapping, MutableMapping, Sequen
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from functools import partial
+from itertools import chain
 from types import MappingProxyType
 from typing import Any, Final, TypeVar
 
@@ -148,6 +149,20 @@ def pick_input_is_sized_before_the_call() -> bool:
     return _pick_input_sized_before_the_call.get()
 
 
+_itpm_counts_input_media: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "itpm_counts_input_media", default=False
+)
+
+
+@contextlib.contextmanager
+def itpm_counts_input_media(counts: bool) -> Generator[None]:
+    token: Final = _itpm_counts_input_media.set(counts)
+    try:
+        yield
+    finally:
+        _itpm_counts_input_media.reset(token)
+
+
 def get_io_token_rate_limit_request_kwargs() -> dict[str, object] | None:
     request: Final = _io_token_rate_limit_request.get()
     return None if request is None else request.kwargs
@@ -228,11 +243,17 @@ def _countable_texts(text: object) -> tuple[str, ...] | None:
     if items is None:
         instance_text: Final = embedding_instance_text(text)
         return None if instance_text is None else (instance_text,)
-    return tuple(item_text for item_text in map(_item_text, items) if item_text is not None)
+    return tuple(chain.from_iterable(map(_item_texts, items)))
 
 
-def _item_text(item: object) -> str | None:
-    return item if isinstance(item, str) else embedding_instance_text(item)
+def _item_texts(item: object) -> tuple[str, ...]:
+    if isinstance(item, str):
+        return (item,)
+    chunks: Final = as_object_list(item)
+    if chunks is not None:
+        return tuple(chunk for chunk in chunks if isinstance(chunk, str))
+    instance_text: Final = embedding_instance_text(item)
+    return () if instance_text is None else (instance_text,)
 
 
 def _estimate_input_tokens(
@@ -250,11 +271,15 @@ def _estimate_input_tokens(
     # tokenizer when available, reducing the reservation over/under-estimate window
     # between pre-call and post-call reconcile.
     with contextlib.suppress(Exception):
-        text, media_tokens = split_embedding_input_tokens(
-            request_input,
-            partial(deployment_backend_models, (deployment,)),
-            input_type=embedding_input_type(request_kwargs),
-            unmapped_reads_media=True,
+        text, media_tokens = (
+            split_embedding_input_tokens(
+                request_input,
+                partial(deployment_backend_models, (deployment,)),
+                input_type=embedding_input_type(request_kwargs),
+                unmapped_reads_media=True,
+            )
+            if _itpm_counts_input_media.get()
+            else (request_input, 0)
         )
         texts: Final = _countable_texts(text)
         text_tokens: Final = (

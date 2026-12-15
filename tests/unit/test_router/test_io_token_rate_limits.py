@@ -43,6 +43,7 @@ from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     get_io_token_rate_limit_request_kwargs,
     io_token_reconcile_success,
     io_token_refund_failure,
+    itpm_counts_input_media,
     refund_stale_reservation_before_retry,
     set_io_token_rate_limit_request_kwargs,
 )
@@ -2050,6 +2051,11 @@ async def test_each_text_in_a_batch_counts_toward_itpm_as_the_provider_receives_
 
 
 @pytest.mark.asyncio
+async def test_each_chunk_of_a_contextualized_embedding_counts_toward_itpm() -> None:
+    await _itpm_350_refusal(_memory_usage(), {"input": [["a"] * 200, ["a"] * 200]}, opens_responses_socket=False)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "embedding_input",
     [
@@ -2068,7 +2074,8 @@ async def _itpm_reserved(embedding_input: object, deployment: Mapping[str, objec
     set_io_token_rate_limit_request_kwargs(
         {"input": embedding_input, "metadata": metadata}, opens_responses_socket=False, metadata_channel="metadata"
     )
-    await async_io_token_pre_call_check(_memory_usage(), dict(deployment))
+    with itpm_counts_input_media(True):
+        await async_io_token_pre_call_check(_memory_usage(), dict(deployment))
     return metadata[ITPM_RESERVED_KEY]
 
 
@@ -2234,9 +2241,10 @@ async def test_media_in_an_embedding_counts_as_media_only_on_a_deployment_whose_
 
     media_model_metadata: Final[dict[str, object]] = {}
     embed_media(media_model_metadata)
-    await async_io_token_pre_call_check(_memory_usage(), deployment(model))
+    with itpm_counts_input_media(True):
+        await async_io_token_pre_call_check(_memory_usage(), deployment(model))
     embed_media({})
-    with pytest.raises(litellm.RateLimitError, match="ITPM limit=10000"):
+    with itpm_counts_input_media(True), pytest.raises(litellm.RateLimitError, match="ITPM limit=10000"):
         await async_io_token_pre_call_check(_memory_usage(), deployment(_text_only_embedding_model()))
 
     assert media_model_metadata[ITPM_RESERVED_KEY] in range(1, 10_000)
@@ -2270,6 +2278,17 @@ async def test_an_image_sent_to_a_routed_model_the_cost_map_lacks_counts_toward_
 
 
 @pytest.mark.asyncio
+async def test_only_an_embedding_reads_an_image_data_uri_as_an_image_toward_itpm() -> None:
+    photo: Final = _png_data_uri(1024, 768, 400_000)
+    router: Final = _router_serving(UNMAPPED_MODEL, 10_000)
+
+    assert await router.aembedding(model="unmapped", input=[photo], mock_response=[0.1])
+    assert router.embedding(model="unmapped", input=[photo], mock_response=[0.1])
+    with pytest.raises(litellm.RateLimitError, match="ITPM limit=10000,"):
+        await router.atext_completion(model="unmapped", prompt=photo, mock_response="hi")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("name_part", ["clip", "omni"])
 async def test_an_image_a_jina_model_bills_by_its_pixels_is_refused_past_itpm_however_few_bytes_it_takes(
     name_part: str,
@@ -2284,7 +2303,7 @@ async def test_an_image_a_jina_model_bills_by_its_pixels_is_refused_past_itpm_ho
         "model_info": {"id": f"jina-itpm-{uuid4().hex}"},
     }
 
-    with pytest.raises(litellm.RateLimitError, match="ITPM limit=1000"):
+    with itpm_counts_input_media(True), pytest.raises(litellm.RateLimitError, match="ITPM limit=1000"):
         await async_io_token_pre_call_check(_memory_usage(), deployment)
 
 
@@ -2304,7 +2323,8 @@ async def test_a_huge_jina_omni_image_is_admitted_under_the_most_image_tokens_ji
         metadata_channel="metadata",
     )
 
-    await async_io_token_pre_call_check(_memory_usage(), _jina_omni_deployment(2_000))
+    with itpm_counts_input_media(True):
+        await async_io_token_pre_call_check(_memory_usage(), _jina_omni_deployment(2_000))
 
     # Jina billed v5-omni-nano 1,230 image tokens for 2048x1536 and 4000x3000 alike (live API, 2026-12-12)
     assert metadata[ITPM_RESERVED_KEY] in range(1_000, 2_000)
@@ -2335,7 +2355,7 @@ async def test_a_tiny_jina_omni_image_counts_the_fewest_image_tokens_jina_bills_
     )
 
     # Jina billed v5-omni-nano 256 image tokens for a 100x100 image (live API, 2026-12-12)
-    with pytest.raises(litellm.RateLimitError, match="ITPM limit=200"):
+    with itpm_counts_input_media(True), pytest.raises(litellm.RateLimitError, match="ITPM limit=200"):
         await async_io_token_pre_call_check(_memory_usage(), _jina_omni_deployment(200))
 
 
