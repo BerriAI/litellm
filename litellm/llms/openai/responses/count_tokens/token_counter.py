@@ -14,7 +14,7 @@ from typing_extensions import assert_never
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.asyncify import asyncify
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.reasoning_effort_utils import (
     persistent_reasoning_setting,
     with_deployment_persistent_reasoning,
@@ -51,6 +51,8 @@ from litellm.llms.openai.workload_identity import (
 )
 from litellm.responses.instructions_length import with_long_instructions_in_input
 from litellm.rust_bridge.catalog import Target
+from litellm.types.llms.openai import AllMessageValues
+from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import structured_messages_from_response
 from litellm.types.utils import CountContextManagement, LlmProviders, TokenCountMessagesFormat, TokenCountResponse
 
 # Global handler instance - reuse across all token counting requests
@@ -201,6 +203,35 @@ def _chat_bridge_request_parts(
     return OpenAICountTokensConfig.count_request_parts([system_item, *input_items], caller, tools, text)
 
 
+def _bridged_chat_request_parts(
+    messages: Sequence[AllMessageValues],
+    system: object,
+    tools: Sequence[Mapping[str, object]] | None,
+    request_params: Mapping[str, object],
+) -> ResponsesCountRequestParts:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+        replays_responses_history,
+    )
+
+    input_items, instructions = (
+        LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(
+            list(messages),
+            drop_params=True,
+            target_trims_breakpoints=drops_unsupported_params(request_params.get("drop_params")),
+            preserve_system_instructions=_chat_bridge_keeps_system_in_instructions(request_params),
+            include_namespace=True,
+            replay_openai_history=replays_responses_history(LlmProviders.OPENAI.value),
+        )
+    )
+    sends_system: Final = any(message["role"] in ("system", "developer") for message in messages)
+    return OpenAICountTokensConfig.count_request_parts(
+        input_items,
+        instructions if sends_system else LiteLLMAnthropicToResponsesAPIAdapter.system_instructions(system),
+        tools,
+    )
+
+
 def _count_error(model_to_use: str, request_model: str, message: str, status_code: int) -> TokenCountResponse:
     return TokenCountResponse(
         total_tokens=0,
@@ -270,20 +301,25 @@ class OpenAITokenCounter(BaseTokenCounter):
                     (sent_input, joined_instructions(system_instructions, request_params), sent_tools, text),
                     keeps_instructions=instructions_survive_drop(request_params),
                 )
+            case "openai" if (
+                chat_messages := structured_messages_from_response(list(messages))
+            ) is not None and chat_ends_in_responses(
+                "openai", chat_request_params, tools, chat_params, count_options, output_format
+            ):
+                return _sent_request_parts(
+                    _chat_bridge_request_parts(
+                        _bridged_chat_request_parts(chat_messages, system, tools, request_params), request_params, True
+                    ),
+                    keeps_instructions=True,
+                )
             case "openai":
                 input_items, instructions = OpenAICountTokensConfig.messages_to_responses_input(
                     [dict(message) for message in messages]
                 )
                 fallback_instructions: Final = LiteLLMAnthropicToResponsesAPIAdapter.system_instructions(system)
                 return _sent_request_parts(
-                    _chat_bridge_request_parts(
-                        OpenAICountTokensConfig.count_request_parts(
-                            input_items, instructions if instructions is not None else fallback_instructions, tools
-                        ),
-                        request_params,
-                        chat_ends_in_responses(
-                            "openai", chat_request_params, tools, chat_params, count_options, output_format
-                        ),
+                    OpenAICountTokensConfig.count_request_parts(
+                        input_items, instructions if instructions is not None else fallback_instructions, tools
                     ),
                     keeps_instructions=True,
                 )

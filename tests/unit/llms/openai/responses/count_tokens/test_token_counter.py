@@ -1466,3 +1466,46 @@ async def test_native_count_sends_the_persistent_reasoning_setup_responses_gener
     assert {field: counted.get(field) for field in ("input", "tools", "reasoning")} == {
         field: generated.get(field) for field in ("input", "tools", "reasoning")
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sends_full_message", [True, False], ids=["full-message-history", "text-only-history"])
+async def test_count_sends_the_persistent_reasoning_history_chat_generation_sends(
+    monkeypatch: pytest.MonkeyPatch, sends_full_message: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = _persistent_router({})
+    with respx.mock:
+        respx.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=PERSISTENT_TURN_RESPONSE)
+        )
+        answer: Final = await router.acompletion(
+            model="astra", messages=[FIRST_QUESTION], reasoning_effort=PERSISTENT_REASONING
+        )
+    reply: Final = json.loads(answer.choices[0].message.model_dump_json(exclude_none=True))
+    messages: Final = [
+        FIRST_QUESTION,
+        reply if sends_full_message else {"role": "assistant", "content": reply["content"]},
+        {"role": "user", "content": "Again?"},
+    ]
+    with respx.mock:
+        generation: Final = respx.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=PERSISTENT_TURN_RESPONSE)
+        )
+        await router.acompletion(model="astra", messages=messages, reasoning_effort=PERSISTENT_REASONING)
+        route: Final = respx.post(COUNT_URL).mock(return_value=httpx.Response(200, json={"input_tokens": 610}))
+        result: Final = await OpenAITokenCounter().count_tokens(
+            model_to_use="gpt-6.3-astra",
+            messages=messages,
+            contents=None,
+            deployment={"litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "<API_KEY>"}},
+            request_model="openai/gpt-6.3-astra",
+            chat_params={"reasoning_effort": PERSISTENT_REASONING},
+        )
+    generated: Final = json.loads(generation.calls.last.request.content)
+    counted: Final = json.loads(route.calls.last.request.content)
+
+    assert result is not None and (result.total_tokens, result.error) == (610, False)
+    assert {field: counted.get(field) for field in ("input", "instructions", "tools", "reasoning")} == {
+        field: generated.get(field) for field in ("input", "instructions", "tools", "reasoning")
+    }
