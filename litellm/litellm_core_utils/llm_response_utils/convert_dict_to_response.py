@@ -733,6 +733,17 @@ class LiteLLMResponseObjectHandler:
                     "image_tokens": 0,
                     "text_tokens": 0,
                 }
+            elif isinstance(usage["input_tokens_details"], dict):
+                normalized_details: Final = _FIELD_MAP.validate_python(usage["input_tokens_details"])
+                usage["input_tokens_details"] = {
+                    **normalized_details,
+                    "image_tokens": (
+                        0 if normalized_details.get("image_tokens") is None else normalized_details["image_tokens"]
+                    ),
+                    "text_tokens": (
+                        0 if normalized_details.get("text_tokens") is None else normalized_details["text_tokens"]
+                    ),
+                }
 
             # Map Responses API naming to Chat Completions API naming for cost calculator
             if usage.get("prompt_tokens") is None:

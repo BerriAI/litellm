@@ -42,6 +42,80 @@ def test_image_response_null_cached_tokens_match_absent(cached_fields: dict[str,
     assert response.data[0].b64_json == "AA=="
 
 
+@pytest.mark.parametrize(
+    ("raw_details", "expected_image", "expected_text", "expected_cached"),
+    [
+        ({}, 0, 0, 0),
+        ({"image_tokens": None, "text_tokens": None}, 0, 0, 0),
+        ({"text_tokens": 168}, 0, 168, 0),
+        ({"image_tokens": 50, "text_tokens": None}, 50, 0, 0),
+        ({"image_tokens": None, "text_tokens": None, "cached_tokens": 12}, 0, 0, 12),
+    ],
+)
+@pytest.mark.parametrize("mode", ["direct", "handler", "router"])
+def test_image_response_normalizes_empty_and_null_input_tokens_details(
+    raw_details: dict[str, int | None],
+    expected_image: int,
+    expected_text: int,
+    expected_cached: int,
+    mode: str,
+) -> None:
+    payload: Final = {
+        "created": 1700000000,
+        "data": [{"url": "https://example.com/image.png"}],
+        "usage": {
+            "input_tokens": 168,
+            "output_tokens": 439,
+            "total_tokens": 607,
+            "input_tokens_details": dict(raw_details),
+        },
+    }
+    response: Final = (
+        ImageResponse(**payload)
+        if mode == "direct"
+        else LiteLLMResponseObjectHandler.convert_to_image_response(payload)
+        if mode == "handler"
+        else convert_to_model_response_object(
+            response_object=payload,
+            model_response_object=ImageResponse(),
+            response_type="image_generation",
+        )
+    )
+    assert isinstance(response, ImageResponse)
+    assert response.usage is not None
+    assert response.usage.input_tokens_details.model_dump() == {
+        "image_tokens": expected_image,
+        "text_tokens": expected_text,
+        "cached_tokens": expected_cached,
+        "cached_tokens_details": None,
+    }
+    assert response.data[0].url == "https://example.com/image.png"
+    if mode != "direct":
+        prompt_details: Final = getattr(response.usage, "prompt_tokens_details", None)
+        assert isinstance(prompt_details, PromptTokensDetailsWrapper)
+        assert prompt_details.image_tokens == expected_image
+        assert prompt_details.text_tokens == expected_text
+
+
+def test_image_response_rejects_non_int_input_tokens_details() -> None:
+    from pydantic import ValidationError
+
+    payload: Final = {
+        "created": 1700000000,
+        "data": [{"url": "https://example.com/image.png"}],
+        "usage": {
+            "input_tokens": 10,
+            "output_tokens": 20,
+            "total_tokens": 30,
+            "input_tokens_details": {"image_tokens": "bad", "text_tokens": 0},
+        },
+    }
+    with pytest.raises(ValidationError):
+        ImageResponse(**payload)
+    with pytest.raises(ValidationError):
+        LiteLLMResponseObjectHandler.convert_to_image_response(payload)
+
+
 def test_reused_ollama_ids_have_distinct_response_and_spend_ids() -> None:
     from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 
