@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
 import time
 import types
@@ -66,12 +67,15 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import Wind
 from litellm.proxy.hooks.parallel_request_limiter_v3 import RequestRateLimiterStash
 from litellm.proxy.proxy_server import app, aws_error_type_exception_handler, initialize, openai_exception_handler
 from litellm.proxy.spend_tracking import legacy_spend_counters
+from litellm.proxy.ui_static import restructure_ui_html_files
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.rate_limits import RateLimitScope, RateLimitStore
 from litellm.redis.stores.spend_counters import SpendCounterStore
+from litellm.rust_bridge import _rust
 from litellm.rust_bridge._rust import RedisStoreError
 from tests._master_key import MASTER_KEY
+from tests.unit.proxy.conftest import start_as_fips_build
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
 from tests.unit.redis.stores.auth_cache_double import shared_cache
@@ -822,12 +826,6 @@ def test_sso_key_generate_without_sso_keeps_the_cookie_of_a_live_session_key_own
 
 
 def test_restructure_ui_html_files_handles_nested_routes(tmp_path):
-    """
-    Test that _restructure_ui_html_files correctly restructures HTML files.
-    Note: This function is always called now, both in development and non-root Docker environments.
-    """
-    from litellm.proxy import proxy_server
-
     ui_root = tmp_path / "ui"
     ui_root.mkdir()
 
@@ -841,7 +839,7 @@ def test_restructure_ui_html_files_handles_nested_routes(tmp_path):
     write_file(ui_root / "_next" / "ignore.html", "asset")
     write_file(ui_root / "litellm-asset-prefix" / "ignore.html", "asset")
 
-    proxy_server._restructure_ui_html_files(str(ui_root))
+    restructure_ui_html_files(str(ui_root))
 
     assert not (ui_root / "home.html").exists()
     assert (ui_root / "home" / "index.html").read_text() == "home"
@@ -858,8 +856,6 @@ def test_ui_extensionless_route_requires_restructure(tmp_path):
     Note: Restructuring always happens now, both in development and non-root Docker environments.
     """
 
-    from litellm.proxy import proxy_server
-
     ui_root = tmp_path / "ui"
     ui_root.mkdir()
     (ui_root / "index.html").write_text("index")
@@ -872,7 +868,7 @@ def test_ui_extensionless_route_requires_restructure(tmp_path):
     assert client.get("/ui/login.html").status_code == 200
     assert client.get("/ui/login").status_code == 404
 
-    proxy_server._restructure_ui_html_files(str(ui_root))
+    restructure_ui_html_files(str(ui_root))
 
     response = client.get("/ui/login")
     assert response.status_code == 200
@@ -886,7 +882,7 @@ def test_admin_ui_export_serves_nested_extensionless_routes(tmp_path: Path):
     callback_html = out_dir / "mcp" / "oauth" / "callback.html"
     callback_html.parent.mkdir(parents=True)
     callback_html.write_text("<html>MCP OAuth callback</html>")
-    proxy_server_module._restructure_ui_html_files(str(out_dir))
+    restructure_ui_html_files(str(out_dir))
 
     assert out_dir.is_dir(), f"missing UI export at {out_dir}"
 
@@ -998,7 +994,6 @@ def _mock_scheduled_proxy_config() -> MagicMock:
         add_deployment=create_autospec(config.add_deployment),
         reload_search_tools_from_db=create_autospec(config.reload_search_tools_from_db),
         reload_mcp_servers_from_db=create_autospec(config.reload_mcp_servers_from_db),
-        reload_guardrails_and_policies_from_db=create_autospec(config.reload_guardrails_and_policies_from_db),
     )
 
 
@@ -1057,43 +1052,6 @@ async def test_initialize_scheduled_jobs_loads_credentials_only_through_add_depl
         assert mock_proxy_config.add_deployment.call_count == 1
     finally:
         scheduler.shutdown(wait=False)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("store_model_in_db", "loads_and_schedules"), [(False, True), (True, False)])
-async def test_initialize_scheduled_jobs_loads_db_guardrails_and_policies_when_models_are_not_in_db(
-    monkeypatch: pytest.MonkeyPatch, store_model_in_db: bool, loads_and_schedules: bool
-) -> None:
-    """With store_model_in_db off, add_deployment never runs, so guardrails and policies need their own load."""
-    monkeypatch.delenv("DISABLE_PRISMA_SCHEMA_UPDATE", raising=False)
-    monkeypatch.delenv("STORE_MODEL_IN_DB", raising=False)
-    from apscheduler.schedulers.asyncio import AsyncIOScheduler
-
-    from litellm.proxy.proxy_server import ProxyStartupEvent
-    from litellm.proxy.utils import ProxyLogging
-
-    mock_proxy_logging: Final = MagicMock(spec=ProxyLogging)
-    mock_proxy_logging.slack_alerting_instance = MagicMock()
-    mock_proxy_logging.db_spend_update_writer = MagicMock()
-    mock_proxy_config: Final = _mock_scheduled_proxy_config()
-    scheduler: Final = MagicMock(spec=AsyncIOScheduler)
-    with (
-        patch("litellm.proxy.proxy_server.proxy_config", mock_proxy_config),
-        patch("litellm.proxy.proxy_server.store_model_in_db", store_model_in_db),
-        patch("litellm.proxy.proxy_server.AsyncIOScheduler", return_value=scheduler),
-    ):
-        await ProxyStartupEvent.initialize_scheduled_background_jobs(
-            general_settings={},
-            prisma_client=MagicMock(),
-            proxy_budget_rescheduler_min_time=1,
-            proxy_budget_rescheduler_max_time=2,
-            proxy_batch_write_at=5,
-            proxy_logging_obj=mock_proxy_logging,
-        )
-
-    scheduled_job_ids: Final = {job.kwargs.get("id") for job in scheduler.add_job.call_args_list}
-    assert mock_proxy_config.reload_guardrails_and_policies_from_db.await_count == int(loads_and_schedules)
-    assert ("reload_guardrails_and_policies_job" in scheduled_job_ids) is loads_and_schedules
 
 
 @pytest.mark.asyncio
@@ -1945,6 +1903,62 @@ async def test_aaaproxy_startup_master_key(mock_prisma, monkeypatch, tmp_path):
         assert master_key == test_resolved_key
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker_config", [None, "s3"])
+async def test_proxy_startup_loads_models_from_config_bucket(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, worker_config: str | None
+) -> None:
+    shutil.copy(
+        Path(proxy_server_module.__file__).parent / "example_config_yaml" / "custom_guardrail.py",
+        tmp_path / "bucket_only_guardrail.py",
+    )
+    monkeypatch.chdir(tmp_path)
+    s3_client: Final = MagicMock()
+    s3_client.get_object.return_value = {
+        "Body": MagicMock(
+            read=MagicMock(
+                return_value=yaml.safe_dump(
+                    {
+                        "model_list": [
+                            {"model_name": "bucket-only-model", "litellm_params": {"model": "openai/bucket-model"}}
+                        ],
+                        "guardrails": [
+                            {
+                                "guardrail_name": "bucket-only-guardrail",
+                                "litellm_params": {
+                                    "guardrail": "bucket_only_guardrail.myCustomGuardrail",
+                                    "mode": "pre_call",
+                                },
+                            }
+                        ],
+                    }
+                ).encode()
+            )
+        )
+    }
+    monkeypatch.delenv("CONFIG_FILE_PATH", raising=False)
+    if worker_config is None:
+        monkeypatch.delenv("WORKER_CONFIG", raising=False)
+    else:
+        monkeypatch.setenv("WORKER_CONFIG", worker_config)
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "proxy-config")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "prod/config.yaml")
+    monkeypatch.setenv("LITELLM_MASTER_KEY", MASTER_KEY)
+    monkeypatch.setattr(proxy_server_module, "llm_router", None)
+    monkeypatch.setattr(proxy_server_module, "scheduler", None)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test_access_key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test_secret_key")
+    monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+
+    with patch("boto3.client", return_value=s3_client):
+        async with proxy_server_module.proxy_startup_event(FastAPI()):
+            router: Final = proxy_server_module.llm_router
+            assert router is not None
+            assert list(router.registry().names()) == ["bucket-only-model"]
+
+    s3_client.get_object.assert_called_once_with(Bucket="proxy-config", Key="prod/config.yaml")
+
+
 def _boot_with_general_settings(monkeypatch, tmp_path, general_settings):
     import yaml
 
@@ -1999,35 +2013,39 @@ async def test_proxy_startup_refuses_an_unsafe_master_key_even_when_the_database
 
 
 @pytest.mark.asyncio
-async def test_proxy_startup_reads_fips_mode_from_the_config_file(
+async def test_a_fips_build_refuses_to_start_where_openssl_does_not_enforce_fips_whatever_the_config_says(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     from litellm.proxy.common_utils.fips import FipsModeError
     from litellm.proxy.proxy_server import proxy_startup_event
 
-    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key", "fips_mode": True})
+    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key", "fips_mode": False})
+    monkeypatch.setenv("LITELLM_FIPS_MODE", "false")
+    monkeypatch.setattr(_rust, "fips_build", lambda: True)
     monkeypatch.setattr("litellm.proxy.common_utils.fips.openssl_enforces_fips", lambda: False)
 
-    with pytest.raises(FipsModeError, match=r"general_settings\.fips_mode is on but OpenSSL does not enforce FIPS"):
+    with pytest.raises(FipsModeError, match=r"^This FIPS build of LiteLLM needs an OpenSSL that enforces FIPS\."):
         async with proxy_startup_event(FastAPI()):
             pass
 
 
 @pytest.mark.asyncio
-async def test_proxy_startup_refuses_a_fips_mode_reference_to_an_unset_variable(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("fips_mode", [True, "os.environ/FIPS_MODE_NOT_SET"], ids=["true", "unset-reference"])
+async def test_a_standard_build_starts_in_standard_mode_with_fips_mode_left_in_the_config_and_environment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fips_mode: object
 ) -> None:
-    from litellm.proxy.common_utils.fips import FipsModeError
+    from litellm.proxy.common_utils.fips import fips_mode_active
     from litellm.proxy.proxy_server import proxy_startup_event
 
-    _boot_with_general_settings(
-        monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key", "fips_mode": "os.environ/FIPS_MODE_NOT_SET"}
-    )
+    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key", "fips_mode": fips_mode})
     monkeypatch.delenv("FIPS_MODE_NOT_SET", raising=False)
+    monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
+    monkeypatch.setenv("LITELLM_FIPS_MODE", "true")
+    monkeypatch.setattr(_rust, "fips_build", lambda: False)
 
-    with pytest.raises(FipsModeError, match=r"general_settings\.fips_mode has no value"):
-        async with proxy_startup_event(FastAPI()):
-            pass
+    async with proxy_startup_event(FastAPI()):
+        started_in_fips_mode: Final = fips_mode_active()
+    assert started_in_fips_mode is False
 
 
 _HEX_KEY: Final = "sk-" + bytes(range(32)).hex()
@@ -2036,9 +2054,10 @@ _HEX_KEY: Final = "sk-" + bytes(range(32)).hex()
 def _boot_in_fips_mode(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, master_key: str, environment: Mapping[str, str]
 ) -> None:
-    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": master_key, "fips_mode": True})
+    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": master_key})
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
+    monkeypatch.setattr(_rust, "fips_build", lambda: True)
     monkeypatch.setattr("litellm.proxy.common_utils.fips.openssl_enforces_fips", lambda: True)
     monkeypatch.setattr("litellm.proxy.common_utils.fips.cryptography_enforces_fips", lambda: True)
 
@@ -2047,9 +2066,9 @@ def _boot_in_fips_mode(
 @pytest.mark.parametrize(
     "master_key, environment, refusal",
     [
-        (_HEX_KEY, {"LITELLM_SALT_KEY": "thirteen-byte"}, r"but LITELLM_SALT_KEY is too short"),
-        ("sk-a-safe-master-key", {}, r"but LITELLM_SALT_KEY is not set"),
-        (_HEX_KEY, {}, r"but LITELLM_SALT_KEY is not set"),
+        (_HEX_KEY, {"LITELLM_SALT_KEY": "thirteen-byte"}, r"^LITELLM_SALT_KEY is too short for this FIPS build"),
+        ("sk-a-safe-master-key", {}, r"^This FIPS build of LiteLLM needs LITELLM_SALT_KEY\."),
+        (_HEX_KEY, {}, r"^This FIPS build of LiteLLM needs LITELLM_SALT_KEY\."),
     ],
     ids=["13-byte-salt-key-and-hex-master-key", "20-byte-master-key-and-no-salt-key", "hex-master-key-and-no-salt-key"],
 )
@@ -2079,7 +2098,7 @@ async def test_proxy_startup_refuses_fips_mode_without_a_salt_key_of_at_least_11
 async def test_proxy_startup_starts_fips_mode_with_a_salt_key_of_at_least_112_bits(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, master_key: str, environment: Mapping[str, str]
 ) -> None:
-    from litellm.proxy.common_utils.fips import enforce_fips_mode, fips_mode_active
+    from litellm.proxy.common_utils.fips import fips_mode_active
     from litellm.proxy.proxy_server import proxy_startup_event
 
     _boot_in_fips_mode(monkeypatch, tmp_path, master_key, environment)
@@ -2088,7 +2107,7 @@ async def test_proxy_startup_starts_fips_mode_with_a_salt_key_of_at_least_112_bi
         async with proxy_startup_event(FastAPI()):
             started_in_fips_mode: Final = fips_mode_active()
     finally:
-        enforce_fips_mode({})
+        start_as_fips_build(monkeypatch, False)
     assert started_in_fips_mode is True
 
 
@@ -6549,8 +6568,8 @@ async def test_model_info_v1_oci_secrets_not_leaked():
 
 def test_model_info_v1_list_skips_fastapi_jsonable_encoder(monkeypatch):
     """
-    /model/info serializes its multi-megabyte listing itself with orjson. FastAPI must not
-    re-walk the payload through `jsonable_encoder`, while values orjson cannot encode natively
+    /model/info serializes its multi-megabyte listing itself with meteorjson. FastAPI must not
+    re-walk the payload through `jsonable_encoder`, while values meteorjson cannot encode natively
     still come out as JSON.
     """
     created_at = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -10884,8 +10903,8 @@ class TestLazyFeatureMiddleware:
         [
             # SERVER_ROOT_PATH set: incoming path includes prefix → strip and match.
             ("/api/v1", "/api/v1/dummy/x", True, "root_path strip + match"),
-            # Trailing-slash env var must be normalized.
-            ("/api/v1/", "/api/v1/dummy/x", True, "trailing-slash env normalization"),
+            # Starlette takes a trailing-slash root_path off only as written, so neither does the middleware.
+            ("/api/v1/", "/api/v1/dummy/x", False, "trailing-slash root_path is not normalized"),
             # Reverse proxy already stripped the prefix → original path still matches.
             ("/api/v1", "/dummy/x", True, "pre-stripped path still loads"),
             # No SERVER_ROOT_PATH set → unchanged behavior.
@@ -13870,6 +13889,7 @@ def _patched_coordination_redis_module_state(
         ),
         patch.object(proxy_server_module, "user_api_key_cache", UserApiKeyCache()),
         patch.object(proxy_server_module, "cli_sso_session_cache", DualCache()),
+        patch.object(proxy_server_module, "saml_sso_cache", DualCache()),
         patch.object(proxy_server_module, "llm_router", None),
         patch.object(proxy_server_module, "litellm_config_cache", config_cache),
         patch.object(proxy_server_module, "RedisCache", redis_cache_class),
@@ -14000,6 +14020,42 @@ def _run_init_coordination_redis(config, env=None):
         )
 
 
+@pytest.mark.parametrize(
+    ("environment", "expected"),
+    [
+        pytest.param(
+            {"REDIS_HOST": "environment-host", "REDIS_PASSWORD": "read-at-startup", "REDIS_PASSWORD_REFRESH": "true"},
+            {"host": "environment-host", "password": "os.environ/REDIS_PASSWORD"},
+            id="password, refresh on",
+        ),
+        pytest.param(
+            {"REDIS_HOST": "environment-host", "REDIS_PASSWORD": "read-at-startup", "REDIS_PASSWORD_REFRESH": "false"},
+            {"host": "environment-host", "password": "read-at-startup"},
+            id="password, refresh off",
+        ),
+        pytest.param(
+            {"REDIS_URL": "redis://environment-host:6379/0", "REDIS_PASSWORD_REFRESH": "true"},
+            {"url": "os.environ/REDIS_URL"},
+            id="url, refresh on",
+        ),
+    ],
+)
+def test_environment_built_coordination_redis_leaves_a_refreshed_password_to_the_client(
+    environment: dict[str, str], expected: dict[str, str]
+) -> None:
+    """With REDIS_PASSWORD_REFRESH on, the Redis client re-reads REDIS_PASSWORD, or REDIS_URL when the url holds the
+    password, by name. Handing it the value read here would make that password a fixed one."""
+    with (
+        patch.dict(os.environ, environment),
+        _patched_coordination_redis_module_state(
+            spend_cache=DualCache(), config_cache=types.SimpleNamespace(redis_cache=None)
+        ),
+    ):
+        usage_cache: Final = proxy_server_module._build_redis_usage_cache_from_environment()
+
+    assert {key: usage_cache.init_kwargs.get(key) for key in expected} == expected
+
+
 def test_init_coordination_redis_explicit_block_builds_standalone_client():
     """general_settings.coordination_redis must build the coordination Redis
     even when no response cache is configured at all, and attach it to the
@@ -14024,6 +14080,363 @@ def test_init_coordination_redis_resolves_os_environ_references():
     )
 
     assert usage_cache.init_kwargs["host"] == "resolved-host"
+
+
+def test_init_coordination_redis_keeps_a_refreshed_password_as_a_reference() -> None:
+    """With password_refresh on, the Redis client re-reads the password by name, so the block must hand it the
+    reference and the setting instead of the value read at startup."""
+    usage_cache, _, _ = _run_init_coordination_redis(
+        config={
+            "general_settings": {
+                "coordination_redis": {
+                    "host": "os.environ/COORD_REDIS_HOST",
+                    "password": "os.environ/COORD_REDIS_PASSWORD",
+                    "password_refresh": True,
+                }
+            }
+        },
+        env={"COORD_REDIS_HOST": "resolved-host", "COORD_REDIS_PASSWORD": "read-at-startup"},
+    )
+
+    assert usage_cache.init_kwargs == {
+        "host": "resolved-host",
+        "password": "os.environ/COORD_REDIS_PASSWORD",
+        "password_refresh": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("cache_type", "expected_password"),
+    [
+        ("redis", "os.environ/CACHE_REDIS_PASSWORD"),
+        (None, "os.environ/CACHE_REDIS_PASSWORD"),
+        ("redis-semantic", "read-at-startup"),
+    ],
+)
+def test_cache_params_keep_a_refreshed_password_as_a_reference_only_for_the_redis_cache(
+    monkeypatch: pytest.MonkeyPatch, cache_type: str, expected_password: str
+) -> None:
+    """Only the Redis cache re-reads its password by name. The semantic cache is handed the value, so its
+    password must still be resolved at startup."""
+    monkeypatch.setenv("CACHE_REDIS_PASSWORD", "read-at-startup")
+    monkeypatch.setenv("CACHE_REDIS_HOST", "resolved-host")
+    cache_params: Final = {
+        **({} if cache_type is None else {"type": cache_type}),
+        "host": "os.environ/CACHE_REDIS_HOST",
+        "password": "os.environ/CACHE_REDIS_PASSWORD",
+        "password_refresh": True,
+    }
+
+    resolved: Final = proxy_server_module._resolved_cache_params(cache_params)
+
+    assert (resolved["host"], resolved["password"]) == ("resolved-host", expected_password)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("litellm_settings", "expected_password"),
+    [
+        pytest.param({"cache": True}, "environment-password", id="no cache_params"),
+        pytest.param({"cache": True, "cache_params": {"password_refresh": True}}, None, id="password_refresh on"),
+        pytest.param(
+            {"cache": True, "cache_params": {"password_refresh": False}},
+            "environment-password",
+            id="password_refresh off",
+        ),
+    ],
+)
+async def test_cache_on_with_only_password_refresh_set_still_builds_the_redis_cache_from_the_environment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    litellm_settings: dict[str, object],
+    expected_password: str | None,
+) -> None:
+    """`cache: true` with no Redis settings of its own builds a Redis cache from REDIS_*. Setting only
+    password_refresh must not turn that into an in-memory cache."""
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    clear_password_providers: Final = litellm._redis._refreshing_password_provider.cache_clear
+    clear_password_providers()
+    request.addfinalizer(clear_password_providers)
+    monkeypatch.setenv("REDIS_HOST", "redis-host")
+    monkeypatch.setenv("REDIS_PORT", "6379")
+    monkeypatch.setenv("REDIS_PASSWORD", "environment-password")
+    monkeypatch.delenv("REDIS_PASSWORD_REFRESH", raising=False)
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(yaml.dump({"model_list": [], "litellm_settings": litellm_settings}))
+
+    class StartupRedis(redis.Redis):
+        def info(self, section: str | None = None) -> dict[str, str]:
+            return {"redis_version": "7.0.0"}
+
+        def ping(self) -> bool:
+            return True
+
+    class AsyncStartupRedis(redis.asyncio.Redis):
+        async def ping(self) -> bool:
+            return True
+
+    monkeypatch.setattr(redis, "Redis", StartupRedis)
+    monkeypatch.setattr(redis.asyncio, "Redis", AsyncStartupRedis)
+    monkeypatch.setattr(proxy_server_module, "redis_usage_cache", None)
+
+    await ProxyConfig().load_config(router=None, config_file_path=str(config_file), attach_coordination_redis=False)
+
+    response_cache: Final = litellm.cache
+    assert response_cache is not None
+    backend: Final = response_cache.cache
+    assert isinstance(backend, RedisCache)
+    pool: Final = backend.async_redis_conn_pool
+    assert pool is not None
+    connection: Final = pool.connection_kwargs
+    assert (connection["host"], connection["port"], connection.get("password")) == (
+        "redis-host",
+        6379,
+        expected_password,
+    )
+    assert (connection.get("credential_provider") is not None) is (expected_password is None)
+
+
+def test_config_load_hands_its_redis_clients_the_url_it_resolved_without_reading_it_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Redis client re-reads a kept url only through password refresh. A client built or rebuilt later must
+    connect to the url config load resolved, even when a later read of it finds nothing."""
+    litellm._redis._refreshing_password_provider.cache_clear()
+    url: Final = "redis://cache-user:" + "-".join(("loaded", "value")) + "@redis-host:6379/0"
+    monkeypatch.setenv("CACHE_REDIS_URL", url)
+    monkeypatch.setenv("MODEL_KEY", "resolved-key")
+    monkeypatch.delenv("REDIS_PASSWORD_REFRESH", raising=False)
+    raw: Final = _redis_blocks_config({"url": "os.environ/CACHE_REDIS_URL", "password_refresh": True}, {})
+    config: Final = proxy_server_module.keeping_refreshed_redis_passwords(
+        resolved=proxy_server_module.ProxyConfig()._check_for_os_environ_vars(config=raw), raw=raw
+    )
+    monkeypatch.delenv("CACHE_REDIS_URL")
+
+    redis_kwargs: Final = litellm._redis.merge_redis_kwargs(config["litellm_settings"]["cache_params"])
+    litellm._redis._refreshing_password_provider.cache_clear()
+
+    assert redis_kwargs["url"] == "redis://redis-host:6379/0"
+
+
+def test_environment_built_coordination_redis_keeps_the_url_it_read_when_password_refresh_is_on() -> None:
+    litellm._redis._refreshing_password_provider.cache_clear()
+    url: Final = "redis://cache-user:" + "-".join(("environment", "value")) + "@redis-host:6379/0"
+    with (
+        patch.dict(os.environ, {"REDIS_URL": url, "REDIS_PASSWORD_REFRESH": "true"}),
+        _patched_coordination_redis_module_state(
+            spend_cache=DualCache(), config_cache=types.SimpleNamespace(redis_cache=None)
+        ),
+    ):
+        usage_cache: Final = proxy_server_module._build_redis_usage_cache_from_environment()
+    with patch.dict(os.environ, {"REDIS_PASSWORD_REFRESH": "true"}):
+        redis_kwargs: Final = litellm._redis.merge_redis_kwargs(usage_cache.init_kwargs)
+    litellm._redis._refreshing_password_provider.cache_clear()
+
+    assert redis_kwargs["url"] == "redis://redis-host:6379/0"
+
+
+def _redis_blocks_config(cache_params: dict[str, object], coordination_redis: dict[str, object]) -> dict[str, object]:
+    return {
+        "model_list": [{"model_name": "m", "litellm_params": {"model": "openai/m", "api_key": "os.environ/MODEL_KEY"}}],
+        "litellm_settings": {"cache": True, "cache_params": cache_params},
+        "general_settings": {"master_key": "os.environ/MODEL_KEY", "coordination_redis": coordination_redis},
+    }
+
+
+@pytest.mark.parametrize(
+    ("cache_params", "coordination_redis", "expected"),
+    [
+        pytest.param(
+            {"password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": True},
+            {"password": "os.environ/CACHE_REDIS_PASSWORD"},
+            ("os.environ/CACHE_REDIS_PASSWORD", "read-at-startup"),
+            id="cache_params only",
+        ),
+        pytest.param(
+            {"password": "os.environ/CACHE_REDIS_PASSWORD"},
+            {"password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": "true"},
+            ("read-at-startup", "os.environ/CACHE_REDIS_PASSWORD"),
+            id="coordination_redis only",
+        ),
+        pytest.param(
+            {"type": "redis-semantic", "password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": True},
+            {"password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": False},
+            ("read-at-startup", "read-at-startup"),
+            id="semantic cache and refresh off",
+        ),
+        pytest.param(
+            {"type": "os.environ/CACHE_TYPE", "password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": True},
+            {"password": "os.environ/CACHE_REDIS_PASSWORD"},
+            ("os.environ/CACHE_REDIS_PASSWORD", "read-at-startup"),
+            id="cache type given as a reference",
+        ),
+        pytest.param(
+            {"password": "written-password", "password_refresh": True},
+            {"password": "written-password", "password_refresh": True},
+            ("written-password", "written-password"),
+            id="password written in the config",
+        ),
+    ],
+)
+def test_config_load_keeps_only_a_refreshed_redis_password_as_its_reference(
+    monkeypatch: pytest.MonkeyPatch,
+    cache_params: dict[str, object],
+    coordination_redis: dict[str, object],
+    expected: tuple[str, str],
+) -> None:
+    """Config load resolves every `os.environ/` value. A Redis block with password refresh on must come out with
+    its password still a reference, or the Redis client has no name to re-read after a rotation."""
+    monkeypatch.setenv("CACHE_REDIS_PASSWORD", "read-at-startup")
+    monkeypatch.setenv("CACHE_TYPE", "redis")
+    monkeypatch.setenv("MODEL_KEY", "resolved-key")
+    monkeypatch.delenv("REDIS_PASSWORD_REFRESH", raising=False)
+    raw: Final = _redis_blocks_config(cache_params, coordination_redis)
+
+    config: Final = proxy_server_module.keeping_refreshed_redis_passwords(
+        resolved=proxy_server_module.ProxyConfig()._check_for_os_environ_vars(config=raw), raw=raw
+    )
+
+    assert (
+        config["litellm_settings"]["cache_params"]["password"],
+        config["general_settings"]["coordination_redis"]["password"],
+    ) == expected
+    assert config["model_list"][0]["litellm_params"]["api_key"] == "resolved-key"
+    assert config["general_settings"]["master_key"] == "resolved-key"
+
+
+@pytest.mark.parametrize(
+    ("block_setting", "expected"),
+    [
+        pytest.param({}, "os.environ/CACHE_REDIS_PASSWORD", id="the config switch turns the refresh on"),
+        pytest.param({"password_refresh": False}, "read-at-startup", id="the block setting still wins"),
+    ],
+)
+def test_config_load_honors_a_refresh_switch_set_in_the_config_environment_variables(
+    block_setting: dict[str, object], expected: str
+) -> None:
+    """`environment_variables` reaches the process environment only after config load has resolved the Redis
+    passwords, so the switch has to be read from the config itself at that point."""
+    block: Final = {"password": "os.environ/CACHE_REDIS_PASSWORD", **block_setting}
+    raw: Final = {**_redis_blocks_config(block, block), "environment_variables": {"REDIS_PASSWORD_REFRESH": "true"}}
+    resolved_block: Final = {**block, "password": "read-at-startup"}
+    resolved: Final = {
+        **_redis_blocks_config(resolved_block, resolved_block),
+        "environment_variables": raw["environment_variables"],
+    }
+
+    config: Final = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
+
+    assert (
+        config["litellm_settings"]["cache_params"]["password"],
+        config["general_settings"]["coordination_redis"]["password"],
+    ) == (expected, expected)
+
+
+@pytest.mark.parametrize(
+    ("router_settings", "environment_variables", "expected"),
+    [
+        pytest.param(
+            {"cache_kwargs": {"password_refresh": True}}, {}, "os.environ/ROUTER_REDIS_PASSWORD", id="cache_kwargs"
+        ),
+        pytest.param({}, {"REDIS_PASSWORD_REFRESH": "true"}, "os.environ/ROUTER_REDIS_PASSWORD", id="config switch"),
+        pytest.param({}, {}, "read-at-startup", id="refresh off"),
+    ],
+)
+def test_config_load_keeps_a_refreshed_router_redis_password_as_its_reference(
+    router_settings: dict[str, object], environment_variables: dict[str, str], expected: str
+) -> None:
+    raw_router: Final = {
+        "redis_host": "router-redis",
+        "redis_port": 6379,
+        "redis_password": "os.environ/ROUTER_REDIS_PASSWORD",
+    }
+    raw: Final = {"router_settings": {**raw_router, **router_settings}, "environment_variables": environment_variables}
+    resolved: Final = {**raw, "router_settings": {**raw["router_settings"], "redis_password": "read-at-startup"}}
+
+    config: Final = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
+
+    assert config["router_settings"]["redis_password"] == expected
+    assert config["router_settings"]["redis_host"] == "router-redis"
+
+
+@pytest.mark.parametrize("key", ["password", "url"])
+def test_config_load_keeps_a_refreshed_reference_inside_router_cache_kwargs(key: str) -> None:
+    """The router lets `cache_kwargs` override its `redis_*` settings, so a reference there is the one the Redis
+    client connects with."""
+    raw_cache_kwargs: Final = {"password_refresh": True, key: "os.environ/ROUTER_CACHE_SECRET"}
+    raw: Final = {"router_settings": {"redis_host": "router-redis", "cache_kwargs": raw_cache_kwargs}}
+    resolved: Final = {
+        "router_settings": {"redis_host": "router-redis", "cache_kwargs": {**raw_cache_kwargs, key: "read-at-startup"}}
+    }
+
+    config: Final = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
+
+    assert config["router_settings"] == raw["router_settings"]
+
+
+@pytest.mark.parametrize(
+    "password",
+    [
+        pytest.param({}, id="no password setting"),
+        pytest.param({"password": "os.environ/OTHER"}, id="password setting too"),
+    ],
+)
+def test_config_load_keeps_a_refreshed_redis_url_as_its_reference_when_it_holds_the_password(
+    password: dict[str, str],
+) -> None:
+    block: Final = {"type": "redis", "url": "os.environ/CACHE_REDIS_URL", "password_refresh": True, **password}
+    raw: Final = _redis_blocks_config(block, {"url": "os.environ/CACHE_REDIS_URL", "password": "os.environ/OTHER"})
+    resolved: Final = _redis_blocks_config(
+        {**block, **{key: "resolved" for key in password}, "url": "resolved-url"},
+        {"url": "resolved-url", "password": "resolved"},
+    )
+
+    config: Final = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
+
+    assert config["litellm_settings"]["cache_params"] == {**block, **{key: "resolved" for key in password}} | {
+        key: block[key] for key in ("url", *password)
+    }
+    assert config["general_settings"]["coordination_redis"] == {"url": "resolved-url", "password": "resolved"}
+
+
+def test_config_load_says_once_that_a_semantic_cache_password_is_not_refreshed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    proxy_server_module._warn_password_refresh_unsupported.cache_clear()
+    block: Final = {"type": "redis-semantic", "password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": True}
+    raw: Final = _redis_blocks_config(block, {})
+
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
+        for _ in range(2):
+            proxy_server_module.keeping_refreshed_redis_passwords(resolved=raw, raw=raw)
+
+    assert [record.getMessage() for record in caplog.records if "password_refresh only" in record.getMessage()] == [
+        "password_refresh only refreshes the redis cache type, so the redis-semantic cache keeps the password it "
+        "read at startup"
+    ]
+
+
+def test_config_load_leaves_a_config_with_non_string_keys_as_it_resolved() -> None:
+    """YAML reads a bare `on` or `1` key as a bool or an int. Such a config has no Redis block to refresh by
+    name, and it must load the way it did before the refresh existed."""
+    resolved: Final = {"litellm_settings": {True: "kept", "cache_params": {"password": "read-at-startup"}}, 1: "kept"}
+    raw: Final = {
+        "litellm_settings": {
+            True: "kept",
+            "cache_params": {"password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": True},
+        },
+        1: "kept",
+    }
+
+    assert proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw={}) == resolved
+    assert (
+        proxy_server_module._section_keeping_refreshed_password(
+            "litellm_settings", resolved["litellm_settings"], raw["litellm_settings"], None
+        )
+        is resolved["litellm_settings"]
+    )
 
 
 def test_init_coordination_redis_startup_nodes_builds_cluster_client():
@@ -14241,6 +14654,39 @@ async def test_startup_applies_coordination_redis_saved_in_database():
     assert result.init_kwargs["host"] == "db-host"
     assert fresh_spend_cache.redis_cache is result
     assert fresh_config_cache.redis_cache is result
+
+
+@pytest.mark.asyncio
+async def test_startup_attaches_the_saved_coordination_redis_over_the_file_block():
+    """A consumer keeps the first Redis it is given, so startup resolves the file
+    block without attaching it and the block saved in the database is the one the
+    spend counter and config caches end up on."""
+    fresh_spend_cache = DualCache()
+    fresh_config_cache = types.SimpleNamespace(redis_cache=None)
+
+    with (
+        _patched_coordination_redis_module_state(spend_cache=fresh_spend_cache, config_cache=fresh_config_cache),
+        patch.object(
+            proxy_server_module,
+            "get_persisted_coordination_redis_settings",
+            AsyncMock(return_value={"host": "db-host", "port": 6381}),
+        ),
+    ):
+        from_file = proxy_server_module.ProxyConfig()._init_coordination_redis(
+            config={"general_settings": {"coordination_redis": {"host": "file-host", "port": 6380}}},
+            attach=False,
+        )
+        attached_before_saved_block = fresh_spend_cache.redis_cache
+        saved = await proxy_server_module.ProxyStartupEvent._init_coordination_redis_from_db(
+            litellm_settings={},
+            llm_router=None,
+        )
+
+    assert from_file.init_kwargs["host"] == "file-host"
+    assert attached_before_saved_block is None
+    assert saved.init_kwargs["host"] == "db-host"
+    assert fresh_spend_cache.redis_cache is saved
+    assert fresh_config_cache.redis_cache is saved
 
 
 @pytest.mark.asyncio
@@ -16928,6 +17374,7 @@ async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_setting_is
         call(api_provider="bedrock", capture_rate=None),
         call(api_provider="azure", capture_rate=None),
         call(api_provider="vertex_ai", capture_rate=None),
+        call(api_provider="anthropic", capture_rate=None),
     ]
 
 

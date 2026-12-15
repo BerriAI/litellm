@@ -48,6 +48,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
 from litellm.litellm_core_utils.routing_common_utils import carries_fallback_failure
 from litellm.models.budget import BudgetLimitList, BudgetLimits, BudgetRolloverCap
 from litellm.proxy.auth.access_group_rules import AccessGroupRule, _validate_rules
+from litellm.proxy.common_utils.budget_alerts import OrganizationBudgetMetadata
 from litellm.proxy.mcp_server.stdio_gate import MCP_STDIO_DISABLED_MESSAGE, is_mcp_stdio_enabled
 from litellm.types.agents import (
     AgentCaller as AgentCaller,  # noqa: PLC0414  # public re-export
@@ -483,6 +484,7 @@ class LiteLLMRoutes(enum.Enum):
         "/skill-hub/skills",
         "/skill-hub/skills/upload",
         "/skill-hub/skills/import",
+        "/skill-hub/skills/scan",
         "/skill-hub/skills/{name}",
         "/skill-hub/skills/{name}/archive",
         "/skill-hub/skills/{name}/content",
@@ -495,6 +497,7 @@ class LiteLLMRoutes(enum.Enum):
         "/skill-hub/skills/{name}/publish",
         "/skill-hub/skills/{name}/unpublish",
         "/skill-hub/skills/{name}/upload",
+        "/skill-hub/skills/{name}/refresh",
         "/skill-hub/submissions",
         "/skill-hub/submissions/{submission_id}",
         "/skill-hub/submissions/{submission_id}/archive",
@@ -840,6 +843,8 @@ class LiteLLMRoutes(enum.Enum):
             "/public/agent_hub",
             "/public/mcp_hub",
             "/public/skill_hub",
+            "/public/artifact",
+            "/public/artifact/upload",
             "/public/litellm_model_cost_map",
             "/moyai/connect/exchange",
         )
@@ -943,6 +948,10 @@ class LiteLLMRoutes(enum.Enum):
         "/management/v1/customer_teams/daily/activity",
         "/management/v1/customer_members/daily/activity",
         *own_spend_log_routes,
+        # Every handler scopes artifacts to the caller: listing and opening return only what they may view, and
+        # sharing or deleting needs the owner or a proxy admin.
+        "/artifact/list",
+        "/artifact/{artifact_id}",
         "/lens",
         "/lens/{path:path}",
         "/telemetry/ui_events",
@@ -1165,6 +1174,10 @@ class LiteLLMPromptInjectionParams(LiteLLMPydanticObjectBase):
     reject_as_response: bool | None = Field(
         default=False,
         description="Return rejected request error message as a string to the user. Default behaviour is to raise an exception.",
+    )
+    fail_closed: bool = Field(
+        default=False,
+        description="Raise an HTTP 500 error if an unexpected error occurs during prompt injection detection instead of allowing the request through.",
     )
 
     @model_validator(mode="before")
@@ -2355,7 +2368,7 @@ class NewOrganizationRequest(LiteLLM_BudgetTable):
     organization_alias: str
     models: list = []
     budget_id: str | None = None
-    metadata: dict | None = None
+    metadata: OrganizationBudgetMetadata | None = None
     model_rpm_limit: dict[str, int] | None = None
     model_tpm_limit: dict[str, int] | None = None
 
@@ -2658,6 +2671,22 @@ DEFAULT_RESPONSES_WEBSOCKET_SESSION_LIMIT_SECONDS: Final[float] = 3600.0
 RequiredCustomerHeaders: TypeAlias = tuple[Annotated[str, Field(pattern=r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")], ...]
 REQUIRED_CUSTOMER_HEADERS_SETTING: Final = "required_customer_headers"
 REQUIRED_CUSTOMER_HEADERS_ADAPTER: Final = TypeAdapter[RequiredCustomerHeaders](RequiredCustomerHeaders)
+CLAUDE_CODE_GATEWAY_SETTING: Final = "claude_code_gateway"
+CLI_SSO_DEFAULT_TEAM_ID: Final = "default_team_id"
+CLI_SSO_AUTO_ENROLL: Final = "auto_enroll"
+
+
+class ClaudeCodeGatewaySettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    default_team_id: Annotated[str, Field(pattern=r"\S")] | None = None
+    auto_enroll: bool = False
+
+    @model_validator(mode="after")
+    def _require_team_for_auto_enrollment(self) -> Self:
+        if self.auto_enroll and self.default_team_id is None:
+            raise ValueError("auto_enroll requires default_team_id")
+        return self
 
 
 class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
@@ -2685,9 +2714,9 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     def validate_access_group_rules(cls, value: object) -> tuple[AccessGroupRule, ...] | None:
         return _validate_rules(value) if value is not None else None
 
-    use_spend_logs_ledger: bool = Field(
-        True,
-        description="Apply request accounting from stored SpendLogs deliveries. Set to false to roll back to the previous in-memory and Redis spend queues.",
+    use_spend_logs_ledger: bool | None = Field(
+        None,
+        description="Apply request accounting from stored SpendLogs deliveries for every request. Unset or false, only the Rust gateway and customer usage requests do, and every other request uses the in-memory and Redis spend queues.",
     )
     disable_spend_logs: bool = Field(
         False,
@@ -3164,7 +3193,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     spend_capture_rate_check: SpendCaptureRateCheckSettings | None = Field(
         None,
         description=(
-            "Daily check of the spend LiteLLM captured against the provider's own bill (OpenAI via OPENAI_ADMIN_KEY). "
+            "Daily check of the spend LiteLLM captured against the provider's own bill (OpenAI via OPENAI_ADMIN_KEY, Anthropic via ANTHROPIC_ADMIN_KEY). "
             "Publishes litellm_spend_capture_rate per provider and alerts when the ratio over the lookback window "
             "falls under the threshold (default 0.9). Off unless set."
         ),
@@ -3573,7 +3602,7 @@ class LiteLLM_OrganizationTableUpdate(LiteLLM_BudgetTable):
     organization_alias: str | None = None
     budget_id: str | None = None
     spend: float | None = None
-    metadata: dict | None = None
+    metadata: OrganizationBudgetMetadata | None = None
     models: list[str] | None = None
     updated_by: str | None = None
     object_permission: LiteLLM_ObjectPermissionBase | None = None
@@ -3606,7 +3635,7 @@ class OrganizationUpdateRequestV2(LiteLLMPydanticObjectBase):
 
     organization_alias: str | None = None
     models: list[str] | None = None
-    metadata: dict | None = None
+    metadata: OrganizationBudgetMetadata | None = None
     tpm_limit: int | None = None
     rpm_limit: int | None = None
     max_budget: float | None = None
@@ -3863,6 +3892,7 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     parallel_tool_calls: JsonValue = None
     response_format: JsonValue = None
     web_search_options: JsonValue = None
+    instructions: JsonValue = None
     system_instruction: JsonValue = Field(
         default=None,
         validation_alias=AliasChoices("systemInstruction", "system_instruction"),
@@ -4442,6 +4472,11 @@ class ProxyErrorTypes(str, enum.Enum):
     Organization does not have access to the vector store
     """
 
+    project_vector_store_access_denied = "project_vector_store_access_denied"
+    """
+    Project does not have access to the vector store
+    """
+
     user_vector_store_access_denied = "user_vector_store_access_denied"
     """
     User does not have access to the vector store
@@ -4496,7 +4531,7 @@ class ProxyErrorTypes(str, enum.Enum):
 
     @classmethod
     def get_vector_store_access_error_type_for_object(
-        cls, object_type: Literal["key", "team", "org", "user"]
+        cls, object_type: Literal["key", "team", "org", "project", "user"]
     ) -> "ProxyErrorTypes":
         """
         Get the vector store access error type for object_type
@@ -4507,6 +4542,8 @@ class ProxyErrorTypes(str, enum.Enum):
             return cls.team_vector_store_access_denied
         elif object_type == "org":
             return cls.org_vector_store_access_denied
+        elif object_type == "project":
+            return cls.project_vector_store_access_denied
         elif object_type == "user":
             return cls.user_vector_store_access_denied
 
@@ -4974,7 +5011,7 @@ class UserManagementEndpointParamDocStringEnums(str, enum.Enum):
     permissions_doc_str = (
         """Optional[dict] - [Not Implemented Yet] User-specific permissions, eg. turning off pii masking."""
     )
-    metadata_doc_str = """Optional[dict] - Metadata for user, store information for user. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }"""
+    metadata_doc_str = """Optional[dict] - Metadata for user, store information for user. Example metadata = {"team": "core-infra", "app": "app2", "email": "bob@example.com" }"""
     max_parallel_requests_doc_str = """Optional[int] - Rate limit a user based on the number of parallel requests. Raises 429 error, if user's parallel requests > x."""
     model_max_budget_doc_str = """Optional[dict] - Model-specific max budget for user. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-budgets-to-keys)"""
     model_rpm_limit_doc_str = """Optional[float] - Model-specific rpm limit for user. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-limits-to-keys)"""

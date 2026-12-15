@@ -7,9 +7,12 @@ to reuse all authentication and Azure Storage operations.
 """
 
 import time
+from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 from urllib.parse import quote, urlparse
+
+import httpx
 
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
@@ -38,6 +41,17 @@ def _safe_extension(original_filename: str) -> str:
     component, so routing through safe_filename() first closes that off.
     """
     return Path(_safe_basename(original_filename)).suffix.lstrip(".")
+
+
+def _path_inside_container(storage_url: str) -> str:
+    """The file path from a blob URL of the form https://{account}.blob.{endpoint_suffix}/{container}/{path}."""
+    parsed_url: Final = urlparse(storage_url)
+    if ".blob." not in (parsed_url.hostname or ""):
+        raise ValueError(f"Invalid Azure Blob Storage URL: {storage_url}")
+    _, _, file_path = parsed_url.path.lstrip("/").partition("/")
+    if not file_path:
+        raise ValueError(f"Invalid Azure Blob Storage URL format: {storage_url}")
+    return file_path
 
 
 class AzureBlobStorageBackend(BaseFileStorageBackend, AzureBlobStorageLogger):
@@ -252,16 +266,7 @@ class AzureBlobStorageBackend(BaseFileStorageBackend, AzureBlobStorageLogger):
             bytes: File content
         """
         try:
-            # Parse blob URL to extract path
-            # URL format: https://{account}.blob.{endpoint_suffix}/{container}/{path}
-            parsed_url: Final = urlparse(storage_url)
-            if ".blob." not in (parsed_url.hostname or ""):
-                raise ValueError(f"Invalid Azure Blob Storage URL: {storage_url}")
-
-            # Extract path after container name
-            _, _, file_path = parsed_url.path.lstrip("/").partition("/")
-            if not file_path:
-                raise ValueError(f"Invalid Azure Blob Storage URL format: {storage_url}")
+            file_path: Final = _path_inside_container(storage_url)
 
             if self.azure_storage_account_key:
                 # Use Azure SDK (reuse logger's service client)
@@ -312,3 +317,36 @@ class AzureBlobStorageBackend(BaseFileStorageBackend, AzureBlobStorageLogger):
         response: Final = await async_client.get(blob_url, headers=headers)
         response.raise_for_status()
         return response.content
+
+    async def delete_file(self, storage_url: str) -> None:
+        """Delete the file a blob URL from ``upload_file`` names. A file that is already gone is not an error."""
+        file_path: Final = _path_inside_container(storage_url)
+        if self.azure_storage_account_key:
+            service_client: Final = await self.get_service_client()
+            file_system_client: Final = service_client.get_file_system_client(
+                file_system=self.azure_storage_file_system
+            )
+            from azure.core.exceptions import ResourceNotFoundError
+
+            try:
+                _ = await file_system_client.get_file_client(file_path).delete_file()
+            except ResourceNotFoundError:
+                pass
+            return
+        await self.set_valid_azure_ad_token()
+
+        from litellm.constants import AZURE_STORAGE_MSFT_VERSION
+        from litellm.llms.custom_httpx.http_handler import get_async_httpx_client, httpxSpecialProvider
+
+        async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)
+        try:
+            _ = await async_client.delete(
+                f"{self.azure_storage_blob_endpoint}/{self.azure_storage_file_system}/{file_path}",
+                headers={
+                    "x-ms-version": AZURE_STORAGE_MSFT_VERSION,
+                    "Authorization": f"Bearer {self.azure_auth_token}",
+                },
+            )
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code != HTTPStatus.NOT_FOUND:
+                raise

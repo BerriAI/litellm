@@ -1,8 +1,8 @@
 """
 A deployment's ``max_parallel_requests`` slot on the Rust router core (``_deployment_slot`` and
 ``_get_client(client_type="max_parallel_requests")``): the attempt holds one of the deployment's
-slots around its provider call, an open chat stream keeps it until the stream is exhausted, closed,
-or falls back, and a streamed speech response keeps it until its audio ends. A caller arriving while
+slots around its provider call. Chat, text completion, and Responses streams keep it until they end,
+close, or fall back. A streamed speech response keeps it until its audio ends. A caller arriving while
 every slot is taken gets a 429, which the core records as that attempt's failure.
 
 The limit object is the one the Python router caches (``MaxParallelRequestsLimit``), kept in the
@@ -10,7 +10,7 @@ core's routing cache under the same key, so its in-flight count is shared by eve
 """
 
 import contextlib
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Final
 
 import httpx
@@ -80,17 +80,16 @@ def max_parallel_requests_limit(
 
 def enter_deployment_slot(
     core: "EndpointCore", plan: "Plan", deployment: Mapping[str, object], kwargs: Mapping[str, object]
-) -> contextlib.ExitStack:
-    """The attempt's slot, entered (a full deployment raises its 429 here); an empty stack when
-    the plan's helper holds none or the deployment has no limit."""
+) -> contextlib.AbstractContextManager[contextlib.ExitStack | None]:
     from litellm.router_utils.client_initalization_utils import MaxParallelRequestsLimit
 
-    slot: Final = contextlib.ExitStack()
     if plan.sync or plan.kind not in _SLOTTED_KINDS:
-        return slot
+        return contextlib.nullcontext()
     limit: Final = max_parallel_requests_limit(core, deployment, kwargs)
-    if isinstance(limit, MaxParallelRequestsLimit):
-        slot.enter_context(limit)
+    if not isinstance(limit, MaxParallelRequestsLimit):
+        return contextlib.nullcontext()
+    slot: Final = contextlib.ExitStack()
+    slot.enter_context(limit)
     return slot
 
 
@@ -108,7 +107,10 @@ def deployment_slot(
 
 
 def hold_slot_until_closed(
-    response: object, attempt_slot: contextlib.ExitStack, on_end: Callable[[StreamEnd], None]
+    response: object,
+    attempt_slot: contextlib.ExitStack,
+    on_end: Callable[[StreamEnd], None],
+    release_attempt: Callable[[], Awaitable[None]] | None = None,
 ) -> bool:
     """Whether ``response`` took the attempt's slot. A body already in hand leaves the slot with the
     attempt. A body still arriving from the provider takes it, or the deployment's
@@ -124,8 +126,16 @@ def hold_slot_until_closed(
     held: Final = attempt_slot.pop_all()
 
     async def release(end: StreamEnd) -> None:
-        held.close()
-        on_end(end)
+        try:
+            try:
+                if not raw.is_closed:
+                    await raw.aclose()
+            finally:
+                held.close()
+                on_end(end)
+        finally:
+            if release_attempt is not None:
+                await release_attempt()
 
     raw.stream = OnEndAsyncByteStream(raw.stream, map_error=lambda error: error, on_end=release)
     return True
