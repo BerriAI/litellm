@@ -574,6 +574,25 @@ def test_shell_call_output_the_sdk_cannot_type_serializes_as_sent():
     assert json.loads(response.model_dump_json())["output"] == [item]
 
 
+def test_incomplete_reason_the_sdk_does_not_list_validates_and_serializes_as_sent() -> None:
+    # llama.cpp llama-server sends context_limit, which openai 2.33.0's IncompleteDetails literal lacks (2026-12-15)
+    response: Final = ResponsesAPIResponse.model_validate(
+        {
+            "id": "resp_1",
+            "created_at": 1741476542,
+            "object": "response",
+            "status": "incomplete",
+            "incomplete_details": {"reason": "context_limit"},
+            "usage": {"input_tokens": 1200, "output_tokens": 360, "total_tokens": 1560},
+            "output": [],
+        }
+    )
+
+    assert response.incomplete_details is not None
+    assert response.incomplete_details.reason == "context_limit"
+    assert json.loads(response.model_dump_json())["incomplete_details"] == {"reason": "context_limit"}
+
+
 def test_normalize_fine_tuning_job_dict_maps_azure_pending():
     from litellm.llms.openai.fine_tuning.handler import _normalize_fine_tuning_job_dict
 

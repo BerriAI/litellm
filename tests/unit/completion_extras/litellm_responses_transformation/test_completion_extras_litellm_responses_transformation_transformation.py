@@ -6400,6 +6400,108 @@ def test_transform_response_incomplete_partial_text_overrides_finish_reason_to_l
     assert choice.message.content == "partial answer"
 
 
+_CUT_TEXT_ITEM: Final = {
+    "type": "message",
+    "id": "msg_cut",
+    "status": "incomplete",
+    "role": "assistant",
+    "content": [{"type": "output_text", "text": "The answer is cut", "annotations": []}],
+}
+_CUT_TOOL_CALL_ITEM: Final = {
+    "type": "function_call",
+    "id": "fc_cut",
+    "call_id": "call_cut",
+    "name": "get_weather",
+    "arguments": '{"city": "Par',
+    "status": "incomplete",
+}
+_REASONING_ITEM: Final = {
+    "type": "reasoning",
+    "id": "rs_cut",
+    "summary": [{"type": "summary_text", "text": "thinking hard"}],
+}
+
+
+def _incomplete_llama_response(
+    output: Sequence[Mapping[str, object]], reason: str, **extra: object
+) -> Mapping[str, object]:
+    return {
+        "id": "resp_context_limit",
+        "object": "response",
+        "created_at": 1765800000,
+        "model": "llama-local",
+        "status": "incomplete",
+        "incomplete_details": {"reason": reason},
+        "usage": {"input_tokens": 1200, "output_tokens": 360, "total_tokens": 1560},
+        "output": list(output),
+        **extra,
+    }
+
+
+async def _complete_against(response_body: Mapping[str, object], is_async: bool) -> ModelResponse:
+    request: Final = {
+        "model": "openai/responses/llama-local",
+        "messages": [{"role": "user", "content": "Write a long story"}],
+        "api_base": "http://llama.local/v1",
+        "api_key": "test-key",
+    }
+    with respx.mock(assert_all_called=True) as router:
+        router.post("http://llama.local/v1/responses").mock(return_value=httpx.Response(200, json=response_body))
+        response: Final = await litellm.acompletion(**request) if is_async else litellm.completion(**request)
+    assert isinstance(response, ModelResponse)
+    return response
+
+
+def _answer(response: ModelResponse) -> tuple[object, list[tuple[str | None, str]]]:
+    message: Final = response.choices[0].message
+    tool_calls: Final = message.tool_calls or []
+    return message.content, [(tool_call.function.name, tool_call.function.arguments) for tool_call in tool_calls]
+
+
+@pytest.mark.parametrize(
+    ("output", "reasoning_content", "answer"),
+    [
+        ([_CUT_TEXT_ITEM], None, ("The answer is cut", [])),
+        ([_CUT_TOOL_CALL_ITEM], None, (None, [("get_weather", '{"city": "Par')])),
+        ([], None, ("", [])),
+        ([_REASONING_ITEM, _CUT_TEXT_ITEM], "thinking hard", ("The answer is cut", [])),
+    ],
+    ids=["text", "tool-call", "no-output", "reasoning-then-text"],
+)
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_incomplete_response_with_reason_outside_the_sdk_literal_finishes_as_length(
+    monkeypatch: pytest.MonkeyPatch,
+    output: Sequence[Mapping[str, object]],
+    reasoning_content: str | None,
+    answer: tuple[object, list[tuple[str | None, str]]],
+    is_async: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    # llama.cpp llama-server sends context_limit, which openai 2.33.0's IncompleteDetails literal lacks (2026-12-15)
+    response: Final = await _complete_against(_incomplete_llama_response(output, "context_limit"), is_async)
+
+    assert response.choices[0].finish_reason == "length"
+    assert getattr(response.choices[0].message, "reasoning_content", None) == reasoning_content
+    assert _answer(response) == answer
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (1200, 360)
+
+
+@pytest.mark.parametrize(
+    ("reason", "finish_reason"), [("content_filter", "content_filter"), ("context_limit", "length")]
+)
+def test_incomplete_reason_is_read_when_another_field_leaves_the_response_untyped(
+    reason: str, finish_reason: str
+) -> None:
+    response_body: Final = _incomplete_llama_response([_CUT_TEXT_ITEM], reason, truncation="sliding_window")
+
+    response: Final = asyncio.run(_complete_against(response_body, is_async=False))
+
+    assert response.choices[0].finish_reason == finish_reason
+    assert _answer(response) == ("The answer is cut", [])
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (1200, 360)
+
+
 def test_response_incomplete_stream_event_emits_length_and_usage():
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         OpenAiResponsesToChatCompletionStreamIterator,

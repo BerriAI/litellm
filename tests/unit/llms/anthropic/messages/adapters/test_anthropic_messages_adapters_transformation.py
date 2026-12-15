@@ -52,6 +52,7 @@ from litellm.types.llms.anthropic import (
 from litellm.types.llms.openai import ChatCompletionAssistantToolCall
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
+    ChatCompletionMessageToolCall,
     Choices,
     Delta,
     Function,
@@ -214,6 +215,34 @@ def test_translate_chat_length_keeps_a_paused_claude_turn_unfinished(
 
     assert result["stop_reason"] == expected_stop_reason
     assert result["content"] == [{"type": "text", "text": "Searching"}]
+
+
+def _response_with_unparseable_tool_call(finish_reason: str) -> ModelResponse:
+    tool_call: Final = ChatCompletionMessageToolCall(
+        id="call_cut",
+        type="function",
+        function=Function(name="write_story", arguments='{"text": "A dragon roared across the'),
+    )
+    message: Final = Message(content=None, role="assistant", tool_calls=[tool_call])
+    return ModelResponse(choices=[Choices(index=0, finish_reason=finish_reason, message=message)], usage=Usage())
+
+
+def test_translate_chat_tool_call_cut_by_the_length_limit_returns_empty_input() -> None:
+    response: Final = _response_with_unparseable_tool_call("length")
+
+    result: Final = LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(response)
+
+    assert result["stop_reason"] == "max_tokens"
+    assert [(block["type"], block["name"], block["input"]) for block in result["content"]] == [
+        ("tool_use", "write_story", {})
+    ]
+
+
+def test_translate_chat_unparseable_tool_call_on_a_finished_turn_still_raises() -> None:
+    response: Final = _response_with_unparseable_tool_call("tool_calls")
+
+    with pytest.raises(ValueError, match="Failed to parse tool call arguments for tool 'write_story'"):
+        LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(response)
 
 
 @pytest.mark.parametrize(

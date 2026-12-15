@@ -1049,12 +1049,13 @@ def _input_file_from_file_value(file_value: object) -> dict[str, object]:
 
 
 def _incomplete_reason_from_response_payload(response_payload: object) -> str | None:
-    if not isinstance(response_payload, Mapping):
-        return None
-    incomplete_details: Final = response_payload.get("incomplete_details")
-    if not isinstance(incomplete_details, Mapping):
-        return None
-    reason: Final = incomplete_details.get("reason")
+    payload: Final = as_str_mapping(response_payload)
+    return None if payload is None else _incomplete_details_reason(payload.get("incomplete_details"))
+
+
+def _incomplete_details_reason(incomplete_details: object) -> str | None:
+    details: Final = as_str_mapping(incomplete_details)
+    reason: Final = details.get("reason") if details is not None else getattr(incomplete_details, "reason", None)
     return reason if isinstance(reason, str) else None
 
 
@@ -2092,9 +2093,8 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             keeps_every_reasoning_item=serves_anthropic_messages(logging_obj),
         )
 
-        response_is_incomplete: Final = raw_response.status == "incomplete" or (
-            raw_response.incomplete_details is not None and raw_response.incomplete_details.reason is not None
-        )
+        incomplete_reason: Final = _incomplete_details_reason(raw_response.incomplete_details)
+        response_is_incomplete: Final = raw_response.status == "incomplete" or incomplete_reason is not None
 
         if len(choices) == 0 and not response_is_incomplete:
             if raw_response.status in _UNFINISHED_RUN_STATUSES and requests_background_run(request_data):
@@ -2108,9 +2108,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             raise ValueError(f"Unknown items in responses API response: {output_items}")
 
         if response_is_incomplete:
-            incomplete_finish_reason: Final = _map_incomplete_reason_to_finish_reason(
-                raw_response.incomplete_details.reason if raw_response.incomplete_details is not None else None
-            )
+            incomplete_finish_reason: Final = _map_incomplete_reason_to_finish_reason(incomplete_reason)
             if len(choices) == 0:
                 choices.append(
                     self._build_empty_choice(

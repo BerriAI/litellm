@@ -553,6 +553,15 @@ EFFORT_UNSUPPORTED_WITHOUT_THINKING_WARNING: Final = (
 )
 
 
+def _tool_use_input(arguments: str | None, tool_name: str, cut_by_length: bool) -> object:
+    try:
+        return parse_tool_call_arguments(arguments, tool_name=tool_name, context="Anthropic pass-through adapter")
+    except ValueError:
+        if cut_by_length:
+            return {}
+        raise
+
+
 class LiteLLMAnthropicMessagesAdapter:
     def __init__(self, *, keep_cache_control: bool = False, keep_tool_errors: bool = False) -> None:
         self.keep_cache_control: Final = keep_cache_control
@@ -1907,10 +1916,10 @@ class LiteLLMAnthropicMessagesAdapter:
                             "type": "tool_use",
                             "id": _tool_use_id(tool_call.id),
                             "name": original_name,
-                            "input": parse_tool_call_arguments(
+                            "input": _tool_use_input(
                                 tool_call.function.arguments,
-                                tool_name=original_name,
-                                context="Anthropic pass-through adapter",
+                                original_name,
+                                cut_by_length=choice.finish_reason == "length",
                             ),
                         }
                     )
