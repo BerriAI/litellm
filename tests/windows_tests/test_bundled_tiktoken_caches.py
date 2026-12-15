@@ -1,3 +1,3 @@
-from tests.unit.litellm_core_utils.test_default_encoding import (
+from tests.unit.litellm_core_utils.test_bundled_tiktoken_caches import (
     test_bundled_tiktoken_cache_loads_without_a_download as test_bundled_tiktoken_cache_loads_without_a_download,
 )
