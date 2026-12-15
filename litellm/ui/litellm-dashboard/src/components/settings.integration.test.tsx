@@ -125,6 +125,129 @@ describe("Settings", () => {
     );
   });
 
+  it.each([
+    ["a hidden webhook", { change_request_proposed: "review" }],
+    ["a list of destinations", { budget_alerts: ["deploy", "team"] }],
+  ])("saves alert switches without replacing %s", async (_, webhooks) => {
+    mockGetCallbacksCall.mockResolvedValue({
+      callbacks: [],
+      available_callbacks: {},
+      alerts: [
+        {
+          name: "slack",
+          variables: {},
+          alerts_to_webhook: { llm_exceptions: "visible", ...webhooks },
+          active_alerts: ["llm_exceptions", "change_request_proposed"],
+        },
+      ],
+    });
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    const webhook = await screen.findByDisplayValue("visible");
+    fireEvent.click(screen.getByRole("switch", { checked: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+
+    await waitFor(() =>
+      expect(setCallbacksCall).toHaveBeenCalledWith(defaultProps.accessToken, {
+        general_settings: { alert_types: ["change_request_proposed"] },
+      }),
+    );
+    expect(webhook).toBeDisabled();
+    expect(screen.getByText(/Edit webhook URLs in the proxy configuration/)).toBeInTheDocument();
+  });
+
+  it.each([null, undefined])("blocks Slack saves when active alerts are %s", async (active_alerts) => {
+    mockGetCallbacksCall.mockResolvedValue({
+      callbacks: [],
+      available_callbacks: {},
+      alerts: [{ name: "slack", active_alerts, alerts_to_webhook: { llm_exceptions: "visible" } }],
+    });
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+    expect(await screen.findByRole("button", { name: /Retry/ })).toBeVisible();
+    const save = screen.getByRole("button", { name: "Save Changes" });
+    expect(save).toBeDisabled();
+    fireEvent.click(save);
+    expect(setCallbacksCall).not.toHaveBeenCalled();
+  });
+
+  it.each([{}, { alerts_to_webhook: null }])(
+    "preserves Slack fallback routing when the map is unavailable %j",
+    async (row) => {
+      mockGetCallbacksCall.mockResolvedValue({
+        callbacks: [],
+        available_callbacks: {},
+        alerts: [{ name: "slack", ...row, active_alerts: ["llm_exceptions", "change_request_proposed"] }],
+      });
+      renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+      fireEvent.click(await screen.findByRole("switch", { checked: true }));
+      fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+      await waitFor(() =>
+        expect(setCallbacksCall).toHaveBeenCalledWith(defaultProps.accessToken, {
+          general_settings: { alert_types: ["change_request_proposed"] },
+        }),
+      );
+      expect(document.querySelector('input[name="llm_exceptions"]')).toBeDisabled();
+    },
+  );
+
+  it("does not replace saved alert routes when disabled Slack is absent from callbacks", async () => {
+    const user = userEvent.setup();
+    mockGetCallbacksCall.mockResolvedValue({ callbacks: [], available_callbacks: {}, alerts: [{ name: "email" }] });
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    const save = await screen.findByRole("button", { name: "Save Changes" });
+    const toggle = screen.getAllByRole("switch")[0];
+    await user.click(toggle);
+    await user.click(save);
+
+    expect(setCallbacksCall).not.toHaveBeenCalled();
+    expect(toggle).toHaveAttribute("aria-disabled", "true");
+    expect(save).toBeDisabled();
+    expect(screen.getByText(/Enable Slack in Alerting Settings/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Retry/ })).not.toBeInTheDocument();
+  });
+
+  it("retries unavailable Slack settings before allowing a save", async () => {
+    mockGetCallbacksCall.mockRejectedValueOnce(new Error("Unavailable")).mockResolvedValue({
+      callbacks: [],
+      available_callbacks: {},
+      alerts: [{ name: "slack", active_alerts: ["llm_exceptions"], alerts_to_webhook: { llm_exceptions: "visible" } }],
+    });
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    const retry = await screen.findByRole("button", { name: /Retry/ });
+    const save = screen.getByRole("button", { name: "Save Changes" });
+    expect(save).toBeDisabled();
+    fireEvent.click(retry);
+
+    expect(await screen.findByDisplayValue("visible")).toBeEnabled();
+    fireEvent.click(save);
+    await waitFor(() =>
+      expect(setCallbacksCall).toHaveBeenCalledWith(defaultProps.accessToken, {
+        general_settings: {
+          alert_types: ["llm_exceptions"],
+          alert_to_webhook_url: expect.objectContaining({ llm_exceptions: "visible" }),
+        },
+      }),
+    );
+  });
+
+  it("does not replace saved alert settings when the response omits Slack", async () => {
+    mockGetCallbacksCall.mockResolvedValue({
+      callbacks: [],
+      available_callbacks: {},
+      alerts: [{ name: "email", active_alerts: ["llm_exceptions"] }],
+    });
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    const save = await screen.findByRole("button", { name: "Save Changes" });
+    expect(save).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /Retry/ })).not.toBeInTheDocument();
+    expect(screen.getByText(/SLACK.*Disabled.*Alerting Settings/)).toBeInTheDocument();
+    fireEvent.click(save);
+    expect(setCallbacksCall).not.toHaveBeenCalled();
+  });
+
   it("opens callback creation from inside the Logging Callbacks tab only", async () => {
     const user = userEvent.setup();
     renderWithProviders(<Settings {...defaultProps} />);
@@ -569,6 +692,11 @@ describe("Settings", () => {
   });
 
   it("should send the typed webhook url for an alert type when the alerting tab is saved", async () => {
+    mockGetCallbacksCall.mockResolvedValue({
+      callbacks: [],
+      available_callbacks: {},
+      alerts: [{ name: "slack", active_alerts: [], alerts_to_webhook: {} }],
+    });
     const user = userEvent.setup();
     renderWithProviders(<Settings {...defaultProps} />);
 
@@ -576,6 +704,7 @@ describe("Settings", () => {
 
     const webhookInput = document.querySelector('input[name="llm_exceptions"]') as HTMLInputElement;
     expect(webhookInput).not.toBeNull();
+    expect(webhookInput).toBeEnabled();
     fireEvent.change(webhookInput, { target: { value: "https://hooks.example.com/llm-exceptions" } });
 
     await user.click(screen.getByRole("button", { name: "Save Changes" }));
@@ -583,6 +712,7 @@ describe("Settings", () => {
     await waitFor(() => {
       expect(vi.mocked(setCallbacksCall)).toHaveBeenCalledWith("token", {
         general_settings: expect.objectContaining({
+          alert_types: [],
           alert_to_webhook_url: expect.objectContaining({
             llm_exceptions: "https://hooks.example.com/llm-exceptions",
           }),

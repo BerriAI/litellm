@@ -36,10 +36,12 @@ type SlackPayload = {
 
 export const slackToPayload = (
   { activeAlerts, ...webhookUrls }: SlackFormValues,
-  alertTypes: AlertType[],
+  editableAlerts: AlertType[] | null,
 ): SlackPayload => ({
   general_settings: {
-    alert_to_webhook_url: Object.fromEntries(alertTypes.map((key) => [key, webhookUrls[key] ?? ""])),
     alert_types: activeAlerts,
+    ...(editableAlerts && {
+      alert_to_webhook_url: Object.fromEntries(editableAlerts.map((key) => [key, webhookUrls[key] ?? ""])),
+    }),
   },
 });
