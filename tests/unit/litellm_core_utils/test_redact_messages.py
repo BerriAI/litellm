@@ -2174,6 +2174,159 @@ async def test_logger_opted_out_of_message_logging_gets_the_streamed_reply_its_h
     )
 
 
+WRITTEN_COST: Final = 0.000315
+WRITTEN_AT_DELIVERY: Final = "written-at-delivery"
+
+
+def _dict_at(holder: Mapping[str, object], key: str) -> dict[str, object]:
+    value: Final = holder.get(key)
+    assert isinstance(value, dict)
+    return value
+
+
+def _request_metadata(kwargs: Mapping[str, object]) -> dict[str, object]:
+    return _dict_at(_dict_at(kwargs, "litellm_params"), "metadata")
+
+
+class _DeliveryWriter(CustomLogger):
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        _request_metadata(kwargs)["delivery_note"] = WRITTEN_AT_DELIVERY
+        _dict_at(kwargs, "standard_logging_object")["response_cost"] = WRITTEN_COST
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+class _DeliveryRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.seen: tuple[tuple[object, object, object, object], ...] = ()
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        metadata: Final = _request_metadata(kwargs)
+        self.seen = (
+            *self.seen,
+            (
+                _dict_at(kwargs, "standard_logging_object").get("response_cost"),
+                metadata.get("delivery_note"),
+                metadata.get("hook_note"),
+                kwargs.get("messages"),
+            ),
+        )
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+class _HookNotingDeliveryRecorder(_DeliveryRecorder):
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        _request_metadata(kwargs)["hook_note"] = HOOK_NOTE
+        return kwargs, result
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        return self.logging_hook(kwargs, result, call_type)
+
+
+class _RaisingHookDeliveryRecorder(_DeliveryRecorder):
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        raise RuntimeError(HOOK_NOTE)
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        raise RuntimeError(HOOK_NOTE)
+
+
+def _logging_after_deliveries(call_type: str, *, stream: bool, callbacks: list[CustomLogger]) -> Logging:
+    logging_obj: Final = _logging_with_callbacks(call_type, stream=stream, callbacks=callbacks)
+    logging_obj.update_environment_variables(
+        model="gpt-5-mini",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    return logging_obj
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_gets_the_cost_an_earlier_callback_wrote_into_a_streamed_call(
+    call_type: str,
+) -> None:
+    opted_out_loggers: Final = (
+        _DeliveryRecorder(message_logging=False),
+        _HookNotingDeliveryRecorder(message_logging=False),
+    )
+    logging_obj: Final = _logging_after_deliveries(
+        call_type, stream=True, callbacks=[_DeliveryWriter(), *opted_out_loggers]
+    )
+    reply, _ = _chat_stream_end()
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert tuple(tuple(cost for cost, *_ in logger.seen) for logger in opted_out_loggers) == (
+        (WRITTEN_COST,),
+        (WRITTEN_COST,),
+    )
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_gets_metadata_an_earlier_callback_wrote_and_keeps_its_hook_note(
+    call_type: str, stream: bool
+) -> None:
+    opted_out_logger: Final = _HookNotingDeliveryRecorder(message_logging=False)
+    plain_logger: Final = _DeliveryRecorder()
+    logging_obj: Final = _logging_after_deliveries(
+        call_type, stream=stream, callbacks=[_DeliveryWriter(), opted_out_logger, plain_logger]
+    )
+    reply, _ = _chat_stream_end()
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert tuple(tuple(seen[1:3] for seen in logger.seen) for logger in (opted_out_logger, plain_logger)) == (
+        ((WRITTEN_AT_DELIVERY, HOOK_NOTE),),
+        ((WRITTEN_AT_DELIVERY, None),),
+    )
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_whose_hook_raises_still_gets_its_redacted_event(
+    call_type: str,
+) -> None:
+    opted_out_logger: Final = _RaisingHookDeliveryRecorder(message_logging=False)
+    plain_logger: Final = _DeliveryRecorder()
+    logging_obj: Final = _logging_after_deliveries(call_type, stream=False, callbacks=[opted_out_logger, plain_logger])
+    reply, _ = _chat_stream_end()
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert tuple(tuple(seen[3] for seen in logger.seen) for logger in (opted_out_logger, plain_logger)) == (
+        ([{"role": "user", "content": REDACTED_BY_LITELLM}],),
+        ([{"role": "user", "content": "hi"}],),
+    )
+
+
 class _OptedOutShadowEvalRecorder(ShadowEvalLogger):
     message_logging = False
 

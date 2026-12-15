@@ -4135,18 +4135,6 @@ class Logging(LiteLLMLoggingBaseClass):
             except Exception:  # noqa: BLE001  # one failing hook must not skip later callbacks (slot release)
                 self._log_async_logging_hook_failure(callback)
 
-        opted_out_loggers: Final = tuple(
-            callback
-            for callback in callbacks
-            if isinstance(callback, CustomLogger) and _runs_own_logging_hook(callback, "async_logging_hook")
-        )
-        own_outputs: Final = [
-            await self._own_logging_hook_output_or_none(logger, result) for logger in opted_out_loggers
-        ]
-        own_hook_outputs: Final = MappingProxyType(
-            {id(logger): output for logger, output in zip(opted_out_loggers, own_outputs) if output is not None}
-        )
-
         self.mark_logging_complete(event_type="async_success")
 
         for callback in callbacks:
@@ -4187,7 +4175,11 @@ class Logging(LiteLLMLoggingBaseClass):
                 if isinstance(callback, CustomLogger):  # custom logger class
                     from litellm.integrations.shadow_eval_logger import ShadowEvalLogger
 
-                    own_hooked = own_hook_outputs.get(id(callback))
+                    own_hooked = (
+                        await self._own_logging_hook_output_or_none(callback, result)
+                        if _runs_own_logging_hook(callback, "async_logging_hook")
+                        else None
+                    )
                     model_call_details: dict = (
                         dict(own_hooked.kwargs)
                         if own_hooked is not None
@@ -4319,9 +4311,9 @@ class Logging(LiteLLMLoggingBaseClass):
             return None
 
     async def _own_logging_hook_output(self, callback: CustomLogger, result: object) -> _OwnLoggingHookOutput:
-        """A logger that opted out of message logging runs its hook on redacted copies, and what the hook returns
-        reaches only that logger's success event, so the callbacks after it still get the request and the reply
-        unredacted."""
+        """A logger that opted out of message logging runs its hook at its own delivery, on a redacted copy of the
+        call details as earlier deliveries left them, and what the hook returns reaches only that logger's success
+        event, so the callbacks after it still get the request and the reply unredacted."""
         hook: Final[_LoggingHook] = callback
         streamed_response_keys: Final = (
             ("async_complete_streaming_response",)
@@ -4358,11 +4350,18 @@ class Logging(LiteLLMLoggingBaseClass):
             callback,
             streamed_response_keys,
         )
-        hooked_kwargs, hooked_result = hook.logging_hook(
-            kwargs={**hook_input.kwargs},
-            result=hook_input.result,
-            call_type=self.call_type,
-        )
+        try:
+            hooked_kwargs, hooked_result = hook.logging_hook(
+                kwargs={**hook_input.kwargs},
+                result=hook_input.result,
+                call_type=self.call_type,
+            )
+        except Exception:  # noqa: BLE001  # a failing hook falls back to the logger's plain redacted event
+            verbose_logger.error(
+                "LiteLLM.LoggingError: [Non-Blocking] Exception occurred in logging_hook %s", traceback.format_exc()
+            )
+            self._handle_callback_failure(callback=callback)
+            return _own_logging_hook_input(redacted_details, result, callback, streamed_response_keys)
         return _own_logging_hook_pair(hooked_kwargs, hooked_result, streamed_response_keys)
 
     async def _run_custom_logger_logging_hook(self, callback: CustomLogger, result: object) -> object:
