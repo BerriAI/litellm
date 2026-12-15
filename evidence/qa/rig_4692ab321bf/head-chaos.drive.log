@@ -1,0 +1,6 @@
+chaos chat sync                                status=200  srv=None applied=decision-guardrail                               stamped=null elsewhere=None leaked=None
+chaos chat stream                              status=200  srv=None applied=decision-guardrail                               stamped=null elsewhere=None leaked=None
+chaos chat blocked                             status=400  srv=None applied=decision-guardrail                               stamped=null elsewhere=None leaked=None body='{"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provider_specific_fields":{"error":"blocked by'
+chaos responses sync post                      status=200  srv=None applied=decision-guardrail,post-call-decision-guardrail  stamped=null elsewhere=None leaked=None
+chaos provider failure                         status=401  srv=None applied=decision-guardrail                               stamped=null elsewhere=None leaked=None body='{"error":{"message":"litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect API key provided: sk-not-a**************************case. You'
+chaos burst: n=150 wall=5.1s statuses={200: 120, 400: 30} p50=0.894 p95=2.077 max=2.561
