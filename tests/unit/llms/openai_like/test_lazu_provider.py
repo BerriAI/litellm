@@ -83,9 +83,11 @@ def test_lazu_chat_completion_request():
     body: Final = json.loads(request.content)
     assert route.call_count == 1
     assert request.headers["authorization"] == " ".join(("Bearer", _TEST_API_KEY))
-    assert body["model"] == "claude-sonnet-5-5"
-    assert body["messages"] == [{"role": "user", "content": "Say hello"}]
-    assert body["max_completion_tokens"] == 64
+    assert body == {
+        "model": "claude-sonnet-5-5",
+        "messages": [{"role": "user", "content": "Say hello"}],
+        "max_completion_tokens": 64,
+    }
     assert response.choices[0].message.content == "Hello from Lazu"
 
 
@@ -113,8 +115,10 @@ def test_lazu_embedding_request_and_cost():
 
     body: Final = json.loads(route.calls.last.request.content)
     assert route.call_count == 1
-    assert body["model"] == "text-embedding-3-small"
-    assert body["input"] == ["Say hello"]
+    assert body == {
+        "model": "text-embedding-3-small",
+        "input": ["Say hello"],
+    }
     assert response.data[0]["embedding"] == [0.1, 0.2, 0.3]
     assert litellm.completion_cost(completion_response=response) == pytest.approx(
         5 * _COST_MAP_ROWS[_EMBEDDING_MODEL]["input_cost_per_token"]
@@ -128,8 +132,10 @@ def test_lazu_responses_request_is_bridged_to_chat_completions():
 
     body: Final = json.loads(route.calls.last.request.content)
     assert route.call_count == 1
-    assert body["model"] == "claude-sonnet-5-5"
-    assert body["messages"] == [{"role": "user", "content": "Say hello"}]
+    assert body == {
+        "model": "claude-sonnet-5-5",
+        "messages": [{"role": "user", "content": "Say hello"}],
+    }
     message_items: Final = [item for item in response.output if item.type == "message"]
     assert message_items[0].content[0].text == "Hello from Lazu"
 
@@ -149,9 +155,11 @@ async def test_lazu_anthropic_messages_request_is_bridged_to_chat_completions(mo
 
     body: Final = json.loads(route.calls.last.request.content)
     assert route.call_count == 1
-    assert body["model"] == "claude-sonnet-5-5"
-    assert body["messages"] == [{"role": "user", "content": "Say hello"}]
-    assert body["max_tokens"] == 32
+    assert body == {
+        "model": "claude-sonnet-5-5",
+        "messages": [{"role": "user", "content": "Say hello"}],
+        "max_tokens": 32,
+    }
     assert any(block.get("text") == "Hello from Lazu" for block in response["content"])
 
 
