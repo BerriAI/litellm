@@ -2016,6 +2016,37 @@ def test_redaction_drops_the_raw_provider_payloads_a_logged_no_log_response_keep
     ), "only the logged copy loses the raw provider payloads"
 
 
+_OCR_DOCUMENT: Final = MappingProxyType({"type": "document_url", "document_url": "https://example.com/secret.pdf"})
+
+
+@pytest.mark.parametrize(
+    ("no_log_mode", "client_body", "logged_document"),
+    [
+        pytest.param("redact", {"no-log": True}, REDACTED_BY_LITELLM, id="redacted-no-log-request"),
+        pytest.param("redact", {}, _OCR_DOCUMENT, id="request-without-no-log"),
+        pytest.param("skip", {"no-log": True}, _OCR_DOCUMENT, id="skip-mode"),
+    ],
+)
+def test_redaction_drops_the_ocr_document_from_the_stored_request_body_of_a_no_log_request(
+    monkeypatch: pytest.MonkeyPatch,
+    no_log_mode: str,
+    client_body: Mapping[str, object],
+    logged_document: object,
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    body: Final = {"model": "mistral-ocr", "document": {**_OCR_DOCUMENT}, **client_body}
+    details: Final[dict[str, object]] = {"litellm_params": {"proxy_server_request": {"body": body}}}
+
+    perform_redaction(details, None)
+
+    logged_body: Final = TypeAdapter(dict[str, dict[str, dict[str, object]]]).validate_python(
+        details["litellm_params"]
+    )["proxy_server_request"]["body"]
+    assert (logged_body["document"], body["document"]) == (logged_document, _OCR_DOCUMENT), (
+        "only the logged copy of the request body loses the document"
+    )
+
+
 @pytest.mark.parametrize("callback_only", (False, True))
 @pytest.mark.parametrize("with_standard_payload", (False, True))
 def test_baseline_snapshots_are_redacted_without_mutating_request_state(

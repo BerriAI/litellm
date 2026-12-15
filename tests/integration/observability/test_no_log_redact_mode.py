@@ -59,6 +59,7 @@ def _record(kwargs, response_obj):
         "served_output": kwargs.get("served_output_texts"),
         "hidden_params": ((kwargs.get("litellm_params") or {}).get("metadata") or {}).get("hidden_params"),
         "response_hidden_params": getattr(response_obj, "_hidden_params", None),
+        "request_body": ((kwargs.get("litellm_params") or {}).get("proxy_server_request") or {}).get("body"),
     }
     with _CAPTURED.open("a") as captured:
         captured.write(json.dumps(record, default=str) + "\\n")
@@ -90,6 +91,10 @@ def _sent_text(request: Request) -> str:
         return request.body.decode()
     document: Final = str(json.loads(request.body)["document"]["document_url"])
     return base64.b64decode(document.split(",", 1)[1]).decode()
+
+
+def _sent_forms(marker: str) -> tuple[str, str]:
+    return marker, base64.b64encode(marker.encode()).decode()
 
 
 def _upstream(request: Request) -> Reply:
@@ -535,8 +540,14 @@ def test_redact_mode_keeps_a_raw_provider_payload_of_a_no_log_request_out_of_a_c
         f"answer to {plain.marker}" in json.dumps(json.loads(plain_record)[field])
         for field in ("hidden_params", "response_hidden_params")
     ), "an ordinary request must reach it with the provider payload kept in both hidden_params copies"
-    assert no_log.marker not in no_log_record, no_log_record
-    assert no_log.marker not in str(rig.spend_row(no_log)["stored"])
+    assert any(form in json.dumps(json.loads(plain_record)["request_body"]) for form in _sent_forms(plain.marker)), (
+        "an ordinary request must reach it with the request body it sent"
+    )
+    stored: Final = str(rig.spend_row(no_log)["stored"])
+    assert not [form for form in _sent_forms(no_log.marker) if form in no_log_record or form in stored], (
+        no_log_record,
+        stored,
+    )
 
 
 @pytest.mark.timeout(300)

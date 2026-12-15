@@ -930,6 +930,7 @@ _NESTED_REQUEST_FIELDS: Final = ("extra_body", "additional_args", "complete_inpu
 _PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG: Final = ("model", "tools", "toolConfig", "tool_choice")
 _HIDDEN_PARAMS_KEPT_FOR_NO_LOG: Final = frozenset(StandardLoggingHiddenParams.__annotations__)
 _RAW_PROVIDER_PAYLOAD_HIDDEN_PARAMS: Final = ("original_response", "scaledown_response", "provider_native_response")
+_REQUEST_BODY_FIELDS_REDACTED_FOR_NO_LOG: Final = ("document",)
 
 
 def _redacted_recovered_provider_errors(entries: object, redacted_str: str) -> Sequence[object] | None:
@@ -1081,7 +1082,13 @@ def _redacted_proxy_server_request(request: Mapping[str, object], *, redact_body
         return without_classifier_audit(request)
     redacted_body: Final = {**body}
     perform_redaction(redacted_body, result=None)
-    return {**without_classifier_audit(request), "body": redacted_body}
+    no_log_redactions: Final = {
+        field: REDACTED_BY_LITELLM for field in _REQUEST_BODY_FIELDS_REDACTED_FOR_NO_LOG if body.get(field) is not None
+    }
+    return {
+        **without_classifier_audit(request),
+        "body": {**redacted_body, **no_log_redactions} if redacts_no_log_request(body) else redacted_body,
+    }
 
 
 def _redact_hidden_provider_specific_fields(params: Mapping[str, object]) -> None:
