@@ -136478,6 +136478,23 @@
         "supports_vision": false,
         "supports_web_search": false
     },
+    "replicate/google/gemini-transcribe-1": {
+        "input_cost_per_token": 1.25e-06,
+        "litellm_provider": "replicate",
+        "mode": "audio_transcription",
+        "output_cost_per_token": 7.5e-06,
+        "source": "https://replicate.com/google/gemini-transcribe-1"
+    },
+    "replicate/pixverse/pixverse-v7": {
+        "litellm_provider": "replicate",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.07112,
+        "output_cost_per_second_1080p": 0.14223,
+        "output_cost_per_second_2k": 0.26667,
+        "output_cost_per_second_480p": 0.03556,
+        "output_cost_per_second_720p": 0.07112,
+        "source": "https://replicate.com/pixverse/pixverse-v7"
+    },
     "bedrock_mantle/openai.gpt-6.3-astra": {
         "cache_creation_input_token_cost": 1.1e-05,
         "cache_creation_input_token_cost_above_272k_tokens": 2.2e-05,
