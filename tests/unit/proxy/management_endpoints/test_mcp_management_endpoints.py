@@ -165,13 +165,8 @@ def patch_proxy_general_settings(settings: dict):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("from_db", (False, True))
-@pytest.mark.parametrize(
-    "strict,explicit,expected_public",
-    ((True, True, True), (True, False, False), (False, False, True)),
-)
-async def test_mcp_publication_list_and_detail_derive_current_status(
-    from_db: bool, strict: bool, explicit: bool, expected_public: bool
-) -> None:
+@pytest.mark.parametrize("explicit", (True, False))
+async def test_mcp_publication_list_and_detail_derive_current_status(from_db: bool, explicit: bool) -> None:
     from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 
     manager: Final = MCPServerManager()
@@ -182,7 +177,7 @@ async def test_mcp_publication_list_and_detail_derive_current_status(
         auth_type=MCPAuth.api_key,
         available_on_public_internet=True,
         mcp_info={
-            "is_public": not expected_public,
+            "is_public": not explicit,
             "is_public_explicit": not explicit,
             "description": "Keep this description",
         },
@@ -195,7 +190,6 @@ async def test_mcp_publication_list_and_detail_derive_current_status(
 
     with (
         patch("litellm.public_mcp_servers", [server.server_id] if explicit else []),
-        patch("litellm.public_mcp_hub_strict_whitelist", strict),
         patch.object(mgmt_endpoints, "global_mcp_server_manager", manager),
         patch.object(mgmt_endpoints, "get_prisma_client_or_throw", return_value=MagicMock()),
         patch.object(mgmt_endpoints, "get_mcp_server", AsyncMock(return_value=record if from_db else None)),
@@ -211,19 +205,18 @@ async def test_mcp_publication_list_and_detail_derive_current_status(
         assert len(listing) == 1
         for projected in (listing[0], detail):
             assert projected.mcp_info == {
-                "is_public": expected_public,
+                "is_public": explicit,
                 "is_public_explicit": explicit,
                 "description": "Keep this description",
             }
-        assert bool(manager.get_public_mcp_servers()) is expected_public
+        assert bool(manager.get_public_mcp_servers()) is explicit
 
     assert server.mcp_info == original_metadata
     assert record.mcp_info == original_metadata
 
 
 @pytest.mark.parametrize("approval_status", ("pending_review", "rejected", "draft", "active"))
-@pytest.mark.parametrize("strict", (False, True))
-def test_mcp_publication_projection_excludes_unregistered_lifecycle_records(approval_status: str, strict: bool) -> None:
+def test_mcp_publication_projection_excludes_unregistered_lifecycle_records(approval_status: str) -> None:
     from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 
     record: Final = LiteLLM_MCPServerTable(
@@ -237,7 +230,6 @@ def test_mcp_publication_projection_excludes_unregistered_lifecycle_records(appr
     original: Final = record.model_dump()
     with (
         patch("litellm.public_mcp_servers", [record.server_id]),
-        patch("litellm.public_mcp_hub_strict_whitelist", strict),
         patch.object(mgmt_endpoints, "global_mcp_server_manager", MCPServerManager()),
     ):
         for project in (

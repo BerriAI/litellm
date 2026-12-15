@@ -233,6 +233,35 @@ class TestTransformRequest:
         )
         assert request_data.data["generationConfig"]["audioTranscriptionConfig"] == expected_audio_config
 
+    @pytest.mark.parametrize(
+        ("filename", "expected_mime_type"),
+        [
+            ("speech.webm", "audio/webm"),
+            ("speech.mp4", "audio/mp4"),
+            ("speech.mpeg", "audio/mpeg"),
+            ("speech.mov", "audio/quicktime"),
+            ("speech.flv", "audio/x-flv"),
+            ("speech.wmv", "audio/wmv"),
+            ("speech.m4v", "audio/x-m4v"),
+            ("speech.mpg", "audio/mpg"),
+            ("speech.3gpp", "audio/3gpp"),
+            ("speech.mpegps", "audio/mpegps"),
+            ("speech.wav", "audio/wav"),
+            ("speech.ogg", "audio/ogg"),
+        ],
+    )
+    def test_audio_in_a_video_container_extension_is_sent_as_audio(
+        self, config: VertexGeminiAudioTranscriptionConfig, filename: str, expected_mime_type: str
+    ) -> None:
+        request_data: Final = config.transform_audio_transcription_request(
+            model="gemini-3.5-transcribe-preview",
+            audio_file=(filename, AUDIO_BYTES),
+            optional_params={},
+            litellm_params={},
+        )
+
+        assert request_data.data["contents"][0]["parts"][0]["inlineData"]["mimeType"] == expected_mime_type
+
     def test_body_round_trips_through_json(self, config):
         request_data = config.transform_audio_transcription_request(
             model="gemini-3.5-transcribe-preview",
@@ -360,7 +389,9 @@ class TestTransformResponse:
             config.transform_audio_transcription_response(raw_response)
 
     def test_non_json_error_omits_response_body(self, config):
-        raw_response = httpx.Response(status_code=200, text='{"candidates": [{"content": {"parts": [{"text": "sensitive')
+        raw_response = httpx.Response(
+            status_code=200, text='{"candidates": [{"content": {"parts": [{"text": "sensitive'
+        )
         with pytest.raises(VertexAIError) as excinfo:
             config.transform_audio_transcription_response(raw_response)
         assert "sensitive" not in str(excinfo.value)
