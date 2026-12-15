@@ -125,7 +125,7 @@ async fn an_ended_cooldown_is_not_active_but_still_counts_toward_the_minimum(
     }
 
     assert_eq!(
-        store.minimum(&models).await.unwrap(),
+        store.get_min_cooldown(&models).await.unwrap(),
         Some(Number::Float(0.5))
     );
     assert_eq!(read_active(&store, &models).await, vec![]);

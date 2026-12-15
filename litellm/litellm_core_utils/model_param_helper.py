@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 from functools import lru_cache
+from itertools import chain
 from typing import ClassVar, Final, get_args
 
 from openai.types.chat.completion_create_params import (
@@ -13,6 +14,8 @@ from openai.types.completion_create_params import (
     CompletionCreateParamsStreaming as TextCompletionCreateParamsStreaming,
 )
 from openai.types.embedding_create_params import EmbeddingCreateParams
+from openai.types.image_edit_params import ImageEditParamsNonStreaming, ImageEditParamsStreaming
+from openai.types.image_generate_params import ImageGenerateParamsNonStreaming, ImageGenerateParamsStreaming
 from openai.types.responses.response_create_params import (
     ResponseCreateParamsNonStreaming,
     ResponseCreateParamsStreaming,
@@ -21,6 +24,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.secret_redaction import REDACTED
+from litellm.types.images.main import IMAGE_CONFIG_FIELDS
 from litellm.types.llms.anthropic import AnthropicMessagesRequest
 from litellm.types.llms.openai import OpenAIAudioTranscriptionOptionalParams
 from litellm.types.rerank import RerankRequest
@@ -58,6 +62,11 @@ _PARAMS_WITH_CREDENTIAL_ENTRIES: Final = frozenset({"tools", "mcp_servers"})
 _ENTRY_CREDENTIAL_KEYS: Final = frozenset({"authorization", "authorization_token", "headers"})
 
 
+_IMAGE_UPLOAD_PARAMS: Final = frozenset({"image", "mask", "markup"})
+_GEMINI_IMAGE_PARAMS: Final = frozenset(
+    {*IMAGE_CONFIG_FIELDS, "imageSize", "image_size", "aspectRatio", "aspect_ratio"}
+)
+
 _CREDENTIAL_ENTRY: Final = TypeAdapter[dict[str, object]](dict[str, object])
 _CREDENTIAL_ENTRIES: Final = TypeAdapter[list[object]](list[object])
 
@@ -90,8 +99,16 @@ class ModelParamHelper:
         return {
             key: _without_entry_credentials(value) if key in _PARAMS_WITH_CREDENTIAL_ENTRIES else value
             for key, value in model_parameters.items()
-            if key in supported_model_parameters
+            if key in supported_model_parameters or ModelParamHelper.is_image_config_form_field(key)
         }
+
+    @staticmethod
+    def is_image_config_form_field(param: str) -> bool:
+        """
+        Whether the param is an image config entry sent as a multipart form field, like `imageConfig[imageSize]`
+        """
+        field, bracket, _ = param.partition("[")
+        return bool(bracket) and field in IMAGE_CONFIG_FIELDS
 
     @staticmethod
     def get_exclude_params_for_model_parameters() -> set[str]:
@@ -129,6 +146,7 @@ class ModelParamHelper:
         embedding_kwargs: Final = ModelParamHelper._get_litellm_supported_embedding_kwargs()
         transcription_kwargs: Final = ModelParamHelper._get_litellm_supported_transcription_kwargs()
         rerank_kwargs: Final = ModelParamHelper._get_litellm_supported_rerank_kwargs()
+        image_kwargs: Final = ModelParamHelper._get_litellm_supported_image_kwargs()
         responses_api_kwargs: Final = ModelParamHelper._get_litellm_supported_responses_api_kwargs()
         anthropic_messages_kwargs: Final = ModelParamHelper._get_litellm_supported_anthropic_messages_kwargs()
         exclude_kwargs: Final = ModelParamHelper._get_exclude_kwargs()
@@ -138,11 +156,28 @@ class ModelParamHelper:
             embedding_kwargs,
             transcription_kwargs,
             rerank_kwargs,
+            image_kwargs,
             responses_api_kwargs,
             anthropic_messages_kwargs,
         )
         combined_kwargs = combined_kwargs.difference(exclude_kwargs)
         return combined_kwargs
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def get_image_only_llm_api_params() -> frozenset[str]:
+        """
+        Gets the image generation and image edit params that no other call type accepts
+        """
+        return ModelParamHelper._get_litellm_supported_image_kwargs().difference(
+            ModelParamHelper._get_litellm_supported_chat_completion_kwargs(),
+            ModelParamHelper._get_litellm_supported_text_completion_kwargs(),
+            ModelParamHelper._get_litellm_supported_embedding_kwargs(),
+            ModelParamHelper._get_litellm_supported_transcription_kwargs(),
+            ModelParamHelper._get_litellm_supported_rerank_kwargs(),
+            ModelParamHelper._get_litellm_supported_responses_api_kwargs(),
+            ModelParamHelper._get_litellm_supported_anthropic_messages_kwargs(),
+        )
 
     _get_all_llm_api_params = get_all_llm_api_params
 
@@ -185,6 +220,24 @@ class ModelParamHelper:
         Get the litellm supported rerank kwargs
         """
         return set(RerankRequest.model_fields.keys())
+
+    @staticmethod
+    def _get_litellm_supported_image_kwargs() -> frozenset[str]:
+        """
+        Get the litellm supported image generation and image edit kwargs, without the uploaded files
+        """
+        openai_image_kwargs: Final = frozenset(
+            chain.from_iterable(
+                params.__annotations__
+                for params in (
+                    ImageGenerateParamsNonStreaming,
+                    ImageGenerateParamsStreaming,
+                    ImageEditParamsNonStreaming,
+                    ImageEditParamsStreaming,
+                )
+            )
+        )
+        return (openai_image_kwargs | _GEMINI_IMAGE_PARAMS) - _IMAGE_UPLOAD_PARAMS
 
     @staticmethod
     def _get_litellm_supported_embedding_kwargs() -> set[str]:

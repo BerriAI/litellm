@@ -1,4 +1,4 @@
-# With a team claim configured, a JWT naming a team has the team read natively. A team the
+# With a team claim configured, a JWT naming a team has the team read in Rust. A team the
 # database holds is found, and its caller is served. A team the database does not hold, and a JWT
 # naming none, are the core's to refuse.
 enterprise: true

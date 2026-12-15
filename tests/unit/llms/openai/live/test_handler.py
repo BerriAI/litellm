@@ -20,7 +20,7 @@ from litellm.constants import (
     REALTIME_SESSION_SUCCESS_LOGGED_KEY,
     REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES,
 )
-from litellm.cost_calculator import handle_realtime_stream_cost_calculation
+from litellm.cost.realtime.calculator import handle_realtime_stream_cost_calculation
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.openai.live import handler as live_handler
 from litellm.llms.openai.live.handler import LiveAttach, LiveSessionStart, OpenAILiveSessions, parse_live_session_start
