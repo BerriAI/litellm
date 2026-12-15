@@ -2539,8 +2539,6 @@ describe("TeamInfoView - the exact bytes the update call sends", () => {
     mcp_access_groups: [],
     mcp_tool_permissions: {},
     mcp_toolsets: [],
-    agents: [],
-    agent_access_groups: [],
     vector_stores: ["vs-1"],
     skills: [],
   };
@@ -2583,31 +2581,63 @@ describe("TeamInfoView - the exact bytes the update call sends", () => {
     expect(payload.metadata).toMatchObject({ require_trace_id: true });
   });
 
-  const openEditorWithAgents = async (user: ReturnType<typeof userEvent.setup>) => {
+  const openEditorWithAgents = async (user: ReturnType<typeof userEvent.setup>, agents = ["agent-1"]) => {
     vi.mocked(networking.teamInfoCall).mockResolvedValue(
       createMockTeamData({
         models: ["gpt-4"],
-        object_permission: { agents: ["agent-1"], agent_access_groups: ["group-a"] },
+        object_permission: { agents, agent_access_groups: ["group-a"] },
       }),
     );
     vi.mocked(networking.teamUpdateCall).mockResolvedValue({ data: {}, team_id: "123" } as any);
 
-    renderWithProviders(<TeamInfoView {...props} />);
+    const { rerender } = renderWithProviders(<TeamInfoView {...props} />);
     await waitFor(() => expect(screen.queryAllByText("Test Team").length).toBeGreaterThan(0));
     await user.click(screen.getByRole("tab", { name: "Settings" }));
     await user.click(await screen.findByRole("button", { name: /edit settings/i }));
     await screen.findByLabelText("Team Name");
+    return rerender;
   };
 
-  it("resends the stored agents and agent_access_groups when the selector is left untouched", async () => {
+  it("omits stale agent grants on a budget save so a concurrent deployment keeps its grant", async () => {
+    const user = userEvent.setup({ delay: null });
+    const rerender = await openEditorWithAgents(user);
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({
+        models: ["gpt-4"],
+        object_permission: { agents: ["agent-1", "deployed"], agent_access_groups: ["group-a"] },
+      }),
+    );
+    rerender(<TeamInfoView {...props} accessToken="refreshed-test-token" />);
+    await screen.findByLabelText("Team Name");
+    fireEvent.change(screen.getByLabelText("Max Budget (USD)"), { target: { value: "100" } });
+
+    const body = wireBody(await save(user));
+
+    expect(body.max_budget).toBe(100);
+    expect(body.object_permission).not.toHaveProperty("agents");
+    expect(body.object_permission).not.toHaveProperty("agent_access_groups");
+  });
+
+  it("sends only the remaining agents when one is removed", async () => {
+    const user = userEvent.setup({ delay: null });
+    await openEditorWithAgents(user, ["agent-1", "agent-2"]);
+    await user.click(within(screen.getByLabelText("agent-1")).getByRole("button"));
+
+    const body = wireBody(await save(user));
+
+    expect(body.object_permission).toMatchObject({ agents: ["agent-2"] });
+    expect(body.object_permission).not.toHaveProperty("agent_access_groups");
+  });
+
+  it("clears an agent group without replacing concurrent direct grants", async () => {
     const user = userEvent.setup({ delay: null });
     await openEditorWithAgents(user);
+    await user.click(within(screen.getByLabelText("group:group-a")).getByRole("button"));
 
-    const payload = await save(user);
+    const body = wireBody(await save(user));
 
-    const objectPermission = wireBody(payload).object_permission as Record<string, unknown>;
-    expect(objectPermission.agents).toStrictEqual(["agent-1"]);
-    expect(objectPermission.agent_access_groups).toStrictEqual(["group-a"]);
+    expect(body.object_permission).toMatchObject({ agent_access_groups: [] });
+    expect(body.object_permission).not.toHaveProperty("agents");
   });
 
   it("sends empty agents and agent_access_groups arrays after the last agent chip is removed", async () => {
