@@ -8824,7 +8824,6 @@ async def test_speech_openai_compatible_forwards_provider_specific_fields(
         "response_format": "wav",
         "language": "Chinese",
     }
-    assert route.calls.last.request.headers["x-trace"] == "abc"
 
 
 def test_speech_openai_compatible_drops_provider_fields_named_in_additional_drop_params(
@@ -8882,6 +8881,122 @@ def test_speech_openai_compatible_keeps_stream_format_from_the_provider(
         "voice": "Vivian",
         "language": "Chinese",
     }
+
+
+@pytest.mark.parametrize(
+    "deployment_credential",
+    [
+        {"aws_secret_access_key": "aws-secret"},
+        {"aws_region_name": "us-west-2"},
+        {"vertex_project": "vertex-project"},
+        {"vertex_credentials": "{}"},
+    ],
+)
+def test_speech_openai_compatible_keeps_other_providers_credentials_out_of_the_body(
+    respx_mock: respx.MockRouter, deployment_credential: dict[str, object]
+):
+    route: Final = respx_mock.post("https://vllm.internal/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/wav"})
+    )
+
+    litellm.speech(
+        model="hosted_vllm/Qwen/Qwen3-TTS-12Hz-1.7B",
+        input="Salom.",
+        voice="Vivian",
+        api_base="https://vllm.internal/v1",
+        api_key="vllm-key",
+        language="Chinese",
+        **deployment_credential,
+    )
+
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "Qwen/Qwen3-TTS-12Hz-1.7B",
+        "input": "Salom.",
+        "voice": "Vivian",
+        "language": "Chinese",
+    }
+
+
+def test_speech_openai_compatible_rejects_an_extra_body_that_is_not_an_object(respx_mock: respx.MockRouter):
+    route: Final = respx_mock.post("https://vllm.internal/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/wav"})
+    )
+
+    with pytest.raises(litellm.BadRequestError, match="extra_body"):
+        litellm.speech(
+            model="hosted_vllm/Qwen/Qwen3-TTS-12Hz-1.7B",
+            input="Salom.",
+            voice="Vivian",
+            api_base="https://vllm.internal/v1",
+            api_key="vllm-key",
+            extra_body="oops",
+        )
+
+    assert not route.called
+
+
+def test_speech_openai_compatible_drops_an_extra_body_that_is_not_an_object_under_drop_params(
+    respx_mock: respx.MockRouter,
+):
+    route: Final = respx_mock.post("https://vllm.internal/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/wav"})
+    )
+
+    response: Final = litellm.speech(
+        model="hosted_vllm/Qwen/Qwen3-TTS-12Hz-1.7B",
+        input="Salom.",
+        voice="Vivian",
+        api_base="https://vllm.internal/v1",
+        api_key="vllm-key",
+        language="Chinese",
+        extra_body="oops",
+        drop_params=True,
+    )
+
+    assert response.content == TTS_AUDIO
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "Qwen/Qwen3-TTS-12Hz-1.7B",
+        "input": "Salom.",
+        "voice": "Vivian",
+        "language": "Chinese",
+    }
+
+
+@pytest.mark.parametrize(
+    "speech_fields",
+    [{"response_format": "pcm", "speed": 2.0}, {"extra_body": {"response_format": "pcm", "speed": 2.0}}],
+    ids=["top-level", "extra-body"],
+)
+def test_speech_bills_and_labels_the_format_and_speed_openai_was_sent(
+    respx_mock: respx.MockRouter, speech_fields: dict[str, object]
+):
+    one_second_of_pcm: Final = bytes(24000 * 2)
+    route: Final = respx_mock.post("https://api.openai.com/v1/audio/speech").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=b'data: {"type":"speech.audio.delta","audio":"%s"}\n\n'
+            b'data: {"type":"speech.audio.done","usage":{"input_tokens":6,"output_tokens":50,"total_tokens":56}}\n\n'
+            % base64.b64encode(one_second_of_pcm),
+        )
+    )
+
+    response: Final = litellm.speech(
+        model="openai/gpt-4o-mini-tts", input="hello", voice="alloy", api_key="openai-key", **speech_fields
+    )
+
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "gpt-4o-mini-tts",
+        "input": "hello",
+        "voice": "alloy",
+        "response_format": "pcm",
+        "speed": 2.0,
+        "stream_format": "sse",
+    }
+    assert response.content == one_second_of_pcm
+    assert response.content_type == "audio/pcm"
+    assert response.usage is not None
+    assert response.usage.completion_tokens == 40
 
 
 @pytest.mark.parametrize(

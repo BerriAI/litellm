@@ -9901,6 +9901,15 @@ def speech(
                 model=model,
                 llm_provider=custom_llm_provider,
             )
+        speech_request_kwargs: Final = _REQUEST_KWARGS_ADAPTER.validate_python(kwargs)
+        if not isinstance(speech_request_kwargs.get("extra_body") or {}, Mapping) and not (
+            speech_request_kwargs.get("drop_params") or litellm.drop_params
+        ):
+            raise litellm.BadRequestError(
+                message="'extra_body' must be a JSON object for OpenAI TTS",
+                model=model,
+                llm_provider=custom_llm_provider,
+            )
         api_base = (
             api_base  # for deepinfra/perplexity/anyscale/groq/friendliai we check in get_llm_provider and pass in the api base from there
             or litellm.api_base
@@ -9949,9 +9958,7 @@ def speech(
             model=model,
             input=input,
             voice=voice,
-            optional_params=speech_params_for_openai_sdk(
-                optional_params, _REQUEST_KWARGS_ADAPTER.validate_python(kwargs), custom_llm_provider
-            ),
+            optional_params=speech_params_for_openai_sdk(optional_params, speech_request_kwargs, custom_llm_provider),
             api_key=api_key,
             api_base=api_base,
             organization=organization,

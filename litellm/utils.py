@@ -6036,6 +6036,19 @@ def _provider_supports_vertex_params(custom_llm_provider: object) -> bool:
     return bool(getattr(provider_config, "supports_vertex_params", False))
 
 
+def is_kept_out_of_request_body(name: str, custom_llm_provider: object) -> bool:
+    return (
+        name == "aws_bedrock_project_id"
+        or name.startswith("aws_")
+        and custom_llm_provider != "bedrock"
+        and not require_attributes(custom_llm_provider, _SupportsStartswith, "startswith").startswith("sagemaker")
+        or name == "hf_model_name"
+        and custom_llm_provider != "sagemaker"
+        or name.startswith("vertex_")
+        and not _provider_supports_vertex_params(custom_llm_provider)
+    )
+
+
 class PreProcessNonDefaultParams:
     @staticmethod
     def base_pre_process_non_default_params(
@@ -6047,23 +6060,7 @@ class PreProcessNonDefaultParams:
         additional_endpoint_specific_params: list[str],
     ) -> dict:
         for k, v in special_params.items():
-            if k == "aws_bedrock_project_id":
-                # sent as a request header (read from litellm_params by the
-                # bedrock-mantle configs), never as a request body field
-                continue
-            if (
-                k.startswith("aws_")
-                and (
-                    custom_llm_provider != "bedrock"
-                    and not require_attributes(custom_llm_provider, _SupportsStartswith, "startswith").startswith(
-                        "sagemaker"
-                    )
-                )
-                or k == "hf_model_name"
-                and custom_llm_provider != "sagemaker"
-                or k.startswith("vertex_")
-                and not _provider_supports_vertex_params(custom_llm_provider)
-            ):  # allow dynamically setting boto3 init logic
+            if is_kept_out_of_request_body(k, custom_llm_provider):
                 continue
             passed_params[k] = v
 
@@ -12966,21 +12963,31 @@ def get_non_default_transcription_params(kwargs: Mapping[str, object]) -> dict[s
 
 
 SPEECH_FIELDS_KEPT_FROM_PROVIDER: Final = ("stream_format",)
+OPENAI_SPEECH_FIELDS: Final = frozenset(("response_format", "speed", "instructions"))
 SPEECH_KWARGS_KEPT_FROM_PROVIDER: Final = frozenset(
     ("user", "extra_headers", "drop_params", "additional_drop_params", *SPEECH_FIELDS_KEPT_FROM_PROVIDER)
 )
 _SPEECH_PARAMS: Final = TypeAdapter(Mapping[str, object])
 
 
+def _is_sent_in_speech_body(key: str, value: object, custom_llm_provider: str) -> bool:
+    return not is_kept_out_of_request_body(key, custom_llm_provider) and (
+        key != "extra_body" or isinstance(value, Mapping)
+    )
+
+
 def speech_params_for_openai_sdk(
     optional_params: Mapping[str, object], kwargs: Mapping[str, object], custom_llm_provider: str
 ) -> Mapping[str, object]:
     additional_drop_params: Final = kwargs.get("additional_drop_params")
-    extra_headers: Final = kwargs.get("extra_headers")
     merged: Final = _SPEECH_PARAMS.validate_python(
         add_provider_specific_params_to_optional_params(
             optional_params=dict(optional_params),
-            passed_params=filter_out_litellm_params(kwargs, excluding=SPEECH_KWARGS_KEPT_FROM_PROVIDER),
+            passed_params={
+                key: value
+                for key, value in filter_out_litellm_params(kwargs, excluding=SPEECH_KWARGS_KEPT_FROM_PROVIDER).items()
+                if _is_sent_in_speech_body(key, value, custom_llm_provider)
+            },
             custom_llm_provider=custom_llm_provider,
             openai_params=[],
             additional_drop_params=(
@@ -12993,9 +13000,12 @@ def speech_params_for_openai_sdk(
             ),
         )
     )
+    extra_body: Final = _SPEECH_PARAMS.validate_python(merged.get("extra_body") or {})
+    provider_fields: Final = {key: value for key, value in extra_body.items() if key not in OPENAI_SPEECH_FIELDS}
     return {
-        **{key: value for key, value in merged.items() if key != "extra_body" or value},
-        **({"extra_headers": extra_headers} if isinstance(extra_headers, Mapping) and extra_headers else {}),
+        **{key: value for key, value in merged.items() if key != "extra_body"},
+        **{key: value for key, value in extra_body.items() if key in OPENAI_SPEECH_FIELDS},
+        **({"extra_body": provider_fields} if provider_fields else {}),
     }
 
 
