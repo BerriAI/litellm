@@ -476,6 +476,27 @@ async def test_create_aiohttp_transport_with_shared_session():
 
 
 @pytest.mark.asyncio
+async def test_shared_session_does_not_resend_writes_at_transport_layer():
+    """
+    aiohttp resends idempotent methods once on a dropped pooled connection,
+    below the handler's no-resend guard. A shared session created outside
+    the transport factory must get the same no-resend setting, or a PUT or
+    DELETE the upstream already read would reach it twice.
+    """
+    import aiohttp
+
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    shared_session = aiohttp.ClientSession()
+    try:
+        assert shared_session._retry_connection is True
+        AsyncHTTPHandler.create_aiohttp_transport(shared_session=shared_session)
+        assert shared_session._retry_connection is False
+    finally:
+        await shared_session.close()
+
+
+@pytest.mark.asyncio
 async def test_async_handler_with_shared_session():
     """Test AsyncHTTPHandler initialization with shared session"""
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler

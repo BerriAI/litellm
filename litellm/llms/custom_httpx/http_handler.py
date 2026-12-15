@@ -1850,6 +1850,9 @@ class AsyncHTTPHandler:
             expected_keepalive_timeout=effective_keepalive_timeout,
         )
         if matched_session is not None:
+            # The shared session is created outside this factory, so it
+            # needs the same no-resend setting as factory sessions.
+            matched_session._retry_connection = False  # pyright: ignore[reportPrivateUsage]  # see session_factory above
             verbose_logger.debug("SHARED SESSION: Reusing existing ClientSession (ID: %s)", id(matched_session))
             return LiteLLMAiohttpTransport(
                 client=matched_session,
