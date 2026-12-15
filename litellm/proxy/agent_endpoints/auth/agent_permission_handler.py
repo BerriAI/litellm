@@ -29,6 +29,7 @@ from litellm.proxy.agent_endpoints.auth.agent_access_groups import (
 )
 from litellm.proxy.agent_endpoints.auth.agent_caller import agent_caller_auth
 from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_agent_policy
+from litellm.proxy.change_requests.agent_grant import team_restricts_agents
 from litellm.proxy.mcp_server.ui_session_utils import build_effective_auth_contexts
 from litellm.repositories.table_repositories import AgentsRepository
 from litellm.types.agents import AgentResponse
@@ -214,6 +215,8 @@ class AgentRequestHandler:
         agent_id: str,
         user_api_key_auth: UserAPIKeyAuth | None = None,
         resolve_ceiling: CeilingResolver = resolve_agent_access_group_ceiling,
+        *,
+        dashboard_team_id: str | None = None,
     ) -> bool:
         """
         Check if a specific agent is allowed for the given user/key.
@@ -221,6 +224,7 @@ class AgentRequestHandler:
         Args:
             agent_id: The agent ID to check
             user_api_key_auth: User authentication info
+            dashboard_team_id: The team whose membership the dashboard caller has already verified.
 
         Returns:
             bool: True if agent is allowed, False otherwise
@@ -258,9 +262,19 @@ class AgentRequestHandler:
                     and not user_api_key_auth.authenticated_by_custom_auth
                     else user_api_key_auth
                 )
+                # Reload the key to catch revocations, then keep a dashboard proposal scoped to its selected team.
+                team_id: Final = (
+                    dashboard_team_id
+                    if authority.team_id == UI_TEAM_ID and dashboard_team_id is not None
+                    else authority.team_id
+                )
                 fresh_auth: Final = authority.model_copy(
                     update=MappingProxyType(
-                        {"requires_fresh_policy": True, "agent_caller": user_api_key_auth.agent_caller}
+                        {
+                            "requires_fresh_policy": True,
+                            "agent_caller": user_api_key_auth.agent_caller,
+                            "team_id": team_id,
+                        }
                     )
                 )
                 explicit: Final = await _granted_agent_ids(
@@ -270,11 +284,28 @@ class AgentRequestHandler:
                 )
                 return target.agent_id in explicit
 
-        match await AgentRequestHandler.resolve_agent_access(
-            user_api_key_auth,
-            resolve_ceiling,
-            strict=bool(user_api_key_auth is not None and user_api_key_auth.requires_fresh_policy),
-        ):
+        strict: Final = bool(user_api_key_auth is not None and user_api_key_auth.requires_fresh_policy)
+        access: Final = await AgentRequestHandler.resolve_agent_access(
+            user_api_key_auth, resolve_ceiling, strict=strict
+        )
+        if AgentRequestHandler.allows_unmanaged_agent(access, agent_id):
+            return True
+        if strict or user_api_key_auth is None or user_api_key_auth.team_id in (None, UI_TEAM_ID):
+            return False
+
+        from litellm.proxy.change_requests.routes import change_requests_enabled
+
+        if not change_requests_enabled():
+            return False
+        # A peer can still hold the pre-deploy team. Recheck the full policy against the writer.
+        current: Final = await AgentRequestHandler.resolve_agent_access(user_api_key_auth, resolve_ceiling, strict=True)
+        return AgentRequestHandler.allows_unmanaged_agent(current, agent_id)
+
+    @staticmethod
+    def allows_unmanaged_agent(access: AgentAccess, agent_id: str) -> bool:
+        from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+
+        match access:
             case UnrestrictedAgentAccess():
                 return True
             case RestrictedAgentAccess(allowed_agent_ids):
@@ -567,7 +598,7 @@ class AgentRequestHandler:
         # 2. Also include agents from team's access_group_ids (unified access groups)
         team_access_group_ids: Final = tuple(team.access_group_ids or ())
 
-        if not direct_agents and not declared_access_groups and not team_access_group_ids:
+        if not team_restricts_agents(object_permissions, team_access_group_ids):
             return UnrestrictedAgentAccess()
 
         access_group_agents: Final = (

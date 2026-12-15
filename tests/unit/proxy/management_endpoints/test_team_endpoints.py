@@ -12337,6 +12337,8 @@ async def test_update_team_clears_explicitly_null_member_model_budget_and_evicts
         call(key="customer_app_budget:member-budget-1"),
         call(key="team_member_default_budget:member-budget-1"),
         call(key="team_member_default_budget:member-budget-1"),
+        call(key=AuthObject.team("standalone-team-123").key),
+        call(key=AuthObject.customer_app("team", "standalone-team-123").key),
     ]
 
 
@@ -12411,6 +12413,8 @@ async def test_update_team_persists_member_model_budget_to_default_budget_row(
         call(key="customer_app_budget:member-budget-1"),
         call(key="team_member_default_budget:member-budget-1"),
         call(key="team_member_default_budget:member-budget-1"),
+        call(key=AuthObject.team("standalone-team-123").key),
+        call(key=AuthObject.customer_app("team", "standalone-team-123").key),
     ]
 
 
@@ -14110,6 +14114,52 @@ async def test_team_info_hydrates_member_names_and_emails_from_the_user_table():
     ]
     find_many.assert_awaited_once()
     assert find_many.await_args.kwargs["where"] == {"user_id": {"in": ["already-stored", "no-email-on-roster"]}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reject", [False, True])
+async def test_team_aliases_wait_for_permission_validation_and_share_its_transaction(reject: bool) -> None:
+    from litellm.proxy.management_endpoints import team_endpoints
+
+    database = MagicMock()
+    transaction = database.tx.return_value.__aenter__.return_value
+    transaction.query_raw = AsyncMock(return_value=[{"team_id": "t", "model_id": 7}])
+    transaction.litellm_teamtable.update = AsyncMock(return_value=LiteLLM_TeamTable(team_id="t"))
+    aliases = AsyncMock(return_value=9)
+    permissions = AsyncMock(side_effect=HTTPException(400, "Invalid permissions") if reject else None)
+    with patch.object(team_endpoints, "handle_update_object_permission", permissions):
+        write = team_endpoints._write_team_update(
+            database, "t", {"object_permission": {}}, None, None, write_aliases=aliases
+        )
+        if reject:
+            with pytest.raises(HTTPException, match="Invalid permissions"):
+                await write
+            aliases.assert_not_awaited()
+            transaction.litellm_teamtable.update.assert_not_awaited()
+        else:
+            await write
+            aliases.assert_awaited_once_with(permissions.await_args.kwargs["transaction"], 7)
+            assert aliases.await_args.args[0].db is transaction
+            assert transaction.litellm_teamtable.update.await_args.kwargs["data"]["model_id"] == 9
+
+
+@pytest.mark.asyncio
+async def test_team_cache_invalidation_removes_all_cached_entries() -> None:
+    from litellm.proxy.auth import auth_checks
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    cache: Final = UserApiKeyCache()
+    keys: Final = (AuthObject.team("t"), AuthObject.team_alias("alias"), AuthObject.customer_app("team", "t"))
+    for key in keys:
+        await cache.async_set_cache(key, "stale")
+        assert await cache.async_get_cache(key) == "stale"
+
+    with patch.object(auth_checks, "publish_cache_invalidation", AsyncMock()) as publish:
+        await auth_checks.delete_cache_team_object("t", "alias", cache, None)
+
+    for key in keys:
+        assert await cache.async_get_cache(key) is None
+    assert publish.await_args_list == [call(cache_key=key.key) for key in keys]
 
 
 @pytest.mark.asyncio

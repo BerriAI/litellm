@@ -24,7 +24,13 @@ from litellm.proxy.auth.auth_object_prefetch import AuthObjectRefs, prefetch_aut
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.rust_bridge._rust import RedisStoreError
-from tests.unit.proxy.rust_auth_stores import FakeKeyOwnersStore, RustAuthStores, install_rust_auth_stores
+from tests.unit.proxy.rust_auth_stores import (
+    FakeKeyOwnersStore,
+    FakeTeamStore,
+    RustAuthStores,
+    install_rust_auth_stores,
+    native_database_failure,
+)
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 
 USER_ID = "prefetch-user"
@@ -235,6 +241,102 @@ async def test_partial_redis_hit_queries_only_the_missing_objects(owners: FakeKe
     del seeded.redis[f"org_id:{ORG_ID}:with_budget"]
     await prefetch_auth_objects(refs=_refs(), user_api_key_cache=_cache(seeded), prisma_client=prisma)
     assert owners.lookups[-1] == (None, None, None, ORG_ID, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replica", [False, True])
+async def test_team_misses_bypass_stale_batched_rows_with_change_requests_or_a_replica(
+    stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch, replica: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_change_requests": not replica})
+    monkeypatch.setenv("DATABASE_URL_READ_REPLICA", "fake-replica" if replica else "")
+    committed = {**TEAM_ROW, "max_budget": 55.0}
+    stores.team.rows[TEAM_ID] = TEAM_ROW if replica else committed
+    stores.team.writer = {TEAM_ID: committed}
+    cache = _cache(FakeAuthCache())
+    prisma = _prisma()
+
+    await prefetch_auth_objects(refs=_refs(), user_api_key_cache=cache, prisma_client=prisma)
+    team = await get_team_object(team_id=TEAM_ID, prisma_client=prisma, user_api_key_cache=cache)
+
+    assert team.max_budget == 55.0
+    assert stores.team.lookups == [(TEAM_ID, replica)]
+
+
+@pytest.mark.asyncio
+async def test_ordinary_team_read_survives_a_writer_outage_without_caching_replica_data(
+    stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setenv("DATABASE_URL_READ_REPLICA", "fake-replica")
+    stores.team.rows[TEAM_ID] = TEAM_ROW
+    stores.team.writer = {TEAM_ID: native_database_failure("unreachable")}
+    cache = _cache(FakeAuthCache())
+    prisma = _prisma()
+
+    during = await get_team_object(team_id=TEAM_ID, prisma_client=prisma, user_api_key_cache=cache)
+    stores.team.writer = {TEAM_ID: {**TEAM_ROW, "max_budget": 55.0}}
+    after = await get_team_object(team_id=TEAM_ID, prisma_client=prisma, user_api_key_cache=cache)
+
+    assert (during.max_budget, after.max_budget) == (500.0, 55.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["explicit", "strict", "review", "invalid", "capacity"])
+async def test_team_reads_that_require_the_writer_never_use_the_replica(
+    stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.repositories.strict_cache_refill import release_strict_cache_refill, require_strict_cache_refill
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_change_requests": mode == "review"})
+    monkeypatch.setenv("DATABASE_URL_READ_REPLICA", "fake-replica")
+    stores.team.rows[TEAM_ID] = TEAM_ROW
+    stores.team.writer = {
+        TEAM_ID: native_database_failure(
+            "other" if mode == "invalid" else "capacity" if mode == "capacity" else "unreachable"
+        )
+    }
+    token = require_strict_cache_refill() if mode == "strict" else None
+    try:
+        with pytest.raises(HTTPException) as failure:
+            await get_team_object(
+                team_id=TEAM_ID,
+                prisma_client=_prisma(),
+                user_api_key_cache=_cache(FakeAuthCache()),
+                check_db_only=mode == "explicit",
+            )
+        assert failure.value.status_code == 503
+        assert (TEAM_ID, False) not in stores.team.lookups
+    finally:
+        if token is not None:
+            release_strict_cache_refill(token)
+
+
+@pytest.mark.asyncio
+async def test_a_team_read_started_before_eviction_cannot_repopulate_the_old_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = _cache(FakeAuthCache())
+    prisma = _prisma()
+
+    class UpdatingTeamStore(FakeTeamStore):
+        async def find_with_model_aliases(self, team_id: str, *, use_writer: bool = False) -> str | None:
+            row = await super().find_with_model_aliases(team_id, use_writer=use_writer)
+            if len(self.lookups) == 1:
+                self.rows[team_id] = {**TEAM_ROW, "max_budget": 55.0}
+                await cache.async_delete_cache(AuthObject.team(team_id).key)
+            return row
+
+    install_rust_auth_stores(monkeypatch, RustAuthStores(team=UpdatingTeamStore(rows={TEAM_ID: TEAM_ROW})))
+    first = await get_team_object(team_id=TEAM_ID, prisma_client=prisma, user_api_key_cache=cache)
+    second = await get_team_object(team_id=TEAM_ID, prisma_client=prisma, user_api_key_cache=cache)
+
+    assert (first.max_budget, second.max_budget) == (500.0, 55.0)
 
 
 @pytest.mark.asyncio

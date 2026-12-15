@@ -5009,6 +5009,7 @@ async def test_get_team_object_raises_404_when_not_found(monkeypatch: pytest.Mon
 
     mock_cache = MagicMock()
     mock_cache.async_get_cache = AsyncMock(return_value=None)
+    mock_cache.lease = AsyncMock()
 
     with pytest.raises(HTTPException) as exc_info:
         await get_team_object(
@@ -5038,7 +5039,8 @@ async def test_get_team_object_check_db_only_reads_writer_through_the_shared_loa
     prisma = MagicMock()
     cache = MagicMock()
     cache.async_get_cache = AsyncMock(return_value=None)
-    cache.async_set_cache = AsyncMock()
+    cache.lease = AsyncMock()
+    cache.async_set_leased = AsyncMock(return_value=True)
     shared_loader = AsyncMock(wraps=auth_checks._get_team_object_from_user_api_key_cache)
 
     with patch.object(auth_checks, "_get_team_object_from_user_api_key_cache", shared_loader):
@@ -5048,7 +5050,7 @@ async def test_get_team_object_check_db_only_reads_writer_through_the_shared_loa
     assert shared_loader.await_args.kwargs["use_writer"] is True
     store.writer.assert_awaited_once()
     store.reader.assert_not_awaited()
-    cache.async_set_cache.assert_awaited_once()
+    cache.async_set_leased.assert_awaited_once()
 
 
 class _SplitStore:
@@ -5109,7 +5111,8 @@ async def test_get_team_object_loads_model_aliases_relation(monkeypatch):
     )
     mock_cache = MagicMock()
     mock_cache.async_get_cache = AsyncMock(return_value=None)
-    mock_cache.async_set_cache = AsyncMock()
+    mock_cache.lease = AsyncMock()
+    mock_cache.async_set_leased = AsyncMock(return_value=True)
 
     team = await get_team_object(
         team_id="team-aliases",
@@ -5134,6 +5137,7 @@ async def test_get_team_object_distinguishes_absent_team_from_unreadable_row(
 
     mock_cache = MagicMock()
     mock_cache.async_get_cache = AsyncMock(return_value=None)
+    mock_cache.lease = AsyncMock()
 
     _install_store(monkeypatch, RustTeamRepository, AsyncMock(return_value=None))
     with pytest.raises(TeamNotFoundError) as absent_info:
@@ -12777,12 +12781,13 @@ async def test_authoritative_team_permission_outage_cannot_drop_the_teams_restri
     rust_auth_stores.object_permission.writer["team-permission"] = RuntimeError("unavailable")
     cache: Final = MagicMock()
     cache.async_get_cache = AsyncMock()
-    cache.async_set_cache = AsyncMock()
+    cache.lease = AsyncMock()
+    cache.async_set_leased = AsyncMock()
     with pytest.raises(HTTPException) as failure:
         await get_team_object(row.team_id, client, cache, check_db_only=True)
     assert failure.value.status_code == 503
     assert rust_auth_stores.object_permission.lookups == [("team-permission", True)]
-    cache.async_set_cache.assert_not_awaited()
+    cache.async_set_leased.assert_not_awaited()
 
 
 @pytest.mark.asyncio

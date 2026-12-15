@@ -134,6 +134,7 @@ from litellm.proxy.common_utils.user_api_key_cache import (
     MODEL_ACCESS_GROUP_REGISTRY_OVERFLOW_SENTINEL,
     NO_TEAM_MEMBERSHIP_SENTINEL,
     TAG_REGISTRY_OVERFLOW_SENTINEL,
+    CacheLease,
     UserApiKeyCache,
     get_management_object_ttl,
 )
@@ -3391,6 +3392,8 @@ async def cache_team_object(
     team_table: LiteLLM_TeamTableCachedObj,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging | None,
+    *,
+    lease: CacheLease | None = None,
 ) -> None:
     ## CACHE REFRESH TIME!
     team_table.last_refreshed_at = time.time()
@@ -3403,14 +3406,18 @@ async def cache_team_object(
 
     await _invalidate_usage_cache_entry(usage_cache, key.key, redis_shared=redis_shared, stale="team object")
 
-    # team_id is the table primary key — guaranteed unique, safe to write.
-    await _cache_management_object(
-        key=key,
-        value=team_table,
-        user_api_key_cache=user_api_key_cache,
-        proxy_logging_obj=proxy_logging_obj,
-        model_type=LiteLLM_TeamTableCachedObj,
-    )
+    if lease is None:
+        await _cache_management_object(
+            key=key,
+            value=team_table,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+            model_type=LiteLLM_TeamTableCachedObj,
+        )
+    elif not await user_api_key_cache.async_set_leased(
+        lease, team_table, get_management_object_ttl(user_api_key_cache)
+    ):
+        return
 
     # Invalidate the alias-keyed cache so the JWT auth path with
     # `team_alias_jwt_field` (which reads via `get_team_object_by_alias`)
@@ -3624,7 +3631,7 @@ async def delete_cache_team_object(
 
     for key in keys:
         try:
-            user_api_key_cache.delete_cache(key=key)
+            await user_api_key_cache.async_delete_cache(key=key)
 
             ## UPDATE REDIS CACHE ##
             if proxy_logging_obj is not None:
@@ -3817,6 +3824,48 @@ async def _get_team_db_check(
     return response
 
 
+async def _read_team_with_permissions(
+    team_id: str,
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging | None,
+    *,
+    team_id_upsert: bool | None = None,
+    read_writer: bool,
+) -> LiteLLM_TeamTableCachedObj:
+    team: Final = await _get_team_db_check(
+        team_id=team_id,
+        prisma_client=prisma_client,
+        team_id_upsert=team_id_upsert,
+        use_writer=read_writer,
+    )
+    if team is None:
+        raise TeamNotFoundError(team_id=team_id)
+
+    # Load object_permission if object_permission_id exists but object_permission is not loaded
+    if team.object_permission_id and not team.object_permission:
+        try:
+            team.object_permission = await get_object_permission(
+                object_permission_id=team.object_permission_id,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                parent_otel_span=None,
+                proxy_logging_obj=proxy_logging_obj,
+                check_db_only=read_writer,
+            )
+        except Exception as e:
+            if read_writer:
+                raise
+            verbose_proxy_logger.debug(
+                "Failed to load object_permission for team %s with object_permission_id=%s: %s",
+                team_id,
+                team.object_permission_id,
+                e,
+            )
+
+    return team
+
+
 async def _get_team_object_from_user_api_key_cache(
     team_id: str,
     prisma_client: PrismaClient,
@@ -3834,45 +3883,31 @@ async def _get_team_object_from_user_api_key_cache(
         last_db_access_time=last_db_access_time,
         db_cache_expiry=db_cache_expiry,
     )
-    if should_check_db:
-        response = await _get_team_db_check(
-            team_id=team_id,
-            prisma_client=prisma_client,
-            team_id_upsert=team_id_upsert,
-            use_writer=use_writer or strict_cache_refill(),
-        )
-        # The database answered and the row is not there. Distinct from every
-        # other failure here, which leaves the team's grant unknown.
-        if response is None:
-            raise TeamNotFoundError(team_id=team_id)
-    else:
-        response = None
-
-    if response is None:
+    if not should_check_db:
         raise Exception
 
-    _response: Final = response
+    lease: Final = await user_api_key_cache.lease(AuthObject.team(team_id))
+    writer_required: Final = use_writer or strict_cache_refill()
+    replica_configured: Final = bool(os.getenv("DATABASE_URL_READ_REPLICA"))
+    try:
+        _response: Final = await _read_team_with_permissions(
+            team_id,
+            prisma_client,
+            user_api_key_cache,
+            proxy_logging_obj,
+            team_id_upsert=team_id_upsert,
+            read_writer=writer_required or replica_configured,
+        )
+    except RustDatabaseFailure as error:
+        if error.kind != "unreachable" or writer_required or team_id_upsert:
+            raise
+        from litellm.proxy.change_requests.routes import change_requests_enabled
 
-    # Load object_permission if object_permission_id exists but object_permission is not loaded
-    if _response.object_permission_id and not _response.object_permission:
-        try:
-            _response.object_permission = await get_object_permission(
-                object_permission_id=_response.object_permission_id,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                parent_otel_span=None,
-                proxy_logging_obj=proxy_logging_obj,
-                check_db_only=use_writer,
-            )
-        except Exception as e:
-            if use_writer or strict_cache_refill():
-                raise
-            verbose_proxy_logger.debug(
-                "Failed to load object_permission for team %s with object_permission_id=%s: %s",
-                team_id,
-                _response.object_permission_id,
-                e,
-            )
+        if not replica_configured or change_requests_enabled():
+            raise
+        return await _read_team_with_permissions(
+            team_id, prisma_client, user_api_key_cache, proxy_logging_obj, read_writer=False
+        )
 
     # save the team object to cache
     await cache_team_object(
@@ -3880,6 +3915,7 @@ async def _get_team_object_from_user_api_key_cache(
         team_table=_response,
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
+        lease=lease,
     )
 
     # save to db access time
