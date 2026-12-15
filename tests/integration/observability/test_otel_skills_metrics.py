@@ -8,7 +8,7 @@ from typing import Final
 
 import pytest
 import yaml
-from integration._support.client import JSON_OBJECT, Gateway, eventually, gateway_from_environment, string_value
+from integration._support.client import JSON_OBJECT, Gateway, gateway_from_environment, held, string_value
 from integration._support.process import owned_proxy_process
 from integration.observability.test_otel_metric_metadata_keys import DURATION, Datapoint, MetricsSink, metrics_sink
 
@@ -66,6 +66,14 @@ def _skills_durations(points: tuple[Datapoint, ...]) -> tuple[Datapoint, ...]:
     )
 
 
+def _skills_management_without_a_model(points: tuple[Datapoint, ...]) -> bool:
+    return bool(points) and all(
+        point.attributes.get("gen_ai.operation.name") == "litellm.skills_management"
+        and "gen_ai.request.model" not in point.attributes
+        for point in points
+    )
+
+
 def test_skills_calls_record_skills_management_without_a_model(rig: Rig) -> None:
     created: Final = rig.proxy.request_multipart(
         SKILLS,
@@ -82,7 +90,9 @@ def test_skills_calls_record_skills_management_without_a_model(rig: Rig) -> None
     )
     assert statuses == (200, 200, 200)
 
-    recorded: Final = eventually(lambda: _skills_durations(rig.sink.datapoints()), bool, seconds=40)
-
-    assert {point.attributes.get("gen_ai.operation.name") for point in recorded} == {"litellm.skills_management"}
-    assert [point for point in recorded if "gen_ai.request.model" in point.attributes] == []
+    held(
+        lambda: _skills_durations(rig.sink.datapoints()),
+        _skills_management_without_a_model,
+        holding=3,
+        seconds=40,
+    )
