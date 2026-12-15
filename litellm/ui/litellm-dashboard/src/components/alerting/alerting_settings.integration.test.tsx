@@ -25,6 +25,7 @@ const renderSettings = async (slackAlerting: boolean) => {
   alertingSettingsCall.mockResolvedValue([
     setting("daily_report_frequency", "Integer", 43200),
     setting("budget_alert_ttl", "Integer", 86400),
+    setting("outage_alert_ttl", "Integer", null),
     setting("slack_alerting", "Boolean", slackAlerting),
   ]);
   renderWithProviders(
@@ -53,6 +54,21 @@ describe("AlertingSettings save", () => {
     expect(updateConfigFieldSetting).toHaveBeenNthCalledWith(1, "sk-test", "alerting_args", {
       daily_report_frequency: 7200,
       budget_alert_ttl: 86400,
+    });
+    expect(updateConfigFieldSetting).toHaveBeenNthCalledWith(2, "sk-test", "alerting", ["slack"]);
+  });
+
+  it("omits unset and reset fields when saving", async () => {
+    await renderSettings(true);
+
+    const budget = screen.getByDisplayValue("86400");
+    fireEvent.change(budget, { target: { value: "90000" } });
+    fireEvent.click(screen.getByRole("button", { name: "Reset budget_alert_ttl" }));
+    fireEvent.click(screen.getByRole("button", { name: "Update Settings" }));
+
+    await waitFor(() => expect(updateConfigFieldSetting).toHaveBeenCalledTimes(2));
+    expect(updateConfigFieldSetting).toHaveBeenNthCalledWith(1, "sk-test", "alerting_args", {
+      daily_report_frequency: 43200,
     });
     expect(updateConfigFieldSetting).toHaveBeenNthCalledWith(2, "sk-test", "alerting", ["slack"]);
   });
