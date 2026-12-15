@@ -48,10 +48,11 @@ for i = 2, #KEYS do
 end
 local selected = 2
 if session == '1' then
+    local moved = pin and not pinned
     pinned = pinned or best
     redis.call('SET', KEYS[1], KEYS[pinned], 'EX', pin_ttl)
     selected = pinned
-    if retry > 0 then
+    if retry > 0 and not moved then
         local alternate = retry % (#KEYS - 1)
         if alternate > 0 then
             selected = alternate + 1
@@ -254,6 +255,7 @@ class RouterPodSessionStore:
             now: Final = self._clock()
             self._prune_idle(now)
             pinned, expiry = self._pins.get(pin_key, ("", now))
+            moved: Final = expiry > now and pinned not in pods
             can_pin: Final = session is not None and (pin_key in self._pins or len(self._pins) < _LOCAL_PIN_LIMIT)
             primary: Final = (
                 pods[0]
@@ -263,7 +265,7 @@ class RouterPodSessionStore:
                 else min(pods, key=lambda pod: self._count(pod, now))
             )
             ranked: Final = (primary, *(pod for pod in pods if pod != primary))
-            selected: Final = ranked[retry % len(pods)] if session is not None else primary
+            selected: Final = ranked[retry % len(pods)] if session is not None and not moved else primary
             if can_pin:
                 self._pins[pin_key] = (primary, now + KUBERNETES_POD_SESSION_TTL_SECONDS)
                 self._pins.move_to_end(pin_key)

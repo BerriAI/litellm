@@ -214,6 +214,7 @@ from litellm.router_rust.surface.health import (
     failure_already_logged,
     failure_status,
     first_cooldown,
+    log_pod_cooldown,
     logged_call,
 )
 from litellm.router_rust.surface.health_routing import (
@@ -297,6 +298,7 @@ from litellm.router_utils.endpoint_eligibility import endpoint_for_call, selecte
 from litellm.router_utils.kubernetes_pod_discovery import (
     KubernetesPod,
     KubernetesPodDiscovery,
+    PodScope,
     async_resolve_pods_after_bound,
     resolve_pods_after_bound,
 )
@@ -1639,7 +1641,7 @@ class RustCore(
         self._port: Final = _EndpointPort(self)
         self._endpoints: Final = RustEndpoints(self._port, config)
         # The resolver every picked deployment with `kubernetes_pod_discovery` goes through.
-        self._pod_discovery: KubernetesPodDiscovery = KubernetesPodDiscovery()
+        self._pod_discovery: KubernetesPodDiscovery = KubernetesPodDiscovery(cooldowns=self._cooldowns.cooldown_store)
         general: Final = config.get("router_general_settings", _DEFAULT_GENERAL_SETTINGS)
         self._general_settings: object = general or RouterGeneralSettings()
         self._registry_view: RouterRegistry | None = None
@@ -3344,7 +3346,7 @@ class RustCore(
         request: Mapping[str, object],
         origin: Mapping[str, object],
         failure: BaseException,
-        pod_scope: Mapping[str, str],
+        pod_scope: PodScope,
     ) -> "RouterCall[_CallSteps]":
         start: Final = self._handle.retry_stream if recovery == "retry" else self._handle.fallback_stream
         plan: Final = generic_plan(op)
@@ -3430,7 +3432,7 @@ class RustCore(
         origin: Mapping[str, object],
         failure: BaseException,
         *,
-        pod_scope: Mapping[str, str],
+        pod_scope: PodScope,
         caller_key_origin: str | None = None,
     ) -> "tuple[object, int, int] | BaseException":
         """A same-group retry of a stream that failed before content: the retried response (without the
@@ -5281,9 +5283,7 @@ class _Driver:
                 self._cooldown_set(event)
                 continue
             if event.get("kind") == "pod_cooldown_set":
-                self._core.cool_down_pod(
-                    event.get("deployment_id"), event.get("pod"), event.get("cooldown_time"), sync=self._plan.sync
-                )
+                log_pod_cooldown(event.get("deployment_id"), event.get("pod"), event.get("cooldown_time"))
                 continue
             if event.get("kind") == "selected":
                 self._selected(event)

@@ -35,6 +35,13 @@ def test_pod_pins_slide_and_retry_does_not_move_the_pin() -> None:
     assert _reserve(store, "session", ("b", "c"), 0, "removed").ip == "c"
 
 
+def test_a_retry_after_the_pinned_pod_left_the_candidates_lands_on_the_new_pin() -> None:
+    store: Final = RouterPodSessionStore(_Clock())
+    assert _reserve(store, "session", ("a", "b", "c"), 0, "first").ip == "a"
+    retry: Final = _reserve(store, "session", ("b", "c"), 1, "retry")
+    assert _reserve(store, "session", ("b", "c"), 0, "next").ip == retry.ip
+
+
 def test_abandoned_attempt_expires_even_if_the_pod_remains_busy() -> None:
     clock: Final = _Clock()
     store: Final = RouterPodSessionStore(clock)

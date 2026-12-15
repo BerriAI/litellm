@@ -422,6 +422,12 @@ pub struct Refused {
     pub resets_in: Duration,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedPod {
+    pub id: Arc<str>,
+    pub siblings: Arc<[String]>,
+}
+
 /// One failed attempt, as typed facts the retry, fallback and cooldown rules decide by.
 #[derive(Clone, Debug, thiserror::Error)]
 #[error("the deployment call failed with {kind}")]
@@ -465,7 +471,7 @@ pub struct AttemptError {
     /// One of `_should_run_cooldown_logic`'s per-caller exits holds (`_is_per_user_provider_request`
     /// or a per-user Copilot deployment): the failure is counted but never cools the deployment.
     pub caller_scoped: bool,
-    pub pod: Option<Arc<str>>,
+    pub pod: Option<FailedPod>,
     /// The exception has no `status_code` (Python's status `""`): `_is_cooldown_required` holds
     /// no cooldown for it, unlike a status the host could not read, which cools down as a 500.
     pub status_absent: bool,

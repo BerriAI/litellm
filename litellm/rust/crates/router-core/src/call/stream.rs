@@ -12,7 +12,7 @@ use serde::Deserialize;
 use super::{
     Failed, FallbackChain, FallbackHop, Level, Lists, Target, Tried, context_window_refusal,
     counting, ends_call, fallback_lookup, group_members, refused_by_provider,
-    retry_deployment_count,
+    retry_deployment_count, retry_skips,
 };
 use crate::{
     Call, Router, RouterStateSnapshot,
@@ -433,9 +433,14 @@ impl<H: RouterHost> Call<'_, H> {
             }
             _ => 0,
         };
-        if let Some(id) = refused_by.filter(|_| failure.pod.is_some()) {
-            inputs.skipped_ids.push(id.to_owned());
+        let mut benched_ids: Vec<String> = Vec::new();
+        if let Some(id) = refused_by
+            && self.pod_cooling(&failure).await
+        {
+            benched_ids.push(id.to_owned());
         }
+        inputs.skipped_ids =
+            retry_skips(&[], &benched_ids, &healthy_deployments, &inputs.failed_ids);
         let lookup = origin.lookup(snapshot, request);
         let mut newest = origin.to_failed(failure);
         let mut committed_budget = origin.committed_budget;
@@ -498,11 +503,13 @@ impl<H: RouterHost> Call<'_, H> {
                 inputs.failed_ids.push(id.clone());
             }
             if let Some(id) = failed_on
-                && failure.pod.is_some()
-                && !inputs.skipped_ids.contains(id)
+                && !benched_ids.contains(id)
+                && self.pod_cooling(failure).await
             {
-                inputs.skipped_ids.push(id.clone());
+                benched_ids.push(id.clone());
             }
+            inputs.skipped_ids =
+                retry_skips(&[], &benched_ids, &healthy_deployments, &inputs.failed_ids);
             let refused = refuses(failure);
             if refused {
                 refusal = refusal.or_else(|| context_window_refusal(&failed));

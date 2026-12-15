@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import threading
+import time
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
@@ -41,6 +42,8 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.custom_httpx.stream_close import aclose_if_supported
 from litellm.redis.store_settings import RedisBreakerSettings
+from litellm.redis.stores.connection import connect
+from litellm.redis.stores.router_cooldowns import RouterCooldownStore
 from litellm.redis.stores.router_pod_sessions import PodReservation, PodReservationFailure, RouterPodSessionStore
 from litellm.redis.stores.router_usage import UsageCounter
 from litellm.responses.streaming_iterator import SyncResponsesAPIStreamingIterator
@@ -174,6 +177,34 @@ async def test_async_lookup_pods_treats_authoritative_no_pods_as_empty(
     assert lookup is not None
     assert lookup.pod_ips == ()
     assert lookup.error is None
+
+
+@pytest.mark.asyncio
+async def test_async_resolve_uses_service_url_and_caches_authoritative_no_pods(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop: Final = asyncio.get_running_loop()
+    lookups: Final = count()
+
+    async def getaddrinfo(
+        host: str | None,
+        port: str | int | None,
+        family: int = 0,
+        type: int = 0,
+        proto: int = 0,
+        flags: int = 0,
+    ) -> list[_AddrInfo]:
+        next(lookups)
+        raise socket.gaierror(socket.EAI_NONAME, "no ready pods")
+
+    monkeypatch.setattr(loop, "getaddrinfo", getaddrinfo)
+    discovery: Final = KubernetesPodDiscovery(clock=lambda: 0.0, proxy_environment=_empty_proxy_environment)
+    missing: Final = _deployment()
+
+    assert await discovery.async_resolve_deployment(missing) is missing
+    assert await discovery.async_resolve_deployment(missing) is missing
+    assert _api_base(missing) == _SERVICE_URL
+    assert next(lookups) == 1
 
 
 @pytest.mark.asyncio
@@ -3107,6 +3138,13 @@ def _mostly_pods_router(model: str = "openai/my-model") -> Router:
     )
 
 
+def _pods_beside_a_rarely_picked_plain_deployment(model: str = "openai/my-model") -> list[dict[str, object]]:
+    return [
+        _deployment_with(_deployment(model=model), "pods", weight=1_000_000),
+        _deployment_with(_deployment(_PLAIN_URL, kubernetes_pod_discovery=None, model=model), "plain", weight=1),
+    ]
+
+
 async def _send_chats(router: Router, model: str, requests: int) -> None:
     for _ in range(requests):
         with contextlib.suppress(openai.APIStatusError):
@@ -3304,15 +3342,14 @@ def _answer_sync(router: Router) -> str | None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", (False, True), ids=("calls", "streams"))
-@pytest.mark.parametrize("status_code", (429, 503))
-async def test_requests_retry_on_another_deployment_when_every_pod_fails(
-    monkeypatch: pytest.MonkeyPatch, status_code: int, stream: bool
+async def test_requests_retry_on_another_deployment_when_every_pod_rate_limits(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
 ) -> None:
     _stub_async_three_pod_dns(monkeypatch)
     _clear_proxy_environment(monkeypatch)
     with respx.mock(assert_all_called=True) as respx_mock:
         respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(
-            side_effect=_failing_pods(status_code, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+            side_effect=_failing_pods(429, "10.0.0.1", "10.0.0.2", "10.0.0.3")
         )
         respx_mock.post(f"{_PLAIN_URL}/chat/completions").mock(side_effect=_plain_response)
         router: Final = _mostly_pods_router()
@@ -3322,15 +3359,12 @@ async def test_requests_retry_on_another_deployment_when_every_pod_fails(
     assert answers == ["ok"] * 6
 
 
-@pytest.mark.parametrize("status_code", (429, 503))
-def test_sync_calls_retry_on_another_deployment_when_every_pod_fails(
-    monkeypatch: pytest.MonkeyPatch, status_code: int
-) -> None:
+def test_sync_calls_retry_on_another_deployment_when_every_pod_rate_limits(monkeypatch: pytest.MonkeyPatch) -> None:
     _stub_sync_dns(monkeypatch, "10.0.0.1", "10.0.0.2", "10.0.0.3")
     _clear_proxy_environment(monkeypatch)
     with respx.mock(assert_all_called=True) as respx_mock:
         respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(
-            side_effect=_failing_pods(status_code, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+            side_effect=_failing_pods(429, "10.0.0.1", "10.0.0.2", "10.0.0.3")
         )
         respx_mock.post(f"{_PLAIN_URL}/chat/completions").mock(side_effect=_plain_response)
         router: Final = _mostly_pods_router()
@@ -3338,6 +3372,36 @@ def test_sync_calls_retry_on_another_deployment_when_every_pod_fails(
         answers: Final = [_answer_sync(router) for _ in range(6)]
 
     assert answers == ["ok"] * 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "disable_cooldowns", "num_retries"),
+    ((429, False, 2), (503, True, 1), (503, False, 1)),
+    ids=("pod-cooling", "cooldowns-off", "pod-left-in-rotation"),
+)
+async def test_healthy_pods_serve_the_retry_after_a_pod_failure_while_the_other_deployment_is_down(
+    monkeypatch: pytest.MonkeyPatch, status_code: int, disable_cooldowns: bool, num_retries: int
+) -> None:
+    _stub_async_three_pod_dns(monkeypatch)
+    _clear_proxy_environment(monkeypatch)
+    with respx.mock(assert_all_called=False) as respx_mock:
+        pod_route: Final = respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(
+            side_effect=_failing_pods(status_code, "10.0.0.3")
+        )
+        respx_mock.post(f"{_PLAIN_URL}/chat/completions").mock(
+            side_effect=_failing_pods(503, httpx.URL(_PLAIN_URL).host)
+        )
+        router: Final = Router(
+            model_list=_pods_beside_a_rarely_picked_plain_deployment(),
+            num_retries=num_retries,
+            disable_cooldowns=disable_cooldowns,
+        )
+
+        answers: Final = [await _answer(router, stream=False) for _ in range(6)]
+
+    assert answers == ["ok"] * 6
+    assert "10.0.0.3" in _hosts(pod_route)
 
 
 @pytest.mark.asyncio
@@ -3365,8 +3429,10 @@ class _StreamBrokenBeforeContent(httpx.AsyncByteStream):
         raise httpx.ReadError("pod went away")
 
 
-def _streams_broken_before_content(request: httpx.Request) -> httpx.Response:
-    return httpx.Response(200, stream=_StreamBrokenBeforeContent(), headers=_SSE_HEADERS, request=request)
+def _third_pod_breaking_streams_before_content(request: httpx.Request) -> httpx.Response:
+    if request.url.host == "10.0.0.3":
+        return httpx.Response(200, stream=_StreamBrokenBeforeContent(), headers=_SSE_HEADERS, request=request)
+    return _stream_response(request)
 
 
 async def _messages_answer(router: Router) -> tuple[str, str]:
@@ -3382,19 +3448,44 @@ async def _messages_answer(router: Router) -> tuple[str, str]:
 
 
 @pytest.mark.asyncio
-async def test_messages_streams_broken_on_every_pod_retry_on_another_deployment(
+async def test_messages_streams_rate_limited_on_every_pod_retry_on_another_deployment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _stub_async_three_pod_dns(monkeypatch)
     _clear_proxy_environment(monkeypatch)
     with respx.mock(assert_all_called=True) as respx_mock:
-        respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(side_effect=_streams_broken_before_content)
+        respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(
+            side_effect=_failing_pods(429, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+        )
         respx_mock.post(f"{_PLAIN_URL}/chat/completions").mock(side_effect=_plain_response)
         router: Final = _mostly_pods_router("hosted_vllm/my-model")
 
         answers: Final = [await _messages_answer(router) for _ in range(3)]
 
     assert answers == [("ok", "message_stop")] * 3
+
+
+@pytest.mark.asyncio
+async def test_a_stream_broken_before_content_retries_on_a_healthy_pod_while_the_other_deployment_is_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_async_three_pod_dns(monkeypatch)
+    _clear_proxy_environment(monkeypatch)
+    with respx.mock(assert_all_called=False) as respx_mock:
+        pod_route: Final = respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(
+            side_effect=_third_pod_breaking_streams_before_content
+        )
+        respx_mock.post(f"{_PLAIN_URL}/chat/completions").mock(
+            side_effect=_failing_pods(503, httpx.URL(_PLAIN_URL).host)
+        )
+        router: Final = Router(
+            model_list=_pods_beside_a_rarely_picked_plain_deployment("hosted_vllm/my-model"), num_retries=1
+        )
+
+        answers: Final = [await _messages_answer(router) for _ in range(6)]
+
+    assert answers == [("ok", "message_stop")] * 6
+    assert "10.0.0.3" in _hosts(pod_route)
 
 
 @pytest.mark.asyncio
@@ -3599,51 +3690,143 @@ async def test_logged_pod_429_takes_only_that_pod_out(monkeypatch: pytest.Monkey
     assert cooled_deployments == []
 
 
-def test_cooled_pod_moves_only_its_own_sessions_until_its_cooldown_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+def _pod_id(ip: str) -> str:
+    return KubernetesPod(service_host=_SERVICE_HOST, port=8000, ip=ip).counter_id
+
+
+def _shared_cooldowns() -> RouterCooldownStore:
+    return RouterCooldownStore(connect(None).router_cooldowns())
+
+
+def _cool_pods(cooldowns: RouterCooldownStore, *ips: str, started: float) -> None:
+    for ip in ips:
+        cooldowns.put(
+            _pod_id(ip),
+            {"exception_received": "rate limited", "status_code": "429", "timestamp": started, "cooldown_time": 5.0},
+            5.0,
+        )
+
+
+def _pod_routing(resolved: Mapping[str, object]) -> Mapping[str, object]:
+    routing: Final = resolved[KUBERNETES_POD_ROUTING_KEY]
+    assert isinstance(routing, dict)
+    return cast(Mapping[str, object], routing)
+
+
+def test_a_pod_cooling_in_the_shared_store_moves_only_its_own_sessions_on_every_worker_until_it_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _stub_sync_dns(monkeypatch, "10.0.0.1", "10.0.0.2", "10.0.0.3")
-    clock: Final = _ManualClock()
-    discovery: Final = KubernetesPodDiscovery(clock=clock, proxy_environment=_empty_proxy_environment)
+    cooldowns: Final = _shared_cooldowns()
+    workers: Final = tuple(
+        KubernetesPodDiscovery(proxy_environment=_empty_proxy_environment, cooldowns=cooldowns) for _ in range(2)
+    )
     sessions: Final = tuple(f"session-{index}" for index in range(30))
 
-    def session_hosts() -> tuple[str, ...]:
+    def session_hosts(worker: KubernetesPodDiscovery) -> tuple[str, ...]:
         return tuple(
-            httpx.URL(
-                _api_base(discovery.resolve_deployment(_deployment(), {"metadata": {"session_id": session}}))
-            ).host
+            httpx.URL(_api_base(worker.resolve_deployment(_deployment(), {"metadata": {"session_id": session}}))).host
             for session in sessions
         )
 
-    before: Final = session_hosts()
-    cooled_pod: Final = discovery.pod_for_call(_deployment(), {"api_base": "http://10.0.0.3:8000/v1"})
-    assert cooled_pod is not None
-    discovery.cool_down_pod(cooled_pod.counter_id, 5.0)
-    during: Final = session_hosts()
-    clock.advance(5.0)
-    after: Final = session_hosts()
+    before: Final = session_hosts(workers[0])
+    _cool_pods(cooldowns, "10.0.0.3", started=time.time())
+    during: Final = tuple(session_hosts(worker) for worker in workers)
+    _cool_pods(cooldowns, "10.0.0.3", started=time.time() - 10)
+    after: Final = session_hosts(workers[1])
 
     assert "10.0.0.3" in before
-    assert "10.0.0.3" not in during
+    assert during[0] == during[1]
+    assert "10.0.0.3" not in during[1]
     assert all(
-        during_host == before_host for before_host, during_host in zip(before, during) if before_host != "10.0.0.3"
+        during_host == before_host for before_host, during_host in zip(before, during[1]) if before_host != "10.0.0.3"
     )
     assert after == before
 
 
+@pytest.mark.asyncio
+async def test_async_round_robin_skips_a_pod_cooling_in_the_shared_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_async_three_pod_dns(monkeypatch)
+    cooldowns: Final = _shared_cooldowns()
+    discovery: Final = KubernetesPodDiscovery(proxy_environment=_empty_proxy_environment, cooldowns=cooldowns)
+    _cool_pods(cooldowns, "10.0.0.2", started=time.time())
+
+    resolved: Final = [await discovery.async_resolve_deployment(_deployment()) for _ in range(4)]
+
+    assert [httpx.URL(_api_base(deployment)).host for deployment in resolved] == [
+        "10.0.0.1",
+        "10.0.0.3",
+        "10.0.0.1",
+        "10.0.0.3",
+    ]
+    assert {_pod_routing(deployment)["pod_count"] for deployment in resolved} == {3}
+
+
 def test_every_pod_cooled_keeps_rotating_over_all_pods(monkeypatch: pytest.MonkeyPatch) -> None:
     _stub_sync_dns(monkeypatch, "10.0.0.1", "10.0.0.2", "10.0.0.3")
-    discovery: Final = KubernetesPodDiscovery(clock=lambda: 0.0, proxy_environment=_empty_proxy_environment)
-    first_host: Final = httpx.URL(_api_base(discovery.resolve_deployment(_deployment()))).host
-    pods: Final = tuple(
-        KubernetesPod(service_host=_SERVICE_HOST, port=8000, ip=ip) for ip in ("10.0.0.1", "10.0.0.2", "10.0.0.3")
+    cooldowns: Final = _shared_cooldowns()
+    discovery: Final = KubernetesPodDiscovery(
+        clock=lambda: 0.0, proxy_environment=_empty_proxy_environment, cooldowns=cooldowns
     )
-    for pod in pods:
-        discovery.cool_down_pod(pod.counter_id, 5.0)
+    first_host: Final = httpx.URL(_api_base(discovery.resolve_deployment(_deployment()))).host
+    _cool_pods(cooldowns, "10.0.0.1", "10.0.0.2", "10.0.0.3", started=time.time())
 
-    later_hosts: Final = tuple(httpx.URL(_api_base(discovery.resolve_deployment(_deployment()))).host for _ in pods)
+    later_hosts: Final = tuple(httpx.URL(_api_base(discovery.resolve_deployment(_deployment()))).host for _ in range(3))
 
     assert first_host == "10.0.0.1"
     assert later_hosts == ("10.0.0.2", "10.0.0.3", "10.0.0.1")
-    assert not discovery.has_other_live_pod(pods[0])
+
+
+def test_a_session_retry_off_its_cooling_pod_lands_where_its_later_requests_go(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_sync_dns(monkeypatch, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+    cooldowns: Final = _shared_cooldowns()
+    discovery: Final = KubernetesPodDiscovery(proxy_environment=_empty_proxy_environment, cooldowns=cooldowns)
+    session_pod: Final = _ranked_session_ips("s1")[0]
+    _cool_pods(cooldowns, session_pod, started=time.time())
+
+    def routing(retry: int) -> Mapping[str, object]:
+        request: Final = {"metadata": {"session_id": "s1", "request_retry_count": retry}}
+        return _pod_routing(discovery.resolve_deployment(_deployment(), request))
+
+    retried, later = routing(1), routing(0)
+
+    assert retried["pod_ip"] == later["pod_ip"] != session_pod
+    assert retried["pod_count"] == later["pod_count"] == 3
+
+
+def test_a_session_attempt_retry_off_its_cooling_pod_lands_where_its_later_attempts_go(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_sync_dns(monkeypatch, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+    cooldowns: Final = _shared_cooldowns()
+    discovery: Final = KubernetesPodDiscovery(proxy_environment=_empty_proxy_environment, cooldowns=cooldowns)
+
+    def attempt(retry: int, attempt_id: str) -> Mapping[str, object]:
+        request: Final = {"metadata": {"session_id": "s1", "request_retry_count": retry}}
+        resolved, reservation = discovery.resolve_attempt(_deployment(), request, attempt_id, None)
+        assert reservation is not None
+        return _pod_routing(resolved)
+
+    session_pod: Final = attempt(0, "first")["pod_ip"]
+    _cool_pods(cooldowns, str(session_pod), started=time.time())
+    retried: Final = attempt(1, "retry")
+    later: Final = attempt(0, "later")
+
+    assert retried["pod_ip"] == later["pod_ip"] != session_pod
+    assert retried["pod_count"] == later["pod_count"] == 3
+
+
+def test_pod_scope_names_only_the_siblings_a_request_can_reach(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_sync_dns(monkeypatch, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+    discovery: Final = KubernetesPodDiscovery(
+        proxy_environment=_proxy_environment(f"{_SERVICE_HOST},10.0.0.1,10.0.0.3")
+    )
+    _ = discovery.resolve_deployment(_deployment())
+
+    assert discovery.pod_scope(KubernetesPod(service_host=_SERVICE_HOST, port=8000, ip="10.0.0.3")) == {
+        "pod": _pod_id("10.0.0.3"),
+        "pod_siblings": (_pod_id("10.0.0.1"),),
+    }
 
 
 @pytest.mark.parametrize(

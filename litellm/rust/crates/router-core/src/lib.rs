@@ -141,8 +141,10 @@ pub use crate::{
     },
     call::RouterResponse,
     config::{Op, RouterConfig, RouterDynamicConfig},
-    error::{AttemptError, ConfigError, Error, FailureKind, RaisedAt, RaisedBy, Refused},
-    health::{Clock, Health, Outcome, SystemClock},
+    error::{
+        AttemptError, ConfigError, Error, FailedPod, FailureKind, RaisedAt, RaisedBy, Refused,
+    },
+    health::{Clock, Cooled, Health, Outcome, SystemClock},
     host::{
         Attempt, AttemptFailure, Blocked, BuildPath, Built, CallError, CallbackFiltered,
         DeploymentBuildCall, Provided, Raised, RegistryHost, RetryCause, RouterEvent, RouterHost,
@@ -321,7 +323,7 @@ impl Core {
         id: &str,
         failure: &AttemptError,
         report: &FailureReport,
-    ) -> Result<Option<std::time::Duration>, Error> {
+    ) -> Result<Option<Cooled>, Error> {
         let health = Health::new(cache, self.clock.clone());
         if !report.uncounted && !failure.outside_deployment {
             health.count_attempt_failure(id, failure).await?;
@@ -672,7 +674,7 @@ impl Router {
         id: &str,
         failure: &AttemptError,
         report: FailureReport,
-    ) -> Result<Option<std::time::Duration>, Error> {
+    ) -> Result<Option<Cooled>, Error> {
         report
             .callbacks
             .record(

@@ -62,6 +62,21 @@ async def test_redis_pin_is_shared_and_its_ttl_slides_without_moving_on_retry(
 
 
 @pytest.mark.asyncio
+async def test_redis_retry_after_the_pinned_pod_left_the_candidates_lands_on_the_new_pin(
+    caches: tuple[RedisCache, RedisCache],
+) -> None:
+    first_cache, second_cache = caches
+    first: Final = RouterPodSessionStore()
+    second: Final = RouterPodSessionStore()
+    _ = _reserved(first.reserve("pool", "session", ("a", "b", "c"), 0, "first", first_cache))
+
+    retry: Final = _reserved(await second.async_reserve("pool", "session", ("b", "c"), 1, "retry", second_cache))
+    followup: Final = _reserved(await first.async_reserve("pool", "session", ("b", "c"), 0, "next", first_cache))
+
+    assert followup.ip == retry.ip
+
+
+@pytest.mark.asyncio
 async def test_redis_concurrent_new_sessions_avoid_the_pod_reserved_by_the_other_worker(
     caches: tuple[RedisCache, RedisCache],
 ) -> None:
