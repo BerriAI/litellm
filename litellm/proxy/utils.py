@@ -27,6 +27,7 @@ from collections.abc import (
 )
 from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
@@ -7177,6 +7178,33 @@ def _raise_user_unique_conflict(error: "UniqueViolationError", user_id: object, 
     ) from error
 
 
+class InsertRefused(HTTPException):
+    """A declined insert, distinct from a transient driver failure."""
+
+
+_refused_user_writes: Final = ContextVar("refused_user_writes", default=0)
+
+
+def _raise_user_insert_refusal(*, status_code: Literal[400, 403], detail: str | Mapping[str, str]) -> Never:
+    _refused_user_writes.set(_refused_user_writes.get() + 1)
+    raise HTTPException(status_code=status_code, detail=detail)
+
+
+def _stop_insert_retry(error: Exception) -> bool:
+    if isinstance(error, InsertRefused):
+        return True
+    return isinstance(error, HTTPException) and (error.status_code == 409 or _refused_user_writes.get() >= 2)
+
+
+@contextlib.asynccontextmanager
+async def _count_refusals_per_insert() -> AsyncGenerator[None, None]:
+    token: Final = _refused_user_writes.set(0)
+    try:
+        yield
+    finally:
+        _refused_user_writes.reset(token)
+
+
 class KeyWriter(Protocol):
     async def __call__(self, data: Mapping[str, object]) -> "prisma_models.LiteLLM_VerificationToken": ...
 
@@ -7981,14 +8009,14 @@ class PrismaClient:
             db_data["budget_limits"] = json.dumps(db_data["budget_limits"])
         return db_data
 
-    # Define a retrying strategy with exponential backoff
+    @_count_refusals_per_insert()
     @backoff.on_exception(
         backoff.expo,
-        Exception,  # base exception to catch for the backoff
-        max_tries=3,  # maximum number of retries
-        max_time=10,  # maximum total time to retry for
-        on_backoff=on_backoff,  # specifying the function to call on backoff
-        giveup=lambda exc: isinstance(exc, HTTPException) and exc.status_code == 409,
+        Exception,
+        max_tries=3,
+        max_time=10,
+        on_backoff=on_backoff,
+        giveup=_stop_insert_retry,
     )
     @log_db_metrics
     async def insert_data(
@@ -8045,7 +8073,7 @@ class PrismaClient:
                         db_data, allow_existing=allow_existing_user
                     )
                     if new_user_row is None:
-                        raise HTTPException(
+                        _raise_user_insert_refusal(
                             status_code=403,
                             detail="SSO for more than 5 users requires a LiteLLM Enterprise license. Existing users can still sign in.",
                         )
@@ -8056,7 +8084,7 @@ class PrismaClient:
                         "Foreign key constraint failed on the field: `LiteLLM_UserTable_organization_id_fkey (index)`"
                         in str(e)
                     ):
-                        raise HTTPException(
+                        _raise_user_insert_refusal(
                             status_code=400,
                             detail={
                                 "error": f"Foreign Key Constraint failed. Organization ID={db_data['organization_id']} does not exist in LiteLLM_OrganizationTable. Create via `/organization/new`."
