@@ -1,0 +1,38 @@
+sync exit=0
+Uninstalled 1 package in 1ms
+Installed 1 package in 22ms
+ ~ litellm==1.115.0 (from file:///home/yucheng_berri_ai/w/lit11195-cav-6ab859e8)
+imports ok /home/yucheng_berri_ai/w/lit11195-cav-6ab859e8/litellm/__init__.py
+prisma exit=0
+tree /home/yucheng_berri_ai/w/lit11195-cav-6ab859e8/litellm/__init__.py skip
+readiness 200
+claude cached plain -> {"error":{"message":"litellm.BadRequestError: AnthropicException - {\"type\":\"error\",\"e  call_id=5a327ac7-ddfe-47c3-a0be-5cfb66fe5e54
+claude cached no-log -> {"error":{"message":"litellm.BadRequestError: AnthropicException - {\"type\":\"error\",\"e  call_id=3e866f8a-85e2-4f10-8351-b1479ad9d5fc
+claude cached redaction header -> {"error":{"message":"litellm.BadRequestError: AnthropicException - {\"type\":\"error\",\"e  call_id=8c90fbf2-fd00-4ba6-8bb0-717574962626
+openai chat no-log -> {"id":"chatcmpl-EvFXdfIYHxlywOtq6t0xaq6ZtkE3o","created":1797313145,"model":"gpt-mini","ob  call_id=57ca9ca2-8c87-45cf-a83d-67cd13e846cc
+--- what each hook received (prompt = the request's marker)
+claude cached plain: events=5
+    post_api_call  messages_prompt=True raw_request_prompt=False additional_args_prompt=False raw_request_typed_dict_prompt=False raw_response='<coroutine object AnthropicChatCompletion.completion.<locals'
+    pre_api_call   messages_prompt=True raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response='<coroutine object AnthropicChatCompletion.completion.<locals'
+    post_api_call  messages_prompt=True raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response="Client error '400 Bad Request' for url 'https://api.anthropi"
+    failure        messages_prompt=True raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response="Client error '400 Bad Request' for url 'https://api.anthropi"
+    prompt_cache_alert update=DeploymentReset event=None prefix=CacheablePrefix body_keys=['max_tokens', 'messages', 'model', 'system'] original_response_redacted=False
+claude cached no-log: events=5
+    post_api_call  messages_prompt=False raw_request_prompt=False additional_args_prompt=False raw_request_typed_dict_prompt=False raw_response='redacted-by-litellm'
+    pre_api_call   messages_prompt=False raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response='redacted-by-litellm'
+    post_api_call  messages_prompt=False raw_request_prompt=False additional_args_prompt=False raw_request_typed_dict_prompt=True raw_response='redacted-by-litellm'
+    failure        messages_prompt=False raw_request_prompt=False additional_args_prompt=False raw_request_typed_dict_prompt=True raw_response='redacted-by-litellm'
+    prompt_cache_alert update=DeploymentReset event=None prefix=Unsupported body_keys=['model'] original_response_redacted=True
+claude cached redaction header: events=5
+    post_api_call  messages_prompt=False raw_request_prompt=False additional_args_prompt=False raw_request_typed_dict_prompt=False raw_response='<coroutine object AnthropicChatCompletion.completion.<locals'
+    pre_api_call   messages_prompt=False raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response='<coroutine object AnthropicChatCompletion.completion.<locals'
+    post_api_call  messages_prompt=False raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response="Client error '400 Bad Request' for url 'https://api.anthropi"
+    failure        messages_prompt=False raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response="Client error '400 Bad Request' for url 'https://api.anthropi"
+    prompt_cache_alert update=DeploymentReset event=None prefix=CacheablePrefix body_keys=['max_tokens', 'messages', 'model', 'system'] original_response_redacted=False
+openai chat no-log: events=4
+    pre_api_call   messages_prompt=True raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response='None'
+    post_api_call  messages_prompt=False raw_request_prompt=False additional_args_prompt=False raw_request_typed_dict_prompt=True raw_response='redacted-by-litellm'
+    success        messages_prompt=False raw_request_prompt=False additional_args_prompt=False raw_request_typed_dict_prompt=True raw_response='redacted-by-litellm'
+    prompt_cache_alert update=NoneType event=None prefix=Unsupported body_keys=['model'] original_response_redacted=True
+leftover proxy processes: 0
+cvm exit=0
