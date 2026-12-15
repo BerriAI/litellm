@@ -1976,13 +1976,20 @@ async def test_with_safeguard_results_leaves_the_response_alone_without_an_evalu
 
 
 @pytest.mark.asyncio
-async def test_with_safeguard_results_keeps_verdicts_the_backend_already_returned():
+@pytest.mark.parametrize(
+    "backend_results",
+    [BACKEND_VERDICTS, (), (*UNSUPPORTED, *BACKEND_VERDICTS)],
+    ids=["real verdict", "empty list", "unsupported next to a real verdict"],
+)
+async def test_with_safeguard_results_keeps_what_the_backend_returned_unless_it_only_declined(
+    backend_results: Sequence[Mapping[str, object]],
+):
     classifier: Final = _RecordingClassifier([])
     response: Final = {
         "id": "msg_1",
         "stop_reason": "tool_use",
         "content": [{"type": "tool_use", "id": "call_ls", "name": "Bash", "input": {"command": "ls"}}],
-        "safeguard_results": BACKEND_VERDICTS,
+        "safeguard_results": backend_results,
     }
     assert await with_safeguard_results(response, _evaluator(classifier)) is response
     assert classifier.calls == []
