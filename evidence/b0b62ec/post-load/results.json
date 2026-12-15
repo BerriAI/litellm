@@ -1,0 +1,122 @@
+[
+ {
+  "requests": 47391,
+  "ok": 47391,
+  "errors": 0,
+  "statuses": [
+   "200"
+  ],
+  "rps": 394.9,
+  "p50_ms": 95.3,
+  "p90_ms": 141.1,
+  "p99_ms": 171.5,
+  "max_ms": 331.5,
+  "body_bytes": 1726,
+  "leg": "base-on-1"
+ },
+ {
+  "requests": 44956,
+  "ok": 44956,
+  "errors": 0,
+  "statuses": [
+   "200"
+  ],
+  "rps": 374.6,
+  "p50_ms": 97.6,
+  "p90_ms": 157.9,
+  "p99_ms": 221.6,
+  "max_ms": 334.4,
+  "body_bytes": 1726,
+  "leg": "base-on-2"
+ },
+ {
+  "requests": 42074,
+  "ok": 42074,
+  "errors": 0,
+  "statuses": [
+   "200"
+  ],
+  "rps": 350.6,
+  "p50_ms": 90.7,
+  "p90_ms": 181.5,
+  "p99_ms": 234.5,
+  "max_ms": 277.1,
+  "body_bytes": 1726,
+  "leg": "head-on-1"
+ },
+ {
+  "requests": 48188,
+  "ok": 48188,
+  "errors": 0,
+  "statuses": [
+   "200"
+  ],
+  "rps": 401.6,
+  "p50_ms": 104.9,
+  "p90_ms": 158.9,
+  "p99_ms": 182.0,
+  "max_ms": 261.3,
+  "body_bytes": 1726,
+  "leg": "head-on-2"
+ },
+ {
+  "requests": 44857,
+  "ok": 44857,
+  "errors": 0,
+  "statuses": [
+   "200"
+  ],
+  "rps": 373.8,
+  "p50_ms": 119.2,
+  "p90_ms": 166.7,
+  "p99_ms": 201.3,
+  "max_ms": 243.7,
+  "body_bytes": 1726,
+  "leg": "base-off-2"
+ },
+ {
+  "requests": 40465,
+  "ok": 40465,
+  "errors": 0,
+  "statuses": [
+   "200"
+  ],
+  "rps": 337.2,
+  "p50_ms": 96.5,
+  "p90_ms": 111.4,
+  "p99_ms": 129.7,
+  "max_ms": 194.2,
+  "body_bytes": 1726,
+  "leg": "base-off-3"
+ },
+ {
+  "requests": 48955,
+  "ok": 48955,
+  "errors": 0,
+  "statuses": [
+   "200"
+  ],
+  "rps": 408.0,
+  "p50_ms": 52.9,
+  "p90_ms": 194.2,
+  "p99_ms": 216.3,
+  "max_ms": 279.4,
+  "body_bytes": 1726,
+  "leg": "head-off-2"
+ },
+ {
+  "requests": 46938,
+  "ok": 46938,
+  "errors": 0,
+  "statuses": [
+   "200"
+  ],
+  "rps": 391.1,
+  "p50_ms": 117.8,
+  "p90_ms": 158.9,
+  "p99_ms": 196.0,
+  "max_ms": 301.5,
+  "body_bytes": 1726,
+  "leg": "head-off-3"
+ }
+]
