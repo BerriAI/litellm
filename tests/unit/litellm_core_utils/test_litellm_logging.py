@@ -20028,7 +20028,15 @@ def _systemone_cached_response() -> DecisionsResponse:
     return DecisionsResponse(
         model="gpt-6-luna",
         answers={},
-        usage=DecisionsUsage(input_tokens=6437, output_tokens=0, cached_tokens=6284, cache_write_tokens=153),
+        usage=DecisionsUsage.model_validate(
+            {
+                "input_tokens": 6437,
+                "output_tokens": 0,
+                "cached_tokens": 6284,
+                "cache_write_tokens": 153,
+                "provider_field": "kept",
+            }
+        ),
     )
 
 
@@ -20047,6 +20055,7 @@ def test_systemone_cache_tokens_reach_the_standard_logging_payload() -> None:
     assert payload is not None
     details: Final = payload["metadata"]["usage_object"]["prompt_tokens_details"]
     assert (payload["prompt_tokens"], details["cached_tokens"], details["cache_write_tokens"]) == (6437, 6284, 153)
+    assert payload["metadata"]["usage_object"]["provider_field"] == "kept"
 
 
 def test_systemone_cache_tokens_reach_the_prepared_cost_usage_the_proxy_records() -> None:

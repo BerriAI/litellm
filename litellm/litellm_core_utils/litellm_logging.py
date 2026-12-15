@@ -9883,7 +9883,7 @@ def _image_usage(usage: object) -> Usage | None:
 def _systemone_usage(result: object) -> Usage | None:
     if not isinstance(result, DecisionsResponse) or result.usage is None:
         return None
-    return decisions_usage(result.usage)
+    return decisions_usage(result.usage).model_copy(update=result.usage.model_extra)
 
 
 def _billed_usage(result: object) -> Usage | None:
