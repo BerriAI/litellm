@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from httpx import ASGITransport
+import respx
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, RedirectResponse, StreamingResponse
 from starlette.routing import Mount, Route
@@ -111,17 +111,6 @@ def _build_upstream_app() -> Starlette:
     )
 
 
-def _fake_get_async_httpx_client(
-    llm_provider: Any = None, params: Optional[Dict[str, Any]] = None
-) -> MagicMock:
-    handler = MagicMock()
-    handler.client = httpx.AsyncClient(
-        transport=ASGITransport(_build_upstream_app()),
-        base_url=UPSTREAM_BASE,
-    )
-    return handler
-
-
 def _make_agent(*, protocol_version: str) -> MagicMock:
     agent = MagicMock()
     agent.agent_id = "test-agent"
@@ -185,10 +174,6 @@ def _proxy_patches(agent: MagicMock) -> List[Any]:
         patch("litellm.proxy.proxy_server.general_settings", {}),
         patch("litellm.proxy.proxy_server.proxy_config", MagicMock()),
         patch("litellm.proxy.proxy_server.version", "1.0.0"),
-        patch(
-            "litellm.a2a_protocol.main.get_async_httpx_client",
-            side_effect=_fake_get_async_httpx_client,
-        ),
         patch("litellm.a2a_protocol.main.A2A_SDK_AVAILABLE", True),
     ]
 
@@ -214,12 +199,18 @@ def _a2a10_send_params() -> Dict[str, Any]:
     }
 
 
+@pytest.fixture
+def message_agent(respx_mock: respx.MockRouter) -> None:
+    respx_mock.route(host="testserver").mock(side_effect=respx.ASGIHandler(_build_upstream_app()))
+
+
 @pytest.fixture(autouse=True)
-def _clear_upstream_calls() -> None:
+def _clear_upstream_calls(httpx_transport: None) -> None:
     _UPSTREAM_CALLS.clear()
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("message_agent")
 async def test_proxy_serves_1_0_when_agent_pinned_and_upstream_speaks_03():
     from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
 
@@ -254,6 +245,7 @@ async def test_proxy_serves_1_0_when_agent_pinned_and_upstream_speaks_03():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("message_agent")
 async def test_proxy_serves_0_3_when_agent_pinned_passthrough():
     from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
 
@@ -282,6 +274,7 @@ async def test_proxy_serves_0_3_when_agent_pinned_passthrough():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("message_agent")
 async def test_proxy_streaming_serves_1_0_envelopes():
     from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
 
@@ -392,14 +385,6 @@ def _card_with_interfaces(*interfaces: tuple[str, str]) -> dict[str, Any]:
     }
 
 
-def _handler_for(app: Starlette) -> MagicMock:
-    client = httpx.AsyncClient(transport=ASGITransport(app), base_url=UPSTREAM_BASE)
-    handler = MagicMock()
-    handler.client = client
-    handler.post = client.post
-    return handler
-
-
 async def _invoke_task_method(
     agent: MagicMock,
     upstream: Starlette,
@@ -409,14 +394,10 @@ async def _invoke_task_method(
 ) -> Any:
     from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
 
-    with ExitStack() as stack:
+    with ExitStack() as stack, respx.mock(assert_all_called=True) as router:
+        router.route(host="testserver").mock(side_effect=respx.ASGIHandler(upstream))
         for item in _proxy_patches(agent):
             stack.enter_context(item)
-        for target in (
-            "litellm.a2a_protocol.main.get_async_httpx_client",
-            "litellm.llms.custom_httpx.http_handler.get_async_httpx_client",
-        ):
-            stack.enter_context(patch(target, side_effect=lambda *a, **k: _handler_for(upstream)))
         response = await invoke_agent_a2a(
             agent_id="test-agent",
             request=_make_request(method, params, headers=headers),
@@ -614,7 +595,6 @@ async def test_agentcore_only_receives_verified_token_for_allowed_runtime(
     set_agentcore_caller_token(request, SecretStr(marker))
     auth: Final = UserAPIKeyAuth(api_key="shared", user_id="test-user")
     auth.authenticated_by_custom_auth = identity_from_hook
-    import respx
 
     import litellm
     from litellm.integrations.custom_logger import CustomLogger
