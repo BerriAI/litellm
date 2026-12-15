@@ -8155,8 +8155,8 @@ class PrismaClient:
                 return new_user_notification_row
 
         except Exception as e:
-            import traceback
-
+            if table_name == "key" and key_writer is not None and isinstance(e, InsertRefused) and e.status_code < 500:
+                raise
             error_msg: Final = f"LiteLLM Prisma Client Exception in insert_data: {e}"
             print_verbose(error_msg)
             error_traceback: Final = error_msg + "\n" + traceback.format_exc()

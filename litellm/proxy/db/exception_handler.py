@@ -143,7 +143,7 @@ def _frame_module_name(frame: _FrameGlobals) -> _PrefixMatchable:
     return require_attributes(frame.f_globals.get("__name__", ""), _PrefixMatchable, "startswith")
 
 
-def _prisma_error_code(e: Exception) -> str | None:
+def prisma_error_code(e: Exception) -> str | None:
     import prisma.engine.errors
 
     if isinstance(e, _exception_types(prisma.errors.DataError)):
@@ -311,7 +311,7 @@ class PrismaDBExceptionHandler:
             return True
         if PrismaDBExceptionHandler.is_database_capacity_error(e):
             return False
-        if _prisma_error_code(e) == "P1017":
+        if prisma_error_code(e) == "P1017":
             return True
         if isinstance(e, _exception_types(prisma.errors.PrismaError)):
             error_message: Final = str(e).lower()
@@ -836,7 +836,7 @@ def db_write_never_sent(e: Exception) -> bool:
         return True
     if PrismaDBExceptionHandler.is_database_capacity_error(e):
         return True
-    if _prisma_error_code(e) == _UNREACHABLE_PRISMA_CODE:
+    if prisma_error_code(e) == _UNREACHABLE_PRISMA_CODE:
         return True
     if not PrismaDBExceptionHandler.is_prisma_error(e):
         return False

@@ -15,6 +15,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.access_group import LiteLLM_AccessGroupTable
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable, StoredProfileGrantError
 from litellm.proxy._types import CommonProxyErrors
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, prisma_error_code
 from litellm.proxy.management_helpers.mcp_auth_profile_grants import (
     AmbiguousProfile,
     GrantError,
@@ -135,8 +136,34 @@ async def _group_servers(db: RawQueries, ids: Sequence[str], *, lock: bool) -> t
         return None
 
 
-class _LockContended(Exception):
+class _GrantWriteRefusal(Exception):
     pass
+
+
+def _refused(status_code: int, message: str) -> HTTPException:
+    from litellm.proxy.utils import InsertRefused
+
+    return InsertRefused(
+        status_code=status_code,
+        detail={"error": message},
+        headers={"Retry-After": "1"} if status_code == status.HTTP_503_SERVICE_UNAVAILABLE else None,
+    )
+
+
+def _grant_write_refusal(error: Exception) -> HTTPException | None:
+    state: Final = PrismaDBExceptionHandler.postgres_sqlstate(error)
+    if state in {"57014", "40001", "40P01"} or is_lock_contention(error):
+        return _refused(status.HTTP_409_CONFLICT, GRANT_LOCK_BUSY)
+    code: Final = prisma_error_code(error)
+    if state == "23503" or code == "P2003":
+        return _refused(status.HTTP_400_BAD_REQUEST, "A record referenced by the key no longer exists.")
+    if state in {"08P01", "25006", "53100"} or code == "P2028":
+        return _refused(status.HTTP_503_SERVICE_UNAVAILABLE, "The database cannot save MCP grants right now.")
+    if state in {"42703", "42P01"}:
+        return _refused(status.HTTP_500_INTERNAL_SERVER_ERROR, "Run database migrations before saving MCP grants.")
+    if state == "42501":
+        return _refused(status.HTTP_500_INTERNAL_SERVER_ERROR, "Missing database permission to write MCP grants.")
+    return None
 
 
 @asynccontextmanager
@@ -146,12 +173,13 @@ async def grant_transaction(prisma_client: "PrismaClient") -> AsyncGenerator["Pr
             await bounded_lock_wait(tx, GRANT_LOCK_WAIT)
             yield tx
     except Exception as error:
-        if not is_lock_contention(error):
+        refusal: Final = _grant_write_refusal(error)
+        if refusal is None:
             raise
-        verbose_proxy_logger.info("MCP auth profile grant write lock contended: %s", type(error).__name__)
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT, detail={"error": GRANT_LOCK_BUSY}
-        ) from _LockContended()  # the driver's own lock timeout reads as a database outage to an error chain walk
+        if refusal.status_code >= 500:
+            verbose_proxy_logger.error("MCP grant write failed (%s)", type(error).__name__)
+        # The proxy's outage detector walks both explicit causes and implicit exception contexts.
+        raise refusal from _GrantWriteRefusal()
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,11 +230,7 @@ def _written_permission_id(
         case GrantsWritten(object_permission_id=object_permission_id):
             return object_permission_id
         case TooManyGrants() | UnreachableServer() | UnknownServer() | UnknownProfile() | AmbiguousProfile():
-            from litellm.proxy.utils import InsertRefused
-
-            raise InsertRefused(
-                status_code=status.HTTP_400_BAD_REQUEST, detail={"error": describe_grant_error(written)}
-            )
+            raise _refused(status.HTTP_400_BAD_REQUEST, describe_grant_error(written))
         case NothingWritten() | OwnerMissing() | GrantPermissionChanged() | StoredProfileGrantError():
             raise AssertionError(f"a new key's grant write returned {type(written).__name__}")
         case _:

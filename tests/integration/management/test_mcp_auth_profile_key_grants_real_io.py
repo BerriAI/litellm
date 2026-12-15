@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mappin
 from pathlib import Path
 from types import CoroutineType
 from typing import Final
+from unittest.mock import patch
 
 import psycopg
 import pytest
@@ -275,15 +276,19 @@ async def test_a_refused_grant_creates_neither_the_key_nor_its_permission_and_is
     message: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from prisma import Prisma
+
     failures: Final = _CountedFailures()
     monkeypatch.setattr(proxy_server.prisma_client, "proxy_logging_obj", failures)
 
-    with pytest.raises((HTTPException, ProxyException)) as refused:
-        await generate_key_fn(_request(permission, fields), _ADMIN, None)
+    with patch.object(Prisma, "tx", autospec=True, side_effect=Prisma.tx) as transaction:
+        with pytest.raises((HTTPException, ProxyException)) as refused:
+            await generate_key_fn(_request(permission, fields), _ADMIN, None)
 
     assert _refusal(refused.value) == (400, str({"error": message}))
     assert _written(proxy) == (0, 0, 0)
-    assert failures.failed_calls == ("insert_data",)
+    transaction.assert_called_once()
+    assert failures.failed_calls == ()
 
 
 @pytest.fixture
