@@ -189,7 +189,7 @@ def _song_stream(audio_deltas: int) -> tuple[dict[str, object], ...]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("audio_deltas", "songs"), [(1, 1), (0, 0)])
+@pytest.mark.parametrize(("audio_deltas", "songs"), [(1, 1), (0, 0), (2, 1)])
 async def test_a_streamed_interaction_costs_the_rows_flat_price_for_the_song_it_streams(
     monkeypatch: pytest.MonkeyPatch, audio_deltas: int, songs: int
 ):
