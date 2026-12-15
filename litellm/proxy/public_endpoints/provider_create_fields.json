@@ -2337,7 +2337,7 @@
         "key": "api_key",
         "label": "API Key",
         "placeholder": null,
-        "tooltip": null,
+        "tooltip": "Create an Infer API key at https://infer.flow7.org/app#/keys",
         "required": true,
         "field_type": "password",
         "options": null,
