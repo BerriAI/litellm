@@ -3,11 +3,22 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import threading
+import uuid
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
+import httpx
 import pytest
-from integration.security.test_hide_secrets_tool_traffic import SECRET, TEXT, tool_rig
+from integration._support.budget import case_timeout_seconds
+from integration._support.client import Gateway, eventually
+from integration._support.database import read_rows, write_rows
+from integration._support.wire import Reply, Request
+from integration.security.test_hide_secrets_tool_compatibility import _peer
+from integration.security.test_hide_secrets_tool_traffic import SECRET, TEXT, Rig, tool_rig
 from pydantic import JsonValue
 
 OPAQUE_ID: Final = base64.b64encode(hashlib.sha256(b"opaque-id").digest() * 2).decode().rstrip("=")
@@ -48,3 +59,631 @@ def test_plugins_removed_drops_only_the_named_detector(
         content: Final = json.loads(sent[0].body)["messages"][0]["content"]
         assert SECRET not in content and "[REDACTED]" in content, content
         assert (OPAQUE_ID in content) is opaque_id_kept, content
+
+
+def _low_entropy(seed: bytes, length: int) -> str:
+    return "".join("ghjkm"[byte % 5] for byte in hashlib.sha256(seed).digest() * 2)[:length]
+
+
+BEAMER_TOKEN: Final = "b_" + _low_entropy(b"beamer", 44)
+BITTREX_KEY: Final = _low_entropy(b"bittrex", 32)
+TOKENS: Final = {"aws": SECRET, "opaque": OPAQUE_ID, "beamer": BEAMER_TOKEN, "bittrex": BITTREX_KEY}
+DETECTED_AS: Final = {
+    "aws": "AWS Access Key",
+    "opaque": "Base64 High Entropy String",
+    "beamer": "Beamer API token",
+    "bittrex": "Bittrex Secrets",
+}
+CONTENT: Final = "\n".join((TEXT, f'{{"ref": "{OPAQUE_ID}"}}', f"beamer = {BEAMER_TOKEN}", f"bittrex = {BITTREX_KEY}"))
+ENDPOINTS: Final = ("chat", "messages", "responses")
+NO_BASE64: Final[JsonValue] = {"plugins_removed": [{"name": "Base64HighEntropyString"}]}
+
+
+@dataclass(frozen=True, slots=True)
+class Variant:
+    guardrail: str
+    config: JsonValue
+    kept: frozenset[str]
+
+
+VARIANTS: Final = {
+    "defaults": Variant("hs-defaults", None, frozenset()),
+    "plugins-removed": Variant("hs-no-base64", NO_BASE64, frozenset({"opaque"})),
+    "plugins-used-and-removed": Variant(
+        "hs-aws-and-base64",
+        {
+            "plugins_used": [{"name": "AWSKeyDetector"}, {"name": "Base64HighEntropyString", "limit": 4.5}],
+            "plugins_removed": [{"name": "Base64HighEntropyString"}],
+        },
+        frozenset({"opaque", "beamer", "bittrex"}),
+    ),
+    "filters-used-only": Variant(
+        "hs-filters-only",
+        {"filters_used": [{"path": "detect_secrets.filters.regex.should_exclude_secret", "pattern": ["^b_"]}]},
+        frozenset({"beamer"}),
+    ),
+    "unknown-name": Variant(
+        "hs-unknown-name", {"plugins_removed": [{"name": "Base64HighEntropyStrings"}]}, frozenset()
+    ),
+}
+MALFORMED: Final = Variant("hs-malformed", {"plugins_removed": ["Base64HighEntropyString"]}, frozenset(TOKENS))
+AWS_ONLY: Final = Variant(
+    "hs-aws-only", {"plugins_used": [{"name": "AWSKeyDetector"}]}, frozenset({"opaque", "beamer", "bittrex"})
+)
+NO_BEAMER: Final = Variant(
+    "hs-no-beamer", {"plugins_removed": [{"name": "BeamerApiTokenDetector"}]}, frozenset({"beamer"})
+)
+NO_BITTREX: Final = Variant("hs-no-bittrex", {"plugins_removed": [{"name": "BittrexDetector"}]}, frozenset({"bittrex"}))
+
+
+@dataclass(frozen=True, slots=True)
+class Selection:
+    guardrails: tuple[Variant, ...]
+    kept: frozenset[str]
+
+
+SELECTIONS: Final = {
+    "aws-only-then-defaults": Selection((AWS_ONLY, VARIANTS["defaults"]), frozenset()),
+    "no-beamer": Selection((NO_BEAMER,), NO_BEAMER.kept),
+    "no-bittrex": Selection((NO_BITTREX,), NO_BITTREX.kept),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class Call:
+    endpoint: str
+    guardrails: tuple[str, ...]
+    stream: bool = False
+    marker: str = ""
+    extra: str = ""
+
+
+def _marker() -> str:
+    return f"case_{uuid.uuid4().hex}"
+
+
+SHAPES: Final = (("chat", False), ("chat", True), ("messages", False), ("messages", True), ("responses", False))
+
+
+def _default_on_calls(count: int) -> tuple[Call, ...]:
+    return tuple(
+        Call(SHAPES[index % len(SHAPES)][0], (), SHAPES[index % len(SHAPES)][1], _marker()) for index in range(count)
+    )
+
+
+def _guardrail(variant: Variant, *, default_on: bool = False) -> dict[str, JsonValue]:
+    params: Final[dict[str, JsonValue]] = {"guardrail": "hide-secrets", "mode": "pre_call", "default_on": default_on}
+    return {
+        "guardrail_name": variant.guardrail,
+        "litellm_params": params if variant.config is None else {**params, "detect_secrets_config": variant.config},
+    }
+
+
+def _configure(
+    guardrails: Sequence[dict[str, JsonValue]], general: Mapping[str, JsonValue] | None = None
+) -> Callable[[dict[str, JsonValue]], None]:
+    def configure(configuration: dict[str, JsonValue]) -> None:
+        settings: Final = configuration["general_settings"]
+        router: Final = configuration["router_settings"]
+        assert isinstance(settings, dict) and isinstance(router, dict)
+        configuration["guardrails"] = list(guardrails)
+        settings.update(general or {})
+        router["disable_cooldowns"] = True
+
+    return configure
+
+
+def _arguments() -> dict[str, JsonValue]:
+    return {"env": TEXT, "ref": OPAQUE_ID, "beamer": BEAMER_TOKEN, "bittrex": BITTREX_KEY}
+
+
+def _request(call: Call) -> tuple[str, dict[str, JsonValue]]:
+    text: Final = f"{call.marker} check these values\n{CONTENT}" + (f"\n{call.extra}" if call.extra else "")
+    common: Final[dict[str, JsonValue]] = {
+        "cache": {"no-cache": True},
+        **({"guardrails": list(call.guardrails)} if call.guardrails else {}),
+    }
+    if call.endpoint == "chat":
+        function: Final[dict[str, JsonValue]] = {"name": "read_env", "arguments": json.dumps(_arguments())}
+        return "/v1/chat/completions", {
+            **common,
+            "model": "gpt",
+            "stream": call.stream,
+            "messages": [
+                {"role": "user", "content": text},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "call_1", "type": "function", "function": function}],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": CONTENT},
+            ],
+        }
+    if call.endpoint == "messages":
+        return "/v1/messages", {
+            **common,
+            "model": "claude",
+            "max_tokens": 32,
+            "stream": call.stream,
+            "messages": [
+                {"role": "user", "content": text},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "tool_1", "name": "read_env", "input": _arguments()}],
+                },
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool_1", "content": CONTENT}]},
+            ],
+        }
+    return "/v1/responses", {
+        **common,
+        "model": "gpt",
+        "input": [
+            {"role": "user", "content": text},
+            {"type": "function_call", "call_id": "call_1", "name": "read_env", "arguments": json.dumps(_arguments())},
+            {"type": "function_call_output", "call_id": "call_1", "output": CONTENT},
+        ],
+    }
+
+
+def _send(proxy: Gateway, call: Call) -> httpx.Response:
+    path, body = _request(call)
+    with httpx.Client(base_url=proxy.client.base_url, timeout=case_timeout_seconds(), trust_env=False) as client:
+        return Gateway(client, proxy.key, proxy.upstream_url).request(
+            "POST", path, body, headers={"x-litellm-call-id": call.marker}
+        )
+
+
+def _burst(proxy: Gateway, calls: Sequence[Call]) -> tuple[httpx.Response, ...]:
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return tuple(pool.map(lambda call: _send(proxy, call), calls))
+
+
+def _attempts(captured: Sequence[Request], marker: str) -> tuple[dict[str, JsonValue], ...]:
+    return tuple(json.loads(request.body) for request in captured if marker.encode() in request.body)
+
+
+def _placements(endpoint: str, sent: Mapping[str, JsonValue]) -> dict[str, str]:
+    items: Final = sent["input"] if endpoint == "responses" else sent["messages"]
+    assert isinstance(items, list) and len(items) == 3, sent
+    return {"user text": json.dumps(items[0]), "tool call": json.dumps(items[1]), "tool result": json.dumps(items[2])}
+
+
+def _assert_kept(endpoint: str, sent: Mapping[str, JsonValue], kept: frozenset[str]) -> None:
+    for placement, text in _placements(endpoint, sent).items():
+        reached: Final = frozenset(name for name, value in TOKENS.items() if value in text)
+        assert reached == kept, (placement, sorted(reached), sorted(kept), text)
+        assert kept == frozenset(TOKENS) or "[REDACTED]" in text, (placement, text)
+
+
+def _spend_row(rig: Rig, call_id: str) -> dict[str, JsonValue]:
+    rows: Final = eventually(
+        lambda: read_rows(
+            'SELECT status, metadata FROM "LiteLLM_SpendLogs" WHERE litellm_call_id=%s OR request_id=%s',
+            (call_id, call_id),
+            database_url=rig.database_url,
+        ),
+        lambda observed: len(observed) == 1,
+        seconds=70,
+    )
+    return rows[0]
+
+
+def _guardrail_runs(row: Mapping[str, JsonValue]) -> dict[str, dict[str, JsonValue]]:
+    metadata: Final = row["metadata"]
+    assert isinstance(metadata, dict), row
+    information: Final = metadata.get("guardrail_information") or []
+    assert isinstance(information, list), row
+    return {
+        str(entry.get("guardrail_name")): entry
+        for entry in information
+        if isinstance(entry, dict) and entry.get("guardrail_status") is not None
+    }
+
+
+def _assert_masked(run: Mapping[str, JsonValue], kept: frozenset[str]) -> None:
+    assert run.get("guardrail_status") == "success", run
+    counts: Final = run.get("masked_entity_count") or {}
+    assert isinstance(counts, dict), run
+    redacted: Final = frozenset(DETECTED_AS[name] for name in TOKENS if name not in kept)
+    assert redacted <= counts.keys(), (sorted(counts), sorted(redacted))
+    assert not counts.keys() & {DETECTED_AS[name] for name in kept}, (sorted(counts), sorted(kept))
+
+
+def _log_lines(rig: Rig, needle: str) -> tuple[str, ...]:
+    return tuple(line for line in rig.owned.log.read_text().splitlines() if needle in line)
+
+
+@pytest.fixture(scope="module")
+def matrix(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
+    guardrails: Final = (*(_guardrail(variant) for variant in VARIANTS.values()), _guardrail(MALFORMED))
+    with tool_rig(
+        tmp_path_factory.mktemp("hide-secrets-plugins-matrix"), _peer, configure=_configure(guardrails)
+    ) as rig:
+        yield rig
+
+
+MATRIX_CELLS: Final = tuple((variant, endpoint, stream) for variant in VARIANTS for endpoint, stream in SHAPES)
+
+
+@pytest.mark.parametrize(
+    ("variant", "endpoint", "stream"),
+    MATRIX_CELLS,
+    ids=[f"{variant}-{endpoint}-{'stream' if stream else 'json'}" for variant, endpoint, stream in MATRIX_CELLS],
+)
+def test_detector_list_decides_which_values_reach_the_provider(
+    matrix: Rig, variant: str, endpoint: str, stream: bool
+) -> None:
+    case: Final = VARIANTS[variant]
+    call: Final = Call(endpoint, (case.guardrail,), stream, _marker())
+    matrix.wire.drain()
+    response: Final = _send(matrix.proxy, call)
+    assert response.status_code == 200 and "accepted" in response.text, response.text
+    attempts: Final = _attempts(matrix.wire.drain(), call.marker)
+    assert len(attempts) == 1, attempts
+    _assert_kept(endpoint, attempts[0], case.kept)
+    _assert_masked(_guardrail_runs(_spend_row(matrix, call.marker))[case.guardrail], case.kept)
+
+
+def test_unknown_detector_name_warns_once_per_worker_at_load(matrix: Rig) -> None:
+    warning: Final = "plugins_removed names no detector in plugins_used: ['Base64HighEntropyStrings']"
+    at_load: Final = eventually(
+        lambda: _log_lines(matrix, "plugins_removed names no detector"),
+        lambda lines: len(lines) == len(matrix.owned.worker_pids()),
+        seconds=30,
+    )
+    assert all(warning in line for line in at_load), at_load
+    for endpoint in ENDPOINTS:
+        response = _send(matrix.proxy, Call(endpoint, (VARIANTS["unknown-name"].guardrail,), marker=_marker()))
+        assert response.status_code == 200, response.text
+    assert _log_lines(matrix, "plugins_removed names no detector") == at_load
+
+
+def test_malformed_plugins_removed_skips_only_that_guardrail_at_load(matrix: Rig) -> None:
+    skipped: Final = eventually(
+        lambda: _log_lines(matrix, "Skipping guardrail"),
+        lambda lines: len(lines) == len(matrix.owned.worker_pids()),
+        seconds=30,
+    )
+    assert all(f"'{MALFORMED.guardrail}'" in line for line in skipped), skipped
+    call: Final = Call("chat", (MALFORMED.guardrail, VARIANTS["plugins-removed"].guardrail), marker=_marker())
+    matrix.wire.drain()
+    response: Final = _send(matrix.proxy, call)
+    assert response.status_code == 200, response.text
+    attempts: Final = _attempts(matrix.wire.drain(), call.marker)
+    assert len(attempts) == 1, attempts
+    _assert_kept("chat", attempts[0], VARIANTS["plugins-removed"].kept)
+    runs: Final = _guardrail_runs(_spend_row(matrix, call.marker))
+    assert MALFORMED.guardrail not in runs, runs
+    _assert_masked(runs[VARIANTS["plugins-removed"].guardrail], VARIANTS["plugins-removed"].kept)
+
+
+@pytest.mark.parametrize("opening", ("aws-only-then-defaults", "no-beamer"))
+def test_guardrails_with_different_detector_lists_share_a_worker(tmp_path: Path, opening: str) -> None:
+    guardrails: Final = tuple(
+        _guardrail(variant) for variant in (AWS_ONLY, VARIANTS["defaults"], NO_BEAMER, NO_BITTREX)
+    )
+    opening_calls: Final = tuple(
+        (
+            opening,
+            Call("chat", tuple(variant.guardrail for variant in SELECTIONS[opening].guardrails), marker=_marker()),
+        )
+        for _ in range(8)
+    )
+    names: Final = tuple(SELECTIONS)
+    mixed_calls: Final = tuple(
+        (
+            names[index % len(names)],
+            Call(
+                ENDPOINTS[index // len(names) % len(ENDPOINTS)],
+                tuple(variant.guardrail for variant in SELECTIONS[names[index % len(names)]].guardrails),
+                marker=_marker(),
+            ),
+        )
+        for index in range(27)
+    )
+    with tool_rig(tmp_path, _peer, configure=_configure(guardrails)) as rig:
+        for wave in (opening_calls, mixed_calls):
+            rig.wire.drain()
+            responses = _burst(rig.proxy, tuple(call for _, call in wave))
+            captured = rig.wire.drain()
+            for (selection, call), response in zip(wave, responses):
+                assert response.status_code == 200 and "accepted" in response.text, (selection, response.text)
+                attempts = _attempts(captured, call.marker)
+                assert len(attempts) == 1, (selection, attempts)
+                _assert_kept(call.endpoint, attempts[0], SELECTIONS[selection].kept)
+        for selection, call in (*opening_calls, *mixed_calls):
+            runs = _guardrail_runs(_spend_row(rig, call.marker))
+            assert all(
+                runs[variant.guardrail]["guardrail_status"] == "success" for variant in SELECTIONS[selection].guardrails
+            ), (selection, runs)
+
+
+AWS_BASE: Final = "from detect_secrets.plugins.aws import AWSKeyDetector as Base"
+CREDENTIAL_KEYWORD_BASE: Final = "from litellm_enterprise.enterprise_callbacks.secrets_plugins.credential_keyword import CredentialKeywordDetector as Base"
+PASSWORD_LINE: Final = "password=" + hashlib.sha256(b"password").hexdigest()[:20]
+
+
+def _custom_detector(directory: Path, base_import: str, kept: frozenset[str]) -> Variant:
+    plugin: Final = directory / "custom_detector.py"
+    plugin.write_text(f"{base_import}\n\n\nclass CustomDetector(Base):\n    pass\n")
+    return Variant("hs-custom", {"plugins_used": [{"name": "CustomDetector", "path": f"file://{plugin}"}]}, kept)
+
+
+def _masked_types(runs: Mapping[str, Mapping[str, JsonValue]], guardrail: str) -> frozenset[str]:
+    run: Final = runs[guardrail]
+    assert run.get("guardrail_status") == "success", (guardrail, runs)
+    counts: Final = run.get("masked_entity_count") or {}
+    assert isinstance(counts, dict), run
+    return frozenset(counts)
+
+
+@pytest.mark.parametrize("first", ("custom", "defaults"))
+def test_guardrails_whose_plugins_share_a_detection_type_redact_in_either_order(tmp_path: Path, first: str) -> None:
+    defaults: Final = VARIANTS["defaults"]
+    custom: Final = _custom_detector(tmp_path, AWS_BASE, frozenset({"opaque", "beamer", "bittrex"}))
+    leading, trailing = (custom, defaults) if first == "custom" else (defaults, custom)
+    configure: Final = _configure((_guardrail(leading, default_on=True), _guardrail(trailing)))
+    calls: Final = tuple(
+        Call(endpoint, guardrails, stream, _marker())
+        for _ in range(3)
+        for endpoint, stream in SHAPES
+        for guardrails in ((), (trailing.guardrail,))
+    )
+    with tool_rig(tmp_path, _peer, configure=configure) as rig:
+        rig.wire.drain()
+        responses: Final = _burst(rig.proxy, calls)
+        captured: Final = rig.wire.drain()
+        for call, response in zip(calls, responses):
+            assert response.status_code == 200 and "accepted" in response.text, (call, response.text)
+            attempts = _attempts(captured, call.marker)
+            assert len(attempts) == 1, (call, attempts)
+            _assert_kept(call.endpoint, attempts[0], frozenset() if call.guardrails else leading.kept)
+        for call in calls:
+            runs = _guardrail_runs(_spend_row(rig, call.marker))
+            assert DETECTED_AS["aws"] in _masked_types(runs, leading.guardrail), (call, runs)
+            if call.guardrails:
+                masked = _masked_types(runs, trailing.guardrail) | _masked_types(runs, leading.guardrail)
+                assert masked >= {DETECTED_AS[name] for name in TOKENS}, (call, runs)
+
+
+def test_custom_plugin_sharing_a_bundled_detection_type_redacts_between_trimmed_and_default_guardrails(
+    tmp_path: Path,
+) -> None:
+    defaults: Final = VARIANTS["defaults"]
+    custom: Final = _custom_detector(tmp_path, CREDENTIAL_KEYWORD_BASE, frozenset(TOKENS))
+    order: Final = (AWS_ONLY, custom, defaults)
+    configure: Final = _configure(tuple(_guardrail(variant, default_on=True) for variant in order))
+    calls: Final = tuple(
+        Call(endpoint, (), stream, _marker(), PASSWORD_LINE) for _ in range(2) for endpoint, stream in SHAPES
+    )
+    with tool_rig(tmp_path, _peer, configure=configure) as rig:
+        rig.wire.drain()
+        responses: Final = _burst(rig.proxy, calls)
+        captured: Final = rig.wire.drain()
+        for call, response in zip(calls, responses):
+            assert response.status_code == 200 and "accepted" in response.text, (call, response.text)
+            attempts = _attempts(captured, call.marker)
+            assert len(attempts) == 1, (call, attempts)
+            _assert_kept(call.endpoint, attempts[0], frozenset())
+            assert PASSWORD_LINE not in json.dumps(attempts[0]), attempts[0]
+        for call in calls:
+            runs = _guardrail_runs(_spend_row(rig, call.marker))
+            assert DETECTED_AS["aws"] in _masked_types(runs, AWS_ONLY.guardrail), (call, runs)
+            assert "Credential Keyword" in _masked_types(runs, custom.guardrail), (call, runs)
+            assert _masked_types(runs, defaults.guardrail) >= {
+                DETECTED_AS[name] for name in ("opaque", "beamer", "bittrex")
+            }, (call, runs)
+
+
+SLACK_BASE: Final = "from detect_secrets.plugins.slack import SlackDetector as Base"
+SLACK_DIGEST: Final = hashlib.sha256(b"slack").hexdigest()
+SHORT_SLACK_TOKEN: Final = "-".join(
+    ("xox" + "p", str(int(SLACK_DIGEST[:5], 16)), str(int(SLACK_DIGEST[5:10], 16)), SLACK_DIGEST[10:30])
+)
+
+
+def test_custom_slack_plugin_leaves_the_default_guardrail_redacting_short_slack_tokens(tmp_path: Path) -> None:
+    defaults: Final = VARIANTS["defaults"]
+    custom: Final = _custom_detector(tmp_path, SLACK_BASE, frozenset(TOKENS))
+    configure: Final = _configure((_guardrail(defaults, default_on=True), _guardrail(custom)))
+    calls: Final = tuple(
+        Call(endpoint, guardrails, stream, _marker(), f"slack {SHORT_SLACK_TOKEN}")
+        for _ in range(3)
+        for endpoint, stream in SHAPES
+        for guardrails in ((), (custom.guardrail,))
+    )
+    with tool_rig(tmp_path, _peer, configure=configure) as rig:
+        rig.wire.drain()
+        responses: Final = _burst(rig.proxy, calls)
+        captured: Final = rig.wire.drain()
+        for call, response in zip(calls, responses):
+            assert response.status_code == 200 and "accepted" in response.text, (call, response.text)
+            attempts = _attempts(captured, call.marker)
+            assert len(attempts) == 1, (call, attempts)
+            _assert_kept(call.endpoint, attempts[0], frozenset())
+            assert SHORT_SLACK_TOKEN not in json.dumps(attempts[0]), (call, attempts[0])
+        for call in calls:
+            runs = _guardrail_runs(_spend_row(rig, call.marker))
+            assert all(runs[name]["guardrail_status"] == "success" for name in call.guardrails), (call, runs)
+            assert "Slack Token" in _masked_types(runs, defaults.guardrail), (call, runs)
+
+
+TEAM_TOKENS: Final = {
+    "Team A Token": "teama_" + hashlib.sha256(b"team-a").hexdigest()[:20],
+    "Team B Token": "teamb_" + hashlib.sha256(b"team-b").hexdigest()[:20],
+}
+
+
+def _regex_detector(directory: Path, guardrail: str, secret_type: str) -> Variant:
+    directory.mkdir()
+    plugin: Final = directory / "custom_detector.py"
+    prefix: Final = TEAM_TOKENS[secret_type].split("_")[0]
+    plugin.write_text(
+        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
+        f"class CustomDetector(RegexBasedDetector):\n    secret_type = {secret_type!r}\n"
+        f"    denylist = (re.compile(r'{prefix}_[0-9a-f]{{20}}'),)\n"
+    )
+    return Variant(
+        guardrail, {"plugins_used": [{"name": "CustomDetector", "path": f"file://{plugin}"}]}, frozenset(TOKENS)
+    )
+
+
+def test_guardrails_whose_plugin_files_share_a_class_name_each_use_their_own_detector(tmp_path: Path) -> None:
+    defaults: Final = VARIANTS["defaults"]
+    detects: Final = {
+        "hs-team-a": "Team A Token",
+        "hs-team-b": "Team B Token",
+    }
+    teams: Final = tuple(
+        _regex_detector(tmp_path / f"plugin-{guardrail}", guardrail, kind) for guardrail, kind in detects.items()
+    )
+    configure: Final = _configure((_guardrail(defaults, default_on=True), *(_guardrail(team) for team in teams)))
+    extra: Final = "\n".join(f"team {token}" for token in TEAM_TOKENS.values())
+    calls: Final = tuple(
+        Call(endpoint, (guardrail,), stream, _marker(), extra)
+        for _ in range(3)
+        for endpoint, stream in SHAPES
+        for guardrail in detects
+    )
+    with tool_rig(tmp_path, _peer, configure=configure) as rig:
+        rig.wire.drain()
+        responses: Final = _burst(rig.proxy, calls)
+        captured: Final = rig.wire.drain()
+        for call, response in zip(calls, responses):
+            assert response.status_code == 200 and "accepted" in response.text, (call, response.text)
+            attempts = _attempts(captured, call.marker)
+            assert len(attempts) == 1, (call, attempts)
+            _assert_kept(call.endpoint, attempts[0], frozenset())
+            sent = json.dumps(attempts[0])
+            reached = frozenset(kind for kind, token in TEAM_TOKENS.items() if token in sent)
+            assert reached == TEAM_TOKENS.keys() - {detects[call.guardrails[0]]}, (call, sent)
+        for call in calls:
+            runs = _guardrail_runs(_spend_row(rig, call.marker))
+            assert _masked_types(runs, call.guardrails[0]) == {detects[call.guardrails[0]]}, (call, runs)
+
+
+def test_upstream_outage_while_scanning_keeps_values_redacted_and_recovers(tmp_path: Path) -> None:
+    outage: Final = threading.Event()
+
+    def respond(request: Request) -> Reply:
+        if request.method == "POST" and outage.is_set():
+            return Reply(
+                status=503,
+                body=json.dumps(
+                    {"type": "error", "error": {"type": "overloaded_error", "message": "scripted upstream outage"}}
+                ).encode(),
+            )
+        return _peer(request)
+
+    variant: Final = VARIANTS["plugins-removed"]
+    with tool_rig(tmp_path, respond, configure=_configure((_guardrail(variant, default_on=True),))) as rig:
+        down: Final = _default_on_calls(20)
+        outage.set()
+        rig.wire.drain()
+        failed: Final = _burst(rig.proxy, down)
+        failed_attempts: Final = rig.wire.drain()
+        outage.clear()
+        for call, response in zip(down, failed):
+            assert response.status_code >= 500 and "scripted upstream outage" in response.text, (call, response.text)
+            attempts = _attempts(failed_attempts, call.marker)
+            assert len(attempts) == 1, (call, attempts)
+            _assert_kept(call.endpoint, attempts[0], variant.kept)
+        # a killed worker loses the spend rows still queued in its memory, so the failure rows land before the kill
+        for call in down:
+            row = _spend_row(rig, call.marker)
+            assert row["status"] == "failure", (call, row)
+            _assert_masked(_guardrail_runs(row)[variant.guardrail], variant.kept)
+        workers: Final = rig.owned.worker_pids()
+        assert len(workers) == 2, workers
+        recovered: Final = _default_on_calls(20)
+        with rig.owned.replacing_worker(min(workers)) as kill:
+            kill()
+            served = _burst(rig.proxy, recovered)
+        after_replacement: Final = _default_on_calls(10)
+        served_after: Final = _burst(rig.proxy, after_replacement)
+        recovered_attempts: Final = rig.wire.drain()
+        assert min(workers) not in rig.owned.worker_pids() and len(rig.owned.worker_pids()) == 2
+        for call, response in zip((*recovered, *after_replacement), (*served, *served_after)):
+            assert response.status_code == 200 and "accepted" in response.text, (call, response.text)
+            attempts = _attempts(recovered_attempts, call.marker)
+            assert len(attempts) == 1, (call, attempts)
+            _assert_kept(call.endpoint, attempts[0], variant.kept)
+        for call in (*recovered, *after_replacement):
+            row = _spend_row(rig, call.marker)
+            assert row["status"] == "success", (call, row)
+            _assert_masked(_guardrail_runs(row)[variant.guardrail], variant.kept)
+
+
+def _stored_params(rig: Rig, name: str) -> tuple[JsonValue, ...]:
+    return tuple(
+        row["litellm_params"]
+        for row in read_rows(
+            'SELECT litellm_params FROM "LiteLLM_GuardrailsTable" WHERE guardrail_name=%s',
+            (name,),
+            database_url=rig.database_url,
+        )
+    )
+
+
+def _kept_on_every_call(rig: Rig, guardrail: str) -> tuple[tuple[int, frozenset[str]], ...]:
+    calls: Final = tuple(Call("chat", (guardrail,), marker=_marker()) for _ in range(6))
+    rig.wire.drain()
+    responses: Final = tuple(_send(rig.proxy, call) for call in calls)
+    captured: Final = rig.wire.drain()
+    return tuple(
+        (
+            response.status_code,
+            frozenset(name for name, value in TOKENS.items() if value in json.dumps(_attempts(captured, call.marker))),
+        )
+        for call, response in zip(calls, responses)
+    )
+
+
+def test_stored_guardrail_rejects_malformed_plugins_removed_and_keeps_the_live_config(tmp_path: Path) -> None:
+    general: Final[dict[str, JsonValue]] = {"store_model_in_db": True, "proxy_config_reload_interval_seconds": 5}
+    stored: Final = Variant(f"hs-stored-{uuid.uuid4().hex[:8]}", NO_BASE64, frozenset({"opaque"}))
+    malformed: Final = {"plugins_removed": ["Base64HighEntropyString"]}
+    with tool_rig(tmp_path, _peer, configure=_configure((), general)) as rig:
+        rejected: Final = rig.proxy.request(
+            "POST", "/guardrails", {"guardrail": _guardrail(Variant("hs-stored-malformed", malformed, frozenset()))}
+        )
+        assert rejected.status_code == 400 and "Guardrail configuration error" in rejected.text, rejected.text
+        assert _stored_params(rig, "hs-stored-malformed") == ()
+
+        created: Final = rig.proxy.post("/guardrails", {"guardrail": _guardrail(stored)})
+        identity: Final = created["guardrail_id"]
+        assert isinstance(identity, str), created
+        enforced: Final = (200, stored.kept)
+        eventually(
+            lambda: _kept_on_every_call(rig, stored.guardrail),
+            lambda observed: all(value == enforced for value in observed),
+            seconds=90,
+        )
+
+        update: Final = _guardrail(Variant(stored.guardrail, malformed, frozenset()))
+        refused: Final = rig.proxy.request("PUT", f"/guardrails/{identity}", {"guardrail": update})
+        assert refused.status_code == 422 and "update rejected" in refused.text, refused.text
+        params: Final = _stored_params(rig, stored.guardrail)
+        assert len(params) == 1 and isinstance(params[0], dict), params
+        assert params[0]["detect_secrets_config"] == NO_BASE64, params
+        after_refusal: Final = _kept_on_every_call(rig, stored.guardrail)
+        assert all(value == enforced for value in after_refusal), after_refusal
+
+        legacy: Final = f"hs-legacy-{uuid.uuid4().hex[:8]}"
+        write_rows(
+            'INSERT INTO "LiteLLM_GuardrailsTable" (guardrail_id, guardrail_name, litellm_params, updated_at) '
+            "VALUES (%s, %s, %s::jsonb, now())",
+            (
+                str(uuid.uuid4()),
+                legacy,
+                json.dumps(_guardrail(Variant(legacy, malformed, frozenset()))["litellm_params"]),
+            ),
+            database_url=rig.database_url,
+        )
+        eventually(
+            lambda: _log_lines(rig, f"skipping guardrail '{legacy}'"),
+            lambda lines: len(lines) >= len(rig.owned.worker_pids()),
+            seconds=60,
+        )
+        after_legacy_row: Final = _kept_on_every_call(rig, stored.guardrail)
+        assert all(value == enforced for value in after_legacy_row), after_legacy_row
