@@ -1627,9 +1627,10 @@ describe("KeyEditView", () => {
   });
 
   it.each([
-    ["Internal User", true],
-    ["Admin", false],
-  ])("as %s, disabling the Management key type option is %s", async (userRole, disabled) => {
+    ["Internal User", false, true],
+    ["Admin", true, true],
+    ["Admin", false, false],
+  ])("as %s, view only %s, disabling Management is %s", async (userRole, isViewOnly, disabled) => {
     renderWithProviders(
       <KeyEditView
         keyData={MOCK_KEY_DATA}
@@ -1638,6 +1639,7 @@ describe("KeyEditView", () => {
         accessToken={"test-token"}
         userID={"test-user"}
         userRole={userRole}
+        isViewOnly={isViewOnly}
         premiumUser={false}
       />,
     );

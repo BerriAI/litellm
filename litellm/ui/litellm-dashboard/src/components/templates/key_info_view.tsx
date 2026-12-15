@@ -902,6 +902,7 @@ export default function KeyInfoView({
                     userRole={userRole}
                     premiumUser={premiumUser}
                     editingMemberKeyAsTeamAdmin={editingMemberKeyAsTeamAdmin}
+                    isViewOnly={isViewOnly}
                   />
                 ) : (
                   <div className="space-y-4">
