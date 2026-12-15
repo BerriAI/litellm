@@ -345,6 +345,35 @@ describe("UserEditView", () => {
     expect(callArgs.metadata).toEqual(MOCK_USER_DATA.user_info.metadata);
   });
 
+  it("submits a semantic cache TTL alongside existing user metadata", async () => {
+    const onSubmit = vi.fn();
+    renderWithProviders(<UserEditView {...defaultProps} onSubmit={onSubmit} />);
+
+    fireEvent.change(screen.getByLabelText("TTL in seconds"), { target: { value: "37" } });
+    await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][0].metadata).toEqual({
+      ...MOCK_USER_DATA.user_info.metadata,
+      cache_params: { ttl: 37 },
+    });
+  });
+
+  it("submits a semantic cache clear when it was the only user metadata", async () => {
+    const onSubmit = vi.fn();
+    const userData = {
+      ...MOCK_USER_DATA,
+      user_info: { ...MOCK_USER_DATA.user_info, metadata: { cache_params: { enabled: false } } },
+    };
+    renderWithProviders(<UserEditView {...defaultProps} userData={userData} onSubmit={onSubmit} />);
+
+    fireEvent.change(screen.getByLabelText("Cache mode"), { target: { value: "" } });
+    await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][0].metadata).toEqual({ cache_params: null });
+  });
+
   it("uses No change for an unset reset period in bulk edit", async () => {
     const onSubmit = vi.fn();
     const userDataWithUnsetResetPeriod = {
@@ -986,6 +1015,84 @@ describe("UserEditView", () => {
         renderWithProviders(<UserEditView {...defaultProps} userData={withStoredBudgets} premiumUser={true} />);
 
         expect(await screen.findByPlaceholderText("Max Budget")).toBeEnabled();
+      });
+    });
+
+    describe("budget_limits", () => {
+      const withStoredWindows = {
+        ...MOCK_USER_DATA,
+        user_info: {
+          ...MOCK_USER_DATA.user_info,
+          budget_limits: [{ budget_duration: "24h", max_budget: 20, reset_at: "2026-12-12T00:00:00Z" }],
+        },
+      };
+
+      it("should omit budget_limits when stored windows are left untouched", async () => {
+        const user = userEvent.setup();
+        const onSubmit = vi.fn();
+        renderWithProviders(<UserEditView {...defaultProps} userData={withStoredWindows} onSubmit={onSubmit} />);
+
+        await user.click(await screen.findByRole("button", { name: /save changes/i }));
+        await waitFor(() => expect(onSubmit).toHaveBeenCalled());
+        expect(onSubmit.mock.calls[0][0]).not.toHaveProperty("budget_limits");
+      });
+
+      it("should submit updated budget_limits when a window cap is edited", async () => {
+        const user = userEvent.setup();
+        const onSubmit = vi.fn();
+        renderWithProviders(<UserEditView {...defaultProps} userData={withStoredWindows} onSubmit={onSubmit} />);
+
+        const input = await screen.findByPlaceholderText("Max Budget");
+        expect(input).toHaveValue(20);
+        fireEvent.change(input, { target: { value: "35" } });
+        await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+        await waitFor(() => expect(onSubmit).toHaveBeenCalled());
+        expect(onSubmit.mock.calls[0][0].budget_limits).toEqual([{ budget_duration: "24h", max_budget: 35 }]);
+      });
+
+      it("should submit budget_limits: [] when the last window is removed", async () => {
+        const user = userEvent.setup();
+        const onSubmit = vi.fn();
+        renderWithProviders(<UserEditView {...defaultProps} userData={withStoredWindows} onSubmit={onSubmit} />);
+
+        await user.click(await screen.findByRole("button", { name: "✕" }));
+        await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+        await waitFor(() => expect(onSubmit).toHaveBeenCalled());
+        expect(onSubmit.mock.calls[0][0].budget_limits).toEqual([]);
+      });
+
+      it("should block saving when one budget window cap is cleared while another remains complete", async () => {
+        const user = userEvent.setup();
+        const onSubmit = vi.fn();
+        const withTwoWindows = {
+          ...MOCK_USER_DATA,
+          user_info: {
+            ...MOCK_USER_DATA.user_info,
+            budget_limits: [
+              { budget_duration: "24h", max_budget: 20 },
+              { budget_duration: "30d", max_budget: 100 },
+            ],
+          },
+        };
+        renderWithProviders(<UserEditView {...defaultProps} userData={withTwoWindows} onSubmit={onSubmit} />);
+
+        const inputs = await screen.findAllByPlaceholderText("Max Budget");
+        fireEvent.change(inputs[0], { target: { value: "" } });
+        await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+        expect(
+          await screen.findByText("Enter a max budget for each budget window or remove incomplete rows."),
+        ).toBeInTheDocument();
+        expect(onSubmit).not.toHaveBeenCalled();
+      });
+
+      it("does not offer budget_limits editor in bulk edit", async () => {
+        renderWithProviders(<UserEditView {...defaultProps} isBulkEdit={true} userData={withStoredWindows} />);
+
+        await screen.findByRole("button", { name: /save changes/i });
+        expect(screen.queryByRole("button", { name: /add budget window/i })).not.toBeInTheDocument();
       });
     });
 

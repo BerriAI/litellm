@@ -1,5 +1,7 @@
 import { parseAsString, useQueryState } from "nuqs";
 import { useResetDetailState } from "@/hooks/useUrlTab";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { User } from "lucide-react";
@@ -9,7 +11,7 @@ import BulkCreateUsersButton from "@/components/bulk_create_users_button";
 import { CreateUserButton } from "@/components/CreateUserButton";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Page, PageContent, PageTabs, PageTabsList, PageTabsTrigger } from "@/components/shared/Page";
+import { PageContent, PageTabs, PageTabsBar, PageTabsTrigger } from "@/components/shared/Page";
 import { PageHeader, PageHeaderControls, PageHeaderDescription, PageHeaderTitle } from "@/components/shared/PageHeader";
 import { TabsContent } from "@/components/ui/tabs";
 import {
@@ -47,6 +49,7 @@ interface ViewUserDashboardProps {
   userID: string | null;
   teams: any[] | null;
   orgAdminOrgIds?: Array<{ organization_id: string; organization_alias: string }> | null;
+  premiumUser?: boolean;
 }
 
 const DEFAULT_PAGE_SIZE = 25;
@@ -62,9 +65,12 @@ const ViewUserDashboard: React.FC<ViewUserDashboardProps> = ({
   userID,
   teams,
   orgAdminOrgIds,
+  premiumUser = false,
 }) => {
   const { t } = useTranslation();
+  const controlPlane = useControlPlane();
   const isProxyAdmin = userRole ? isProxyAdminRole(userRole) : false;
+  const canLoadUsers = Boolean(accessToken && (controlPlane || token) && userRole && userID);
   const queryClient = useQueryClient();
 
   const [pagination, setPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: DEFAULT_PAGE_SIZE });
@@ -266,7 +272,7 @@ const ViewUserDashboard: React.FC<ViewUserDashboardProps> = ({
         searchFilter,
       );
     },
-    enabled: Boolean(accessToken && token && userRole && userID),
+    enabled: canLoadUsers,
     placeholderData: (previousData) => previousData,
   });
 
@@ -277,7 +283,7 @@ const ViewUserDashboard: React.FC<ViewUserDashboardProps> = ({
       if (!accessToken) throw new Error("Access token required");
       return await getPossibleUserRoles(accessToken);
     },
-    enabled: Boolean(accessToken && token && userRole && userID),
+    enabled: canLoadUsers,
   });
   const possibleUIRoles = userRolesQuery.data;
 
@@ -325,8 +331,58 @@ const ViewUserDashboard: React.FC<ViewUserDashboardProps> = ({
     />
   );
 
+  const userActions = (
+    <>
+      {userListQuery.isLoading && (
+        <>
+          <Skeleton className="h-9 w-28" />
+          <Skeleton className="h-9 w-36" />
+          <Skeleton className="h-9 w-28" />
+        </>
+      )}
+      {!userListQuery.isLoading && userID && accessToken && (
+        <>
+          {isProxyAdmin && (
+            <CreateUserButton
+              userID={userID}
+              accessToken={accessToken}
+              possibleUIRoles={possibleUIRoles}
+              premiumUser={premiumUser}
+            />
+          )}
+
+          {isProxyAdmin && (
+            <BulkCreateUsersButton accessToken={accessToken} teams={teams} possibleUIRoles={possibleUIRoles} />
+          )}
+
+          {isProxyAdmin && (
+            <Button
+              type="button"
+              onClick={handleToggleSelectionMode}
+              variant={selectionMode ? "default" : "outline"}
+              data-testid="toggle-user-selection"
+            >
+              {selectionMode ? t("users.page.selection.cancel") : t("users.page.selection.start")}
+            </Button>
+          )}
+
+          {isProxyAdmin && selectionMode && (
+            <Button
+              type="button"
+              onClick={() => setIsBulkEditModalVisible(true)}
+              disabled={selectedUsers.length === 0}
+              data-testid="bulk-edit-users"
+            >
+              {t("users.page.selection.bulkEdit", { count: selectedUsers.length })}
+            </Button>
+          )}
+        </>
+      )}
+    </>
+  );
+
   return (
-    <Page>
+    <>
       <PageContent>
         <PageTabs defaultValue="users">
           <PageHeader>
@@ -335,62 +391,24 @@ const ViewUserDashboard: React.FC<ViewUserDashboardProps> = ({
               {t("shell.nav.items.internalUsers")}
             </PageHeaderTitle>
             <PageHeaderDescription>{t("shell.pageDescriptions.users")}</PageHeaderDescription>
-            <PageHeaderControls className="flex-wrap">
-              <div className="flex flex-wrap gap-2">
-                {userListQuery.isLoading && (
-                  <>
-                    <Skeleton className="h-9 w-28" />
-                    <Skeleton className="h-9 w-36" />
-                    <Skeleton className="h-9 w-28" />
-                  </>
-                )}
-                {!userListQuery.isLoading && userID && accessToken && (
-                  <>
-                    {isProxyAdmin && (
-                      <CreateUserButton userID={userID} accessToken={accessToken} possibleUIRoles={possibleUIRoles} />
-                    )}
-
-                    {isProxyAdmin && (
-                      <BulkCreateUsersButton
-                        accessToken={accessToken}
-                        teams={teams}
-                        possibleUIRoles={possibleUIRoles}
-                      />
-                    )}
-
-                    {isProxyAdmin && (
-                      <Button
-                        type="button"
-                        onClick={handleToggleSelectionMode}
-                        variant={selectionMode ? "default" : "outline"}
-                        data-testid="toggle-user-selection"
-                      >
-                        {selectionMode ? t("users.page.selection.cancel") : t("users.page.selection.start")}
-                      </Button>
-                    )}
-
-                    {isProxyAdmin && selectionMode && (
-                      <Button
-                        type="button"
-                        onClick={() => setIsBulkEditModalVisible(true)}
-                        disabled={selectedUsers.length === 0}
-                        data-testid="bulk-edit-users"
-                      >
-                        {t("users.page.selection.bulkEdit", { count: selectedUsers.length })}
-                      </Button>
-                    )}
-                  </>
-                )}
-              </div>
-              {isProxyAdmin && (
-                <PageTabsList className="w-full flex-none sm:w-auto sm:flex-1">
+            <PageHeaderControls>
+              {isProxyAdmin ? (
+                <PageTabsBar actions={userActions}>
                   <PageTabsTrigger value="users" className="data-active:text-primary after:bg-primary">
                     {t("users.page.tabs.users")}
                   </PageTabsTrigger>
-                  <PageTabsTrigger value="default-settings" className="data-active:text-primary after:bg-primary">
-                    {t("users.page.tabs.defaultSettings")}
-                  </PageTabsTrigger>
-                </PageTabsList>
+                  <ControlPlaneActionTooltip reason={controlPlane ? t("controlPlane.actionUnavailable") : undefined}>
+                    <PageTabsTrigger
+                      value="default-settings"
+                      className="data-active:text-primary after:bg-primary"
+                      disabled={Boolean(controlPlane)}
+                    >
+                      {t("users.page.tabs.defaultSettings")}
+                    </PageTabsTrigger>
+                  </ControlPlaneActionTooltip>
+                </PageTabsBar>
+              ) : (
+                <div className="flex flex-wrap gap-2">{userActions}</div>
               )}
             </PageHeaderControls>
           </PageHeader>
@@ -401,24 +419,26 @@ const ViewUserDashboard: React.FC<ViewUserDashboardProps> = ({
                 {usersTable}
               </TabsContent>
 
-              <TabsContent value="default-settings" keepMounted>
-                {!userID || !userRole || !accessToken ? (
-                  <div
-                    className="flex h-64 items-center justify-center"
-                    role="status"
-                    aria-label={t("users.page.defaultSettingsLoading")}
-                  >
-                    <div className="w-full max-w-lg space-y-3">
-                      <Skeleton className="h-5 w-1/3" />
-                      <Skeleton className="h-5 w-full" />
-                      <Skeleton className="h-5 w-full" />
-                      <Skeleton className="h-5 w-2/3" />
+              {!controlPlane && (
+                <TabsContent value="default-settings" keepMounted>
+                  {!userID || !userRole || !accessToken ? (
+                    <div
+                      className="flex h-64 items-center justify-center"
+                      role="status"
+                      aria-label={t("users.page.defaultSettingsLoading")}
+                    >
+                      <div className="w-full max-w-lg space-y-3">
+                        <Skeleton className="h-5 w-1/3" />
+                        <Skeleton className="h-5 w-full" />
+                        <Skeleton className="h-5 w-full" />
+                        <Skeleton className="h-5 w-2/3" />
+                      </div>
                     </div>
-                  </div>
-                ) : (
-                  <DefaultUserSettingsForm possibleUIRoles={possibleUIRoles} />
-                )}
-              </TabsContent>
+                  ) : (
+                    <DefaultUserSettingsForm possibleUIRoles={possibleUIRoles} />
+                  )}
+                </TabsContent>
+              )}
             </>
           ) : (
             usersTable
@@ -473,7 +493,7 @@ const ViewUserDashboard: React.FC<ViewUserDashboardProps> = ({
         userModels={userModels}
         allowAllUsers={userRole ? isAdminRole(userRole) : false}
       />
-    </Page>
+    </>
   );
 };
 

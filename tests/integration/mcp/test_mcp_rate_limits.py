@@ -208,7 +208,7 @@ def test_mcp_key_team_and_server_rpm_limits_share_redis(tmp_path: Path, monkeypa
                 scenario,
                 peer,
                 "rpm",
-                rpm=5,
+                rpm=6,
                 allowed_tools=["add"],
             )
             permission: Final = {"mcp_servers": [server_id]}
@@ -224,6 +224,9 @@ def test_mcp_key_team_and_server_rpm_limits_share_redis(tmp_path: Path, monkeypa
             key_two: Final = scenario.key(team_id=team_id, object_permission=permission)
             key_three: Final = scenario.key(object_permission=permission)
             key_four: Final = scenario.key(rpm_limit=1, object_permission=permission)
+            rest_key: Final = scenario.key(
+                rpm_limit=2, object_permission={**permission, "mcp_tool_search_enabled": True}
+            )
 
             with owned_proxy(
                 seed, tmp_path / "second", second_environment, database_setup=(), **options
@@ -262,10 +265,23 @@ def test_mcp_key_team_and_server_rpm_limits_share_redis(tmp_path: Path, monkeypa
                 assert forbidden.status_code == 403, forbidden.text
                 assert tool_calls(peer.drain()) == ()
 
-                key_three_first_call: Final = _call_tool(first_replica, key_three, server_id, "rpm-add")
-                assert key_three_first_call.status_code == 200, key_three_first_call.text
+                rest_direct_call: Final = _call_tool(first_replica, rest_key, server_id, "rpm-add")
+                assert rest_direct_call.status_code == 200, rest_direct_call.text
+                rest_virtual_call: Final = second_replica.client.post(
+                    "/mcp-rest/tools/call",
+                    headers={"x-litellm-api-key": rest_key},
+                    json={
+                        "name": "mcp_tool_call",
+                        "arguments": {"tool_name": "rpm-add", "arguments": {"a": 1, "b": 2}},
+                    },
+                )
+                assert rest_virtual_call.status_code == 200, rest_virtual_call.text
+                assert len(tool_calls(peer.drain())) == 2
 
-                peer.drain()
+                rest_key_rejected: Final = _call_tool(first_replica, rest_key, server_id, "rpm-add")
+                _assert_rate_limit(rest_key_rejected, "api_key")
+                assert tool_calls(peer.drain()) == ()
+
                 server_rejected: Final = _call_tool(second_replica, key_three, server_id, "rpm-add")
                 _assert_rate_limit(server_rejected, "mcp_server")
                 assert tool_calls(peer.drain()) == ()

@@ -1,5 +1,5 @@
 # Python sends the model a name such as `claude-haiku-latest` stands for in the cost map, and the
-# native app would send the name as written, so a group with such a deployment goes to Python.
+# Rust app would send the name as written, so a group with such a deployment goes to Python.
 config:
   model_list:
     - model_name: claude

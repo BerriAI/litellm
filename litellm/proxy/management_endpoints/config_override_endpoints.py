@@ -15,6 +15,7 @@ from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
+from litellm.proxy.route_metadata import RouteCategory, route_category
 
 try:
     from prisma.errors import RecordNotFoundError
@@ -198,11 +199,7 @@ def _mask_sensitive_fields(data: Mapping[str, object], sensitive_fields: set[str
 
 def get_current_env_values(env_var_mapping: dict[str, str]) -> dict[str, str | None]:
     """Read current env var values as fallback when no DB record exists."""
-    values: Final = {}
-    for field_name, env_var_name in env_var_mapping.items():
-        env_value = os.environ.get(env_var_name)
-        values[field_name] = env_value
-    return values
+    return {field_name: os.environ.get(env_var_name) for field_name, env_var_name in env_var_mapping.items()}
 
 
 _get_current_env_values: Final = get_current_env_values
@@ -626,6 +623,7 @@ async def delete_hashicorp_vault_config(
 
 @router.post(
     "/config_overrides/hashicorp_vault/test_connection",
+    openapi_extra=route_category(RouteCategory.CONNECTION_TEST),
     tags=["Config Overrides"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -915,6 +913,7 @@ async def delete_cyberark_config(
 
 @router.post(
     "/config_overrides/cyberark/test_connection",
+    openapi_extra=route_category(RouteCategory.CONNECTION_TEST),
     tags=["Config Overrides"],
     dependencies=[Depends(user_api_key_auth)],
 )
