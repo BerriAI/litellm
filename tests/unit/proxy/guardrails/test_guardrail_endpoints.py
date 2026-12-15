@@ -4000,6 +4000,29 @@ async def test_add_guardrail_rolls_back_a_custom_code_guardrail_that_fails_to_co
 
 
 @pytest.mark.asyncio
+async def test_add_guardrail_rolls_back_a_content_filter_with_an_uncompilable_regex(mocker: MockerFixture) -> None:
+    table: Final = Mock()
+    table.create = AsyncMock(return_value=Mock(guardrail_id="content-filter-bad-regex"))
+    table.delete = AsyncMock()
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", Mock(db=Mock(litellm_guardrailstable=table)))
+    guardrail: Final = Guardrail(
+        guardrail_name="content-filter-bad-regex",
+        litellm_params=LitellmParams(
+            guardrail="litellm_content_filter",
+            mode="pre_call",
+            patterns=[{"pattern_type": "regex", "pattern": "([a-z", "name": "bad", "action": "MASK"}],
+        ),
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await create_guardrail(CreateGuardrailRequest(guardrail=guardrail), user_api_key_dict=MOCK_ADMIN_USER)
+
+    assert exc_info.value.status_code == 400
+    assert "'bad'" in exc_info.value.detail
+    table.delete.assert_awaited_once_with(where={"guardrail_id": "content-filter-bad-regex"})
+
+
+@pytest.mark.asyncio
 async def test_test_custom_code_endpoint_reports_a_system_exit_as_an_execution_error():
     request = TestCustomCodeGuardrailRequest(
         custom_code="def apply_guardrail(inputs, request_data, input_type):\n    raise SystemExit('bye')\n",
