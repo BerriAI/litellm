@@ -46,6 +46,29 @@ def test_create_file_passthrough_is_rejected_outside_a_vertex_batch(custom_llm_p
     assert "batch" in str(exc_info.value)
 
 
+@pytest.mark.parametrize(
+    "call_file_endpoint",
+    [
+        lambda provider: litellm.create_file(
+            file=("batch.jsonl", b"{}\n", "application/jsonl"), purpose="batch", custom_llm_provider=provider
+        ),
+        lambda provider: litellm.file_retrieve(file_id="file-1", custom_llm_provider=provider),
+        lambda provider: litellm.file_delete(file_id="file-1", custom_llm_provider=provider),
+        lambda provider: litellm.file_list(custom_llm_provider=provider),
+        lambda provider: litellm.file_content(file_id="file-1", custom_llm_provider=provider),
+    ],
+    ids=["create_file", "file_retrieve", "file_delete", "file_list", "file_content"],
+)
+def test_file_endpoints_reject_a_provider_outside_llm_providers_with_a_bad_request(
+    call_file_endpoint: Callable[[str], object],
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        call_file_endpoint("unsupported_provider")
+
+    assert exc_info.value.status_code == 400
+    assert "unsupported_provider" in str(exc_info.value)
+
+
 def _gcs_upload_transport(uploads: list[httpx.Request]) -> httpx.MockTransport:
     def respond(request: httpx.Request) -> httpx.Response:
         uploads.append(request)
