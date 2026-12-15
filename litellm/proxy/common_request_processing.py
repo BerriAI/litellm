@@ -3702,6 +3702,7 @@ class ProxyBaseLLMRequestProcessing:
             "afile_content",
             "afile_retrieve",
             "afile_delete",
+            "afile_list",
             "atext_completion",
             "acreate_fine_tuning_job",
             "acancel_fine_tuning_job",
@@ -3790,6 +3791,7 @@ class ProxyBaseLLMRequestProcessing:
         logging_auth: UserAPIKeyAuth | None = None,
     ) -> tuple[dict, LiteLLMLoggingObj]:
         start_time: Final = datetime.now()  # start before calling guardrail hooks
+        self.route_type = route_type
 
         raw_request_fields: Final = _REQUEST_FIELDS.validate_python(self.data)
         requested_model: Final = raw_request_fields.get("model")
@@ -3928,7 +3930,6 @@ class ProxyBaseLLMRequestProcessing:
 
         ## LOGGING OBJECT ## - initialize logging object for logging success/failure events for call
         ## IMPORTANT Note: - initialize this before running pre-call checks. Ensures we log rejected requests to langfuse.
-        self.route_type = route_type
         logging_obj, self.data = litellm.utils.function_setup(
             original_function=route_type,
             rules_obj=litellm.utils.Rules(),
@@ -4431,6 +4432,7 @@ class ProxyBaseLLMRequestProcessing:
         idle. See ``open_sse_before_first_byte``; unwrapped unless an operator sets
         ``litellm_settings.sse_keepalive_ping_interval_seconds``.
         """
+        self.route_type = route_type
         answers_as_anthropic: Final = route_type == "anthropic_messages"
 
         async def _audit_late_failure(exc: Exception) -> HTTPException | None:
@@ -4639,9 +4641,9 @@ class ProxyBaseLLMRequestProcessing:
                 llm_responses: Final = asyncio.gather(*tasks)
                 try:
                     try:
-                        # The router reads a chat stream's first chunk before create_response watches for a
-                        # disconnect (#51393).
-                        if (streams and route_type == "acompletion") or general_settings.get(
+                        # The router reads a chat or image stream's first chunk before create_response watches
+                        # for a disconnect (#51393).
+                        if (streams and route_type in ("acompletion", "aimage_edit")) or general_settings.get(
                             "cancel_on_disconnect", False
                         ):
                             responses = await await_llm_call_cancelling_on_disconnect(request, llm_responses)

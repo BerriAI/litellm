@@ -1729,3 +1729,32 @@ def test_json_format_response_for_a_function_call_becomes_a_tool_call(
 def test_json_format_function_call_response_without_text_content_raises_type_error() -> None:
     with pytest.raises(TypeError):
         _transform_json_format_function_call(None)
+
+
+def test_ollama_chat_stream_raises_the_error_ollama_sent_in_a_chunk(respx_mock: respx.MockRouter) -> None:
+    ollama_error: Final = "error parsing tool call: invalid character ']' after object key:value pair"
+    stream_lines: Final = [
+        {"model": "qwen3:0.6b", "message": {"role": "assistant", "content": "Checking"}, "done": False},
+        {"error": ollama_error},
+    ]
+    respx_mock.post("http://ollama.test:11434/api/chat").respond(
+        content="".join(json.dumps(line) + "\n" for line in stream_lines),
+        headers={"Content-Type": "application/x-ndjson"},
+    )
+    stream: Final = litellm.completion(
+        model="ollama_chat/qwen3:0.6b",
+        messages=[{"role": "user", "content": "weather in Paris?"}],
+        api_base="http://ollama.test:11434",
+        stream=True,
+        num_retries=0,
+    )
+    received: Final = []
+
+    with pytest.raises(litellm.exceptions.MidStreamFallbackError) as raised:
+        received.extend(chunk.choices[0].delta.content for chunk in stream)
+
+    assert received == ["Checking"]
+    assert isinstance(raised.value.original_exception, litellm.InternalServerError)
+    assert raised.value.status_code == 500
+    assert ollama_error in str(raised.value)
+    assert "KeyError" not in str(raised.value)
