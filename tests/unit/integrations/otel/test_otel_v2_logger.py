@@ -4568,6 +4568,41 @@ def test_failed_request_carries_the_listed_spend_logs_metadata_only_once_auth_pa
     assert span.attributes["litellm.provider.error.code"] == "400"
 
 
+def test_a_failed_request_gets_the_registered_loggers_list_like_a_successful_one(monkeypatch: pytest.MonkeyPatch):
+    from litellm.integrations.otel import runtime
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    registered, exporter = _registered_logger_listing(monkeypatch, ("spend_logs_metadata.decision",))
+    other, _ = _logger(
+        config=OpenTelemetryV2Config(
+            exporter="in_memory", server_span_metadata_keys=("spend_logs_metadata.detail.rule",)
+        )
+    )
+    request_data: Final = {"metadata": {"spend_logs_metadata": {"decision": "block", "detail": {"rule": "pii"}}}}
+
+    def served(failed: bool) -> dict[str, object]:
+        server: Final = registered._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+        set_request_root_span(server)
+
+        async def fail() -> None:
+            REQUEST_AUTH.set(UserAPIKeyAuth())
+            for logger in (registered, other):
+                await logger.async_post_call_failure_hook(
+                    request_data=request_data,
+                    original_exception=_proxy_exc("blocked", 400),
+                    user_api_key_dict=UserAPIKeyAuth(),
+                )
+
+        if failed:
+            asyncio.run(fail())
+        else:
+            runtime.stamp_server_span_metadata(request_data)
+        server.end()
+        return _stamped_spend_logs_metadata(exporter.get_finished_spans()[-1])
+
+    assert served(failed=True) == served(failed=False) == {_STAMPED_PREFIX + "decision": "block"}
+
+
 class _RewritesAfterTheCall(CustomLogger):
     async def async_post_call_success_hook(self, data, user_api_key_dict, response):
         logged = data["metadata"]["spend_logs_metadata"]
@@ -4661,7 +4696,9 @@ def test_a_chat_stream_no_hook_wraps_stamps_at_its_end(monkeypatch: pytest.Monke
     monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
 
     async def drive() -> None:
-        async for _ in proxy_server.async_data_generator(_two_chat_chunks(), UserAPIKeyAuth(), _request_writing_allow()):
+        async for _ in proxy_server.async_data_generator(
+            _two_chat_chunks(), UserAPIKeyAuth(), _request_writing_allow()
+        ):
             pass
 
     assert _stamped_after(monkeypatch, [], drive) == {
@@ -4677,7 +4714,10 @@ def test_relayed_event_stream_stamps_at_its_end(monkeypatch: pytest.MonkeyPatch)
 
     async def drive() -> None:
         async for _ in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_event_stream_iterator_hook(
-            response=_two_chunks(), user_api_key_dict=UserAPIKeyAuth(), request_data=_request_writing_allow(), guardrails=()
+            response=_two_chunks(),
+            user_api_key_dict=UserAPIKeyAuth(),
+            request_data=_request_writing_allow(),
+            guardrails=(),
         ):
             pass
 

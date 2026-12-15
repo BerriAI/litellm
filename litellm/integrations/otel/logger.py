@@ -991,7 +991,7 @@ class OpenTelemetryV2(CustomLogger):
         gateway published for this specific message. Without that, a failed tool
         call aimed its error at the ``initialize`` request's finished span and the
         SDK dropped it, leaving the POST that actually failed unmarked."""
-        if REQUEST_AUTH.get() is not None:
+        if REQUEST_AUTH.get() is not None and self is _registered_v2_logger():
             self.stamp_server_span_metadata(request_data)
         span: Final = mcp_message_transport_span() or request_root_span() or user_api_key_dict.parent_otel_span
         if span is None or not is_recordable_span(span):
