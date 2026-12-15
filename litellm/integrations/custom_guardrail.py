@@ -355,12 +355,12 @@ def _user_api_key_auth_from_request(request_data: Mapping[str, object]) -> "User
 
 def _request_team_id(request_data: Mapping[str, object]) -> str | None:
     """Team id of the key that made the request, from the first metadata bucket that carries one."""
-    params: Final = request_data.get("litellm_params")
-    holders: Final = (request_data, params) if isinstance(params, dict) else (request_data,)
+    params: Final = as_str_mapping(request_data.get("litellm_params"))
+    holders: Final = (request_data,) if params is None else (request_data, params)
     for holder in holders:
         for bucket_name in ("metadata", "litellm_metadata"):
-            bucket = holder.get(bucket_name)
-            if isinstance(bucket, dict) and "user_api_key_team_id" in bucket:
+            bucket = as_str_mapping(holder.get(bucket_name))
+            if bucket is not None and "user_api_key_team_id" in bucket:
                 team_id = bucket["user_api_key_team_id"]
                 return team_id if isinstance(team_id, str) and team_id else None
     return None
@@ -370,7 +370,7 @@ def _request_team_id(request_data: Mapping[str, object]) -> str | None:
 def stamp_request_team_id(request_data: dict[str, object], team_id: str | None) -> None:  # mutable-ok: stamps in place
     """Set the key's team in `metadata`, the first bucket `_request_team_id` reads, over any client value."""
     metadata: Final = request_data.get("metadata")
-    stamped: Final = {**(metadata if isinstance(metadata, dict) else {}), "user_api_key_team_id": team_id}
+    stamped: Final = {**(as_str_mapping(metadata) or {}), "user_api_key_team_id": team_id}
     request_data["metadata"] = stamped  # rebind-ok: stamping the caller's request is this function's job
 
 
@@ -661,6 +661,8 @@ class CustomGuardrail(CustomLogger):
     logging_only_continue_on_input_failure: bool
     scan_tool_descriptions_as_text: bool | None = None
     scan_tool_calls_as_text: bool | None = None
+    team_id: str | None = None
+    team_submitted: bool = False
 
     stream_scope_default: GuardrailStreamScope = DEFAULT_GUARDRAIL_STREAM_SCOPE
     stream_scope_by_hook: tuple[tuple[str, GuardrailStreamScope], ...] = ()
@@ -1725,6 +1727,9 @@ class CustomGuardrail(CustomLogger):
             return False
 
         attached_data: Final = cast(object, data)  # cast-ok: untyped data param
+        if not self.team_scope_allows(as_str_mapping(attached_data) or {}):
+            return False
+
         if self._attached_to_mcp_server(attached_data, event_type):
             return self._runs_on_event(attached_data, event_type)
 

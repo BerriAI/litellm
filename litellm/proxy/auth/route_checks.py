@@ -830,10 +830,13 @@ class RouteChecks:
 
         if is_proxy_credential_pass_through_route(route):
             return True
-        route_info: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=route, method=method)
-        if route_info is None:
-            return False
-        return route_info.get("auth") is True
+        served: Final = tuple(InitPassThroughEndpointHelpers.registered_pass_through_routes(route=route, method=method))
+        if not served and method and method.upper() == "HEAD":
+            return any(
+                entry.get("auth") is True
+                for entry in InitPassThroughEndpointHelpers.registered_pass_through_routes(route=route, method="GET")
+            )
+        return any(entry.get("auth") is True for entry in served)
 
     @staticmethod
     def _auth_pass_through_denied_exception(route: str) -> HTTPException:

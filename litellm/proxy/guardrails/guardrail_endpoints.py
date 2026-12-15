@@ -26,6 +26,7 @@ from litellm.integrations.custom_guardrail import (
 )
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+from litellm.litellm_core_utils.url_utils import SSRFError, async_validate_outbound_url
 from litellm.proxy._types import AUDIT_ACTIONS, LitellmTableNames, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.callback_utils import CALLBACK_VAR_ENCRYPTED_PREFIX
@@ -53,6 +54,7 @@ from litellm.proxy.guardrails.guardrail_registry import (
     guardrail_from_db_row,
     mounted_guardrail_class,
     parse_tolerant_litellm_params,
+    submitted_team_id,
 )
 from litellm.proxy.guardrails.response_handlers import (
     GUARDRAIL_RESPONSE_HANDLERS,
@@ -578,10 +580,10 @@ async def create_guardrail(
     guardrail: Final = cast(  # cast-ok: request.guardrail minus team_id keeps the Guardrail shape
         Guardrail, {key: value for key, value in request.guardrail.items() if key != "team_id"}
     )
-    _reject_encrypted_litellm_params(guardrail.get("litellm_params"))
+    _reject_encrypted_litellm_params(guardrail["litellm_params"])
 
     try:
-        result = await _save_admin_guardrail(guardrail=request.guardrail, prisma_client=prisma_client)
+        result = await _save_admin_guardrail(guardrail=guardrail, prisma_client=prisma_client)
 
         guardrail_name: Final = result.get("guardrail_name", "Unknown")
         guardrail_id: Final = result.get("guardrail_id", "Unknown")
@@ -960,7 +962,7 @@ async def register_guardrail(
             detail=f"Only guardrails with litellm_params.guardrail={GENERIC_GUARDRAIL_API!r} are accepted for registration",
         )
     api_base: Final = params.get("api_base")
-    if not api_base:
+    if not isinstance(api_base, str) or not api_base:
         raise HTTPException(
             status_code=400,
             detail="litellm_params.api_base is required for generic_guardrail_api",
@@ -1526,7 +1528,7 @@ async def patch_guardrail(
             guardrail_name=guardrail_name or "",
             litellm_params=litellm_params,
             guardrail_info=guardrail_info,
-            team_id=existing_guardrail.get("team_id"),
+            team_id=submitted_team_id(existing_guardrail),
         )
         result: Final = _as_str_object_mapping(
             await _save_admin_guardrail(

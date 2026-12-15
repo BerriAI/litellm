@@ -3150,3 +3150,14 @@ async def test_arealtime_calls_ignores_extra_headers_that_are_not_a_mapping(monk
 
     assert captured.values is not None
     assert captured.values["extra_headers"] is None
+
+
+@pytest.mark.parametrize(("key_team", "kept"), [("team-a", "team-a"), (None, None)], ids=["key-team", "no-team"])
+def test_realtime_metadata_takes_the_team_from_the_key_not_the_client(key_team, kept):
+    from litellm.realtime_api.main import _build_litellm_metadata
+
+    built = _build_litellm_metadata(
+        {"metadata": {"user_api_key_team_id": key_team}, "litellm_metadata": {"user_api_key_team_id": "team-b"}}
+    )
+
+    assert built.get("user_api_key_team_id") == kept

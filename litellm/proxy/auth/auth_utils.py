@@ -34,6 +34,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     clientside_credential_keys,
 )
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, reject_api_key_secret_reference
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -93,8 +94,8 @@ def pass_through_auth_enabled(endpoint: Mapping[str, object], *, default: bool) 
 def pass_through_entry_serves(endpoint: Mapping[str, object], route: str, request: Request) -> bool:
     if endpoint.get("path", "") != route:
         return False
-    methods: Final = endpoint.get("methods")
-    if not isinstance(methods, (list, tuple)) or not methods:
+    methods: Final = as_object_list(endpoint.get("methods"))
+    if not methods:
         return True
     method: Final = request.scope.get("method")
     return isinstance(method, str) and method.upper() in (str(m).upper() for m in methods)
@@ -104,9 +105,12 @@ def pass_through_serving_entries(
     endpoints: Sequence[object], route: str, request: Request
 ) -> tuple[Mapping[str, object], ...]:
     """The proxy falls back to GET when no route handles HEAD directly."""
-    entries: Final = tuple(endpoint for endpoint in endpoints if isinstance(endpoint, dict))
+    entries: Final = tuple(entry for entry in map(as_str_mapping, endpoints) if entry is not None)
+    if not entries:
+        return ()
     serving: Final = tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, request))
-    if serving or str(request.scope.get("method", "")).upper() != "HEAD":
+    method: Final = request.scope.get("method")
+    if serving or not isinstance(method, str) or method.upper() != "HEAD":
         return serving
     as_get: Final = Request(scope={**request.scope, "method": "GET"})
     return tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, as_get))

@@ -13,6 +13,7 @@ from collections.abc import (
     Callable,
     Coroutine,
     Iterable,
+    Iterator,
     Mapping,
     MutableMapping,
     Sequence,
@@ -98,6 +99,7 @@ from litellm.litellm_core_utils.realtime_errors import realtime_error_event
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.socket_logging import SocketLogging
+from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_send
 from litellm.llms.anthropic.common_utils import (
     anthropic_accepts_user_id,
     anthropic_upstream_user_id_limit,
@@ -534,6 +536,20 @@ def _is_provider_payload(request: Request) -> bool:
     return is_opaque_pass_through_request(get_request_route(request), request.headers.get("content-type", ""))
 
 
+async def _send_with_redirect_check(
+    async_client: httpx.AsyncClient, request: httpx.Request, *, stream: bool, validate_redirects: bool
+) -> httpx.Response:
+    if not validate_redirects:
+        return await async_client.send(request, stream=stream)
+    try:
+        return await async_safe_send(async_client, request, stream=stream)
+    except SSRFError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": f"Invalid redirect target: {e}"},
+        )
+
+
 class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
     @staticmethod
     def get_response_headers(
@@ -640,6 +656,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         forward_multipart: bool = False,
         raw_body: str | bytes | None = None,
         raw_response: bool = False,
+        validate_redirects: bool = False,
     ) -> httpx.Response:
         """
         Handle non-SSE HTTP requests
@@ -670,6 +687,8 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                 params=requested_query_params,  # pyright: ignore[reportUnknownArgumentType]  # legacy shared sender accepts untyped query parameters
                 content=raw_body,
             )
+            if validate_redirects:
+                return await _send_with_redirect_check(async_client, raw_request, stream=True, validate_redirects=True)
             return await async_client.send(
                 raw_request,
                 stream=True,
@@ -1720,6 +1739,7 @@ async def pass_through_request(
     timeout: float | None = None,
     upstream_headers_filter: Callable[[Mapping[str, str]], Mapping[str, str]] = _unfiltered_headers,
     upstream_request_filter: UpstreamRequestFilter = _unfiltered_request,
+    validate_redirects: bool = False,
     operation: GenAIOperation | None = None,
     keep_target_query: bool = False,
     raw_response: bool = False,
@@ -1733,6 +1753,7 @@ async def pass_through_request(
 
     Args:
         request: The incoming request
+        validate_redirects: Validate each redirect from a user-supplied destination.
         target: The target URL
         custom_headers: The custom headers
         user_api_key_dict: The user API key dictionary
@@ -2262,6 +2283,7 @@ async def pass_through_request(
 
         response = await HttpPassThroughEndpointHelpers.non_streaming_http_request_handler(
             request=request,
+            validate_redirects=validate_redirects,
             async_client=async_client,
             url=url,
             headers=outbound_headers,
@@ -2446,15 +2468,12 @@ async def pass_through_request(
             # `metadata` by both pre_call_hook and _init_kwargs_for_pass_through_endpoint,
             # so we re-attach the configured guardrails here so should_run_guardrail
             # sees them.
-            hook_data: Final = dict(_parsed_body or {})
-            existing_metadata = hook_data.get("metadata")
-            if not isinstance(existing_metadata, dict):
-                existing_metadata = {}
-            hook_data["metadata"] = {
-                **existing_metadata,
-                "guardrails": guardrails_to_run,
-                "user_api_key_team_id": user_api_key_dict.team_id or None,
+            parsed: Final = as_str_mapping(_parsed_body) or {}
+            hook_data: Final = {
+                **parsed,
+                "metadata": {**(as_str_mapping(parsed.get("metadata")) or {}), "guardrails": guardrails_to_run},
             }
+            stamp_request_team_id(hook_data, user_api_key_dict.team_id)
             post_call_guardrail_data = hook_data
             response_body = await proxy_logging_obj.post_call_success_hook(
                 data=hook_data,
@@ -2863,6 +2882,7 @@ def create_pass_through_route(
     operation: GenAIOperation | None = None,
     keep_target_query: bool = False,
     late_sse_framing: LateSseFraming = OPENAI_LATE_SSE_FRAMING,
+    validate_redirects: bool = False,
 ):
     # check if target is an adapter.py or a url
     from litellm._uuid import uuid
@@ -3015,6 +3035,7 @@ def create_pass_through_route(
                         timeout=cast(float | None, param_timeout),
                         upstream_headers_filter=upstream_headers_filter,
                         upstream_request_filter=upstream_request_filter,
+                        validate_redirects=validate_redirects,
                         operation=operation,
                         keep_target_query=keep_target_query,
                         preserve_trace_context=target_params.get("preserve_trace_context") is True,
@@ -3910,6 +3931,7 @@ async def websocket_passthrough_request(
     websocket_hook_data: Final = guardrail_request_data_with_streaming(
         MappingProxyType({"litellm_call_id": litellm_call_id}), is_streaming=True
     )
+    stamp_request_team_id(websocket_hook_data, user_api_key_dict.team_id)
     try:
         await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
@@ -4178,7 +4200,9 @@ async def websocket_passthrough_request(
 
             # Call the proxy logging success hook
             if proxy_logging_obj:
-                success_hook_data: Final = {"metadata": {"user_api_key_team_id": user_api_key_dict.team_id}}
+                success_hook_data: Final[dict[str, object]] = {
+                    "metadata": {"user_api_key_team_id": user_api_key_dict.team_id}
+                }
                 await proxy_logging_obj.post_call_success_hook(
                     data=success_hook_data,
                     user_api_key_dict=user_api_key_dict,
@@ -4843,9 +4867,7 @@ class InitPassThroughEndpointHelpers:
         return next(InitPassThroughEndpointHelpers.registered_pass_through_routes(route=route, method=method), None)
 
     @staticmethod
-    def registered_pass_through_routes(
-        route: str, method: str | None = None
-    ) -> Iterator[dict[str, Any]]:  # mutable-ok: callers share the registry's live rows
+    def registered_pass_through_routes(route: str, method: str | None = None) -> Iterator[_RegisteredPassThroughRoute]:
         """Preserve registration order for callers that take the first match."""
         comparison_route: Final = InitPassThroughEndpointHelpers._route_for_registry_lookup(route)
         for key in _registered_pass_through_routes:

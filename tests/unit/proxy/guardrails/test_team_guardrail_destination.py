@@ -328,7 +328,7 @@ async def test_a_slow_callback_address_lookup_follows_the_unreachable_fallback(m
 
     from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api import generic_guardrail_api
 
-    def slow_validate(url: str) -> tuple[str, str]:
+    def slow_validate(url: str, *, pin_https: bool = False) -> tuple[str, str]:
         time.sleep(1)
         return url, "callback.example.com"
 
@@ -348,4 +348,3 @@ async def test_a_slow_callback_address_lookup_follows_the_unreachable_fallback(m
 
     assert (passed, seen) == (passes, [])
     assert time.monotonic() - started < 0.9
-

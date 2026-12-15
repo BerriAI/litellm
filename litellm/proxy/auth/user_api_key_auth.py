@@ -136,7 +136,6 @@ from litellm.proxy.auth.auth_utils import (
     log_model_access_denial,
     mark_authentication_failure,
     normalize_request_route,
-    pass_through_auth_enabled,
     pass_through_request_is_open,
     pass_through_serving_entries,
     pre_db_read_auth_checks,
@@ -1842,7 +1841,7 @@ def get_api_key(
     anthropic_api_key_header: str | None,
     google_ai_studio_api_key_header: str | None,
     azure_apim_header: str | None,
-    pass_through_endpoints: list[dict] | None,
+    pass_through_endpoints: Sequence[object] | None,
     route: str,
     request: Request,
 ) -> tuple[str, str | None]:
@@ -1884,14 +1883,12 @@ def get_api_key(
         passed_in_key = google_auth_key
         api_key = google_auth_key
     elif pass_through_endpoints is not None:
-        for endpoint in pass_through_endpoints:
-            if endpoint.get("path", "") == route:
-                headers: Mapping[str, object] | None = endpoint.get("headers", None)
-                if headers is not None:
-                    header_key: str = headers.get("litellm_user_api_key", "")
-                    if request.headers.get(header_key) is not None:
-                        api_key = request.headers.get(header_key) or ""
-                        passed_in_key = api_key
+        for endpoint in pass_through_serving_entries(pass_through_endpoints, route, request):
+            headers = as_str_mapping(endpoint.get("headers"))
+            header_key = headers.get("litellm_user_api_key") if headers else None
+            if isinstance(header_key, str) and header_key in request.headers:
+                api_key = request.headers[header_key]
+                passed_in_key = api_key
     return api_key, passed_in_key
 
 
@@ -1938,7 +1935,7 @@ def pass_through_key(
     )
     return reduce(
         _endpoint_key,
-        _route_pass_through_endpoints(route, pass_through_endpoints),
+        pass_through_serving_entries(pass_through_endpoints or (), route, request),
         api_key if mapped_header is None else mapped_header,
     )
 
@@ -2503,7 +2500,9 @@ async def user_api_key_auth_builder(
                     route=route,
                     defer_team_checks=defer_team_checks,
                 )
-            pass_through_endpoints: Final[list[dict] | None] = general_settings.get("pass_through_endpoints", None)
+            pass_through_endpoints: Final[Sequence[object] | None] = general_settings.get(
+                "pass_through_endpoints", None
+            )
             ## CHECK IF X-LITELM-API-KEY IS PASSED IN - supercedes Authorization header
             api_key, passed_in_key = get_api_key(
                 custom_litellm_key_header=custom_litellm_key_header,
@@ -2552,7 +2551,9 @@ async def user_api_key_auth_builder(
             route,
             request,
             request_data,
-            pass_through_open=pass_through_auth_off(route, pass_through_endpoints),
+            pass_through_open=pass_through_request_is_open(
+                pass_through_endpoints or (), route, request, default_auth=True
+            ),
             from_custom_auth=handed_key,
         )
         plan: Final = RustAuth.plan(auth_request, settings)
