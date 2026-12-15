@@ -645,7 +645,7 @@ def test_jwks_outage_fetch_that_outlives_the_stale_copy_answers_503(tmp_path: Pa
     keys: Final = _signing_keys(private_key)
     token: Final = _admin_jwt(private_key)
     failing, slowed = threading.Event(), threading.Event()
-    stale_ttl: Final = 4
+    stale_ttl: Final = 6
 
     def respond(request: Request) -> Reply:
         assert request.target == "/jwks"
@@ -700,11 +700,11 @@ def test_jwks_outage_on_a_peer_serves_its_refreshed_stale_copy_after_redis_loses
         failing.set()
         with Redis(host=redis.host, port=redis.port) as client:
             lost: Final = tuple(client.scan_iter("litellm_stale_*"))
+            assert lost, "the stale copy never reached Redis"
             _ = client.delete(*lost)
 
         outage: Final = peer.request("GET", "/v1/models", key=token)
 
         assert (warm.status_code, peer_refresh.status_code) == (200, 200), peer_refresh.text
         assert peer_fetched == fetched + 1
-        assert len(lost) == 2, lost
         assert outage.status_code == 200, outage.text

@@ -524,8 +524,7 @@ enum Held {
     Missing { refreshing: bool },
 }
 
-/// What a request can use without fetching. The stale copy is read only while another request refreshes, so a
-/// refreshing request reads it after its fetch fails, as before the grace existed.
+/// A refreshing request reads the stale copy only after its fetch fails, as before the grace existed.
 async fn held_copy(
     host: &impl AuthHost,
     cache_key: &str,
