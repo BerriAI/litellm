@@ -370,8 +370,7 @@ test-llm-translation-single: install-test-deps
 test-llm-translation-flush-vcr-cache:
 	$(UV_RUN) python tests/_flush_vcr_cache.py
 
-ARGS :=
-
+run-proxy: ARGS :=
 run-proxy:
 	$(if $(wildcard config.yaml),,$(info No config.yaml in the repo root so run-proxy passes no --config of its own))
 	$(UV) sync --inexact --frozen --extra proxy --group proxy-dev
