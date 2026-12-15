@@ -246,7 +246,8 @@ async def test_gradium_tts_takes_key_and_base_from_the_pass_through_deployment_a
 async def test_gradium_tts_closes_cleanly_without_a_complete_pass_through_deployment(
     litellm_params: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A key in the environment is not enough, since Gradium has no default host to send it to."""
+    """A key in the environment is not enough, since Gradium has no default host to send it to. The socket is accepted
+    first, because a close before the handshake reaches the client as a bare HTTP 403 that reads like a refused key."""
     monkeypatch.setenv("GRADIUM_API_KEY", "environment-provider-key")
     _configure_gradium(monkeypatch, litellm_params)
     websocket: Final = _FakeWebSocket()
@@ -254,8 +255,9 @@ async def test_gradium_tts_closes_cleanly_without_a_complete_pass_through_deploy
     relay: Final = await _serve(websocket)
 
     assert relay.calls == []
-    assert websocket.accepts == []
+    assert websocket.accepts == [None]
     assert websocket.closed == (1011, UNCONFIGURED_REASON)
+    assert len(UNCONFIGURED_REASON.encode()) <= WEBSOCKET_CLOSE_REASON_MAX_BYTES
 
 
 @pytest.mark.asyncio

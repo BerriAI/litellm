@@ -4665,6 +4665,7 @@ async def gradium_tts_websocket_route(
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(gradium_tts_user_api_key_auth)],
     relay: Annotated[_WebsocketRelay, Depends(_websocket_relay)],
 ) -> None:
+    await websocket.accept(subprotocol=_negotiated_websocket_subprotocol(websocket))
     credentials: Final = passthrough_endpoint_router.get_proxy_wide_deployment_credentials(
         custom_llm_provider=litellm.LlmProviders.GRADIUM.value
     )
@@ -4673,7 +4674,6 @@ async def gradium_tts_websocket_route(
         await websocket.close(code=1011, reason=_GRADIUM_WS_UNCONFIGURED_REASON)
         return
 
-    await websocket.accept(subprotocol=_negotiated_websocket_subprotocol(websocket))
     model: Final = gradium_tts_requested_model(websocket.url.query)
     character_rate: Final = gradium_tts_character_rate(model)
     if character_rate is None:
