@@ -73,7 +73,6 @@ OPENCODE_CONFIG_CONTENT_ENV: Final = "OPENCODE_CONFIG_CONTENT"
 OPENCODE_PROVIDER_ID: Final = "litellm"
 OPENCODE_PROVIDER_NAME: Final = "LiteLLM"
 OPENCODE_PROVIDER_NPM: Final = "@ai-sdk/openai-compatible"
-OPENCODE_OPENAI_PROVIDER_ID: Final = "openai"
 
 _SKIP_VERIFY_FLAG: Final = "--skip-verify"
 
@@ -799,20 +798,8 @@ class _OpenCodeProvider(LiteLLMBaseModel):
     models: Mapping[str, _OpenCodeModel]
 
 
-class _OpenCodeBaseURL(LiteLLMBaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    baseURL: str
-
-
-class _OpenCodeProviderOverride(LiteLLMBaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    options: _OpenCodeBaseURL
-
-
 class _OpenCodeConfig(LiteLLMBaseModel):
-    provider: Mapping[str, _OpenCodeProvider | _OpenCodeProviderOverride]
+    provider: Mapping[str, _OpenCodeProvider]
 
 
 _NO_GROUPS: Final[Mapping[str, ModelLimits]] = MappingProxyType({})
@@ -858,24 +845,20 @@ def opencode_provider_config(
     unknown), so OpenCode's model picker mirrors what the key can call. The key
     is read back through {env:OPENAI_API_KEY}, which build_agent_env exports, so
     it never lands in the config text. OpenCode merges this inline config over
-    the user's own files, leaving unrelated keys and providers untouched, except
-    that OpenCode's built-in `openai` provider, which also reads OPENAI_API_KEY
-    but ignores OPENAI_BASE_URL from 2.x on, is pointed at the proxy so the key
-    never goes to api.openai.com.
+    the user's own files, leaving unrelated keys and providers untouched.
     `groups` is /model_group/info by model group, where the reasoning efforts come from.
     """
     chat_models: Final = _chat_models(models)
-    proxy_v1: Final = base_url.rstrip("/") + "/v1"
     provider: Final = _OpenCodeProvider(
         npm=OPENCODE_PROVIDER_NPM,
         name=OPENCODE_PROVIDER_NAME,
-        options=_OpenCodeProviderOptions(baseURL=proxy_v1, apiKey=f"{{env:{OPENAI_API_KEY_ENV}}}"),
+        options=_OpenCodeProviderOptions(
+            baseURL=base_url.rstrip("/") + "/v1",
+            apiKey=f"{{env:{OPENAI_API_KEY_ENV}}}",
+        ),
         models=MappingProxyType({m.id: _opencode_model_entry(m, groups) for m in chat_models}),
     )
-    builtin_openai: Final = _OpenCodeProviderOverride(options=_OpenCodeBaseURL(baseURL=proxy_v1))
-    config: Final = _OpenCodeConfig(
-        provider=MappingProxyType({OPENCODE_PROVIDER_ID: provider, OPENCODE_OPENAI_PROVIDER_ID: builtin_openai})
-    )
+    config: Final = _OpenCodeConfig(provider=MappingProxyType({OPENCODE_PROVIDER_ID: provider}))
     return config.model_dump_json(exclude_none=True)
 
 
@@ -1133,7 +1116,7 @@ _OPENCODE_SERVERLESS_FLAGS: Final = frozenset(
 _OPENCODE_SERVERLESS_COMMANDS: Final = frozenset({"acp", "pair", "serve", "service", "uninstall", "update", "upgrade"})
 _OPENCODE_PROMPT_FLAGS: Final = frozenset({"--prompt", "-p"})
 _OPENCODE_VALUE_FLAGS: Final = frozenset({*_OPENCODE_PROMPT_FLAGS, "--session", "-s", "--log-level"})
-_JSON_ADAPTER: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
+_OPENCODE_MODEL_GROUP_INFO_KEYS: Final = frozenset({"reasoning", "reasoning_options", "variants"})
 
 
 def opencode_service_fingerprint_path() -> Path:
@@ -1177,21 +1160,28 @@ def _uses_opencode_service(args: Sequence[str]) -> bool:
     return _opencode_subcommand(args) not in _OPENCODE_SERVERLESS_COMMANDS
 
 
-def _canonical_json(text: str) -> str:
+def _served_config(env: Mapping[str, str], args: Sequence[str]) -> str | None:
+    return env.get(OPENCODE_CONFIG_CONTENT_ENV) if _uses_opencode_service(args) else None
+
+
+def _without_model_group_info(entries: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    return {key: value for key, value in entries.items() if key not in _OPENCODE_MODEL_GROUP_INFO_KEYS}
+
+
+def _config_identity(text: str) -> str:
     try:
-        return json.dumps(_JSON_ADAPTER.validate_json(text), sort_keys=True)
-    except ValidationError:
+        return json.dumps(json.loads(text, object_hook=_without_model_group_info), sort_keys=True)
+    except ValueError:
         return text
 
 
-def _opencode_server_fingerprint(env: Mapping[str, str]) -> str:
-    config: Final = env.get(OPENCODE_CONFIG_CONTENT_ENV)
-    identity: Final = (
-        env.get(OPENAI_API_KEY_ENV),
-        env.get(OPENAI_BASE_URL_ENV),
-        None if config is None else _canonical_json(config),
-    )
+def _opencode_server_fingerprint(env: Mapping[str, str], config: str) -> str:
+    identity: Final = (env.get(OPENAI_API_KEY_ENV), env.get(OPENAI_BASE_URL_ENV), _config_identity(config))
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def _no_service_record(fingerprint: str) -> str:
+    return f"{fingerprint} no-service"
 
 
 def _run_opencode(
@@ -1235,10 +1225,11 @@ def restart_opencode_service(
     fingerprint_path: Callable[[], Path],
     warn: Callable[[str], None],
 ) -> None:
-    if not _uses_opencode_service(args):
+    config: Final = _served_config(env, args)
+    if config is None:
         return
-    fingerprint: Final = _opencode_server_fingerprint(env)
-    if _read_fingerprint(fingerprint_path) == fingerprint:
+    fingerprint: Final = _opencode_server_fingerprint(env, config)
+    if _read_fingerprint(fingerprint_path) in (fingerprint, _no_service_record(fingerprint)):
         return
     status: Final = _run_opencode(
         binary, ("service", "status"), env, run=run, stdout=subprocess.PIPE, timeout=_OPENCODE_STATUS_TIMEOUT_SECONDS
@@ -1246,7 +1237,10 @@ def restart_opencode_service(
     if isinstance(status, str):
         warn(_restart_failed(status))
         return
-    if status.returncode != 0 or status.stdout.strip() == "stopped":
+    if status.returncode != 0:
+        _write_fingerprint(fingerprint_path, _no_service_record(fingerprint))
+        return
+    if status.stdout.strip() == "stopped":
         _write_fingerprint(fingerprint_path, fingerprint)
         return
     restarted: Final = _run_opencode(
@@ -1272,14 +1266,19 @@ def load_opencode_config_before_prompt(
     args: Sequence[str],
     *,
     run: Callable[..., subprocess.CompletedProcess[str]],
+    fingerprint_path: Callable[[], Path],
 ) -> None:
     """Have OpenCode's background server load the config of the directory a `--prompt` runs in.
 
     OpenCode 2.x sends the first `--prompt` after its server starts with its
     built-in default model instead of the configured one, since that directory's
-    config is not loaded yet; `opencode models` run there loads it.
+    config is not loaded yet; `opencode models` run there loads it. An OpenCode
+    without a `service` command (1.x) has no such server and is left alone.
     """
-    if not _uses_opencode_service(args) or not _has_opencode_flag(args, _OPENCODE_PROMPT_FLAGS):
+    config: Final = _served_config(env, args)
+    if config is None or not _has_opencode_flag(args, _OPENCODE_PROMPT_FLAGS):
+        return
+    if _read_fingerprint(fingerprint_path) == _no_service_record(_opencode_server_fingerprint(env, config)):
         return
     target: Final = _opencode_subcommand(args)
     _ = _run_opencode(
@@ -1552,7 +1551,7 @@ def run_agent(
     args: Final = (*extra_args, *settings_args, *forwarded)
     if os.path.basename(command[0]) == "opencode":
         restart_opencode_service(binary, env, args, run=run, fingerprint_path=opencode_fingerprint_path, warn=warn)
-        load_opencode_config_before_prompt(binary, env, args, run=run)
+        load_opencode_config_before_prompt(binary, env, args, run=run, fingerprint_path=opencode_fingerprint_path)
     if reattach_terminal is not None:
         reattach_terminal()
     launcher(binary, [command[0], *args], env)

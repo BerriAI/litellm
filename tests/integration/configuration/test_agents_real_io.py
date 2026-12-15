@@ -31,6 +31,8 @@ if sys.argv[1:] == ["service", "restart"]:
     sys.exit(int(os.environ["STAND_IN_RESTART_EXIT"]))
 """
 
+_OPENCODE_CONFIG: Final = '{"provider":{"litellm":{"models":{"gpt":{"name":"gpt"}}}}}'
+
 _Launch = Callable[..., tuple[list[dict[str, object]], str]]
 
 
@@ -50,7 +52,11 @@ def launch_lite_opencode(tmp_path: Path) -> _Launch:
     opencode.chmod(0o700)
 
     def launch(
-        key: str, *args: str, restart_exit: int = 0, status: str = "http://127.0.0.1:4096"
+        key: str,
+        *args: str,
+        restart_exit: int = 0,
+        status: str = "http://127.0.0.1:4096",
+        config: str | None = _OPENCODE_CONFIG,
     ) -> tuple[list[dict[str, object]], str]:
         log.write_text("")
         lite: Final = subprocess.run(
@@ -80,6 +86,7 @@ def launch_lite_opencode(tmp_path: Path) -> _Launch:
                 "STAND_IN_RESTART_EXIT": str(restart_exit),
                 "STAND_IN_STATUS": status,
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                **({} if config is None else {"OPENCODE_CONFIG_CONTENT": config}),
             },
         )
         assert lite.returncode == 0, lite.stderr
@@ -149,4 +156,14 @@ def test_a_prompt_for_another_directory_has_the_server_load_that_directorys_conf
         _service("restart", "sk-key"),
         {"argv": ["models"], "key_sha256": _sha256("sk-key"), "cwd": str(project.resolve())},
         _launch("sk-key", str(project), "-p", "hi"),
+    ]
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the stand-in opencode is a POSIX shell script")
+def test_a_launch_without_a_model_list_leaves_the_background_server_alone(launch_lite_opencode: _Launch):
+    assert launch_lite_opencode("sk-key", "-p", "hi", config=None)[0] == [_launch("sk-key", "-p", "hi")]
+    assert launch_lite_opencode("sk-key", "run", "x")[0] == [
+        _service("status", "sk-key"),
+        _service("restart", "sk-key"),
+        _launch("sk-key", "run", "x"),
     ]

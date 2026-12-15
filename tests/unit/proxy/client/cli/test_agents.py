@@ -613,14 +613,6 @@ class TestOpencodeModelSync:
         }
         assert "sk-key" not in env["OPENCODE_CONFIG_CONTENT"]
 
-    def test_opencodes_builtin_openai_provider_is_pointed_at_the_proxy_so_the_key_stays_there(self):
-        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
-        _, env = self._sync(listing, base_url="http://proxy.internal:4000/")
-
-        providers = json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]
-        assert providers["openai"] == {"options": {"baseURL": "http://proxy.internal:4000/v1"}}
-        assert {p["options"]["baseURL"] for p in providers.values()} == {"http://proxy.internal:4000/v1"}
-
     def test_token_limits_become_opencode_limits(self):
         listing = self._listing(
             {
@@ -2688,6 +2680,7 @@ class _OpencodeService:
 
 
 _SYNCED_CONFIG = MappingProxyType({"OPENCODE_CONFIG_CONTENT": '{"provider":{}}'})
+_LIMITED = '{"provider":{"litellm":{"models":{"m":{"name":"m","limit":{"context":%d,"output":4096}}}}}}'
 
 
 def _launch_recording_order(
@@ -2874,17 +2867,46 @@ class TestOpencodeServiceRestart:
             {"key": "sk-renewed"},
             {"base_url": "http://other-proxy:4000"},
             {"synced": {"OPENCODE_CONFIG_CONTENT": '{"provider":{"litellm":{}}}'}},
-            {"synced": {"OPENCODE_CONFIG_CONTENT": ""}},
+            {"synced": {"OPENCODE_CONFIG_CONTENT": _LIMITED % 64000}},
         ],
-        ids=["key", "base_url", "model_list", "model_list_empty_vs_missing"],
+        ids=["key", "base_url", "model_list", "model_limit"],
     )
     def test_a_changed_key_proxy_or_model_list_restarts_it(self, changed, fingerprint):
         run = _OpencodeService()
-        first = {"synced": {}} if changed.get("synced") == {"OPENCODE_CONFIG_CONTENT": ""} else {}
-        _launch_recording_order(["opencode"], run, fingerprint[1], **first)
+        _launch_recording_order(["opencode"], run, fingerprint[1], synced={"OPENCODE_CONFIG_CONTENT": _LIMITED % 8000})
         events = _launch_recording_order(["opencode"], run, fingerprint[1], **changed)
         assert run.calls == [_STATUS, _RESTART, _STATUS, _RESTART]
         assert events[1][2] == events[2][2]
+
+    def test_a_change_only_to_a_models_reasoning_levels_does_not_restart_it(self, fingerprint):
+        run = _OpencodeService()
+        reasoning = (
+            '{"provider":{"litellm":{"models":{"m":{"name":"m","reasoning":true,'
+            '"reasoning_options":[{"values":["low","high"]}],"variants":{"low":{"reasoningEffort":"low"}}}}}}}'
+        )
+        _launch_recording_order(["opencode"], run, fingerprint[1], synced={"OPENCODE_CONFIG_CONTENT": reasoning})
+        unknown = '{"provider":{"litellm":{"models":{"m":{"name":"m"}}}}}'
+        events = _launch_recording_order(["opencode"], run, fingerprint[1], synced={"OPENCODE_CONFIG_CONTENT": unknown})
+        assert _kinds(events) == ["launch"]
+        assert run.calls == [_STATUS, _RESTART]
+
+    @pytest.mark.parametrize("user_args", [[], ["-p", "x"]], ids=["tui", "prompt"])
+    def test_a_launch_without_a_model_list_leaves_the_server_alone(self, user_args, fingerprint):
+        run = _OpencodeService()
+        events = _launch_recording_order(["opencode", *user_args], run, fingerprint[1], synced={})
+        assert run.calls == []
+        assert _kinds(events) == ["launch"]
+        assert "OPENCODE_CONFIG_CONTENT" not in events[0][2]
+        _launch_recording_order(["opencode", *user_args], run, fingerprint[1])
+        assert run.calls[:2] == [_STATUS, _RESTART]
+
+    def test_a_prompt_on_opencode_without_a_background_server_never_loads_the_config(self, fingerprint):
+        run = _OpencodeService(status=(1, ""))
+        _launch_recording_order(["opencode", "-p", "x"], run, fingerprint[1])
+        events = _launch_recording_order(["opencode", "-p", "x"], run, fingerprint[1])
+        assert _kinds(events) == ["launch"]
+        _launch_recording_order(["opencode", "-p", "x"], run, fingerprint[1], key="sk-renewed")
+        assert run.calls == [_STATUS, _STATUS]
 
     @pytest.mark.parametrize(
         "failing, reason",
