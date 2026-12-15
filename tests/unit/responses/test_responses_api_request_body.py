@@ -257,6 +257,54 @@ async def test_aresponses_forwards_non_enum_reasoning_effort(
     assert response.output[0].content[0].text == "Done."
 
 
+
+_PERSISTENT_REASONING: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("drop_params", "persistent_fields", "expected_tool_types", "expected_reasoning"),
+    [
+        (True, {"reasoning": _PERSISTENT_REASONING}, ["function"], None),
+        (True, {"extra_body": {"reasoning": _PERSISTENT_REASONING}}, ["function"], None),
+        (False, {"reasoning": _PERSISTENT_REASONING}, ["clock", "function"], _PERSISTENT_REASONING),
+    ],
+)
+async def test_aresponses_drops_the_clock_tool_with_persistent_reasoning_a_model_lacks(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    drop_params: bool,
+    persistent_fields: dict[str, object],
+    expected_tool_types: list[str],
+    expected_reasoning: dict[str, object] | None,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-api-key")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-6.3-transient",
+        {"litellm_provider": "openai", "mode": "responses", "supports_reasoning": True},
+    )
+    monkeypatch.setattr(
+        litellm, "open_ai_chat_completion_models", {*litellm.open_ai_chat_completion_models, "gpt-6.3-transient"}
+    )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_clock", "gpt-6.3-transient"))
+    )
+
+    await litellm.aresponses(
+        model="openai/gpt-6.3-transient",
+        input="hi",
+        tools=[{"type": "clock"}, {"type": "function", "name": "lookup", "parameters": {"type": "object"}}],
+        drop_params=drop_params,
+        **persistent_fields,
+    )
+
+    request_body: Final = json.loads(upstream.calls[0].request.read())
+    assert [tool["type"] for tool in request_body["tools"]] == expected_tool_types
+    assert request_body.get("reasoning") == expected_reasoning
+
 @pytest.mark.asyncio
 async def test_aresponses_forwards_moderation(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "fake-api-key")

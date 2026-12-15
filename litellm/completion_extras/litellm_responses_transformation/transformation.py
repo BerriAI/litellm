@@ -65,7 +65,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     responses_reasoning_items_from_thinking_blocks,
     thinking_blocks_from_reasoning_items,
 )
-from litellm.litellm_core_utils.reasoning_effort_utils import with_persistent_reasoning_clock
+from litellm.litellm_core_utils.reasoning_effort_utils import with_persistent_reasoning_requirements
 from litellm.litellm_core_utils.tool_fields import qualified_member_name
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.bridges.completion_transformation import (
@@ -1778,7 +1778,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         if headers:
             request_data["extra_headers"] = headers
 
-        return dict(with_long_instructions_in_input(with_persistent_reasoning_clock(request_data)))
+        return dict(with_long_instructions_in_input(with_persistent_reasoning_requirements(request_data)))
 
     @staticmethod
     def _convert_response_output_to_choices(

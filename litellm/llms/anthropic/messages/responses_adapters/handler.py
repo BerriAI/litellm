@@ -34,7 +34,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
 from litellm.litellm_core_utils.reasoning_effort_utils import (
     reasoning_effort_level,
     requests_persistent_reasoning,
-    with_persistent_reasoning_clock,
+    with_persistent_reasoning_requirements,
 )
 from litellm.litellm_core_utils.tool_fields import drop_policy, tools_without_mcp_servers
 from litellm.llms.base_llm.base_utils import optional_str
@@ -822,7 +822,7 @@ def _build_responses_kwargs(
             *(item for item in deployment_include if item not in bridge_include),
         ]
 
-    return dict(with_long_instructions_in_input(with_persistent_reasoning_clock(responses_kwargs)))
+    return dict(with_long_instructions_in_input(with_persistent_reasoning_requirements(responses_kwargs)))
 
 
 _ResponsesKwargsFor: TypeAlias = Callable[[AnthropicRequestMessages], Mapping[str, object]]

@@ -14,7 +14,7 @@ import urllib.parse
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from importlib import import_module
 from itertools import chain
@@ -3232,6 +3232,80 @@ def test_chat_rejects_persistent_reasoning_without_drop_params_for_a_model_witho
     assert not responses_route.called
     assert not chat_route.called
 
+
+
+def _timing_items(items: Sequence[Mapping[str, object]]) -> list[Mapping[str, object]]:
+    return [item for item in items if item.get("type") in ("reasoning_deadline", "current_time_reminder")]
+
+
+@pytest.mark.parametrize(
+    ("messages", "first_answer"),
+    [
+        (
+            [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hi"},
+                {"role": "user", "content": "and again"},
+            ],
+            {"role": "assistant"},
+        ),
+        (
+            [
+                {"role": "user", "content": "look it up"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "found it"},
+            ],
+            {"type": "function_call", "call_id": "call_1"},
+        ),
+    ],
+)
+def test_chat_continues_persistent_reasoning_with_a_fresh_deadline_before_the_first_answer(
+    messages: list[dict[str, object]],
+    first_answer: dict[str, object],
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+    started: Final = datetime.now(timezone.utc).replace(microsecond=0)
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=messages,
+        reasoning_effort=_PERSISTENT_REASONING,
+        tools=[_FUNCTION_TOOL],
+        api_key="fake-key",
+    )
+
+    finished: Final = datetime.now(timezone.utc)
+    items: Final = json.loads(responses_route.calls[0].request.content)["input"]
+    deadline, reminder = _timing_items(items)
+    assert items[0]["role"] == "user"
+    assert items[1:3] == [deadline, reminder]
+    assert first_answer.items() <= items[3].items()
+    assert (deadline["type"], deadline["reason"]) == ("reasoning_deadline", "activated")
+    now: Final = datetime.fromisoformat(reminder["current_time"])
+    assert started <= now <= finished
+    assert datetime.fromisoformat(deadline["deadline"]) - now == timedelta(hours=24)
+
+
+def test_chat_starts_persistent_reasoning_without_timing_items(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[{"role": "system", "content": "be brief"}, {"role": "user", "content": "hello"}],
+        reasoning_effort=_PERSISTENT_REASONING,
+        api_key="fake-key",
+    )
+
+    assert _timing_items(json.loads(responses_route.calls[0].request.content)["input"]) == []
 
 def test_openai_responses_bridge_drops_a_reasoning_effort_dict_for_a_model_without_reasoning(
     openai_responses_route: respx.Route,

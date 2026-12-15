@@ -50,6 +50,7 @@ from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_o
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout, StreamKind
 from litellm.litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
+    as_object_list,
     as_str_mapping,
     drops_unsupported_params,
     has_attributes,
@@ -74,6 +75,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     model_group_from_metadata,
     resolve_deployment_reasoning_effort,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import is_hosted_clock_tool, requests_persistent_reasoning
 from litellm.llms.azure_ai.common_utils import is_foundry_v1_model_router
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
@@ -957,11 +959,23 @@ def _with_sent_reasoning_checked(
         deployment_model_info=deployment_model_info,
     )
     if extra_body is None or "reasoning" not in extra_body:
-        return check(optional_params, sent_as=reasoning_sent_as), extra_body
+        checked: Final = check(optional_params, sent_as=reasoning_sent_as)
+        return _without_orphaned_clock(checked, optional_params.get("reasoning"), checked.get("reasoning")), extra_body
     checked_extra_body: Final = check(extra_body)
     if "reasoning" in checked_extra_body:
-        return optional_params, checked_extra_body
-    return {key: value for key, value in optional_params.items() if key != "reasoning"}, checked_extra_body
+        return (
+            _without_orphaned_clock(optional_params, extra_body.get("reasoning"), checked_extra_body.get("reasoning")),
+            checked_extra_body,
+        )
+    without_reasoning: Final = {key: value for key, value in optional_params.items() if key != "reasoning"}
+    return _without_orphaned_clock(without_reasoning, extra_body.get("reasoning"), None), checked_extra_body
+
+
+def _without_orphaned_clock(params: Mapping[str, object], requested: object, kept: object) -> Mapping[str, object]:
+    tools: Final = as_object_list(params.get("tools"))
+    if tools is None or not requests_persistent_reasoning(requested) or requests_persistent_reasoning(kept):
+        return params
+    return {**params, "tools": [tool for tool in tools if not is_hosted_clock_tool(tool)]}
 
 
 _PROVIDERS_ADDRESSING_STORED_RESPONSES_BY_MODEL: Final = frozenset({litellm.LlmProviders.BEDROCK_MANTLE.value})

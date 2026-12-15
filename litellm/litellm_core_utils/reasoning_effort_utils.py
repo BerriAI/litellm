@@ -1,6 +1,10 @@
+import re
 import reprlib
+import uuid
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from types import MappingProxyType
 from typing import Final, Literal
 
 from pydantic import TypeAdapter
@@ -148,13 +152,58 @@ def _sent_reasoning(request: Mapping[str, object]) -> object:
     return next((candidate for candidate in candidates if candidate is not None), None)
 
 
-def with_persistent_reasoning_clock(request: Mapping[str, object]) -> Mapping[str, object]:
-    if not requests_persistent_reasoning(_sent_reasoning(request)):
-        return request
+def _with_hosted_clock(request: Mapping[str, object]) -> Mapping[str, object]:
     tools: Final = as_object_list(request.get("tools")) or ()
     if any(is_hosted_clock_tool(tool) for tool in tools):
         return request
     return {**request, "tools": [*tools, {"type": "clock"}]}
+
+
+_DEADLINE_UNITS: Final = MappingProxyType({"s": "seconds", "m": "minutes", "h": "hours", "d": "days"})
+_DEADLINE: Final = re.compile(r"(\d+)([smhd])")
+
+
+def _persistent_deadline_window(reasoning: object) -> timedelta | None:
+    experimental: Final = as_str_mapping((as_str_mapping(reasoning) or {}).get("experimental")) or {}
+    deadline: Final = (as_str_mapping(experimental.get("persistent")) or {}).get("deadline")
+    window: Final = _DEADLINE.fullmatch(deadline) if isinstance(deadline, str) else None
+    return None if window is None else timedelta(**{_DEADLINE_UNITS[window[2]]: int(window[1])})
+
+
+def _is_caller_message(item: object) -> bool:
+    message: Final = as_str_mapping(item) or {}
+    return message.get("type") in (None, "message") and message.get("role") in ("user", "system", "developer")
+
+
+def _utc_timestamp(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _with_reasoning_deadline(request: Mapping[str, object], window: timedelta) -> Mapping[str, object]:
+    items: Final = as_object_list(request.get("input")) or ()
+    first_output: Final = next((index for index, item in enumerate(items) if not _is_caller_message(item)), None)
+    if first_output is None:
+        return request
+    now: Final = datetime.now(timezone.utc)
+    timing: Final = (
+        {
+            "type": "reasoning_deadline",
+            "id": f"rd_{uuid.uuid4().hex}",
+            "deadline": _utc_timestamp(now + window),
+            "reason": "activated",
+        },
+        {"type": "current_time_reminder", "id": f"ctr_{uuid.uuid4().hex}", "current_time": _utc_timestamp(now)},
+    )
+    return {**request, "input": [*items[:first_output], *timing, *items[first_output:]]}
+
+
+def with_persistent_reasoning_requirements(request: Mapping[str, object]) -> Mapping[str, object]:
+    sent: Final = _sent_reasoning(request)
+    if not requests_persistent_reasoning(sent):
+        return request
+    window: Final = _persistent_deadline_window(sent)
+    with_clock: Final = _with_hosted_clock(request)
+    return with_clock if window is None else _with_reasoning_deadline(with_clock, window)
 
 
 def non_numeric_thinking_budget_error(budget: object) -> UnsupportedParamsError:
