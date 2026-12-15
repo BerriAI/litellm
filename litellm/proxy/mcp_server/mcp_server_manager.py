@@ -5187,7 +5187,14 @@ class MCPServerManager:
     ) -> _UpstreamToolListing:
         if not _joins_concurrent_tool_listings(server):
             return await fetch()
-        return await self._tool_discovery_cache.join(await cache_key(), fetch)
+        try:
+            key: Final = await cache_key()
+        except Exception as e:  # noqa: BLE001  # an unreadable fingerprint lists unshared, not fail the request
+            verbose_logger.debug(
+                "Listing tools from %s unshared, its credential fingerprint failed: %s", server.name, type(e).__name__
+            )
+            return await fetch()
+        return await self._tool_discovery_cache.join(key, fetch)
 
     async def _list_tools_for_upstream_ttl(
         self,
@@ -5198,13 +5205,17 @@ class MCPServerManager:
         if self._tool_discovery_cache.holds(server.server_id):
             return await self._tool_discovery_cache.get(await cache_key(), fetch)
         invalidations_before: Final = self._tool_discovery_cache.invalidations
-        listing: Final = await self._join_tool_listing(server, cache_key, fetch)
-        if not self._list_caching_enabled or listing.ttl_ms <= 0 or not listing.is_whole():
+
+        async def fetch_and_keep() -> _UpstreamToolListing:
+            listing: Final = await fetch()
+            if not self._list_caching_enabled or listing.ttl_ms <= 0 or not listing.is_whole():
+                return listing
+            key: Final = await cache_key()
+            if self._tool_discovery_cache.invalidations == invalidations_before:
+                self._tool_discovery_cache.keep(key, listing)
             return listing
-        key: Final = await cache_key()
-        if self._tool_discovery_cache.invalidations == invalidations_before:
-            self._tool_discovery_cache.keep(key, listing)
-        return listing
+
+        return await self._join_tool_listing(server, cache_key, fetch_and_keep)
 
     def clear_initialize_instructions(self) -> None:
         self._upstream_initialize_instructions_by_server_id.clear()
