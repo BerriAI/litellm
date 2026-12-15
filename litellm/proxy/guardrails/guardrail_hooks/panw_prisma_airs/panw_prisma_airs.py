@@ -887,17 +887,32 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         end_time: Final = datetime.now()
         duration: Final = (end_time - start_time).total_seconds()
         category: Final = scan_result.get("category", "api_error")
+        request_refused: Final = category == "invalid_scan_request"
 
         self.add_standard_logging_guardrail_information_to_request_data(
             guardrail_provider=self._PROVIDER_NAME,
             guardrail_json_response=scan_result,
             request_data=data,
-            guardrail_status="guardrail_failed_to_respond",
+            guardrail_status="guardrail_intervened" if request_refused else "guardrail_failed_to_respond",
             start_time=start_time.timestamp(),
             end_time=end_time.timestamp(),
             duration=duration,
             event_type=event_type,
         )
+
+        if request_refused:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": {
+                        "message": "Request metadata has a value the security scan cannot send as JSON",
+                        "type": "invalid_request_error",
+                        "code": "panw_prisma_airs_invalid_scan_request",
+                        "guardrail": self.guardrail_name,
+                        "category": category,
+                    }
+                },
+            )
 
         if scan_result.get("_always_block"):
             is_config: Final = category == "config_error"

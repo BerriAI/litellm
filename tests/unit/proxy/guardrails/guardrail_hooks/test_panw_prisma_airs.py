@@ -25,6 +25,7 @@ from mcp.types import CallToolResult, TextContent
 
 import litellm
 from litellm.caching import DualCache
+from litellm.litellm_core_utils.core_helpers import get_or_create_metadata_bucket
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.panw_prisma_airs import (
@@ -1666,18 +1667,32 @@ class TestPanwAirsIdLength:
             "callbacks",
             [make_handler(event_hook="pre_call", http_client=http_client, fallback_on_error="allow")],
         )
+        data: Final = _simple_data(litellm_call_id="call-unsendable", metadata={"user_ip": float("inf")})
         try:
             with pytest.raises(HTTPException) as exc_info:
                 await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
-                    user_api_key_dict=UserAPIKeyAuth(),
-                    data=_simple_data(litellm_call_id="call-unsendable", metadata={"user_ip": float("inf")}),
-                    call_type="acompletion",
+                    user_api_key_dict=UserAPIKeyAuth(), data=data, call_type="acompletion"
                 )
         finally:
             await http_client.client.aclose()
 
         assert transport.call_count == 0
-        assert exc_info.value.detail["error"]["category"] == "invalid_scan_request"
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail["error"]["code"] == "panw_prisma_airs_invalid_scan_request"
+
+    @pytest.mark.asyncio
+    async def test_unencodable_scan_is_logged_as_a_refusal(self, user_api_key_dict: UserAPIKeyAuth) -> None:
+        handler: Final = make_handler(event_hook="pre_call", fallback_on_error="allow")
+        data: Final = _simple_data(litellm_call_id="call-unsendable", metadata={"user_ip": float("inf")})
+
+        with pytest.raises(HTTPException):
+            await handler.async_pre_call_hook(
+                user_api_key_dict=user_api_key_dict, cache=None, data=data, call_type="completion"
+            )
+
+        _, bucket = get_or_create_metadata_bucket(data)
+        logged: Final = bucket["standard_logging_guardrail_information"]
+        assert [entry["guardrail_status"] for entry in logged] == ["guardrail_intervened"]
 
 
 class TestPanwAirsDeduplicationMissingCallId:
