@@ -43,9 +43,9 @@ _PRICES_PER_MILLION: Final = {
     "adaption/glm-5.3-flash": (0.15, 0.03, 0.50),
     "adaption/glm-5.2": (1.40, 0.26, 4.40),
     "adaption/qwen3.5-397b": (0.55, 0.225, 3.50),
-    "adaption/gemma-4-26b-a4b-it": (0.0765, 0.0425, 0.255),
+    "adaption/gemma-4-26b-a4b-it": (0.077, 0.043, 0.26),
     "adaption/qwen3.8-27b": (0.039, 0.0039, 1.25),
-    "adaption/deepseek-v4-flash": (0.04444, 0.001414, 0.13332),
+    "adaption/deepseek-v4.1-flash-1017": (0.30, 0.006, 1.20),
     "adaption/gemma-4-31b-it": (0.09, 0.05, 0.34),
 }
 _MAX_OUTPUT_TOKENS: Final = {
@@ -54,7 +54,7 @@ _MAX_OUTPUT_TOKENS: Final = {
     "adaption/qwen3.5-397b": 65_536,
     "adaption/gemma-4-26b-a4b-it": 32_768,
     "adaption/qwen3.8-27b": 32_768,
-    "adaption/deepseek-v4-flash": 384_000,
+    "adaption/deepseek-v4.1-flash-1017": 384_000,
     "adaption/gemma-4-31b-it": 32_768,
 }
 _VISION_MODELS: Final = frozenset(
@@ -63,6 +63,7 @@ _VISION_MODELS: Final = frozenset(
         "adaption/qwen3.5-397b",
         "adaption/gemma-4-26b-a4b-it",
         "adaption/qwen3.8-27b",
+        "adaption/deepseek-v4.1-flash-1017",
         "adaption/gemma-4-31b-it",
     }
 )
@@ -155,7 +156,7 @@ def test_adaption_cost_map_lists_every_model():
                 "qwen3.5-397b",
                 "gemma-4-26b-a4b-it",
                 "qwen3.8-27b",
-                "deepseek-v4-flash",
+                "deepseek-v4.1-flash-1017",
                 "gemma-4-31b-it",
             )
         )
