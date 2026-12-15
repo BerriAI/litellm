@@ -33,6 +33,7 @@ _STATEMENTS_QUERY: Final = (
     "AND userid = (SELECT usesysid FROM pg_user WHERE usename = current_user) AND queryid IS NOT NULL"
 )
 _CREATE_EXTENSION: Final = "CREATE EXTENSION IF NOT EXISTS pg_stat_statements"
+_OWN_READS: Final = frozenset({_COMMITS_QUERY, _STATEMENTS_QUERY, _CREATE_EXTENSION})
 _COMMITS_ROW: Final = TypeAdapter(tuple[int])
 _STATEMENT_ROWS: Final = TypeAdapter(list[tuple[int, int, str, float]])
 _INFO: Final = TypeAdapter(dict[str, object])
@@ -140,14 +141,17 @@ class RedisCommand:
 
 
 def statement_deltas(before: DbCounters | None, after: DbCounters | None) -> tuple[StatementCalls, ...] | None:
-    """Calls per statement during the run: `after` minus `before` by queryid, new statements whole."""
+    """Calls per statement during the run: `after` minus `before` by queryid, new statements whole. The reads
+    this module runs to take the counters are left out: Postgres records them like any other statement, and the
+    `pg_stat_statements` read gets slower with every distinct statement the gateway has run."""
     if before is None or after is None or before.statements is None or after.statements is None:
         return None
     earlier: Final = {statement.queryid: statement for statement in before.statements}
     return tuple(
         _statement_delta(statement, earlier.get(statement.queryid))
         for statement in after.statements
-        if statement.calls > (0 if statement.queryid not in earlier else earlier[statement.queryid].calls)
+        if statement.query not in _OWN_READS
+        and statement.calls > (0 if statement.queryid not in earlier else earlier[statement.queryid].calls)
     )
 
 

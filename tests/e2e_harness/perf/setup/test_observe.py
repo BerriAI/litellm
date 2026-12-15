@@ -231,6 +231,33 @@ def test_a_lookup_on_every_request_fails_the_per_statement_limit_and_names_the_s
     assert exceeded == [f"postgres_max_statement_per_request: observed 1.0000 > limit 0.5000 ({USER_LOOKUP})"], exceeded
 
 
+def test_the_rigs_own_pg_stat_statements_read_is_not_reported_as_the_slowest_statement() -> None:
+    own_read: Final = (
+        "SELECT queryid, calls, query, total_exec_time FROM pg_stat_statements "
+        "WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+        "AND userid = (SELECT usesysid FROM pg_user WHERE usename = current_user) AND queryid IS NOT NULL"
+    )
+    spend_insert: Final = 'INSERT INTO "LiteLLM_SpendLogs" ("request_id") VALUES ($1)'
+    observation: Final = replace(
+        _observation_with(()),
+        db_before=DbCounters(commits=0, statements=(StatementCalls(queryid=1, query=own_read, calls=4),)),
+        db_after=DbCounters(
+            commits=0,
+            statements=(
+                StatementCalls(queryid=1, query=own_read, calls=5, total_exec_ms=22.8),
+                StatementCalls(queryid=2, query=spend_insert, calls=100, total_exec_ms=660.0),
+            ),
+        ),
+    )
+    case: Final = replace(CASE, limits=(Limit("postgres_slowest_statement_seconds", max=0.01532),))
+
+    rows, exceeded = evaluate(case, observation)
+
+    assert exceeded == [], exceeded
+    assert dict(junit_properties(rows))["perf_postgres_slowest_statement_seconds"] == 660.0 / 1000 / 100
+    assert own_read[:60] not in render(case, observation, rows)
+
+
 def test_per_statement_limit_without_db_counters_reports_nothing_observed() -> None:
     observation: Final = replace(_observation_with(()), db_before=None, db_after=None)
 
