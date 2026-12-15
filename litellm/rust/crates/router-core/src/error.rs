@@ -44,7 +44,7 @@ pub enum Error {
     #[error("the attempt failed")]
     Attempt {
         #[source]
-        failure: AttemptError,
+        failure: Box<AttemptError>,
         raised_by: RaisedBy,
     },
     /// The host ended the call from inside an attempt ([`crate::AttemptFailure::Refused`]).
@@ -135,7 +135,7 @@ pub enum Error {
 impl From<AttemptError> for Error {
     fn from(failure: AttemptError) -> Self {
         Self::Attempt {
-            failure,
+            failure: Box::new(failure),
             raised_by: RaisedBy::Core,
         }
     }
@@ -465,6 +465,7 @@ pub struct AttemptError {
     /// One of `_should_run_cooldown_logic`'s per-caller exits holds (`_is_per_user_provider_request`
     /// or a per-user Copilot deployment): the failure is counted but never cools the deployment.
     pub caller_scoped: bool,
+    pub pod: Option<Arc<str>>,
     /// The exception has no `status_code` (Python's status `""`): `_is_cooldown_required` holds
     /// no cooldown for it, unlike a status the host could not read, which cools down as a 500.
     pub status_absent: bool,
@@ -490,6 +491,7 @@ impl AttemptError {
             create_may_exist: false,
             outside_deployment: false,
             caller_scoped: false,
+            pod: None,
             status_absent: false,
             uncounted_request: false,
             billed_response_tokens: 0,

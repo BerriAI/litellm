@@ -232,7 +232,7 @@ impl<'a, H: RouterHost> Call<'a, H> {
             AttemptFailure::Failed { facts, raised: own } => (
                 own,
                 Error::Attempt {
-                    failure: facts,
+                    failure: Box::new(facts),
                     raised_by: RaisedBy::Host(slot),
                 },
             ),
@@ -324,7 +324,7 @@ impl Core {
     ) -> Result<Option<std::time::Duration>, Error> {
         let health = Health::new(cache, self.clock.clone());
         if !report.uncounted && !failure.outside_deployment {
-            health.count_failure(id).await?;
+            health.count_attempt_failure(id, failure).await?;
         }
         let Some(deployment) = snapshot.registry.deployment(id) else {
             return Ok(None);

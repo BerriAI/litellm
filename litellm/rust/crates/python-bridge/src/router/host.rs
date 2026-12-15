@@ -1129,6 +1129,7 @@ impl RouterHost for PythonRouterHost {
                 | RouterEvent::FallbackDone { .. }
                 | RouterEvent::Blocked { .. }
                 | RouterEvent::CooldownSet { .. }
+                | RouterEvent::PodCooldownSet { .. }
                 | RouterEvent::Selected { .. }
                 | RouterEvent::PickStarted { .. }
         ) {

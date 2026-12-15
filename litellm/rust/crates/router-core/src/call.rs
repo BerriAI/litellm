@@ -1961,10 +1961,17 @@ impl<H: RouterHost> Call<'_, H> {
             )
             .await
         {
-            Ok(Some(cooldown)) => self.host.observe(&RouterEvent::CooldownSet {
-                deployment_id: deployment.id.clone(),
-                cooldown,
-            }),
+            Ok(Some(cooldown)) => match &failure.pod {
+                Some(pod) => self.host.observe(&RouterEvent::PodCooldownSet {
+                    deployment_id: deployment.id.clone(),
+                    pod: pod.to_string(),
+                    cooldown,
+                }),
+                None => self.host.observe(&RouterEvent::CooldownSet {
+                    deployment_id: deployment.id.clone(),
+                    cooldown,
+                }),
+            },
             Ok(None) => {}
             Err(error) => return Err(error),
         }

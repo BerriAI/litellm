@@ -1391,7 +1391,7 @@ fn tokens_key(window: UsageWindow) -> String {
 /// and `"tracks_usage": bool`) or `{"ok": False, "kind": str, "status": int | None,
 /// "retry_after": float | None, "num_retries": int | None, "detail": str | None,
 /// "outside_deployment": bool, "caller_scoped": bool, "status_absent": bool,
-/// "uncounted_request": bool, "billed_response_tokens": int}`.
+/// "uncounted_request": bool, "billed_response_tokens": int, "pod": str | None}`.
 pub(crate) fn attempt_outcome(outcome: &Bound<'_, PyDict>) -> PyResult<Result<u64, AttemptError>> {
     fn item<'py, T: FromPyObjectOwned<'py>>(
         outcome: &Bound<'py, PyDict>,
@@ -1432,6 +1432,7 @@ pub(crate) fn attempt_outcome(outcome: &Bound<'_, PyDict>) -> PyResult<Result<u6
     failure.uncounted_request = item::<bool>(outcome, "uncounted_request")?.unwrap_or(false);
     failure.billed_response_tokens = item::<u32>(outcome, "billed_response_tokens")?.unwrap_or(0);
     failure.caller_scoped = item::<bool>(outcome, "caller_scoped")?.unwrap_or(false);
+    failure.pod = item::<String>(outcome, "pod")?.map(Into::into);
     failure.classes = item::<Vec<String>>(outcome, "classes")?
         .unwrap_or_default()
         .into_iter()
@@ -1709,6 +1710,16 @@ fn events_list(py: Python<'_>, events: Vec<RouterEvent>) -> PyResult<Bound<'_, P
             } => {
                 dict.set_item("kind", "cooldown_set")?;
                 dict.set_item("deployment_id", deployment_id)?;
+                dict.set_item("cooldown_time", cooldown.as_secs_f64())?;
+            }
+            RouterEvent::PodCooldownSet {
+                deployment_id,
+                pod,
+                cooldown,
+            } => {
+                dict.set_item("kind", "pod_cooldown_set")?;
+                dict.set_item("deployment_id", deployment_id)?;
+                dict.set_item("pod", pod)?;
                 dict.set_item("cooldown_time", cooldown.as_secs_f64())?;
             }
             RouterEvent::PickStarted { model } => {
