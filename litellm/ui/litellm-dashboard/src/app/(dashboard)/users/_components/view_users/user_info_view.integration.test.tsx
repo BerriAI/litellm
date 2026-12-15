@@ -326,6 +326,24 @@ describe("UserInfoView add-to-team form", () => {
     });
   });
 
+  it("saves to the open user when a password manager fills the User ID field", async () => {
+    mockUserUpdateUserCall.mockResolvedValue({});
+    const user = setup();
+    render(<UserInfoView {...defaultProps} initialTab={1} />);
+    await user.click(await screen.findByRole("button", { name: "Edit Settings" }));
+    const userIdInput = await screen.findByLabelText("User ID");
+
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(userIdInput, "admin");
+    fireEvent.input(userIdInput);
+    fireEvent.change(userIdInput);
+
+    expect(userIdInput).toHaveValue("user-123");
+    fireEvent.change(screen.getByLabelText("User Alias"), { target: { value: "New Alias" } });
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() => expect(mockUserUpdateUserCall).toHaveBeenCalledTimes(1));
+    expect(mockUserUpdateUserCall.mock.calls[0][1]).toMatchObject({ user_id: "user-123", user_alias: "New Alias" });
+  });
+
   it("offers only the teams the user is not already a member of", async () => {
     const user = setup();
     await openAddTeam(user);
