@@ -150,16 +150,17 @@ def test_lite_opencode_restarts_a_running_background_server_only_when_the_launch
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="the stand-in opencode is a POSIX shell script")
+@pytest.mark.parametrize("command", [(), ("mini",)], ids=["tui", "mini"])
 def test_lite_opencode_starts_a_stopped_background_server_with_the_launch_key(
-    launch_lite_opencode: _Launch, tmp_path: Path
+    launch_lite_opencode: _Launch, tmp_path: Path, command: tuple[str, ...]
 ):
     (tmp_path / "state" / "opencode" / "service.json").unlink()
-    stopped, _ = launch_lite_opencode("sk-key", status="stopped")
+    stopped, _ = launch_lite_opencode("sk-key", *command, status="stopped")
     assert stopped == [
         _service("status", "sk-key"),
         _service("start", "sk-key"),
         _load_config("sk-key", tmp_path),
-        _launch("sk-key"),
+        _launch("sk-key", *command),
     ]
     assert launch_lite_opencode("sk-key", "run", "x")[0] == [_launch("sk-key", "run", "x")]
 

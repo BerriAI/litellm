@@ -1161,10 +1161,6 @@ def _opencode_project_dir(args: Sequence[str]) -> str | None:
     return target if target is not None and Path(target).is_dir() else None
 
 
-def _opens_opencode_tui(args: Sequence[str]) -> bool:
-    return _opencode_subcommand(args) is None or _opencode_project_dir(args) is not None
-
-
 def _uses_opencode_service(args: Sequence[str]) -> bool:
     if _has_opencode_flag(args, _OPENCODE_SERVERLESS_FLAGS):
         return False
@@ -1287,7 +1283,7 @@ def restart_opencode_service(
         _no_service_record(fingerprint),
     ):
         return False
-    if running_server is None and not _opens_opencode_tui(args):
+    if running_server is None and _opencode_subcommand(args) == "run":
         return False
     status: Final = _run_opencode(
         binary, ("service", "status"), env, run=run, stdout=subprocess.PIPE, timeout=_OPENCODE_STATUS_TIMEOUT_SECONDS

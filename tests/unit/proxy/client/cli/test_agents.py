@@ -2846,20 +2846,28 @@ class TestOpencodeServiceRestart:
         _launch_recording_order(["opencode", "run", "x"], run, fingerprint[1])
         assert run.calls == [_STATUS, _RESTART, _MODELS]
 
-    @pytest.mark.parametrize("in_project", [False, True], ids=["tui", "tui_in_directory"])
+    @pytest.mark.parametrize(
+        "in_project, user_args",
+        [(False, []), (True, []), (False, ["mini"]), (False, ["models"]), (False, ["pair"])],
+        ids=["tui", "tui_in_directory", "mini", "models", "pair"],
+    )
     def test_a_stopped_background_server_is_started_with_the_launch_env_and_not_checked_again(
-        self, in_project, fingerprint, tmp_path
+        self, in_project, user_args, fingerprint, tmp_path
     ):
         run = _OpencodeService(status=(0, "stopped\n"))
         project = [str(tmp_path)] if in_project else []
-        status, start, load, launch = _launch_recording_order(["opencode", *project], run, fingerprint[1])
+        status, start, load, launch = _launch_recording_order(
+            ["opencode", *project, *user_args], run, fingerprint[1]
+        )
         assert run.calls == [_STATUS, _START, _MODELS]
         assert start[2] == load[2] == launch[2] and launch[2]["OPENAI_API_KEY"] == "sk-current"
         assert _kinds(_launch_recording_order(["opencode", "run", "x"], run, fingerprint[1])) == ["launch"]
         assert run.calls == [_STATUS, _START, _MODELS]
 
-    @pytest.mark.parametrize("user_args", [["run", "x"], ["pair"]], ids=["run", "pair"])
-    def test_a_launch_outside_the_tui_leaves_a_stopped_background_server_stopped(self, user_args, fingerprint):
+    @pytest.mark.parametrize(
+        "user_args", [["run", "x"], ["--log-level", "debug", "run", "x"]], ids=["run", "log_level_before_run"]
+    )
+    def test_opencode_run_leaves_a_stopped_background_server_stopped(self, user_args, fingerprint):
         run = _OpencodeService(status=(0, "stopped\n"))
         events = _launch_recording_order(["opencode", *user_args], run, fingerprint[1])
         assert _kinds(events) == ["launch"]
