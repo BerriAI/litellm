@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Final, Literal
 from urllib.parse import urlencode
 
+import anyio
 import httpx
 from openai._streaming import SSEDecoder
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
@@ -17,9 +18,11 @@ from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, run_aws_signing, sign_
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.types.llms.bedrock import AwsAuthParams
 
+DEFAULT_PROJECT: Final = "default"
+
 
 class Registration(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     custom_llm_provider: Literal["bedrock_claude_managed_agents"]
     agent_id: str = Field(pattern=r"^agent_[A-Za-z0-9_-]+$")
@@ -31,7 +34,7 @@ class Registration(BaseModel):
         )
     )
     aws_region_name: str = Field(pattern=r"^[a-z]{2}(-[a-z]+)+-[0-9]+$")
-    aws_project_id: str = Field(default="default", pattern=r"^[a-zA-Z0-9_:./-]+$")
+    aws_project_id: str = Field(default=DEFAULT_PROJECT, pattern=r"^[a-zA-Z0-9_:./-]+$")
     litellm_credential_name: str = Field(pattern=r"\S")
     is_public: bool = False
     require_trace_id_on_calls_to_agent: bool = False
@@ -76,6 +79,40 @@ class RequestRejected(ManagedAgentError):
 
 
 _HEADERS: Final = TypeAdapter(dict[str, str])
+_ERROR_BODY: Final = TypeAdapter(dict[str, object])
+
+
+async def _close(response: httpx.Response) -> None:
+    with anyio.move_on_after(2, shield=True), suppress(Exception):
+        await response.aclose()
+
+
+async def _message_body(response: httpx.Response) -> bytes:
+    if response.is_stream_consumed:
+        return response.content
+    # HTTPX closes a response at EOF. Decode separately so we can record the outcome before closing the connection.
+    decoded: Final = httpx.Response(response.status_code, headers=response.headers, content=response.stream)
+    return await decoded.aread()
+
+
+async def _rejected(response: httpx.Response) -> bool:
+    if response.status_code in (401, 403):
+        return True
+    if response.status_code not in (400, 429):
+        return False
+    try:
+        body: Final = _ERROR_BODY.validate_json(await _message_body(response))
+    except ValidationError:
+        return False
+    if "data" in body or body.get("type", "error") != "error":
+        return False
+    match response.status_code, body:
+        case 400, {"error": {"type": "invalid_request_error"}}:
+            return True
+        case 429, {"error": {"type": "rate_limit_error"}}:
+            return True
+        case _:
+            return False
 
 
 def credential_for(config: Registration) -> AwsAuthParams:
@@ -127,9 +164,9 @@ class BedrockSessions:
         )
         return _HEADERS.validate_python(signed.headers)
 
-    async def _request(
+    async def _prepare(
         self, path: str, payload: Mapping[str, object] | None = None, *, stream: bool = False
-    ) -> httpx.Response:
+    ) -> httpx.Request:
         method: Final = "POST" if payload is not None else "GET"
         region: Final = self.config.aws_region_name
         url: Final = f"https://bedrock.{region}.{get_aws_dns_suffix(region)}/anthropic/v1/sessions{path}"
@@ -143,14 +180,19 @@ class BedrockSessions:
         }
         try:
             signed: Final = await run_aws_signing(self._sign, method, url, body, headers)
-            request: Final = self.client.build_request(method, url, headers=signed, content=body)
+            return self.client.build_request(method, url, headers=signed, content=body)
         except Exception:  # noqa: BLE001  # Signing and request errors may contain credentials or private URLs.
             raise RequestRejected("Could not prepare the Bedrock request") from None
+
+    async def _request(
+        self, path: str, payload: Mapping[str, object] | None = None, *, stream: bool = False
+    ) -> httpx.Response:
+        request: Final = await self._prepare(path, payload, stream=stream)
         response: Final = await self.client.send(request, follow_redirects=False, stream=stream)
         if not response.is_success:
-            await response.aclose()
-            error: Final = RequestRejected if response.status_code in (401, 403) else ManagedAgentError
-            raise error(f"Bedrock managed agent request failed (HTTP {response.status_code})")
+            with suppress(Exception):
+                await response.aclose()
+            raise ManagedAgentError(f"Bedrock managed agent request failed (HTTP {response.status_code})")
         return response
 
     async def create(self) -> str:
@@ -164,17 +206,31 @@ class BedrockSessions:
         if _Status.model_validate_json(response.content).status != "idle":
             raise ManagedAgentError("The managed agent session is busy or no longer available")
 
-    async def send(self, session: str, text: str) -> str:
+    async def prepare_message(self, session: str, text: str) -> httpx.Request:
         event: Final = {"type": "user.message", "content": [{"type": "text", "text": text}]}
+        return await self._prepare(f"/{session}/events", {"events": [event]})
+
+    @asynccontextmanager
+    async def send(self, request: httpx.Request) -> AsyncGenerator[str | RequestRejected, None]:
         try:
-            response: Final = await self._request(f"/{session}/events", {"events": [event]})
+            response: Final = await self.client.send(request, follow_redirects=False, stream=True)
         except (httpx.PoolTimeout, httpx.ConnectTimeout, httpx.ConnectError):
-            raise RequestRejected("Bedrock connection failed before sending the message") from None
-        match _Events.model_validate_json(response.content).data:
-            case (Event(id=str(event_id), type="user.message"),) if event_id:
-                return event_id
-            case _:
-                raise ManagedAgentError("Bedrock did not confirm the submitted message. Do not retry this turn")
+            yield RequestRejected("Bedrock connection failed before sending the message")
+            return
+        try:
+            if not response.is_success:
+                reason: Final = f"Bedrock managed agent request failed (HTTP {response.status_code})"
+                if await _rejected(response):
+                    yield RequestRejected(reason)
+                    return
+                raise ManagedAgentError(reason)
+            match _Events.model_validate_json(await _message_body(response)).data:
+                case (Event(id=str(event_id), type="user.message"),) if event_id:
+                    yield event_id
+                case _:
+                    raise ManagedAgentError("Bedrock did not confirm the submitted message. Do not retry this turn")
+        finally:
+            await _close(response)
 
     @asynccontextmanager
     async def stream(self, session: str) -> AsyncGenerator[AsyncIterator[Event], None]:
@@ -184,7 +240,7 @@ class BedrockSessions:
                 raise ManagedAgentError("Bedrock did not open an event stream")
             yield _decode(response)
         finally:
-            await response.aclose()
+            await _close(response)
 
     async def _page(self, session: str, cursor: str) -> _Events:
         response: Final = await self._request(f"/{session}/events{cursor}")

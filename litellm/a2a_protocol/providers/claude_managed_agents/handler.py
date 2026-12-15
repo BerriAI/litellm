@@ -6,6 +6,7 @@ from contextlib import AsyncExitStack, aclosing, suppress
 from dataclasses import dataclass
 from typing import Final, Protocol
 
+import anyio
 import httpx
 from pydantic import TypeAdapter
 
@@ -95,8 +96,15 @@ async def _reconnect(client: BedrockSessions, session: str, accepted: str) -> As
 
 
 async def _release(store: TurnStore, *, submitted: bool) -> None:
-    with suppress(Exception):
-        await asyncio.wait_for(store.complete(submitted=submitted), timeout=2)
+    with anyio.CancelScope(shield=True), suppress(Exception):
+        cleanup: Final = asyncio.create_task(asyncio.wait_for(store.complete(submitted=submitted), timeout=2))
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            while not cleanup.done():
+                with suppress(asyncio.CancelledError, Exception):
+                    await asyncio.shield(cleanup)
+            raise
 
 
 async def _events(client: BedrockSessions, store: TurnStore, text: str) -> AsyncGenerator[Event | Started, None]:
@@ -108,16 +116,17 @@ async def _events(client: BedrockSessions, store: TurnStore, text: str) -> Async
                 await client.require_idle(session)
             started: Final = Started(store.context_id(session))
             live: Final = await streams.enter_async_context(client.stream(session))
+            request: Final = await client.prepare_message(session, text)
         except BadRequestError:
             raise
         except BaseException:
             await _release(store, submitted=False)
             raise
-        try:
-            accepted: Final = await client.send(session, text)
-        except RequestRejected:
-            await _release(store, submitted=False)
-            raise
+        async with client.send(request) as outcome:
+            if isinstance(outcome, RequestRejected):
+                await _release(store, submitted=False)
+                raise outcome
+            accepted: Final = outcome
         yield started
         try:
             async for event in _after_input(live, accepted, live=True):
@@ -135,11 +144,17 @@ def _text_block(block: Mapping[str, object]) -> str | None:
     return value if block.get("type") == "text" and isinstance(value, str) else None
 
 
+async def _next_event(events: AsyncIterator[Event | Started], remaining: float) -> Event | Started:
+    with anyio.fail_after(remaining):
+        return await anext(events)
+
+
 async def _timed_events(events: AsyncIterator[Event | Started]) -> AsyncIterator[Event | Started]:
     loop: Final = asyncio.get_running_loop()
     deadline: Final = loop.time() + TURN_SECONDS
-    while True:
-        yield await asyncio.wait_for(anext(events), timeout=deadline - loop.time())
+    while (remaining := deadline - loop.time()) > 0:
+        yield await _next_event(events, remaining)
+    raise asyncio.TimeoutError
 
 
 async def run_turn(client: BedrockSessions, store: TurnStore, text: str) -> AsyncGenerator[str | Started, None]:
@@ -166,7 +181,7 @@ async def run_turn(client: BedrockSessions, store: TurnStore, text: str) -> Asyn
                             yield part
     except (ManagedAgentError, BadRequestError):
         raise
-    except (asyncio.TimeoutError, httpx.TimeoutException):
+    except (asyncio.TimeoutError, TimeoutError, httpx.TimeoutException):
         raise ManagedAgentError("Bedrock managed agent timed out. The turn may still be running") from None
     except Exception:  # noqa: BLE001  # provider, signing and store exceptions may contain private URLs or credentials
         raise ManagedAgentError(

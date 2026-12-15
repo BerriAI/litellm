@@ -98,6 +98,12 @@ async def test_encrypted_context_works_without_redis_and_rejects_foreign_reuse(m
         (httpx.PoolTimeout, "connection", True),
         (httpx.ConnectTimeout, "connection", True),
         (httpx.ConnectError, "connection", True),
+        ((400, "invalid_request_error"), "400", True),
+        ((429, "rate_limit_error"), "429", True),
+        ((400, "unknown"), "400", False),
+        (400, "400", False),
+        ((503, "rate_limit_error"), "503", False),
+        (429, "429", False),
         (401, "401", True),
         (403, "403", True),
         (503, "503", False),
@@ -108,7 +114,10 @@ async def test_encrypted_context_works_without_redis_and_rejects_foreign_reuse(m
     ),
 )
 async def test_failed_turn_allows_retry_only_when_message_was_not_submitted(
-    monkeypatch: pytest.MonkeyPatch, failure: str | int | type[httpx.TransportError], expected: str, retryable: bool
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str | int | tuple[int, str] | type[httpx.TransportError],
+    expected: str,
+    retryable: bool,
 ) -> None:
     from litellm.a2a_protocol.providers.claude_managed_agents.handler import run_turn
 
@@ -129,6 +138,12 @@ async def test_failed_turn_allows_retry_only_when_message_was_not_submitted(
             return httpx.Response(403)
         if request.method == "POST":
             attempts.put(request.url.path)
+            if isinstance(failure, tuple):
+                status, error_type = failure
+                return httpx.Response(status, json={"error": {"type": error_type, "message": "private"}})
+            if failure == 400:
+                accepted: Final = {"type": "user.message", "id": "input"}
+                return httpx.Response(400, json={"data": [accepted], "error": {"type": "invalid_request_error"}})
             if isinstance(failure, int):
                 return httpx.Response(failure)
             assert isinstance(failure, type)

@@ -1371,29 +1371,45 @@ async def test_add_agent_to_db_rejects_a_kill_switch_with_a_non_http_url():
 
 
 @pytest.mark.asyncio
-async def test_patch_managed_agent_rate_limit_after_credential_is_removed() -> None:
+@pytest.mark.parametrize("echo_params", (False, True))
+async def test_patch_managed_agent_rate_limit_after_credential_is_removed(echo_params: bool) -> None:
+    from fastapi import HTTPException
+
     database: Final = MagicMock()
-    database.db.litellm_agentstable.find_unique = AsyncMock(
-        return_value=_stored_agent_row(
-            {
-                "litellm_params": {
-                    "custom_llm_provider": "bedrock_claude_managed_agents",
-                    "aws_region_name": "us-east-1",
-                    "agent_id": "agent_research",
-                    "environment_id": "arn:aws:bedrock:us-east-1:123456789012:project/default/anthropic-self-hosted",
-                    "litellm_credential_name": "removed-credential",
-                }
-            }
-        )
-    )
+    params: Final = {
+        "custom_llm_provider": "bedrock_claude_managed_agents",
+        "aws_region_name": "us-east-1",
+        "agent_id": "agent_research",
+        "environment_id": "arn:aws:bedrock:us-east-1:123456789012:project/default/anthropic-self-hosted",
+        "litellm_credential_name": "removed-credential",
+        "guardrails": ["privacy"],
+    }
+    database.db.litellm_agentstable.find_unique = AsyncMock(return_value=_stored_agent_row({"litellm_params": params}))
     update: Final = AsyncMock(return_value=_agent_row_mock([]))
     database.db.litellm_agentstable.update = update
-    await AgentRegistry().patch_agent_in_db(
-        agent_id="agent-123", agent={"enabled": False, "rpm_limit": 10}, prisma_client=database, updated_by="admin"
+    with pytest.raises(HTTPException) as changed:
+        await AgentRegistry().patch_agent_in_db(
+            "agent-123", {"litellm_params": {"aws_project_id": "other"}}, database, updated_by="admin"
+        )
+    assert changed.value.status_code == 400
+    update.assert_not_awaited()
+    listed: Final = {**params, "is_public": False, "aws_project_id": "default"}
+    echoed: Final[dict[str, object]] = {**listed, "litellm_credential_name": REDACTED_BY_LITELM_STRING}
+    patch: Final[PatchAgentRequest] = (
+        {"enabled": False, "rpm_limit": 10, "litellm_params": echoed}
+        if echo_params
+        else {"enabled": False, "rpm_limit": 10}
     )
-    assert update.call_args.kwargs["data"]["enabled"] is False
-    assert update.call_args.kwargs["data"]["rpm_limit"] == 10
-    assert "litellm_params" not in update.call_args.kwargs["data"]
+    await AgentRegistry().patch_agent_in_db(
+        agent_id="agent-123", agent=patch, prisma_client=database, updated_by="admin"
+    )
+    data: Final = update.call_args.kwargs["data"]
+    assert data["enabled"] is False
+    assert data["rpm_limit"] == 10
+    if echo_params:
+        assert json.loads(data["litellm_params"]) == listed
+    else:
+        assert "litellm_params" not in data
 
 
 @pytest.mark.asyncio

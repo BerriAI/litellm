@@ -184,6 +184,7 @@ def test_managed_agent_registration_and_edit(
     params: Final = object_value(stored["litellm_params"])
     assert _SECRET not in json.dumps(stored)
     assert params["agent_id"] == "agent_research"
+    assert params["require_trace_id_on_calls_to_agent"] is False
     assert params["litellm_credential_name"] == "REDACTED_BY_LITELM"
     edited: Final[dict[str, JsonValue]] = {
         "agent_name": name,
@@ -191,19 +192,22 @@ def test_managed_agent_registration_and_edit(
         "litellm_params": {
             **params,
             "aws_project_id": "edited",
-            "cost_per_query": 0.1,
+            "cost_per_query": "0.10",
             "require_trace_id_on_calls_to_agent": True,
             "guardrails": ["reject-keyword"],
         },
     }
     saved: Final = proxy.request("PUT", url, edited)
     assert saved.status_code == 200, saved.text
-    assert object_value(proxy.get(url)["litellm_params"])["aws_project_id"] == "edited"
-    patched: Final = proxy.request("PATCH", url, {"litellm_params": {"aws_project_id": "patched"}})
+    updated: Final = object_value(proxy.get(url)["litellm_params"])
+    assert updated["aws_project_id"] == "edited" and updated["cost_per_query"] == 0.1
+    patched: Final = proxy.request(
+        "PATCH", url, {"litellm_params": {"aws_project_id": "patched", "cost_per_query": "0.20"}}
+    )
     assert patched.status_code == 200, patched.text
     current: Final = object_value(proxy.get(url)["litellm_params"])
     assert current["aws_project_id"] == "patched" and current["agent_id"] == params["agent_id"]
-    assert current["cost_per_query"] == 0.1 and current["guardrails"] == ["reject-keyword"]
+    assert current["cost_per_query"] == 0.2 and current["guardrails"] == ["reject-keyword"]
     route: Final = f"/a2a/{name}"
     missing: Final = proxy.request("POST", route, _turn("first"))
     assert missing.status_code == 400 and "x-litellm-trace-id" in missing.text, missing.text
@@ -218,13 +222,16 @@ def test_managed_agent_registration_and_edit(
         ("PUT", url, {"api_key": "inline-secret"}),
         ("PATCH", url, {"api_base": "https://evil.example.org"}),
         ("PATCH", url, {"model": "override"}),
+        ("PATCH", url, {"litellm_credential_name": "missing"}),
+        ("PATCH", url, {"aws_region_name": "us-west-2"}),
+        ("PATCH", url, {"cost_per_query": "NaN"}),
     ):
         rejected = proxy.request(
             method,
             path,
             {
                 "agent_name": "other" + uuid.uuid4().hex,
-                "litellm_params": {**_settings(), **invalid},
+                "litellm_params": invalid if method == "PATCH" else {**_settings(), **invalid},
             },
         )
         assert rejected.status_code == 400 and "inline-secret" not in rejected.text, rejected.text
@@ -249,7 +256,7 @@ def registered(
     proxy, peer, release = managed_gateway
     with proxy.scenario() as scenario:
         name: Final = "research" + uuid.uuid4().hex[:12]
-        params: Final = _settings()
+        params: Final = {**_settings(), "require_trace_id_on_calls_to_agent": "false"}
         created: Final = proxy.request("POST", "/v1/agents", {"agent_name": name, "litellm_params": params})
         assert created.status_code == 200, created.text
         agent_id: Final = string_value(JSON_OBJECT.validate_json(created.content)["agent_id"])

@@ -6,8 +6,10 @@ from itertools import count
 from queue import SimpleQueue
 from typing import Final
 
+import anyio
 import httpx
 import pytest
+from anyio.lowlevel import checkpoint
 
 from litellm.a2a_protocol.providers.claude_managed_agents.client import (
     BedrockSessions,
@@ -344,7 +346,7 @@ async def test_signing_failure_reports_an_unsent_message() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: pytest.fail("unexpected POST"))) as http:
         client: Final = BedrockSessions(_CONFIG, AwsAuthParams(), http)
         with pytest.raises(RequestRejected, match="prepare"):
-            await client.send("sesn_private", "question")
+            await client.prepare_message("sesn_private", "question")
 
 
 async def test_lost_reservation_reply_rolls_back_without_contacting_bedrock() -> None:
@@ -357,6 +359,189 @@ async def test_lost_reservation_reply_rolls_back_without_contacting_bedrock() ->
     with pytest.raises(ManagedAgentError, match="timed out"):
         await _reply(lambda _: pytest.fail("unexpected request"), journal)
     assert tuple(journal.entries.get_nowait() for _ in range(journal.entries.qsize())) == ("reserve", "rolled back")
+
+
+@pytest.mark.parametrize("during_signing", (True, False))
+async def test_cancellation_only_releases_an_unsent_turn(during_signing: bool) -> None:
+    class RemoteJournal(_Journal):
+        async def complete(self, *, submitted: bool = True) -> None:
+            await checkpoint()
+            await super().complete(submitted=submitted)
+
+    journal: Final = RemoteJournal("sesn_private")
+    with anyio.CancelScope() as scope:
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                assert not during_signing
+                raise asyncio.CancelledError
+            if request.url.path.endswith("/stream"):
+                if during_signing:
+                    scope.cancel()
+                return _stream(_INPUT, _IDLE)
+            return httpx.Response(200, json={"status": "idle"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            with pytest.raises(asyncio.CancelledError):
+                await anext(run_turn(BedrockSessions(_CONFIG, _AUTH, http), journal, "question"))
+    expected: Final = ("reserve", "rolled back") if during_signing else ("reserve",)
+    assert tuple(journal.entries.get_nowait() for _ in range(journal.entries.qsize())) == expected
+
+
+def _turn_clock(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
+    from litellm.a2a_protocol.providers.claude_managed_agents import handler
+
+    loop: Final = asyncio.get_running_loop()
+    start: Final = loop.time()
+    elapsed: Final = asyncio.Event()
+    monkeypatch.setattr(handler, "TURN_SECONDS", 1)
+    monkeypatch.setattr(loop, "time", lambda: start + 1.1 if elapsed.is_set() else start)
+    return elapsed.set
+
+
+@pytest.mark.parametrize("cancel_again", (False, True))
+async def test_cancellation_during_rejection_waits_for_rollback(
+    cancel_again: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expire_turn: Final = _turn_clock(monkeypatch)
+    started: Final = asyncio.Event()
+    finish: Final = asyncio.Event()
+    closed: Final = asyncio.Event()
+
+    class Live(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield _stream(_INPUT, _IDLE).content
+
+        async def aclose(self) -> None:
+            await asyncio.sleep(0)
+            closed.set()
+
+    class DelayedJournal(_Journal):
+        async def complete(self, *, submitted: bool = True) -> None:
+            started.set()
+            await finish.wait()
+            await super().complete(submitted=submitted)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(429, json={"error": {"type": "rate_limit_error"}})
+        if request.url.path.endswith("/stream"):
+            return httpx.Response(200, stream=Live(), headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json={"status": "idle"})
+
+    journal: Final = DelayedJournal("sesn_private")
+    task: Final = asyncio.create_task(_reply(respond, journal))
+    task.add_done_callback(lambda _: started.set())
+    await started.wait()
+    task.cancel()
+    if cancel_again:
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        task.cancel()
+    expire_turn()
+    asyncio.get_running_loop().call_soon(finish.set)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert closed.is_set()
+    assert tuple(journal.entries.get_nowait() for _ in range(journal.entries.qsize())) == ("reserve", "rolled back")
+
+
+@pytest.mark.parametrize("cancelled", (True, False))
+async def test_turn_deadline_preserves_cancellation(monkeypatch: pytest.MonkeyPatch, cancelled: bool) -> None:
+    expire_turn: Final = _turn_clock(monkeypatch)
+
+    class ExpiringJournal(_Journal):
+        async def reserve(self) -> None:
+            await super().reserve()
+            if cancelled:
+                raise asyncio.CancelledError
+            expire_turn()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            pytest.fail("The deadline did not stop the turn")
+
+        async def complete(self, *, submitted: bool = True) -> None:
+            expire_turn()
+            await asyncio.sleep(0)
+            await super().complete(submitted=submitted)
+
+    journal: Final = ExpiringJournal()
+    expected: Final = asyncio.CancelledError if cancelled else ManagedAgentError
+    with pytest.raises(expected, match=None if cancelled else "timed out"):
+        await _reply(lambda _: pytest.fail("Unexpected request"), journal)
+    assert tuple(journal.entries.get_nowait() for _ in range(journal.entries.qsize())) == ("reserve", "rolled back")
+
+
+@pytest.mark.parametrize("error", (httpx.CloseError, ConnectionResetError))
+async def test_stream_close_error_preserves_a_completed_turn(error: type[Exception]) -> None:
+    class BrokenClose(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield _stream(_INPUT, _OUTPUT, _IDLE).content
+
+        async def aclose(self) -> None:
+            raise error("socket closed")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"data": [_INPUT]})
+        if request.url.path.endswith("/stream"):
+            return httpx.Response(200, stream=BrokenClose(), headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json={"status": "idle"})
+
+    assert await _reply(respond, _Journal("sesn_private")) == (Started("opaque"), "hello")
+
+
+@pytest.mark.parametrize("rejected", (True, False))
+@pytest.mark.parametrize("error", (httpx.ConnectError, httpx.ReadError, asyncio.CancelledError))
+async def test_message_response_survives_a_connection_error_at_eof(rejected: bool, error: type[BaseException]) -> None:
+    class Reply(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield json.dumps({"error": {"type": "rate_limit_error"}} if rejected else {"data": [_INPUT]}).encode()
+
+        async def aclose(self) -> None:
+            raise error("socket closed")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(429 if rejected else 200, stream=Reply())
+        if request.url.path.endswith("/stream"):
+            return _stream(_INPUT, _OUTPUT, _IDLE)
+        return httpx.Response(200, json={"status": "idle"})
+
+    journal: Final = _Journal("sesn_private")
+    if error is asyncio.CancelledError:
+        with pytest.raises(asyncio.CancelledError):
+            await _reply(respond, journal)
+        expected: Final = ("reserve", "rolled back") if rejected else ("reserve",)
+        assert tuple(journal.entries.get_nowait() for _ in range(journal.entries.qsize())) == expected
+        return
+    if rejected:
+        with pytest.raises(RequestRejected, match="429"):
+            await _reply(respond, journal)
+    else:
+        assert await _reply(respond, journal) == (Started("opaque"), "hello")
+    assert tuple(journal.entries.get_nowait() for _ in range(journal.entries.qsize())) == (
+        "reserve",
+        "rolled back" if rejected else "done",
+    )
+
+
+async def test_reconnect_timeout_never_reports_an_accepted_message_as_unsent() -> None:
+    streams: Final = count()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"data": [_INPUT]})
+        if request.url.path.endswith("/stream"):
+            if next(streams):
+                raise httpx.ConnectTimeout("timeout")
+            return _stream(_INPUT, _OUTPUT)
+        return httpx.Response(200, json={"status": "idle"})
+
+    journal: Final = _Journal("sesn_private")
+    with pytest.raises(ManagedAgentError, match="may still be running"):
+        await _reply(respond, journal)
+    assert tuple(journal.entries.get_nowait() for _ in range(journal.entries.qsize())) == ("reserve",)
 
 
 async def test_release_error_does_not_replace_confirmed_success() -> None:
