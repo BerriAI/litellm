@@ -27,18 +27,30 @@ interface AlertingSettingsProps {
 const AlertingSettings: React.FC<AlertingSettingsProps> = ({ accessToken, premiumUser }) => {
   const { t } = useTranslation();
   const [alertingSettings, setAlertingSettings] = useState<alertingSettingsItem[]>([]);
+  const [resetFields, setResetFields] = useState<Set<string>>(new Set());
 
   useEffect(() => {
-    // get values
     if (!accessToken) {
       return;
     }
+    const controller = new AbortController();
     alertingSettingsCall(accessToken).then((data) => {
+      if (controller.signal.aborted) {
+        return;
+      }
+      setResetFields(new Set());
       setAlertingSettings(data);
     });
+    return () => {
+      controller.abort();
+    };
   }, [accessToken]);
 
   const handleInputChange = (fieldName: string, newValue: any) => {
+    setResetFields((previous) =>
+      previous.has(fieldName) ? new Set([...previous].filter((name) => name !== fieldName)) : previous,
+    );
+
     // Update the value in the state
     const updatedSettings = alertingSettings.map((setting) =>
       setting.field_name === fieldName ? { ...setting, field_value: newValue } : setting,
@@ -58,7 +70,7 @@ const AlertingSettings: React.FC<AlertingSettingsProps> = ({ accessToken, premiu
       return;
     }
 
-    const { alertingArgs, slackAlerting: slack_alerting } = toAlertingWrites(formValues, alertingSettings);
+    const { alertingArgs, slackAlerting: slack_alerting } = toAlertingWrites(formValues, alertingSettings, resetFields);
     try {
       await updateConfigFieldSetting(accessToken, "alerting_args", alertingArgs);
       if (typeof slack_alerting === "boolean") {
@@ -81,8 +93,7 @@ const AlertingSettings: React.FC<AlertingSettingsProps> = ({ accessToken, premiu
     }
 
     try {
-      //   deleteConfigFieldSetting(accessToken, fieldName);
-      // update value in state
+      setResetFields((previous) => new Set([...previous, fieldName]));
 
       const updatedSettings = alertingSettings.map((setting) =>
         setting.field_name === fieldName
@@ -101,6 +112,7 @@ const AlertingSettings: React.FC<AlertingSettingsProps> = ({ accessToken, premiu
 
   return (
     <DynamicForm
+      key={accessToken ?? "no-access-token"}
       alertingSettings={alertingSettings}
       handleInputChange={handleInputChange}
       handleResetField={handleResetField}
