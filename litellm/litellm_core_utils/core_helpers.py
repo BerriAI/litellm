@@ -1407,9 +1407,13 @@ def provider_reported_usage_cost(usage: object, custom_llm_provider: str | None)
 
     OpenCode Go reports the model's list price (peak hours and long-context tiers included) under
     ``usage.opencode.list_cost``, while its ``usage.cost`` is what hit the prepaid balance, 0 inside the plan.
+    EmpirioLabs reports the charge under ``usage.cost_usd``, fees for its built-in tools included, even where it
+    sends no ``usage.tool_usage`` count for them (a Linkup web search).
     """
     if custom_llm_provider == "opencode_go":
         return _reported_cost_value(_usage_field(_usage_field(usage, "opencode"), "list_cost"))
+    if custom_llm_provider == "empiriolabs":
+        return _reported_cost_value(_usage_field(usage, "cost_usd"))
     return _reported_cost_value(_usage_field(usage, "cost"))
 
 
