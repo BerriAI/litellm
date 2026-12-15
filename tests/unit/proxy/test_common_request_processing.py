@@ -6243,7 +6243,7 @@ class TestHandleLLMApiExceptionCreateMayExist:
     class _ReplacingFailureHook(CustomLogger):
         async def async_post_call_failure_hook(
             self,
-            request_data: dict,
+            request_data: dict[str, object],
             original_exception: Exception,
             user_api_key_dict: UserAPIKeyAuth,
             traceback_str: str | None = None,
@@ -6255,7 +6255,7 @@ class TestHandleLLMApiExceptionCreateMayExist:
             self,
             user_api_key_dict: UserAPIKeyAuth,
             cache: DualCache,
-            data: dict,
+            data: dict[str, object],
             call_type: str,
         ) -> None:
             raise httpx.ReadTimeout("guardrail timed out", request=httpx.Request("POST", "https://guardrail.invalid/check"))
