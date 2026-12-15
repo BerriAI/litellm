@@ -569,6 +569,7 @@ class SlackAlerting(CustomBatchLogger):
     async def response_taking_too_long(
         self,
         request_data: dict[str, object] | None = None,
+        user_api_key_dict: UserAPIKeyAuth | None = None,
     ):
         if self.alerting is None or self.alert_types is None:
             return
@@ -576,7 +577,9 @@ class SlackAlerting(CustomBatchLogger):
         if AlertType.llm_requests_hanging not in self.alert_types:
             return
 
-        await self.hanging_request_check.add_request_to_hanging_request_check(request_data=request_data)
+        await self.hanging_request_check.add_request_to_hanging_request_check(
+            request_data=request_data, user_api_key_dict=user_api_key_dict
+        )
 
     async def failed_tracking_alert(self, error_message: str, failing_model: str):
         """

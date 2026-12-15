@@ -3632,3 +3632,58 @@ async def test_a_call_stops_renewing_its_claim_once_its_sideband_ends(
 
     assert attached.status_code == 200, attached.text
     assert store.operations == once_ended
+
+
+@pytest.mark.parametrize(
+    ("path", "call_type"),
+    [
+        ("/v1/realtime/client_secrets", "acreate_realtime_client_secret"),
+        ("/v1/realtime/translations/client_secrets", "acreate_realtime_translation_client_secret"),
+        ("/v1/realtime/transcription_sessions", "acreate_realtime_transcription_session"),
+    ],
+)
+def test_a_malformed_realtime_session_request_logs_the_realtime_call_type(
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    path: str,
+    call_type: str,
+) -> None:
+    response: Final = admin_proxy_client.post(path, json={"model": 123})
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", call_type)
+
+
+@pytest.mark.parametrize(
+    ("path", "session_type", "call_type"),
+    [
+        ("/v1/realtime/calls", "realtime", "arealtime_calls"),
+        ("/v1/realtime/translations/calls", "translation", "arealtime_translation_calls"),
+    ],
+)
+def test_a_rejected_realtime_call_logs_the_realtime_call_type(
+    failed_spend_row: Callable[[], tuple[str, str]],
+    proxy_app: FastAPI,
+    path: str,
+    session_type: str,
+    call_type: str,
+) -> None:
+    token: Final = encrypt_value_helper(
+        _encode_realtime_token_payload(
+            ephemeral_key="fake_upstream_epk",
+            model_id="tts-1",
+            user_id=None,
+            team_id=None,
+            expires_at=int(time.time()) + 3600,
+            session_type=session_type,
+        )
+    )
+
+    response: Final = TestClient(proxy_app, raise_server_exceptions=False).post(
+        path,
+        headers={"Authorization": f"Bearer {token}"},
+        content=b"v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=-\r\n",
+    )
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", call_type)
