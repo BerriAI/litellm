@@ -25,6 +25,9 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mappi
 from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_bearer_token, encrypt_bearer_token
+from litellm.proxy.policy_engine.policy_resolver import PolicyResolver
+from litellm.types.agents import LiteLLMSendMessageResponse
+from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline
 
 if TYPE_CHECKING:
     from a2a.compat.v0_3.types import PushNotificationConfig
@@ -49,6 +52,7 @@ class PushContext(BaseModel):
     served_version: Literal["0.3", "1.0"]
     guardrails: tuple[str | Mapping[str, object], ...] | None = None
     metadata_guardrails: tuple[str | Mapping[str, object], ...] | None = None
+    pipelines: tuple[tuple[str, GuardrailPipeline], ...] = ()
     tags: tuple[str, ...] = ()
 
 
@@ -190,7 +194,7 @@ async def _with_owner_role(key: "UserAPIKeyAuth") -> "UserAPIKeyAuth":
     return key.model_copy(update={"user_role": get_user_role(user_obj=owner)})
 
 
-async def _refuse_if_team_or_project_blocked(key: "UserAPIKeyAuth") -> None:
+async def _with_active_team_and_project(key: "UserAPIKeyAuth") -> "UserAPIKeyAuth":
     from litellm.proxy.auth.auth_checks import get_project_object, get_team_object
     from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
@@ -210,6 +214,11 @@ async def _refuse_if_team_or_project_blocked(key: "UserAPIKeyAuth") -> None:
     )
     if project is not None and project.blocked:
         raise HTTPException(status_code=403, detail="The project that registered this push notification is blocked")
+    if team is None:
+        return key
+    return key.model_copy(
+        update={"team_metadata": as_str_mapping(team.model_dump(include={"metadata"}).get("metadata"))}
+    )
 
 
 async def _admitted_key(target: _PushTarget) -> "UserAPIKeyAuth":
@@ -217,8 +226,8 @@ async def _admitted_key(target: _PushTarget) -> "UserAPIKeyAuth":
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 
     reloaded: Final = await MCPRequestHandler._reload_admitted_key(target.key_hash)  # pyright: ignore[reportPrivateUsage]  # the authoritative key reload has no public seam
-    await _refuse_if_team_or_project_blocked(reloaded)
-    key: Final = await _with_owner_role(reloaded)
+    admitted: Final = await _with_active_team_and_project(reloaded)
+    key: Final = await _with_owner_role(admitted)
     if not await AgentRequestHandler.is_agent_allowed(agent_id=target.context.agent_id, user_api_key_auth=key):
         raise HTTPException(status_code=403, detail="The key that registered this push notification lost access")
     return key
@@ -231,6 +240,7 @@ def _guardrail_request(
     listed_in_metadata: Final = (
         {"guardrails": list(context.metadata_guardrails)} if context.metadata_guardrails is not None else {}
     )
+    pipelines: Final = list(context.pipelines)
     return {
         "model": context.model,
         "agent_id": context.agent_id,
@@ -239,6 +249,8 @@ def _guardrail_request(
             "tags": list(context.tags),
             "user_api_key_metadata": dict(as_str_mapping(key.metadata) or {}),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # UserAPIKeyAuth.metadata is a bare dict
             "user_api_key_team_metadata": dict(as_str_mapping(key.team_metadata) or {}),
+            "_guardrail_pipelines": pipelines,
+            "_pipeline_managed_guardrails": PolicyResolver.get_pipeline_managed_guardrails(pipelines),
             **listed_in_metadata,
         },
         **listed,
@@ -257,12 +269,15 @@ async def _guarded_body(context: PushContext, key: "UserAPIKeyAuth", body: bytes
     if event is None:
         raise HTTPException(status_code=400, detail="Push notification body must be a JSON object")
     as_03: Final = normalize_stream_event({"jsonrpc": "2.0", "id": None, "result": dict(event)}, "0.3", request_id=None)
-    _ = await proxy_logging_obj.post_call_success_hook(
+    guarded: Final = await proxy_logging_obj.post_call_success_hook(
         data=_guardrail_request(context, key),
-        response=as_03,  # pyright: ignore[reportArgumentType]  # the A2A guardrail handler edits a dict response in place, while edits to a LiteLLMSendMessageResponse land on a model_dump copy
+        response=LiteLLMSendMessageResponse.from_dict(as_03),
         user_api_key_dict=key.model_copy(update={"request_route": f"/a2a/{context.agent_id}"}),
     )
-    served: Final = normalize_stream_event(as_03, context.served_version, request_id=None)
+    envelope: Final = as_str_mapping(guarded.model_dump(mode="json") if isinstance(guarded, BaseModel) else guarded)
+    if envelope is None or not isinstance(envelope.get("result"), dict):
+        raise HTTPException(status_code=400, detail="Invalid A2A notification after guardrails")
+    served: Final = normalize_stream_event(dict(envelope), context.served_version, request_id=None)
     return json.dumps(served.get("result")).encode()
 
 

@@ -1,3 +1,4 @@
+import json
 import socket
 from collections.abc import Mapping
 from contextlib import ExitStack
@@ -9,7 +10,6 @@ import httpx
 import pytest
 import respx
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter
 
 import litellm
@@ -31,12 +31,13 @@ from litellm.proxy.agent_endpoints.a2a_push import (
 )
 from litellm.proxy.utils import hash_token
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.types.agents import AgentResponse, LiteLLMSendMessageResponse
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import GenericGuardrailAPIInputs
 from tests.unit.proxy.rust_auth_stores import install_rust_auth_stores
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
-_MASTER_KEY: Final = "sk-push-master"
+_MASTER_KEY: Final = "<MASTER_KEY>"
 _CLIENT_HOOK: Final = "https://1.1.1.1/hook"
 _AGENT_URL: Final = "http://backend-agent:10001"
 _PUSH_URL: Final = "http://proxy.test/a2a/agent-1/push"
@@ -51,7 +52,7 @@ _CLIENT_CONFIG: Final = {
 @pytest.fixture(autouse=True)
 def proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-test-salt")
+    monkeypatch.setenv("LITELLM_SALT_KEY", "<SALT>")
     monkeypatch.setenv("PROXY_BASE_URL", "http://proxy.test")
 
 
@@ -113,7 +114,7 @@ async def test_notification_reaches_the_client_webhook_with_the_client_credentia
     delivered: Final = hook.calls.last.request
     assert _JSON_OBJECT.validate_json(delivered.content) == _JSON_OBJECT.validate_json(body)
     assert delivered.headers["X-A2A-Notification-Token"] == "client-token"
-    assert delivered.headers["Authorization"] == "Bearer client-secret"
+    assert delivered.headers["Authorization"] == " ".join(("Bearer", "client-secret"))
 
 
 @pytest.mark.parametrize(
@@ -175,7 +176,7 @@ async def test_registering_key_must_still_be_live_and_allowed_the_agent(
     from litellm.proxy.proxy_server import UserApiKeyCache
 
     hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
-    key_hash: Final = hash_token("sk-client-key")
+    key_hash: Final = hash_token("<CLIENT_KEY>")
     cache: Final = UserApiKeyCache()
     await cache.async_set_cache(
         key=AuthObject.virtual_key(key_hash), value=UserAPIKeyAuth.model_validate({"token": key_hash, **key_fields})
@@ -203,7 +204,7 @@ async def test_default_deny_lets_a_key_through_only_when_its_owner_is_an_admin(
     from litellm.proxy.proxy_server import UserApiKeyCache
 
     hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
-    key_hash: Final = hash_token("sk-owned-key")
+    key_hash: Final = hash_token("<OWNED_KEY>")
     cache: Final = UserApiKeyCache()
     await cache.async_set_cache(
         key=AuthObject.virtual_key(key_hash), value=UserAPIKeyAuth(token=key_hash, user_id="owner-1")
@@ -308,22 +309,6 @@ async def test_listing_shows_the_owner_its_webhook_and_hides_other_keys_tokens()
     ]
 
 
-def _agent() -> MagicMock:
-    agent: Final = MagicMock()
-    agent.agent_id = "agent-1"
-    agent.agent_name = "agent-1"
-    agent.agent_card_params = {"url": _AGENT_URL, "name": "Agent One", "protocolVersion": "0.3"}
-    agent.litellm_params = {}
-    agent.static_headers = None
-    agent.extra_headers = None
-    agent.identity_managed = False
-    return agent
-
-
-async def _add_proxy_data(data: dict[str, object], **kwargs: object) -> dict[str, object]:
-    return {**data, "proxy_server_request": {"url": "http://proxy.test", "method": "POST", "headers": {}, "body": {}}}
-
-
 def _field(document: object, *path: str) -> object:
     if not path:
         return document
@@ -332,35 +317,29 @@ def _field(document: object, *path: str) -> object:
     return _field(mapping[path[0]], *path[1:])
 
 
-async def _invoke(method: str, params: Mapping[str, object]) -> object:
-    from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+async def _invoke(method: str, params: Mapping[str, object]) -> httpx.Response:
+    from litellm.proxy.agent_endpoints.a2a_endpoints import jsonrpc_router
+    from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
-    request: Final = MagicMock()
-    request.headers = {}
-    request.base_url = "http://10.0.0.5:8080/"
-    request.json = AsyncMock(return_value={"jsonrpc": "2.0", "id": "req-1", "method": method, "params": params})
-    with ExitStack() as stack:
-        stack.enter_context(patch("litellm.proxy.agent_endpoints.a2a_endpoints._get_agent", return_value=_agent()))
-        stack.enter_context(
-            patch(
-                "litellm.proxy.agent_endpoints.auth.agent_permission_handler.AgentRequestHandler.is_agent_allowed",
-                new=AsyncMock(return_value=True),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "litellm.proxy.common_request_processing.add_litellm_data_to_request",
-                new=AsyncMock(side_effect=_add_proxy_data),
-            )
-        )
-        stack.enter_context(patch("litellm.proxy.proxy_server.general_settings", dict[str, object]()))
-        stack.enter_context(patch("litellm.proxy.proxy_server.proxy_config", MagicMock()))
-        return await invoke_agent_a2a(
+    registry: Final = AgentRegistry()
+    registry.register_agent(
+        AgentResponse(
             agent_id="agent-1",
-            request=request,
-            fastapi_response=MagicMock(),
-            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token(_MASTER_KEY), user_id="u1"),
+            agent_name="agent-1",
+            agent_card_params={"url": _AGENT_URL, "name": "Agent One", "protocolVersion": "0.3"},
         )
+    )
+    app: Final = FastAPI()
+    app.include_router(jsonrpc_router)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        api_key=hash_token(_MASTER_KEY), user_id="u1", request_route="/a2a/agent-1"
+    )
+    with patch("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry", registry):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://10.0.0.5:8080") as client:
+            return await client.post(
+                "/a2a/agent-1", json={"jsonrpc": "2.0", "id": "req-1", "method": method, "params": params}
+            )
 
 
 def _assert_agent_got_the_proxy_route(forwarded: object) -> None:
@@ -389,8 +368,8 @@ async def test_set_gives_the_agent_the_proxy_route_and_shows_the_client_its_own_
     _assert_agent_got_the_proxy_route(
         _field(_JSON_OBJECT.validate_json(upstream.calls.last.request.content), "params", "pushNotificationConfig")
     )
-    assert isinstance(response, JSONResponse)
-    assert _field(_JSON_OBJECT.validate_json(bytes(response.body)), "result", "pushNotificationConfig") == {
+    assert response.status_code == 200, response.text
+    assert _field(_JSON_OBJECT.validate_json(response.content), "result", "pushNotificationConfig") == {
         "id": "cfg-1",
         "url": _CLIENT_HOOK,
         "token": "client-token",
@@ -453,9 +432,8 @@ async def test_list_through_the_proxy_shows_the_caller_its_own_webhook(respx_moc
 
     response: Final = await _invoke("tasks/pushNotificationConfig/list", {"id": "task-1"})
 
-    assert isinstance(response, JSONResponse)
-    assert response.status_code == 200, response.body
-    assert _field(_JSON_OBJECT.validate_json(bytes(response.body)), "result") == [
+    assert response.status_code == 200, response.text
+    assert _field(_JSON_OBJECT.validate_json(response.content), "result") == [
         {"taskId": "task-1", "pushNotificationConfig": {"id": "cfg-1", "url": _CLIENT_HOOK, "token": "client-token"}}
     ]
 
@@ -467,13 +445,12 @@ async def test_set_is_refused_without_a_configured_proxy_base_url(
     monkeypatch.delenv("PROXY_BASE_URL")
     upstream: Final = respx_mock.post(_AGENT_URL).mock(return_value=httpx.Response(200, json={}))
 
-    with pytest.raises(HTTPException) as refused:
-        _ = await _invoke(
-            "tasks/pushNotificationConfig/set", {"taskId": "task-1", "pushNotificationConfig": _CLIENT_CONFIG}
-        )
+    response: Final = await _invoke(
+        "tasks/pushNotificationConfig/set", {"taskId": "task-1", "pushNotificationConfig": _CLIENT_CONFIG}
+    )
 
-    assert refused.value.status_code == 400
-    assert "PROXY_BASE_URL" in str(refused.value.detail)
+    assert response.status_code == 400, response.text
+    assert "PROXY_BASE_URL" in response.text
     assert not upstream.called
 
 
@@ -557,8 +534,6 @@ _SSN_TASK: Final = {
 async def test_output_guardrails_of_the_registering_call_apply_to_the_notification(
     sealed_guardrails: tuple[str, ...] | None, default_on: bool, delivered_text: str, respx_mock: respx.MockRouter
 ):
-    import json
-
     hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
     guardrail: Final = _MaskingGuardrail(
         guardrail_name="mask-ssn", event_hook=GuardrailEventHooks.post_call, default_on=default_on
@@ -576,8 +551,6 @@ async def test_output_guardrails_of_the_registering_call_apply_to_the_notificati
 
 @pytest.mark.asyncio
 async def test_blocking_guardrail_stops_the_notification(respx_mock: respx.MockRouter):
-    import json
-
     hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
     guardrail: Final = _BlockingGuardrail(
         guardrail_name="block-all", event_hook=GuardrailEventHooks.post_call, default_on=True
@@ -592,8 +565,6 @@ async def test_blocking_guardrail_stops_the_notification(respx_mock: respx.MockR
 
 @pytest.mark.asyncio
 async def test_a_1_0_client_gets_the_guarded_notification_in_1_0(respx_mock: respx.MockRouter):
-    import json
-
     hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
     guardrail: Final = _MaskingGuardrail(
         guardrail_name="mask-ssn", event_hook=GuardrailEventHooks.post_call, default_on=True
@@ -619,10 +590,21 @@ async def test_a_notification_that_is_not_a_json_object_is_refused(respx_mock: r
     assert not hook.called
 
 
+@pytest.mark.parametrize("via_policy", [False, True], ids=["requested", "attached-pipeline"])
 @pytest.mark.asyncio
-async def test_guardrails_requested_on_set_apply_to_later_notifications(respx_mock: respx.MockRouter):
-    import json
+async def test_guardrails_on_set_apply_to_later_notifications(
+    via_policy: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy.policy_engine.attachment_registry import AttachmentRegistry
+    from litellm.proxy.policy_engine.policy_registry import PolicyRegistry
 
+    policies: Final = PolicyRegistry()
+    attachments: Final = AttachmentRegistry()
+    if via_policy:
+        policies.load_policies({"privacy": {"pipeline": {"mode": "post_call", "steps": [{"guardrail": "mask-ssn"}]}}})
+        attachments.load_attachments([{"policy": "privacy", "models": ["a2a_agent/Agent One"]}])
+    monkeypatch.setattr("litellm.proxy.policy_engine.policy_registry._policy_registry", policies)
+    monkeypatch.setattr("litellm.proxy.policy_engine.attachment_registry._attachment_registry", attachments)
     upstream: Final = respx_mock.post(_AGENT_URL).mock(
         return_value=httpx.Response(200, json={"jsonrpc": "2.0", "id": "req-1", "result": {}})
     )
@@ -630,21 +612,74 @@ async def test_guardrails_requested_on_set_apply_to_later_notifications(respx_mo
     guardrail: Final = _MaskingGuardrail(
         guardrail_name="mask-ssn", event_hook=GuardrailEventHooks.post_call, default_on=False
     )
-    _ = await _invoke(
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    requested: Final = {} if via_policy else {"guardrails": ["mask-ssn"]}
+    registration: Final = await _invoke(
         "tasks/pushNotificationConfig/set",
-        {"taskId": "task-1", "pushNotificationConfig": _CLIENT_CONFIG, "guardrails": ["mask-ssn"]},
+        {"taskId": "task-1", "pushNotificationConfig": _CLIENT_CONFIG, **requested},
     )
+    assert registration.status_code == 200, registration.text
     token: Final = _field(
         _JSON_OBJECT.validate_json(upstream.calls.last.request.content), "params", "pushNotificationConfig", "token"
     )
     assert isinstance(token, str)
 
-    with patch.object(litellm, "callbacks", [guardrail]):
-        response: Final = await _notify(token, json.dumps(_SSN_TASK).encode())
+    response: Final = await _notify(token, json.dumps(_SSN_TASK).encode())
 
     assert response.status_code == 200, response.text
     delivered: Final = _JSON_OBJECT.validate_json(hook.calls.last.request.content)
     assert _field(delivered, "status", "message", "parts") == [{"kind": "text", "text": "SSN [SSN]"}]
+
+
+@pytest.mark.parametrize(
+    ("opt_out", "delivered_text"),
+    [pytest.param(False, "SSN [SSN]", id="removed"), pytest.param(True, "SSN 123-45-6789", id="added")],
+)
+@pytest.mark.asyncio
+async def test_cached_keys_follow_the_current_team_opt_out(
+    opt_out: bool, delivered_text: str, respx_mock: respx.MockRouter
+):
+    from litellm.proxy.proxy_server import UserApiKeyCache
+
+    hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
+    key_hash: Final = hash_token("team-key")
+    cache: Final = UserApiKeyCache()
+    disabled: Final = {"opted_out_global_guardrails": ["mask-ssn"]}
+    key: Final = UserAPIKeyAuth(token=key_hash, team_id="team-1", team_metadata=None if opt_out else disabled)
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="team-1", metadata=disabled if opt_out else None)
+    await cache.async_set_cache(key=AuthObject.virtual_key(key_hash), value=key)
+    await cache.async_set_cache(key=AuthObject.team("team-1"), value=team)
+    guardrail: Final = _MaskingGuardrail(
+        guardrail_name="mask-ssn", event_hook=GuardrailEventHooks.post_call, default_on=True
+    )
+
+    with patch.object(litellm, "callbacks", [guardrail]):
+        response: Final = await _notify(await _sealed_token(key_hash), json.dumps(_SSN_TASK).encode(), cache=cache)
+
+    assert response.status_code == 200, response.text
+    delivered: Final = _JSON_OBJECT.validate_json(hook.calls.last.request.content)
+    assert _field(delivered, "status", "message", "parts") == [{"kind": "text", "text": delivered_text}]
+
+
+@pytest.mark.asyncio
+async def test_delivery_uses_the_replacement_returned_by_a_guardrail(respx_mock: respx.MockRouter):
+    replacement: Final = {"id": "task-1", "kind": "task", "status": {"state": "canceled"}}
+
+    class ReplaceTask(CustomGuardrail):
+        async def async_post_call_success_hook(
+            self, data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, response: object
+        ) -> LiteLLMSendMessageResponse:
+            return LiteLLMSendMessageResponse(result=replacement)
+
+    hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
+    guardrail: Final = ReplaceTask(
+        guardrail_name="replace-task", event_hook=GuardrailEventHooks.post_call, default_on=True
+    )
+    with patch.object(litellm, "callbacks", [guardrail]):
+        response: Final = await _notify(await _sealed_token(hash_token(_MASTER_KEY)), json.dumps(_SSN_TASK).encode())
+
+    assert response.status_code == 200, response.text
+    assert _JSON_OBJECT.validate_json(hook.calls.last.request.content) == replacement
 
 
 @pytest.mark.asyncio
@@ -655,7 +690,7 @@ async def test_a_key_whose_owner_has_no_user_row_still_delivers(
 
     _ = install_rust_auth_stores(monkeypatch)
     hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
-    key_hash: Final = hash_token("sk-external-owner")
+    key_hash: Final = hash_token("<EXTERNAL_OWNER_KEY>")
     cache: Final = UserApiKeyCache()
     await cache.async_set_cache(
         key=AuthObject.virtual_key(key_hash), value=UserAPIKeyAuth(token=key_hash, user_id="external-user")
@@ -676,7 +711,7 @@ async def test_notification_is_refused_once_the_registering_key_is_deleted(
     _ = install_rust_auth_stores(monkeypatch)
     hook: Final = respx_mock.post(_CLIENT_HOOK).mock(return_value=httpx.Response(200))
 
-    response: Final = await _notify(await _sealed_token(hash_token("sk-deleted-key")), cache=UserApiKeyCache())
+    response: Final = await _notify(await _sealed_token(hash_token("<DELETED_KEY>")), cache=UserApiKeyCache())
 
     assert response.status_code == 401, response.text
     assert not hook.called

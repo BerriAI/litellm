@@ -1093,6 +1093,7 @@ async def invoke_agent_a2a(
                     "served_version": served_version,
                     "guardrails": call_data.get("guardrails"),
                     "metadata_guardrails": call_metadata.get("guardrails"),
+                    "pipelines": call_metadata.get("_guardrail_pipelines") or (),
                     "tags": call_metadata.get("tags") or (),
                 }
             ),
