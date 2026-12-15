@@ -1591,6 +1591,12 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         return [{**point, key: value} for point in points]
 
     @staticmethod
+    def _without(points: Sequence[Mapping[str, object]], key: str) -> Sequence[Mapping[str, object]]:
+        if not any(key in point for point in points):
+            return points
+        return [{name: value for name, value in point.items() if name != key} for point in points]
+
+    @staticmethod
     def _request_has_cache_control(
         messages: list[AllMessageValues],
         system: str | Sequence[object] | None,
@@ -1759,7 +1765,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             non_default_params["cache_control_injection_points"] = (
                 AnthropicCacheControlHook._stamped(with_provider, BASE_MODEL_STAMP, base_model)
                 if base_model
-                else with_provider
+                else AnthropicCacheControlHook._without(with_provider, BASE_MODEL_STAMP)
             )
             return
         points: Final = AnthropicCacheControlHook.get_default_injection_points(

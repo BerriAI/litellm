@@ -3613,6 +3613,31 @@ def test_completion_lets_a_message_injection_point_replace_client_markers_on_cla
 
 
 @pytest.mark.usefixtures("_databricks_httpx_transport")
+async def test_acompletion_ignores_a_client_sent_base_model_stamp_on_an_injection_point(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    upstream: Final = _databricks_chat_completion_route(respx_mock)
+    plain_point: Final = {"location": "message", "role": "system"}
+
+    for point in (plain_point, {**plain_point, "_litellm_base_model": "databricks/databricks-claude-sonnet-4-5"}):
+        await litellm.acompletion(
+            model="databricks/support-bot-endpoint",
+            messages=[
+                {"role": "system", "content": [{"type": "text", "text": "You are terse."}]},
+                {"role": "user", "content": [_marked_text("Hello", {"mode": "explicit", "ttl": "30m"})]},
+            ],
+            api_base="https://example.databricks.test/serving-endpoints",
+            api_key="fake-databricks-api-key",
+            num_retries=0,
+            cache_control_injection_points=[point],
+        )
+
+    plain_request, stamped_request = (json.loads(call.request.read())["messages"] for call in upstream.calls)
+    assert stamped_request == plain_request
+
+
+@pytest.mark.usefixtures("_databricks_httpx_transport")
 @pytest.mark.parametrize(
     "leading_parts",
     [[], [{"type": "file", "file": {"file_id": "https://files.example.test/report.pdf"}}]],
