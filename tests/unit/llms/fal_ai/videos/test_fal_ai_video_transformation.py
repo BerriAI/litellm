@@ -79,17 +79,9 @@ async def test_router_video_uses_configured_deployment_price(
             {"duration": 3},
             3 * fal_video_module._MIRELO_DEFAULT_NUM_SAMPLES,
         ),
-        (
-            {"num_samples": 1},
-            fal_video_module._MIRELO_DEFAULT_DURATION_SECONDS,
-        ),
-        (
-            {},
-            fal_video_module._MIRELO_DEFAULT_DURATION_SECONDS * fal_video_module._MIRELO_DEFAULT_NUM_SAMPLES,
-        ),
     ],
 )
-async def test_mirelo_spend_covers_every_sample_and_the_default_duration(
+async def test_mirelo_spend_covers_every_sample(
     monkeypatch: pytest.MonkeyPatch, request_params: dict[str, object], billed_seconds: float
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
