@@ -91,8 +91,10 @@ from litellm.proxy.common_request_processing import (
     include_guardrail_response_requested,
     is_azure_model_router_request,
     open_sse_before_first_byte,
+    proxy_exception_from_http_exception,
     resolve_litellm_call_id,
     resolve_per_request_model_group_alias,
+    serialize_http_exception_detail,
     should_return_raw_model_name,
     sse_error_payload,
     ttft_keepalive_interval,
@@ -107,6 +109,7 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
     model_budget_spend_cache_key,
     team_member_budget_entity_id,
 )
+from litellm.proxy.litellm_pre_call_utils import reject_url_valued_destination
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.mcp.parked_stream_dispatch import IN_FLIGHT_ROUND
 from litellm.router import Router
@@ -3416,6 +3419,31 @@ class TestCommonRequestProcessingHelpers:
         assert plain.message == "slow down"
         assert plain.code == "429"
         assert plain.provider_specific_fields is None
+
+    async def test_url_valued_model_rejection_answers_its_readable_message_and_param(self) -> None:
+        with pytest.raises(HTTPException) as rejected:
+            reject_url_valued_destination("model", "https://internal.example/v1")
+
+        answered: Final = proxy_exception_from_http_exception(rejected.value, {})
+        assert answered.message.startswith("URL-valued 'model' is not allowed")
+        assert (answered.type, answered.param, answered.code) == ("invalid_request_error", "model", "400")
+        assert answered.provider_specific_fields == rejected.value.detail
+
+        streamed_status, streamed = sse_error_payload(rejected.value)
+        assert (streamed_status, streamed["message"], streamed["param"]) == (400, answered.message, "model")
+
+    @pytest.mark.parametrize(
+        ("detail", "message"),
+        [
+            ({"error": "invalid_request", "message": "Use api_base instead"}, "Use api_base instead"),
+            ({"error": "Violated tool policy", "message": "Tool(s) x are blocked by policy."}, "Violated tool policy"),
+            ({"error": "invalid_request"}, "invalid_request"),
+        ],
+    )
+    async def test_serialize_http_exception_detail_answers_message_only_beside_an_error_kind(
+        self, detail: dict[str, str], message: str
+    ) -> None:
+        assert serialize_http_exception_detail(detail) == (message, detail)
 
     async def test_proxy_exception_from_route_error_helper(self) -> None:
         """The shared route error -> ProxyException conversion keeps the status an exception
