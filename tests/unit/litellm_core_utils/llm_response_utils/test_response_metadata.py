@@ -29,7 +29,7 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
-from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponsesAPIResponse
 from litellm.types.utils import ModelResponse, Usage
 
 
@@ -849,3 +849,78 @@ async def test_bedrock_reported_api_base_names_the_host_called(
     )
 
     assert response._hidden_params["api_base"] == expected_api_base
+
+
+def _call_reported_api_base(
+    model: str, call_type: str, deployment: dict[str, str], called_url: str, custom_llm_provider: str = "vertex_ai"
+) -> tuple[object, object]:
+    logging_obj: Final = Logging(
+        model=model,
+        messages=[],
+        stream=False,
+        call_type=call_type,
+        start_time=datetime.datetime(2026, 12, 15, 12, 0, 0),
+        litellm_call_id="vertex-reported-api-base",
+        function_id="f",
+    )
+    logging_obj.update_environment_variables(
+        model=model, litellm_params=dict(deployment), optional_params={}, custom_llm_provider=custom_llm_provider
+    )
+    logging_obj.pre_call(input=[], api_key="", additional_args={"api_base": called_url})
+    result: Final = HttpxBinaryResponseContent(httpx.Response(200, content=b"audio"))
+    update_response_metadata(
+        result=result,
+        logging_obj=logging_obj,
+        model=model,
+        kwargs=dict(deployment),
+        start_time=datetime.datetime(2026, 12, 15, 12, 0, 0),
+        end_time=datetime.datetime(2026, 12, 15, 12, 0, 1),
+    )
+    return result.hidden_params["api_base"], logging_obj.model_call_details["litellm_params"]["api_base"]
+
+
+@pytest.mark.parametrize(
+    ("model", "call_type", "vertex_location", "called_url"),
+    [
+        ("vertex_ai/chirp", "aspeech", "eu", "https://eu-texttospeech.googleapis.com/v1/text:synthesize"),
+        ("vertex_ai/chirp", "speech", "global", "https://texttospeech.googleapis.com/v1/text:synthesize"),
+        (
+            "vertex_ai/gemini-3.8-flash",
+            "acompletion",
+            "global",
+            "https://aiplatform.googleapis.com/v1/projects/proj/locations/global/publishers/google/models/"
+            "gemini-3.8-flash:generateContent",
+        ),
+    ],
+)
+def test_vertex_reported_api_base_matches_the_logged_url_called(
+    model: str, call_type: str, vertex_location: str, called_url: str
+) -> None:
+    reported, logged = _call_reported_api_base(
+        model, call_type, {"vertex_project": "proj", "vertex_location": vertex_location}, called_url
+    )
+
+    assert reported == logged == called_url
+
+
+def test_vertex_reported_api_base_keeps_the_deployment_api_base_the_call_went_to() -> None:
+    reported, _ = _call_reported_api_base(
+        "vertex_ai/chirp",
+        "aspeech",
+        {"vertex_project": "proj", "vertex_location": "eu", "api_base": "https://tts-gateway.example.com"},
+        "https://tts-gateway.example.com/v1/text:synthesize",
+    )
+
+    assert reported == "https://tts-gateway.example.com"
+
+
+def test_reported_api_base_of_a_provider_without_a_called_url_rule_stays_the_configured_one() -> None:
+    reported, _ = _call_reported_api_base(
+        "azure/gpt-6.1",
+        "acompletion",
+        {"api_base": "https://gateway.example.com/openai"},
+        "https://eastus.api.cognitive.microsoft.com/openai/deployments/gpt-6.1/chat/completions",
+        custom_llm_provider="azure",
+    )
+
+    assert reported == "https://gateway.example.com/openai"

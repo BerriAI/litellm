@@ -152,19 +152,23 @@ def _origin(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
 
 
-def _called_bedrock_url(logging_obj: LiteLLMLoggingObject) -> str | None:
-    if getattr(logging_obj, "custom_llm_provider", None) != "bedrock":
-        return None
+def _called_url(logging_obj: LiteLLMLoggingObject) -> str | None:
     litellm_params: Final[object] = logging_obj.model_call_details.get("litellm_params")
     called: Final[object] = _hidden_params_mapping(litellm_params).get("api_base")
     return called if isinstance(called, str) and called else None
 
 
 def _reported_api_base(configured: str | None, logging_obj: LiteLLMLoggingObject) -> str | None:
-    called: Final = _called_bedrock_url(logging_obj)
+    called: Final = _called_url(logging_obj)
     if configured is None or called is None or _origin(called) == _origin(configured):
         return configured
-    return _origin(called)
+    match getattr(logging_obj, "custom_llm_provider", None):
+        case "bedrock":
+            return _origin(called)
+        case "vertex_ai" | "vertex_ai_beta":
+            return called
+        case _:
+            return configured
 
 
 def _defer_fresh_stream_cost(result: object, cache_hit: bool | None) -> None:
