@@ -7531,14 +7531,13 @@ class PrismaClient:
             ]
             required_view: Final = "LiteLLM_VerificationTokenView"
             expected_views_str: Final = ", ".join(f"'{view}'" for view in expected_views)
-            pg_schema: Final = os.getenv("DATABASE_SCHEMA", "public")
             ret: Final = await query_raw_rows(
                 self.db,
                 f"""
                 WITH existing_views AS (
-                    SELECT viewname
+                    SELECT DISTINCT viewname
                     FROM pg_views
-                    WHERE schemaname = '{pg_schema}' AND viewname IN (
+                    WHERE schemaname = ANY(current_schemas(false)) AND viewname IN (
                         {expected_views_str}
                     )
                 )
