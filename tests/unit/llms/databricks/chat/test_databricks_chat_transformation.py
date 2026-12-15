@@ -3586,6 +3586,32 @@ async def test_acompletion_lets_a_message_injection_point_replace_client_markers
     ]
 
 
+@_DECLARED_CLAUDE_BASE_MODELS
+def test_completion_lets_a_message_injection_point_replace_client_markers_on_claude_named_only_by_base_model(
+    declared_base_model: dict[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    upstream: Final = _databricks_chat_completion_route(respx_mock)
+
+    litellm.completion(
+        model="databricks/support-bot-endpoint",
+        **declared_base_model,
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": "You are terse."}]},
+            {"role": "user", "content": [_marked_text("Hello", {"mode": "explicit", "ttl": "30m"})]},
+        ],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="fake-databricks-api-key",
+        num_retries=0,
+        cache_control_injection_points=[{"location": "message", "role": "system"}],
+    )
+
+    assert json.loads(upstream.calls[0].request.read())["messages"] == [
+        {"role": "system", "content": [{"type": "text", "text": "You are terse.", "cache_control": _EPHEMERAL}]},
+        {"role": "user", "content": "Hello"},
+    ]
+
+
 @pytest.mark.usefixtures("_databricks_httpx_transport")
 @pytest.mark.parametrize(
     "leading_parts",

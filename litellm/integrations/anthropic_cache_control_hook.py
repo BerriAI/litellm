@@ -692,6 +692,13 @@ def _custom_llm_provider(non_default_params: Mapping[str, object], point: Mappin
     return provider if isinstance(provider, str) else None
 
 
+def _declared_base_models(non_default_params: Mapping[str, object], point: Mapping[str, object]) -> tuple[str, ...]:
+    stamped: Final = point.get(BASE_MODEL_STAMP)
+    return _DeclaredBaseModels.model_validate(non_default_params).names() or (
+        (stamped,) if isinstance(stamped, str) else ()
+    )
+
+
 def _keeps_mid_conversation_system(model: str | None, custom_llm_provider: str | None) -> bool:
     if model is None:
         return True
@@ -811,6 +818,7 @@ CARRY_UNMATCHED_MESSAGE_POINTS: Final = "_litellm_carry_unmatched_cache_control_
 
 EXTERNAL_BREAKPOINTS_STAMP: Final = "_litellm_external_breakpoints"
 CUSTOM_LLM_PROVIDER_STAMP: Final = "_litellm_custom_llm_provider"
+BASE_MODEL_STAMP: Final = "_litellm_base_model"
 
 
 def _accepts_cache_control(part: object) -> bool:
@@ -916,7 +924,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             if not openai_dialect
             and message_points
             and _translates_prompt_cache_breakpoint(
-                model, custom_llm_provider, _DeclaredBaseModels.model_validate(request_params).names()
+                model, custom_llm_provider, _declared_base_models(request_params, injection_points[0])
             )
             else message_dicts
         )
@@ -1716,6 +1724,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         enable_prompt_caching: bool | None = None,
         api_base: object = None,
         model_info: Mapping[str, object] | None = None,
+        base_model: str | None = None,
     ) -> None:
         """For /chat/completions: resolve the injection points the request should carry.
 
@@ -1742,10 +1751,15 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                 non_default_params.get("prompt_cache_options"),
                 model_info,
             )
-            non_default_params["cache_control_injection_points"] = (
+            with_provider: Final = (
                 AnthropicCacheControlHook._stamped(stamped, CUSTOM_LLM_PROVIDER_STAMP, custom_llm_provider)
                 if custom_llm_provider is not None and _marks_a_server_tool_call(messages)
                 else stamped
+            )
+            non_default_params["cache_control_injection_points"] = (
+                AnthropicCacheControlHook._stamped(with_provider, BASE_MODEL_STAMP, base_model)
+                if base_model
+                else with_provider
             )
             return
         points: Final = AnthropicCacheControlHook.get_default_injection_points(
