@@ -13,11 +13,9 @@ def add_team_member_key_duration(
     if data.user_id is None:  # only apply for team member keys, not service accounts
         return data
 
-    if (
-        team_table.metadata is not None
-        and team_table.metadata.get("team_member_key_duration") is not None
-    ):
-        data.duration = team_table.metadata["team_member_key_duration"]
+    team_duration = (team_table.metadata or {}).get("team_member_key_duration")
+    if isinstance(team_duration, str) and team_duration.strip():
+        data.duration = team_duration
 
     return data
 
