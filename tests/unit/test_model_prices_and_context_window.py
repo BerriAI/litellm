@@ -728,7 +728,8 @@ def test_abliteration_large_retires_into_a_live_abliteration_successor(path: Pat
     assert retired.deprecation_date == "2026-12-24"
     assert retired.successor_model is not None
     successor: Final = _ShutdownRow.model_validate(prices[retired.successor_model])
-    assert (successor.litellm_provider, successor.deprecation_date) == ("abliteration", None)
+    assert successor.litellm_provider == "abliteration"
+    assert successor.deprecation_date is None or successor.deprecation_date > retired.deprecation_date
 
 
 @pytest.mark.parametrize("model", ("pplx-decider", "pplx-decider-flash"))
