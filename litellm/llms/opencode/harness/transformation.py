@@ -26,10 +26,10 @@ import itertools
 import json
 import secrets
 import string
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Final
 
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 
@@ -45,6 +45,7 @@ from litellm.harness.types import (
     ToolCall,
     ToolResult,
 )
+from litellm.litellm_core_utils.core_helpers import iter_items
 from litellm.llms.base_llm.harness.transformation import (
     BaseCLIHarnessConfig,
     HarnessSessionCopy,
@@ -62,6 +63,7 @@ from litellm.llms.base_llm.harness.utils import (
     stderr_tail_text,
     turn_prompt,
 )
+from litellm.utils import ModelInfoLookupMiss, lookup_catalog_model_info
 
 if TYPE_CHECKING:
     from litellm.harness.context import SessionContext
@@ -269,8 +271,15 @@ def session_copy(exported: str, path: str, workdir: str) -> HarnessSessionCopy |
     )
 
 
-def _as_dict(value: object) -> Mapping[str, Any]:
+def _as_dict(value: object) -> Mapping[str, object]:
     return value if isinstance(value, dict) else MappingProxyType({})
+
+
+def _spread_items(value: object) -> Iterable[object]:
+    try:
+        return iter_items(value)
+    except TypeError:
+        raise TypeError(f"Value after * must be an iterable, not {type(value).__name__}") from None
 
 
 def _tool_events(part: Mapping[str, object]) -> Sequence[Event]:
@@ -339,14 +348,23 @@ def permission_rules(permissions: PermissionMode, disable_tools: Sequence[str]) 
     return dict(rules)  # mutable-ok: opencode config JSON
 
 
+def takes_images(model: str, through_gateway: bool) -> bool:
+    """Whether opencode is told the model takes images. It swaps every image for a note that the model cannot read
+    it otherwise, so only a model LiteLLM's model map lists without vision is left that way. The map is read without
+    asking the provider, and a gateway model group is looked up as litellm_proxy, the way the SDK prices it."""
+    info: Final = lookup_catalog_model_info(model, "litellm_proxy" if through_gateway else None)
+    return isinstance(info, ModelInfoLookupMiss) or info.get("supports_vision") is True
+
+
 def build_opencode_config(
     *,
     model: str,
+    images: bool,
     base_url: str,
     token_path: str,
     permissions: PermissionMode,
     disable_tools: Sequence[str] = (),
-    user_config: Mapping[str, Any] | None = None,
+    user_config: Mapping[str, object] | None = None,
     instructions_path: str | None = None,
     skills_path: str | None = None,
 ) -> Mapping[str, object]:
@@ -355,12 +373,21 @@ def build_opencode_config(
     validate_user_config(user)
     qualified = f"{OPENCODE_PROVIDER_ID}/{model}"
     extra_instructions: Final = (instructions_path,) if instructions_path else ()
-    instructions: Final = [*(user.get("instructions") or ()), *extra_instructions]  # mutable-ok: opencode config JSON
+    instructions: Final = [
+        *_spread_items(user.get("instructions") or ()),
+        *extra_instructions,
+    ]  # mutable-ok: opencode config JSON
     user_skills = _as_dict(user.get("skills"))
     extra_skills: Final = (skills_path,) if skills_path else ()
-    skill_paths: Final = [*(user_skills.get("paths") or ()), *extra_skills]  # mutable-ok: opencode config JSON
+    skill_paths: Final = [
+        *_spread_items(user_skills.get("paths") or ()),
+        *extra_skills,
+    ]  # mutable-ok: opencode config JSON
     options: Final = {"baseURL": base_url, "apiKey": "{file:" + token_path + "}"}  # mutable-ok: opencode config JSON
-    models: Final[dict[str, Mapping[str, object]]] = {model: {}}  # mutable-ok: opencode config JSON
+    image_input: Final = {"input": ("text", "image"), "output": ("text",)}
+    models: Final[dict[str, Mapping[str, object]]] = {  # mutable-ok: opencode config JSON
+        model: {"attachment": True, "modalities": image_input} if images else {}
+    }
     provider: Final = {  # mutable-ok: opencode config JSON
         "npm": OPENCODE_PROVIDER_NPM,
         "name": "LiteLLM",
@@ -382,7 +409,7 @@ def build_opencode_config(
     return {**user, **managed, **dict(present)}  # mutable-ok: opencode config JSON
 
 
-class OpenCodeHarnessConfig(BaseCLIHarnessConfig):
+class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStreamState]):
     harness = Harness.OPENCODE
     options_type = OpenCodeOptions
     capabilities = Capabilities(
@@ -422,6 +449,7 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig):
         )
         config = build_opencode_config(
             model=model,
+            images=takes_images(model, through_gateway=ctx.gateway is not None),
             base_url=ctx.sandbox.host_url(ctx.endpoint.port).rstrip("/") + "/v1",
             token_path=f"{private_dir}/{TOKEN_FILENAME}",
             permissions=ctx.permissions,

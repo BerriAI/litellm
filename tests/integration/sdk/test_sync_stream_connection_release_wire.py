@@ -14,6 +14,7 @@ from integration._support.client import eventually
 from integration._support.wire import Reply, Request, Wire, wire_server
 
 import litellm
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.utils import ModelResponseStream
 
 _API_KEY: Final = "synthetic-stream-release-key"
@@ -164,6 +165,36 @@ def test_sync_stream_closed_after_its_first_chunk_releases_the_connection(shape:
         assert "".join(_text_of(chunk) for chunk in follow_up) == _LAST_WORD
 
 
+def _router_stream(shape: _Shape, wire: Wire) -> CustomStreamWrapper:
+    deployment: Final = {"model": shape.model, "api_base": wire.url, "api_key": _API_KEY}
+    router: Final = litellm.Router(model_list=[{"model_name": "stream-release", "litellm_params": deployment}])
+    return router.completion(model="stream-release", messages=[{"role": "user", "content": _PROMPT}], stream=True)
+
+
+def test_sync_router_stream_closed_before_its_first_read_releases_the_connection() -> None:
+    shape: Final = _SHAPES[0]
+    gate: Final = threading.Event()
+    with wire_server(_peer(shape, gate_after_first=gate), keep_alive=True) as wire:
+        unread: Final = _router_stream(shape, wire)
+        assert wire.open_connections() == 1
+        unread.close()
+        gate.set()
+        assert _open_sessions_settling_to(wire, at_most=0) == 0, (
+            "close() on an unread Router stream left the TCP session open"
+        )
+
+
+def test_sync_router_stream_closed_after_its_first_chunk_releases_the_connection() -> None:
+    shape: Final = _SHAPES[0]
+    gate: Final = threading.Event()
+    with wire_server(_peer(shape, gate_after_first=gate), keep_alive=True) as wire:
+        abandoned: Final = _router_stream(shape, wire)
+        assert _text_of(next(iter(abandoned))) == _FIRST_WORDS
+        abandoned.close()
+        gate.set()
+        assert _open_sessions_settling_to(wire, at_most=0) == 0, "close() on a Router stream left the TCP session open"
+
+
 @pytest.mark.asyncio
 async def test_async_stream_read_to_its_last_chunk_releases_the_connection() -> None:
     shape: Final = _SHAPES[0]
@@ -211,4 +242,37 @@ def test_sync_stream_that_raises_mid_stream_releases_the_connection() -> None:
             "".join(_text_of(chunk) for chunk in litellm.completion(**request))
         assert _open_sessions_settling_to(wire, at_most=0) == 0, (
             "a stream that raised mid-way left its TCP session open"
+        )
+
+
+_STUCK: Final = _Shape(
+    "hosted_vllm",
+    "hosted_vllm/stuck-model",
+    _OPENAI_OPENING,
+    (_openai_delta("the model is stuck on this", None),) * (10 * litellm.REPEATED_STREAMING_CHUNK_LIMIT),
+)
+
+
+def _still_generating_peer(request: Request) -> Reply:
+    return Reply(content_type="text/event-stream", chunks=(_STUCK.opening, *_STUCK.closing), pause_between_chunks=0.01)
+
+
+def test_sync_stream_stuck_repeating_one_chunk_releases_the_connection() -> None:
+    with wire_server(_still_generating_peer, keep_alive=True) as wire:
+        stuck: Final = litellm.completion(**_request_kwargs(_STUCK, wire))
+        with pytest.raises(Exception, match="repeating the same chunk"):
+            for _ in stuck:
+                pass
+        assert _open_sessions_settling_to(wire, at_most=0) == 0, "a stream stuck on one chunk left its TCP session open"
+
+
+@pytest.mark.asyncio
+async def test_async_stream_stuck_repeating_one_chunk_releases_the_connection() -> None:
+    with wire_server(_still_generating_peer, keep_alive=True) as wire:
+        stuck: Final = await litellm.acompletion(**_request_kwargs(_STUCK, wire))
+        with pytest.raises(Exception, match="repeating the same chunk"):
+            async for _ in stuck:
+                pass
+        assert await _open_sessions_settling_to_while_the_loop_runs(wire, at_most=0) == 0, (
+            "a stream stuck on one chunk left its TCP session open"
         )
