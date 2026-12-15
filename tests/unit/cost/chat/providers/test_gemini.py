@@ -13,10 +13,13 @@ from litellm.cost.image.providers.gemini import (
     cost_calculator as gemini_image_generation_cost_calculator,
 )
 from litellm.types.utils import (
+    ChatCompletionAudioResponse,
+    Choices,
     ImageObject,
     ImageResponse,
     ImageUsage,
     ImageUsageInputTokensDetails,
+    Message,
     ModelResponse,
     PromptTokensDetailsWrapper,
     Usage,
@@ -200,14 +203,6 @@ def test_maps_no_usage_details():
     assert cost_per_google_maps_grounding_request(usage=usage, model_info=model_info) == 0.0
 
 
-
-
-
-
-
-
-
-
 def _image_response_with_web_search(web_search_requests):
     usage = ImageUsage(
         input_tokens=20,
@@ -221,10 +216,6 @@ def _image_response_with_web_search(web_search_requests):
     if web_search_requests is not None:
         usage.web_search_requests = web_search_requests
     return ImageResponse(data=[ImageObject(b64_json="img1")], usage=usage)
-
-
-
-
 
 
 @pytest.mark.parametrize(
@@ -242,9 +233,7 @@ def _image_response_with_web_search(web_search_requests):
         ("SOMETHING_UNKNOWN", None),
     ],
 )
-def test_map_traffic_type_to_service_tier(
-    traffic_type: str | None, expected_service_tier: str | None
-):
+def test_map_traffic_type_to_service_tier(traffic_type: str | None, expected_service_tier: str | None):
     """
     Gemini/Vertex usageMetadata.trafficType maps to the LiteLLM service_tier
     that selects flex/priority cost keys. ON_DEMAND_FLEX (Vertex's flex opt-in
@@ -252,9 +241,7 @@ def test_map_traffic_type_to_service_tier(
     """
     from litellm.cost.shared.response_usage import _map_traffic_type_to_service_tier
 
-    assert (
-        _map_traffic_type_to_service_tier(traffic_type) == expected_service_tier
-    )
+    assert _map_traffic_type_to_service_tier(traffic_type) == expected_service_tier
 
 
 # Alias targets are the `modelVersion` returned by
@@ -267,9 +254,7 @@ def test_map_traffic_type_to_service_tier(
         ("gemini/gemini-pro-latest", "gemini/gemini-3.1-pro-preview"),
     ],
 )
-def test_latest_aliases_cost_the_same_as_their_current_target(
-    monkeypatch, alias, target
-):
+def test_latest_aliases_cost_the_same_as_their_current_target(monkeypatch, alias, target):
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
 
@@ -313,3 +298,93 @@ def test_flash_latest_alias_spellings_price_identically(monkeypatch, prefixed, b
         "cache_read_input_token_cost",
     ):
         assert prefixed_entry[cost_key] == bare_entry[cost_key]
+
+
+def _rows_priced_per_song() -> list[str]:
+    return [
+        model
+        for model, row in litellm.get_model_cost_map(url="").items()
+        if row.get("litellm_provider") == "gemini"
+        and row.get("mode") == "chat"
+        and "audio" in (row.get("supported_output_modalities") or ())
+        and row.get("output_cost_per_image")
+    ]
+
+
+def _song_response(model: str, completion_tokens: int, with_audio: bool = True) -> ModelResponse:
+    return ModelResponse(
+        model=model,
+        choices=[
+            Choices(
+                message=Message(
+                    content="[[A0]]",
+                    audio=ChatCompletionAudioResponse(data="", expires_at=0, transcript="") if with_audio else None,
+                )
+            )
+        ],
+        usage=Usage(prompt_tokens=11, completion_tokens=completion_tokens, total_tokens=11 + completion_tokens),
+    )
+
+
+def _chat_cost(response: ModelResponse) -> float:
+    return completion_cost(completion_response=response, model=response.model, custom_llm_provider="gemini")
+
+
+@pytest.mark.parametrize("model", _rows_priced_per_song())
+@pytest.mark.parametrize("completion_tokens", [0, 700, 1900])
+def test_a_generated_song_costs_the_rows_flat_price_whatever_its_token_count(monkeypatch, model, completion_tokens):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+
+    cost = _chat_cost(_song_response(model, completion_tokens))
+
+    assert cost == pytest.approx(litellm.model_cost[model]["output_cost_per_image"]), model
+
+
+@pytest.mark.parametrize("model", _rows_priced_per_song())
+def test_a_song_request_that_returns_no_audio_costs_nothing(monkeypatch, model):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+
+    assert _chat_cost(_song_response(model, completion_tokens=0, with_audio=False)) == 0.0, model
+
+
+@pytest.mark.parametrize(
+    "output_modalities,expected_extra",
+    [(["audio", "text"], 0.25), (["text", "image"], 0.0), (["text", "image", "audio"], 0.0), (None, 0.0)],
+)
+def test_only_a_row_that_returns_audio_and_no_images_reads_the_per_image_price_as_a_song(
+    monkeypatch, output_modalities, expected_extra
+):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    model = "gemini/priced-per-token-and-per-image"
+    litellm.model_cost[model] = {
+        "litellm_provider": "gemini",
+        "mode": "chat",
+        "input_cost_per_token": 0.001,
+        "output_cost_per_token": 0.002,
+        "output_cost_per_image": 0.25,
+        "supported_output_modalities": output_modalities,
+    }
+
+    cost = _chat_cost(_song_response(model, completion_tokens=20))
+
+    assert cost == pytest.approx(11 * 0.001 + 20 * 0.002 + expected_extra)
+
+
+def test_a_deployment_row_override_bills_its_own_flat_song_price():
+    prompt_cost, song_cost = litellm.cost_per_token(
+        model="lyria-not-in-the-cost-map",
+        custom_llm_provider="gemini",
+        usage_object=Usage(prompt_tokens=11, completion_tokens=0, total_tokens=11),
+        response=_song_response("lyria-not-in-the-cost-map", completion_tokens=0),
+        requested_model_info_override={
+            "input_cost_per_token": 0,
+            "output_cost_per_token": 0,
+            "output_cost_per_image": 0.25,
+            "supported_output_modalities": ["audio"],
+        },
+    )
+
+    assert (prompt_cost, song_cost) == (0.0, 0.25)
