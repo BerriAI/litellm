@@ -74,6 +74,28 @@ from litellm.utils import (
 
 base_llm_http_handler = BaseLLMHTTPHandler()
 
+_FILE_LIST_UNSUPPORTED_PROVIDERS: Final = frozenset({LlmProviders.GEMINI.value, LlmProviders.VERTEX_AI.value})
+
+
+def _unsupported_provider_message(custom_llm_provider: str | None, operation: str) -> str:
+    routed: Final = frozenset(
+        {
+            *OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS,
+            LlmProviders.AZURE.value,
+            *(
+                provider.value
+                for provider in LlmProviders
+                if ProviderConfigManager.get_provider_files_config(model="", provider=provider) is not None
+            ),
+        }
+    )
+    supported: Final = routed - _FILE_LIST_UNSUPPORTED_PROVIDERS if operation == "file_list" else routed
+    return (
+        f"LiteLLM doesn't support {custom_llm_provider} for '{operation}'. "
+        f"Supported providers: {', '.join(sorted(supported))}."
+    )
+
+
 ####### ENVIRONMENT VARIABLES ###################
 
 
@@ -294,7 +316,7 @@ def create_file(
             )
         else:
             raise litellm.exceptions.BadRequestError(
-                message=f"LiteLLM doesn't support {custom_llm_provider} for 'create_file'. Only ['openai', 'azure', 'vertex_ai', 'manus', 'anthropic'] are supported.",
+                message=_unsupported_provider_message(custom_llm_provider, "create_file"),
                 model="n/a",
                 llm_provider=custom_llm_provider,
                 response=httpx.Response(
@@ -475,7 +497,7 @@ def file_retrieve(
                 )
             else:
                 raise litellm.exceptions.BadRequestError(
-                    message=f"LiteLLM doesn't support {custom_llm_provider} for 'file_retrieve'. Only 'openai', 'azure', 'manus', and 'anthropic' are supported.",
+                    message=_unsupported_provider_message(custom_llm_provider, "file_retrieve"),
                     model="n/a",
                     llm_provider=custom_llm_provider,
                     response=httpx.Response(
@@ -651,7 +673,7 @@ def file_delete(
                 )
             else:
                 raise litellm.exceptions.BadRequestError(
-                    message=f"LiteLLM doesn't support {custom_llm_provider} for 'file_delete'. Only 'openai', 'azure', 'gemini', 'manus', and 'anthropic' are supported.",
+                    message=_unsupported_provider_message(custom_llm_provider, "file_delete"),
                     model="n/a",
                     llm_provider=custom_llm_provider,
                     response=httpx.Response(
@@ -818,7 +840,7 @@ def file_list(
             )
         else:
             raise litellm.exceptions.BadRequestError(
-                message=f"LiteLLM doesn't support {custom_llm_provider} for 'file_list'. Only 'openai', 'azure', 'manus', and 'anthropic' are supported.",
+                message=_unsupported_provider_message(custom_llm_provider, "file_list"),
                 model="n/a",
                 llm_provider=custom_llm_provider,
                 response=httpx.Response(
@@ -1024,7 +1046,7 @@ def file_content(
             )
         else:
             raise litellm.exceptions.BadRequestError(
-                message=f"LiteLLM doesn't support {custom_llm_provider} for 'file_content'. Supported providers are 'openai', 'azure', 'vertex_ai', 'bedrock', 'manus', 'anthropic'.",
+                message=_unsupported_provider_message(custom_llm_provider, "file_content"),
                 model="n/a",
                 llm_provider=custom_llm_provider,
                 response=httpx.Response(

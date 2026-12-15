@@ -6,9 +6,10 @@ Why separate file? Make it easy to see how transformation works
 
 import os
 import re
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import partial
+from functools import partial, reduce
+from itertools import chain, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 from urllib.parse import quote
@@ -32,6 +33,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import is_blank_co
 from litellm.litellm_core_utils.prompt_templates.factory import (
     THOUGHT_SIGNATURE_SEPARATOR,
     GeminiMediaSource,
+    answered_tool_call_indexes,
     checked_gemini_video_part,
     convert_to_anthropic_image_obj,
     convert_to_gemini_tool_call_invoke,
@@ -1247,6 +1249,40 @@ def _gemini_blank_last_user_turn(
     return ContentType(role="user", parts=[PartType(text=" ")])
 
 
+def _answered_call_indexes(
+    tool_results: Iterable[Mapping[str, object]], calling_message: Mapping[str, object] | None
+) -> Sequence[int | None]:
+    """Results whose id several calls share answer those calls in order.
+
+    A call sitting in the arrival slot of a result that names no call is left for the last of them.
+    """
+    tool_calls: Final = cast(  # cast-ok: the caller builds this list from typed tool calls
+        Sequence[Mapping[str, object]], (calling_message or {}).get("tool_calls") or ()
+    )
+    candidates: Final = tuple(
+        answered_tool_call_indexes(result.get("tool_call_id"), tool_calls) for result in tool_results
+    )
+    unmatched_slots: Final = frozenset(slot for slot, indexes in enumerate(candidates) if not indexes)
+
+    def answer(answered: Sequence[int | None], indexes: Sequence[int]) -> Sequence[int | None]:
+        unanswered: Final = tuple(index for index in indexes if index not in answered)
+        preferred: Final = tuple(index for index in unanswered if index not in unmatched_slots)
+        return (*answered, next(iter(preferred or unanswered), None))
+
+    return reduce(answer, candidates, ())
+
+
+def _in_tool_call_order(results: Sequence[tuple[int | None, Sequence[PartType]]]) -> Sequence[PartType]:
+    """Gemini pairs id-less functionResponse parts with functionCall parts by position.
+
+    A result that names no unanswered call keeps the slot it arrived in, the rest fill the other slots in call order.
+    """
+    matched: Final = iter(
+        sorted(((index, parts) for index, parts in results if index is not None), key=lambda result: result[0])
+    )
+    return tuple(chain.from_iterable(parts if index is None else next(matched)[1] for index, parts in results))
+
+
 def _thought_signature_model(model: str | None, base_model: object) -> str | None:
     if model is None or not model.split("/")[-1].isdigit() or not isinstance(base_model, str):
         return model
@@ -1273,7 +1309,8 @@ def gemini_convert_messages_with_history(
     last_message_with_tool_calls = None
 
     msg_i = 0
-    tool_call_responses: list[PartType] = []
+    tool_call_responses: Final[list[tuple[int | None, Sequence[PartType]]]] = []
+    run_call_indexes: Sequence[int | None] = ()
     vertex_credentials = None
     request_settings: Final = cast(Mapping[str, object], litellm_params or {})  # cast-ok: untyped shared signature
     drop_params: Final = drops_unsupported_params(request_settings.get("drop_params"))
@@ -1469,6 +1506,12 @@ def gemini_convert_messages_with_history(
             ## APPEND TOOL CALL MESSAGES ##
             tool_call_message_roles = ["tool", "function"]
             if msg_i < len(messages) and messages[msg_i]["role"] in tool_call_message_roles:
+                if not tool_call_responses:
+                    run_call_indexes = _answered_call_indexes(
+                        takewhile(lambda message: message["role"] in tool_call_message_roles, messages[msg_i:]),
+                        last_message_with_tool_calls,
+                    )
+                answered_call_index = run_call_indexes[len(tool_call_responses)]
                 _part = convert_to_gemini_tool_call_result(
                     messages[msg_i],
                     last_message_with_tool_calls,
@@ -1479,24 +1522,21 @@ def gemini_convert_messages_with_history(
                     vertex_project=vertex_project,
                     vertex_credentials=vertex_credentials,
                     drop_params=drop_params,
+                    answered_call_index=answered_call_index,
                 )
+                tool_call_responses.append((answered_call_index, _part if isinstance(_part, list) else (_part,)))
                 msg_i += 1
-                # Handle both single part and list of parts (for Computer Use with images)
-                if isinstance(_part, list):
-                    tool_call_responses.extend(_part)
-                else:
-                    tool_call_responses.append(_part)
             if msg_i < len(messages) and (messages[msg_i]["role"] not in tool_call_message_roles):
                 if len(tool_call_responses) > 0:
-                    contents.append(ContentType(role="user", parts=tool_call_responses))
-                    tool_call_responses = []
+                    contents.append(ContentType(role="user", parts=list(_in_tool_call_order(tool_call_responses))))
+                    tool_call_responses.clear()
 
             if msg_i == init_msg_i:  # prevent infinite loops
                 raise Exception(
                     f"Invalid Message passed in - {messages[msg_i]}. File an issue https://github.com/BerriAI/litellm/issues"
                 )
         if len(tool_call_responses) > 0:
-            contents.append(ContentType(role="user", parts=tool_call_responses))
+            contents.append(ContentType(role="user", parts=list(_in_tool_call_order(tool_call_responses))))
 
         if len(contents) == 0:
             verbose_logger.warning("""
