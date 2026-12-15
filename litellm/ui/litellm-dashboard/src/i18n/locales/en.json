@@ -2493,6 +2493,10 @@
       "loadFailed": "Could not refresh published skills. The last loaded list may be out of date",
       "detailFailed": "Could not load the latest skill details. Retry before editing",
       "loadedBanner": "Loaded {{name}} into LiteLLM. Teammates can download and install it without GitHub access.",
+      "loadedTitle": "Loaded {{name}} into LiteLLM",
+      "loadedSubtitle": "Teammates can download and install it without {{provider}} access.",
+      "loadedPreviewLabel": "SKILL.md preview",
+      "loadingPreview": "Loading skill preview...",
       "viewAndInstall": "View & Install",
       "dismiss": "Dismiss"
     },
@@ -2678,6 +2682,7 @@
       },
       "importShortHint": "LiteLLM downloads and stores a copy so teammates can install it without GitHub access.",
       "advancedImportOptions": "Advanced options (optional)",
+      "loadingFromProvider": "Loading from {{provider}}...",
       "importHint": "Store a cached skill copy in LiteLLM from GitHub, GitLab, a self-hosted Git server, or skills.sh so clients download from LiteLLM directly. Use a selector or path for repositories with several skills. Browser URLs supply their revision; repository URLs use HEAD unless you set a ref.",
       "registerHint": "Register a Git repository, subfolder, or HTTPS ZIP for clients to install. LiteLLM stores the reference without downloading its contents.",
       "replaceHint": "Replace the published source with this reference. This removes the current managed archive and portable descriptor when published. Previous versions remain available.",

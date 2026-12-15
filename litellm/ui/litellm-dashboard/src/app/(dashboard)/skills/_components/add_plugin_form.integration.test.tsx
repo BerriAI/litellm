@@ -267,6 +267,7 @@ describe("AddPluginForm", () => {
     const browserUrl = "https://github.com/anthropics/skills/tree/main/skills/brand-guidelines";
     importSkill.mockResolvedValueOnce({ id: "skill-2", name: "brand-guidelines" });
     openImport(browserUrl);
+    expect(screen.getByRole("img", { name: "GitHub" })).toBeInTheDocument();
     expect(screen.getByText(/Detected:.*anthropics\/skills.*skills\/brand-guidelines/)).toBeInTheDocument();
     submit();
     await waitFor(() => expect(importSkill).toHaveBeenCalledWith("sk-test", { url: browserUrl }));

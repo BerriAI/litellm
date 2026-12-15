@@ -26,6 +26,7 @@ import {
   parseSkillSource,
   requiresBrowserRefConfirmation,
 } from "@/components/claude_code_plugins/helpers";
+import { detectGitProvider, GitProviderIcon, gitProviderLabel } from "@/components/claude_code_plugins/GitProviderIcon";
 import {
   isPendingSkill,
   type SkillHubSkill,
@@ -305,6 +306,7 @@ function SkillSourceFields({
   }
   const importPreview =
     mode === "import" ? parseSkillImportSource(sourceUrl, sourcePath, sourceRef, { gitHost })?.preview : null;
+  const detectedProvider = mode === "import" ? detectGitProvider(sourceUrl, gitHost) : null;
   const hasImportAdvancedOpen =
     IMPORT_ADVANCED_FIELDS.some((field) => form.formState.errors[field]) || isCustomGitImportHost(sourceUrl);
   return (
@@ -327,8 +329,9 @@ function SkillSourceFields({
       {mode === "import" ? (
         <>
           {importPreview && (
-            <p className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200">
-              {t("skills.addForm.detected", { source: importPreview.label })}
+            <p className="flex items-center gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200">
+              {detectedProvider && <GitProviderIcon provider={detectedProvider} className="size-4 shrink-0" />}
+              <span>{t("skills.addForm.detected", { source: importPreview.label })}</span>
             </p>
           )}
           <details open={hasImportAdvancedOpen || undefined} className="space-y-4">
@@ -507,6 +510,8 @@ export default function AddPluginForm({
   const labels = formLabels(Boolean(skill), Boolean(submission), requiresApproval);
   const editSources = submission ? SUBMISSION_SOURCES : EDIT_SKILL_SOURCES;
   const sources = skill ? editSources : NEW_SKILL_SOURCES;
+  const activeMode = form.watch("mode");
+  const loadingProvider = activeMode === "import" ? detectGitProvider(form.watch("url"), form.watch("gitHost")) : null;
   return (
     <Dialog open={visible} onOpenChange={(open) => !open && !isSubmitting && onClose()}>
       <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
@@ -568,7 +573,14 @@ export default function AddPluginForm({
               {t("skills.addForm.cancel")}
             </Button>
             <Button type="submit" disabled={isSubmitting} aria-busy={isSubmitting}>
-              {t(isSubmitting ? "skills.addForm.saving" : labels.submit)}
+              {isSubmitting && loadingProvider ? (
+                <>
+                  <GitProviderIcon provider={loadingProvider} className="size-4 shrink-0 text-current" />
+                  {t("skills.addForm.loadingFromProvider", { provider: gitProviderLabel(loadingProvider) })}
+                </>
+              ) : (
+                t(isSubmitting ? "skills.addForm.saving" : labels.submit)
+              )}
             </Button>
           </div>
         </form>
