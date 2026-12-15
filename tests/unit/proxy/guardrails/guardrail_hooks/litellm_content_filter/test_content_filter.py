@@ -2084,6 +2084,7 @@ async def test_sql_categories_allow_keywords_inside_other_words(
         (_sql_template_filter, "lookup name'; exec sp_who", "exec + '; exec"),
         (_sql_template_filter, "please grant all privileges to guest", "grant + grant all"),
         (_sql_template_filter, "EXECUTE sp_addlogin 'guest'", "execute + sp_addlogin"),
+        (_sql_template_filter, "select name from users where id=5 or 1=1and 2=2", "select + or 1=1"),
     ],
 )
 @pytest.mark.asyncio
