@@ -434,7 +434,7 @@ class GatewaySubscriptions:
         self._max_per_caller = max_per_caller
         self._owners: tuple[str, ...] = ()
         self._legacy: Mapping[int, LegacySubscriptionSession] = {}
-        self._legacy_changed = asyncio.Event()
+        self._legacy_changed = asyncio.Condition()
         self._legacy_ended: Final = WeakValueDictionary[int, InitializeRequestParams]()
         self._initializing: Mapping[int, asyncio.Event] = {}
 
@@ -480,8 +480,9 @@ class GatewaySubscriptions:
             yield True
         finally:
             if params is not None:
-                self._legacy_ended[key] = params
-                self._legacy_changed.set()
+                async with self._legacy_changed:
+                    self._legacy_ended[key] = params
+                    self._legacy_changed.notify_all()
             ready.set()
             self._initializing = {
                 registered: event for registered, event in self._initializing.items() if registered != key
@@ -501,8 +502,9 @@ class GatewaySubscriptions:
             return
         async with anyio.create_task_group() as group:
             state: Final = LegacySubscriptionSession(group, authorization, {}, asyncio.Lock())
-            self._legacy = {**self._legacy, key: state}
-            self._legacy_changed.set()
+            async with self._legacy_changed:
+                self._legacy = {**self._legacy, key: state}
+                self._legacy_changed.notify_all()
             try:
                 await group.start(
                     self._legacy_listener,
@@ -548,11 +550,10 @@ class GatewaySubscriptions:
             raise MCPError(code=-32602, message="Resource subscriptions require a live legacy session")
         key: Final = id(ctx.session.client_params)
         with anyio.fail_after(10):
-            while key not in self._legacy:
-                if key in self._legacy_ended:
-                    raise MCPError(code=-32602, message="Resource subscriptions are unavailable for this session")
-                self._legacy_changed.clear()
-                await self._legacy_changed.wait()
+            async with self._legacy_changed:
+                await self._legacy_changed.wait_for(lambda: key in self._legacy or key in self._legacy_ended)
+        if key not in self._legacy:
+            raise MCPError(code=-32602, message="Resource subscriptions are unavailable for this session")
         state: Final = self._legacy[key]
         async with state.lock:
             await state.authorization()
