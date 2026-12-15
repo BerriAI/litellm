@@ -7,7 +7,12 @@ from fastapi import HTTPException
 
 from litellm.litellm_core_utils.bug_report import NOTICE_PREFIX
 from litellm.proxy._types import ProxyErrorTypes, ProxyException
-from litellm.proxy.management_endpoints.scim.scim_errors import scim_error_from, scim_error_response
+from litellm.proxy.management_endpoints.scim.scim_errors import (
+    ScimError,
+    scim_detail_of,
+    scim_error_from,
+    scim_error_response,
+)
 from litellm.proxy.management_endpoints.scim.scim_v2 import RosterWriteFailure, SCIMRosterSyncError
 from litellm.proxy.utils import handle_exception_on_proxy
 
@@ -179,3 +184,17 @@ def test_the_http_exception_headers_reach_the_scim_response():
         "Bearer",
         "application/scim+json",
     )
+
+
+def test_explicit_scim_error_type_reaches_the_response():
+    error: Final = ScimError(400, "Unsupported SCIM filter", scim_type="invalidFilter")
+    response: Final = scim_error_response(error)
+
+    assert scim_detail_of(error) == "Unsupported SCIM filter"
+    assert response.status_code == 400
+    assert json.loads(bytes(response.body)) == {
+        "schemas": [_SCIM_ERROR_URN],
+        "status": "400",
+        "detail": "Unsupported SCIM filter",
+        "scimType": "invalidFilter",
+    }

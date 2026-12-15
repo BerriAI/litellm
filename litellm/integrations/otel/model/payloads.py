@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
@@ -40,6 +40,16 @@ from litellm.integrations.otel.model.utils import (
 from litellm.integrations.otel.routing import RoutingAttributeValue, routing_decision_attributes
 from litellm.litellm_core_utils.core_helpers import SupportsGet, as_object_list, iter_items, json_contains, require_get
 from litellm.types.llms.anthropic import claude_hosted_web_tool_call
+from litellm.types.logged_response import (
+    LoggedChatResponse,
+    LoggedEmbeddingResponse,
+    LoggedImageResponse,
+    LoggedItemsResponse,
+    LoggedOtherResponse,
+    LoggedRerankResponse,
+    LoggedTextResponse,
+    parse_logged_response,
+)
 
 # ``RequestIdentity`` and the request-metadata translation now live in
 # :mod:`metadata`; re-exported here so existing ``model.payloads`` imports keep
@@ -396,12 +406,22 @@ class EmbeddingOutput:
 
     @classmethod
     def from_response(cls, response: Mapping[str, object]) -> EmbeddingOutput | None:
-        vectors: Final = tuple(row.get("embedding") for row in _dicts(response.get("data")))
-        if not vectors:
-            return None
-        first: Final = vectors[0]
-        width: Final = len(cast(Sequence[object], first)) if isinstance(first, list) else None
-        return cls(count=len(vectors), dimensions=width)
+        match parse_logged_response(response):
+            case LoggedEmbeddingResponse(data=(first, *_) as rows):
+                return cls(
+                    count=len(rows), dimensions=None if isinstance(first.embedding, str) else len(first.embedding)
+                )
+            case (
+                LoggedEmbeddingResponse()
+                | LoggedChatResponse()
+                | LoggedImageResponse()
+                | LoggedRerankResponse()
+                | LoggedTextResponse()
+                | LoggedItemsResponse()
+                | LoggedOtherResponse()
+                | None
+            ):
+                return None
 
     def as_json(self) -> str:
         return json.dumps({"count": self.count, "dimensions": self.dimensions})
@@ -449,6 +469,7 @@ class LLMCallSpanData:
     routing_attributes: Mapping[str, RoutingAttributeValue] = field(default_factory=lambda: MappingProxyType({}))
     cache_hit: bool | None = None
     saved_cache_cost: float | None = None
+    used_client_oauth_token: bool | None = None
 
     @classmethod
     def from_standard_logging_payload(
@@ -530,6 +551,9 @@ class LLMCallSpanData:
             embedding_output=embedding_output if capture_content else None,
             routing_attributes=routing_decision_attributes(decision),
             cache_hit=cache_hit,
+            used_client_oauth_token=(
+                metadata["used_client_oauth_token"] if metadata and "used_client_oauth_token" in metadata else None
+            ),
             saved_cache_cost=as_float(payload.get("saved_cache_cost")) if cache_hit else None,  # pyright: ignore[reportUnknownMemberType]  # TypedDict .get on a str key is partially unknown
         )
 

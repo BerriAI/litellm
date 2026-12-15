@@ -92,6 +92,7 @@ class GenAIMapper:
         f"{LiteLLM.COST_PREFIX}margin_total_amount": lambda d: d.cost.margin_total_amount,
         LiteLLM.CACHE_HIT: lambda d: d.cache_hit,
         LiteLLM.SAVED_CACHE_COST: lambda d: d.saved_cache_cost,
+        LiteLLM.USED_CLIENT_OAUTH_TOKEN: lambda d: d.used_client_oauth_token,
         LiteLLM.REQUEST_STREAMING: lambda d: d.is_streaming,
         LiteLLM.REQUEST_ROUTE: lambda d: d.request_route,
         LiteLLM.REQUEST_PURPOSE: lambda d: d.request_purpose,

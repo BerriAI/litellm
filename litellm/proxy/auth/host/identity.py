@@ -21,7 +21,7 @@ from litellm.proxy.auth.host.facts import (
     with_team,
 )
 from litellm.proxy.auth.jwt import auth_from_result, jwt_result
-from litellm.rust_bridge._native import (
+from litellm.rust_bridge._rust import (
     RustAuthOutcome,
     RustIdentity,
     RustKeyContext,
@@ -112,8 +112,16 @@ async def project(outcome: RustAuthOutcome, host: PythonAuthHost) -> UserAPIKeyA
             return await _virtual_key(
                 host, auto_registered_key(key_token, claims, end_user_id, user_email, org_id, user), context
             )
-        case RustIdentity.FinishedJwt(token=token):
-            return token
+        case RustIdentity.AutoRegisteredJwt(
+            claims=claims,
+            end_user_id=end_user_id,
+            user_email=user_email,
+            org_id=org_id,
+            user=policy_user,
+            key=key,
+            project=project,
+        ):
+            return with_project(auto_registered_key(key, claims, end_user_id, user_email, org_id, policy_user), project)
         case RustIdentity.Jwt() as jwt_identity:
             return auth_from_result(jwt_result(jwt_identity, host.api_key), host.parent_otel_span)
         case None:
@@ -142,20 +150,20 @@ async def _master_key(host: PythonAuthHost, master_hash: str, end_user: EndUserR
         user_role=LitellmUserRoles.PROXY_ADMIN,
         api_key=LITELLM_PROXY_MASTER_KEY_ALIAS,
         parent_otel_span=host.parent_otel_span,
-        valid_token_dict={**end_user.params, "user_id": host.litellm_proxy_admin_name},
+        valid_token_dict={"user_id": host.litellm_proxy_admin_name},
         route=host.route,
         start_time=host.call().start_time,
     )
-    authenticated: Final = with_end_user(token, end_user.params).model_copy(update={"via_virtual_key": True})
+    admin: Final = token.model_copy(update={"via_virtual_key": True})
     _ = asyncio.create_task(
         cache_key_object(
             hashed_token=master_hash,
-            user_api_key_obj=authenticated,
+            user_api_key_obj=admin,
             user_api_key_cache=host.user_api_key_cache,
             proxy_logging_obj=host.proxy_logging_obj,
         )
     )
-    return authenticated
+    return _cached_admin(host, admin, end_user)
 
 
 async def _virtual_key(host: PythonAuthHost, token: UserAPIKeyAuth, context: RustKeyContext) -> UserAPIKeyAuth:
@@ -187,5 +195,6 @@ async def _virtual_key(host: PythonAuthHost, token: UserAPIKeyAuth, context: Rus
         start_time=host.call().start_time,
     )
     authenticated.via_virtual_key = True
+    authenticated.managed_agent_context = token.managed_agent_context
     host.call().request.state.requires_key_model_check = True
     return authenticated

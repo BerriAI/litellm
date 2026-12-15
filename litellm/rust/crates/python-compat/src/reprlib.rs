@@ -17,21 +17,23 @@ pub fn reprlib(value: &Value) -> String {
 fn repr1(value: &Value, level: usize) -> String {
     match value {
         Value::Str(text) => repr_str(text),
-        Value::Int(_) => shortened(repr(value), MAX_LONG),
+        Value::Int(_) => shorten(repr(value), MAX_LONG),
         Value::Tuple(values) => repr_iterable(values, level, ("(", ")"), MAX_TUPLE, ","),
         Value::List(values) => repr_iterable(values, level, ("[", "]"), MAX_LIST, ""),
         Value::Set(values) if values.is_empty() => "set()".to_owned(),
-        Value::Set(values) => repr_iterable(&sorted(values), level, ("{", "}"), MAX_SET, ""),
+        Value::Set(values) => {
+            repr_iterable(&possibly_sorted(values), level, ("{", "}"), MAX_SET, "")
+        }
         Value::Dict(entries) => repr_dict(entries, level),
         Value::None
         | Value::Bool(_)
         | Value::Float(_)
         | Value::Complex { .. }
-        | Value::Bytes(_) => shortened(repr(value), MAX_OTHER),
+        | Value::Bytes(_) => shorten(repr(value), MAX_OTHER),
     }
 }
 
-fn shortened(text: String, limit: usize) -> String {
+fn shorten(text: String, limit: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= limit {
         return text;
@@ -114,7 +116,7 @@ fn sorted_entries(entries: &[(Value, Value)]) -> Vec<&(Value, Value)> {
     ordered
 }
 
-fn sorted(values: &[Value]) -> Vec<Value> {
+fn possibly_sorted(values: &[Value]) -> Vec<Value> {
     let mut ordered = values.to_vec();
     if values.iter().all(|value| matches!(value, Value::Str(_))) {
         ordered.sort_by(|left, right| match (left, right) {
