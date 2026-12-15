@@ -735,6 +735,7 @@ kyma_models: Final[set[str]] = set()  # mutable-ok: populated when the shared mo
 streamlake_models: Final[Set[str]] = set()
 resetdata_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 wally_models: Final[Set[str]] = set()
+nousresearch_models: Final[set[str]] = set()  # mutable-ok: shared registry updated by add_known_models
 huawei_maas_models: Final[Set[str]] = set()
 lyceum_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 zerogpu_models: Final[Set[str]] = set()
@@ -920,6 +921,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "streamlake": streamlake_models,
             "resetdata": resetdata_models,
             "wally": wally_models,
+            "nousresearch": nousresearch_models,
             "huawei_maas": huawei_maas_models,
             "lyceum": lyceum_models,
             "zerogpu": zerogpu_models,
@@ -1126,6 +1128,10 @@ def add_known_models(model_cost_map: Optional[Mapping[str, Mapping[str, object]]
     _fold_into_known_models(_provider_model_lists(model_cost_map if model_cost_map is not None else model_cost))
 
 
+def refresh_model_discovery() -> None:
+    models_by_provider.update(_build_models_by_provider())
+
+
 def add_registered_models(model_cost_map: Mapping[str, Mapping[str, object]], *, refresh_lists: bool = False) -> None:
     """`add_known_models` for a registration, which leaves the lists alone when every name is already in them
     and no provider set has grown or shrunk since the lists were last refreshed."""
@@ -1258,6 +1264,7 @@ def _known_models() -> frozenset[str]:
         | streamlake_models
         | resetdata_models
         | wally_models
+        | nousresearch_models
         | huawei_maas_models
         | lyceum_models
         | zerogpu_models
@@ -1401,6 +1408,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "streamlake": streamlake_models,
         "resetdata": resetdata_models,
         "wally": wally_models,
+        "nousresearch": nousresearch_models,
         "huawei_maas": huawei_maas_models,
         "lyceum": lyceum_models,
         "zerogpu": zerogpu_models,
