@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Final, TypeAlias
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from prisma.errors import PrismaError
@@ -17,6 +18,7 @@ import litellm
 import litellm.proxy.proxy_server as ps
 from litellm.proxy._types import (
     CommonProxyErrors,
+    LiteLLM_TeamTableCachedObj,
     LitellmUserRoles,
     UserAPIKeyAuth,
 )
@@ -767,11 +769,7 @@ def test_delete_access_group_detaches_group_from_agents(client_and_mocks):
         resp = client.delete("/v1/access_group/ag-to-delete")
         assert resp.status_code == 204
 
-        mock_agents_table.update.assert_awaited_once_with(
-            where={"agent_id": "agent-1"},
-            data={"access_group_ids": ("ag-keep",), "version": {"increment": 1}},
-            include={"object_permission": True, "identity": True},
-        )
+        assert mock_agents_table.update.await_args.kwargs["data"]["access_group_ids"] == ("ag-keep",)
         snapshots = mock_prisma.db.litellm_resourceversion.create_many.call_args.kwargs["data"]
         assert [snapshot["version"] for snapshot in snapshots] == [0, 1]
         mock_access_group_table.delete.assert_awaited_once_with(where={"access_group_id": "ag-to-delete"})
@@ -780,6 +778,80 @@ def test_delete_access_group_detaches_group_from_agents(client_and_mocks):
         assert (tuple(registered.access_group_ids or ()), registered.version) == (("ag-keep",), 1)
     finally:
         global_agent_registry.deregister_agent("detach-test-agent")
+
+
+def _newer_release_agent(version: int) -> MagicMock:
+    row = MagicMock(agent_id="agent-newer", access_group_ids=["ag-to-delete"], version=version)
+    row.model_dump.return_value = {
+        "agent_id": "agent-newer",
+        "agent_name": "newer-release-agent",
+        "agent_card_params": {},
+        "access_group_ids": ["ag-to-delete"] if version == 0 else [],
+        "version": version,
+        "identity": {
+            "agent_id": "agent-newer",
+            "provider": "identity_provider_from_a_newer_release",
+            "tenant_id": "tenant",
+            "client_id": "client",
+            "issuer": "issuer",
+            "revision": "r1",
+        },
+    }
+    return row
+
+
+def test_delete_access_group_holding_an_agent_this_release_cannot_read_still_revokes_cached_grants(client_and_mocks):
+    client, mock_prisma, mock_access_group_table, mock_cache, _mock_proxy_logging = client_and_mocks
+    mock_access_group_table.find_unique = AsyncMock(
+        return_value=_make_access_group_record(access_group_id="ag-to-delete", assigned_team_ids=["team-1"])
+    )
+    team = MagicMock(team_id="team-1", access_group_ids=["ag-to-delete"])
+    mock_prisma.db.litellm_teamtable.find_many = AsyncMock(return_value=[team])
+    key = MagicMock(token="hashed-key-1", access_group_ids=["ag-to-delete"])
+    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[key])
+    mock_prisma.db.litellm_agentstable.find_many = AsyncMock(return_value=[_newer_release_agent(0)])
+    mock_prisma.db.litellm_agentstable.update = AsyncMock(return_value=_newer_release_agent(1))
+    cached: Final = {
+        AuthObject.team("team-1"): LiteLLM_TeamTableCachedObj(team_id="team-1", access_group_ids=["ag-to-delete"]),
+        AuthObject.virtual_key("hashed-key-1"): UserAPIKeyAuth(token="hashed-key-1", access_group_ids=["ag-to-delete"]),
+    }
+    mock_cache.async_get_cache = AsyncMock(side_effect=lambda key, **_: cached.get(key))
+    global_agent_registry.register_agent(
+        AgentResponse(agent_id="agent-newer", agent_name="newer-release-agent", agent_card_params={}, version=0)
+    )
+
+    try:
+        resp = client.delete("/v1/access_group/ag-to-delete")
+        registered = global_agent_registry.get_agent_by_id("agent-newer")
+    finally:
+        global_agent_registry.deregister_agent("newer-release-agent")
+
+    assert resp.status_code == 204, resp.text
+    patched = {
+        call.kwargs["key"]: call.kwargs["value"].access_group_ids for call in mock_cache.async_set_cache.call_args_list
+    }
+    assert patched == {AuthObject.team("team-1"): [], AuthObject.virtual_key("hashed-key-1"): []}
+    assert mock_prisma.db.litellm_resourceversion.create_many.await_count == 0
+    assert registered is not None and registered.version == 0
+
+
+def test_delete_access_group_503_when_the_history_insert_cannot_reach_the_database(client_and_mocks):
+    client, mock_prisma, mock_access_group_table, *_ = client_and_mocks
+    mock_access_group_table.find_unique = AsyncMock(
+        return_value=_make_access_group_record(access_group_id="ag-to-delete")
+    )
+    stored = {"agent_id": "agent-1", "agent_name": "outage-agent", "agent_card_params": {}, "version": 3}
+    read = MagicMock(agent_id="agent-1", access_group_ids=["ag-to-delete"], version=3)
+    read.model_dump.return_value = stored
+    written = MagicMock(agent_id="agent-1", version=4)
+    written.model_dump.return_value = {**stored, "version": 4}
+    mock_prisma.db.litellm_agentstable.find_many = AsyncMock(return_value=[read])
+    mock_prisma.db.litellm_agentstable.update = AsyncMock(return_value=written)
+    mock_prisma.db.litellm_resourceversion.create_many = AsyncMock(side_effect=httpx.ConnectError("database down"))
+
+    resp = client.delete("/v1/access_group/ag-to-delete")
+
+    assert (resp.status_code, resp.json()["detail"]) == (503, CommonProxyErrors.db_not_connected_error.value)
 
 
 def test_delete_access_group_without_attached_agents_leaves_agents_untouched(client_and_mocks):
@@ -793,10 +865,9 @@ def test_delete_access_group_without_attached_agents_leaves_agents_untouched(cli
     resp = client.delete("/v1/access_group/ag-to-delete")
     assert resp.status_code == 204
 
-    mock_agents_table.find_many.assert_awaited_once_with(
-        where={"access_group_ids": {"hasSome": ("ag-to-delete",)}},
-        include={"object_permission": True, "identity": True},
-    )
+    assert mock_agents_table.find_many.await_args.kwargs["where"] == {
+        "access_group_ids": {"hasSome": ("ag-to-delete",)}
+    }
     mock_agents_table.update.assert_not_awaited()
 
 

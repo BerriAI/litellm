@@ -271,7 +271,7 @@ class AgentConfig(TypedDict, total=False):
 
 
 class UpdateAgentRequest(AgentConfig, total=False):
-    version: ReadOnly[int]
+    version: ReadOnly[int | None]
 
 
 class PatchAgentRequest(TypedDict, total=False):
@@ -290,7 +290,7 @@ class PatchAgentRequest(TypedDict, total=False):
     extra_headers: list[str] | None
     access_group_ids: ReadOnly[Sequence[str] | None]
     kill_switch: ReadOnly[AgentKillSwitchConfig | None]
-    version: ReadOnly[int]
+    version: ReadOnly[int | None]
 
 
 AGENT_CALLER_USER_ID_HEADER: Final = "x-litellm-user-id"

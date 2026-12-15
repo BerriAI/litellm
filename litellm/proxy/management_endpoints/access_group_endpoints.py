@@ -7,7 +7,7 @@ from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Final, Protocol
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -24,6 +24,7 @@ from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 from litellm.proxy.agent_endpoints.agent_versions import (
     SNAPSHOT_INCLUDE,
     ResourceVersionTable,
+    from_newer_release,
     record_snapshots,
     write_snapshots,
 )
@@ -174,18 +175,6 @@ class _AgentAccessGroupsWhere(TypedDict):
 
 class _AgentIdWhere(TypedDict):
     agent_id: ReadOnly[str]
-
-
-class _AgentAccessGroupsData(TypedDict):
-    access_group_ids: ReadOnly[Sequence[str]]
-
-
-class _IncrementBy(TypedDict):
-    increment: ReadOnly[int]
-
-
-class _AgentDetachData(_AgentAccessGroupsData):
-    version: ReadOnly[_IncrementBy]
 
 
 class _AccessGroupTx(AccessGroupSyncTx, Protocol):
@@ -545,10 +534,10 @@ async def _detach_access_group_from_agents(
     written: Final = [
         await tx.litellm_agentstable.update(
             where=_AgentIdWhere(agent_id=agent.agent_id),
-            data=_AgentDetachData(
-                access_group_ids=_without_access_group(agent.access_group_ids, access_group_id),
-                version=_IncrementBy(increment=1),
-            ),
+            data={
+                "access_group_ids": _without_access_group(agent.access_group_ids, access_group_id),
+                "version": {"increment": 1},
+            },
             include=dict(SNAPSHOT_INCLUDE),
         )
         for agent in agents_with_group
@@ -556,14 +545,32 @@ async def _detach_access_group_from_agents(
     detached: Final = tuple((read, row) for read, row in zip(agents_with_group, written) if row is not None)
     await record_snapshots(
         tx.litellm_resourceversion,
-        tuple(chain.from_iterable(write_snapshots(read, row, detached_by) for read, row in detached)),
+        tuple(chain.from_iterable(_detach_snapshots(read, row, detached_by) for read, row in detached)),
     )
     return tuple(row for _, row in detached)
 
 
+def _detach_snapshots(read: _AgentRecord, row: _AgentRecord, detached_by: str) -> tuple[Mapping[str, object], ...]:
+    try:
+        return write_snapshots(read, row, detached_by)
+    except ValidationError as e:
+        if not from_newer_release(e):
+            raise
+        verbose_proxy_logger.warning(
+            "agent %s version %s has no snapshot: a newer release wrote it", row.agent_id, row.version
+        )
+        return ()
+
+
 def _detach_access_group_from_agent_registry(written: Sequence[_AgentRecord]) -> None:
+    """Best-effort after commit: an unregistered agent stays out, an unreadable one waits for the reload."""
     for row in written:
-        global_agent_registry.register_if_newer(AgentResponse.model_validate(row.model_dump()))
+        if global_agent_registry.get_agent_by_id(row.agent_id) is None:
+            continue
+        try:
+            global_agent_registry.register_if_newer(AgentResponse.model_validate(row.model_dump()))
+        except ValidationError:
+            verbose_proxy_logger.warning("agent %s version %s is unreadable here", row.agent_id, row.version)
 
 
 # ---------------------------------------------------------------------------

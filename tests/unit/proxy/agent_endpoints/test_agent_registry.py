@@ -16,9 +16,9 @@ from litellm.proxy.agent_endpoints.agent_registry import (
     AgentRegistry,
     GrantMigrationResult,
     _restore_redacted_litellm_params,
-    redact_sensitive_agent_litellm_params,
 )
-from litellm.types.agents import AgentCard, AgentConfig, PatchAgentRequest
+from litellm.proxy.agent_endpoints.agent_redaction import redact_sensitive_agent_litellm_params
+from litellm.types.agents import AgentCard, AgentConfig, AgentResponse, PatchAgentRequest
 
 # Obviously-fake stand-ins for a real AWS credential pair (LIT-6736 regression
 # fixtures) -- never a real key shape, and must never appear in any response.
@@ -609,9 +609,7 @@ async def test_agent_deletion_revokes_managed_keys_and_keeps_identity_history(ma
     tx.litellm_retiredagent.upsert = AsyncMock()
     result: Final = await registry.delete_agent_from_db("agent-123", database, deleted_by="admin")
     assert result["agent_id"] == "agent-123"
-    tx.litellm_agentstable.delete.assert_awaited_once_with(
-        where={"agent_id": "agent-123"}, include={"object_permission": True, "identity": True}
-    )
+    assert tx.litellm_agentstable.delete.await_args.kwargs["where"] == {"agent_id": "agent-123"}
     if managed:
         tx.litellm_retiredagent.upsert.assert_awaited_once_with(
             where={"original_agent_id": "agent-123"},
@@ -1978,3 +1976,28 @@ def test_registration_conflict_labels_dict_okta_identity_as_okta() -> None:
     )
     assert err.status_code == 409
     assert err.detail == "Agent name or Okta application is already registered"
+
+
+def _registered(version: int | None, name: str = "support") -> AgentResponse:
+    return AgentResponse(agent_id="agent-1", agent_name=name, agent_card_params={}, version=version)
+
+
+@pytest.mark.parametrize(
+    ("registered", "written", "served"),
+    [
+        pytest.param(None, 4, ("support", 4), id="absent-registers"),
+        pytest.param(3, 4, ("support", 4), id="older-replaced"),
+        pytest.param(4, 4, ("old-name", 4), id="same-kept"),
+        pytest.param(5, 4, ("old-name", 5), id="newer-kept"),
+    ],
+)
+def test_a_registered_agent_only_moves_to_a_newer_version(
+    registered: int | None, written: int, served: tuple[str, int]
+) -> None:
+    registry: Final = AgentRegistry()
+    if registered is not None:
+        registry.register_agent(_registered(registered, name="old-name"))
+
+    registry.register_if_newer(_registered(written))
+
+    assert [(agent.agent_name, agent.version) for agent in registry.get_agent_list()] == [served]

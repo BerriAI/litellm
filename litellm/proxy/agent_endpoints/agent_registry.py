@@ -14,17 +14,25 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
+from litellm.proxy.agent_endpoints.agent_redaction import (
+    AGENT_PARAMS_ADAPTER,
+    AGENT_PARAMS_MASKER,
+    AGENT_PARAMS_SEQUENCE_ADAPTER,
+    EMPTY_LITELLM_PARAMS,
+    parse_agent_litellm_params,
+)
 from litellm.proxy.agent_endpoints.agent_versions import (
     SNAPSHOT_INCLUDE,
+    STALE_DETAIL,
     WRITE_BUDGET,
+    AgentVersionConflict,
     ResourceVersionTable,
-    check_version,
-    delete_snapshots,
+    VersionedAgentRow,
     deployed_snapshot,
-    publish_agent_change,
+    from_newer_release,
     record_snapshots,
     retry_once_on_conflict,
+    tombstone,
     write_snapshots,
 )
 from litellm.proxy.agent_endpoints.identity_store import evict_cached_bindings
@@ -35,6 +43,7 @@ from litellm.proxy.agent_endpoints.managed_identity import (
     raise_identity_failure,
 )
 from litellm.proxy.agent_endpoints.okta_identity import okta_issuers
+from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.management_helpers.object_permission_utils import (
     prepare_object_permission_upsert,
 )
@@ -172,23 +181,33 @@ class _VersionedTx(Protocol):
 
 
 async def _write_versioned(
-    prisma_client: PrismaClient,
-    agent_id: str,
-    read: AgentRecord,
-    data: Mapping[str, object],
-    expected: int,
-    written_by: str,
+    prisma_client: PrismaClient, agent_id: str, read: AgentRecord, data: Mapping[str, object], written_by: str
 ) -> AgentRecord:
     async with prisma_client.tx(timeout=WRITE_BUDGET, max_wait=WRITE_BUDGET) as prisma_tx:
-        tx: Final[_VersionedTx] = prisma_tx  # pyright: ignore[reportAssignmentType]  # prisma rows type model_dump() as dict[str, Any]
+        tx: Final[_VersionedTx] = prisma_tx  # pyright: ignore[reportAssignmentType]  # prisma's generated tables don't match the row and history protocols
         written: Final = await tx.litellm_agentstable.update(
-            where={"agent_id": agent_id}, data={**data, "version": {"increment": 1}}, include=dict(SNAPSHOT_INCLUDE)
+            where={"agent_id": agent_id},
+            data={**data, "version": {"increment": 1}},
+            include=dict(SNAPSHOT_INCLUDE),
         )
         if written is None:
             raise ValueError(f"Agent not found, passed agent_id={agent_id}")
         await record_snapshots(tx.litellm_resourceversion, write_snapshots(read, written, written_by))
-        check_version(agent_id, expected, written, written_by)
+        if written.version != read.version + 1:
+            raise AgentVersionConflict(f"agent {agent_id} read at {read.version}, written at {written.version}")
     return written
+
+
+def _pre_delete_snapshot(deleted: VersionedAgentRow, deleted_by: str) -> tuple[Mapping[str, object], ...]:
+    if deleted.version != 0:
+        return ()
+    try:
+        return (deployed_snapshot(deleted, deleted_by),)
+    except ValidationError as e:
+        if not from_newer_release(e):
+            raise
+        verbose_proxy_logger.warning("agent %s has no version-0 snapshot: a newer release wrote it", deleted.agent_id)
+        return ()
 
 
 def object_permission_table(
@@ -209,14 +228,12 @@ async def _permission_write(
     incoming: Mapping[str, object],
     existing_id: str | None,
     client: PrismaClient,
-    *,
-    use_writer: bool = False,
 ) -> AgentPermissionWrite | None:
     raw: Final = incoming.get("object_permission")
     if raw is None:
         return None
-    permission: Final = _AGENT_PARAMS_ADAPTER.validate_python(raw)
-    prepared: Final = await prepare_object_permission_upsert(permission, existing_id, client, use_writer=use_writer)
+    permission: Final = AGENT_PARAMS_ADAPTER.validate_python(raw)
+    prepared: Final = await prepare_object_permission_upsert(permission, existing_id, client, use_writer=True)
     if existing_id is None:
         created: Final[AgentPermissionWrite] = {"create": prepared.record}
         return created
@@ -326,84 +343,6 @@ def _dump_agent_params(raw: Mapping[str, object]) -> dict[str, object]:
     return dict(raw) if raw else {}
 
 
-_AGENT_PARAMS_MASKER: Final = SensitiveDataMasker()
-_REDACT_AGENT_PARAMS_MAX_DEPTH: Final = 10
-_AGENT_PARAMS_ADAPTER: Final[TypeAdapter[dict[str, object]]] = TypeAdapter(dict[str, object])
-_AGENT_PARAMS_SEQUENCE_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
-_EMPTY_LITELLM_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
-
-
-def redact_sensitive_agent_litellm_params(litellm_params: object, _depth: int = 0) -> object:
-    """
-    Replace credential-bearing values in an agent's litellm_params with
-    ``REDACTED_BY_LITELM_STRING`` while preserving non-secret keys (``model``,
-    ``is_public``, rate-limit config). Used so list/get/create/update
-    responses never echo a stored provider credential back to the caller.
-
-    Handles a plain dict, a JSON-serialized string (some callers hold the
-    in-memory registry's params that way), and ``None`` at the top level;
-    anything else is passed through. Recursion depth is bounded to match the
-    convention documented in ``tests/code_coverage_tests/recursive_detector.py``.
-    """
-    if litellm_params is None:
-        return None
-    if isinstance(litellm_params, str):
-        if _depth >= _REDACT_AGENT_PARAMS_MAX_DEPTH:
-            return REDACTED_BY_LITELM_STRING
-        try:
-            parsed_params: Final = _AGENT_PARAMS_ADAPTER.validate_json(litellm_params)
-        except ValidationError:
-            return REDACTED_BY_LITELM_STRING
-        return json.dumps(_redact_agent_params_tree(parsed_params, _depth + 1))
-    return _redact_agent_params_tree(litellm_params, _depth)
-
-
-def _redact_agent_params_tree(value: object, _depth: int) -> object:
-    """Structural recursion over an already-parsed litellm_params value: a
-    dict redacts sensitive keys and recurses into the rest, a list redacts
-    each element (so a secret nested inside a list of provider configs is
-    still caught), and anything else -- including a plain string leaf, which
-    must never be re-interpreted as a JSON blob -- passes through unchanged.
-    """
-    if _depth >= _REDACT_AGENT_PARAMS_MAX_DEPTH:
-        return REDACTED_BY_LITELM_STRING
-    if isinstance(value, list):
-        typed_items: Final = _AGENT_PARAMS_SEQUENCE_ADAPTER.validate_python(value)
-        return tuple(_redact_agent_params_tree(item, _depth + 1) for item in typed_items)
-    if not isinstance(value, dict):
-        return value
-    typed_params: Final = _AGENT_PARAMS_ADAPTER.validate_python(value)
-    return {
-        key: (
-            REDACTED_BY_LITELM_STRING
-            if _AGENT_PARAMS_MASKER.is_sensitive_key(key)
-            else _redact_agent_params_tree(nested_value, _depth + 1)
-        )
-        for key, nested_value in typed_params.items()
-    }
-
-
-def parse_agent_litellm_params(value: object) -> Mapping[str, object]:
-    """Normalize a stored litellm_params column to a read-only mapping.
-
-    The prisma Json column comes back as either an already-parsed dict or a
-    JSON string depending on the read path, so handle both rather than
-    assuming one. Only ever read from (merge-source lookups), never mutated
-    or re-serialized directly, so a read-only view is enough here.
-    """
-    if isinstance(value, str):
-        try:
-            return _AGENT_PARAMS_ADAPTER.validate_json(value)
-        except ValidationError:
-            return _EMPTY_LITELLM_PARAMS
-    if isinstance(value, Mapping):
-        try:
-            return _AGENT_PARAMS_ADAPTER.validate_python(value)
-        except ValidationError:
-            return _EMPTY_LITELLM_PARAMS
-    return _EMPTY_LITELLM_PARAMS
-
-
 _KILL_SWITCH_ADAPTER: Final[TypeAdapter[AgentKillSwitchConfig | None]] = TypeAdapter(AgentKillSwitchConfig | None)
 
 
@@ -460,17 +399,17 @@ def _restore_redacted_nested_value(incoming_value: object, existing_value: objec
     if _depth >= _RESTORE_AGENT_PARAMS_MAX_DEPTH:
         return incoming_value
     if isinstance(incoming_value, Mapping):
-        typed_incoming_map: Final = _AGENT_PARAMS_ADAPTER.validate_python(incoming_value)
+        typed_incoming_map: Final = AGENT_PARAMS_ADAPTER.validate_python(incoming_value)
         existing_map: Final = (
-            _AGENT_PARAMS_ADAPTER.validate_python(existing_value)
+            AGENT_PARAMS_ADAPTER.validate_python(existing_value)
             if isinstance(existing_value, Mapping)
-            else _EMPTY_LITELLM_PARAMS
+            else EMPTY_LITELLM_PARAMS
         )
         return _restore_redacted_litellm_params(typed_incoming_map, existing_map, _depth + 1)
     if isinstance(incoming_value, (list, tuple)):
-        typed_incoming_seq: Final = _AGENT_PARAMS_SEQUENCE_ADAPTER.validate_python(incoming_value)
+        typed_incoming_seq: Final = AGENT_PARAMS_SEQUENCE_ADAPTER.validate_python(incoming_value)
         existing_seq: Final = (
-            _AGENT_PARAMS_SEQUENCE_ADAPTER.validate_python(existing_value)
+            AGENT_PARAMS_SEQUENCE_ADAPTER.validate_python(existing_value)
             if isinstance(existing_value, (list, tuple))
             else ()
         )
@@ -495,10 +434,10 @@ def _resolved_agent_param_value(
     ``_MISSING_AGENT_PARAM`` when it should be dropped entirely."""
     if key in incoming:
         value: Final = incoming[key]
-        if _AGENT_PARAMS_MASKER.is_sensitive_key(key):
+        if AGENT_PARAMS_MASKER.is_sensitive_key(key):
             return existing.get(key, _MISSING_AGENT_PARAM) if value == REDACTED_BY_LITELM_STRING else value
         return _restore_redacted_nested_value(value, existing.get(key), _depth)
-    if _AGENT_PARAMS_MASKER.is_sensitive_key(key):
+    if AGENT_PARAMS_MASKER.is_sensitive_key(key):
         return existing.get(key, _MISSING_AGENT_PARAM)
     return _MISSING_AGENT_PARAM
 
@@ -513,6 +452,59 @@ def _patched_kill_switch(agent: PatchAgentRequest, existing: object) -> Mapping[
     if "kill_switch" not in agent:
         return MappingProxyType({})
     return MappingProxyType({"kill_switch": serialize_agent_kill_switch(agent.get("kill_switch"), existing)})
+
+
+_RATE_LIMIT_FIELDS: Final = ("tpm_limit", "rpm_limit", "session_tpm_limit", "session_rpm_limit")
+
+
+def _patch_fields(agent: PatchAgentRequest, read: AgentRecord) -> Mapping[str, object]:
+    existing_agent: Final[Mapping[str, object]] = dict(read)
+    augment_agent: Final = {**existing_agent, **agent}
+    update_data: Final[dict[str, object]] = {
+        **_patched_access_group_ids(agent),
+        **_patched_kill_switch(agent, existing_agent.get("kill_switch")),
+    }
+    if augment_agent.get("agent_name"):
+        update_data["agent_name"] = augment_agent.get("agent_name")
+    if "litellm_params" in agent:
+        existing_litellm_params: Final = parse_agent_litellm_params(existing_agent.get("litellm_params"))
+        update_data["litellm_params"] = safe_dumps(
+            _restore_redacted_litellm_params(
+                _dump_agent_params(agent.get("litellm_params") or EMPTY_LITELLM_PARAMS),
+                existing_litellm_params,
+            )
+        )
+    if augment_agent.get("agent_card_params"):
+        update_data["agent_card_params"] = safe_dumps(augment_agent.get("agent_card_params"))
+
+    for rate_field in _RATE_LIMIT_FIELDS:
+        if rate_field in agent:
+            update_data[rate_field] = agent.get(rate_field)
+    if "static_headers" in agent:
+        headers_value: Final = agent.get("static_headers")
+        update_data["static_headers"] = safe_dumps(dict(headers_value) if headers_value is not None else {})
+    if "extra_headers" in agent:
+        extra_headers_value: Final = agent.get("extra_headers")
+        update_data["extra_headers"] = extra_headers_value if extra_headers_value is not None else []
+    return update_data
+
+
+def _put_fields(agent: UpdateAgentRequest, read: AgentRecord) -> Mapping[str, object]:
+    """A PUT replaces litellm_params, so each secret the caller echoed redacted, or omitted, is restored from the read."""
+    static_headers: Final = agent.get("static_headers")
+    litellm_params: Final = _restore_redacted_litellm_params(
+        _dump_agent_params(agent.get("litellm_params", {})), parse_agent_litellm_params(read.litellm_params)
+    )
+    return {
+        "agent_name": agent.get("agent_name"),
+        "litellm_params": safe_dumps(litellm_params),
+        "agent_card_params": safe_dumps(_dump_agent_params(agent.get("agent_card_params", {}))),
+        "static_headers": safe_dumps(dict(static_headers) if static_headers is not None else {}),
+        "extra_headers": agent.get("extra_headers") or [],
+        "kill_switch": serialize_agent_kill_switch(agent.get("kill_switch"), read.kill_switch),
+        "access_group_ids": tuple(dict.fromkeys(agent.get("access_group_ids") or ())),
+        **{field: value for field in _RATE_LIMIT_FIELDS if (value := agent.get(field)) is not None},
+    }
 
 
 def _restore_redacted_litellm_params(
@@ -584,19 +576,13 @@ class AgentRegistry:
         return True
 
     def register_if_newer(self, agent: AgentResponse) -> None:
-        """Replace a registered agent with a newer stored version. An agent no longer registered stays out."""
+        """Concurrent writes re-register out of order, so a registered copy only ever moves to a newer version."""
         registered: Final = self.get_agent_by_id(agent.agent_id)
-        if registered is None or (registered.version or 0) >= (agent.version or 0):
+        if registered is not None and (registered.version or 0) >= (agent.version or 0):
             return
-        self.deregister_agent(agent_name=registered.agent_name)
+        if registered is not None:
+            self.deregister_agent(agent_name=registered.agent_name)
         self.register_agent(agent_config=agent)
-
-    async def _register_stored(self, agent_id: str, prisma_client: PrismaClient) -> None:
-        stored: Final = await agents_table(prisma_client, use_writer=True).find_unique(
-            where={"agent_id": agent_id}, include=dict(SNAPSHOT_INCLUDE)
-        )
-        if stored is not None:
-            self.register_if_newer(AgentResponse.model_validate(stored.model_dump()))
 
     def get_agent_list(self, agent_names: Sequence[str] | None = None) -> tuple[AgentResponse, ...]:
         if agent_names is not None:
@@ -766,7 +752,7 @@ class AgentRegistry:
             # persisted as the literal placeholder string.
             litellm_params_obj: Final = agent.get("litellm_params", {})
             litellm_params_dict: Final = _restore_redacted_litellm_params(
-                _dump_agent_params(litellm_params_obj), _EMPTY_LITELLM_PARAMS
+                _dump_agent_params(litellm_params_obj), EMPTY_LITELLM_PARAMS
             )
             litellm_params: Final[str] = safe_dumps(litellm_params_dict)
 
@@ -818,11 +804,11 @@ class AgentRegistry:
 
             managed: Final = await _managed_fields(agent, None, created_by, prisma_client)
             async with prisma_client.tx(timeout=WRITE_BUDGET, max_wait=WRITE_BUDGET) as prisma_tx:
-                tx: Final[_VersionedTx] = prisma_tx  # pyright: ignore[reportAssignmentType]  # prisma rows type model_dump() as dict[str, Any]
+                tx: Final[_VersionedTx] = prisma_tx  # pyright: ignore[reportAssignmentType]  # prisma's generated tables don't match the row and history protocols
                 created_agent: Final = await tx.litellm_agentstable.create(
                     data={**create_data, **managed}, include=dict(SNAPSHOT_INCLUDE)
                 )
-                await record_snapshots(tx.litellm_resourceversion, deployed_snapshot(created_agent, created_by))
+                await record_snapshots(tx.litellm_resourceversion, (deployed_snapshot(created_agent, created_by),))
 
         except HTTPException:
             raise
@@ -831,7 +817,7 @@ class AgentRegistry:
                 raise _registration_conflict(agent) from e
             raise
         else:
-            await publish_agent_change()
+            await publish_config_change_for_object_type("litellm_agentstable")
             written: Final = AgentResponse.model_validate(created_agent.model_dump())
             await _evict_cached_bindings(written.identity)
             return written
@@ -862,13 +848,14 @@ class AgentRegistry:
                 await tx.litellm_retiredagent.upsert(where=history_where, data=history_data)
                 keys_where: Final[LiteLLM_VerificationTokenWhereInput] = {"agent_id": agent_id}
                 await tx.litellm_verificationtoken.delete_many(where=keys_where)
-            deleted_agent: Final = await tx.litellm_agentstable.delete(
-                where=where, include={"object_permission": True, "identity": True}
-            )
+            deleted_agent: Final = await tx.litellm_agentstable.delete(where=where, include=dict(SNAPSHOT_INCLUDE))
             if deleted_agent is None:
                 raise ValueError(f"Agent not found, passed agent_id={agent_id}")
-            history: Final[ResourceVersionTable] = tx.litellm_resourceversion  # pyright: ignore[reportAssignmentType]  # prisma's create_many takes its generated input type
-            await record_snapshots(history, delete_snapshots(deleted_agent, deleted_by))
+            versioned: Final[_VersionedTx] = tx  # pyright: ignore[reportAssignmentType]  # prisma's generated tables don't match the row and history protocols
+            await record_snapshots(
+                versioned.litellm_resourceversion,
+                (*_pre_delete_snapshot(deleted_agent, deleted_by), tombstone(deleted_agent, deleted_by)),
+            )
         await _evict_cached_bindings(existing.identity)
         return deleted_agent.model_dump()
 
@@ -893,89 +880,9 @@ class AgentRegistry:
         Returns:
             The patched agent
         """
-        previous, written = await retry_once_on_conflict(
-            lambda: self._patch_once(agent_id, agent, prisma_client, updated_by),
-            agent.get("version"),
-            lambda: self._register_stored(agent_id, prisma_client),
+        return await self._write(
+            agent_id, agent, agent.get("version"), prisma_client, updated_by, lambda read: _patch_fields(agent, read)
         )
-        await publish_agent_change()
-        await _evict_cached_bindings(previous.identity, written.identity)
-        return written
-
-    async def _patch_once(
-        self,
-        agent_id: str,
-        agent: PatchAgentRequest,
-        prisma_client: PrismaClient,
-        updated_by: str,
-    ) -> tuple[AgentResponse, AgentResponse]:
-        existing_record: Final = await agents_table(prisma_client, use_writer=True).find_unique(
-            where={"agent_id": agent_id}, include=dict(SNAPSHOT_INCLUDE)
-        )
-        if existing_record is None:
-            raise Exception(f"Agent with ID {agent_id} not found")
-        try:
-            existing_agent: Final[Mapping[str, object]] = dict(existing_record)
-
-            augment_agent: Final = {**existing_agent, **agent}
-            update_data: Final[dict[str, object]] = {
-                **_patched_access_group_ids(agent),
-                **_patched_kill_switch(agent, existing_agent.get("kill_switch")),
-            }
-            if augment_agent.get("agent_name"):
-                update_data["agent_name"] = augment_agent.get("agent_name")
-            if "litellm_params" in agent:
-                existing_litellm_params: Final = parse_agent_litellm_params(existing_agent.get("litellm_params"))
-                update_data["litellm_params"] = safe_dumps(
-                    _restore_redacted_litellm_params(
-                        _dump_agent_params(agent.get("litellm_params") or _EMPTY_LITELLM_PARAMS),
-                        existing_litellm_params,
-                    )
-                )
-            if augment_agent.get("agent_card_params"):
-                update_data["agent_card_params"] = safe_dumps(augment_agent.get("agent_card_params"))
-
-            for rate_field in (
-                "tpm_limit",
-                "rpm_limit",
-                "session_tpm_limit",
-                "session_rpm_limit",
-            ):
-                if rate_field in agent:
-                    update_data[rate_field] = agent.get(rate_field)
-            if "static_headers" in agent:
-                headers_value: Final = agent.get("static_headers")
-                update_data["static_headers"] = safe_dumps(dict(headers_value) if headers_value is not None else {})
-            if "extra_headers" in agent:
-                extra_headers_value: Final = agent.get("extra_headers")
-                update_data["extra_headers"] = extra_headers_value if extra_headers_value is not None else []
-            permission_write: Final = await _permission_write(
-                agent, existing_record.object_permission_id, prisma_client, use_writer=True
-            )
-            if permission_write is not None:
-                update_data["object_permission"] = permission_write
-            # Patch agent in DB
-            previous: Final = AgentResponse.model_validate(existing_record.model_dump())
-            patched_agent: Final = await _write_versioned(
-                prisma_client,
-                agent_id,
-                existing_record,
-                {
-                    **update_data,
-                    **await _managed_fields(agent, previous, updated_by, prisma_client),
-                    "updated_by": updated_by,
-                    "updated_at": datetime.now(timezone.utc),
-                },
-                agent.get("version", existing_record.version),
-                updated_by,
-            )
-        except HTTPException:
-            raise
-        except Exception as e:
-            if is_unique_violation(e):
-                raise _registration_conflict(agent, getattr(existing_record, "identity", None)) from e
-            raise
-        return previous, AgentResponse.model_validate(patched_agent.model_dump())
 
     async def update_agent_in_db(
         self,
@@ -994,109 +901,73 @@ class AgentRegistry:
                 prisma_client=prisma_client,
                 updated_by=updated_by,
             )
-        previous, written = await retry_once_on_conflict(
-            lambda: self._update_once(agent_id, agent, prisma_client, updated_by),
-            agent.get("version"),
-            lambda: self._register_stored(agent_id, prisma_client),
+        return await self._write(
+            agent_id, agent, agent.get("version"), prisma_client, updated_by, lambda read: _put_fields(agent, read)
         )
-        await publish_agent_change()
+
+    async def _write(
+        self,
+        agent_id: str,
+        agent: Mapping[str, object],
+        client_version: int | None,
+        prisma_client: PrismaClient,
+        updated_by: str,
+        fields: Callable[[AgentRecord], Mapping[str, object]],
+    ) -> AgentResponse:
+        previous, written = await retry_once_on_conflict(
+            lambda: self._write_once(agent_id, agent, client_version, prisma_client, updated_by, fields), client_version
+        )
+        await publish_config_change_for_object_type("litellm_agentstable")
         await _evict_cached_bindings(previous.identity, written.identity)
         return written
 
-    async def _update_once(
+    async def _write_once(
         self,
         agent_id: str,
-        agent: UpdateAgentRequest,
+        agent: Mapping[str, object],
+        client_version: int | None,
         prisma_client: PrismaClient,
         updated_by: str,
+        fields: Callable[[AgentRecord], Mapping[str, object]],
     ) -> tuple[AgentResponse, AgentResponse]:
-        # A PUT fully replaces litellm_params from the request body, so the
-        # existing row is read up front to restore any sensitive key the
-        # caller echoed back redacted (or omitted) rather than persisting
-        # the marker -- or nothing -- over the real stored credential.
-        existing_row: Final = await agents_table(prisma_client, use_writer=True).find_unique(
+        read: Final = await agents_table(prisma_client, use_writer=True).find_unique(
             where={"agent_id": agent_id}, include=dict(SNAPSHOT_INCLUDE)
         )
-        if existing_row is None:
+        if read is None:
             raise ValueError(f"Agent not found, passed agent_id={agent_id}")
+        if client_version is not None and client_version != read.version:
+            self._register_stored(read)
+            raise HTTPException(status_code=409, detail=STALE_DETAIL)
         try:
-            agent_name: Final = agent.get("agent_name")
-            existing_litellm_params: Final = parse_agent_litellm_params(existing_row.litellm_params)
-
-            # Serialize litellm_params
-            litellm_params_obj: Final = agent.get("litellm_params", {})
-            litellm_params_dict: Final = _restore_redacted_litellm_params(
-                _dump_agent_params(litellm_params_obj), existing_litellm_params
-            )
-            litellm_params: Final[str] = safe_dumps(litellm_params_dict)
-
-            # Serialize agent_card_params
-            agent_card_params_obj: Final = agent.get("agent_card_params", {})
-            agent_card_params_dict: Final[dict[str, object]] = _dump_agent_params(agent_card_params_obj)
-            agent_card_params: Final[str] = safe_dumps(agent_card_params_dict)
-
-            # Serialize static_headers for update
-            static_headers_obj_u: Final = agent.get("static_headers")
-            static_headers_val_u: Final[str] = (
-                safe_dumps(dict(static_headers_obj_u)) if static_headers_obj_u is not None else safe_dumps({})
-            )
-            extra_headers_val_u: Final = agent.get("extra_headers") or []
-            access_group_ids_val_u: Final = tuple(dict.fromkeys(agent.get("access_group_ids") or ()))
-            kill_switch_val_u: Final = serialize_agent_kill_switch(agent.get("kill_switch"), existing_row.kill_switch)
-
-            update_data: Final[dict[str, object]] = {
-                "agent_name": agent_name,
-                "litellm_params": litellm_params,
-                "agent_card_params": agent_card_params,
-                "static_headers": static_headers_val_u,
-                "extra_headers": extra_headers_val_u,
-                "kill_switch": kill_switch_val_u,
-                "access_group_ids": access_group_ids_val_u,
-                "updated_by": updated_by,
-                "updated_at": datetime.now(timezone.utc),
-            }
-
-            for rate_field in (
-                "tpm_limit",
-                "rpm_limit",
-                "session_tpm_limit",
-                "session_rpm_limit",
-            ):
-                _val = agent.get(rate_field)
-                if _val is not None:
-                    update_data[rate_field] = _val
-
-            permission_write: Final = await _permission_write(
-                agent, existing_row.object_permission_id, prisma_client, use_writer=True
-            )
-            if permission_write is not None:
-                update_data["object_permission"] = permission_write
-
-            previous: Final = AgentResponse.model_validate(existing_row.model_dump())
-            # Update agent in DB
-            updated_agent: Final = await _write_versioned(
+            previous: Final = AgentResponse.model_validate(read.model_dump())
+            permission_write: Final = await _permission_write(agent, read.object_permission_id, prisma_client)
+            written: Final = await _write_versioned(
                 prisma_client,
                 agent_id,
-                existing_row,
+                read,
                 {
-                    **update_data,
-                    **await _managed_fields(
-                        agent,
-                        previous,
-                        updated_by,
-                        prisma_client,
-                    ),
+                    **fields(read),
+                    **({"object_permission": permission_write} if permission_write is not None else {}),
+                    **await _managed_fields(agent, previous, updated_by, prisma_client),
+                    "updated_by": updated_by,
+                    "updated_at": datetime.now(timezone.utc),
                 },
-                agent.get("version", existing_row.version),
                 updated_by,
             )
         except HTTPException:
             raise
         except Exception as e:
             if is_unique_violation(e):
-                raise _registration_conflict(agent, getattr(existing_row, "identity", None)) from e
+                raise _registration_conflict(agent, getattr(read, "identity", None)) from e
             raise
-        return previous, AgentResponse.model_validate(updated_agent.model_dump())
+        return previous, AgentResponse.model_validate(written.model_dump())
+
+    def _register_stored(self, stored: AgentRecord) -> None:
+        """Best-effort: the reload a stale client is told to do then serves the stored version."""
+        try:
+            self.register_if_newer(AgentResponse.model_validate(stored.model_dump()))
+        except ValidationError:
+            verbose_proxy_logger.warning("agent %s version %s is unreadable here", stored.agent_id, stored.version)
 
     @staticmethod
     async def get_all_agents_from_db(

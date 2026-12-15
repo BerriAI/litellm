@@ -26,10 +26,10 @@ from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broad
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import PrismaClient
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories import table_repositories
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import DatabaseClient
 from litellm.repositories.table_repositories import MCPServerRepository
-from litellm.repositories.table_repositories import ObjectPermissionRepository as ObjectPermissionTable
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -111,7 +111,7 @@ async def prepare_object_permission_upsert(
     update cannot leave permission changes live.
     """
     object_permission_id: Final = existing_object_permission_id or str(uuid.uuid4())
-    existing_object_permission: Final = await ObjectPermissionTable(
+    existing_object_permission: Final = await table_repositories.ObjectPermissionRepository(
         prisma_client, use_writer=use_writer
     ).table.find_unique(
         where={"object_permission_id": object_permission_id},
