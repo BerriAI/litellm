@@ -727,6 +727,7 @@ class CustomStreamWrapper:
         )
         self.proxy_drops_choiceless_chunks: Final = getattr(logging_obj, "stream_usage_stripped", False) is True
         self.tool_call = False
+        self.tool_call_choice_indices: frozenset[int] = frozenset()
         # keep track of the returned chunks - used for calculating the input/output tokens for stream options
         self.chunks: list[ModelResponseStream] = []
         self._repeated_messages_count = 1
@@ -2280,6 +2281,7 @@ class CustomStreamWrapper:
                             model_response.choices[0].delta = Delta(**_json_delta)
                             if model_response.choices[0].delta.tool_calls:
                                 self.tool_call = True
+                                self.tool_call_choice_indices |= {_upstream_choice_index(upstream_chunk)}
                         except Exception as e:
                             verbose_logger.exception(
                                 "litellm.CustomStreamWrapper.chunk_creator(): Exception occured - %s", e
@@ -2311,6 +2313,7 @@ class CustomStreamWrapper:
                     completion_obj["tool_calls"] = None
 
                 self.tool_call = True
+                self.tool_call_choice_indices |= {_response_choice_index(response_obj)}
 
             chunk_usage: Final = (
                 None if response_obj.get("copilot_usage_normalized") is True else getattr(chunk, "usage", None)
@@ -2563,8 +2566,11 @@ class CustomStreamWrapper:
         _apply_choice_fields(choice, {field: received[field] for field in fields if field in received})
 
     def _finish_sibling_choice(self, choice: StreamingChoices, finish_reason: str) -> None:
-        choice.finish_reason = self._normalize_tool_call_finish_reason(  # rebind-ok: chunks are built in place here
-            map_finish_reason(finish_reason), choice.index
+        mapped: Final = map_finish_reason(finish_reason)
+        choice.finish_reason = (  # rebind-ok: chunks are built in place here
+            self._normalize_tool_call_finish_reason(mapped, choice.index)
+            if choice.index in self.tool_call_choice_indices
+            else mapped
         )
         self._apply_finish_choice_fields(choice)
 

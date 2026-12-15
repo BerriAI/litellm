@@ -5903,7 +5903,16 @@ async def test_cached_response_without_choices_streams_a_single_stop_chunk(
     assert all(choice.delta.content in (None, "") for chunk in chunks for choice in chunk.choices)
 
 
-def test_openai_stream_with_two_tool_calling_choices_finishes_both_as_tool_calls(logging_obj: Logging) -> None:
+@pytest.mark.parametrize(
+    ("tool_calling_choices", "expected"),
+    [
+        pytest.param((0, 1), [(0, "tool_calls"), (1, "tool_calls")], id="both-call-tools"),
+        pytest.param((0,), [(0, "tool_calls"), (1, "stop")], id="only-choice-0-calls-tools"),
+    ],
+)
+def test_openai_stream_reports_tool_calls_only_for_a_later_choice_that_called_tools(
+    logging_obj: Logging, tool_calling_choices: tuple[int, ...], expected: list[tuple[int, str]]
+) -> None:
     emitted: Final = _openai_chat_stream(
         logging_obj,
         (
@@ -5922,7 +5931,9 @@ def test_openai_stream_with_two_tool_calling_choices_finishes_both_as_tool_calls
                                         "function": {"name": "get_weather", "arguments": "{}"},
                                     }
                                 ],
-                            },
+                            }
+                            if index in tool_calling_choices
+                            else {"role": "assistant", "content": "Hi"},
                             "finish_reason": None,
                         }
                     ]
@@ -5937,7 +5948,7 @@ def test_openai_stream_with_two_tool_calling_choices_finishes_both_as_tool_calls
         (choice.index, choice.finish_reason)
         for choice in chain.from_iterable(chunk.choices for chunk in emitted)
         if choice.finish_reason
-    ) == [(0, "tool_calls"), (1, "tool_calls")], emitted
+    ) == expected, emitted
 
 
 @pytest.mark.parametrize("replay_order", [(0, 1), (1, 0)], ids=["zero-then-one", "one-then-zero"])
