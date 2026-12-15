@@ -6180,6 +6180,201 @@ def _complete_databricks_agent(ctx: CompletionDispatchContext) -> _CompletionDis
     )
 
 
+_CompletionRoute = Callable[[CompletionDispatchContext], _CompletionDispatchResult | AsyncIterator[ModelResponseStream]]
+_CompletionRouteStage = Callable[[str, str | None, bool], _CompletionRoute | None]
+
+
+def _complete_palm(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    raise ValueError(
+        "Palm was decommissioned on October 2024. Please use the `gemini/` route for Gemini Google AI Studio Models. Announcement: https://ai.google.dev/palm_docs/palm?hl=en"
+    )
+
+
+def _routes_to_openai_text_completion(model: str, custom_llm_provider: str | None, text_completion: bool) -> bool:
+    return (
+        custom_llm_provider == "text-completion-openai"
+        or "ft:babbage-002" in model
+        or "ft:davinci-002" in model
+        or (custom_llm_provider in litellm.openai_text_completion_compatible_providers and text_completion)
+    )
+
+
+def _routes_to_openai_chat(model: str, custom_llm_provider: str | None, text_completion: bool) -> bool:
+    return (
+        (model in litellm.open_ai_chat_completion_models and custom_llm_provider in (None, "openai"))
+        or custom_llm_provider in _OPENAI_CHAT_ROUTE_PROVIDERS
+        or custom_llm_provider in litellm.openai_compatible_providers
+        or (custom_llm_provider is not None and JSONProviderRegistry.exists(custom_llm_provider))
+        or "ft:gpt-3.5-turbo" in model
+    )
+
+
+def _routes_to_replicate(model: str, custom_llm_provider: str | None, text_completion: bool) -> bool:
+    return "replicate" in model or custom_llm_provider == "replicate" or model in litellm.replicate_models
+
+
+def _routes_to_petals(model: str, custom_llm_provider: str | None, text_completion: bool) -> bool:
+    return custom_llm_provider == "petals" or model in litellm.petals_models
+
+
+def _routes_to_snowflake(model: str, custom_llm_provider: str | None, text_completion: bool) -> bool:
+    return custom_llm_provider == "snowflake" or model in litellm.snowflake_models
+
+
+def _routes_to_ovhcloud(model: str, custom_llm_provider: str | None, text_completion: bool) -> bool:
+    return custom_llm_provider == "ovhcloud" or model in litellm.ovhcloud_models
+
+
+def _routes_to_custom_llm(model: str, custom_llm_provider: str | None, text_completion: bool) -> bool:
+    return custom_llm_provider in litellm._custom_providers
+
+
+def _exact_routes(routes: Mapping[str, _CompletionRoute]) -> _CompletionRouteStage:
+    return lambda model, custom_llm_provider, text_completion: routes.get(custom_llm_provider or "")
+
+
+def _route_when(matches: Callable[[str, str | None, bool], bool], route: _CompletionRoute) -> _CompletionRouteStage:
+    return lambda model, custom_llm_provider, text_completion: (
+        route if matches(model, custom_llm_provider, text_completion) else None
+    )
+
+
+_OPENAI_CHAT_ROUTE_PROVIDERS: Final = frozenset(
+    {
+        "custom_openai",
+        "deepinfra",
+        "perplexity",
+        "nvidia_nim",
+        "cerebras",
+        "baseten",
+        "sambanova",
+        "volcengine",
+        "anyscale",
+        "openai",
+        "nebius",
+        "wandb",
+        "clarifai",
+        "bigmodel",
+    }
+)
+
+_COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
+    _exact_routes(
+        {
+            "azure": _complete_azure,
+            "azure_text": _complete_azure_text,
+            "deepseek": _complete_deepseek,
+            "azure_ai": _complete_azure_ai,
+        }
+    ),
+    _route_when(_routes_to_openai_text_completion, _complete_text_completion_openai),
+    _exact_routes(
+        {
+            "fireworks_ai": _complete_fireworks_ai,
+            "together_ai": _complete_together_ai,
+            "heroku": _complete_heroku,
+            "ragflow": _complete_ragflow,
+            "scaledown": _complete_scaledown,
+            "xai": _complete_xai,
+            "groq": _complete_groq,
+            "opencode_go": _complete_opencode_go,
+            "bedrock_mantle": _complete_bedrock_mantle,
+            "a2a": _complete_a2a,
+            "gigachat": _complete_gigachat,
+            "sap": _complete_sap,
+            "aiohttp_openai": _complete_aiohttp_openai,
+            "cometapi": _complete_cometapi,
+            "minimax": _complete_minimax,
+            "hosted_vllm": _complete_hosted_vllm,
+            "edenai": _complete_edenai,
+            "fal_ai": _complete_fal_ai,
+        }
+    ),
+    _route_when(_routes_to_openai_chat, _complete_custom_openai),
+    _exact_routes(
+        {
+            "mistral": _complete_mistral,
+        }
+    ),
+    _route_when(_routes_to_replicate, _complete_replicate),
+    _exact_routes(
+        {
+            "anthropic_text": _complete_anthropic_text,
+            "anthropic": _complete_anthropic,
+            "nlp_cloud": _complete_nlp_cloud,
+            "aleph_alpha": _complete_aleph_alpha,
+            "cohere_chat": _complete_cohere_chat,
+            "cohere": _complete_cohere_chat,
+            "maritalk": _complete_maritalk,
+            "amazon_nova": _complete_amazon_nova,
+            "huggingface": _complete_huggingface,
+            "oci": _complete_oci,
+            "compactifai": _complete_compactifai,
+            "oobabooga": _complete_oobabooga,
+            "databricks": _complete_databricks,
+            "datarobot": _complete_datarobot,
+            "openrouter": _complete_openrouter,
+            "nadir": _complete_nadir,
+            "vercel_ai_gateway": _complete_vercel_ai_gateway,
+            "palm": _complete_palm,
+            "vertex_ai_beta": _complete_vertex_ai_beta,
+            "gemini": _complete_vertex_ai_beta,
+            "vertex_ai": _complete_vertex_ai,
+            "predibase": _complete_predibase,
+            "text-completion-codestral": _complete_text_completion_codestral,
+            "text-completion-inception": _complete_text_completion_inception,
+            "sagemaker_chat": _complete_sagemaker_chat,
+            "sagemaker_nova": _complete_sagemaker_chat,
+            "sagemaker": _complete_sagemaker,
+            "bedrock": _complete_bedrock,
+            "watsonx": _complete_watsonx,
+            "watsonx_text": _complete_watsonx_text,
+            "vllm": _complete_vllm,
+            "ollama": _complete_ollama,
+            "ollama_chat": _complete_ollama_chat,
+            "triton": _complete_triton,
+            "cloudflare": _complete_cloudflare,
+        }
+    ),
+    _route_when(_routes_to_petals, _complete_petals),
+    _route_when(_routes_to_snowflake, _complete_snowflake),
+    _exact_routes(
+        {
+            "gradient_ai": _complete_gradient_ai,
+            "gdc": _complete_gdc,
+            "bytez": _complete_bytez,
+            "lemonade": _complete_lemonade,
+        }
+    ),
+    _route_when(_routes_to_ovhcloud, _complete_ovhcloud),
+    _exact_routes(
+        {
+            "custom": _complete_custom,
+        }
+    ),
+    _route_when(_routes_to_custom_llm, _complete_custom_providers),
+    _exact_routes(
+        {
+            "langgraph": _complete_langgraph,
+            "microsoft_365_copilot": _complete_microsoft_365_copilot,
+            "langflow": _complete_langflow,
+            "databricks_agent": _complete_databricks_agent,
+        }
+    ),
+)
+
+
+def _completion_route(model: str, custom_llm_provider: str | None, text_completion: bool) -> _CompletionRoute | None:
+    return next(
+        (
+            route
+            for stage in _COMPLETION_ROUTE_STAGES
+            if (route := stage(model, custom_llm_provider, text_completion)) is not None
+        ),
+        None,
+    )
+
+
 @tracer.wrap()
 @client
 def completion(
@@ -7182,227 +7377,10 @@ def completion(
             top_p=top_p,
             unnarrowed_optional_params=chat_optional_params,
         )
-        if custom_llm_provider == "azure":
-            # azure configs
-            ## check dynamic params ##
-            response = _complete_azure(_dispatch_ctx)
-        elif custom_llm_provider == "azure_text":
-            # azure configs
-            response = _complete_azure_text(_dispatch_ctx)
-        elif custom_llm_provider == "deepseek":
-            ## COMPLETION CALL
-
-            response = _complete_deepseek(_dispatch_ctx)
-
-        elif custom_llm_provider == "azure_ai":
-            response = _complete_azure_ai(_dispatch_ctx)
-        elif (
-            custom_llm_provider == "text-completion-openai"
-            or "ft:babbage-002" in model
-            or "ft:davinci-002" in model  # support for finetuned completion models
-            or custom_llm_provider in litellm.openai_text_completion_compatible_providers
-            and kwargs.get("text_completion") is True
-        ):
-            response = _complete_text_completion_openai(_dispatch_ctx)
-        elif custom_llm_provider == "fireworks_ai":
-            ## COMPLETION CALL
-            response = _complete_fireworks_ai(_dispatch_ctx)
-        elif custom_llm_provider == "together_ai":
-            response = _complete_together_ai(_dispatch_ctx)
-        elif custom_llm_provider == "heroku":
-            response = _complete_heroku(_dispatch_ctx)
-
-        elif custom_llm_provider == "ragflow":
-            ## COMPLETION CALL - RAGFlow uses HTTP handler to support custom URL paths
-            response = _complete_ragflow(_dispatch_ctx)
-        elif custom_llm_provider == "scaledown":
-            response = _complete_scaledown(_dispatch_ctx)  # rebind-ok: shared provider return
-        elif custom_llm_provider == "xai":
-            ## COMPLETION CALL
-            response = _complete_xai(_dispatch_ctx)
-        elif custom_llm_provider == "groq":
-            response = _complete_groq(_dispatch_ctx)
-        elif custom_llm_provider == "opencode_go":
-            response = _complete_opencode_go(  # rebind-ok: common dispatcher finalizes the selected provider result
-                _dispatch_ctx
-            )
-        elif custom_llm_provider == "bedrock_mantle":
-            response = _complete_bedrock_mantle(_dispatch_ctx)
-        elif custom_llm_provider == "a2a":
-            # A2A (Agent-to-Agent) Protocol
-            # Resolve agent configuration from registry if model format is "a2a/<agent-name>"
-            response = _complete_a2a(_dispatch_ctx)
-        elif custom_llm_provider == "gigachat":
-            # GigaChat - Sber AI's LLM (Russia)
-            response = _complete_gigachat(_dispatch_ctx)
-
-        elif custom_llm_provider == "sap":
-            response = _complete_sap(_dispatch_ctx)
-        elif custom_llm_provider == "aiohttp_openai":
-            # NEW aiohttp provider for 10-100x higher RPS
-            response = _complete_aiohttp_openai(_dispatch_ctx)
-        elif custom_llm_provider == "cometapi":
-            response = _complete_cometapi(_dispatch_ctx)
-        elif custom_llm_provider == "minimax":
-            response = _complete_minimax(_dispatch_ctx)
-        elif custom_llm_provider == "hosted_vllm":
-            response = _complete_hosted_vllm(_dispatch_ctx)
-        elif custom_llm_provider == "edenai":
-            response = _complete_edenai(_dispatch_ctx)  # rebind-ok: dispatch chain binds response per branch
-        elif custom_llm_provider == "fal_ai":
-            response = _complete_fal_ai(_dispatch_ctx)  # rebind-ok: dispatch chain binds response per branch
-        elif (
-            # A known OpenAI model name only decides the route when nothing else
-            # resolved a provider. get_llm_provider() already maps these names to
-            # "openai", so a different value here was asked for explicitly (or came
-            # from a register_model entry), and the provider config built for it
-            # would be handed to the OpenAI handler.
-            (model in litellm.open_ai_chat_completion_models and custom_llm_provider in (None, "openai"))
-            or custom_llm_provider == "custom_openai"
-            or custom_llm_provider == "deepinfra"
-            or custom_llm_provider == "perplexity"
-            or custom_llm_provider == "nvidia_nim"
-            or custom_llm_provider == "cerebras"
-            or custom_llm_provider == "baseten"
-            or custom_llm_provider == "sambanova"
-            or custom_llm_provider == "volcengine"
-            or custom_llm_provider == "anyscale"
-            or custom_llm_provider == "openai"
-            or custom_llm_provider == "nebius"
-            or custom_llm_provider == "wandb"
-            or custom_llm_provider == "clarifai"
-            or custom_llm_provider == "bigmodel"
-            or custom_llm_provider in litellm.openai_compatible_providers
-            or JSONProviderRegistry.exists(custom_llm_provider)  # JSON-configured providers
-            or "ft:gpt-3.5-turbo" in model  # finetune gpt-3.5-turbo
-        ):  # allow user to make an openai call with a custom base
-            # note: if a user sets a custom base - we should ensure this works
-            # allow for the setting of dynamic and stateful api-bases
-            response = _complete_custom_openai(_dispatch_ctx)
-
-        elif custom_llm_provider == "mistral":
-            response = _complete_mistral(_dispatch_ctx)
-        elif "replicate" in model or custom_llm_provider == "replicate" or model in litellm.replicate_models:
-            # Setting the relevant API KEY for replicate, replicate defaults to using os.environ.get("REPLICATE_API_TOKEN")
-            response = _complete_replicate(_dispatch_ctx)
-        elif "clarifai" in model or custom_llm_provider == "clarifai" or model in litellm.clarifai_models:
-            pass  # Deprecated - handled in the openai compatible provider section above
-        elif custom_llm_provider == "anthropic_text":
-            response = _complete_anthropic_text(_dispatch_ctx)
-        elif custom_llm_provider == "anthropic":
-            response = _complete_anthropic(_dispatch_ctx)
-        elif custom_llm_provider == "nlp_cloud":
-            response = _complete_nlp_cloud(_dispatch_ctx)
-        elif custom_llm_provider == "aleph_alpha":
-            response = _complete_aleph_alpha(_dispatch_ctx)
-        elif custom_llm_provider == "cohere_chat" or custom_llm_provider == "cohere":
-            response = _complete_cohere_chat(_dispatch_ctx)
-        elif custom_llm_provider == "maritalk":
-            response = _complete_maritalk(_dispatch_ctx)
-        elif custom_llm_provider == "amazon_nova":
-            response = _complete_amazon_nova(_dispatch_ctx)
-        elif custom_llm_provider == "huggingface":
-            response = _complete_huggingface(_dispatch_ctx)
-        elif custom_llm_provider == "oci":
-            response = _complete_oci(_dispatch_ctx)
-        elif custom_llm_provider == "compactifai":
-            response = _complete_compactifai(_dispatch_ctx)
-        elif custom_llm_provider == "oobabooga":
-            response = _complete_oobabooga(_dispatch_ctx)
-        elif custom_llm_provider == "databricks":
-            response = _complete_databricks(_dispatch_ctx)
-
-        elif custom_llm_provider == "datarobot":
-            response = _complete_datarobot(_dispatch_ctx)
-        elif custom_llm_provider == "openrouter":
-            response = _complete_openrouter(_dispatch_ctx)
-        elif custom_llm_provider == "nadir":
-            response = _complete_nadir(_dispatch_ctx)  # rebind-ok: mirrors sibling provider branches
-        elif custom_llm_provider == "vercel_ai_gateway":
-            response = _complete_vercel_ai_gateway(_dispatch_ctx)
-        elif custom_llm_provider == "palm":
-            raise ValueError(
-                "Palm was decommissioned on October 2024. Please use the `gemini/` route for Gemini Google AI Studio Models. Announcement: https://ai.google.dev/palm_docs/palm?hl=en"
-            )
-        elif custom_llm_provider == "vertex_ai_beta" or custom_llm_provider == "gemini":
-            response = _complete_vertex_ai_beta(_dispatch_ctx)
-
-        elif custom_llm_provider == "vertex_ai":
-            response = _complete_vertex_ai(_dispatch_ctx)
-        elif custom_llm_provider == "predibase":
-            response = _complete_predibase(_dispatch_ctx)
-        elif custom_llm_provider == "text-completion-codestral":
-            response = _complete_text_completion_codestral(_dispatch_ctx)
-        elif custom_llm_provider == "text-completion-inception":
-            response = _complete_text_completion_inception(_dispatch_ctx)
-        elif custom_llm_provider in ("sagemaker_chat", "sagemaker_nova"):
-            # boto3 reads keys from .env
-            # sagemaker_chat: HF Messages API endpoints
-            # sagemaker_nova: Nova models on SageMaker (OpenAI-compatible)
-            response = _complete_sagemaker_chat(_dispatch_ctx)
-        elif custom_llm_provider == "sagemaker":
-            # boto3 reads keys from .env
-            response = _complete_sagemaker(_dispatch_ctx)
-        elif custom_llm_provider == "bedrock":
-            # boto3 reads keys from .env
-            response = _complete_bedrock(_dispatch_ctx)
-        elif custom_llm_provider == "watsonx":
-            response = _complete_watsonx(_dispatch_ctx)
-        elif custom_llm_provider == "watsonx_text":
-            response = _complete_watsonx_text(_dispatch_ctx)
-        elif custom_llm_provider == "vllm":
-            response = _complete_vllm(_dispatch_ctx)
-        elif custom_llm_provider == "ollama":
-            response = _complete_ollama(_dispatch_ctx)
-
-        elif custom_llm_provider == "ollama_chat":
-            response = _complete_ollama_chat(_dispatch_ctx)
-
-        elif custom_llm_provider == "triton":
-            response = _complete_triton(_dispatch_ctx)
-        elif custom_llm_provider == "cloudflare":
-            response = _complete_cloudflare(_dispatch_ctx)
-
-        elif custom_llm_provider == "petals" or model in litellm.petals_models:
-            response = _complete_petals(_dispatch_ctx)
-        elif custom_llm_provider == "snowflake" or model in litellm.snowflake_models:
-            response = _complete_snowflake(_dispatch_ctx)
-        elif custom_llm_provider == "gradient_ai":
-            response = _complete_gradient_ai(_dispatch_ctx)
-
-        elif custom_llm_provider == "gdc":
-            response = _complete_gdc(_dispatch_ctx)
-        elif custom_llm_provider == "bytez":
-            response = _complete_bytez(_dispatch_ctx)
-        elif custom_llm_provider == "lemonade":
-            response = _complete_lemonade(_dispatch_ctx)
-
-        elif custom_llm_provider == "ovhcloud" or model in litellm.ovhcloud_models:
-            response = _complete_ovhcloud(_dispatch_ctx)
-
-        elif custom_llm_provider == "custom":
-            response = _complete_custom(_dispatch_ctx)
-
-        elif custom_llm_provider in litellm._custom_providers:  # Assume custom LLM provider
-            # Get the Custom Handler
-            response = _complete_custom_providers(_dispatch_ctx)
-
-        elif custom_llm_provider == "langgraph":
-            # LangGraph - Agent Runtime Provider
-            response = _complete_langgraph(_dispatch_ctx)
-
-        elif custom_llm_provider == "microsoft_365_copilot":
-            response = _complete_microsoft_365_copilot(_dispatch_ctx)  # rebind-ok: shared provider return
-
-        elif custom_llm_provider == "langflow":
-            # LangFlow - Visual AI Agent Platform
-            response = _complete_langflow(_dispatch_ctx)
-
-        elif custom_llm_provider == "databricks_agent":
-            response = _complete_databricks_agent(_dispatch_ctx)  # rebind-ok: dispatch chain binds response per branch
-
-        else:
+        route: Final = _completion_route(model, custom_llm_provider, kwargs.get("text_completion") is True)
+        if route is None:
             raise LiteLLMUnknownProvider(model=model, custom_llm_provider=custom_llm_provider)
+        response: Final = route(_dispatch_ctx)
         return _replayed_as_stream(  # pyright: ignore[reportReturnType]  # a dispatch returns a coroutine on the acompletion path; awaited by the async caller
             response, replay_as_stream
         )
