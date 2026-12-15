@@ -31354,9 +31354,10 @@ export interface components {
         };
         /** BoxAnswer */
         BoxAnswer: {
-            box: components["schemas"]["DecisionsBox"];
+            /** @description Null when the model finds no such object in the image */
+            box: components["schemas"]["DecisionsBox"] | null;
             /** Confidence */
-            confidence: number | null;
+            confidence?: number | null;
             /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
@@ -45154,7 +45155,8 @@ export interface components {
         };
         /** OpenAIBoxAnswer */
         OpenAIBoxAnswer: {
-            box: components["schemas"]["DecisionsBox"];
+            /** @description Null when the model finds no such object in the image */
+            box: components["schemas"]["DecisionsBox"] | null;
             /** Confidence */
             confidence: number | null;
             /** Name */

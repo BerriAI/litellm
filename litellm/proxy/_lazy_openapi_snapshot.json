@@ -11329,7 +11329,15 @@
           "additionalProperties": true,
           "properties": {
             "box": {
-              "$ref": "#/components/schemas/DecisionsBox"
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/DecisionsBox"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Null when the model finds no such object in the image"
             },
             "confidence": {
               "anyOf": [
@@ -11350,8 +11358,7 @@
           },
           "required": [
             "type",
-            "box",
-            "confidence"
+            "box"
           ],
           "title": "BoxAnswer",
           "type": "object"
@@ -11767,7 +11774,15 @@
         "OpenAIBoxAnswer": {
           "properties": {
             "box": {
-              "$ref": "#/components/schemas/DecisionsBox"
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/DecisionsBox"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Null when the model finds no such object in the image"
             },
             "confidence": {
               "anyOf": [

@@ -264,8 +264,8 @@ class DecisionsBox(LiteLLMPydanticObjectBase):
 
 class BoxAnswer(LiteLLMPydanticObjectBase):
     type: Literal["box"]
-    box: DecisionsBox
-    confidence: float | None
+    box: Annotated[DecisionsBox | None, Field(description="Null when the model finds no such object in the image")]
+    confidence: float | None = None
 
     model_config = ConfigDict(extra="allow", frozen=True)
 
@@ -535,7 +535,7 @@ class OpenAIRefusalAnswer(LiteLLMPydanticObjectBase):
 class OpenAIBoxAnswer(LiteLLMPydanticObjectBase):
     type: Literal["box"] = "box"
     name: str | None
-    box: DecisionsBox
+    box: Annotated[DecisionsBox | None, Field(description="Null when the model finds no such object in the image")]
     confidence: float | None
 
     model_config = ConfigDict(frozen=True)
@@ -703,7 +703,7 @@ class DecisionsIRScoreAnswer:
 
 @dataclass(frozen=True, slots=True)
 class DecisionsIRBoxAnswer:
-    box: DecisionsBox
+    box: DecisionsBox | None
     confidence: float | None
     extra: Mapping[str, object] = field(default_factory=lambda: _NO_EXTRA)
 
