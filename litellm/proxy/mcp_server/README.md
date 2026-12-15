@@ -50,3 +50,30 @@ general_settings:
 ```
 
 When enabled, LiteLLM accepts `x-litellm-team-id` values matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$` (1-255 ASCII characters; values outside this format are ignored) and writes the value into spend attribution metadata without overriding an authenticated LiteLLM `team_id` and without verifying team membership or granting team permissions. The caller's upstream bearer is forwarded unchanged.
+
+# Serve a delegated server's discovery document
+
+Use this YAML configuration when an MCP client checks that the protected resource matches the URL it called and the upstream accepts tokens issued for that gateway URL. Register the public LiteLLM MCP URL with your identity provider first. If the provider only accepts the upstream URL, leave `use_litellm_resource_url` off.
+
+```yaml
+mcp_servers:
+  docs:
+    url: https://tools.example.com/mcp?client_id=docs
+    transport: http
+    auth_type: oauth_delegate
+    upstream_resource_metadata_url: https://tools.example.com/.well-known/oauth-protected-resource/tools?client_id=docs
+    use_litellm_resource_url: true
+    resource_metadata_cache_ttl_seconds: 300
+```
+
+Configure one entry per client ID. These settings apply to `oauth_delegate` without `dcr_bridge`. The client supplies its LiteLLM key in `x-litellm-api-key`. With no upstream token, LiteLLM returns a 401 pointing to its own discovery endpoint. The client follows the original `authorization_servers` list and handles sign-in and token exchange. It retries with the upstream token in `Authorization` and the LiteLLM key in its separate header.
+
+Use a query-free public MCP route. Put the client ID in the two upstream URLs. Browser sign-in through the dashboard resolves missing endpoints on demand from the configured document. If your issuer requires manual configuration, set `authorization_url`, `token_url`, and `registration_url` as needed. A pinned issuer takes precedence over manual endpoints. Reload the server configuration to change resolved dashboard endpoints. The TTL below applies to the protected resource document.
+
+Dashboard sign-in uses the first matching issuer with usable authorization and token endpoints. If the dashboard needs to register a client and that issuer lacks a registration endpoint, pin an issuer that supports dynamic registration or configure a client ID. Each worker resolves the issuer independently. Pin an issuer if different workers could see different issuer availability or ordering. LiteLLM reuses temporary clients for the same server, gateway origin and registration URL.
+
+Use HTTPS with certificate verification for cross-origin dashboard endpoints. The configured discovery flow checks these endpoints even when global URL validation is off. LiteLLM accepts URLs that pass its outbound policy unchanged. This excludes hostnames that require rewriting to an IP address. An allowed IP literal can pass unchanged even over HTTP. If you set `authorization_url`, LiteLLM looks for an issuer that advertises the same authorization endpoint.
+
+An explicit metadata URL must have the same scheme, host, and port as the MCP server. It must serve public, uncompressed JSON up to 1 MiB directly, without redirects. Each worker fetches it on the first discovery request and caches the original document for 300 seconds by default. Choose a TTL from 1 to 86400 seconds. The first request after expiry fetches a fresh copy. An invalid or unavailable document returns 502 without falling back to another tenant's metadata. Each worker caches failures for up to 30 seconds. Dashboard discovery retries after 30 seconds and backs off to 15 minutes after repeated failures. If a public discovery request refreshes a cached failure during the cooldown, the next dashboard retry can still see that failure.
+
+With `use_litellm_resource_url` enabled, LiteLLM changes only `resource` on each response to match the requested route, such as `/docs/mcp` or `/mcp/docs`. Omit the three settings to restore the default discovery and upstream resource URL.
