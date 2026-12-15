@@ -1,4 +1,9 @@
-import { ProxyModel, useAllProxyModels, useModelAccessGroupMembers } from "@/app/(dashboard)/hooks/models/useModels";
+import {
+  ModelAccessGroupMembers,
+  ProxyModel,
+  useAllProxyModels,
+  useModelAccessGroupMembers,
+} from "@/app/(dashboard)/hooks/models/useModels";
 import { useOrganization } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
 import { useTeam } from "@/app/(dashboard)/hooks/teams/useTeams";
 import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
@@ -73,7 +78,7 @@ type FilterContextArgs = {
   allProxyModels: string[];
   organizationID?: string;
   organizationModels?: string[];
-  accessGroupMembers?: ReadonlyMap<string, ReadonlySet<string>>;
+  accessGroupMembers?: ModelAccessGroupMembers;
   userModels?: string[];
   options?: ModelSelectProps["options"];
 };
@@ -95,7 +100,12 @@ const contextFilters: Record<ModelSelectProps["context"], (args: FilterContextAr
   team: ({ allProxyModels, organizationID, organizationModels, accessGroupMembers }) => {
     if (organizationModels === undefined) return organizationID ? [] : allProxyModels;
     if (isUncappedModelCeiling(organizationModels)) return allProxyModels;
-    return filterTeamModelsByOrganization(allProxyModels, organizationModels, accessGroupMembers);
+    return filterTeamModelsByOrganization(
+      allProxyModels,
+      organizationModels,
+      accessGroupMembers?.membersByGroup,
+      accessGroupMembers?.deployedModelNames,
+    );
   },
 
   organization: ({ allProxyModels }) => {
@@ -112,7 +122,7 @@ const filterModels = (
   ctx: ModelSelectProps,
   extra: {
     organizationModels?: string[];
-    accessGroupMembers?: ReadonlyMap<string, ReadonlySet<string>>;
+    accessGroupMembers?: ModelAccessGroupMembers;
     userModels?: string[];
   },
 ): string[] => {

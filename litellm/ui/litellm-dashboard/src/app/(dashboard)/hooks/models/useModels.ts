@@ -182,14 +182,20 @@ export const selectPlainChatModelGroups = (deployments: AutoRouterDeployment[]):
       .filter((name): name is string => Boolean(name)),
   );
 
-export const selectModelAccessGroupMembers = (
-  deployments: AutoRouterDeployment[],
-): ReadonlyMap<string, ReadonlySet<string>> => {
+export interface ModelAccessGroupMembers {
+  membersByGroup: ReadonlyMap<string, ReadonlySet<string>>;
+  deployedModelNames: ReadonlySet<string>;
+}
+
+export const selectModelAccessGroupMembers = (deployments: AutoRouterDeployment[]): ModelAccessGroupMembers => {
   const membersByGroup = new Map<string, Set<string>>();
+  const deployedModelNames = new Set<string>();
   for (const deployment of deployments) {
     const modelName = deployment.model_name;
+    if (!modelName) continue;
+    deployedModelNames.add(modelName);
     const accessGroups = deployment.model_info?.access_groups;
-    if (!modelName || !accessGroups) continue;
+    if (!accessGroups) continue;
     for (const group of accessGroups) {
       if (!group) continue;
       let members = membersByGroup.get(group);
@@ -200,7 +206,7 @@ export const selectModelAccessGroupMembers = (
       members.add(modelName);
     }
   }
-  return membersByGroup;
+  return { membersByGroup, deployedModelNames };
 };
 
 export const fetchAllModelDeployments = async (
@@ -288,11 +294,11 @@ export const useAutoRouters = (): UseQueryResult<AutoRouterDeployment[], Error> 
   useDeployments(selectAutoRouterDeployments);
 
 export const useModelAccessGroupMembers = ({ enabled = true }: { enabled?: boolean } = {}): UseQueryResult<
-  ReadonlyMap<string, ReadonlySet<string>>,
+  ModelAccessGroupMembers,
   Error
 > => {
   const { accessToken, userId, userRole } = useAuthorized();
-  const options: UseQueryOptions<AutoRouterDeployment[], Error, ReadonlyMap<string, ReadonlySet<string>>> = {
+  const options: UseQueryOptions<AutoRouterDeployment[], Error, ModelAccessGroupMembers> = {
     queryKey: modelKeys.list({
       filters: {
         scope: "accessGroupMembers",

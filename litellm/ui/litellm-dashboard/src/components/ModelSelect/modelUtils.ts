@@ -40,10 +40,12 @@ export const filterTeamModelsByOrganization = (
   allProxyModels: string[],
   organizationModels: string[],
   accessGroupMembers?: ReadonlyMap<string, ReadonlySet<string>>,
+  deployedModelNames?: ReadonlySet<string>,
 ): string[] => {
   const directOrganizationModels = new Set(organizationModels);
   const allowedConcrete = new Set<string>();
   const directWildcardPatterns: string[] = [];
+  const groupedWildcardPatterns: string[] = [];
 
   for (const entry of organizationModels) {
     if (entry.includes("*")) {
@@ -55,7 +57,9 @@ export const filterTeamModelsByOrganization = (
     const members = accessGroupMembers?.get(entry);
     if (members) {
       for (const member of members) {
-        if (!member.includes("*")) {
+        if (member.includes("*")) {
+          groupedWildcardPatterns.push(member);
+        } else {
           allowedConcrete.add(member);
         }
       }
@@ -66,8 +70,15 @@ export const filterTeamModelsByOrganization = (
     if (model.includes("*")) {
       return directOrganizationModels.has(model);
     }
+    if (allowedConcrete.has(model)) {
+      return true;
+    }
+    if (directWildcardPatterns.some((pattern) => matchesWildcardPattern(model, pattern))) {
+      return true;
+    }
     return (
-      allowedConcrete.has(model) || directWildcardPatterns.some((pattern) => matchesWildcardPattern(model, pattern))
+      !deployedModelNames?.has(model) &&
+      groupedWildcardPatterns.some((pattern) => matchesWildcardPattern(model, pattern))
     );
   });
 };

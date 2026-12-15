@@ -1419,9 +1419,10 @@ describe("useAutoRouterModelGroups", () => {
 
       const result = selectModelAccessGroupMembers(deployments);
 
-      expect(result.get("group-X")).toEqual(new Set(["model-A", "model-B"]));
-      expect(result.get("group-shared")).toEqual(new Set(["model-A"]));
-      expect(result.has("model-outside")).toBe(false);
+      expect(result.membersByGroup.get("group-X")).toEqual(new Set(["model-A", "model-B"]));
+      expect(result.membersByGroup.get("group-shared")).toEqual(new Set(["model-A"]));
+      expect(result.membersByGroup.has("model-outside")).toBe(false);
+      expect(result.deployedModelNames).toEqual(new Set(["model-A", "model-B", "model-outside"]));
     });
 
     it("fetches deployments with includeTeamModels disabled and suppresses error toasts", async () => {
@@ -1441,7 +1442,8 @@ describe("useAutoRouterModelGroups", () => {
 
       await waitFor(() => expect(result.current.isSuccess).toBe(true));
 
-      expect(result.current.data?.get("group-X")).toEqual(new Set(["model-A", "model-B"]));
+      expect(result.current.data?.membersByGroup.get("group-X")).toEqual(new Set(["model-A", "model-B"]));
+      expect(result.current.data?.deployedModelNames).toEqual(new Set(["model-A", "model-B"]));
       expect(modelInfoCall).toHaveBeenCalledWith(
         "test-access-token",
         "test-user-id",

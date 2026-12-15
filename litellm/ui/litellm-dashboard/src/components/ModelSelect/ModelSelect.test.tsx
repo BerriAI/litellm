@@ -77,7 +77,7 @@ describe("ModelSelect", () => {
       isLoading: false,
     } as any);
     mockUseModelAccessGroupMembers.mockReturnValue({
-      data: new Map<string, ReadonlySet<string>>(),
+      data: { membersByGroup: new Map<string, ReadonlySet<string>>(), deployedModelNames: new Set<string>() },
       isLoading: false,
     } as any);
     mockUseTeam.mockReturnValue({
@@ -895,7 +895,10 @@ describe("ModelSelect", () => {
       isLoading: false,
     } as any);
     mockUseModelAccessGroupMembers.mockReturnValue({
-      data: new Map<string, ReadonlySet<string>>([["group-X", new Set(["model-A", "model-B"])]]),
+      data: {
+        membersByGroup: new Map<string, ReadonlySet<string>>([["group-X", new Set(["model-A", "model-B"])]]),
+        deployedModelNames: new Set(["model-A", "model-B", "model-outside"]),
+      },
       isLoading: false,
     } as any);
 
@@ -937,7 +940,10 @@ describe("ModelSelect", () => {
       isFetching: false,
     } as any);
     mockUseModelAccessGroupMembers.mockReturnValue({
-      data: new Map<string, ReadonlySet<string>>([["group-X", new Set(["model-A", "model-B"])]]),
+      data: {
+        membersByGroup: new Map<string, ReadonlySet<string>>([["group-X", new Set(["model-A", "model-B"])]]),
+        deployedModelNames: new Set(["model-A", "model-B", "model-outside"]),
+      },
       isLoading: false,
     } as any);
 
