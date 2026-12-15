@@ -880,6 +880,8 @@
 {"path": "/v1/batches/{batch_id:path}/cancel", "methods": ["POST"], "category": "inference"},
 {"path": "/v1/change_requests", "methods": ["GET"], "category": "management"},
 {"path": "/v1/change_requests", "methods": ["POST"], "category": "management"},
+{"path": "/v1/change_requests/rollback", "methods": ["POST"], "category": "dataplane_local"},
+{"path": "/v1/change_requests/{proposal_id}", "methods": ["GET"], "category": "dataplane_local"},
 {"path": "/v1/change_requests/{proposal_id}/decide", "methods": ["POST"], "category": "management"},
 {"path": "/v1/change_requests/{proposal_id}/withdraw", "methods": ["POST"], "category": "management"},
 {"path": "/v1/chat/completions", "methods": ["POST"], "category": "inference"},

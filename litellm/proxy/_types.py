@@ -586,8 +586,10 @@ class LiteLLMRoutes(enum.Enum):
 
     change_request_routes = (
         "/v1/change_requests",
+        "/v1/change_requests/{proposal_id}",
         "/v1/change_requests/{proposal_id}/withdraw",
         "/v1/change_requests/{proposal_id}/decide",
+        "/v1/change_requests/rollback",
     )
 
     # Backwards-compat union — virtual keys may be configured with

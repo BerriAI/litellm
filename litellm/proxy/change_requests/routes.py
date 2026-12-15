@@ -14,9 +14,10 @@ from litellm.proxy.auth.auth_checks import TeamNotFoundError, get_team_object
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.change_requests.agent_resource import AgentResource
 from litellm.proxy.change_requests.engine import ChangeRequests
-from litellm.proxy.change_requests.types import Proposal, ProposalStatus, ProposeRequest, Refusal
+from litellm.proxy.change_requests.types import Proposal, ProposalStatus, ProposeRequest, Refusal, RollbackRequest
 from litellm.proxy.common_utils.http_parsing_utils import is_form_content_type
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.types.integrations.slack_alerting import AlertType
 
 _T = TypeVar("_T")
@@ -147,6 +148,21 @@ async def list_change_requests(
     if before_version is not None:
         raise HTTPException(400, "before_version requires resource_id")
     return await _engine().list(caller, status, str(request.base_url), mine=mine)
+
+
+@router.post("/rollback", openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL))
+# interface-ok: FastAPI publishes the route description in OpenAPI.
+async def rollback(body: RollbackRequest, request: Request, caller: Caller) -> Proposal:
+    """Write a stored version of an agent back as its next version, for a proxy admin."""
+    return _answer(await _engine().rollback(caller, body, str(request.base_url)))
+
+
+@router.get("/{proposal_id}", openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL))
+# interface-ok: FastAPI publishes the route description in OpenAPI.
+async def get_change_request(proposal_id: str, request: Request, caller: Caller) -> Proposal:
+    """Read a proposal as its author or a proxy admin. When change_request_approvers lists team_admin, team admins
+    can also read proposals to create agents for their team. Credentials are hidden."""
+    return _answer(await _engine().get(caller, proposal_id, str(request.base_url)))
 
 
 async def _empty_withdrawal(request: Request) -> bool:
