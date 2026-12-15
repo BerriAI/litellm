@@ -7074,6 +7074,7 @@ class ProxyConfig:
                 elif key == "audit_log_callbacks":
                     from litellm.proxy.management_helpers.audit_logs import (
                         is_audit_logging_enabled,
+                        known_audit_log_callback_names,
                         reset_audit_log_callback_cache,
                     )
 
@@ -7090,8 +7091,14 @@ class ProxyConfig:
                                     )
                                 )
                             )
-                        else:
+                        elif callback in known_audit_log_callback_names():
                             litellm.audit_log_callbacks.append(callback)
+                        else:
+                            verbose_proxy_logger.error(
+                                "Unknown audit_log_callbacks name %r, ignoring it. Names are case sensitive. Valid names: %s",
+                                callback,  # pyright: ignore[reportUnknownArgumentType]  # YAML config value is untyped
+                                known_audit_log_callback_names(),
+                            )
 
                     _store_audit_logs = litellm_settings.get("store_audit_logs", litellm.store_audit_logs)
                     if is_audit_logging_enabled(store_audit_logs=_store_audit_logs):
