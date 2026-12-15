@@ -203,7 +203,29 @@ def _chat_bridge_request_parts(
     return OpenAICountTokensConfig.count_request_parts([system_item, *input_items], caller, tools, text)
 
 
+def _inference_roles(
+    messages: Sequence[AllMessageValues], model: str, request_params: Mapping[str, object]
+) -> Sequence[AllMessageValues]:
+    from litellm.utils import ProviderConfigManager
+
+    base_model: Final = request_params.get("base_model")
+    api_base: Final = request_params.get("api_base")
+    config: Final = ProviderConfigManager.get_provider_chat_config(
+        model=model, provider=LlmProviders.OPENAI, base_model=base_model if isinstance(base_model, str) else None
+    )
+    if config is None:
+        return messages
+    return config.translate_developer_role_to_system_role(
+        messages,
+        model=model,
+        custom_llm_provider=LlmProviders.OPENAI.value,
+        api_base=api_base if isinstance(api_base, str) else None,
+        model_info=request_params.get("model_info"),
+    )
+
+
 def _bridged_chat_request_parts(
+    model: str,
     messages: Sequence[AllMessageValues],
     system: object,
     tools: Sequence[Mapping[str, object]] | None,
@@ -216,7 +238,7 @@ def _bridged_chat_request_parts(
 
     input_items, instructions = (
         LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(
-            list(messages),
+            list(_inference_roles(messages, model, request_params)),
             drop_params=True,
             target_trims_breakpoints=drops_unsupported_params(request_params.get("drop_params")),
             preserve_system_instructions=_chat_bridge_keeps_system_in_instructions(request_params),
@@ -308,7 +330,9 @@ class OpenAITokenCounter(BaseTokenCounter):
             ):
                 return _sent_request_parts(
                     _chat_bridge_request_parts(
-                        _bridged_chat_request_parts(chat_messages, system, tools, request_params), request_params, True
+                        _bridged_chat_request_parts(model_to_use, chat_messages, system, tools, request_params),
+                        request_params,
+                        True,
                     ),
                     keeps_instructions=True,
                 )

@@ -1469,9 +1469,16 @@ async def test_native_count_sends_the_persistent_reasoning_setup_responses_gener
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sends_full_message", [True, False], ids=["full-message-history", "text-only-history"])
+@pytest.mark.parametrize(
+    ("opening", "sends_full_message"),
+    [
+        pytest.param((), True, id="full-message-history"),
+        pytest.param((), False, id="text-only-history"),
+        pytest.param(({"role": "developer", "content": "Answer in one word."},), True, id="developer-message"),
+    ],
+)
 async def test_count_sends_the_persistent_reasoning_history_chat_generation_sends(
-    monkeypatch: pytest.MonkeyPatch, sends_full_message: bool
+    monkeypatch: pytest.MonkeyPatch, opening: tuple[dict[str, str], ...], sends_full_message: bool
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     router: Final = _persistent_router({})
@@ -1480,10 +1487,11 @@ async def test_count_sends_the_persistent_reasoning_history_chat_generation_send
             return_value=httpx.Response(200, json=PERSISTENT_TURN_RESPONSE)
         )
         answer: Final = await router.acompletion(
-            model="astra", messages=[FIRST_QUESTION], reasoning_effort=PERSISTENT_REASONING
+            model="astra", messages=[*opening, FIRST_QUESTION], reasoning_effort=PERSISTENT_REASONING
         )
     reply: Final = json.loads(answer.choices[0].message.model_dump_json(exclude_none=True))
     messages: Final = [
+        *opening,
         FIRST_QUESTION,
         reply if sends_full_message else {"role": "assistant", "content": reply["content"]},
         {"role": "user", "content": "Again?"},
