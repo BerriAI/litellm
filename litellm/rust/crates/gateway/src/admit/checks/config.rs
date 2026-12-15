@@ -4,7 +4,7 @@
 
 use axum::http::request::Parts;
 use litellm_config::{
-    CacheSettings, Config, Environment, GeneralSettings, IsTrueFlag, LiteLlmSettings,
+    AddressList, CacheSettings, Config, Environment, GeneralSettings, IsTrueFlag, LiteLlmSettings,
     PriorityReservationSettings, RouterSettings, Unread, Value,
     db::switches::{DbObject, SupportedDbObjects},
 };
@@ -272,8 +272,11 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// crate reads either format. The JWT settings shape only a caller whose token is a JWT, and the public routes only one
 /// who sends no key. `allowed_ips`, `use_x_forwarded_for` and `allowed_routes` are
 /// `middleware::request_allowlist`, and `head::forwarded_for` names the address the Rust app
-/// cannot resolve as Python does. The settings that start the spend log cleanup jobs are
-/// [`unenforced`], and the interval and the `maximum_spend_logs_cleanup_*` keys only tune those jobs.
+/// cannot resolve as Python does. The proxy ranges name the peers whose `x-forwarded-for` it
+/// reads, so ranges written as text, which Python splits on commas and the Rust app does not
+/// read, are named while they decide the address. The settings that start the spend log cleanup
+/// jobs are [`unenforced`], and the interval and the `maximum_spend_logs_cleanup_*` keys only tune
+/// those jobs.
 fn general(
     config: &Config,
     companion: Companion,
@@ -309,7 +312,10 @@ fn general(
         user_api_key_cache_ttl: _,
         user_api_key_cache_max_size: _,
         allowed_routes: _,
-        use_x_forwarded_for: _,
+        use_x_forwarded_for,
+        x_forwarded_for_from_any_peer,
+        trusted_proxy_ranges,
+        mcp_trusted_proxy_ranges,
         allowed_ips: _,
         disable_budget_reservation: _,
         completion_model,
@@ -354,6 +360,11 @@ fn general(
         additional_fields,
         database_url: _,
     } = &config.general_settings;
+    let unread_proxy_ranges = |ranges: &Option<AddressList>| {
+        *use_x_forwarded_for
+            && !*x_forwarded_for_from_any_peer
+            && matches!(ranges, Some(AddressList::Malformed))
+    };
     // `false` reads as unset: the gateway settles what it serves from deliveries either way.
     let ledger_written_off = use_spend_logs_ledger
         .as_ref()
@@ -396,6 +407,8 @@ fn general(
             allow_requests_on_db_unavailable => |on: &bool| *on && companion == Companion::Alone,
             proxy_batch_write_at => unschedulable,
             store_prompts_in_spend_logs => stores_prompts,
+            trusted_proxy_ranges => unread_proxy_ranges,
+            mcp_trusted_proxy_ranges => unread_proxy_ranges,
         ]
     )
     .chain(
@@ -1271,6 +1284,42 @@ mod tests {
                 .map(String::from)
                 .collect::<Vec<_>>(),
             ["USE_AWS_KMS"]
+        );
+    }
+
+    #[rstest]
+    #[case::any_peer("  use_x_forwarded_for: true\n  x_forwarded_for_from_any_peer: true\n", vec![])]
+    #[case::no_ranges("  use_x_forwarded_for: true\n", vec![])]
+    #[case::listed_ranges(
+        "  use_x_forwarded_for: true\n  trusted_proxy_ranges: [10.0.0.0/8]\n  mcp_trusted_proxy_ranges: [192.0.2.0/24]\n",
+        vec![]
+    )]
+    #[case::ranges_written_as_text(
+        "  use_x_forwarded_for: true\n  trusted_proxy_ranges: 10.0.0.0/8\n",
+        vec!["general_settings.trusted_proxy_ranges"]
+    )]
+    #[case::mcp_ranges_written_as_text(
+        "  use_x_forwarded_for: true\n  mcp_trusted_proxy_ranges: 10.0.0.0/8\n",
+        vec!["general_settings.mcp_trusted_proxy_ranges"]
+    )]
+    #[case::ranges_text_unread_under_any_peer(
+        "  use_x_forwarded_for: true\n  x_forwarded_for_from_any_peer: true\n  trusted_proxy_ranges: 10.0.0.0/8\n",
+        vec![]
+    )]
+    #[case::ranges_text_unread_with_forwarding_off("  trusted_proxy_ranges: 10.0.0.0/8\n", vec![])]
+    fn forwarded_for_settings_stay_in_rust_unless_their_ranges_are_unread(
+        #[case] general: &str,
+        #[case] named: Vec<&str>,
+    ) {
+        assert_eq!(
+            unhonored_settings(
+                &Config::from_yaml(&format!("general_settings:\n{general}")).unwrap(),
+                &Environment::default(),
+                Companion::Python,
+            )
+            .map(String::from)
+            .collect::<Vec<_>>(),
+            named
         );
     }
 }

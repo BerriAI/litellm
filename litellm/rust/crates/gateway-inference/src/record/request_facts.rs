@@ -7,7 +7,7 @@ use axum::{
     extract::{ConnectInfo, Request},
     http::{Extensions, HeaderMap, HeaderName, HeaderValue, header::USER_AGENT},
 };
-use litellm_gateway_auth_core::client_address::{Origin, peer_address};
+use litellm_gateway_auth_core::client_address::{ForwardedFor, Origin, peer_address};
 use litellm_python_compat::unicode::decode_latin1;
 
 const FORWARDED_FOR: &str = "x-forwarded-for";
@@ -27,9 +27,8 @@ pub struct SentCallId(pub Vec<HeaderValue>);
 /// credential in.
 #[derive(Clone, Default, PartialEq, Eq, veil::Redact)]
 pub struct RequestFacts {
-    /// `requester_ip_address`: `get_request_ip_address`, the `x-forwarded-for` header whole when
-    /// `use_x_forwarded_for` is on and the request sent one, else the client's TCP peer, `""`
-    /// without one.
+    /// `requester_ip_address`: `get_request_ip_address`, the client [`ForwardedFor`] names when
+    /// the request sent `x-forwarded-for`, else the client's TCP peer, `""` without one.
     pub requester_ip_address: String,
     /// `user_agent`: the request's first `User-Agent`, `""` without one.
     pub user_agent: String,
@@ -47,10 +46,10 @@ impl RequestFacts {
     /// The facts of `request`, whose serving loop puts the client's socket in its extensions as
     /// axum's `ConnectInfo`, read under `general_settings.use_x_forwarded_for`. A header value
     /// that is not visible ASCII is left out.
-    pub(crate) fn of(request: &Request, use_x_forwarded_for: bool) -> Self {
+    pub(crate) fn of(request: &Request, forwarded_for: &ForwardedFor) -> Self {
         let headers = sent_headers(request);
         Self {
-            requester_ip_address: requester_ip_address(request, use_x_forwarded_for),
+            requester_ip_address: requester_ip_address(request, forwarded_for),
             user_agent: request
                 .headers()
                 .get(USER_AGENT)
@@ -91,20 +90,22 @@ pub(crate) fn as_sent<'a>(
 
 /// `_get_request_ip_address`, which `add_litellm_data_to_request` stamps as the requester's
 /// address.
-fn requester_ip_address(request: &Request, use_x_forwarded_for: bool) -> String {
+fn requester_ip_address(request: &Request, forwarded_for: &ForwardedFor) -> String {
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(peer)| peer_address(*peer));
-    let forwarded_for = request
+    let sent: Vec<String> = request
         .headers()
-        .get(FORWARDED_FOR)
-        .map(|value| decode_latin1(value.as_bytes()));
+        .get_all(FORWARDED_FOR)
+        .iter()
+        .map(|value| decode_latin1(value.as_bytes()))
+        .collect();
     Origin {
         peer: peer.as_deref(),
-        forwarded_for: forwarded_for.as_deref(),
+        forwarded_for: &sent,
     }
-    .address(use_x_forwarded_for)
+    .address(forwarded_for)
     .to_owned()
 }
 
@@ -139,25 +140,51 @@ mod tests {
         #[case] address: &str,
     ) {
         assert_eq!(
-            RequestFacts::of(&request(peer, &[]), false).requester_ip_address,
+            RequestFacts::of(&request(peer, &[]), &ForwardedFor::Unread).requester_ip_address,
+            address
+        );
+    }
+
+    fn trusting(ranges: &[&str]) -> ForwardedFor {
+        ForwardedFor::FromTrustedProxies(
+            ranges.iter().map(|range| range.parse().unwrap()).collect(),
+        )
+    }
+
+    #[rstest]
+    #[case::resolved_from_a_trusted_proxy(trusting(&["10.0.0.0/8"]), "198.51.100.4")]
+    #[case::ignored_from_an_untrusted_peer(trusting(&["192.0.2.0/24"]), "10.0.0.7")]
+    #[case::read_as_sent_from_any_peer(
+        ForwardedFor::FromAnyPeer,
+        "203.0.113.9, 198.51.100.4, 10.0.0.1"
+    )]
+    #[case::ignored_when_off(ForwardedFor::Unread, "10.0.0.7")]
+    fn the_requester_is_the_client_the_forwarded_for_settings_name(
+        #[case] forwarded_for: ForwardedFor,
+        #[case] address: &str,
+    ) {
+        let sent = request(
+            Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7))),
+            &[("x-forwarded-for", "203.0.113.9, 198.51.100.4, 10.0.0.1")],
+        );
+        assert_eq!(
+            RequestFacts::of(&sent, &forwarded_for).requester_ip_address,
             address
         );
     }
 
     #[rstest]
-    #[case::read_when_on(true, "203.0.113.9, 10.0.0.1")]
-    #[case::ignored_when_off(false, "10.0.0.7")]
-    fn a_forwarded_address_is_the_requester_only_under_use_x_forwarded_for(
-        #[case] use_x_forwarded_for: bool,
-        #[case] address: &str,
-    ) {
+    fn every_forwarded_for_header_line_is_one_chain() {
         let sent = request(
             Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7))),
-            &[("x-forwarded-for", "203.0.113.9, 10.0.0.1")],
+            &[
+                ("x-forwarded-for", "203.0.113.9"),
+                ("x-forwarded-for", "198.51.100.4"),
+            ],
         );
         assert_eq!(
-            RequestFacts::of(&sent, use_x_forwarded_for).requester_ip_address,
-            address
+            RequestFacts::of(&sent, &trusting(&["10.0.0.0/8"])).requester_ip_address,
+            "198.51.100.4"
         );
     }
 
@@ -171,7 +198,7 @@ mod tests {
                     ("user-agent", "curl/8.0"),
                 ],
             ),
-            false,
+            &ForwardedFor::Unread,
         );
         assert_eq!(
             (facts.user_agent.as_str(), facts.user_agent_tags),
@@ -187,7 +214,7 @@ mod tests {
 
     #[rstest]
     fn a_request_without_headers_names_no_user_agent() {
-        let facts = RequestFacts::of(&request(None, &[]), false);
+        let facts = RequestFacts::of(&request(None, &[]), &ForwardedFor::Unread);
         assert_eq!(
             (
                 facts.user_agent.as_str(),
@@ -219,7 +246,7 @@ mod tests {
                 sent.iter().map(|value| value.parse().unwrap()).collect(),
             ));
         }
-        let custom = RequestFacts::of(&request, false)
+        let custom = RequestFacts::of(&request, &ForwardedFor::Unread)
             .requester_custom_headers
             .unwrap();
         assert_eq!(
@@ -235,7 +262,7 @@ mod tests {
     fn debug_hides_the_custom_headers() {
         let facts = RequestFacts::of(
             &request(None, &[("x-team-token", "credential-value")]),
-            false,
+            &ForwardedFor::Unread,
         );
         let debug = format!("{facts:?}");
         assert!(!debug.contains("credential-value") && debug.contains("[REDACTED]"));

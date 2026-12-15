@@ -164,6 +164,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "user_url_validation",
     "vector_store_deny_by_default",
     "vertex_ai_pass_through_drop_anthropic_betas",
+    "x_forwarded_for_from_any_peer",
 ];
 
 /// The `general_settings` keys the proxy reads from the `LiteLLM_UISettings` table instead of the

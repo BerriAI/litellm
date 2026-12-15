@@ -73,17 +73,24 @@ from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WI
         (["::ffff:192.0.2.7"], "192.0.2.7", None, False, True),
         (["::/0"], "::ffff:192.0.2.7", None, False, False),
         (["2001:db8::7"], "2001:0db8:0:0:0:0:0:7", None, False, True),
-        (["2001:db8::/32"], "192.0.2.7", "2001:db8::7", True, True),
-        (["2001:db8::/32"], "192.0.2.7", "2001:db8::7", False, False),
+        (["2001:db8::/32"], "10.0.0.1", "2001:db8::7", True, True),
+        (["2001:db8::/32"], "192.0.2.7", "2001:db8::7", True, False),
+        (["2001:db8::/32"], "10.0.0.1", "2001:db8::7", False, False),
         (["192.0.2.0/24"], "192.0.2.7", None, True, True),
-        (["192.0.2.0/24"], "192.0.2.7", "192.0.2.7, 192.0.2.8", True, False),
-        (["192.0.2.0/24"], "192.0.2.7", "", True, False),
+        (["192.0.2.0/24"], "10.0.0.1", "192.0.2.7, 198.51.100.8", True, False),
+        (["192.0.2.0/24"], "10.0.0.1", "", True, False),
         (["192.0.2.0/24"], None, None, False, False),
     ],
 )
 def test_key_ip_allowlist_enforces_the_resolved_address(
-    allowlist: list[str] | None, peer: str | None, forwarded: str | None, use_xff: bool, permitted: bool
+    monkeypatch: pytest.MonkeyPatch,
+    allowlist: list[str] | None,
+    peer: str | None,
+    forwarded: str | None,
+    use_xff: bool,
+    permitted: bool,
 ) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"trusted_proxy_ranges": ["10.0.0.0/8"]})
     request: Final = Request(
         {
             "type": "http",

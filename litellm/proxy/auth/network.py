@@ -58,23 +58,31 @@ def _unmapped(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> ipaddress.
     return addr
 
 
-def ip_in_networks(client_ip: str | None, networks: list[TrustedProxyNetwork]) -> bool:
-    if not client_ip or not networks:
-        return False
+def _parse_network_ip(
+    client_ip: str, *, allow_ipv6_scope: bool
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     try:
         addr: Final = ipaddress.ip_address(client_ip.strip())
     except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.scope_id is not None:
+        return ipaddress.IPv6Address(addr.packed) if allow_ipv6_scope else None
+    return addr
+
+
+def ip_in_networks(
+    client_ip: str | None,
+    networks: list[TrustedProxyNetwork],
+    *,
+    allow_ipv6_scope: bool = False,
+) -> bool:
+    if not client_ip or not networks:
+        return False
+    addr: Final = _parse_network_ip(client_ip, allow_ipv6_scope=allow_ipv6_scope)
+    if addr is None:
         return False
     candidates: Final = (addr, _unmapped(addr))
     return any(candidate in network for candidate in candidates for network in networks)
-
-
-def _is_valid_ip(value: str) -> bool:
-    try:
-        ipaddress.ip_address(value)
-        return True
-    except ValueError:
-        return False
 
 
 def resolve_client_ip(request: Request, config: TrustedProxyConfig) -> tuple[str | None, bool]:
@@ -84,12 +92,12 @@ def resolve_client_ip(request: Request, config: TrustedProxyConfig) -> tuple[str
     cannot spoof the client."""
     peer: Final = request.client.host if request.client else None
     networks: Final = parse_trusted_proxy_ranges(config.trusted_proxy_cidrs)
-    if not config.use_forwarded_for or not ip_in_networks(peer, networks):
+    if not config.use_forwarded_for or not ip_in_networks(peer, networks, allow_ipv6_scope=True):
         return peer, False
-    forwarded: Final = request.headers.get("x-forwarded-for", "")
+    forwarded: Final = ",".join(request.headers.getlist("x-forwarded-for"))
     hops: Final = [h.strip() for h in forwarded.split(",") if h.strip()]
     for hop in reversed(hops):
-        if _is_valid_ip(hop) and not ip_in_networks(hop, networks):
+        if not ip_in_networks(hop, networks):
             return hop, True
     return peer, True
 

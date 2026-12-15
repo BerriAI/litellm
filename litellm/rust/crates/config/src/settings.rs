@@ -269,6 +269,10 @@ pub struct GeneralSettings {
     pub allowed_ips: Option<AddressList>,
     #[serde_as(as = "IsTrue")]
     pub use_x_forwarded_for: bool,
+    #[serde_as(as = "IsTrue")]
+    pub x_forwarded_for_from_any_peer: bool,
+    pub trusted_proxy_ranges: Option<AddressList>,
+    pub mcp_trusted_proxy_ranges: Option<AddressList>,
     #[serde(deserialize_with = "crate::value::when_present")]
     pub allowed_routes: Option<RouteList>,
     pub custom_auth: Option<String>,
@@ -417,6 +421,9 @@ impl Default for GeneralSettings {
             public_routes: None,
             allowed_ips: None,
             use_x_forwarded_for: false,
+            x_forwarded_for_from_any_peer: false,
+            trusted_proxy_ranges: None,
+            mcp_trusted_proxy_ranges: None,
             allowed_routes: None,
             custom_auth: None,
             litellm_key_header_name: None,
