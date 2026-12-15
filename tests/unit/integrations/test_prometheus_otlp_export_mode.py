@@ -1,6 +1,7 @@
 """PrometheusLogger with ``prometheus_metrics_export_mode`` set to push over OTLP."""
 
 import json
+import os
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -241,6 +242,27 @@ def test_multiprocess_directory_is_prepared_only_when_a_scrape_reads_it(
     assert (cli_directory is not None) is is_scraped
     assert (supervisor_directory is not None) is is_scraped
     assert ("PROMETHEUS_MULTIPROC_DIR" in supervisor_environ) is is_scraped
+
+
+@pytest.mark.parametrize("spelling", ["PROMETHEUS_MULTIPROC_DIR", "prometheus_multiproc_dir"])
+@pytest.mark.parametrize(("mode", "is_kept"), [("prometheus", True), ("both", True), ("otlp", False)])
+def test_an_operator_set_multiprocess_directory_is_dropped_only_when_metrics_are_only_pushed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, spelling: str, mode: str, is_kept: bool
+) -> None:
+    litellm_settings: Final = {"callbacks": ["prometheus"], "prometheus_metrics_export_mode": mode}
+    config: Final = tmp_path / "config.yaml"
+    config.write_text(json.dumps({"litellm_settings": litellm_settings}))
+    monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR", raising=False)
+    monkeypatch.setenv(spelling, str(tmp_path))
+    supervisor_environ: Final = {spelling: str(tmp_path)}
+
+    ProxyInitializationHelpers.maybe_setup_prometheus_multiproc_dir(num_workers=2, litellm_settings=litellm_settings)
+    shared_multiproc_dir(str(config), supervisor_environ)
+
+    assert (os.environ.get("PROMETHEUS_MULTIPROC_DIR") == str(tmp_path)) is is_kept
+    assert (spelling in os.environ) is is_kept
+    assert (supervisor_environ.get("PROMETHEUS_MULTIPROC_DIR") == str(tmp_path)) is is_kept
+    assert (spelling in supervisor_environ) is is_kept
 
 
 def test_export_mode_is_stored_before_callbacks_whatever_the_yaml_key_order(monkeypatch: pytest.MonkeyPatch) -> None:

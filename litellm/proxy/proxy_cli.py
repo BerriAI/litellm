@@ -1055,7 +1055,12 @@ class ProxyInitializationHelpers:
         with prometheus configured as a callback in config.yaml, or the separate metrics server (always, since
         callbacks may also be enabled from the DB after startup).
         """
-        from litellm.proxy.prometheus_cleanup import configured_directory, prepare_shared_directory, wipe_directory
+        from litellm.proxy.prometheus_cleanup import (
+            configured_directory,
+            forget_directory_when_only_pushed,
+            prepare_shared_directory,
+            wipe_directory,
+        )
 
         configured_dir: Final = configured_directory(os.environ)
         if prometheus_metrics_port is None and (
@@ -1063,6 +1068,7 @@ class ProxyInitializationHelpers:
         ):
             if configured_dir:
                 wipe_directory(configured_dir)
+            forget_directory_when_only_pushed(litellm_settings, os.environ)
             return None
         directory: Final = prepare_shared_directory(os.environ)
         if directory is not None:

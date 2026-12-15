@@ -1,6 +1,7 @@
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import chain
 from typing import Final
 
 import pytest
@@ -267,12 +268,9 @@ def test_push_interval_reads_the_standard_variable_in_milliseconds(environ: dict
 
 
 def _data_point_count(request: ExportMetricsServiceRequest) -> int:
-    return sum(
-        len(getattr(metric, metric.WhichOneof("data")).data_points)
-        for resource in request.resource_metrics
-        for scope in resource.scope_metrics
-        for metric in scope.metrics
-    )
+    scopes: Final = chain.from_iterable(resource.scope_metrics for resource in request.resource_metrics)
+    metrics: Final = chain.from_iterable(scope.metrics for scope in scopes)
+    return sum(len(getattr(metric, metric.WhichOneof("data")).data_points) for metric in metrics)
 
 
 @dataclass(frozen=True, slots=True)
