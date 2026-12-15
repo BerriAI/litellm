@@ -2232,7 +2232,7 @@ async def test_proxy_startup_stops_when_the_requested_salt_key_migration_fails(m
     _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key"})
     prisma: Final = _PrismaClientWhoseDatabaseRejectsQueries()
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
-    monkeypatch.setenv("DATABASE_URL", "postgresql://nobody:nothing@127.0.0.1:1/unreachable")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://nobody@127.0.0.1:1/unreachable")
     monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
     monkeypatch.setenv("LITELLM_MIGRATE_FROM_SALT_KEY", "the-previous-salt-key")
     monkeypatch.setenv("LITELLM_SALT_KEY", "the-new-salt-key")
