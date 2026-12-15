@@ -1011,4 +1011,31 @@ describe("ModelSelect", () => {
 
     expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
   });
+
+  it("should not label existing team models as Unavailable when access-group member lookup fails", async () => {
+    const user = userEvent.setup();
+    mockUseAllProxyModels.mockReturnValue({
+      data: { data: [{ id: "model-A" }, { id: "group-X" }] },
+      isLoading: false,
+    } as any);
+    mockUseOrganization.mockReturnValue({
+      data: createMockOrganization(["group-X"]),
+      isLoading: false,
+    } as any);
+    mockUseModelAccessGroupMembers.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      isError: true,
+    } as any);
+
+    renderWithProviders(
+      <ModelSelect onChange={mockOnChange} value={["model-A"]} context="team" organizationID="org-1" />,
+    );
+
+    await openModelList(user);
+
+    expect(screen.getByLabelText("model-A")).toBeInTheDocument();
+    expectNotOffered("Unavailable");
+    expectOffered("group-X");
+  });
 });

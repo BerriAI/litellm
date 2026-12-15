@@ -65,9 +65,10 @@ describe("filterTeamModelsByOrganization", () => {
     ]);
   });
 
-  it("matches provider and prefix wildcard patterns in organization models", () => {
+  it("matches provider and prefix wildcard patterns without offering narrower unlisted wildcards", () => {
     const allProxyModels = [
       "openai/*",
+      "openai/gpt-4*",
       "openai/gpt-4o",
       "openai/gpt-4.1",
       "openai/o1",
@@ -85,12 +86,11 @@ describe("filterTeamModelsByOrganization", () => {
     expect(filterTeamModelsByOrganization(allProxyModels, ["openai/gpt-4.*"])).toEqual(["openai/gpt-4.1"]);
   });
 
-  it("expands wildcard deployments contained inside an organization access group", () => {
+  it("expands wildcard deployments inside an organization access group to concrete models without offering the unlisted wildcard", () => {
     const allProxyModels = ["openai/*", "openai/gpt-4o", "anthropic/claude-3", "group-openai"];
     const accessGroupMembers = new Map<string, ReadonlySet<string>>([["group-openai", new Set(["openai/*"])]]);
 
     expect(filterTeamModelsByOrganization(allProxyModels, ["group-openai"], accessGroupMembers)).toEqual([
-      "openai/*",
       "openai/gpt-4o",
       "group-openai",
     ]);

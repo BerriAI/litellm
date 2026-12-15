@@ -41,13 +41,15 @@ export const filterTeamModelsByOrganization = (
   organizationModels: string[],
   accessGroupMembers?: ReadonlyMap<string, ReadonlySet<string>>,
 ): string[] => {
-  const allowedLiteral = new Set<string>();
+  const directOrganizationModels = new Set(organizationModels);
+  const allowedConcrete = new Set<string>();
   const wildcardPatterns: string[] = [];
 
   const addAllowedEntry = (entry: string) => {
-    allowedLiteral.add(entry);
     if (entry.includes("*")) {
       wildcardPatterns.push(entry);
+    } else {
+      allowedConcrete.add(entry);
     }
   };
 
@@ -61,7 +63,10 @@ export const filterTeamModelsByOrganization = (
     }
   }
 
-  return allProxyModels.filter(
-    (model) => allowedLiteral.has(model) || wildcardPatterns.some((pattern) => matchesWildcardPattern(model, pattern)),
-  );
+  return allProxyModels.filter((model) => {
+    if (model.includes("*")) {
+      return directOrganizationModels.has(model);
+    }
+    return allowedConcrete.has(model) || wildcardPatterns.some((pattern) => matchesWildcardPattern(model, pattern));
+  });
 };

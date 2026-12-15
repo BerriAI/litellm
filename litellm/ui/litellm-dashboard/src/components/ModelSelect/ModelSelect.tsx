@@ -134,11 +134,11 @@ const filterModels = (
 };
 
 const isOfferedListKnown = (
-  proxyModelsLoaded: boolean,
+  sourcesLoaded: boolean,
   context: ModelSelectProps["context"],
   organizationID: string | undefined,
   organizationModels: string[] | undefined,
-) => proxyModelsLoaded && !(context === "team" && organizationID !== undefined && organizationModels === undefined);
+) => sourcesLoaded && !(context === "team" && organizationID !== undefined && organizationModels === undefined);
 
 const unavailableGroups = (
   selectedOptions: ModelOption[],
@@ -266,11 +266,17 @@ export const ModelSelect = (props: ModelSelectProps) => {
     return sentinel === undefined ? undefined : { label: t(sentinel.labelKey), value: sentinel.value };
   };
   const selectedOptions = value.map((v) => offeredByValue.get(v) ?? sentinelOption(v) ?? { label: v, value: v });
+  const accessGroupMembersKnown = !needsAccessGroupExpansion || accessGroupMembers !== undefined;
   const groups: ModelOptionGroup[] = [
     ...unavailableGroups(
       selectedOptions,
       offeredByValue,
-      isOfferedListKnown(allProxyModels !== undefined, context, organizationID, organizationModels),
+      isOfferedListKnown(
+        allProxyModels !== undefined && accessGroupMembersKnown,
+        context,
+        organizationID,
+        organizationModels,
+      ),
       t,
     ),
     ...offeredGroups,
