@@ -1945,6 +1945,62 @@ async def test_logger_opted_out_of_message_logging_keeps_its_hook_writes_through
         (((), None),),
     )
 
+class _BodyMetadataRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.seen: tuple[tuple[object, object], ...] = ()
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        metadata: Final = kwargs["litellm_params"]["proxy_server_request"]["body"]["metadata"]
+        self.seen = (*self.seen, (metadata.get("hook_note"), metadata["payload"]))
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+class _BodyMetadataWritingRecorder(_BodyMetadataRecorder):
+    def logging_hook(self, kwargs, result, call_type):
+        kwargs["litellm_params"]["proxy_server_request"]["body"]["metadata"]["hook_note"] = HOOK_NOTE
+        return kwargs, result
+
+    async def async_logging_hook(self, kwargs, result, call_type):
+        return self.logging_hook(kwargs, result, call_type)
+
+
+@pytest.mark.usefixtures("isolate_litellm_state")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_keeps_its_body_metadata_writes_without_copying_the_payload_below(
+    call_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    opted_out_logger: Final = _BodyMetadataWritingRecorder(message_logging=False)
+    plain_logger: Final = _BodyMetadataRecorder()
+    logging_obj: Final = _logging_with_callbacks(call_type, stream=False, callbacks=[opted_out_logger, plain_logger])
+    payload: Final = [{"row": row, "labels": ["a", "b"]} for row in range(3)]
+    logging_obj.update_environment_variables(
+        model="gpt-5-mini",
+        user=None,
+        optional_params={},
+        litellm_params={
+            "litellm_call_id": call_type,
+            "metadata": {},
+            "proxy_server_request": {"body": {"metadata": {"payload": payload}}},
+        },
+        custom_llm_provider="openai",
+    )
+    reply: Final = litellm.ModelResponse(
+        choices=[litellm.Choices(message=litellm.Message(content="hello", role="assistant"))]
+    )
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert len(opted_out_logger.seen) == len(plain_logger.seen) == 1
+    assert (opted_out_logger.seen[0][0], plain_logger.seen[0][0]) == (HOOK_NOTE, None)
+    assert opted_out_logger.seen[0][1] is payload
+    assert plain_logger.seen[0][1] is payload
+
+
 class _ParentSpan:
     pass
 

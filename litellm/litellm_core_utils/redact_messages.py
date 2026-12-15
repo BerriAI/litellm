@@ -10,6 +10,7 @@
 import asyncio
 import copy
 import inspect
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
@@ -98,23 +99,28 @@ def _empty_copy_of(container: object) -> dict[object, object] | list[object]:  #
     return {} if type(container) is dict else []
 
 
+_OWN_CONTAINER_DEPTH: Final = 4
+
+
 def with_own_containers(details: Mapping[str, object]) -> Mapping[str, object]:
-    """Copies every dict and list reachable from details once, so aliases stay aliased in the copy and a write
-    through any of them stays the copy's own, while every other object, such as a span or a result, stays shared."""
+    """Copies each dict and list within four levels of details once, nearest first, so aliases stay aliased in the
+    copy and a hook's write to the call's params, metadata, tags, request body or optional params stays the copy's
+    own. Deeper containers and every other object, such as a span or a result, stay shared, so a large nested
+    payload costs no deep copy."""
     root: Final = dict(details)
     own_root: Final[dict[object, object]] = {}  # mutable-ok: filled by the walk below
     copies: Final[dict[int, dict[object, object] | list[object]]] = {id(root): own_root}  # mutable-ok: id memo
-    pending: Final[list[tuple[object, dict[object, object] | list[object]]]] = [  # mutable-ok: iterative walk
-        (root, own_root)
-    ]
+    pending: Final[deque[tuple[object, dict[object, object] | list[object], int]]] = deque(  # mutable-ok: walk queue
+        [(root, own_root, 0)]
+    )
     while pending:
-        node, own = pending.pop()
+        node, own, depth = pending.popleft()
         entries = _entries(node)
         for _, value in entries:
-            if _is_container(value) and id(value) not in copies:
+            if depth < _OWN_CONTAINER_DEPTH and _is_container(value) and id(value) not in copies:
                 child = _empty_copy_of(value)
                 copies[id(value)] = child
-                pending.append((value, child))
+                pending.append((value, child, depth + 1))
         if isinstance(own, dict):
             own.update({key: copies.get(id(value), value) for key, value in entries})
         else:
