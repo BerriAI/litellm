@@ -289,6 +289,51 @@ def test_image_generation_keeps_an_internal_prefixed_kwarg_out_of_the_provider_r
     assert sent["prompt"] == "a red circle"
 
 
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    ("model", "provider_kwargs", "expected_body"),
+    [
+        ("openai/gpt-image-1", {}, {"model": "gpt-image-1", "prompt": "a red circle", "seed": 7}),
+        ("openai/dall-e-3", {}, {"model": "dall-e-3", "prompt": "a red circle", "seed": 7}),
+        ("xai/grok-2-image", {}, {"model": "grok-2-image", "prompt": "a red circle", "seed": 7}),
+        ("azure/my-dalle", {"api_version": "2024-02-01"}, {"prompt": "a red circle", "seed": 7}),
+        ("azure_ai/flux", {"api_version": "2024-02-01"}, {"prompt": "a red circle", "seed": 7}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_image_generation_sends_extra_headers_as_headers_and_never_in_the_json_body(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    provider_kwargs: dict[str, str],
+    expected_body: dict[str, JsonValue],
+    is_async: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(url__regex=r"http://localhost:12347/.*images/generations.*").mock(
+        return_value=httpx.Response(status_code=200, json={"created": 1712697600, "data": [{"b64_json": "aW1n"}]})
+    )
+    request: Final = {
+        "model": model,
+        "prompt": "a red circle",
+        "api_base": "http://localhost:12347/v1",
+        "api_key": "fake_api_key",
+        "extra_headers": {"x-gateway-marker": "from-extra-headers"},
+        "extra_body": {"seed": 7},
+        **provider_kwargs,
+    }
+
+    if is_async:
+        await litellm.aimage_generation(**request)
+    else:
+        litellm.image_generation(**request)
+
+    assert route.call_count == 1
+    sent: Final = route.calls[0].request
+    assert json.loads(sent.content) == expected_body
+    assert sent.headers["x-gateway-marker"] == "from-extra-headers"
+
+
 @pytest.mark.parametrize(
     ("model", "answer"),
     [

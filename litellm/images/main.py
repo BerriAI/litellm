@@ -129,6 +129,17 @@ def _get_ImageEditRequestUtils() -> type["ImageEditRequestUtils"]:
     return _ImageEditRequestUtils_cache
 
 
+def _without_extra_headers_in_extra_body(optional_params: dict[str, object]) -> dict[str, object]:
+    extra_body: Final = optional_params.get("extra_body")
+    if not isinstance(extra_body, Mapping) or "extra_headers" not in extra_body:
+        return optional_params
+    body_fields: Final = {key: value for key, value in extra_body.items() if key != "extra_headers"}
+    return {
+        **{key: value for key, value in optional_params.items() if key != "extra_body"},
+        **({"extra_body": body_fields} if body_fields else {}),
+    }
+
+
 def _chatgpt_image_params(kwargs: Mapping[str, object]) -> GenericLiteLLMParams:
     from litellm.responses.utils import ResponsesAPIRequestUtils
 
@@ -516,7 +527,7 @@ def image_generation(
                 azure_ad_token=azure_ad_token,
                 azure_ad_token_provider=_token_provider_of(azure_ad_token_provider),
                 logging_obj=litellm_logging_obj,
-                optional_params=optional_params,
+                optional_params=_without_extra_headers_in_extra_body(optional_params),
                 model_response=model_response,
                 api_version=api_version,
                 aimg_generation=aimg_generation,
@@ -609,9 +620,6 @@ def image_generation(
 
             api_base = AzureFoundryModelInfo.get_api_base(api_base)
             api_key = AzureFoundryModelInfo.get_api_key(api_key, litellm_params=litellm_params_dict)
-            if extra_headers is not None:
-                optional_params["extra_headers"] = extra_headers
-
             caller_header_names = frozenset(name.lower() for name in headers)
             caller_set_auth = "api-key" in caller_header_names or "authorization" in caller_header_names
             auth_headers = (
@@ -638,7 +646,7 @@ def image_generation(
                 azure_ad_token=None,
                 azure_ad_token_provider=_token_provider_of(azure_ad_token_provider),
                 logging_obj=litellm_logging_obj,
-                optional_params=optional_params,
+                optional_params=_without_extra_headers_in_extra_body(optional_params),
                 model_response=model_response,
                 api_version=api_version,
                 aimg_generation=aimg_generation,
@@ -668,6 +676,7 @@ def image_generation(
             # Forward OpenAI organization if present (set by proxy pre-call utils)
             organization: Final = str_param(kwargs, "organization")
             sdk_max_retries: Final = 0 if is_router_call else max_retries
+            sdk_optional_params: Final = _without_extra_headers_in_extra_body(optional_params)
             return openai_chat_completions.image_generation(
                 model=model,
                 prompt=prompt,
@@ -676,7 +685,9 @@ def image_generation(
                 api_base=api_base,
                 logging_obj=litellm_logging_obj,
                 optional_params=(
-                    optional_params if sdk_max_retries is None else {**optional_params, "max_retries": sdk_max_retries}
+                    sdk_optional_params
+                    if sdk_max_retries is None
+                    else {**sdk_optional_params, "max_retries": sdk_max_retries}
                 ),
                 model_response=model_response,
                 organization=organization,
