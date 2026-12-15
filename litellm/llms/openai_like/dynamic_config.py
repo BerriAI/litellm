@@ -13,6 +13,7 @@ from pydantic import TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.model_cost_table import FailedLookup, VersionCached
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     handle_messages_with_content_list_to_str_conversion,
     handle_messages_with_text_only_content_lists_as_str,
@@ -24,6 +25,7 @@ from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.llms.openai_like.chat.transformation import OpenAILikeChatConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues, ResponsesAPIOptionalRequestParams
+from litellm.types.utils import ProviderSpecificModelInfo
 
 from .json_loader import AcceptedValue, SimpleProviderConfig
 
@@ -53,27 +55,21 @@ def web_search_requests_from_tool_usage(payload: object) -> int | None:
     return calls if calls > 0 else None
 
 
-def _function_calling_disabled(model: str, provider: SimpleProviderConfig) -> bool:
-    from litellm.utils import (
-        ModelInfoLookupMiss,
-        is_explicitly_disabled_factory,
-        lookup_catalog_model_info,
-        supports_function_calling,
-    )
+@VersionCached
+def _may_have_shipped_row(model: str, provider_slug: str) -> bool | FailedLookup[bool]:
+    from litellm.utils import ModelInfoLookupMiss, lookup_catalog_model_info
 
-    provider_disables: Final = provider.provider_info.get("supports_function_calling") is False
-    row: Final = lookup_catalog_model_info(model, provider.slug)
+    row: Final = lookup_catalog_model_info(model, provider_slug)
     if isinstance(row, ModelInfoLookupMiss):
-        return provider_disables
-    if supports_function_calling(model=model, custom_llm_provider=provider.slug):
-        return False
-    return (
-        provider_disables
-        or row["key"] in GetModelCostMap.loaded_model_cost_map()
-        or is_explicitly_disabled_factory(
-            model=model, custom_llm_provider=provider.slug, key="supports_function_calling"
-        )
-    )
+        return FailedLookup(True) if row.tripped else False
+    return row["key"] in GetModelCostMap.loaded_model_cost_map()
+
+
+def provider_info_for_model(model: str, provider: SimpleProviderConfig) -> ProviderSpecificModelInfo:
+    declared: Final = provider.provider_info.get("supports_function_calling")
+    if declared is not None or _may_have_shipped_row(model, provider.slug):
+        return provider.provider_info
+    return {**provider.provider_info, "supports_function_calling": True}
 
 
 def _flattened_messages(
@@ -333,9 +329,9 @@ def create_config_class(provider: SimpleProviderConfig):
             return ensure_api_route(api_base or provider.default_base_url(model), "chat/completions")
 
         def get_supported_openai_params(self, model: str) -> list[str]:
-            """Get supported OpenAI params, excluding tool-related params for models known not to support
-            function calling."""
-            from litellm.utils import supports_reasoning
+            """Get supported OpenAI params, excluding tool-related params for models
+            that don't support function calling."""
+            from litellm.utils import supports_function_calling, supports_reasoning
 
             inherited_params: Final = _PARAM_NAMES_ADAPTER.validate_python(
                 super().get_supported_openai_params(model=model)
@@ -345,7 +341,9 @@ def create_config_class(provider: SimpleProviderConfig):
                 *(param for param in provider.extra_supported_params if param not in inherited_params),
             ]
 
-            if _function_calling_disabled(model=model, provider=provider):
+            _supports_fc: Final = supports_function_calling(model=model, custom_llm_provider=provider.slug)
+
+            if not _supports_fc:
                 tool_params: Final = [
                     "tools",
                     "tool_choice",

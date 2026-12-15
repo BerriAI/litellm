@@ -82,7 +82,8 @@ That's it! The provider will be automatically loaded and available.
     // Optional: Capabilities every model of this provider has, used when a
     // model has no cost map row or its row leaves the field unset. Tool params
     // reach a model with no built-in cost map row unless supports_function_calling
-    // is false here
+    // is false here. To keep them from one deployment only, set
+    // additional_drop_params: ["tools", "tool_choice"] in its litellm_params
     "provider_info": {
       "supports_function_calling": true
     }
