@@ -489,6 +489,12 @@ async def test_aresponses_sends_a_declared_level_the_model_map_disables(
             {"reasoning": {"effort": "none"}, "temperature": 0.5, "top_p": 0.9},
         ),
         ("responses-deployment", "azure/eu/gpt-5.4-mini", {"effort": "low"}, {"reasoning": {"effort": "low"}}),
+        (
+            "responses-deployment",
+            "custom-pricing/gpt-5.6-terra",
+            {"effort": "low"},
+            {"reasoning": {"effort": "low"}, "temperature": 0.5, "top_p": 0.9},
+        ),
         ("responses-deployment", "azure/o3", None, {"temperature": 0.5, "top_p": 0.9}),
         (
             "gpt-5.6-terra",
@@ -507,6 +513,7 @@ async def test_aresponses_sends_a_declared_level_the_model_map_disables(
         "alias-of-regional-gpt-5-not-reasoning-by-default",
         "alias-of-regional-gpt-5-not-reasoning",
         "alias-of-regional-gpt-5-reasoning",
+        "alias-with-uncatalogued-base-model-ending-in-a-model-name",
         "alias-of-o-series-keeps-the-name-rules",
         "gpt-5-name-keeps-its-own-effort-levels",
         "gpt-5-name-keeps-its-own-sampling-rules",

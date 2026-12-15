@@ -246,10 +246,10 @@ def _param_mapping_model(config: BaseResponsesAPIConfig, model: str, base_model:
     if litellm.openaiOSeriesConfig.is_model_o_series_model(model=base_model):
         return model
     provider: Final = config.custom_llm_provider.value
+    if not has_catalog_entry(base_model, provider):
+        return model
     global_row: Final = base_model.rsplit("/", 1)[-1]
-    if has_catalog_entry(global_row, provider):
-        return global_row
-    return base_model if has_catalog_entry(base_model, provider) else model
+    return global_row if has_catalog_entry(global_row, provider) else base_model
 
 
 class ResponsesAPIRequestUtils:
