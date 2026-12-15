@@ -10,6 +10,7 @@ import ast
 import asyncio
 import contextlib
 import contextvars
+import logging
 import os
 import re
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -4389,3 +4390,147 @@ def test_the_prisma_crud_scan_finds_every_receiver_and_table_form_and_reports_a_
     }
     unresolved: Final = sorted(site.location for site in sites if site.table_name not in _PRISMA_MODEL_BY_TABLE_NAME)
     assert unresolved == ["litellm/proxy/calls.py:6", "litellm/proxy/calls.py:7"]
+
+
+# --------------------------------------------------------------------------- #
+#  server_span_metadata_keys
+# --------------------------------------------------------------------------- #
+
+_SERVER_SPAN_KEYS: Final = ("spend_logs_metadata.decision", "spend_logs_metadata.detail.rule")
+_STAMPED_PREFIX: Final = "litellm.metadata.spend_logs_metadata."
+
+
+def _registered_logger_listing(
+    monkeypatch: pytest.MonkeyPatch, keys: tuple[str, ...]
+) -> tuple[OpenTelemetryV2, InMemorySpanExporter]:
+    from litellm.proxy import proxy_server
+
+    logger, exporter = _logger(config=OpenTelemetryV2Config(exporter="in_memory", server_span_metadata_keys=keys))
+    monkeypatch.setattr(proxy_server, "open_telemetry_logger", logger)
+    return logger, exporter
+
+
+def _stamped_spend_logs_metadata(span: ReadableSpan) -> dict[str, object]:
+    return {name: value for name, value in (span.attributes or {}).items() if "spend_logs_metadata" in name}
+
+
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+def test_listed_spend_logs_metadata_is_stamped_on_the_server_span_alone(monkeypatch: pytest.MonkeyPatch, field: str):
+    from litellm.integrations.otel import runtime
+
+    logger, exporter = _registered_logger_listing(monkeypatch, _SERVER_SPAN_KEYS)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    values: Final = {"decision": "allow", "detail": {"rule": "pii", "score": 0.5}, "private": "unlisted"}
+    with trace.use_span(server, end_on_exit=False), logger.start_phase_span("auth /chat/completions"):
+        runtime.stamp_server_span_metadata({"model": "gpt-4o", field: {"spend_logs_metadata": values}})
+    server.end()
+
+    by_name: Final = {span.name: span for span in exporter.get_finished_spans()}
+    assert _stamped_spend_logs_metadata(by_name[LITELLM_PROXY_REQUEST_SPAN_NAME]) == {
+        _STAMPED_PREFIX + "decision": "allow",
+        _STAMPED_PREFIX + "detail.rule": "pii",
+    }
+    assert _stamped_spend_logs_metadata(by_name["auth /chat/completions"]) == {}
+
+
+def test_a_later_stamp_replaces_the_value_and_adds_the_keys_written_since(monkeypatch: pytest.MonkeyPatch):
+    from litellm.integrations.otel import runtime
+
+    logger, exporter = _registered_logger_listing(monkeypatch, _SERVER_SPAN_KEYS)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    data: Final[dict[str, dict[str, dict[str, object]]]] = {
+        "metadata": {"spend_logs_metadata": {"decision": "pending"}}
+    }
+    runtime.stamp_server_span_metadata(data)
+    data["metadata"]["spend_logs_metadata"].update({"decision": "block", "detail": {"rule": "secrets"}})
+    runtime.stamp_server_span_metadata(data)
+    server.end()
+
+    (span,) = exporter.get_finished_spans()
+    assert _stamped_spend_logs_metadata(span) == {
+        _STAMPED_PREFIX + "decision": "block",
+        _STAMPED_PREFIX + "detail.rule": "secrets",
+    }
+
+
+@pytest.mark.parametrize(
+    "values,stamped",
+    [
+        ({"decision": "x" * 128}, {_STAMPED_PREFIX + "decision": "x" * 128}),
+        ({"decision": "x" * 129, "detail": {"rule": "pii"}}, {_STAMPED_PREFIX + "detail.rule": "pii"}),
+        (
+            {"decision": 3, "detail": {"rule": False}},
+            {_STAMPED_PREFIX + "decision": "3", _STAMPED_PREFIX + "detail.rule": "False"},
+        ),
+        ({"decision": ["allow"], "detail": {"rule": {"id": "pii"}}}, {}),
+        ({"decision": "", "detail": "not-an-object"}, {}),
+        ({"other": "allow"}, {}),
+        ("decision=allow", {}),
+        (None, {}),
+    ],
+)
+def test_server_span_metadata_values_that_are_stamped(
+    monkeypatch: pytest.MonkeyPatch, values: object, stamped: dict[str, object]
+):
+    from litellm.integrations.otel import runtime
+
+    logger, exporter = _registered_logger_listing(monkeypatch, _SERVER_SPAN_KEYS)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    runtime.stamp_server_span_metadata({"metadata": {"spend_logs_metadata": values}})
+    server.end()
+
+    (span,) = exporter.get_finished_spans()
+    assert _stamped_spend_logs_metadata(span) == stamped
+
+
+def test_no_listed_key_stamps_nothing(monkeypatch: pytest.MonkeyPatch):
+    from litellm.integrations.otel import runtime
+
+    logger, exporter = _registered_logger_listing(monkeypatch, ())
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    runtime.stamp_server_span_metadata({"metadata": {"spend_logs_metadata": {"decision": "allow"}}})
+    server.end()
+
+    (span,) = exporter.get_finished_spans()
+    assert dict(span.attributes or {}) == {}
+
+
+def test_stamp_after_the_server_span_ended_is_dropped_without_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    from litellm.integrations.otel import runtime
+
+    logger, exporter = _registered_logger_listing(monkeypatch, _SERVER_SPAN_KEYS)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    server.end()
+    with caplog.at_level(logging.WARNING):
+        runtime.stamp_server_span_metadata({"metadata": {"spend_logs_metadata": {"decision": "allow"}}})
+
+    (span,) = exporter.get_finished_spans()
+    assert dict(span.attributes or {}) == {}
+    assert [record.message for record in caplog.records] == []
+
+
+def test_failed_request_carries_the_listed_spend_logs_metadata_on_the_server_span(monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    logger, exporter = _registered_logger_listing(monkeypatch, _SERVER_SPAN_KEYS)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    asyncio.run(
+        logger.async_post_call_failure_hook(
+            request_data={"litellm_metadata": {"spend_logs_metadata": {"decision": "block"}}},
+            original_exception=_proxy_exc("blocked by a guardrail", 400),
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+    )
+    server.end()
+
+    (span,) = exporter.get_finished_spans()
+    assert _stamped_spend_logs_metadata(span) == {_STAMPED_PREFIX + "decision": "block"}
+    assert span.attributes["litellm.provider.error.code"] == "400"

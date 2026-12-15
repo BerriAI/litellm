@@ -89,7 +89,7 @@ from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyRespons
 from litellm.integrations.custom_logger import subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
 from litellm.integrations.custom_logger_v2.legacy import hook_subscribers
-from litellm.integrations.otel.runtime import phase_event
+from litellm.integrations.otel.runtime import phase_event, stamp_server_span_metadata
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     HiddenParamsAsyncIteratorWrapper,
     get_hidden_params_dict,
@@ -4664,6 +4664,9 @@ class ProxyBaseLLMRequestProcessing:
             del tasks
 
         response = responses[1]
+        stamp_server_span_metadata(
+            self.data  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
+        )
         reads_on: Final = read_stream_on_after_disconnect and general_settings.get("cancel_on_disconnect") is not True
         if reads_on and isinstance(responses[1], OutlivesItsConsumer):
             responses[1].outlive_consumer_until_settled()
@@ -4913,6 +4916,9 @@ class ProxyBaseLLMRequestProcessing:
                 data=self.data,
                 user_api_key_dict=user_api_key_dict,
                 response=response,
+            )
+            stamp_server_span_metadata(
+                self.data  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
             )
             record_served_output_texts(logging_obj.model_call_details, served_output_texts(response))
             request_metadata_bucket: Final[object] = get_or_create_metadata_bucket(self.data)[1]  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # self.data is an untyped dict

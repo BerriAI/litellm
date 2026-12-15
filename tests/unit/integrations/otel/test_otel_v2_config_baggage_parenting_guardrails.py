@@ -443,3 +443,27 @@ def test_metric_metadata_keys_of_the_wrong_shape_keep_the_logger_running(caplog:
     with caplog.at_level(logging.ERROR, logger="LiteLLM"):
         logger: Final = OpenTelemetryV2(metric_metadata_keys=None)
     assert logger.config.metric_metadata_keys == ()
+
+
+# --------------------------------------------------------------------------- #
+#  Server span metadata keys
+# --------------------------------------------------------------------------- #
+
+
+def test_server_span_metadata_keys_default_to_empty():
+    assert OpenTelemetryV2Config().server_span_metadata_keys == ()
+
+
+def test_server_span_metadata_keys_from_env_csv(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(
+        "LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS", "spend_logs_metadata.decision, spend_logs_metadata.detail.rule"
+    )
+    assert OpenTelemetryV2Config().server_span_metadata_keys == (
+        "spend_logs_metadata.decision",
+        "spend_logs_metadata.detail.rule",
+    )
+
+
+def test_server_span_metadata_keys_from_config_yaml_kwargs():
+    logger: Final = OpenTelemetryV2(server_span_metadata_keys=["spend_logs_metadata.decision"])
+    assert logger.config.server_span_metadata_keys == ("spend_logs_metadata.decision",)

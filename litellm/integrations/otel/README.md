@@ -406,9 +406,16 @@ lives in [`plumbing/`](./plumbing):
   bills per request on a hosted backend and leaves a histogram that cannot be
   aggregated. So client-supplied and per-request metadata (`requester_metadata`,
   `spend_logs_metadata`, `user_api_key_end_user_id`, `requester_ip_address`) is
-  metric-ineligible and stays on the span, where cardinality is free, unless the
-  operator lists a `requester_metadata.<key>` in `metric_metadata_keys`
-  (`LITELLM_OTEL_METRIC_METADATA_KEYS`). Each listed key is added on top of the
+  metric-ineligible. It belongs on spans, where cardinality is free:
+  `user_api_key_end_user_id` and `requester_ip_address` are stamped by default, and
+  a `requester_metadata` or `spend_logs_metadata` key is stamped only when the
+  operator lists it. `baggage_metadata_keys` reads a listed `requester_metadata.<key>`
+  at auth and puts it on every span. `server_span_metadata_keys`
+  (`LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS`) puts a listed `spend_logs_metadata.<key>`
+  on the server span alone, as `litellm.metadata.spend_logs_metadata.<key>`, read
+  after the guardrails ran, so a value a guardrail wrote after auth is included. Values over 128 characters are dropped. The one
+  way onto metrics is a `requester_metadata.<key>` the operator lists in
+  `metric_metadata_keys` (`LITELLM_OTEL_METRIC_METADATA_KEYS`). Each listed key is added on top of the
   ceiling, after the filter, as `litellm.metadata.<key>`. A worker keeps the first 100
   label sets that carry listed values, each counted with the metric's other labels;
   later requests are recorded without the listed keys, so the setting adds at most 100

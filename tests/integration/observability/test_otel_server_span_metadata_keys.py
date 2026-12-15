@@ -1,0 +1,353 @@
+"""OTel v2 stamps the ``spend_logs_metadata`` keys an operator lists in ``callback_settings.otel.server_span_metadata_keys``
+onto the request's SERVER span as ``litellm.metadata.spend_logs_metadata.<key>``, read after the guardrails ran, so a
+value a guardrail wrote after auth sits next to the caller's. Nothing unlisted is stamped, and with no list
+no span carries any of it."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final, Literal
+
+import httpx
+import pytest
+import yaml
+from integration._support.client import Gateway, eventually, gateway_from_environment
+from integration._support.openai_wire import answering_model_discovery, chat_reply, openai_error, responses_reply
+from integration._support.otlp_sink import Span, owned_sinks, recorded_spans, spans_for_trace
+from integration._support.process import owned_proxy_process
+from integration._support.wire import Reply, Request, Wire, wire_server
+from pydantic import JsonValue, TypeAdapter
+
+SERVER_KIND: Final = 2
+PREFIX: Final = "litellm.metadata.spend_logs_metadata."
+CALLER_TAG: Final = PREFIX + "caller_tag"
+DECISION: Final = PREFIX + "gr_decision"
+RULE: Final = PREFIX + "gr_detail.rule"
+POST_DECISION: Final = PREFIX + "post_decision"
+LISTED_KEYS: Final = (
+    "spend_logs_metadata.caller_tag",
+    "spend_logs_metadata.gr_decision",
+    "spend_logs_metadata.gr_detail.rule",
+    "spend_logs_metadata.post_decision",
+)
+DECISION_GUARDRAIL: Final = "decision-guardrail"
+POST_CALL_GUARDRAIL: Final = "post-call-decision-guardrail"
+APPLIED_GUARDRAILS_HEADER: Final = "x-litellm-applied-guardrails"
+BLOCK: Final = "block-"
+FAIL_UPSTREAM: Final = "fail-upstream-"
+MAX_VALUE_LENGTH: Final = 128
+_CONFIG: Final = TypeAdapter(dict[str, JsonValue])
+_BODY: Final = TypeAdapter(dict[str, JsonValue])
+
+Endpoint = Literal["/v1/chat/completions", "/v1/messages", "/v1/responses"]
+ENDPOINTS: Final[tuple[Endpoint, ...]] = ("/v1/chat/completions", "/v1/messages", "/v1/responses")
+
+_GUARDRAIL_MODULE: Final = f'''from fastapi import HTTPException
+
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_guardrails_header
+
+
+def _spend_logs_metadata(data):
+    bucket = data.setdefault("litellm_metadata" if "litellm_metadata" in data else "metadata", {{}})
+    values = bucket.get("spend_logs_metadata") or {{}}
+    bucket["spend_logs_metadata"] = values
+    return values
+
+
+class DecisionGuardrail(CustomGuardrail):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        add_guardrail_to_applied_guardrails_header(data, self.guardrail_name)
+        values = _spend_logs_metadata(data)
+        tag = str(values.get("caller_tag", ""))
+        blocked = tag.startswith("{BLOCK}")
+        values["gr_decision"] = ("block:" if blocked else "allow:") + tag
+        values["gr_detail"] = {{"rule": "pii", "score": 0.5}}
+        values["gr_private"] = "private:" + tag
+        if blocked:
+            raise HTTPException(status_code=400, detail={{"error": "blocked by the decision guardrail"}})
+        return data
+
+
+class PostCallDecisionGuardrail(CustomGuardrail):
+    async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        add_guardrail_to_applied_guardrails_header(data, self.guardrail_name)
+        values = _spend_logs_metadata(data)
+        values["post_decision"] = "passed:" + str(values.get("caller_tag", ""))
+        return response
+'''
+
+
+def _provider(request: Request) -> Reply:
+    body: Final = _BODY.validate_json(request.body)
+    if FAIL_UPSTREAM.encode() in request.body:
+        return openai_error(500)
+    stream: Final = body.get("stream") is True
+    if request.target.endswith("/responses"):
+        return responses_reply("resp_" + uuid.uuid4().hex, "gpt-4o-mini", "ok", stream=stream)
+    return chat_reply("chatcmpl-" + uuid.uuid4().hex, "gpt-4o-mini", "ok", stream=stream)
+
+
+def _write_config(directory: Path, sink: str, keys: tuple[str, ...] | None) -> Path:
+    module: Final = "decision_guardrails_" + uuid.uuid4().hex
+    (directory / f"{module}.py").write_text(_GUARDRAIL_MODULE)
+    config: Final = _CONFIG.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
+    settings: Final = _CONFIG.validate_python(config.get("litellm_settings", {}))
+    configured: Final = {
+        **config,
+        "litellm_settings": {**settings, "callbacks": ["otel"]},
+        "callback_settings": {
+            "otel": {
+                "exporter": "http/json",
+                "endpoint": sink,
+                "use_simple_processor": True,
+                **({} if keys is None else {"server_span_metadata_keys": list(keys)}),
+            }
+        },
+        "guardrails": [
+            {
+                "guardrail_name": DECISION_GUARDRAIL,
+                "litellm_params": {
+                    "guardrail": f"{module}.DecisionGuardrail",
+                    "mode": "pre_call",
+                    "default_on": True,
+                },
+            },
+            {
+                "guardrail_name": POST_CALL_GUARDRAIL,
+                "litellm_params": {"guardrail": f"{module}.PostCallDecisionGuardrail", "mode": "post_call"},
+            },
+        ],
+    }
+    path: Final = directory / f"otel-server-span-metadata-keys-{uuid.uuid4().hex}.yaml"
+    path.write_text(yaml.safe_dump(configured))
+    return path
+
+
+def _request_body(endpoint: Endpoint, model: str, prompt: str, stream: bool) -> dict[str, JsonValue]:
+    if endpoint == "/v1/responses":
+        return {"model": model, "input": prompt, "stream": stream}
+    messages: Final[list[JsonValue]] = [{"role": "user", "content": prompt}]
+    if endpoint == "/v1/messages":
+        return {"model": model, "max_tokens": 16, "messages": messages, "stream": stream}
+    return {"model": model, "messages": messages, "stream": stream, "num_retries": 0}
+
+
+@dataclass(frozen=True, slots=True)
+class Sent:
+    response: httpx.Response
+    trace_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class Rig:
+    proxy: Gateway
+    sink: str
+    upstream: Wire
+
+    def send(
+        self,
+        key: str,
+        model: str,
+        caller_tag: str,
+        *,
+        endpoint: Endpoint = "/v1/chat/completions",
+        stream: bool = False,
+        prompt: str = "hi",
+        guardrails: tuple[str, ...] = (),
+    ) -> Sent:
+        """One request whose caller sets ``spend_logs_metadata.caller_tag``, in the body on chat completions and in
+        the ``x-litellm-spend-logs-metadata`` header on the endpoints whose body has no free-form metadata."""
+        trace_id: Final = uuid.uuid4().hex
+        spend_logs_metadata: Final[dict[str, JsonValue]] = {"caller_tag": caller_tag, "caller_private": "unlisted"}
+        in_body: Final = endpoint == "/v1/chat/completions"
+        response: Final = self.proxy.request(
+            "POST",
+            endpoint,
+            {
+                **_request_body(endpoint, model, prompt, stream),
+                **({"metadata": {"spend_logs_metadata": spend_logs_metadata}} if in_body else {}),
+                **({"guardrails": list(guardrails)} if guardrails else {}),
+            },
+            key=key,
+            headers={
+                "traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01",
+                **({} if in_body else {"x-litellm-spend-logs-metadata": json.dumps(spend_logs_metadata)}),
+            },
+        )
+        return Sent(response, trace_id)
+
+    def spans(self, since: int, trace_id: str, *, with_model_call: bool = True) -> tuple[Span, ...]:
+        return eventually(
+            lambda: spans_for_trace(recorded_spans(self.sink, since)[1], trace_id),
+            lambda found: bool(_server_spans(found)) and (not with_model_call or bool(_model_call_spans(found))),
+            seconds=40,
+        )
+
+
+def _server_spans(spans: tuple[Span, ...]) -> tuple[Span, ...]:
+    return tuple(span for span in spans if span["kind"] == SERVER_KIND)
+
+
+def _model_call_spans(spans: tuple[Span, ...]) -> tuple[Span, ...]:
+    return tuple(span for span in spans if "gen_ai.operation.name" in span["attributes"])
+
+
+def _stamped(span: Span) -> dict[str, JsonValue]:
+    return {name: value for name, value in span["attributes"].items() if "spend_logs_metadata" in name}
+
+
+def _stamped_off_the_server_span(spans: tuple[Span, ...]) -> list[tuple[str, dict[str, JsonValue]]]:
+    return [(span["name"], _stamped(span)) for span in spans if span["kind"] != SERVER_KIND and _stamped(span)]
+
+
+def _leaked(spans: tuple[Span, ...], *markers: str) -> list[tuple[str, str]]:
+    return [
+        (span["name"], name)
+        for span in spans
+        for name, value in span["attributes"].items()
+        if any(marker in json.dumps(value) for marker in markers)
+    ]
+
+
+@contextmanager
+def _owned_rig(directory: Path, keys: tuple[str, ...] | None) -> Iterator[Rig]:
+    with (
+        wire_server(answering_model_discovery(_provider)) as upstream,
+        owned_sinks(directory / "sinks") as sinks,
+        gateway_from_environment() as gateway,
+        owned_proxy_process(
+            gateway,
+            directory,
+            {"LITELLM_OTEL_V2": "1", "NO_PROXY": "127.0.0.1,localhost"},
+            config=_write_config(directory, sinks.operator, keys),
+            remove_environment=(
+                "OTEL_ENDPOINT",
+                "OTEL_EXPORTER",
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+                "LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS",
+                "LITELLM_OTEL_BAGGAGE_METADATA_KEYS",
+            ),
+            workers=2,
+        ) as owned,
+    ):
+        yield Rig(owned.gateway, sinks.operator, upstream)
+
+
+@pytest.fixture(scope="module")
+def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
+    with _owned_rig(tmp_path_factory.mktemp("otel-server-span-metadata-keys"), LISTED_KEYS) as owned:
+        yield owned
+
+
+@pytest.fixture(scope="module")
+def unlisted_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
+    with _owned_rig(tmp_path_factory.mktemp("otel-server-span-metadata-unlisted"), None) as owned:
+        yield owned
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["sync", "stream"])
+@pytest.mark.parametrize("endpoint", ENDPOINTS)
+def test_caller_and_guardrail_values_are_on_the_server_span_only(rig: Rig, endpoint: Endpoint, stream: bool) -> None:
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model(api_base=rig.upstream.url + "/v1")
+        key: Final = scenario.key()
+        tag: Final = "tag-" + uuid.uuid4().hex
+        since: Final = recorded_spans(rig.sink)[0]
+        sent: Final = rig.send(key, model, tag, endpoint=endpoint, stream=stream)
+        assert sent.response.status_code == 200, sent.response.text
+        assert DECISION_GUARDRAIL in sent.response.headers.get(APPLIED_GUARDRAILS_HEADER, ""), sent.response.headers
+        spans: Final = rig.spans(since, sent.trace_id)
+
+    assert [_stamped(span) for span in _server_spans(spans)] == [
+        {CALLER_TAG: tag, DECISION: "allow:" + tag, RULE: "pii"}
+    ], [(span["name"], sorted(span["attributes"])) for span in spans]
+    assert _stamped_off_the_server_span(spans) == []
+    assert _leaked(spans, "private:" + tag, "unlisted") == []
+
+
+def test_post_call_guardrail_value_is_on_the_server_span(rig: Rig) -> None:
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model(api_base=rig.upstream.url + "/v1")
+        key: Final = scenario.key()
+        tag: Final = "tag-" + uuid.uuid4().hex
+        since: Final = recorded_spans(rig.sink)[0]
+        sent: Final = rig.send(key, model, tag, guardrails=(POST_CALL_GUARDRAIL,))
+        assert sent.response.status_code == 200, sent.response.text
+        assert POST_CALL_GUARDRAIL in sent.response.headers.get(APPLIED_GUARDRAILS_HEADER, ""), sent.response.headers
+        spans: Final = rig.spans(since, sent.trace_id)
+
+    assert [_stamped(span) for span in _server_spans(spans)] == [
+        {CALLER_TAG: tag, DECISION: "allow:" + tag, RULE: "pii", POST_DECISION: "passed:" + tag}
+    ], [(span["name"], sorted(span["attributes"])) for span in spans]
+
+
+@pytest.mark.parametrize("endpoint", ENDPOINTS)
+def test_blocked_request_carries_the_decision_that_blocked_it(rig: Rig, endpoint: Endpoint) -> None:
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model(api_base=rig.upstream.url + "/v1")
+        key: Final = scenario.key()
+        tag: Final = BLOCK + uuid.uuid4().hex
+        since: Final = recorded_spans(rig.sink)[0]
+        sent: Final = rig.send(key, model, tag, endpoint=endpoint)
+        assert sent.response.status_code == 400, sent.response.text
+        assert "blocked by the decision guardrail" in sent.response.text, sent.response.text
+        spans: Final = rig.spans(since, sent.trace_id, with_model_call=False)
+
+    assert [_stamped(span) for span in _server_spans(spans)] == [
+        {CALLER_TAG: tag, DECISION: "block:" + tag, RULE: "pii"}
+    ], [(span["name"], sorted(span["attributes"])) for span in spans]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["sync", "stream"])
+def test_failed_provider_call_keeps_the_values_on_the_server_span(rig: Rig, stream: bool) -> None:
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model(api_base=rig.upstream.url + "/v1")
+        key: Final = scenario.key()
+        tag: Final = "tag-" + uuid.uuid4().hex
+        since: Final = recorded_spans(rig.sink)[0]
+        sent: Final = rig.send(key, model, tag, stream=stream, prompt=FAIL_UPSTREAM + tag)
+        assert sent.response.status_code >= 500, sent.response.text
+        spans: Final = rig.spans(since, sent.trace_id)
+
+    assert [_stamped(span) for span in _server_spans(spans)] == [
+        {CALLER_TAG: tag, DECISION: "allow:" + tag, RULE: "pii"}
+    ], [(span["name"], sorted(span["attributes"])) for span in spans]
+
+
+def test_value_over_the_length_limit_is_left_off_and_the_rest_stay(rig: Rig) -> None:
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model(api_base=rig.upstream.url + "/v1")
+        key: Final = scenario.key()
+        tag: Final = uuid.uuid4().hex.ljust(MAX_VALUE_LENGTH + 1 - len("allow:"), "x")
+        since: Final = recorded_spans(rig.sink)[0]
+        sent: Final = rig.send(key, model, tag)
+        assert sent.response.status_code == 200, sent.response.text
+        spans: Final = rig.spans(since, sent.trace_id)
+
+    assert len(tag) <= MAX_VALUE_LENGTH < len("allow:" + tag)
+    assert [_stamped(span) for span in _server_spans(spans)] == [{CALLER_TAG: tag, RULE: "pii"}], [
+        (span["name"], sorted(span["attributes"])) for span in spans
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["sync", "stream"])
+def test_without_the_setting_no_span_carries_spend_logs_metadata(unlisted_rig: Rig, stream: bool) -> None:
+    rig: Final = unlisted_rig
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model(api_base=rig.upstream.url + "/v1")
+        key: Final = scenario.key()
+        tag: Final = "tag-" + uuid.uuid4().hex
+        since: Final = recorded_spans(rig.sink)[0]
+        sent: Final = rig.send(key, model, tag, stream=stream)
+        assert sent.response.status_code == 200, sent.response.text
+        assert DECISION_GUARDRAIL in sent.response.headers.get(APPLIED_GUARDRAILS_HEADER, ""), sent.response.headers
+        spans: Final = rig.spans(since, sent.trace_id)
+
+    assert [(span["name"], _stamped(span)) for span in spans if _stamped(span)] == []
+    assert _leaked(spans, tag) == []

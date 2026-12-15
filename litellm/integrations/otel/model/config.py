@@ -361,6 +361,18 @@ class OpenTelemetryV2Config(BaseSettings):
             "``callback_settings.otel.metric_metadata_keys`` in config.yaml."
         ),
     )
+    server_span_metadata_keys: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(),
+        validation_alias=AliasChoices("server_span_metadata_keys", "LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS"),
+        description=(
+            "Keys of the request's ``spend_logs_metadata``, written ``spend_logs_metadata.<key>``, "
+            "stamped on the request's server span as ``litellm.metadata.spend_logs_metadata.<key>`` "
+            "read after the guardrails ran, so a value a guardrail wrote is included. Empty "
+            "by default. A value over 128 characters is dropped. Configure via the "
+            "``LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS`` env var (comma-separated) or "
+            "``callback_settings.otel.server_span_metadata_keys`` in config.yaml."
+        ),
+    )
     baggage_team_metadata_keys: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: list(DEFAULT_BAGGAGE_TEAM_METADATA_KEYS),
         validation_alias=AliasChoices("baggage_team_metadata_keys", "LITELLM_OTEL_BAGGAGE_TEAM_METADATA_KEYS"),
@@ -395,6 +407,7 @@ class OpenTelemetryV2Config(BaseSettings):
         "baggage_promoted_keys",
         "baggage_metadata_keys",
         "baggage_team_metadata_keys",
+        "server_span_metadata_keys",
         "mapper_names",
         mode="before",
     )

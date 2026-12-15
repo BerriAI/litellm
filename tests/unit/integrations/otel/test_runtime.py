@@ -78,6 +78,12 @@ def test_phase_event_no_ops_when_runtime_absent(monkeypatch):
     assert runtime.phase_event("litellm.request.body_received", {"litellm.request.body_bytes": 3}) is None
 
 
+def test_stamp_server_span_metadata_no_ops_when_runtime_absent(monkeypatch):
+    monkeypatch.setattr(runtime, "_otel_runtime", lambda: None)
+
+    assert runtime.stamp_server_span_metadata({"metadata": {"spend_logs_metadata": {"decision": "allow"}}}) is None
+
+
 def test_phase_span_does_not_import_the_proxy_in_an_sdk_process(monkeypatch):
     import litellm.proxy
 

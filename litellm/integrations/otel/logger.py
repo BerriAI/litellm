@@ -31,7 +31,7 @@ from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.otel.emitter import SpanEmitter, stamp_error
 from litellm.integrations.otel.mappers import resolve_mappers
-from litellm.integrations.otel.model.baggage import promoted_baggage
+from litellm.integrations.otel.model.baggage import promoted_baggage, promoted_metadata
 from litellm.integrations.otel.model.config import (
     DEFAULT_EMIT_BACKGROUND_SERVICE_SPANS,
     ExcludedServicesScope,
@@ -45,6 +45,7 @@ from litellm.integrations.otel.model.metadata import (
     LLMCallEvent,
     RequestIdentity,
     auth_metadata,
+    flatten_metadata,
     metadata_from_request_data,
     model_from_request_data,
 )
@@ -83,6 +84,7 @@ from litellm.integrations.otel.plumbing.context import (
 )
 from litellm.integrations.otel.plumbing.events import GenAIEventRecorder
 from litellm.integrations.otel.plumbing.metrics import (
+    METRIC_METADATA_VALUE_MAX_LENGTH,
     GenAIMetricRecorder,
     create_genai_metrics,
 )
@@ -98,6 +100,7 @@ from litellm.integrations.otel.plumbing.providers import (
     resolve_meter_provider,
 )
 from litellm.integrations.otel.plumbing.routing import TenantTracerCache
+from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
 from litellm.types.utils import captures_span_content
 
 if TYPE_CHECKING:
@@ -900,6 +903,28 @@ class OpenTelemetryV2(CustomLogger):
         if is_recordable_span(span):
             span.add_event(name, attributes)
 
+    def stamp_server_span_metadata(self, request_data: object) -> None:
+        """Put the ``server_span_metadata_keys`` values ``request_data`` holds now on the request's server span.
+
+        The span takes attributes only until the response's last byte is sent, so this
+        runs on the request's own task: when the model call returns, after the post-call
+        guardrails of a non-streaming response, and when the request fails.
+        """
+        keys: Final = self.config.server_span_metadata_keys
+        span: Final = request_root_span()
+        if not keys or span is None or not span.is_recording():
+            return
+        data: Final = as_str_mapping(request_data) or {}
+        logged: Final = as_str_mapping(data.get(get_metadata_variable_name_from_kwargs(data))) or {}
+        values: Final = dict(flatten_metadata({"spend_logs_metadata": logged.get("spend_logs_metadata")}))
+        span.set_attributes(
+            {
+                name: value
+                for name, value in promoted_metadata(values, keys).items()
+                if len(value) <= METRIC_METADATA_VALUE_MAX_LENGTH
+            }
+        )
+
     def set_phase_attributes(self, attributes: Mapping[str, str | int | float | bool]) -> None:
         span: Final = active_phase_span()
         if span is not None and is_recordable_span(span):
@@ -966,6 +991,7 @@ class OpenTelemetryV2(CustomLogger):
         gateway published for this specific message. Without that, a failed tool
         call aimed its error at the ``initialize`` request's finished span and the
         SDK dropped it, leaving the POST that actually failed unmarked."""
+        self.stamp_server_span_metadata(request_data)
         span: Final = mcp_message_transport_span() or request_root_span() or user_api_key_dict.parent_otel_span
         if span is None or not is_recordable_span(span):
             return
@@ -1220,6 +1246,12 @@ def phase_attributes(attributes: Mapping[str, str | int | float | bool]) -> None
     logger: Final = _registered_v2_logger()
     if logger is not None:
         logger.set_phase_attributes(attributes)
+
+
+def stamp_server_span_metadata(request_data: object) -> None:
+    logger: Final = _registered_v2_logger()
+    if logger is not None:
+        logger.stamp_server_span_metadata(request_data)
 
 
 def build_otel_v2_logger(
