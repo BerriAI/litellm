@@ -275,12 +275,23 @@ def error_status_code(exc: object, default: int) -> int:
 
 
 def http_error_status(value: object) -> int | None:
+    return _status_within(value, _HTTP_ERROR_STATUSES)
+
+
+def http_response_status(value: object) -> int | None:
+    return _status_within(value, _HTTP_RESPONSE_STATUSES)
+
+
+_HTTP_RESPONSE_STATUSES: Final = range(HTTPStatus.OK, 600)
+
+
+def _status_within(value: object, statuses: range) -> int | None:
     match value:
         case bool():
             return None
-        case int() if value in _HTTP_ERROR_STATUSES:
+        case int() if value in statuses:
             return value
-        case str() if len(value) == 3 and value.isascii() and value.isdigit() and int(value) in _HTTP_ERROR_STATUSES:
+        case str() if len(value) == 3 and value.isascii() and value.isdigit() and int(value) in statuses:
             return int(value)
         case _:
             return None

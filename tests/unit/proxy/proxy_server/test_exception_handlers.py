@@ -204,6 +204,33 @@ async def test_openai_exception_handler_answers_an_error_raised_without_a_status
 
 
 @pytest.mark.asyncio
+async def test_openai_exception_handler_keeps_a_redirect_a_guardrail_raised():
+    exc = ProxyException(
+        message="sign in first",
+        type="auth_error",
+        param=None,
+        code=302,
+        headers={"location": "https://sso.example.com/login"},
+    )
+
+    response = await openai_exception_handler(request=_make_request(), exc=exc)
+
+    assert response.status_code == 302
+    assert response.headers["location"] == "https://sso.example.com/login"
+    assert json.loads(response.body)["error"]["code"] == "302"
+
+
+@pytest.mark.asyncio
+async def test_openai_exception_handler_answers_500_for_a_code_no_response_can_carry():
+    exc = ProxyException(message="still working", type="server_error", param=None, code=102)
+
+    response = await openai_exception_handler(request=_make_request(), exc=exc)
+
+    assert response.status_code == 500
+    assert json.loads(response.body)["error"]["code"] == "500"
+
+
+@pytest.mark.asyncio
 async def test_openai_exception_handler_keeps_an_overloaded_errors_own_code():
     exc = OverloadedProxyException(message="Overloaded", headers=None, provider_specific_fields=None)
     request = _make_request()

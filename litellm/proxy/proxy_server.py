@@ -433,7 +433,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_litellm_metadata_from_kwargs,
     get_parent_otel_span_from_kwargs,
     has_attributes,
-    http_error_status,
+    http_response_status,
     iter_items,
     json_contains,
     normalize_drop_params,
@@ -2675,7 +2675,7 @@ async def openai_exception_handler(request: Request, exc: ProxyException):
     headers: Final = sendable_headers(exc.headers)
     if uses_anthropic_error_envelope(request):
         return anthropic_error_json_response(exc, request)
-    raised_status: Final = http_error_status(exc.code)
+    raised_status: Final = http_response_status(exc.code)
     status_code: Final = raised_status or status.HTTP_500_INTERNAL_SERVER_ERROR
     error_dict: Final = with_call_id(
         JSON_OBJECT.validate_python(
