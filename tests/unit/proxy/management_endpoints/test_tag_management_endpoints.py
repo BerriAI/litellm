@@ -918,10 +918,12 @@ def _new_tag_doubles(db: _RollbackDb):
             Deployment(model_name=model, litellm_params=LiteLLM_Params(model="gpt-4"), model_info=ModelInfo(id=model))
         ]
 
+    lagging_replica: Final = _RollbackDb({})
+    lagging_replica.litellm_budgettable = db.litellm_budgettable
     with (
         patch(  # test-quality-ok: endpoint resolves the fake database through proxy_server
             "litellm.proxy.proxy_server.prisma_client",
-            SimpleNamespace(db=db, writer_db=db, tx=db.tx, jsonify_object=lambda data: dict(data)),
+            SimpleNamespace(db=lagging_replica, writer_db=db, tx=db.tx, jsonify_object=lambda data: dict(data)),
         ),
         patch(  # test-quality-ok: endpoint reads the audit actor from proxy_server
             "litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"
