@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, loads_json_object
 from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
@@ -274,10 +275,14 @@ async def _guarded_body(context: PushContext, key: "UserAPIKeyAuth", body: bytes
         response=LiteLLMSendMessageResponse.from_dict(as_03),
         user_api_key_dict=key.model_copy(update={"request_route": f"/a2a/{context.agent_id}"}),
     )
-    envelope: Final = as_str_mapping(guarded.model_dump(mode="json") if isinstance(guarded, BaseModel) else guarded)
-    if envelope is None or not isinstance(envelope.get("result"), dict):
+    result: Final = (
+        guarded.result
+        if isinstance(guarded, LiteLLMSendMessageResponse)
+        else (as_str_mapping(guarded) or {}).get("result")
+    )
+    if not is_str_keyed_dict(result):
         raise HTTPException(status_code=400, detail="Invalid A2A notification after guardrails")
-    served: Final = normalize_stream_event(dict(envelope), context.served_version, request_id=None)
+    served: Final = normalize_stream_event({"result": result}, context.served_version, request_id=None)
     return json.dumps(served.get("result")).encode()
 
 
