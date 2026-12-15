@@ -482,7 +482,7 @@ def file_retrieve(
                         status_code=400,
                         content="Unsupported provider",
                         request=httpx.Request(
-                            method="create_thread",
+                            method="file_retrieve",
                             url="https://github.com/BerriAI/litellm",
                         ),
                     ),
@@ -658,7 +658,7 @@ def file_delete(
                         status_code=400,
                         content="Unsupported provider",
                         request=httpx.Request(
-                            method="create_thread",
+                            method="file_delete",
                             url="https://github.com/BerriAI/litellm",
                         ),
                     ),
@@ -1030,7 +1030,7 @@ def file_content(
                 response=httpx.Response(
                     status_code=400,
                     content="Unsupported provider",
-                    request=httpx.Request(method="create_thread", url="https://github.com/BerriAI/litellm"),
+                    request=httpx.Request(method="file_content", url="https://github.com/BerriAI/litellm"),
                 ),
             )
         return response
@@ -1132,7 +1132,7 @@ def file_content_streaming(
             response=httpx.Response(
                 status_code=400,
                 content="Unsupported provider",
-                request=httpx.Request(method="create_thread", url="https://github.com/BerriAI/litellm"),
+                request=httpx.Request(method="file_content", url="https://github.com/BerriAI/litellm"),
             ),
         )
 

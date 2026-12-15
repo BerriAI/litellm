@@ -199,7 +199,7 @@ def get_assistants(
             response=httpx.Response(
                 status_code=400,
                 content="Unsupported provider",
-                request=httpx.Request(method="create_thread", url="https://github.com/BerriAI/litellm"),
+                request=httpx.Request(method="get_assistants", url="https://github.com/BerriAI/litellm"),
             ),
         )
 
@@ -211,7 +211,7 @@ def get_assistants(
             response=httpx.Response(
                 status_code=400,
                 content="Unsupported provider",
-                request=httpx.Request(method="create_thread", url="https://github.com/BerriAI/litellm"),
+                request=httpx.Request(method="get_assistants", url="https://github.com/BerriAI/litellm"),
             ),
         )
 
@@ -382,7 +382,7 @@ def create_assistants(
             response=httpx.Response(
                 status_code=400,
                 content="Unsupported provider",
-                request=httpx.Request(method="create_thread", url="https://github.com/BerriAI/litellm"),
+                request=httpx.Request(method="create_assistants", url="https://github.com/BerriAI/litellm"),
             ),
         )
     if response is None:
@@ -837,7 +837,7 @@ def get_thread(
             response=httpx.Response(
                 status_code=400,
                 content="Unsupported provider",
-                request=httpx.Request(method="create_thread", url="https://github.com/BerriAI/litellm"),
+                request=httpx.Request(method="get_thread", url="https://github.com/BerriAI/litellm"),
             ),
         )
     return response
@@ -1001,13 +1001,13 @@ def add_message(
         )
     else:
         raise litellm.exceptions.BadRequestError(
-            message=f"LiteLLM doesn't support {custom_llm_provider} for 'create_thread'. Only 'openai' is supported.",
+            message=f"LiteLLM doesn't support {custom_llm_provider} for 'add_message'. Only 'openai' is supported.",
             model="n/a",
             llm_provider=custom_llm_provider,
             response=httpx.Response(
                 status_code=400,
                 content="Unsupported provider",
-                request=httpx.Request(method="create_thread", url="https://github.com/BerriAI/litellm"),
+                request=httpx.Request(method="add_message", url="https://github.com/BerriAI/litellm"),
             ),
         )
 
@@ -1152,7 +1152,7 @@ def get_messages(
             response=httpx.Response(
                 status_code=400,
                 content="Unsupported provider",
-                request=httpx.Request(method="create_thread", url="https://github.com/BerriAI/litellm"),
+                request=httpx.Request(method="get_messages", url="https://github.com/BerriAI/litellm"),
             ),
         )
 
@@ -1352,7 +1352,7 @@ def run_thread(
             response=httpx.Response(
                 status_code=400,
                 content="Unsupported provider",
-                request=httpx.Request(method="create_thread", url="https://github.com/BerriAI/litellm"),
+                request=httpx.Request(method="run_thread", url="https://github.com/BerriAI/litellm"),
             ),
         )
     return response
