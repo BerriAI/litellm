@@ -1,15 +1,16 @@
 # What is this?
 ## Helper utilities for token counting
 import base64
+import contextlib
+import contextvars
 import io
 import math
 import re
 import struct
 import threading
-import time
 from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import cached_property, partial
@@ -21,7 +22,6 @@ import anyio
 import anyio.lowlevel
 import httpx
 import tiktoken
-from cachetools import TTLCache
 from pydantic import BaseModel, TypeAdapter
 from tiktoken.model import MODEL_TO_ENCODING
 from typing_extensions import ParamSpec, TypeVar
@@ -279,29 +279,39 @@ def get_image_dimensions(
         Tuple[int, int]: The width and height of the image.
     """
     if data.startswith(("http://", "https://")):
-        fetched: Final = _cached_url_image_dimensions(data) or _downloaded_image_dimensions(data)
+        fetched: Final = _url_image_dimensions(data)
         if fetched is not None:
             return fetched
     _header, encoded = data.split(",", 1)
     return _image_dimensions_from_bytes(base64.b64decode(encoded))
 
 
-_IMAGE_DIMENSIONS_BY_URL: Final[TTLCache[str, tuple[int, int]]] = TTLCache(maxsize=200, ttl=600, timer=time.monotonic)
-_IMAGE_DIMENSIONS_BY_URL_LOCK: Final = threading.Lock()
+_image_sizes_this_call: Final[contextvars.ContextVar[dict[str, tuple[int, int]] | None]] = (  # mutable-ok: call-scoped
+    contextvars.ContextVar("image_sizes_this_call", default=None)
+)
 
 
-def _cached_url_image_dimensions(url: str) -> tuple[int, int] | None:
-    with _IMAGE_DIMENSIONS_BY_URL_LOCK:
-        return _IMAGE_DIMENSIONS_BY_URL.get(url)
+@contextlib.contextmanager
+def image_urls_sized_once_per_call() -> Generator[None]:
+    sizes: Final = _image_sizes_this_call.get()
+    token: Final = _image_sizes_this_call.set({} if sizes is None else sizes)
+    try:
+        yield
+    finally:
+        _image_sizes_this_call.reset(token)
 
 
-def _downloaded_image_dimensions(url: str) -> tuple[int, int] | None:
+def _url_image_dimensions(url: str) -> tuple[int, int] | None:
+    sizes: Final = _image_sizes_this_call.get()
+    known: Final = None if sizes is None else sizes.get(url)
+    if known is not None:
+        return known
     body: Final = _downloaded_image(url)
     if body is None:
         return None
     dimensions: Final = _image_dimensions_from_bytes(body)
-    with _IMAGE_DIMENSIONS_BY_URL_LOCK:
-        _IMAGE_DIMENSIONS_BY_URL[url] = dimensions
+    if sizes is not None:
+        sizes[url] = dimensions
     return dimensions
 
 

@@ -2646,6 +2646,46 @@ async def test_an_image_prompt_past_the_first_deployment_s_itpm_still_goes_to_it
     assert {response._hidden_params.get("model_id") for response in served} == {f"itpm-100-{api_key}"}
 
 
+async def _acompletion_with(router: Router, messages: list[dict[str, object]]) -> object:
+    return await router.acompletion(model="limited", messages=messages, mock_response="hi")
+
+
+async def _completion_with(router: Router, messages: list[dict[str, object]]) -> object:
+    return router.completion(model="limited", messages=messages, mock_response="hi")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", [_acompletion_with, _completion_with], ids=lambda call: call.__name__)
+async def test_a_remote_image_is_downloaded_once_per_request_by_every_check_that_sizes_it(
+    call: Callable[[Router, list[dict[str, object]]], Awaitable[object]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {"model": UNMAPPED_MODEL, "api_key": "<API_KEY>", "itpm": 1_000_000, "tpm": 1_000_000},
+                "model_info": {"id": f"{name}-{uuid4().hex}", "max_input_tokens": 1_000_000},
+            }
+            for name in ("first", "second")
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        enable_pre_call_checks=True,
+        routing_strategy="usage-based-routing-v2",
+    )
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+
+    with respx.mock(assert_all_called=True) as mock:
+        image: Final = mock.get(url).respond(200, content=image_bytes)
+        await call(router, messages)
+        first_request: Final = image.call_count
+        await call(router, messages)
+
+    assert (first_request, image.call_count) == (1, 2)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("call", [_aembedding, _embedding], ids=lambda call: call.__name__)
 async def test_a_routed_embedding_is_admitted_on_a_deployment_whose_otpm_is_spent(

@@ -58,7 +58,11 @@ from litellm.litellm_core_utils.token_counter import (
     openai_tokenizer_encoding,
     split_embedding_input_tokens,
 )
-from litellm.litellm_core_utils.token_counter import deployment_input_tokens, get_image_dimensions
+from litellm.litellm_core_utils.token_counter import (
+    deployment_input_tokens,
+    get_image_dimensions,
+    image_urls_sized_once_per_call,
+)
 from litellm.litellm_core_utils.token_counter import token_counter as token_counter_new
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam
@@ -4141,24 +4145,37 @@ def _png_bytes(width: int, height: int) -> bytes:
     return base64.b64decode(_png_data_url(width, height).split(",", 1)[1])
 
 
-def test_an_image_url_sized_twice_is_downloaded_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    downloads: Final = _ImageDownloads(_png_bytes(512, 384))
+def test_an_image_url_is_downloaded_once_per_call_however_often_the_call_sizes_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    downloads: Final = _ImageDownloads(_png_bytes(512, 384), _png_bytes(256, 128))
     monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
     url: Final = f"https://example.com/{uuid4().hex}.png"
 
-    assert [get_image_dimensions(url), get_image_dimensions(url)] == [(512, 384), (512, 384)]
-    assert downloads.urls == [url]
+    with image_urls_sized_once_per_call():
+        first_call: Final = [get_image_dimensions(url), get_image_dimensions(url)]
+        with image_urls_sized_once_per_call():
+            first_call_nested: Final = get_image_dimensions(url)
+    with image_urls_sized_once_per_call():
+        next_call: Final = get_image_dimensions(url)
+
+    assert (first_call, first_call_nested, next_call) == ([(512, 384), (512, 384)], (512, 384), (256, 128))
+    assert downloads.urls == [url, url]
 
 
-def test_an_image_url_whose_download_failed_is_downloaded_again(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_image_url_whose_download_failed_is_downloaded_again_in_the_same_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     downloads: Final = _ImageDownloads(ConnectionError("unreachable"), _png_bytes(512, 384))
     monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
     url: Final = f"https://example.com/{uuid4().hex}.png"
 
-    with contextlib.suppress(ValueError):
-        get_image_dimensions(url)
+    with image_urls_sized_once_per_call():
+        with contextlib.suppress(ValueError):
+            get_image_dimensions(url)
+        retried: Final = get_image_dimensions(url)
 
-    assert get_image_dimensions(url) == (512, 384)
+    assert retried == (512, 384)
     assert downloads.urls == [url, url]
 
 

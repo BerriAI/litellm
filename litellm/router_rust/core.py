@@ -75,6 +75,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
 )
 from litellm.litellm_core_utils.routing_groups import validate_routing_strategy
 from litellm.litellm_core_utils.secret_redaction import redact_string
+from litellm.litellm_core_utils.token_counter import image_urls_sized_once_per_call
 from litellm.litellm_core_utils.total_deadline import (
     TotalTimeoutNotApplicable,
     async_total_deadline,
@@ -3205,7 +3206,7 @@ class RustCore(
             caller_key_origin=caller_key_origin,
         )
         try:
-            with under_total_deadline(async_total_deadline()):
+            with under_total_deadline(async_total_deadline()), image_urls_sized_once_per_call():
                 return await self._run_steps(driver, call)
         except BaseException:
             driver.clear_errors()
@@ -3295,7 +3296,8 @@ class RustCore(
             caller_key_origin=caller_key_origin,
         )
         try:
-            return self._run_sync_steps(driver, call)
+            with image_urls_sized_once_per_call():
+                return self._run_sync_steps(driver, call)
         except BaseException:
             driver.clear_errors()
             driver.discard_pending_pod_stream_sync()
