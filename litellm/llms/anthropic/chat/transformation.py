@@ -3736,6 +3736,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 speed=speed,
             )
             setattr(model_response, "usage", usage)
+        elif hasattr(model_response, "usage"):
+            delattr(model_response, "usage")
 
         model_response.created = int(time.time())
         model_response.model = completion_response["model"]
