@@ -37,7 +37,7 @@ def _is_kimi_k3(model: str) -> bool:
 
 
 _MAPPING: Final = TypeAdapter(Mapping[str, object])
-_TOOLS: Final = TypeAdapter(list[object])
+_LIST: Final = TypeAdapter(list[object])
 
 
 def _get(value: object, key: str) -> object:
@@ -61,11 +61,40 @@ def _named_tool_as_required(optional_params: Mapping[str, object]) -> Mapping[st
     if not isinstance(name, str):
         return {}
     try:
-        tools: Final = _TOOLS.validate_python(optional_params.get("tools"))
+        tools: Final = _LIST.validate_python(optional_params.get("tools"))
     except ValidationError:
         return {}
     named_tools: Final = [tool for tool in tools if _get(_get(tool, "function"), "name") == name]
     return {"tools": named_tools, "tool_choice": "required"} if named_tools else {}
+
+
+def _is_empty_text_part(part: object) -> bool:
+    return _get(part, "type") == "text" and not _get(part, "text")
+
+
+def _may_be_empty(fields: Mapping[str, object]) -> bool:
+    return fields.get("role") == "tool" or bool(fields.get("tool_calls"))
+
+
+def _with_content(fields: Mapping[str, object], content: object) -> AllMessageValues:
+    return cast(AllMessageValues, {**fields, "content": content})  # cast-ok: the same message with new content
+
+
+def _without_empty_text(message: AllMessageValues) -> AllMessageValues:
+    """Moonshot answers 400 "text content is empty" to an empty text part and 400 "must not be
+    empty" to a user, system, or tool-call-free assistant message with nothing in it, and a single
+    space is the least it accepts there. A tool result or a tool-call message may be empty."""
+    fields: Final = _MAPPING.validate_python(message)
+    content: Final = fields.get("content")
+    placeholder: Final = "" if _may_be_empty(fields) else " "
+    try:
+        parts: Final = _LIST.validate_python(content)
+    except ValidationError:
+        return message if content or _may_be_empty(fields) else _with_content(fields, placeholder)
+    kept: Final = [part for part in parts if not _is_empty_text_part(part)]
+    if len(kept) == len(parts) > 0:
+        return message
+    return _with_content(fields, kept or placeholder)
 
 
 class MoonshotChatConfig(OpenAIGPTConfig):
@@ -106,11 +135,12 @@ class MoonshotChatConfig(OpenAIGPTConfig):
 
         if not has_non_text:
             messages = handle_messages_with_content_list_to_str_conversion(messages)
+        sendable: Final = [_without_empty_text(message) for message in messages]
 
         if is_async:
-            return super()._transform_messages(messages=messages, model=model, is_async=True)
+            return super()._transform_messages(messages=sendable, model=model, is_async=True)
         else:
-            return super()._transform_messages(messages=messages, model=model, is_async=False)
+            return super()._transform_messages(messages=sendable, model=model, is_async=False)
 
     def _get_openai_compatible_provider_info(
         self, api_base: str | None, api_key: str | None
