@@ -13,6 +13,7 @@ from fastapi import HTTPException
 from mcp.server.context import ServerRequestContext
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
+    INVALID_REQUEST,
     CallToolRequest,
     CallToolRequestParams,
     CallToolResult,
@@ -27,6 +28,8 @@ from mcp.types import (
     ListResourceTemplatesRequest,
     ListToolsRequest,
     ListToolsResult,
+    ReadResourceRequest,
+    ReadResourceRequestParams,
     ReadResourceResult,
     TextContent,
     TextResourceContents,
@@ -61,6 +64,11 @@ from litellm.proxy.mcp_server.mcp_server_manager import (
 )
 from litellm.proxy.mcp_server.openapi_to_mcp_generator import request_auth_header, request_resolved_auth_headers
 from litellm.proxy.mcp_server.operations import GatewayOperations, prepare_context
+from litellm.proxy.mcp_server.outbound_credentials.client_credentials import (
+    TokenEndpointDenied,
+    TokenEndpointSuccess,
+    TokenEndpointUnreachable,
+)
 from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
 from litellm.proxy.mcp_server.tool_search import handle_mcp_tool_search
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
@@ -80,6 +88,7 @@ from tests._support.mcp_auth_profiles import (
     caller_granted,
     credential_label,
     install_profile_manager,
+    minted_token,
     plain_server,
     profile_manager,
     stored_caller_granted,
@@ -3161,6 +3170,47 @@ async def test_an_unauthorized_tool_call_does_not_mint_an_oauth_profile_token(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("second_request", "expected_text", "is_error"),
+    [
+        pytest.param(
+            TokenEndpointDenied(status_code=503, detail="issuer failure"),
+            "Error: upstream unavailable: OAuth2 token endpoint failed: issuer failure",
+            True,
+            id="outage",
+        ),
+        pytest.param(
+            TokenEndpointDenied(status_code=401, detail="issuer failure"),
+            "Error: misconfigured: OAuth2 client_credentials grant rejected: issuer failure",
+            True,
+            id="rejection",
+        ),
+        pytest.param(TokenEndpointSuccess(body={"access_token": minted_token(2)}), "added", False, id="success"),
+    ],
+)
+async def test_tool_call_preserves_the_issuer_result_after_uncached_profile_preflight(
+    monkeypatch: pytest.MonkeyPatch,
+    second_request: TokenEndpointDenied | TokenEndpointSuccess,
+    expected_text: str,
+    is_error: bool,
+) -> None:
+    upstream: Final = ProfileUpstream()
+    uncached: Final = TokenEndpointSuccess(body={"access_token": MINTED_PROFILE_TOKEN, "expires_in": 0})
+    issuer: Final = AsyncMock(side_effect=[uncached, second_request])
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream, issuer))
+
+    result: Final = await GatewayOperations().execute(
+        CallToolRequest(params=CallToolRequestParams(name="tickets-add", arguments={})),
+        prepare_context(caller_granted("ops")),
+    )
+
+    assert isinstance(result, CallToolResult) and result.is_error is is_error
+    assert result.content == [TextContent(type="text", text=expected_text)]
+    assert issuer.await_count == 2
+    assert upstream.authorizations("tools/call") == (() if is_error else (f"Bearer {minted_token(2)}",))
+
+
+@pytest.mark.asyncio
 async def test_a_tool_call_over_the_mcp_protocol_answers_an_unusable_profile_with_a_tool_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3368,6 +3418,255 @@ async def _read_resource(caller: UserAPIKeyAuth) -> tuple[str, ...]:
     return tuple(contents.text for contents in result.contents if hasattr(contents, "text"))
 
 
+_DIRECT_PROFILE_REQUESTS: Final = pytest.mark.parametrize(
+    "request_message",
+    [
+        pytest.param(GetPromptRequest(params=GetPromptRequestParams(name="tickets-anything")), id="get-prompt"),
+        pytest.param(ReadResourceRequest(params=ReadResourceRequestParams(uri="file:///thing")), id="read-resource"),
+    ],
+)
+
+
+@pytest.mark.asyncio
+@_DIRECT_PROFILE_REQUESTS
+@pytest.mark.parametrize("issuer_status", [401, 503])
+async def test_direct_mcp_request_names_the_profile_that_could_not_obtain_a_token(
+    monkeypatch: pytest.MonkeyPatch, request_message: GetPromptRequest | ReadResourceRequest, issuer_status: int
+) -> None:
+    upstream: Final = ProfileUpstream()
+    issuer: Final = RecordingTokenEndpoint(TokenEndpointDenied(status_code=issuer_status, detail="issuer failure"))
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream, issuer))
+
+    with pytest.raises(MCPError) as failure:
+        await GatewayOperations().execute(request_message, prepare_context(caller_granted("ops")))
+
+    assert failure.value.error.code == INVALID_REQUEST
+    assert failure.value.error.message == "the auth profile 'ops' of MCP server 'tickets' could not obtain a token"
+    assert len(issuer.requests) == 1
+    assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "direct_call", [pytest.param(_get_prompt, id="get-prompt"), pytest.param(_read_resource, id="read-resource")]
+)
+@pytest.mark.parametrize(
+    ("issuer_outcome", "expected_status"),
+    [
+        pytest.param(
+            TokenEndpointDenied(status_code=401, detail="issuer failure"), 500, id="issuer-refuses-the-client"
+        ),
+        pytest.param(TokenEndpointDenied(status_code=503, detail="issuer failure"), 503, id="issuer-fails"),
+        pytest.param(TokenEndpointUnreachable(detail="ConnectError"), 503, id="issuer-unreachable"),
+    ],
+)
+async def test_a_profile_token_failure_keeps_the_default_credentials_status_with_a_fixed_message(
+    monkeypatch: pytest.MonkeyPatch,
+    direct_call: Callable[[UserAPIKeyAuth], Awaitable[tuple[str, ...]]],
+    issuer_outcome: TokenEndpointDenied | TokenEndpointUnreachable,
+    expected_status: int,
+) -> None:
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(
+        monkeypatch, profile_manager(tickets_server(), upstream, RecordingTokenEndpoint(issuer_outcome))
+    )
+
+    with pytest.raises(HTTPException) as failure:
+        await direct_call(caller_granted("ops"))
+
+    assert failure.value.status_code == expected_status
+    assert failure.value.detail == "the auth profile 'ops' of MCP server 'tickets' could not obtain a token"
+    assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("granted", "refusal"),
+    [
+        pytest.param("ghost", "the auth profile 'ghost' granted for MCP server 'tickets' does not exist", id="missing"),
+        pytest.param(
+            "empty", "the auth profile 'empty' of MCP server 'tickets' has no usable credential", id="incomplete"
+        ),
+    ],
+)
+async def test_get_prompt_names_unavailable_profiles_as_invalid_requests(
+    monkeypatch: pytest.MonkeyPatch, granted: str, refusal: str
+) -> None:
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
+    request: Final = GetPromptRequest(params=GetPromptRequestParams(name="tickets-anything"))
+
+    with pytest.raises(MCPError) as failure:
+        await GatewayOperations().execute(request, prepare_context(caller_granted(granted)))
+
+    assert failure.value.error.code == INVALID_REQUEST
+    assert failure.value.error.message == refusal
+    assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "direct_call", [pytest.param(_get_prompt, id="get-prompt"), pytest.param(_read_resource, id="read-resource")]
+)
+@pytest.mark.parametrize(
+    ("issuer_outcome", "expected_status", "expected_detail"),
+    [
+        pytest.param(
+            TokenEndpointDenied(status_code=401, detail="issuer failure"),
+            500,
+            "misconfigured: OAuth2 client_credentials grant rejected: issuer failure",
+            id="issuer-refuses-the-client",
+        ),
+        pytest.param(
+            TokenEndpointDenied(status_code=503, detail="issuer failure"),
+            503,
+            "upstream unavailable: OAuth2 token endpoint failed: issuer failure",
+            id="issuer-fails",
+        ),
+    ],
+)
+async def test_a_default_client_credentials_failure_keeps_its_own_message(
+    monkeypatch: pytest.MonkeyPatch,
+    direct_call: Callable[[UserAPIKeyAuth], Awaitable[tuple[str, ...]]],
+    issuer_outcome: TokenEndpointDenied,
+    expected_status: int,
+    expected_detail: str,
+) -> None:
+    upstream: Final = ProfileUpstream()
+    m2m_server: Final = tickets_server(
+        (),
+        {
+            "auth_type": MCPAuth.oauth2,
+            "authentication_token": None,
+            "oauth2_flow": "client_credentials",
+            "client_id": "default-client",
+            "client_secret": "default-client-secret",
+            "token_url": "https://issuer.example/token",
+        },
+    )
+    install_profile_manager(monkeypatch, profile_manager(m2m_server, upstream, RecordingTokenEndpoint(issuer_outcome)))
+
+    with pytest.raises(HTTPException) as failure:
+        await direct_call(caller_granted(None))
+
+    assert failure.value.status_code == expected_status
+    assert failure.value.detail == expected_detail
+    assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_resource_read_uses_the_exact_owner_when_another_profile_cannot_get_a_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream()
+    issuer: Final = RecordingTokenEndpoint(TokenEndpointDenied(status_code=401, detail="issuer failure"))
+    manager: Final = profile_manager(tickets_server(), upstream, issuer)
+    manager.config_mcp_servers = {**manager.config_mcp_servers, "plain": plain_server()}
+    install_profile_manager(monkeypatch, manager)
+    request: Final = ReadResourceRequest(params=ReadResourceRequestParams(uri="file:///anonymous"))
+
+    result: Final = await GatewayOperations().execute(request, prepare_context(caller_granted("ops")))
+
+    assert result == ReadResourceResult(contents=[TextResourceContents(uri="file:///thing", text="anonymous")])
+    assert len(issuer.requests) == 1
+    assert upstream.authorizations("resources/list") == (None,)
+    assert upstream.authorizations("resources/read") == (None,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sibling_timeout", [False, True])
+async def test_resource_lookup_names_the_failed_profile_when_no_other_server_owns_the_uri(
+    monkeypatch: pytest.MonkeyPatch,
+    sibling_timeout: bool,
+) -> None:
+    class Sibling(ProfileUpstream):
+        def __call__(self, request: httpx2.Request) -> httpx2.Response:
+            response: Final = super().__call__(request)
+            if (
+                sibling_timeout
+                and request.method == "POST"
+                and json.loads(request.content)["method"] == "resources/list"
+            ):
+                raise TimeoutError
+            return response
+
+    upstream: Final = Sibling()
+    issuer: Final = RecordingTokenEndpoint(TokenEndpointDenied(status_code=401, detail="issuer failure"))
+    manager: Final = profile_manager(tickets_server(), upstream, issuer)
+    manager.config_mcp_servers = {"plain": plain_server(), **manager.config_mcp_servers}
+    install_profile_manager(monkeypatch, manager)
+    request: Final = ReadResourceRequest(params=ReadResourceRequestParams(uri="file:///thing"))
+
+    with pytest.raises(MCPError) as failure:
+        await GatewayOperations().execute(request, prepare_context(caller_granted("ops")))
+
+    assert failure.value.error.code == INVALID_REQUEST
+    assert failure.value.error.message == "the auth profile 'ops' of MCP server 'tickets' could not obtain a token"
+    assert len(upstream.authorizations("resources/list")) == 1
+    assert not upstream.authorizations("resources/read")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize("on_preflight", [True, False])
+@pytest.mark.parametrize("sibling_pages", [0, 1, 2, "timeout", "timeout_with_completed"])
+async def test_catalog_continuation_names_a_refused_profile_unless_another_server_can_continue(
+    monkeypatch: pytest.MonkeyPatch, on_preflight: bool, sibling_pages: int | str
+) -> None:
+    from mcp.types import PaginatedRequestParams
+
+    class PagedUpstream(ProfileUpstream):
+        def __call__(self, request: httpx2.Request) -> httpx2.Response:
+            response: Final = super().__call__(request)
+            if request.method == "POST" and json.loads(request.content)["method"] == "prompts/list":
+                page: Final = response.json()
+                cursor: Final = json.loads(request.content).get("params", {}).get("cursor")
+                if cursor and request.url.host == "plain.example.com" and isinstance(sibling_pages, str):
+                    raise TimeoutError("plain did not return page two")
+                has_more: Final = request.url.host != "done.example.com" and (
+                    request.url.host != "plain.example.com" or sibling_pages != 1
+                )
+                if has_more and not cursor:
+                    page["result"]["nextCursor"] = "page-two"
+                return httpx2.Response(200, json=page)
+            return response
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "shared-test-key")
+    uncached: Final = TokenEndpointSuccess(body={"access_token": MINTED_PROFILE_TOKEN, "expires_in": 0})
+    denied: Final = TokenEndpointDenied(status_code=401, detail="issuer refusal")
+    issuer: Final = AsyncMock(side_effect=[uncached] * (2 if on_preflight else 3) + [denied])
+    upstream: Final = PagedUpstream()
+    manager: Final = profile_manager(tickets_server(), upstream, issuer)
+    if sibling_pages == "timeout_with_completed":
+        done: Final = plain_server().model_copy(
+            update={"server_id": "done", "name": "done", "alias": "done", "url": "https://done.example.com/mcp"}
+        )
+        manager.config_mcp_servers = {**manager.config_mcp_servers, "done": done}
+    if sibling_pages:
+        manager.config_mcp_servers = {**manager.config_mcp_servers, "plain": plain_server()}
+    install_profile_manager(monkeypatch, manager)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    caller: Final = stored_caller_granted("ops")
+    gateway: Final = GatewayOperations()
+    first: Final = await gateway.execute(ListPromptsRequest(), prepare_context(caller))
+    assert len(first.prompts) == len(manager.config_mcp_servers) and first.next_cursor
+    assert issuer.await_count == 2
+    request: Final = ListPromptsRequest(params=PaginatedRequestParams(cursor=first.next_cursor))
+    if sibling_pages != 2:
+        with pytest.raises(MCPError) as failure:
+            await gateway.execute(request, prepare_context(caller))
+        assert failure.value.error.code == INVALID_REQUEST
+        assert failure.value.error.message == "the auth profile 'ops' of MCP server 'tickets' could not obtain a token"
+        if isinstance(sibling_pages, int):
+            assert len(upstream.authorizations("prompts/list")) == 1 + sibling_pages
+        return
+
+    second: Final = await gateway.execute(request, prepare_context(caller))
+    assert [p.name for p in second.prompts] == ["plain-prompt_anonymous"]
+    assert issuer.await_count == (3 if on_preflight else 4)
+    assert len(upstream.authorizations("prompts/list")) == 3
+
+
 _SURFACES: Final = pytest.mark.parametrize(
     "surface",
     [
@@ -3384,6 +3683,25 @@ _SURFACES: Final = pytest.mark.parametrize(
     ],
 )
 _Surface = Callable[[UserAPIKeyAuth], Awaitable[tuple[str, ...]]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize("surface", [_gateway_prompts, _gateway_resources, _gateway_templates])
+@pytest.mark.parametrize("status", [401, 503])
+async def test_initial_catalog_keeps_an_empty_page_when_client_creation_fails_after_preflight(
+    monkeypatch: pytest.MonkeyPatch, surface: _Surface, status: int
+) -> None:
+    upstream: Final = ProfileUpstream()
+    uncached: Final = TokenEndpointSuccess(body={"access_token": MINTED_PROFILE_TOKEN, "expires_in": 0})
+    denied: Final = TokenEndpointDenied(status_code=status, detail="issuer refusal")
+    issuer: Final = AsyncMock(side_effect=[uncached, denied])
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream, issuer))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+
+    assert await surface(stored_caller_granted("ops")) == ()
+    assert issuer.await_count == 2
+    assert upstream.request_count() == 0
 
 
 @pytest.mark.asyncio

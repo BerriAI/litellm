@@ -34,12 +34,14 @@ from litellm.proxy.mcp_server.auth_profile_selection import (
     MissingProfile,
     unusable_profile_detail,
 )
+from litellm.proxy.mcp_server.outbound_credentials.client_credentials import TokenEndpointDenied, TokenEndpointSuccess
 from litellm.types.mcp import MCPAuth, MCPTransport, MCPUpstreamProtocol
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from tests._support.mcp_auth_profiles import (
     DEFAULT_CREDENTIAL,
     MINTED_PROFILE_TOKEN,
     ProfileUpstream,
+    caller_granted,
     install_profile_manager,
     plain_server,
     profile_manager,
@@ -5297,6 +5299,32 @@ async def test_every_rest_route_refuses_an_unusable_profile_before_reaching_the_
         )
         assert response.status_code == 500
         assert unusable_profile_detail(expected_unusable) in response.text
+    assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("issuer_status", "status", "detail"),
+    [
+        (401, 500, "misconfigured: OAuth2 client_credentials grant rejected: issuer failure"),
+        (503, 503, "upstream unavailable: OAuth2 token endpoint failed: issuer failure"),
+    ],
+)
+async def test_rest_tool_call_keeps_the_issuer_error_after_profile_preflight(
+    monkeypatch: pytest.MonkeyPatch, issuer_status: int, status: int, detail: str
+) -> None:
+    upstream: Final = ProfileUpstream()
+    uncached: Final = TokenEndpointSuccess(body={"access_token": MINTED_PROFILE_TOKEN, "expires_in": 0})
+    denied: Final = TokenEndpointDenied(status_code=issuer_status, detail="issuer failure")
+    issuer: Final = AsyncMock(side_effect=[uncached, denied])
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream, issuer))
+
+    payload: Final = {"server_id": "tickets", "name": "tickets-add", "arguments": {}}
+    response: Final = await _rest(caller_granted("ops"), ("POST", "/mcp-rest/tools/call", None, payload))
+
+    assert response.status_code == status
+    assert response.json() == {"detail": detail}
+    assert issuer.await_count == 2
     assert upstream.request_count() == 0
 
 

@@ -19,6 +19,7 @@ import anyio
 from fastapi import HTTPException
 from mcp import MCPError, ReadResourceResult, Resource
 from mcp.types import (
+    INVALID_REQUEST,
     METHOD_NOT_FOUND,
     CallToolRequest,
     CallToolRequestParams,
@@ -77,8 +78,10 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
     shares_entitlement_reads,
 )
 from litellm.proxy.mcp_server.auth_profile_selection import (
+    ProfileTokenError,
     ProfileUnavailable,
     UnusableProfile,
+    name_failed_catalog_profile,
     raise_unusable_profile,
     resolve_effective_servers,
     resolve_usable_server,
@@ -347,6 +350,8 @@ def _withhold_fanned_out_caller_authorization(
 def _raise_resource_owner_failure(failure: _ResourceOwnerFailure, url: AnyUrl | str) -> NoReturn:
     match failure:
         case _ResourceOwnerRateLimited(error=error):
+            raise error
+        case ResourceListingFailed(error=(ProfileUnavailable() | ProfileTokenError()) as error):
             raise error
         case ResourceListingFailed(server_name=server_name):
             raise HTTPException(
@@ -3534,6 +3539,7 @@ async def call_mcp_tool(
     return response
 
 
+@name_failed_catalog_profile()
 async def mcp_get_prompt(
     name: str,
     arguments: dict[str, str] | None = None,
@@ -3602,6 +3608,7 @@ async def mcp_get_prompt(
     )
 
 
+@name_failed_catalog_profile()
 async def mcp_read_resource(
     url: AnyUrl | str,
     user_api_key_auth: UserAPIKeyAuth | None = None,
@@ -3683,7 +3690,10 @@ async def mcp_read_resource(
         if len(exact_owners) > 1:
             return _ResourceOwnerAmbiguous(server_names=tuple(owner.name for owner in exact_owners))
         if failures:
-            return failures[0]
+            profile_failures: Final = (
+                failure for failure in failures if isinstance(failure.error, (ProfileUnavailable, ProfileTokenError))
+            )
+            return next(profile_failures, failures[0])
         if left_out:
             return _ResourceOwnerMissing()
         return _resolve_resource_path_owner(listings, requested_uri) or _ResourceOwnerMissing()
@@ -4248,20 +4258,23 @@ async def _execute_get_prompt(
     ) = context.legacy_auth()
 
     verbose_logger.debug("MCP mcp_server_tool_call - User API Key Auth from context: %s", user_api_key_auth)
-    return await mcp_get_prompt(
-        name=params.name,
-        arguments=params.arguments,
-        user_api_key_auth=user_api_key_auth,
-        mcp_auth_header=mcp_auth_header,
-        mcp_servers=mcp_servers,
-        mcp_server_auth_headers=mcp_server_auth_headers,
-        oauth2_headers=oauth2_headers,
-        raw_headers=raw_headers,
-        client_ip=_client_ip,
-        input_responses=params.input_responses,
-        request_state=params.request_state,
-        allow_input_required=context.wire_compat is WireCompat.MODERN,
-    )
+    try:
+        return await mcp_get_prompt(
+            name=params.name,
+            arguments=params.arguments,
+            user_api_key_auth=user_api_key_auth,
+            mcp_auth_header=mcp_auth_header,
+            mcp_servers=mcp_servers,
+            mcp_server_auth_headers=mcp_server_auth_headers,
+            oauth2_headers=oauth2_headers,
+            raw_headers=raw_headers,
+            client_ip=_client_ip,
+            input_responses=params.input_responses,
+            request_state=params.request_state,
+            allow_input_required=context.wire_compat is WireCompat.MODERN,
+        )
+    except ProfileUnavailable as error:
+        raise MCPError(code=INVALID_REQUEST, message=_http_detail_message(error.detail)) from error
 
 
 async def _execute_list_resources(
