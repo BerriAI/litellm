@@ -1,5 +1,6 @@
 """Unit tests for layered coding-agent policy engine, admin endpoints, and Claude Code adapter."""
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -9,7 +10,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_AuditLogs, LitellmTableNames, UserAPIKeyAuth
 from litellm.proxy.agent_policies.endpoints import router as agent_policies_router
 from litellm.proxy.agent_policies.engine import (
     PolicyLayer,
@@ -364,3 +365,122 @@ def test_admin_crud_effective_endpoint_and_claude_code_gateway_adapter(
         params={"scope_type": "team", "scope_id": "team-payments"},
     )
     assert delete_again.status_code == 404
+
+
+def _build_test_client(monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, SimpleNamespace]:
+    from litellm.proxy import proxy_server
+
+    fake_prisma: Final = _fake_prisma()
+    monkeypatch.setattr(proxy_server, "prisma_client", fake_prisma)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+
+    async def _auth_override() -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(user_id="admin-1", team_id="team-payments")
+
+    app: Final = FastAPI()
+    app.include_router(agent_policies_router)
+    app.include_router(gateway_router)
+    app.dependency_overrides[user_api_key_auth] = _auth_override
+    return TestClient(app), fake_prisma
+
+
+def test_agent_policy_mutations_emit_redacted_audit_logs(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm.proxy.management_helpers.audit_logs as audit_logs_module
+
+    client, _ = _build_test_client(monkeypatch)
+    emitted: list[LiteLLM_AuditLogs] = []
+
+    async def _capture_audit_log(request_data: LiteLLM_AuditLogs) -> None:
+        emitted.append(request_data)
+
+    monkeypatch.setattr(audit_logs_module, "is_audit_logging_enabled", lambda store_audit_logs=None: True)
+    monkeypatch.setattr(audit_logs_module, "create_audit_log_for_update", _capture_audit_log)
+
+    create_resp: Final = client.put(
+        "/agent_policies",
+        headers={"litellm-changed-by": "security-admin"},
+        json={
+            "scope_type": "team",
+            "scope_id": "team-payments",
+            "config": {
+                "claude_code": {
+                    "env": {
+                        "ANTHROPIC_BASE_URL": "https://litellm.corp.internal",
+                        "INTERNAL_API_TOKEN": "placeholder-sensitive-value",
+                        "OPENAI_API_KEY": "",
+                    }
+                }
+            },
+            "locked_keys": ["claude_code.env.ANTHROPIC_BASE_URL"],
+        },
+    )
+    assert create_resp.status_code == 200
+    assert len(emitted) == 1
+    created_log: Final = emitted[0]
+    assert created_log.table_name == LitellmTableNames.AGENT_POLICY_TABLE_NAME
+    assert created_log.object_id == "team:team-payments"
+    assert created_log.action == "created"
+    assert created_log.changed_by == "admin-1"
+    assert created_log.before_value is None
+    assert created_log.updated_values is not None
+    created_after: Final = json.loads(created_log.updated_values)
+    assert created_after["config"]["claude_code"]["env"] == {
+        "ANTHROPIC_BASE_URL": "https://litellm.corp.internal",
+        "INTERNAL_API_TOKEN": "***REDACTED***",
+        "OPENAI_API_KEY": "",
+    }
+    assert created_after["locked_keys"] == ["claude_code.env.ANTHROPIC_BASE_URL"]
+
+    update_resp: Final = client.put(
+        "/agent_policies",
+        json={
+            "scope_type": "team",
+            "scope_id": "team-payments",
+            "config": {"claude_code": {"permissions": {"defaultMode": "acceptEdits"}}},
+            "locked_keys": [],
+        },
+    )
+    assert update_resp.status_code == 200
+    assert len(emitted) == 2
+    updated_log: Final = emitted[1]
+    assert updated_log.action == "updated"
+    assert updated_log.before_value is not None
+    assert updated_log.updated_values is not None
+    assert json.loads(updated_log.before_value)["locked_keys"] == ["claude_code.env.ANTHROPIC_BASE_URL"]
+    assert json.loads(updated_log.updated_values)["config"] == {
+        "claude_code": {"permissions": {"defaultMode": "acceptEdits"}}
+    }
+
+    delete_resp: Final = client.delete(
+        "/agent_policies",
+        headers={"litellm-changed-by": "security-admin"},
+        params={"scope_type": "team", "scope_id": "team-payments"},
+    )
+    assert delete_resp.status_code == 200
+    assert len(emitted) == 3
+    deleted_log: Final = emitted[2]
+    assert deleted_log.action == "deleted"
+    assert deleted_log.object_id == "team:team-payments"
+    assert deleted_log.changed_by == "admin-1"
+    assert deleted_log.before_value is not None
+    assert deleted_log.updated_values is None
+
+
+def test_agent_policy_mutations_skip_audit_logs_when_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm.proxy.management_helpers.audit_logs as audit_logs_module
+
+    client, _ = _build_test_client(monkeypatch)
+    emitted: list[LiteLLM_AuditLogs] = []
+
+    async def _capture_audit_log(request_data: LiteLLM_AuditLogs) -> None:
+        emitted.append(request_data)
+
+    monkeypatch.setattr(audit_logs_module, "is_audit_logging_enabled", lambda store_audit_logs=None: False)
+    monkeypatch.setattr(audit_logs_module, "create_audit_log_for_update", _capture_audit_log)
+
+    resp: Final = client.put(
+        "/agent_policies",
+        json={"scope_type": "global", "config": {"claude_code": {"permissions": {"defaultMode": "plan"}}}},
+    )
+    assert resp.status_code == 200
+    assert emitted == []
