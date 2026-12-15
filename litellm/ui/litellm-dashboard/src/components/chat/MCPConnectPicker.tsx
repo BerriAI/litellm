@@ -1,135 +1,154 @@
-import React, { useEffect, useState } from "react";
-import { Loader2 } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { Loader2, Plug } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Skeleton } from "@/components/ui/skeleton";
-import { toast } from "@/lib/toast";
 import { Logo } from "@/components/molecules/logo/Logo";
-import { fetchMCPServers, listMCPTools } from "../networking";
-import { MCPServer } from "../mcp_tools/types";
+import { fetchMCPServers } from "../networking";
+import { MCPServer, mcpServerDisplayName } from "../mcp_tools/types";
+import type { DiscoveryFailure, useChatToolDiscovery } from "./useChatToolDiscovery";
 
 interface Props {
   accessToken: string;
+  discoverTools: ReturnType<typeof useChatToolDiscovery>;
   selectedServers: string[];
-  onChange: (servers: string[]) => void;
+  onChange: React.Dispatch<React.SetStateAction<string[]>>;
 }
 
-const MCPConnectPicker: React.FC<Props> = ({ accessToken, selectedServers, onChange }) => {
+type ToolState = "checking" | DiscoveryFailure;
+
+const MCPConnectPicker: React.FC<Props> = ({ accessToken, discoverTools, selectedServers, onChange }) => {
   const { t } = useTranslation();
-  const [servers, setServers] = useState<MCPServer[]>([]);
-  const [loadingServers, setLoadingServers] = useState(true);
-  const [togglingOn, setTogglingOn] = useState<Set<string>>(new Set());
+  const [catalog, setCatalog] = useState<MCPServer[] | "loading" | "failed">("loading");
+  const [attempt, setAttempt] = useState(0);
+  const [toolStates, setToolStates] = useState<Record<string, ToolState | undefined>>({});
+  const pendingDiscovery = useRef(new Set<string>());
 
   useEffect(() => {
     let cancelled = false;
 
-    const load = async () => {
-      setLoadingServers(true);
-      try {
-        const data = await fetchMCPServers(accessToken);
+    fetchMCPServers(accessToken).then(
+      (data) => {
         if (cancelled) return;
-        const list: MCPServer[] = Array.isArray(data) ? data : data?.data ?? [];
-        setServers(list);
-      } catch {
-        if (!cancelled) {
-          setServers([]);
-        }
-      } finally {
-        if (!cancelled) {
-          setLoadingServers(false);
-        }
-      }
-    };
-
-    load();
+        setCatalog(Array.isArray(data) ? data : data?.data ?? []);
+      },
+      () => {
+        if (!cancelled) setCatalog("failed");
+      },
+    );
 
     return () => {
       cancelled = true;
     };
-  }, [accessToken]);
+  }, [accessToken, attempt]);
 
-  const handleToggle = async (serverName: string, checked: boolean) => {
-    if (!checked) {
-      onChange(selectedServers.filter((s) => s !== serverName));
+  const toggle = async (server: MCPServer) => {
+    const name = server.server_name ?? server.alias ?? server.server_id;
+    const id = server.server_id;
+    if (selectedServers.includes(name)) {
+      onChange((current) => current.filter((value) => value !== name));
       return;
     }
 
-    setTogglingOn((prev) => new Set(prev).add(serverName));
-    try {
-      const result = await listMCPTools(accessToken, serverName);
-      if (result?.error) {
-        toast.warning(t("chat.mcpConnectPicker.toolsUnavailable", { serverName }));
-        return;
-      }
-      onChange([...selectedServers, serverName]);
-    } catch {
-      toast.warning(t("chat.mcpConnectPicker.toolsUnavailable", { serverName }));
-    } finally {
-      setTogglingOn((prev) => {
-        const next = new Set(prev);
-        next.delete(serverName);
-        return next;
-      });
+    const pending = pendingDiscovery.current;
+    if (pending.has(id)) return;
+    pending.add(id);
+    setToolStates((current) => ({ ...current, [id]: "checking" }));
+    const result = await discoverTools(id);
+    pending.delete(id);
+    if (result === "superseded") return;
+    if (result === "available") {
+      setToolStates((current) => ({ ...current, [id]: undefined }));
+      onChange((current) => (current.includes(name) ? current : [...current, name]));
+      return;
     }
+    setToolStates((current) => ({ ...current, [id]: result }));
   };
 
   return (
-    <div className="max-w-[320px] max-h-[400px] overflow-y-auto py-2">
-      {loadingServers ? (
-        <div className="flex flex-col gap-1">
-          {Array.from({ length: 3 }).map((_, i) => (
-            <div key={i} className="flex items-center justify-between px-3 py-2 gap-3">
-              <div className="flex items-start gap-3 flex-1 min-w-0">
-                <Skeleton className="h-6 w-6 rounded-md shrink-0" />
-                <div className="flex flex-col gap-1.5 flex-1 min-w-0">
-                  <Skeleton className="h-3.5 w-24" />
-                  <Skeleton className="h-3 w-32" />
-                </div>
-              </div>
-              <Skeleton className="h-3.5 w-6 rounded-full shrink-0" />
-            </div>
-          ))}
+    <div className="min-h-0 overflow-y-auto pt-1">
+      <p className="px-2 py-1.5 text-xs font-medium text-muted-foreground">{t("chat.shell.integrations")}</p>
+      {catalog === "loading" && (
+        <div className="space-y-2 px-2 py-2">
+          <Skeleton className="h-4 w-28" />
+          <Skeleton className="h-3 w-44" />
         </div>
-      ) : servers.length === 0 ? (
-        <div className="px-3 py-4 text-muted-foreground text-[13px] text-center">
-          {t("chat.mcpConnectPicker.noServers")}
+      )}
+      {catalog === "failed" && (
+        <div className="flex items-center justify-between gap-2 px-2 pb-1 text-xs text-muted-foreground">
+          <span role="status">{t("chat.mcpConnectPicker.loadFailed")}</span>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              setCatalog("loading");
+              setAttempt((current) => current + 1);
+            }}
+          >
+            {t("chat.mcpConnectPicker.retry")}
+          </Button>
         </div>
-      ) : (
-        servers.map((server) => {
-          const name = server.server_name ?? server.alias ?? server.server_id;
-          const isSelected = selectedServers.includes(name);
-          const isTogglingOn = togglingOn.has(name);
+      )}
+      {Array.isArray(catalog) && catalog.length === 0 && (
+        <p className="px-2 pb-2 text-xs text-muted-foreground">{t("chat.mcpConnectPicker.noServers")}</p>
+      )}
+      {Array.isArray(catalog) &&
+        catalog.map((server) => {
+          const id = server.server_id;
+          const title = mcpServerDisplayName(server);
+          const description = server.description || server.mcp_info?.description;
+          const selected = selectedServers.includes(server.server_name ?? server.alias ?? id);
+          const state = toolStates[id];
+          const error =
+            state && state !== "checking" ? t(`chat.mcpConnectPicker.${state}`, { serverName: title }) : undefined;
 
           return (
-            <div key={server.server_id} className="flex items-start justify-between px-3 py-2 gap-3">
-              {server.mcp_info?.logo_url && (
-                <Logo
-                  src={server.mcp_info.logo_url}
-                  label={name}
-                  className="w-6 h-6 rounded-md object-contain shrink-0 mt-0.5"
-                />
-              )}
-              <div className="flex-1 min-w-0">
-                <div className="font-medium text-[13px] text-foreground truncate">{name}</div>
-                {server.description && (
-                  <div className="text-xs text-muted-foreground mt-0.5 truncate">{server.description}</div>
+            <label
+              key={id}
+              htmlFor={`chat-tool-${id}`}
+              className="flex w-full cursor-pointer items-center gap-3 rounded-md px-2 py-2 text-left hover:bg-muted focus-within:ring-2 focus-within:ring-ring"
+            >
+              <span className="mt-0.5 size-4 shrink-0 self-start text-muted-foreground">
+                {state === "checking" && <Loader2 className="size-4 animate-spin" />}
+                {state !== "checking" &&
+                  (server.mcp_info?.logo_url ? (
+                    <Logo src={server.mcp_info.logo_url} label={title} className="size-4 object-contain" />
+                  ) : (
+                    <Plug className="size-4" />
+                  ))}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span id={`tool-title-${id}`} className="block break-words font-medium">
+                  {title}
+                </span>
+                {(description || error) && (
+                  <span
+                    id={`tool-description-${id}`}
+                    className="mt-0.5 block break-words text-xs font-normal text-muted-foreground"
+                  >
+                    {description}
+                    {error && (
+                      <span role="status" className="block text-destructive">
+                        {error}
+                      </span>
+                    )}
+                  </span>
                 )}
-              </div>
-              <div className="relative shrink-0">
-                {isTogglingOn ? (
-                  <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
-                ) : (
-                  <Switch
-                    checked={isSelected}
-                    onCheckedChange={(checked) => handleToggle(name, checked)}
-                    className="scale-75"
-                  />
-                )}
-              </div>
-            </div>
+              </span>
+              <Switch
+                id={`chat-tool-${id}`}
+                size="sm"
+                aria-labelledby={`tool-title-${id}`}
+                aria-describedby={description || error ? `tool-description-${id}` : undefined}
+                checked={selected}
+                disabled={state === "checking"}
+                aria-busy={state === "checking"}
+                onCheckedChange={() => void toggle(server)}
+              />
+            </label>
           );
-        })
-      )}
+        })}
     </div>
   );
 };

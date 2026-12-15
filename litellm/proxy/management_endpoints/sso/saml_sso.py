@@ -27,7 +27,8 @@ import hashlib
 import os
 import secrets
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Final, cast
 from urllib.parse import parse_qsl
 
@@ -61,6 +62,7 @@ SAML_LOGIN_ROUTE: Final = "sso/saml/login"
 SAML_CALLBACK_ROUTE: Final = "sso/saml/callback"
 SAML_METADATA_ROUTE: Final = "sso/saml/metadata"
 
+SAML_DEBUG_RELAY_STATE: Final = "litellm_saml_debug"
 _SAML_AUTHN_STATE_COOKIE: Final = "litellm_saml_authn"
 _SAML_IDP_SETTINGS_CACHE_PREFIX: Final = "saml_idp_settings"
 _SAML_AUTHN_REQUEST_CACHE_PREFIX: Final = "saml_authn_request"
@@ -112,6 +114,17 @@ def _saml_unavailable_error() -> HTTPException:
             "xmlsec/libxml2 libraries, so no system packages are required."
         ),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class SAMLDebugIdentity:
+    parsed: Mapping[str, object]
+    attributes: Mapping[str, Sequence[str]]
+
+
+def _authn_request_key(request_id: str, *, debug: bool) -> str:
+    prefix: Final = "saml_debug_authn_request" if debug else _SAML_AUTHN_REQUEST_CACHE_PREFIX
+    return f"{prefix}:{request_id}"
 
 
 class SAMLAuthHandler:
@@ -259,7 +272,7 @@ class SAMLAuthHandler:
         request_id: Final = cast(str | None, auth.get_last_request_id())  # cast-ok: untyped python3-saml
         if request_id is not None:
             await cache.async_set_cache(
-                key=f"{_SAML_AUTHN_REQUEST_CACHE_PREFIX}:{request_id}",
+                key=_authn_request_key(request_id, debug=relay_state == SAML_DEBUG_RELAY_STATE),
                 value="1",
                 ttl=SAML_AUTHN_REQUEST_TTL_SECONDS,
             )
@@ -317,7 +330,7 @@ class SAMLAuthHandler:
     @staticmethod
     async def handle_acs(
         request: Request, cache: DualCache, post_data: Mapping[str, str], *, require_sp_initiated: bool = False
-    ) -> tuple[CustomOpenID, SSOIdentityAssertion | None]:
+    ) -> tuple[CustomOpenID, SSOIdentityAssertion | None] | SAMLDebugIdentity:
         auth: Final = await SAMLAuthHandler._build_auth(request, cache, post_data=post_data)
         browser_request_id: Final = request.cookies.get(_SAML_AUTHN_STATE_COOKIE)
         try:
@@ -336,13 +349,21 @@ class SAMLAuthHandler:
                 detail=f"SAML authentication failed: {reason or ', '.join(errors)}",
             )
 
-        if require_sp_initiated and SAMLAuthHandler._response_in_response_to(auth) is None:
+        debug: Final = post_data.get("RelayState") == SAML_DEBUG_RELAY_STATE
+        if (require_sp_initiated or debug) and SAMLAuthHandler._response_in_response_to(auth) is None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="CLI/Claude Code sign-in must start from the CLI.",
+                detail="Debug sign-in must start from the debugger."
+                if debug
+                else "CLI/Claude Code sign-in must start from the CLI.",
             )
-        await SAMLAuthHandler._enforce_response_binding(auth, cache, browser_request_id)
-        return SAMLAuthHandler._result_from_auth(auth), SAMLAuthHandler._retained_assertion(auth)
+        await SAMLAuthHandler._enforce_response_binding(auth, cache, browser_request_id, debug=debug)
+        attributes: Final = cast(dict[str, list[str]], auth.get_attributes())  # cast-ok: untyped python3-saml
+        name_id: Final = cast(str | None, auth.get_nameid())  # cast-ok: untyped python3-saml
+        user: Final = SAMLAuthHandler._map_attributes(attributes, name_id)
+        if debug:
+            return SAMLDebugIdentity(user.model_dump(mode="json", exclude_none=True), attributes)
+        return user, SAMLAuthHandler._retained_assertion(auth)
 
     @staticmethod
     def _retained_assertion(auth: "OneLogin_Saml2_Auth") -> SSOIdentityAssertion | None:
@@ -422,11 +443,13 @@ class SAMLAuthHandler:
         auth: "OneLogin_Saml2_Auth",
         cache: DualCache,
         browser_request_id: str | None,
+        *,
+        debug: bool = False,
     ) -> None:
         in_response_to: Final = SAMLAuthHandler._response_in_response_to(auth)
 
         if in_response_to is not None:
-            authn_key: Final = f"{_SAML_AUTHN_REQUEST_CACHE_PREFIX}:{in_response_to}"
+            authn_key: Final = _authn_request_key(in_response_to, debug=debug)
             if await cache.async_get_cache(key=authn_key) is None:
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
@@ -473,10 +496,7 @@ class SAMLAuthHandler:
             )
 
     @staticmethod
-    def _result_from_auth(auth: "OneLogin_Saml2_Auth") -> CustomOpenID:
-        attributes: Final = cast(dict[str, list[str]], auth.get_attributes())  # cast-ok: untyped python3-saml
-        name_id: Final = cast(str | None, auth.get_nameid())  # cast-ok: untyped python3-saml
-
+    def _map_attributes(attributes: Mapping[str, Sequence[str]], name_id: str | None) -> CustomOpenID:
         email = SAMLAuthHandler._attribute_value(attributes, "SAML_ATTRIBUTE_EMAIL", _EMAIL_ATTRIBUTE_CANDIDATES)
         if email is None and name_id is not None and "@" in name_id:
             email = name_id
@@ -536,7 +556,7 @@ class SAMLAuthHandler:
 
     @staticmethod
     def _attribute_value(
-        attributes: dict[str, list[str]],
+        attributes: Mapping[str, Sequence[str]],
         env_override: str,
         candidates: tuple[str, ...],
     ) -> str | None:
@@ -545,7 +565,7 @@ class SAMLAuthHandler:
 
     @staticmethod
     def _attribute_values(
-        attributes: dict[str, list[str]],
+        attributes: Mapping[str, Sequence[str]],
         env_override: str,
         candidates: tuple[str, ...],
     ) -> list[str]:
