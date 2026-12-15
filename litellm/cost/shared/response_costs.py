@@ -61,15 +61,18 @@ def billed_flat_cost(
     custom_llm_provider: str | None,
     model: str | None,
     litellm_logging_obj: LitellmLoggingObject | None,
+    region_name: str | None = None,
 ) -> float:
-    breakdown: Final = flat_cost_breakdown(base_cost, custom_llm_provider, model)
+    breakdown: Final = flat_cost_breakdown(base_cost, custom_llm_provider, model, region_name)
     store_breakdown(litellm_logging_obj, breakdown)
     return breakdown.total_cost_usd_dollar
 
 
-def flat_cost_breakdown(base_cost: float, custom_llm_provider: str | None, model: str | None) -> Breakdown:
+def flat_cost_breakdown(
+    base_cost: float, custom_llm_provider: str | None, model: str | None, region_name: str | None = None
+) -> Breakdown:
     """A flat price after the provider's discount and margin. Its ``total_cost_usd_dollar`` is the billed cost."""
-    adjusted: Final = adjusted_cost(base_cost, custom_llm_provider, model)
+    adjusted: Final = adjusted_cost(base_cost, custom_llm_provider, model, region_name)
     return Breakdown(
         prompt_tokens_cost_usd_dollar=None,
         completion_tokens_cost_usd_dollar=None,

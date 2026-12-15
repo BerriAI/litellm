@@ -51,10 +51,7 @@ VOLATILE_KEYS = frozenset(
 def normalize(data: Any, volatile: frozenset = VOLATILE_KEYS) -> Any:
     """Recursively replace values for volatile keys with '<VOLATILE>'."""
     if isinstance(data, dict):
-        return {
-            k: ("<VOLATILE>" if k in volatile else normalize(v, volatile))
-            for k, v in data.items()
-        }
+        return {k: ("<VOLATILE>" if k in volatile else normalize(v, volatile)) for k, v in data.items()}
     if isinstance(data, list):
         return [normalize(v, volatile) for v in data]
     return data
@@ -332,23 +329,20 @@ class FakeRedisList:
         if self.down:
             raise ConnectionError("redis unreachable")
 
-    async def async_rpush_and_trim(self, key: str, values: list[str], max_len: int, ttl: int | None = None) -> int:
+    async def push_trimmed(self, key: str, values: list[str], max_len: int, ttl: int = 0) -> int:
         self._check_up()
         stored = self.items.setdefault(key, [])
         stored.extend(str(v) for v in values)
         pushed_len = len(stored)
-        del stored[:-max_len]
+        if max_len > 0:
+            del stored[:-max_len]
         if ttl is not None and ttl > 0:
             self.ttls[key] = ttl
         return pushed_len
 
-    async def async_lpop(self, key: str, count: int | None = None, **kwargs: object) -> str | list[str] | None:
+    async def pop(self, key: str, count: int) -> list[str]:
         self._check_up()
         stored = self.items.get(key, [])
-        if not stored:
-            return None
-        if count is None:
-            return stored.pop(0)
         popped = stored[:count]
         del stored[:count]
         return popped
@@ -367,7 +361,7 @@ def proxy_logging_with_redis(fake_redis: FakeRedisList) -> MagicMock:
     proxy_logging.failure_handler = AsyncMock()
     proxy_logging.db_spend_update_writer = MagicMock()
     proxy_logging.db_spend_update_writer.db_update_spend_transaction_handler = AsyncMock()
-    buffer = RedisUpdateBuffer(redis_cache=fake_redis)
+    buffer = RedisUpdateBuffer(buffer=fake_redis)
     buffer.should_commit_spend_updates_to_redis = MagicMock(return_value=True)
     proxy_logging.db_spend_update_writer.redis_update_buffer = buffer
     return proxy_logging

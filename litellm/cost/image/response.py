@@ -8,6 +8,7 @@ from litellm.cost.image.calculator import (
     ImageGenerationCostRequest,
     ProviderImageGenerationCostCalculator,
 )
+from litellm.cost.shared.pricing_bridge import adjusted_cost
 from litellm.cost.shared.receipt import Breakdown, BreakdownRecorder, record_breakdown
 from litellm.types.utils import ModelInfo
 from litellm.utils import ImageResponse
@@ -28,6 +29,8 @@ def image_response_cost(
     vertex_location: str | None,
     service_tier: str | None,
     breakdown: BreakdownRecorder | None,
+    discount_model: str | None,
+    region_name: str | None,
 ) -> float:
     cost: Final = _IMAGE_COST_CALCULATOR.calculate(
         ImageGenerationCostRequest(
@@ -45,8 +48,9 @@ def image_response_cost(
             include_breakdown=breakdown is not None,
         )
     )
+    adjusted: Final = adjusted_cost(cost.total_cost, custom_llm_provider, discount_model, region_name)
     if breakdown is None:
-        return cost.total_cost
+        return adjusted.cost
     token_breakdown: Final = cost.token_breakdown
     record_breakdown(
         breakdown,
@@ -54,7 +58,13 @@ def image_response_cost(
             prompt_tokens_cost_usd_dollar=cost.input_cost,
             completion_tokens_cost_usd_dollar=cost.output_cost,
             cost_for_built_in_tools_cost_usd_dollar=cost.tool_cost,
-            total_cost_usd_dollar=cost.total_cost,
+            total_cost_usd_dollar=adjusted.cost,
+            original_cost=cost.total_cost,
+            discount_percent=adjusted.discount_percent,
+            discount_amount=adjusted.discount_amount,
+            margin_percent=adjusted.margin_percent,
+            margin_fixed_amount=adjusted.margin_fixed_amount,
+            margin_total_amount=adjusted.margin_total_amount,
             cache_read_cost=None if token_breakdown is None else token_breakdown.cache_read_cost,
             cache_creation_cost=None if token_breakdown is None else token_breakdown.cache_creation_cost,
             reasoning_cost=None if token_breakdown is None else token_breakdown.reasoning_cost,
@@ -63,4 +73,4 @@ def image_response_cost(
             billed_token_rates=None if token_breakdown is None else token_breakdown.rates,
         ),
     )
-    return cost.total_cost
+    return adjusted.cost

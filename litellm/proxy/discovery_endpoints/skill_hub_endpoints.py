@@ -83,6 +83,7 @@ from litellm.proxy.discovery_endpoints.skill_import import (
     resolve_refresh_sources,
 )
 from litellm.proxy.discovery_endpoints.skill_scanning import require_scanner, run_scan, running_scan
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories.plugin_publication import read_plugin_publisher, read_plugin_review
 from litellm.types.proxy.claude_code_endpoints import (
     PluginListItem,
@@ -410,7 +411,9 @@ async def remove_skill(name: str, caller: Annotated[UserAPIKeyAuth, Depends(user
     return Response(status_code=204)
 
 
-@router.post("/upload", response_model=SkillHubMutationResponse)
+@router.post(
+    "/upload", openapi_extra=route_category(RouteCategory.FILE_UPLOAD), response_model=SkillHubMutationResponse
+)
 async def upload_skill(
     request: Request,
     uploads: PluginUploadRepositoryDep,
@@ -624,7 +627,7 @@ async def draft_archive(file: UploadFile | None, source: ImportSkillRequest | No
     return await asyncio.to_thread(pack_skill_archive, members)
 
 
-@router.post("/scan", response_model=SkillScanReport)
+@router.post("/scan", openapi_extra=route_category(RouteCategory.FILE_UPLOAD), response_model=SkillScanReport)
 async def scan_draft_skill(
     caller: Annotated[UserAPIKeyAuth, Depends(draft_scanner)],
     client: Annotated[httpx.AsyncClient, Depends(import_http_client)],
@@ -734,7 +737,11 @@ def skill_proposal_response(request: Request, submission: SkillSubmission) -> Sk
     )
 
 
-@router.put("/{name}/upload", response_model=SkillHubMutationResponse)
+@router.put(
+    "/{name}/upload",
+    openapi_extra=route_category(RouteCategory.FILE_UPLOAD),
+    response_model=SkillHubMutationResponse,
+)
 async def replace_skill_archive(
     request: Request,
     name: str,

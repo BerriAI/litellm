@@ -22,6 +22,7 @@ from litellm.integrations.custom_guardrail import (
     without_server_streaming_classification,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.proxy._types import CallTypes, UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks, LoggingOnlyScope, Mode
 from litellm.types.utils import (
@@ -4731,3 +4732,19 @@ def test_responses_guardrail_messages_name_namespaced_calls_by_their_full_name()
     assert [call["function"]["name"] for call in tool_calls] == [
         "mcp__codex_apps__github_enterprise_connector_prod__search_issues_in_repository"
     ]
+
+
+def test_responses_guardrail_messages_leave_out_a_resent_gemini_web_search() -> None:
+    data: Final = {
+        "input": [
+            {"type": "message", "role": "user", "content": "find a fruit tree"},
+            *(search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon tree"])),
+            {"type": "message", "role": "user", "content": "thanks"},
+        ]
+    }
+
+    messages: Final = CustomGuardrail(guardrail_name="g").get_guardrails_messages_for_call_type(
+        call_type=CallTypes.aresponses, data=data
+    )
+
+    assert [message.get("content") for message in messages] == ["find a fruit tree", "thanks"]
