@@ -1,0 +1,425 @@
+# /qa raw output for PR 58679. Before = merge base 02108437a48, After = 049030c409232b9724d528948c6cb9ce21c68144
+# Each leg: one proxy, --num_workers 2, own Postgres database, own Redis cache, generic_api sink, Prometheus, default (legacy) OTel logger to Jaeger
+
+################ base-redact  (config below)
+model_list:
+  - model_name: gpt-mini
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY}
+  - model_name: gpt-mini-chat
+    litellm_params: {model: custom_openai/gpt-5.4-mini, api_base: "https://api.openai.com/v1", api_key: os.environ/OPENAI_API_KEY}
+litellm_settings:
+  callbacks: ["prometheus", "generic_api", "otel"]
+  DEFAULT_FLUSH_INTERVAL_SECONDS: 1
+  cache: true
+  cache_params: {type: redis, host: 127.0.0.1, port: 21606}
+  no_log_mode: redact
+general_settings:
+  master_key: sk-REDACTED
+  store_prompts_in_spend_logs: true
+  proxy_batch_write_at: 2
+---- cases.py
+case | status | client_answer_ok | sink_events | sink_status | sink_prompt | sink_answer | sink_redacted | sink_cache_hit | prom_requests | prom_spend | trace_alias | trace_prompt | trace_answer | spend_rows | spend_prompt | spend_answer | spend_redacted | spend_no_log
+chat_nolog | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+chat_nolog_stream | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+responses_nolog_stream | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+messages_nolog_stream | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+tool_call_nolog | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+tool_call_redaction_header | 200 | True | 1 | ['success'] | False | False | True | ['None'] | 1.0 | 0.000234 | True | True | True | 1 | False | False | True | ['None']
+team_key_nolog | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+cache_nolog_miss | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+cache_nolog_hit_after_nolog | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+cache_plain_hit_after_nolog | 200 | True | 1 | ['success'] | True | True | False | ['None'] | 1.0 | 7.725e-05 | True | True | True | 1 | True | True | False | ['None']
+cache_plain_miss | 200 | True | 1 | ['success'] | True | True | False | ['None'] | 1.0 | 9.225e-05 | True | True | True | 1 | True | True | False | ['None']
+cache_nolog_hit_after_plain | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+followup_native_nolog | [200, 200] | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 2 | True | True | False | ['True']
+followup_chat_route_nolog | [200, 200] | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 2 | True | True | False | ['True']
+followup_chat_route_plain | [200, 200] | True | 2 | ['success'] | True | True | False | ['None'] | 2.0 | 0.0 | True | True | True | 2 | True | True | False | ['None']
+chat_nolog {"cache_key": null, "response_id": "chatcmpl-EvDrxYll9ummiaoHlNUvIETj6gjcs", "spend": 7.725e-05, "call_id": "4fd20a50-1e12-4bf7-a0d6-6ac7ba6a651b", "spend_request_ids": ["chatcmpl-EvDrxYll9ummiaoHlNUvIETj6gjcs"]}
+chat_nolog_stream {"spend": 7.875e-05, "spend_request_ids": ["chatcmpl-EvDry3DHrA60ZjWKw4cI900QPk320"]}
+responses_nolog_stream {"response_id": "resp_QkTCjH4ooSWn0FS3G63pyXHlpVgUbKWqUtUEeK-rPSFgTtk91GYvjiPmqhZ2niCCsG0Q_Y-LCAXFdJqPeFXZUgHHsRjRD8f28tTFxaFyDi4PfhnOQfSbV7vuRSqt-a6N6SFj8XCEL47aUkM5YyLRpc5Xy_pLLUswq8gDfMcAVqR8ELMqpDJ2Hlv90b8d-rJIgriVxMhIGTr9Gy83AAsHzYWFWW_CHFlDUM26gY0ZU0PYNWktuNH-0slGkNrM2nw-zPScM4dYXxqqlSfPakge8ZwUnr-d04LXMHrEA7qZNp-yxS9d5PtYiQqpr15rSwmWovinp64LW5LtcPhy4FqU8i7bG0m3xFnC9xA0nyioG15AQJT-vRGBRlbh1AfCuzmS1trZzo6Ww6PUpPLicuQd_oPTJ6P1Vrak2K52T-EoYtNLYvCUOzj3m4ODAV9z8NHF9xyUP0VGycvISndu5Umiz3IdXtOYqMPyGhC-PzhnucZEdOd5-cU4zK8frUhGgk6oIKRghY4lfCgzlHfq7nw2LFx5fctZ970=", "spend": 8.4e-05, "spend_reques
+messages_nolog_stream {"spend": 9e-05, "spend_request_ids": ["msg_ccc3b9c0-97fe-4068-ae4f-fbd3a32dda8e"]}
+tool_call_nolog {"sink_tool_desc": false, "spend": 0.0002355, "call_id": "d337638f-6f7b-4a5f-8822-6d4d3b118938", "spend_request_ids": ["chatcmpl-EvDs1FfaMHYvzRvVx0dPxoMBxHRmq"]}
+tool_call_redaction_header {"sink_tool_desc": true, "spend": 0.000234, "call_id": "838f5cb7-1801-4183-8a6f-a56625bb9bba", "spend_request_ids": ["chatcmpl-EvDs11QZtlfxtb0tS94o7ayYmjlhZ"]}
+team_key_nolog {"cache_key": null, "response_id": "chatcmpl-EvDs2cH4foucpAt23sZF6mHR8NNgT", "team_spend": 8.025e-05, "spend": 8.025e-05, "call_id": "4b8d749d-1ab9-464f-808e-a1f5b4ce8a75", "spend_request_ids": ["chatcmpl-EvDs2cH4foucpAt23sZF6mHR8NNgT"]}
+cache_nolog_miss {"cache_key": null, "response_id": "chatcmpl-EvDs3nZR2nyQlWUHhG6Y6XnjxAtJf", "spend": 7.725e-05, "call_id": "3bb14ad3-15c4-46e2-9068-ef51c472ab13", "spend_request_ids": ["chatcmpl-EvDs3nZR2nyQlWUHhG6Y6XnjxAtJf"]}
+cache_nolog_hit_after_nolog {"cache_key": null, "response_id": "chatcmpl-EvDs7siYdZuDBI2qnq5XarZwZQ4Eg", "spend": 7.725e-05, "call_id": "396d39a9-d1eb-4eed-b560-8cb8e1ed0a01", "spend_request_ids": ["chatcmpl-EvDs7siYdZuDBI2qnq5XarZwZQ4Eg"]}
+cache_plain_hit_after_nolog {"cache_key": null, "response_id": "chatcmpl-EvDs70C2BOF6FwESCY7VfIzQ2ArKA", "spend": 7.725e-05, "call_id": "06c74738-8d0d-46e6-8b81-4ec056e8bd64", "spend_request_ids": ["chatcmpl-EvDs70C2BOF6FwESCY7VfIzQ2ArKA"]}
+cache_plain_miss {"cache_key": null, "response_id": "chatcmpl-EvDs8n7xrOmqPQSTfaXTvAkfEVUKI", "spend": 9.225e-05, "call_id": "9d17430e-1bda-47aa-a0d1-f411a29b9760", "spend_request_ids": ["chatcmpl-EvDs8n7xrOmqPQSTfaXTvAkfEVUKI"]}
+cache_nolog_hit_after_plain {"cache_key": null, "response_id": "chatcmpl-EvDsCQZMx430JMo0sXbgMxPhNEFFp", "spend": 9.225e-05, "call_id": "330af973-d8f9-430b-9042-f509c5cb6791", "spend_request_ids": ["chatcmpl-EvDsCQZMx430JMo0sXbgMxPhNEFFp"]}
+followup_native_nolog {"turn2_recalled": true, "turn2_error": null, "spend": 0.0001755, "spend_request_ids": ["resp_czqNFSVtHUsTBId1_zUYcaLsn4MBeCNk2B9Num_IikjIxF0IgLP1sPYsr9U1g5GjSvpqrMfK-4GeIFo7qkA5d3BDgPb7D9hg30A-NmwgWtlZ-Ooae4Eu8adr5B0xGr4LntGthiZH91tw1_Qic2SwLyXtQ3Z5jLEKPpKZF7P6i1MDtLqBR5Qh5-GrQ2gTEQJsiHTHYn9yJ4rv3KWdFkiflzqSjgWnlvzGt6ywsLAmJgaZ6T7-NtRUEL6yIlSpu2cJN-Uw4XtcvCWi7gEAOlOUV3ZK9DxKZfz_cvRPWgYiznCnXsTfAC3FltuiUalJCvWdjxMJoAG6B-Vow-QwqN_RkJU2vaKeCz-34t6rr1O00ypIwNFvy4GrmpOE_PXUyj736ylksjFzoj-a8y8s_75tL9r4jGSUkPj_g82o8pxcZ6XCYLky60vAaueemBHDFDT81ec2ZazwPheN3M-6TvySa1FKpk5Kmm2JmMVvs_YVqF8d9jRJsoU0Ra6hiF
+followup_chat_route_nolog {"turn2_recalled": true, "turn2_error": null, "spend": 0.0, "spend_request_ids": ["chatcmpl-EvDsVixeHh81E2ZtsXmHKXo5HyGS6", "chatcmpl-EvDsNx3Z6oFpYoeW0RuY8Vk3AZxzX"]}
+followup_chat_route_plain {"turn2_recalled": true, "turn2_error": null, "spend": 0.0, "spend_request_ids": ["chatcmpl-EvDsf4hnHUlilw1qStDoEInJKgp6M", "chatcmpl-EvDsWImf4dtdcDBbSbv7XGaXEFwk5"]}
+exit=0
+---- cases2.py
+case | status | client_answer_ok | response_id | cache_key_header | sink_events | sink_prompt | sink_answer | sink_redacted | sink_cache_hit
+cache_a1_nolog_miss | 200 | True | chatcmpl-EvDv3PvxGtaYqlbzwNOS2QhzvkIhd | False | 0 | False | False | False | []
+cache_a2_nolog_hit | 200 | True | chatcmpl-EvDv3PvxGtaYqlbzwNOS2QhzvkIhd | True | 0 | False | False | False | []
+cache_a3_plain_hit | 200 | True | chatcmpl-EvDv3PvxGtaYqlbzwNOS2QhzvkIhd | True | 1 | True | True | False | [True]
+cache_b1_plain_miss | 200 | True | chatcmpl-EvDvDZ0LwwTQeeAuGvhrMEQgvJ6pg | False | 1 | True | True | False | [None]
+cache_b2_nolog_hit | 200 | True | chatcmpl-EvDvDZ0LwwTQeeAuGvhrMEQgvJ6pg | True | 0 | False | False | False | []
+followup_chat_route_header | [200, 400] | False | None | None | 2 | False | False | True | [None, False]
+spend rows for qa2-base-redact-cache_seq_a-8cd44b [{"request_id": "chatcmpl-EvDv3PvxGtaYqlbzwNOS2QhzvkIhd", "cache_hit": "None", "prompt": true, "answer": true, "redacted": false, "no_log": true}, {"request_id": "chatcmpl-EvDv3PvxGtaYqlbzwNOS2QhzvkIhd_cache_hit1797306912.9225838", "cache_hit": "True", "prompt": true, "answer": true, "redacted": false, "no_log": true}, {"request_id": "chatcmpl-EvDv3PvxGtaYqlbzwNOS2QhzvkIhd_cache_hit1797306916.0097017", "cache_hit": "True", "prompt": true, "answer": true, "redacted": false, "no_log": null}]
+spend rows for qa2-base-redact-cache_seq_b-4972c6 [{"request_id": "chatcmpl-EvDvDZ0LwwTQeeAuGvhrMEQgvJ6pg", "cache_hit": "None", "prompt": true, "answer": true, "redacted": false, "no_log": null}, {"request_id": "chatcmpl-EvDvDZ0LwwTQeeAuGvhrMEQgvJ6pg_cache_hit1797306922.864647", "cache_hit": "True", "prompt": true, "answer": true, "redacted": false, "no_log": true}]
+spend rows for qa2-base-redact-followup_chat_route_header-11dae3 [{"request_id": "chatcmpl-EvDvKCmSwpTybOGAuieuXOVsYHVgr", "cache_hit": "None", "prompt": false, "answer": false, "redacted": true, "no_log": null}, {"request_id": "8a2aefda-ffc3-42e0-802e-c77db5122e48", "cache_hit": "False", "prompt": false, "answer": false, "redacted": true, "no_log": null}]
+followup_chat_route_header turn2: [200, 400] False Error code: 400 - litellm.BadRequestError: Previous response with id 'resp_f_2nsJk0OFBhO2-6q_KKijStu4SlAHTPgAid8Es8LsOhAPxlJV3GvoUAH464jzv4ttuEFW7A2xTuOzO6OQsP59DUeq_myzKAKktYzSm2_YVqvwtj2KQMj8ihk8oo0
+exit=0
+
+################ head-redact  (config below)
+model_list:
+  - model_name: gpt-mini
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY}
+  - model_name: gpt-mini-chat
+    litellm_params: {model: custom_openai/gpt-5.4-mini, api_base: "https://api.openai.com/v1", api_key: os.environ/OPENAI_API_KEY}
+litellm_settings:
+  callbacks: ["prometheus", "generic_api", "otel"]
+  DEFAULT_FLUSH_INTERVAL_SECONDS: 1
+  cache: true
+  cache_params: {type: redis, host: 127.0.0.1, port: 21626}
+  no_log_mode: redact
+general_settings:
+  master_key: sk-REDACTED
+  store_prompts_in_spend_logs: true
+  proxy_batch_write_at: 2
+---- cases.py
+case | status | client_answer_ok | sink_events | sink_status | sink_prompt | sink_answer | sink_redacted | sink_cache_hit | prom_requests | prom_spend | trace_alias | trace_prompt | trace_answer | spend_rows | spend_prompt | spend_answer | spend_redacted | spend_no_log
+chat_nolog | 200 | True | 1 | ['success'] | False | False | True | ['None'] | 1.0 | 8.325e-05 | True | False | False | 1 | False | False | True | ['True']
+chat_nolog_stream | 200 | True | 1 | ['success'] | False | False | True | ['False'] | 1.0 | 8.175e-05 | True | False | False | 1 | False | False | True | ['True']
+responses_nolog_stream | 200 | True | 1 | ['success'] | False | False | True | ['None'] | 1.0 | 8.175e-05 | True | False | False | 1 | False | False | True | ['True']
+messages_nolog_stream | 200 | True | 1 | ['success'] | False | False | True | ['None'] | 1.0 | 8.625e-05 | True | False | False | 1 | False | False | True | ['True']
+tool_call_nolog | 200 | True | 1 | ['success'] | False | False | True | ['None'] | 1.0 | 0.00023625 | True | False | False | 1 | False | False | True | ['True']
+tool_call_redaction_header | 200 | True | 1 | ['success'] | False | False | True | ['None'] | 1.0 | 0.0002415 | True | True | True | 1 | False | False | True | ['None']
+team_key_nolog | 200 | True | 1 | ['success'] | False | False | True | ['None'] | 1.0 | 8.475e-05 | True | False | False | 1 | False | False | True | ['True']
+cache_nolog_miss | 200 | True | 1 | ['success'] | False | False | True | ['None'] | 1.0 | 7.95e-05 | True | False | False | 1 | False | False | True | ['True']
+cache_nolog_hit_after_nolog | 200 | True | 1 | ['success'] | False | False | True | ['None'] | 1.0 | 7.95e-05 | True | False | False | 1 | False | False | True | ['True']
+cache_plain_hit_after_nolog | 200 | False | 1 | ['success'] | True | False | False | ['None'] | 1.0 | 8.4e-05 | True | True | False | 1 | True | False | False | ['None']
+cache_plain_miss | 200 | True | 1 | ['success'] | True | True | False | ['None'] | 1.0 | 8.625e-05 | True | True | True | 1 | True | True | False | ['None']
+cache_nolog_hit_after_plain | 200 | True | 1 | ['success'] | False | False | True | ['None'] | 1.0 | 8.625e-05 | True | False | False | 1 | False | False | True | ['True']
+followup_native_nolog | [200, 200] | True | 2 | ['success'] | False | False | True | ['None'] | 2.0 | 0.0001935 | True | False | False | 2 | False | False | True | ['True']
+followup_chat_route_nolog | [200, 400] | False | 2 | ['failure', 'success'] | False | False | True | ['False', 'None'] | 1.0 | 0.0 | True | False | False | 2 | False | False | True | ['True']
+followup_chat_route_plain | [200, 200] | True | 2 | ['success'] | True | True | False | ['None'] | 2.0 | 0.0 | True | True | True | 2 | True | True | False | ['None']
+chat_nolog {"cache_key": null, "response_id": "chatcmpl-EvDrw7Jn2Olky1zjETUm4fl7uND41", "spend": 8.325e-05, "call_id": "c16d3d26-014c-4b07-9167-761f3dfed051", "spend_request_ids": ["chatcmpl-EvDrw7Jn2Olky1zjETUm4fl7uND41"]}
+chat_nolog_stream {"spend": 8.175e-05, "spend_request_ids": ["chatcmpl-EvDrxMngCzeImNVdXRCl2YYhApcpE"]}
+responses_nolog_stream {"response_id": "resp_gto-LmXI7eD-ckl2ZUM4845CvZdazCv9k2iJZAgKRfV6eTsNoOL9-VKVu0tlmxJ_pLLJ7MfrJssqIF5rEfnO40dkrzIQ4uLLFCcBqYZYBxV0sjqE3C7Ey0Sy3UIPSLpr0Y6LmldJgpeXb4m7eKxtxsupnwcFRIvV_udJHR07HTra71FIbH-tpS4tHl1BdJaxnv4XYfMJVOhOlvGhnIAbXx33OJuOGzZpyi_-ugsbE-1f7nw24gJDKGPJjbRD0Bv4PUKdkQgOlNfK7miuticRKx2rgiEOqxPOX7Ri_9V1I4UJccHE96knuRwtRphzByNMfwdCOTIB-gegUfM-uZ3zoFBTX-zbPc1CNkuMVgoxvesJ18UhSTSwCLcxMgEc6Re4E22HIZUiq3KBCNqKckejWn6PAAHbIe5VExfmXwvSpH7Z75hy7N4o4ZBAqagbWtZ26RIDxu1acvWK9_PqOnYggSbhIpY7BSpQkLP09RticK9v0nmgGsCsQgNoXvdTKk9ez2tz_NkiPd9JVl7IX_G5gV8Ht_yixpA=", "spend": 8.175e-05, "spend_requ
+messages_nolog_stream {"spend": 8.625e-05, "spend_request_ids": ["msg_440788e6-66f9-4d18-b987-293308cdc581"]}
+tool_call_nolog {"sink_tool_desc": true, "spend": 0.00023625, "call_id": "3e70062c-6daf-4a4e-b7a4-a9db245662ed", "spend_request_ids": ["chatcmpl-EvDs0Va1dmHCzALp6GF8Srh2t6gLo"]}
+tool_call_redaction_header {"sink_tool_desc": true, "spend": 0.0002415, "call_id": "acabe192-c1e2-48f9-b894-884928b248a0", "spend_request_ids": ["chatcmpl-EvDs1jSXocF6BlE36c7IBV8Y64BZK"]}
+team_key_nolog {"cache_key": null, "response_id": "chatcmpl-EvDs2Bs4byU6Mny1NHJzNoqUrFmS7", "team_spend": 8.475e-05, "spend": 8.475e-05, "call_id": "0662ca15-fb9a-477b-8cb8-a8830fc730ea", "spend_request_ids": ["chatcmpl-EvDs2Bs4byU6Mny1NHJzNoqUrFmS7"]}
+cache_nolog_miss {"cache_key": null, "response_id": "chatcmpl-EvDs3ubGZwveFCOX1hHplWyTxuQ63", "spend": 7.95e-05, "call_id": "d30a4f79-3ed2-4eb3-b1e9-6b622bf00a18", "spend_request_ids": ["chatcmpl-EvDs3ubGZwveFCOX1hHplWyTxuQ63"]}
+cache_nolog_hit_after_nolog {"cache_key": null, "response_id": "chatcmpl-EvDs7OVsJNbaqDuaFBU78yFYviZmz", "spend": 7.95e-05, "call_id": "4907b879-95a9-47e3-bdeb-c39b70c0e74e", "spend_request_ids": ["chatcmpl-EvDs7OVsJNbaqDuaFBU78yFYviZmz"]}
+cache_plain_hit_after_nolog {"cache_key": null, "response_id": "chatcmpl-EvDs7tEXNLLtodDMzAlIR2MIVKI6J", "spend": 8.4e-05, "call_id": "211b0913-7d15-4eaa-8362-17a9c700928c", "spend_request_ids": ["chatcmpl-EvDs7tEXNLLtodDMzAlIR2MIVKI6J"]}
+cache_plain_miss {"cache_key": null, "response_id": "chatcmpl-EvDs8Z35Z8v5KU9gvZiEqoT2ZkX4F", "spend": 8.625e-05, "call_id": "5c315406-be37-4a30-b456-10fb27b2a5cf", "spend_request_ids": ["chatcmpl-EvDs8Z35Z8v5KU9gvZiEqoT2ZkX4F"]}
+cache_nolog_hit_after_plain {"cache_key": null, "response_id": "chatcmpl-EvDsCu1reZGsF3Bqm4fPSEbUt2c40", "spend": 8.625e-05, "call_id": "9406fdca-d813-4394-aa40-ea014342134f", "spend_request_ids": ["chatcmpl-EvDsCu1reZGsF3Bqm4fPSEbUt2c40"]}
+followup_native_nolog {"turn2_recalled": true, "turn2_error": null, "spend": 0.0001935, "spend_request_ids": ["resp_ka0DvZi_a0egWA7YR5qlSkB2YysWGm-DVuovkYMd7yy-mNnvljwXqcczz_7cReqgNRw2WuSf91AwydLIkPAv_18c96G3oHD-V-wvAaohxmHWJutxP7L0my1_n_VviMc7TMOBybpAX1YA5eolfWnOfIdsPFL6JRnBe2WbhOrHkWmXdFX6Xg9CtyKMhyTqZdqzYDZrC9WJYRi7hukzummgbCvk7BBlMRyi97JzDr0E7-m1yTpnUE_4Tn93MZEo0wyX_dCV6VwGPcYb_kcBW4e-dCUPB0EASVHg8mMeX5SuSdYorSgBxP6rTK1uE7YKW1-GLgFJpE947F33Pc5-XCfetWjbbR2Vru07koUJSod3BR1tjoZxuZUEFS0f369sKnpXxYsnmIzBxkLfObrg1SOtY3BQ3ms1XilTNV-CuENdcwYi3BQiVQD0X7tyOKmJRIaDugV5rMDGvU51WTnbFXbAr3YvfpbOai2RneVG1VQ7etWivtXP8RCy3YVH81
+followup_chat_route_nolog {"turn2_recalled": false, "turn2_error": "Error code: 400 - litellm.BadRequestError: Previous response with id 'resp_0c9vkdmnSmnRh9kqJd1Gi9GUJXcIl7DZj-Idh1Im-wP0F8rRU_QPO3VRnc8kSZARpvhSrKEoYbNA9wr400tnYfG_B8QLU-tanPANXX-sA-yIUWfZVxr4zZ5BCTmLnTBgLOGu_QQQecnqnsgBMdwZYK1GBwFVLDa_RZYwuX9OFet2eOPIMSqdXiUKaSEASP5gWPLhzpzfD-brQE5wWQDbSqjXGKQgp9y5U", "spend": 0.0, "spend_request_ids": ["d7df2e45-9d29-4a91-999d-59d2d05a4b4b", "chatcmpl-EvDsMo3PIXYBlIJFm9qarpqSbvLbR"]}
+followup_chat_route_plain {"turn2_recalled": true, "turn2_error": null, "spend": 0.0, "spend_request_ids": ["chatcmpl-EvDseSPeY80bYBcj1GlHkU5hpWSl0", "chatcmpl-EvDsVaOzjHDw5fbfb0CeHdMJm1l9q"]}
+exit=0
+---- cases2.py
+case | status | client_answer_ok | response_id | cache_key_header | sink_events | sink_prompt | sink_answer | sink_redacted | sink_cache_hit
+cache_a1_nolog_miss | 200 | True | chatcmpl-EvDv3AZuOx9c5mfUREgtUY23g5ndU | False | 1 | False | False | True | [None]
+cache_a2_nolog_hit | 200 | True | chatcmpl-EvDv3AZuOx9c5mfUREgtUY23g5ndU | True | 1 | False | False | True | [True]
+cache_a3_plain_hit | 200 | True | chatcmpl-EvDv3AZuOx9c5mfUREgtUY23g5ndU | True | 1 | True | True | False | [True]
+cache_b1_plain_miss | 200 | True | chatcmpl-EvDvD98sjpIlSXhh8ZwY4JRA9hF1z | False | 1 | True | True | False | [None]
+cache_b2_nolog_hit | 200 | True | chatcmpl-EvDvD98sjpIlSXhh8ZwY4JRA9hF1z | True | 1 | False | False | True | [True]
+followup_chat_route_header | [200, 400] | False | None | None | 2 | False | False | True | [None, False]
+spend rows for qa2-head-redact-cache_seq_a-546804 [{"request_id": "chatcmpl-EvDv3AZuOx9c5mfUREgtUY23g5ndU", "cache_hit": "None", "prompt": false, "answer": false, "redacted": true, "no_log": true}, {"request_id": "chatcmpl-EvDv3AZuOx9c5mfUREgtUY23g5ndU_cache_hit1797306912.6503122", "cache_hit": "True", "prompt": false, "answer": false, "redacted": true, "no_log": true}, {"request_id": "chatcmpl-EvDv3AZuOx9c5mfUREgtUY23g5ndU_cache_hit1797306915.7497823", "cache_hit": "True", "prompt": true, "answer": true, "redacted": false, "no_log": null}]
+spend rows for qa2-head-redact-cache_seq_b-b5d175 [{"request_id": "chatcmpl-EvDvD98sjpIlSXhh8ZwY4JRA9hF1z", "cache_hit": "None", "prompt": true, "answer": true, "redacted": false, "no_log": null}, {"request_id": "chatcmpl-EvDvD98sjpIlSXhh8ZwY4JRA9hF1z_cache_hit1797306922.9134228", "cache_hit": "True", "prompt": false, "answer": false, "redacted": true, "no_log": true}]
+spend rows for qa2-head-redact-followup_chat_route_header-da54d9 [{"request_id": "chatcmpl-EvDvKU7yVONOcFoLsAH9FI0D209oO", "cache_hit": "None", "prompt": false, "answer": false, "redacted": true, "no_log": null}, {"request_id": "a2628ffa-d243-4040-849e-fd3c3c24de4a", "cache_hit": "False", "prompt": false, "answer": false, "redacted": true, "no_log": null}]
+followup_chat_route_header turn2: [200, 400] False Error code: 400 - litellm.BadRequestError: Previous response with id 'resp_Pi6nr3CABg4IwvfNR7gh2svuWbpQAhl7YToL04BN_XqXrXtCFz7k4maTGY-QkKErxlYEUP6LA-9HTns2hsin_ktkYGyX6VsmNkvpgFeT2t8xcRBTQ9PvysKebqeED
+exit=0
+
+################ base-unset  (config below)
+model_list:
+  - model_name: gpt-mini
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY}
+  - model_name: gpt-mini-chat
+    litellm_params: {model: custom_openai/gpt-5.4-mini, api_base: "https://api.openai.com/v1", api_key: os.environ/OPENAI_API_KEY}
+litellm_settings:
+  callbacks: ["prometheus", "generic_api", "otel"]
+  DEFAULT_FLUSH_INTERVAL_SECONDS: 1
+  cache: true
+  cache_params: {type: redis, host: 127.0.0.1, port: 21646}
+
+general_settings:
+  master_key: sk-REDACTED
+  store_prompts_in_spend_logs: true
+  proxy_batch_write_at: 2
+---- cases.py
+case | status | client_answer_ok | sink_events | sink_status | sink_prompt | sink_answer | sink_redacted | sink_cache_hit | prom_requests | prom_spend | trace_alias | trace_prompt | trace_answer | spend_rows | spend_prompt | spend_answer | spend_redacted | spend_no_log
+chat_nolog | 200 | False | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | False | False | ['True']
+chat_nolog_stream | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+responses_nolog_stream | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+messages_nolog_stream | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+tool_call_nolog | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+tool_call_redaction_header | 200 | True | 1 | ['success'] | False | False | True | ['None'] | 1.0 | 0.00024675 | True | True | True | 1 | False | False | True | ['None']
+team_key_nolog | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+cache_nolog_miss | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+cache_nolog_hit_after_nolog | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+cache_plain_hit_after_nolog | 200 | True | 1 | ['success'] | True | True | False | ['None'] | 1.0 | 7.875e-05 | True | True | True | 1 | True | True | False | ['None']
+cache_plain_miss | 200 | True | 1 | ['success'] | True | True | False | ['None'] | 1.0 | 8.4e-05 | True | True | True | 1 | True | True | False | ['None']
+cache_nolog_hit_after_plain | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+followup_native_nolog | [200, 200] | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 2 | True | True | False | ['True']
+followup_chat_route_nolog | [200, 200] | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 2 | True | True | False | ['True']
+followup_chat_route_plain | [200, 200] | True | 2 | ['success'] | True | True | False | ['None'] | 2.0 | 0.0 | True | True | True | 2 | True | True | False | ['None']
+chat_nolog {"cache_key": null, "response_id": "chatcmpl-EvDznbmebzK3TQShte9qqBOoMMbbW", "spend": 7.875e-05, "call_id": "9e3f1f4a-c84e-4ed1-ac92-20d8bf4f3e41", "spend_request_ids": ["chatcmpl-EvDznbmebzK3TQShte9qqBOoMMbbW"]}
+chat_nolog_stream {"spend": 8.925e-05, "spend_request_ids": ["chatcmpl-EvDzoQffVVIKW99JaM4pJMT7OMuwv"]}
+responses_nolog_stream {"response_id": "resp_m3_J9nbA-Q-rylD8CWTt2Zgl59l8HpDwg9hzcH7wT2OKKI_thzcjG0PE3sSbhOGRjGWWXZGDJELBIa2iQ7RhwuZbw0o1VgcVUil4vsKX_OJwJmUfgOx_g9KxEakR0-PaWIJFwrqF1sLjW1Uup-R_3ccO7X1nzBsAvxyR2ys41AqgXxx8U98262TbSok-xeu__3_NIy8J5spGbOMXSCuSozWd9gJWeiRwgEWNAqsSyTC9v__E7FtvlEX6PI6qB_NMHj-ko-_-xjtpQfBw5TDlp-J92aGHcfLuy8gO8xwJJ4x-sWZoFdkC_l4Z6YMVTGM9YTi0rWDlHmCfvxre1I1mjzymJE1JsfcIiaXgmO54HxfaxRYfF_QWjeys8JgkKfw8xLFB4htkLhx9qOol--GSVuuM01Znd_LkFiYpahQOIiITObON9SFVLQ_jWc1L767IXiQjzdCsvkHfE4C1oKOFwHew9ZAvSJIahvbNG6cvE0GQgWbjieCtDvW1qs4RGsglOI7NHR2GvEcSPobepAvlt5RB5fZMJEg=", "spend": 8.325e-05, "spend_requ
+messages_nolog_stream {"spend": 8.4e-05, "spend_request_ids": ["msg_145c0a86-030f-43d4-9168-b8c3554e2968"]}
+tool_call_nolog {"sink_tool_desc": false, "spend": 0.00024375, "call_id": "73a851e3-0df8-47d2-bc22-d765faed09c5", "spend_request_ids": ["chatcmpl-EvDzu7N8YNL9uWjw7Pxh5QXoO60vG"]}
+tool_call_redaction_header {"sink_tool_desc": true, "spend": 0.00024675, "call_id": "9dab9c6c-f70f-45d5-aa38-26fdfeaa249d", "spend_request_ids": ["chatcmpl-EvDzvYun23JxSE12yFw2pDoZHxEze"]}
+team_key_nolog {"cache_key": null, "response_id": "chatcmpl-EvDzwzsRyBqTNSj61xGzUkfRCcywT", "team_spend": 8.1e-05, "spend": 8.1e-05, "call_id": "26f27ef7-6ee5-4853-96e4-ef133140dc7b", "spend_request_ids": ["chatcmpl-EvDzwzsRyBqTNSj61xGzUkfRCcywT"]}
+cache_nolog_miss {"cache_key": null, "response_id": "chatcmpl-EvDzxFQBKLdfnFWXyjRCVMi7eGb9P", "spend": 7.875e-05, "call_id": "c8dba525-3c54-467b-9904-48103d67b116", "spend_request_ids": ["chatcmpl-EvDzxFQBKLdfnFWXyjRCVMi7eGb9P"]}
+cache_nolog_hit_after_nolog {"cache_key": null, "response_id": "chatcmpl-EvE00DMqLAfGzRCcEpHmHhVpbW53F", "spend": 7.875e-05, "call_id": "d89486ec-8622-4b1a-ac43-260b5b7bcf28", "spend_request_ids": ["chatcmpl-EvE00DMqLAfGzRCcEpHmHhVpbW53F"]}
+cache_plain_hit_after_nolog {"cache_key": null, "response_id": "chatcmpl-EvE01aI8KU95DoFiZJBuKn36SvxV7", "spend": 7.875e-05, "call_id": "94988bc1-0fdd-4e18-9a29-562d38376617", "spend_request_ids": ["chatcmpl-EvE01aI8KU95DoFiZJBuKn36SvxV7"]}
+cache_plain_miss {"cache_key": null, "response_id": "chatcmpl-EvE02lvqHpEUg5WnFho0IT8Bo1Umd", "spend": 8.4e-05, "call_id": "871ee1bf-3588-49fd-ad14-3157b3a7aff1", "spend_request_ids": ["chatcmpl-EvE02lvqHpEUg5WnFho0IT8Bo1Umd"]}
+cache_nolog_hit_after_plain {"cache_key": null, "response_id": "chatcmpl-EvE06IJXE87GT0InzkNiNpkNU6msl", "spend": 8.85e-05, "call_id": "76a2f5f9-1a4e-43fb-b16c-e16952cef92a", "spend_request_ids": ["chatcmpl-EvE06IJXE87GT0InzkNiNpkNU6msl"]}
+followup_native_nolog {"turn2_recalled": true, "turn2_error": null, "spend": 0.0001695, "spend_request_ids": ["resp_CM9wSHMk-I49ozx2eUrKwNrCsqhaVOtj-CBfymA0ZvRoCNMO7k9WckOqjUolvv5qtUTnTIeg2MaYzF99DZtz0xGukUQKqAgL2rSmlibyIzhxh987-DDHbO8uSAj7H2Oh_R8tOIutnfnkt-xT6ThIR3ZmO-yWQMn8swA836VSUVgQOvgKaPpF-4-wMAg6H-PtsX5ZGkxzPFeuYNKoqOwWK4bnn7yVGPskZnz-64tV6vBO1PFAPuQ1VDQ6fXMXxyTd97v_GBvmAvH5gY_L-rpYGLHogA2ldWbtK1QvitjUspJJIS6Y5Z_Gm87YW_m6UdWbj4VUfODmQVJSJLTe_UDA-xd3gt5sKrYOZc-IPtGbeIzSTIqQc_cTfKpQPgblrObdBcuNjlBgtQIpXFMqdxmivv2tBQm-PQgRoLFouSlBEV2ueoQFzvPAtpAcqNFyP5pmpLXbBioeqy7A_XQY-2jiyA0yvX4z6KpfBQLOiKiRrn8Dk6f4dqip5WdyKK
+followup_chat_route_nolog {"turn2_recalled": true, "turn2_error": null, "spend": 0.0, "spend_request_ids": ["chatcmpl-EvE0R53Kxc6KtIzNYorhN1ENYDZd1", "chatcmpl-EvE0I7nqeIQBNf3d0nxPGGhYTL8YX"]}
+followup_chat_route_plain {"turn2_recalled": true, "turn2_error": null, "spend": 0.0, "spend_request_ids": ["chatcmpl-EvE0bmokxneNefXt9Bb0iqPUFfJQx", "chatcmpl-EvE0SQmxVIxm28KfsZKd1E9wSgIxY"]}
+exit=0
+---- cases2.py
+case | status | client_answer_ok | response_id | cache_key_header | sink_events | sink_prompt | sink_answer | sink_redacted | sink_cache_hit
+cache_a1_nolog_miss | 200 | True | chatcmpl-EvE1JA2nvTBhq0G70ffyHAg69Tjoa | False | 0 | False | False | False | []
+cache_a2_nolog_hit | 200 | True | chatcmpl-EvE1JA2nvTBhq0G70ffyHAg69Tjoa | True | 0 | False | False | False | []
+cache_a3_plain_hit | 200 | True | chatcmpl-EvE1JA2nvTBhq0G70ffyHAg69Tjoa | True | 1 | True | True | False | [True]
+cache_b1_plain_miss | 200 | True | chatcmpl-EvE1TkfWrGE0RFpouv6yOsHuQN504 | False | 1 | True | True | False | [None]
+cache_b2_nolog_hit | 200 | True | chatcmpl-EvE1TkfWrGE0RFpouv6yOsHuQN504 | True | 0 | False | False | False | []
+followup_chat_route_header | [200, 400] | False | None | None | 2 | False | False | True | [None, False]
+spend rows for qa2-base-unset-cache_seq_a-d77518 [{"request_id": "chatcmpl-EvE1JA2nvTBhq0G70ffyHAg69Tjoa", "cache_hit": "None", "prompt": true, "answer": true, "redacted": false, "no_log": true}, {"request_id": "chatcmpl-EvE1JA2nvTBhq0G70ffyHAg69Tjoa_cache_hit1797307301.032474", "cache_hit": "True", "prompt": true, "answer": true, "redacted": false, "no_log": true}, {"request_id": "chatcmpl-EvE1JA2nvTBhq0G70ffyHAg69Tjoa_cache_hit1797307304.0878928", "cache_hit": "True", "prompt": true, "answer": true, "redacted": false, "no_log": null}]
+spend rows for qa2-base-unset-cache_seq_b-906b06 [{"request_id": "chatcmpl-EvE1TkfWrGE0RFpouv6yOsHuQN504", "cache_hit": "None", "prompt": true, "answer": true, "redacted": false, "no_log": null}, {"request_id": "chatcmpl-EvE1TkfWrGE0RFpouv6yOsHuQN504_cache_hit1797307311.114635", "cache_hit": "True", "prompt": true, "answer": true, "redacted": false, "no_log": true}]
+spend rows for qa2-base-unset-followup_chat_route_header-bba48f [{"request_id": "chatcmpl-EvE1aKzTaHJ4alUVv2xKmFV3DDYBv", "cache_hit": "None", "prompt": false, "answer": false, "redacted": true, "no_log": null}, {"request_id": "402f5324-7e8c-448a-b4fb-e0e020dc3a9a", "cache_hit": "False", "prompt": false, "answer": false, "redacted": true, "no_log": null}]
+followup_chat_route_header turn2: [200, 400] False Error code: 400 - litellm.BadRequestError: Previous response with id 'resp_AXJTIeQ-pGdB3cEei2hqY4UwIqr4OCjhhRAbDCYrzm5MR2HuUkIV6zsagbJl9Fct1iCv0zWtGgVLvskAQF9iHP61-rKvHlpV2R1HsW63OENNBjNT8p4Y4DWftztVM
+exit=0
+
+################ head-unset  (config below)
+model_list:
+  - model_name: gpt-mini
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY}
+  - model_name: gpt-mini-chat
+    litellm_params: {model: custom_openai/gpt-5.4-mini, api_base: "https://api.openai.com/v1", api_key: os.environ/OPENAI_API_KEY}
+litellm_settings:
+  callbacks: ["prometheus", "generic_api", "otel"]
+  DEFAULT_FLUSH_INTERVAL_SECONDS: 1
+  cache: true
+  cache_params: {type: redis, host: 127.0.0.1, port: 21666}
+
+general_settings:
+  master_key: sk-REDACTED
+  store_prompts_in_spend_logs: true
+  proxy_batch_write_at: 2
+---- cases.py
+case | status | client_answer_ok | sink_events | sink_status | sink_prompt | sink_answer | sink_redacted | sink_cache_hit | prom_requests | prom_spend | trace_alias | trace_prompt | trace_answer | spend_rows | spend_prompt | spend_answer | spend_redacted | spend_no_log
+chat_nolog | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+chat_nolog_stream | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+responses_nolog_stream | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+messages_nolog_stream | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+tool_call_nolog | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+tool_call_redaction_header | 200 | True | 1 | ['success'] | False | False | True | ['None'] | 1.0 | 0.00024525 | True | True | True | 1 | False | False | True | ['None']
+team_key_nolog | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+cache_nolog_miss | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+cache_nolog_hit_after_nolog | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+cache_plain_hit_after_nolog | 200 | True | 1 | ['success'] | True | True | False | ['None'] | 1.0 | 8.025e-05 | True | True | True | 1 | True | True | False | ['None']
+cache_plain_miss | 200 | True | 1 | ['success'] | True | True | False | ['None'] | 1.0 | 7.875e-05 | True | True | True | 1 | True | True | False | ['None']
+cache_nolog_hit_after_plain | 200 | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 1 | True | True | False | ['True']
+followup_native_nolog | [200, 200] | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 2 | True | True | False | ['True']
+followup_chat_route_nolog | [200, 200] | True | 0 | [] | False | False | False | [] | 0 | 0 | True | False | False | 2 | True | True | False | ['True']
+followup_chat_route_plain | [200, 200] | True | 2 | ['success'] | True | True | False | ['None'] | 2.0 | 0.0 | True | True | True | 2 | True | True | False | ['None']
+chat_nolog {"cache_key": null, "response_id": "chatcmpl-EvDznL87Z5ZR4GtgOKFRxeSNihObs", "spend": 8.4e-05, "call_id": "f2c1d557-69f8-4813-91c7-d880fad9a394", "spend_request_ids": ["chatcmpl-EvDznL87Z5ZR4GtgOKFRxeSNihObs"]}
+chat_nolog_stream {"spend": 9.3e-05, "spend_request_ids": ["chatcmpl-EvDzoFsa3VHDe7w7aY7MwLU9NnCBa"]}
+responses_nolog_stream {"response_id": "resp_9Y_kpli6z1MX0Xy8oZzYB0lhgcELOd4_ko1A8TAkM1r7t0ZUNfKcAZBx_9QUEouOwVD_bc4VzAaJCY6Hqtt7wVzOcKhfOMJeKS9IaQW7tsvvOW42jQrQEGTmwM5-vk2l36PBwZTcrkargXzxB6dssOtXoCXb7V2q5aM0M977z3ZDJ0C5S54karR8SVP1TRZe-HqR2JISIughsWSuHw8QemJws9tmQK99iG27yBI7o2fepPXA8dsXGWuAa5_NDGgTMH9Rp2POky183Ylp0z9z_r_yTGVyhAmahGsNBx2CScSiKk7jpnB5_TR3jRtKvYbym1m4hQcDjrxUwD3pFJdGWvbeclt8de-DYpn7nWMTOztLuW6aBXg1h2-U24jKBMx8vMoj7SCSPXNRXtm7qmKByGO6gwLh25kBtGm2Gc69diX7VXlm5PTNdQUgUKmVCS2b8_EUn7L2kZqQJNU5K2DTf6Q4f2iO1o5A1udCO9_wa8pDhPYF3Vz8ZB9IgXnUq2ksHpAsVyzgwfKHSdY1es6mt6OxXhSQhuA=", "spend": 8.775e-05, "spend_requ
+messages_nolog_stream {"spend": 8.85e-05, "spend_request_ids": ["msg_1529f2be-ed9e-429e-9936-75dba02fbfcf"]}
+tool_call_nolog {"sink_tool_desc": false, "spend": 0.00024525, "call_id": "2b7b5cf6-742c-495a-a105-f6000a0c9c90", "spend_request_ids": ["chatcmpl-EvDzu98phqchY8gcXSHlFL1GS9ft4"]}
+tool_call_redaction_header {"sink_tool_desc": true, "spend": 0.00024525, "call_id": "9522c78d-491a-4b57-a338-929a4ce81278", "spend_request_ids": ["chatcmpl-EvDzua9lgVCJh5qbZRa8ZVmO7Q5g0"]}
+team_key_nolog {"cache_key": null, "response_id": "chatcmpl-EvDzw3z76AnbvINChnqOCAGampQGM", "team_spend": 7.425e-05, "spend": 7.425e-05, "call_id": "e2542c94-52ea-44fe-bb37-b0d9028cc608", "spend_request_ids": ["chatcmpl-EvDzw3z76AnbvINChnqOCAGampQGM"]}
+cache_nolog_miss {"cache_key": null, "response_id": "chatcmpl-EvDzxKj9S4zZBwPrCeXcystpkQaAA", "spend": 8.025e-05, "call_id": "a440b7f3-161a-40a6-beca-a95c26031d15", "spend_request_ids": ["chatcmpl-EvDzxKj9S4zZBwPrCeXcystpkQaAA"]}
+cache_nolog_hit_after_nolog {"cache_key": null, "response_id": "chatcmpl-EvE01BggaiRDhUiZmUMrT3vXrWuGK", "spend": 8.475e-05, "call_id": "5a7cc936-96f3-4066-a289-66c53406ff9e", "spend_request_ids": ["chatcmpl-EvE01BggaiRDhUiZmUMrT3vXrWuGK"]}
+cache_plain_hit_after_nolog {"cache_key": null, "response_id": "chatcmpl-EvE01k1GKaNFlRVFGcbtXqkE9iSuP", "spend": 8.025e-05, "call_id": "32d3c767-77b8-460f-8bc8-fb6c2520a3a3", "spend_request_ids": ["chatcmpl-EvE01k1GKaNFlRVFGcbtXqkE9iSuP"]}
+cache_plain_miss {"cache_key": null, "response_id": "chatcmpl-EvE0268J4OuaXovylMlizrSiyZUsz", "spend": 7.875e-05, "call_id": "7f543b55-9c72-4631-ab93-f62d33417486", "spend_request_ids": ["chatcmpl-EvE0268J4OuaXovylMlizrSiyZUsz"]}
+cache_nolog_hit_after_plain {"cache_key": null, "response_id": "chatcmpl-EvE06heWja8gMMvKb1cChhVjz0qwP", "spend": 7.875e-05, "call_id": "a6d2ba67-3f17-4567-9722-7c6428037fde", "spend_request_ids": ["chatcmpl-EvE06heWja8gMMvKb1cChhVjz0qwP"]}
+followup_native_nolog {"turn2_recalled": true, "turn2_error": null, "spend": 0.000198, "spend_request_ids": ["resp__C6l13c1tQL2rU8ZGVcAFEuIlEKZZkJCZbSvFFTLwewL_OCO4LAW2Cb9VvGP8XjtCxz4UFgpSZhWbvumV9nRWhSQAv6apgFvdJMEj69xa62fBCsKTp2qwZiDcTy6yU6o_kBpJW5begcgWjdg1GMmPPbKExXlpvIYXbxPox5tlSPAn50nHOKv5DgG23oOhhWWmvR3v7q23_SS7quk1nV_D4qZYp7gwdkDc6kP6758hnH5QGmbOJ2cSbFkCwRs4wy0Ylo8pCsEcz3K-f1OZVF3si3uWt_O6KK5btpnOxkmEPpvIMiX2IYBPX0B70Yo4Q3yVkKhHItqX3z_xBURmEmXSj40aL5JgnuxlO3EFqHcNxKU2cYHOJo4VrfaG6jvMetMTxzCrXWiQnIEZJFAV0x-EfRIBFmCpjplnhDcg2S4mkahopaJCIyHWQr9ZT-Df_FPQiw5ln83ewn9Qpd-ZoyE99p0s_fR1KfoHrEfgtfrKTTMx-vsNHY4XAULSYR
+followup_chat_route_nolog {"turn2_recalled": true, "turn2_error": null, "spend": 0.0, "spend_request_ids": ["chatcmpl-EvE0R05NdGN3WrYoqczrPcZYZa1Od", "chatcmpl-EvE0IAaqCog1DNhKlTa1cDkFFlcg9"]}
+followup_chat_route_plain {"turn2_recalled": true, "turn2_error": null, "spend": 0.0, "spend_request_ids": ["chatcmpl-EvE0aHqJln1JJ7cakgXVfcTD0dn8c", "chatcmpl-EvE0Rm1k6FXK2OJNfWc4XQh4DNj4F"]}
+exit=0
+---- cases2.py
+case | status | client_answer_ok | response_id | cache_key_header | sink_events | sink_prompt | sink_answer | sink_redacted | sink_cache_hit
+cache_a1_nolog_miss | 200 | True | chatcmpl-EvE1IC2DL293BCM6l9eMTfy3B1v3p | False | 0 | False | False | False | []
+cache_a2_nolog_hit | 200 | True | chatcmpl-EvE1IC2DL293BCM6l9eMTfy3B1v3p | True | 0 | False | False | False | []
+cache_a3_plain_hit | 200 | True | chatcmpl-EvE1IC2DL293BCM6l9eMTfy3B1v3p | True | 1 | True | True | False | [True]
+cache_b1_plain_miss | 200 | True | chatcmpl-EvE1Sr8ldd9MFfCdatRJNg6oenxr0 | False | 1 | True | True | False | [None]
+cache_b2_nolog_hit | 200 | True | chatcmpl-EvE1Sr8ldd9MFfCdatRJNg6oenxr0 | True | 0 | False | False | False | []
+followup_chat_route_header | [200, 400] | False | None | None | 2 | False | False | True | [None, False]
+spend rows for qa2-head-unset-cache_seq_a-7693c4 [{"request_id": "chatcmpl-EvE1IC2DL293BCM6l9eMTfy3B1v3p", "cache_hit": "None", "prompt": true, "answer": true, "redacted": false, "no_log": true}, {"request_id": "chatcmpl-EvE1IC2DL293BCM6l9eMTfy3B1v3p_cache_hit1797307300.0611806", "cache_hit": "True", "prompt": true, "answer": true, "redacted": false, "no_log": true}, {"request_id": "chatcmpl-EvE1IC2DL293BCM6l9eMTfy3B1v3p_cache_hit1797307303.1726375", "cache_hit": "True", "prompt": true, "answer": true, "redacted": false, "no_log": null}]
+spend rows for qa2-head-unset-cache_seq_b-d927bc [{"request_id": "chatcmpl-EvE1Sr8ldd9MFfCdatRJNg6oenxr0", "cache_hit": "None", "prompt": true, "answer": true, "redacted": false, "no_log": null}, {"request_id": "chatcmpl-EvE1Sr8ldd9MFfCdatRJNg6oenxr0_cache_hit1797307310.116492", "cache_hit": "True", "prompt": true, "answer": true, "redacted": false, "no_log": true}]
+spend rows for qa2-head-unset-followup_chat_route_header-48570e [{"request_id": "chatcmpl-EvE1ZCzXjh0Rm8n23GSyAV6NsMssw", "cache_hit": "None", "prompt": false, "answer": false, "redacted": true, "no_log": null}, {"request_id": "d1e66680-9543-4be6-a905-608e64f63aad", "cache_hit": "False", "prompt": false, "answer": false, "redacted": true, "no_log": null}]
+followup_chat_route_header turn2: [200, 400] False Error code: 400 - litellm.BadRequestError: Previous response with id 'resp_JuuXnJxudQqafQGIlFW31tFIknr0Xl-1DIn2hp96sKEeW1mrTHtPtBBtAdFifwcrYMXQyX3mudfvtsWTIdTsJO13AQzPRLsDveFcTBKMJ-PmrkVDbmyeDIAFXxt5d
+exit=0
+
+################ base-redact burst.py summary (second paired run)
+{
+ "burst/nolog": {
+  "n": 50,
+  "statuses": [
+   "200",
+   "APITimeoutError"
+  ],
+  "client_ok": 39,
+  "sink_events": 0,
+  "sink_prompt": 0,
+  "spend_prompt": 50,
+  "p50_s": 71.47,
+  "max_s": 120.27
+ },
+ "burst/plain": {
+  "n": 50,
+  "statuses": [
+   "200",
+   "APITimeoutError"
+  ],
+  "client_ok": 46,
+  "sink_events": 46,
+  "sink_prompt": 46,
+  "spend_prompt": 50,
+  "p50_s": 3.71,
+  "max_s": 120.25
+ },
+ "redis_down/nolog": {
+  "n": 10,
+  "statuses": [
+   "200"
+  ],
+  "client_ok": 10,
+  "sink_events": 0,
+  "sink_prompt": 0,
+  "spend_prompt": 10,
+  "p50_s": 1.05,
+  "max_s": 1.24
+ },
+ "redis_down/plain": {
+  "n": 10,
+  "statuses": [
+   "200"
+  ],
+  "client_ok": 10,
+  "sink_events": 10,
+  "sink_prompt": 10,
+  "spend_prompt": 10,
+  "p50_s": 0.96,
+  "max_s": 1.23
+ },
+ "redis_back/nolog": {
+  "n": 5,
+  "statuses": [
+   "200"
+  ],
+  "client_ok": 5,
+  "sink_events": 0,
+  "sink_prompt": 0,
+  "spend_prompt": 5,
+  "p50_s": 0.85,
+  "max_s": 0.91
+ },
+ "redis_back/plain": {
+  "n": 5,
+  "statuses": [
+   "200"
+  ],
+  "client_ok": 5,
+  "sink_events": 5,
+  "sink_prompt": 5,
+  "spend_prompt": 5,
+  "p50_s": 0.99,
+  "max_s": 1.04
+ },
+ "burst_wall_secs": 120.34,
+ "outage_wall_secs": 1.24,
+ "recovery_wall_secs": 1.04,
+ "spend_rows_burst_key": 100,
+ "spend_rows_outage_key": 30,
+ "prom_requests_burst_key": 50.0,
+ "prom_requests_outage_key": 15.0,
+ "proxy_alive": true
+}
+
+################ head-redact burst.py summary (second paired run)
+{
+ "burst/nolog": {
+  "n": 50,
+  "statuses": [
+   "200",
+   "APITimeoutError"
+  ],
+  "client_ok": 49,
+  "sink_events": 49,
+  "sink_prompt": 0,
+  "spend_prompt": 0,
+  "p50_s": 3.83,
+  "max_s": 120.29
+ },
+ "burst/plain": {
+  "n": 50,
+  "statuses": [
+   "200"
+  ],
+  "client_ok": 50,
+  "sink_events": 50,
+  "sink_prompt": 50,
+  "spend_prompt": 50,
+  "p50_s": 3.92,
+  "max_s": 71.66
+ },
+ "redis_down/nolog": {
+  "n": 10,
+  "statuses": [
+   "200"
+  ],
+  "client_ok": 10,
+  "sink_events": 10,
+  "sink_prompt": 0,
+  "spend_prompt": 0,
+  "p50_s": 1.15,
+  "max_s": 1.41
+ },
+ "redis_down/plain": {
+  "n": 10,
+  "statuses": [
+   "200"
+  ],
+  "client_ok": 10,
+  "sink_events": 10,
+  "sink_prompt": 10,
+  "spend_prompt": 10,
+  "p50_s": 1.15,
+  "max_s": 1.37
+ },
+ "redis_back/nolog": {
+  "n": 5,
+  "statuses": [
+   "200"
+  ],
+  "client_ok": 5,
+  "sink_events": 5,
+  "sink_prompt": 0,
+  "spend_prompt": 0,
+  "p50_s": 0.73,
+  "max_s": 0.87
+ },
+ "redis_back/plain": {
+  "n": 5,
+  "statuses": [
+   "200"
+  ],
+  "client_ok": 5,
+  "sink_events": 5,
+  "sink_prompt": 5,
+  "spend_prompt": 5,
+  "p50_s": 0.78,
+  "max_s": 0.99
+ },
+ "burst_wall_secs": 120.36,
+ "outage_wall_secs": 1.41,
+ "recovery_wall_secs": 1.0,
+ "spend_rows_burst_key": 100,
+ "spend_rows_outage_key": 30,
+ "prom_requests_burst_key": 100.0,
+ "prom_requests_outage_key": 30.0,
+ "proxy_alive": true
+}
