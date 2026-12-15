@@ -452,6 +452,37 @@ def _resolved_agent_param_value(
     return _MISSING_AGENT_PARAM
 
 
+def _validate_managed_agent(params: Mapping[str, object], agent: Mapping[str, object]) -> None:
+    if params.get("custom_llm_provider") != "bedrock_claude_managed_agents":
+        return
+    from litellm.a2a_protocol.providers.claude_managed_agents.client import (
+        ManagedAgentError,
+        Registration,
+        credential_for,
+    )
+
+    card: Final = parse_agent_litellm_params(agent.get("agent_card_params"))
+    if card.get("url") or agent.get("static_headers") or agent.get("extra_headers"):
+        raise HTTPException(400, "Bedrock Claude Managed Agents cannot use an upstream URL or custom headers")
+    try:
+        credential_for(Registration.model_validate(params))
+    except (ValidationError, ManagedAgentError):
+        raise HTTPException(
+            400, "Invalid Bedrock Claude Managed Agent configuration. Check the region, IDs and named AWS credential"
+        ) from None
+
+
+def _updated_agent_params(
+    incoming: Mapping[str, object], existing: Mapping[str, object], *, partial: bool
+) -> Mapping[str, object]:
+    provider: Final = existing.get("custom_llm_provider")
+    if provider != "bedrock_claude_managed_agents":
+        return _restore_redacted_litellm_params(incoming, existing)
+    if incoming.get("custom_llm_provider", provider if partial else None) != provider:
+        return _restore_redacted_litellm_params(incoming, _EMPTY_LITELLM_PARAMS)
+    return _restore_redacted_litellm_params({**existing, **incoming} if partial else incoming, existing)
+
+
 def _patched_access_group_ids(agent: PatchAgentRequest) -> Mapping[str, object]:
     if "access_group_ids" not in agent:
         return MappingProxyType({})
@@ -702,6 +733,7 @@ class AgentRegistry:
             litellm_params_dict: Final = _restore_redacted_litellm_params(
                 _dump_agent_params(litellm_params_obj), _EMPTY_LITELLM_PARAMS
             )
+            _validate_managed_agent(litellm_params_dict, agent)
             litellm_params: Final[str] = safe_dumps(litellm_params_dict)
 
             # Serialize agent_card_params
@@ -832,14 +864,19 @@ class AgentRegistry:
             }
             if augment_agent.get("agent_name"):
                 update_data["agent_name"] = augment_agent.get("agent_name")
-            if "litellm_params" in agent:
-                existing_litellm_params: Final = parse_agent_litellm_params(existing_agent.get("litellm_params"))
-                update_data["litellm_params"] = safe_dumps(
-                    _restore_redacted_litellm_params(
-                        _dump_agent_params(agent.get("litellm_params") or _EMPTY_LITELLM_PARAMS),
-                        existing_litellm_params,
-                    )
+            existing_litellm_params: Final = parse_agent_litellm_params(existing_agent.get("litellm_params"))
+            effective: Final = (
+                _updated_agent_params(
+                    _dump_agent_params(agent.get("litellm_params") or _EMPTY_LITELLM_PARAMS),
+                    existing_litellm_params,
+                    partial=True,
                 )
+                if "litellm_params" in agent
+                else existing_litellm_params
+            )
+            _validate_managed_agent(effective, augment_agent)
+            if "litellm_params" in agent:
+                update_data["litellm_params"] = safe_dumps(effective)
             if augment_agent.get("agent_card_params"):
                 update_data["agent_card_params"] = safe_dumps(augment_agent.get("agent_card_params"))
 
@@ -919,9 +956,10 @@ class AgentRegistry:
 
             # Serialize litellm_params
             litellm_params_obj: Final = agent.get("litellm_params", {})
-            litellm_params_dict: Final = _restore_redacted_litellm_params(
-                _dump_agent_params(litellm_params_obj), existing_litellm_params
+            litellm_params_dict: Final = _updated_agent_params(
+                _dump_agent_params(litellm_params_obj), existing_litellm_params, partial=False
             )
+            _validate_managed_agent(litellm_params_dict, agent)
             litellm_params: Final[str] = safe_dumps(litellm_params_dict)
 
             # Serialize agent_card_params

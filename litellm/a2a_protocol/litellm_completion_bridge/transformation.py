@@ -52,10 +52,10 @@ class A2AStreamingContext:
     Tracks task_id, context_id, and message accumulation.
     """
 
-    def __init__(self, request_id: str, input_message: Mapping[str, object]):
+    def __init__(self, request_id: str, input_message: Mapping[str, object], *, context_id: str | None = None):
         self.request_id = request_id
         self.task_id = str(uuid4())
-        self.context_id = str(uuid4())
+        self.context_id = context_id or str(uuid4())
         self.input_message = input_message
         self.accumulated_text = ""
         self.has_emitted_task = False

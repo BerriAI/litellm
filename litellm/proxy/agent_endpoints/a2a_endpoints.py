@@ -247,7 +247,14 @@ async def _resolve_backend_auth(
     litellm_params: dict[str, object],
     custom_llm_provider: object,
     agent_extra_headers: Mapping[str, str] | None = None,
+    *,
+    agent_id: str,
+    auth: UserAPIKeyAuth,
 ) -> AgentBackendAuth:
+    if custom_llm_provider == "bedrock_claude_managed_agents":
+        from litellm.proxy.agent_endpoints.managed_agent_sessions import bind_managed_agent
+
+        return AgentBackendAuth(bind_managed_agent(litellm_params, agent_id, auth), None)
     databricks_auth: Final = await resolve_databricks_backend_auth(litellm_params)
     if has_databricks_oauth(litellm_params):
         return databricks_auth
@@ -952,7 +959,12 @@ async def invoke_agent_a2a(
         litellm_params: dict[str, object] = agent.litellm_params or {}
         custom_llm_provider: Final = litellm_params.get("custom_llm_provider")
 
-        if custom_llm_provider:
+        managed_agent: Final = custom_llm_provider == "bedrock_claude_managed_agents"
+        if managed_agent and method not in ("message/send", "message/stream"):
+            return _jsonrpc_error(request_id, -32601, "Managed agents support messaging only")
+        if managed_agent and any((agent_url, agent.static_headers, agent.extra_headers)):
+            return _jsonrpc_error(request_id, -32602, "Managed agents cannot use a custom URL or headers", 400)
+        if custom_llm_provider and not managed_agent:
             from litellm.a2a_protocol.litellm_completion_bridge.handler import (
                 A2A_USER_API_KEY_HASH_PARAM,
             )
@@ -997,6 +1009,15 @@ async def invoke_agent_a2a(
 
             if reject_unregistered_guardrails_enabled(current_general_settings()):
                 reject_unregistered_request_guardrails({"guardrails": _agent_guardrails})
+
+        if managed_agent and _agent_guardrails:
+            from litellm.integrations.custom_guardrail import merged_guardrail_entries
+
+            requested: Final = _DECODED_JSON.validate_python(body.get("guardrails") or [])
+            body["guardrails"] = merged_guardrail_entries(
+                _agent_guardrails if isinstance(_agent_guardrails, list) else (_agent_guardrails,),
+                requested if isinstance(requested, list) else (requested,),
+            )
 
         # Add litellm data (user_api_key, user_id, team_id, etc.)
         from litellm.proxy.common_request_processing import (
@@ -1046,12 +1067,18 @@ async def invoke_agent_a2a(
             dynamic_headers=dynamic_headers or None,
             static_headers=static_headers or None,
         )
-        backend_auth: Final = await _resolve_backend_auth(litellm_params, custom_llm_provider, merged_agent_headers)
-        agent_extra_headers: Final = _forwarding_headers(
-            caller_identity=caller_identity,
-            request_data=data,
-            agent_extra_headers=merged_agent_headers,
-            backend_auth_header=backend_auth.header,
+        backend_auth: Final = await _resolve_backend_auth(
+            litellm_params, custom_llm_provider, merged_agent_headers, agent_id=agent.agent_id, auth=user_api_key_dict
+        )
+        agent_extra_headers: Final = (
+            None
+            if managed_agent
+            else _forwarding_headers(
+                caller_identity=caller_identity,
+                request_data=data,
+                agent_extra_headers=merged_agent_headers,
+                backend_auth_header=backend_auth.header,
+            )
         )
         from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import bind_caller_token
 

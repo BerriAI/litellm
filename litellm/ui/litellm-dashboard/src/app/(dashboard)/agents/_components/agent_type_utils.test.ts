@@ -87,6 +87,35 @@ describe("parseDynamicAgentForForm", () => {
 });
 
 describe("detectAgentType", () => {
+  it("opens the managed agent form on edit and preserves both IDs and the named credential", () => {
+    const provider = "bedrock_claude_managed_agents";
+    const fields = {
+      agent_id: "agent_research",
+      environment_id: FULL_RUNTIME_ARN,
+      aws_region_name: "eu-central-1",
+      litellm_credential_name: "research-role",
+      aws_project_id: "research",
+    };
+    const registration = {
+      agent_name: "research",
+      agent_card_params: {},
+      enabled: true,
+      execution_mode: "autonomous",
+      identity_managed: false,
+      jwt_auth_configured: false,
+      agent_id: "gateway-id",
+      litellm_params: { custom_llm_provider: provider, ...fields },
+    } satisfies Parameters<typeof toAgent>[0];
+    const agent = toAgent(registration);
+    expect(detectAgentType(agent)).toBe(provider);
+    const values = parseDynamicAgentForForm(agent, {
+      agent_type: provider,
+      agent_type_display_name: "Bedrock Claude Managed Agents",
+      credential_fields: Object.keys(fields).map((key) => ({ key, label: key, required: true })),
+    });
+    expect(values).toMatchObject(fields);
+  });
+
   it("detects bedrock_agentcore agents from the model prefix", () => {
     const agent = {
       agent_id: "agent-1",

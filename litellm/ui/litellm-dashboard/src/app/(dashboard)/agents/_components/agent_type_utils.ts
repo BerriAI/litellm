@@ -16,6 +16,7 @@ export const detectAgentType = (agent: Agent): string => {
   if (customProvider === "databricks_agent") return "databricks_agent";
   if (customProvider === "langgraph") return "langgraph";
   if (customProvider === "azure_ai") return "azure_ai_foundry";
+  if (customProvider === "bedrock_claude_managed_agents") return customProvider;
   if (customProvider === "bedrock") return "bedrock_agentcore";
 
   // Check by model prefix
