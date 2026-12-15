@@ -908,7 +908,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 )
         return setup
 
-    def _record_input_audio_sample_rate(self, session: Mapping[str, object]) -> None:
+    def record_accepted_session_update(self, session: Mapping[str, object]) -> None:
         self._input_audio_sample_rate_hz = (
             _declared_input_audio_sample_rate(session) or self._input_audio_sample_rate_hz
         )
@@ -938,7 +938,6 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         # explicit modality / transcription / turn-detection settings
         # would be silently dropped because ``map_openai_params`` only
         # recognises the flat OpenAI-beta key names.
-        self._record_input_audio_sample_rate(session_payload)
         session_payload = self._normalize_session_payload_for_mapping(session_payload)
         new_overrides: Final = self.map_openai_params(
             optional_params={}, non_default_params=session_payload, model=model

@@ -210,7 +210,6 @@ class VertexAIRealtimeConfig(GeminiRealtimeConfig):
         if msg_type == "session.update":
             session: Final = fields.get("session")
             session_params: Final = dict(as_str_mapping(session) or {})
-            self._record_input_audio_sample_rate(session_params)
             if session_configuration_request is None:
                 setup_config: Final = self._build_vertex_ai_setup_config(
                     model, require_attributes(session or {}, dict[str, object], "items")

@@ -2621,16 +2621,7 @@ def _input_audio_append_message(raw_byte_count: int) -> str:
 )
 def test_input_audio_is_labelled_with_the_declared_input_rate(declared_rate: object, expected_mime_type: str) -> None:
     config: Final = GeminiRealtimeConfig()
-    config.transform_realtime_request(
-        json.dumps(
-            {
-                "type": "session.update",
-                "session": {"audio": {"input": {"format": {"type": "audio/pcm", "rate": declared_rate}}}},
-            }
-        ),
-        "gemini-3.8-live",
-        session_configuration_request=None,
-    )
+    config.record_accepted_session_update({"audio": {"input": {"format": {"type": "audio/pcm", "rate": declared_rate}}}})
 
     forwarded: Final = config.transform_realtime_request(_input_audio_append_message(4800), "gemini-3.8-live")
 

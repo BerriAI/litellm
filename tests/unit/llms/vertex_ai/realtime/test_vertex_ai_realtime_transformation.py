@@ -993,22 +993,11 @@ def test_vertex_only_text_only_live_model_estimates_usage_for_streamed_audio(
     assert usage["input_token_details"]["audio_tokens"] > 0
 
 
-def _session_update_declaring_input_rate(rate: object) -> str:
-    return json.dumps(
-        {
-            "type": "session.update",
-            "session": {"type": "realtime", "audio": {"input": {"format": {"type": "audio/pcm", "rate": rate}}}},
-        }
-    )
-
-
 def test_vertex_labels_and_bills_streamed_audio_at_the_declared_input_rate(
     vertex_only_transcribe_cost_map: None,
 ) -> None:
     cfg: Final = _vertex_config()
-    cfg.transform_realtime_request(
-        _session_update_declaring_input_rate(16000), _SYNTHETIC_TRANSCRIBE_MODEL, session_configuration_request=None
-    )
+    cfg.record_accepted_session_update({"audio": {"input": {"format": {"type": "audio/pcm", "rate": 16000}}}})
 
     forwarded: Final = cfg.transform_realtime_request(_audio_append_message(64000), _SYNTHETIC_TRANSCRIBE_MODEL)
     usage: Final = cfg.unbilled_usage_on_session_close(_SYNTHETIC_TRANSCRIBE_MODEL)
@@ -1020,11 +1009,7 @@ def test_vertex_labels_and_bills_streamed_audio_at_the_declared_input_rate(
 
 def test_vertex_labels_streamed_audio_as_24khz_when_no_input_rate_is_declared() -> None:
     cfg: Final = _vertex_config()
-    cfg.transform_realtime_request(
-        json.dumps({"type": "session.update", "session": {"type": "realtime"}}),
-        "gemini-3.8-live",
-        session_configuration_request=None,
-    )
+    cfg.record_accepted_session_update({"type": "realtime"})
 
     forwarded: Final = cfg.transform_realtime_request(_audio_append_message(4800), "gemini-3.8-live")
 
