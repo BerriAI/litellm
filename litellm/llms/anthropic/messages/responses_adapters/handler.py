@@ -32,8 +32,8 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
     with_prompt_cache_breakpoint,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import (
+    persistent_reasoning_over_effort,
     reasoning_effort_level,
-    requests_persistent_reasoning,
     with_persistent_reasoning_requirements,
 )
 from litellm.litellm_core_utils.tool_fields import drop_policy, tools_without_mcp_servers
@@ -474,13 +474,10 @@ def _reasoning_for_target(
 
 
 def _with_forwarded_persistent_reasoning(reasoning: object, forwarded_kwargs: Mapping[str, object]) -> object:
-    target: Final = as_str_mapping(reasoning)
     forwarded: Final = as_str_mapping(forwarded_kwargs.get("reasoning")) or as_str_mapping(
         forwarded_kwargs.get("reasoning_effort")
     )
-    if target is None or forwarded is None or not requests_persistent_reasoning(forwarded):
-        return reasoning
-    return {**{key: value for key, value in target.items() if key != "effort"}, **forwarded}
+    return persistent_reasoning_over_effort(reasoning, forwarded)
 
 
 def _falls_back_to_budget(requested_reasoning: object, thinking: object) -> bool:

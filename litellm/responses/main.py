@@ -77,6 +77,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import (
     is_hosted_clock_tool,
+    persistent_reasoning_over_effort,
     requests_persistent_reasoning,
     with_hosted_clock,
 )
@@ -978,6 +979,14 @@ def _with_sent_reasoning_checked(
         )
     without_reasoning: Final = {key: value for key, value in optional_params.items() if key != "reasoning"}
     return _without_orphaned_clock(without_reasoning, extra_body.get("reasoning"), None), checked_extra_body
+
+
+def _with_persistent_reasoning_effort(current: Reasoning | None, mapped_effort: Reasoning) -> Reasoning:
+    if current is None:
+        return mapped_effort
+    return cast(  # cast-ok: a Reasoning with its effort swapped for the persistent setting is still a Reasoning
+        Reasoning, persistent_reasoning_over_effort(current, mapped_effort)
+    )
 
 
 def _without_orphaned_clock(params: Mapping[str, object], requested: object, kept: object) -> Mapping[str, object]:
@@ -2047,11 +2056,19 @@ def responses(
             Reasoning | None, local_vars.get("reasoning")
         )
         reasoning_effort: Final[object] = local_vars.get("reasoning_effort")
+        effort_param_wins: Final = current_reasoning is None or (
+            requests_persistent_reasoning(reasoning_effort) and not requests_persistent_reasoning(current_reasoning)
+        )
         reasoning_sent_as: Final = (
-            "reasoning_effort" if current_reasoning is None and reasoning_effort is not None else "reasoning"
+            "reasoning_effort" if effort_param_wins and reasoning_effort is not None else "reasoning"
         )
         request_reasoning: Final = (
-            LiteLLMResponsesTransformationHandler().map_reasoning_effort(reasoning_effort, model, custom_llm_provider)
+            _with_persistent_reasoning_effort(
+                current_reasoning,
+                LiteLLMResponsesTransformationHandler().map_reasoning_effort(
+                    reasoning_effort, model, custom_llm_provider
+                ),
+            )
             if reasoning_sent_as == "reasoning_effort"
             else current_reasoning
         )

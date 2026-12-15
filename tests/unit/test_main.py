@@ -3271,7 +3271,7 @@ def test_chat_continues_persistent_reasoning_with_a_fresh_deadline_before_the_fi
     persistent_reasoning_routes: tuple[respx.Route, respx.Route],
 ):
     responses_route, _ = persistent_reasoning_routes
-    started: Final = datetime.now(timezone.utc).replace(microsecond=0)
+    started: Final = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
 
     litellm.completion(
         model="openai/gpt-6.3-persistent",
@@ -3361,6 +3361,43 @@ def test_chat_replays_the_deadline_openai_sent_instead_of_minting_a_new_one(
     items: Final = json.loads(responses_route.calls[1].request.content)["input"]
     assert items[1:3] == [_OPENAI_DEADLINE, _OPENAI_REMINDER]
     assert _timing_items(items) == [_OPENAI_DEADLINE, _OPENAI_REMINDER]
+
+
+def test_chat_leaves_the_timing_items_out_when_the_next_turn_is_not_persistent(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, chat_route = persistent_reasoning_routes
+    answer: Final = {
+        "type": "message",
+        "id": "msg_answer",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "hi"}],
+    }
+    responses_route.side_effect = [
+        _persistent_reply((_OPENAI_DEADLINE, _OPENAI_REMINDER, answer)),
+        _persistent_reply((answer,)),
+    ]
+    first_user: Final = {"role": "user", "content": "hello"}
+    first: Final = litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[first_user],
+        reasoning_effort=_PERSISTENT_REASONING,
+        api_key="fake-key",
+    )
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[first_user, first.choices[0].message.model_dump(), {"role": "user", "content": "and again"}],
+        reasoning_effort="high",
+        tools=[_FUNCTION_TOOL],
+        api_key="fake-key",
+    )
+
+    assert not chat_route.called
+    request_body: Final = json.loads(responses_route.calls[1].request.content)
+    assert _timing_items(request_body["input"]) == []
+    assert {"type": "clock"} not in request_body["tools"]
 
 
 def test_chat_keeps_tool_choice_required_on_the_callers_tools_when_it_adds_the_clock(

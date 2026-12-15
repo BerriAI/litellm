@@ -2508,7 +2508,7 @@ async def test_messages_continues_persistent_reasoning_with_a_fresh_deadline_bef
     first_answer: dict[str, object],
 ) -> None:
     _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
-    started: Final = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    started: Final = datetime.datetime.now(datetime.timezone.utc).replace(minute=0, second=0, microsecond=0)
 
     body: Final = await _body_sent_upstream(
         respx_mock,
@@ -2673,6 +2673,50 @@ def test_messages_replays_the_deadline_openai_sent_instead_of_minting_a_new_one(
     assert [item for item in items if item.get("type") in PERSISTENT_REASONING_ITEM_TYPES] == [
         item for item in replayed if item["type"] in PERSISTENT_REASONING_ITEM_TYPES
     ]
+
+
+def test_messages_leaves_the_timing_items_out_when_the_next_turn_is_not_persistent(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-persistent-test")
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    answer: Final = (
+        OPENAI_DEADLINE,
+        OPENAI_REMINDER,
+        OPENAI_REASONING,
+        OPENAI_CLOCK_CALL,
+        OPENAI_CLOCK_OUTPUT,
+        OPENAI_TEXT,
+    )
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses")
+    upstream.side_effect = [
+        httpx.Response(200, json=_persistent_response(answer)),
+        httpx.Response(200, json=TEXT_RESPONSE),
+    ]
+    first_user: Final = {"role": "user", "content": "hello"}
+    request: Final = partial(
+        LiteLLMMessagesToResponsesAPIHandler.anthropic_messages_handler,
+        max_tokens=64,
+        model="openai/gpt-6.3-persistent",
+        custom_llm_provider="openai",
+        thinking={"type": "adaptive"},
+    )
+
+    first: Final = cast(Mapping[str, object], request(messages=[first_user], reasoning_effort=PERSISTENT_REASONING))
+    request(
+        messages=[first_user, {"role": "assistant", "content": first["content"]}, {"role": "user", "content": "again"}]
+    )
+
+    request_body: Final = json.loads(upstream.calls[1].request.content)
+    items: Final = cast(list[dict[str, object]], request_body["input"])
+    assert [item for item in items if item.get("type") in PERSISTENT_REASONING_ITEM_TYPES] == []
+    assert REPLAYED_REASONING in items
+    assert {"type": "clock"} not in request_body.get("tools", [])
 
 
 @pytest.mark.asyncio

@@ -352,12 +352,14 @@ _DOCS_MCP_TOOL: Final = {"type": "mcp", "server_label": "docs", "server_url": "h
             },
         ),
         ({"reasoning_effort": _PERSISTENT_REASONING}, {}, [{"type": "clock"}], None),
+        ({"reasoning_effort": _PERSISTENT_REASONING}, {"reasoning": {"effort": "low"}}, [{"type": "clock"}], None),
         ({}, {"reasoning": _PERSISTENT_REASONING, "tools": [_LOOKUP_TOOL]}, [_LOOKUP_TOOL], None),
     ],
     ids=[
         "deployment-with-tool-choice",
         "deployment-with-hosted-tools",
         "deployment-without-tools",
+        "deployment-over-client-effort",
         "client-reasoning-as-sent",
     ],
 )

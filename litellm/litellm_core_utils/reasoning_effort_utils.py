@@ -1,6 +1,7 @@
+import hashlib
+import json
 import re
 import reprlib
-import uuid
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -225,31 +226,60 @@ def _utc_timestamp(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _with_reasoning_deadline(request: Mapping[str, object], window: timedelta) -> Mapping[str, object]:
+def _minted_timing_items(
+    conversation_start: Sequence[object], window: timedelta, now: datetime
+) -> tuple[Mapping[str, object], ...]:
+    started: Final = now.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    seed: Final = hashlib.sha256(
+        json.dumps([_utc_timestamp(started), list(conversation_start)], sort_keys=True, default=str).encode()
+    ).hexdigest()
+    return (
+        {
+            "type": "reasoning_deadline",
+            "id": f"rd_litellm_{seed[:32]}",
+            "deadline": _utc_timestamp(started + window),
+            "reason": "activated",
+        },
+        {"type": "current_time_reminder", "id": f"ctr_litellm_{seed[32:]}", "current_time": _utc_timestamp(started)},
+    )
+
+
+def _with_reasoning_deadline(request: Mapping[str, object], window: timedelta, now: datetime) -> Mapping[str, object]:
     items: Final = as_object_list(request.get("input")) or ()
     first_output: Final = next((index for index, item in enumerate(items) if not _is_caller_message(item)), None)
     if first_output is None or (as_str_mapping(items[first_output]) or {}).get("type") == "reasoning_deadline":
         return request
-    now: Final = datetime.now(timezone.utc)
-    timing: Final = (
-        {
-            "type": "reasoning_deadline",
-            "id": f"rd_{uuid.uuid4().hex}",
-            "deadline": _utc_timestamp(now + window),
-            "reason": "activated",
-        },
-        {"type": "current_time_reminder", "id": f"ctr_{uuid.uuid4().hex}", "current_time": _utc_timestamp(now)},
-    )
+    timing: Final = _minted_timing_items(items[:first_output], window, now)
     return {**request, "input": [*items[:first_output], *timing, *items[first_output:]]}
 
 
-def with_persistent_reasoning_requirements(request: Mapping[str, object]) -> Mapping[str, object]:
+def _without_persistent_reasoning_items(request: Mapping[str, object]) -> Mapping[str, object]:
+    items: Final = as_object_list(request.get("input")) or ()
+    kept: Final = [item for item in items if persistent_reasoning_item(item) is None]
+    return request if len(kept) == len(items) else {**request, "input": kept}
+
+
+def with_persistent_reasoning_requirements(
+    request: Mapping[str, object], now: datetime | None = None
+) -> Mapping[str, object]:
     sent: Final = _sent_reasoning(request)
     if not requests_persistent_reasoning(sent):
-        return request
+        return _without_persistent_reasoning_items(request)
     window: Final = _persistent_deadline_window(sent)
     with_clock: Final = with_hosted_clock(request)
-    return with_clock if window is None else _with_reasoning_deadline(with_clock, window)
+    if window is None:
+        return with_clock
+    return _with_reasoning_deadline(with_clock, window, now or datetime.now(timezone.utc))
+
+
+def persistent_reasoning_over_effort(reasoning: object, persistent: object) -> object:
+    target: Final = as_str_mapping(reasoning)
+    override: Final = as_str_mapping(persistent)
+    if target is None or override is None or not requests_persistent_reasoning(override):
+        return reasoning
+    if requests_persistent_reasoning(target):
+        return reasoning
+    return {**{key: value for key, value in target.items() if key != "effort"}, **override}
 
 
 def non_numeric_thinking_budget_error(budget: object) -> UnsupportedParamsError:
