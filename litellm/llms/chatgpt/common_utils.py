@@ -5,8 +5,10 @@ Constants and helpers for ChatGPT subscription OAuth.
 import base64
 import hashlib
 import json
+import math
 import os
 import platform
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -15,7 +17,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
-from pydantic import JsonValue, TypeAdapter
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
 from litellm.litellm_core_utils.provider_affinity import get_caller_litellm_session_id, get_requested_session_id
@@ -125,6 +127,73 @@ You are producing plain text that will later be styled by the CLI. Follow these 
   * Do not provide range of lines
   * Examples: src/app.ts, src/app.ts:42, b/server/index.js#L10, C:\\repo\\project\\main.rs:12:5
 """
+
+
+_USAGE_WINDOWS: Final = ("primary", "secondary")
+_RETRY_AFTER_HEADER: Final = "retry-after"
+_ERROR_BODY: Final = TypeAdapter(dict[str, object])
+
+
+def _error_object(error_message: str) -> Mapping[str, object]:
+    try:
+        return _ERROR_BODY.validate_python(_ERROR_BODY.validate_json(error_message).get("error"))
+    except ValidationError:
+        return {}
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, str | int | float):
+        return None
+    try:
+        number: Final = float(value)
+    except ValueError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _whole_seconds_ahead(value: object) -> int | None:
+    seconds: Final = _number(value)
+    return math.ceil(seconds) if seconds is not None and seconds > 0 else None
+
+
+def _exhausted_window_reset_seconds(headers: Mapping[str, object], window: str) -> int | None:
+    used_percent: Final = _number(headers.get(f"x-codex-{window}-used-percent"))
+    if used_percent is None or used_percent < 100:
+        return None
+    return _whole_seconds_ahead(headers.get(f"x-codex-{window}-reset-after-seconds"))
+
+
+def usage_limit_reset_seconds(error_message: str, headers: Mapping[str, object]) -> int | None:
+    """Seconds until a ChatGPT subscription's exhausted usage limit resets, which the backend reports
+    in the error body or the ``x-codex-*`` headers of the limit windows in place of ``Retry-After``."""
+    error: Final = _error_object(error_message)
+    resets_in: Final = _whole_seconds_ahead(error.get("resets_in_seconds"))
+    if resets_in is not None:
+        return resets_in
+    resets_at: Final = _number(error.get("resets_at"))
+    until_reset: Final = None if resets_at is None else _whole_seconds_ahead(resets_at - time.time())
+    if until_reset is not None:
+        return until_reset
+    lowercase_headers: Final = {name.lower(): value for name, value in headers.items()}
+    return max(
+        (
+            seconds
+            for seconds in (_exhausted_window_reset_seconds(lowercase_headers, window) for window in _USAGE_WINDOWS)
+            if seconds is not None
+        ),
+        default=None,
+    )
+
+
+def with_usage_limit_retry_after(
+    error_message: str, status_code: int, headers: Mapping[str, object]
+) -> Mapping[str, object]:
+    """``headers`` of a 429 with the usage limit's reset as ``Retry-After``, so retries and
+    deployment cooldowns wait for the reset the backend reported."""
+    if status_code != 429 or any(name.lower() == _RETRY_AFTER_HEADER for name in headers):
+        return headers
+    seconds: Final = usage_limit_reset_seconds(error_message, headers)
+    return headers if seconds is None else {**headers, _RETRY_AFTER_HEADER: str(seconds)}
 
 
 class ChatGPTAuthError(BaseLLMException):
