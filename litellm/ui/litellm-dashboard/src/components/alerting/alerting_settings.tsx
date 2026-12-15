@@ -6,7 +6,6 @@ import { useTranslation } from "react-i18next";
 
 import { alertingSettingsCall, updateConfigFieldSetting } from "../networking";
 import DynamicForm from "./dynamic_form";
-import { toAlertingWrites } from "./mapper";
 import { extractProxyErrorMessage } from "@/lib/http/client";
 import { toast } from "@/lib/toast";
 interface alertingSettingsItem {
@@ -64,13 +63,32 @@ const AlertingSettings: React.FC<AlertingSettingsProps> = ({ accessToken, premiu
       return;
     }
 
-    let fieldValue = formValues;
+    const fieldValue = formValues;
 
     if (fieldValue == null || fieldValue == undefined) {
       return;
     }
 
-    const { alertingArgs, slackAlerting: slack_alerting } = toAlertingWrites(formValues, alertingSettings, resetFields);
+    const configuredAlertingArgs: Record<string, unknown> = Object.fromEntries(
+      alertingSettings
+        .filter(
+          (setting) =>
+            setting.field_name !== "slack_alerting" &&
+            !resetFields.has(setting.field_name) &&
+            setting.field_value != null,
+        )
+        .map((setting) => [setting.field_name, setting.field_value]),
+    );
+
+    const { slack_alerting, ...updatedAlertingArgs } = formValues;
+    const alertingArgs = {
+      ...configuredAlertingArgs,
+      ...Object.fromEntries(
+        Object.entries(updatedAlertingArgs).filter(
+          ([fieldName, value]) => !resetFields.has(fieldName) && value != null && value !== "",
+        ),
+      ),
+    };
     try {
       await updateConfigFieldSetting(accessToken, "alerting_args", alertingArgs);
       if (typeof slack_alerting === "boolean") {
