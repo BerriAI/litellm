@@ -1,7 +1,10 @@
 import copy
 import json
 import os
-from collections.abc import Iterator, Mapping, Sequence
+import pickle
+from collections.abc import Generator, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from itertools import chain, starmap
@@ -12,18 +15,24 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly
 
 import litellm
+from litellm._logging import redact_string
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_INHERITED_METADATA_KEY,
     X_LITELLM_DISABLE_CALLBACKS,
 )
-from litellm.exceptions import MissingMessageRoleError
+from litellm.exceptions import BadRequestError, MissingMessageRoleError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
-from litellm.litellm_core_utils.internal_call_metadata import sanitize_user_api_key_auth
+from litellm.litellm_core_utils.internal_call_metadata import minted_session_metadata, sanitize_user_api_key_auth
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import REASONING_EFFORT
-from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, ModelInfo, StandardCallbackDynamicParams
+from litellm.types.utils import (
+    TRUSTED_CALLBACK_VARS_FIELD,
+    ModelInfo,
+    StandardCallbackDynamicParams,
+    StandardLoggingRecoveredProviderError,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
@@ -213,6 +222,30 @@ class _ClaudeCodeUserId(LiteLLMBaseModel):
     session_id: str
 
 
+@dataclass(frozen=True, slots=True)
+class MessagesKeyHashStamp:
+    key_hash: str
+    cache_key_hint: str | None
+
+
+_messages_key_hash_stamp: Final[ContextVar[MessagesKeyHashStamp | None]] = ContextVar(
+    "messages_key_hash_stamp", default=None
+)
+
+
+@contextmanager
+def messages_key_hash_stamp(stamp: MessagesKeyHashStamp | None) -> Generator[None]:
+    token: Final = _messages_key_hash_stamp.set(stamp)
+    try:
+        yield
+    finally:
+        _messages_key_hash_stamp.reset(token)
+
+
+def current_messages_key_hash_stamp() -> MessagesKeyHashStamp | None:
+    return _messages_key_hash_stamp.get()
+
+
 def prompt_cache_key_from_user_id(user_id: object) -> str | None:
     """The per-session key Claude Code carries inside ``metadata.user_id``, or nothing.
 
@@ -277,15 +310,17 @@ def proxy_sub_call_metadata(
 ) -> dict[str, object]:  # mutable-ok: the router writes model_group and fallback keys into the metadata it is handed
     """The parent request's auth, budget, and header fields, so a sub-call bills the same key, team, and end
     user, the router filters deployments by the caller's access groups, and header-driven logging options
-    such as message redaction apply to it, plus the marker of a session the proxy minted, so the sub-call never
-    sends that session upstream as a provider affinity header, and the caller's session an ``x-litellm-trace-id``
-    header displaced, so the sub-call logs in the session the parent does. The sub-call is marked as inheriting that
-    session, so session-keyed routers never count it as a turn of the parent's conversation. The caller's auth object
-    goes without its budget reservation, which belongs to the parent request."""
+    such as message redaction apply to it, plus a session the proxy minted together with its marker, so session
+    totals, OTel conversation ids, and provider affinity headers treat that session on the sub-call as no caller's
+    just as they do on the parent, and the caller's session an ``x-litellm-trace-id`` header displaced, so the
+    sub-call logs in the session the parent does. The sub-call is marked as inheriting that session, so session-keyed
+    routers never count it as a turn of the parent's conversation. The caller's auth object goes without its budget
+    reservation, which belongs to the parent request."""
     if not parent_litellm_metadata:
         return {SESSION_ID_INHERITED_METADATA_KEY: True}
     carried: Final = {
         **{key: parent_litellm_metadata[key] for key in PROXY_SUB_CALL_METADATA_KEYS if key in parent_litellm_metadata},
+        **minted_session_metadata(parent_litellm_metadata),
         SESSION_ID_INHERITED_METADATA_KEY: True,
     }
     caller: Final = parent_litellm_metadata.get(_USER_API_KEY_AUTH_METADATA_KEY)
@@ -304,13 +339,14 @@ class ProxySubCallLoggingKwargs(StandardCallbackDynamicParams, total=False):
 def proxy_sub_call_logging_kwargs(parent_kwargs: Mapping[str, object]) -> ProxySubCallLoggingKwargs:
     """The parent request's callback params, proxy-stamped callback vars, and session and trace ids, so a sub-call
     logs in the same session and under the same message-logging and callback-disable settings as the request it
-    serves. The session, sent top-level or in ``litellm_metadata``, goes as the top-level ``litellm_session_id``
-    only, never as metadata ``session_id``, which
-    deployment affinity and complexity router tier pins read. Of the parent's ``proxy_server_request`` only the
-    ``x-litellm-disable-callbacks`` header is carried, since dispatch reads it there: the router reads per-request
-    routing inputs from the rest, such as the Claude Code session that would pull a sub-call off its configured model,
-    and redaction headers already ride in ``proxy_sub_call_metadata``. Beside it goes the Langfuse trace the parent
-    logs to, as ``langfuse_existing_trace_id``, so the sub-call lands in that trace without renaming it."""
+    serves. The session, sent top-level or in ``litellm_metadata``, goes as the top-level ``litellm_session_id``,
+    while metadata ``session_id``, which deployment affinity and complexity router tier pins read, carries only a
+    session the proxy minted, beside its marker, through ``proxy_sub_call_metadata``. Of the parent's
+    ``proxy_server_request`` only the ``x-litellm-disable-callbacks`` header is carried, since dispatch reads it there:
+    the router reads per-request routing inputs from the rest, such as the Claude Code session that would pull a
+    sub-call off its configured model, and redaction headers already ride in ``proxy_sub_call_metadata``. Beside it
+    goes the Langfuse trace the parent logs to, as ``langfuse_existing_trace_id``, so the sub-call lands in that trace
+    without renaming it."""
     parent_logging: Final = litellm_logging_obj_from_kwargs(parent_kwargs)
     session: Final = _parent_session(parent_kwargs)
     parent_params: Final[ProxySubCallLoggingKwargs] = (
@@ -404,6 +440,139 @@ def litellm_logging_obj_from_kwargs(kwargs: Mapping[str, object]) -> "LiteLLMLog
 
     candidate: Final = kwargs.get("litellm_logging_obj")
     return candidate if isinstance(candidate, Logging) else None
+
+
+_RECOVERED_REQUEST_BODY_FIELDS: Final = frozenset(
+    {
+        "model",
+        "messages",
+        "input",
+        "instructions",
+        "system",
+        "max_tokens",
+        "max_output_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "stream",
+        "tools",
+        "tool_choice",
+        "reasoning",
+        "reasoning_effort",
+        "reasoning_summary",
+        "thinking",
+        "include",
+        "metadata",
+        "store",
+        "stop",
+        "stop_sequences",
+        "text",
+        "output_format",
+        "output_config",
+        "context_management",
+        "extra_body",
+        "service_tier",
+        "prompt_cache_key",
+        "truncation",
+        "conversation",
+        "parallel_tool_calls",
+        "response_format",
+    }
+)
+
+
+def _recovered_error_fields(error: BadRequestError) -> tuple[int, str | None, str]:
+    raw_status: Final[object] = getattr(error, "status_code", 400)
+    status_code: Final[int] = raw_status if isinstance(raw_status, int) else 400
+    body: Final = as_str_mapping(getattr(error, "body", None))
+    nested: Final = as_str_mapping(body.get("error")) if body is not None else None
+    raw_type: Final[object] = (
+        nested.get("type")
+        if nested is not None
+        else (body.get("type") if body is not None else getattr(error, "type", None))
+    )
+    error_type: Final[str | None] = raw_type if isinstance(raw_type, str) and raw_type and raw_type != "error" else None
+    nested_message: Final[object] = nested.get("message") if nested is not None else None
+    body_message: Final[object] = body.get("message") if body is not None else None
+    raw_message: Final[str] = (
+        nested_message
+        if isinstance(nested_message, str) and nested_message
+        else (body_message if isinstance(body_message, str) and body_message else (error.message or str(error)))
+    )
+    return status_code, error_type, redact_string(raw_message)[:1000]
+
+
+_UNCOPYABLE_ERRORS: Final = (
+    TypeError,
+    copy.Error,
+    pickle.PickleError,
+    AttributeError,
+    RecursionError,
+    NotImplementedError,
+)
+_CopyT = TypeVar("_CopyT")
+
+
+def _try_deepcopy(value: _CopyT) -> _CopyT:
+    try:
+        return copy.deepcopy(value)
+    except _UNCOPYABLE_ERRORS:
+        try:
+            return copy.copy(value)
+        except _UNCOPYABLE_ERRORS:
+            return value
+
+
+def _retried_request_body_snapshot(request_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        key: _try_deepcopy(value)
+        for key, value in request_kwargs.items()
+        if key in _RECOVERED_REQUEST_BODY_FIELDS and value is not None
+    }
+
+
+def preserving_original_request_for_replay(
+    logging_obj: "LiteLLMLoggingObject | None",
+) -> AbstractContextManager[None]:
+    if logging_obj is None:
+        return nullcontext()
+    return logging_obj.preserving_original_request_for_replay()
+
+
+def record_recovered_messages_adapter_error(
+    *,
+    logging_obj: "LiteLLMLoggingObject | None",
+    error: BadRequestError,
+    trigger: str,
+    model: str,
+    retried_request_kwargs: Mapping[str, object],
+) -> StandardLoggingRecoveredProviderError:
+    status_code, error_type, error_message = _recovered_error_fields(error)
+    existing: Final[tuple[StandardLoggingRecoveredProviderError, ...]] = (
+        tuple(logging_obj.recovered_provider_errors or ()) if logging_obj is not None else ()
+    )
+    attempt: Final = len(existing) + 1
+    litellm.verbose_logger.warning(
+        "Anthropic /v1/messages: retrying after a recoverable HTTP error "
+        "(status=%s, trigger=%s, model=%s, attempt=%s).",
+        status_code,
+        trigger,
+        model,
+        attempt,
+    )
+    entry: Final = StandardLoggingRecoveredProviderError(
+        attempt=attempt,
+        status_code=status_code,
+        trigger=trigger,
+        error_type=error_type,
+        error_message=error_message,
+    )
+    if logging_obj is not None:
+        logging_obj.record_recovered_provider_errors(
+            (*existing, entry),
+            retried_request_body=_retried_request_body_snapshot(retried_request_kwargs),
+        )
+    return entry
 
 
 def anthropic_sse_frame(event: Mapping[str, object]) -> bytes:

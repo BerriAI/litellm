@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.token_counter import deployment_input_tokens, deployment_input_tokens_async
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET
 from litellm.responses.utils import ResponseAPILoggingUtils
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import response_tpm_tokens
 from litellm.types.caching import RedisPipelineIncrementOperation
 from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponsesAPIResponse
 from litellm.types.utils import LiteLLMPydanticObjectBase
@@ -301,7 +302,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                     if _usage is not None:
                         completion_tokens: Final = _usage.completion_tokens
                         if isinstance(response_obj, ModelResponse):
-                            total_tokens = _usage.total_tokens
+                            total_tokens = response_tpm_tokens(kwargs, response_obj, _usage.total_tokens)
 
                         # response_ms is already normalized to float seconds above
                         response_seconds: Final = response_ms
@@ -508,7 +509,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                     if _usage is not None:
                         completion_tokens: Final = _usage.completion_tokens
                         if isinstance(response_obj, ModelResponse):
-                            total_tokens = _usage.total_tokens
+                            total_tokens = response_tpm_tokens(kwargs, response_obj, _usage.total_tokens)
 
                         # response_ms is already normalized to float seconds above
                         response_seconds: Final = response_ms

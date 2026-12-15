@@ -8,10 +8,11 @@ import re
 import struct
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Final
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import httpx
 import pytest
+from botocore.credentials import Credentials
 
 import litellm
 from litellm import AmazonInvokeConfig
@@ -2371,34 +2372,20 @@ def test_transform_request_invalid_provider(bedrock_transformer):
     assert "Unknown provider" in str(exc_info.value)
 
 
-@patch("botocore.auth.SigV4Auth")
-@patch("botocore.awsrequest.AWSRequest")
-def test_sign_request_basic(mock_aws_request, mock_sigv4_auth, bedrock_transformer):
-    """Test basic request signing without extra headers"""
-    mock_credentials = Mock()
-    bedrock_transformer.get_credentials = Mock(return_value=mock_credentials)
-    mock_auth_instance = Mock()
-    mock_sigv4_auth.return_value = mock_auth_instance
-    mock_request = Mock()
-    mock_request.headers = {
-        "Authorization": "AWS4-HMAC-SHA256 Credential=...",
-        "X-Amz-Date": "20240101T000000Z",
-        "Content-Type": "application/json",
-    }
-    mock_aws_request.return_value = mock_request
-    headers = {}
-    optional_params = {"aws_region_name": "us-east-1"}
-    request_data = {"prompt": "Hello"}
-    api_base = "https://bedrock-runtime.us-east-1.amazonaws.com"
-    result, _ = bedrock_transformer.sign_request(
-        headers=headers, optional_params=optional_params, request_data=request_data, api_base=api_base
+def test_sign_request_basic(bedrock_transformer):
+    bedrock_transformer.get_credentials = Mock(return_value=Credentials("<AWS_ACCESS_KEY_ID>", "<AWS_SECRET_ACCESS_KEY>"))
+
+    result, body = bedrock_transformer.sign_request(
+        headers={},
+        optional_params={"aws_region_name": "us-east-1"},
+        request_data={"prompt": "Hello"},
+        api_base="https://bedrock-runtime.us-east-1.amazonaws.com",
     )
-    mock_sigv4_auth.assert_called_once_with(mock_credentials, "bedrock", "us-east-1")
-    mock_aws_request.assert_called_once_with(
-        method="POST", url=api_base, data='{"prompt": "Hello"}', headers={"Content-Type": "application/json"}
-    )
-    mock_auth_instance.add_auth.assert_called_once_with(mock_request)
-    assert result == mock_request.headers
+
+    assert result["Content-Type"] == "application/json"
+    assert result["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=<AWS_ACCESS_KEY_ID>/")
+    assert "/us-east-1/bedrock/aws4_request" in result["Authorization"]
+    assert json.loads(body) == {"prompt": "Hello"}
 
 
 def test_transform_request_cohere_command(bedrock_transformer):
