@@ -8191,6 +8191,63 @@ def test_thought_signatures_are_kept_for_a_gemini_target(model, custom_llm_provi
     )
 
 
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [
+        ("vertex_ai/1234567890", "vertex_ai/gemini-3.8-flash"),
+        ("vertex_ai/1234567890", None),
+        ("vertex_ai/claude-sonnet-4-5", "vertex_ai/gemini-3.8-flash"),
+    ],
+)
+def test_thought_signatures_are_kept_for_a_vertex_target_on_the_gemini_api_without_gemini_in_its_name(
+    model: str, base_model: str | None
+) -> None:
+    assert (
+        messages_without_foreign_thought_signatures(
+            "acompletion", model, _signed_tool_turn("call_1"), None, base_model=base_model
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [
+        ("vertex_ai/claude-sonnet-4-5", None),
+        ("openai/1234567890", "gemini/gemini-3.8-flash"),
+        ("litellm_proxy/g38flash", None),
+    ],
+)
+def test_thought_signatures_are_cut_for_a_target_not_known_to_reach_gemini(model: str, base_model: str | None) -> None:
+    stripped: Final = messages_without_foreign_thought_signatures(
+        "acompletion", model, _signed_tool_turn("call_1"), None, base_model=base_model
+    )
+
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+
+
+def test_thought_signatures_are_cut_from_tool_calls_sent_as_a_tuple() -> None:
+    user, assistant, tool = _signed_tool_turn("call_1")
+    messages: Final = [user, {**assistant, "tool_calls": tuple(assistant["tool_calls"])}, tool]
+
+    stripped: Final = messages_without_foreign_thought_signatures("acompletion", "gpt-4", messages, "openai")
+
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+    assert stripped[2]["tool_call_id"] == "call_1"
+
+
+def test_thought_signatures_are_cut_from_messages_sent_as_a_tuple() -> None:
+    stripped: Final = messages_without_foreign_thought_signatures(
+        "acompletion", "gpt-4", tuple(_signed_tool_turn("call_1")), "openai"
+    )
+
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+    assert stripped[2]["tool_call_id"] == "call_1"
+
+
 def test_messages_without_signed_tool_call_ids_are_left_alone_for_a_non_gemini_target():
     messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi there!"}]
 
@@ -11338,3 +11395,38 @@ def test_custom_prompt_keeps_every_text_part_including_bare_strings():
     )
 
     assert prompt == "[INST] Hello, some text here, and a typed part [/INST]"
+
+
+_DOUBLE_ENCODED_TOOL_INPUT: Final = {"method": "POST", "path": "/studies/test/scenarios", "body": {"title": "SC1"}}
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected_input"),
+    [
+        pytest.param(json.dumps(_DOUBLE_ENCODED_TOOL_INPUT), _DOUBLE_ENCODED_TOOL_INPUT, id="encoded-once"),
+        pytest.param(
+            json.dumps(json.dumps(_DOUBLE_ENCODED_TOOL_INPUT)), _DOUBLE_ENCODED_TOOL_INPUT, id="encoded-twice"
+        ),
+        pytest.param(json.dumps("plain text"), "plain text", id="plain-string-kept"),
+        pytest.param(json.dumps(json.dumps([1, 2])), json.dumps([1, 2]), id="string-holding-a-list-kept"),
+    ],
+)
+def test_anthropic_messages_pt_replays_tool_call_arguments_as_tool_use_input(
+    arguments: str, expected_input: object
+) -> None:
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": "Create scenario SC1"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "toolu_test", "type": "function", "function": {"name": "execute", "arguments": arguments}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "toolu_test", "content": "done"},
+    ]
+
+    replayed: Final = anthropic_messages_pt(messages=messages, model="claude-haiku-4-5", llm_provider="azure_ai")
+
+    assert [block["input"] for block in replayed[1]["content"] if block["type"] == "tool_use"] == [expected_input]
+

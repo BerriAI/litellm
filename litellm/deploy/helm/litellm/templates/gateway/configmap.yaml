@@ -15,5 +15,5 @@ metadata:
   {{- end }}
 data:
   config.yaml: |
-{{ .Values.gateway.config.proxy_config | toYaml | indent 6 }}
+{{ include "litellm.proxyConfig" .Values.gateway.config.proxy_config | indent 6 }}
 {{- end }}
