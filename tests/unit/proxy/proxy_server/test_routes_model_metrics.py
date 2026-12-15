@@ -223,7 +223,12 @@ def test_alerting_settings_reports_sources(
             "alerting_args": {"daily_report_frequency": 3, "report_check_interval": 300},
         },
         db_row={"alerting_args": {"daily_report_frequency": 7, "outage_alert_ttl": 4242}},
-        live_args={"daily_report_frequency": 3},
+        live_args={
+            "daily_report_frequency": 3,
+            "report_check_interval": 300,
+            "budget_alert_ttl": -30,
+            "outage_alert_ttl": -15,
+        },
     )
 
     with auth_as(LitellmUserRoles.PROXY_ADMIN):
@@ -235,8 +240,12 @@ def test_alerting_settings_reports_sources(
     assert by_name["slack_alerting"]["source"] == "config"
     assert by_name["daily_report_frequency"]["source"] == "config"
     assert by_name["report_check_interval"]["source"] == "config"
+    assert by_name["daily_report_frequency"]["field_value"] == 3
+    assert by_name["report_check_interval"]["field_value"] == 300
     assert by_name["outage_alert_ttl"]["source"] == "default"
+    assert by_name["outage_alert_ttl"]["field_value"] is None
     assert by_name["budget_alert_ttl"]["source"] == "default"
+    assert by_name["budget_alert_ttl"]["field_value"] is None
 
 
 def test_alerting_settings_reports_db_source_when_the_file_omits_alerting_args(
@@ -265,9 +274,12 @@ def test_alerting_settings_reports_db_source_when_the_file_omits_alerting_args(
 
     assert store.source("alerting_args") == "db"
     assert by_name["outage_alert_ttl"]["source"] == "db"
+    assert by_name["outage_alert_ttl"]["field_value"] == 4242
     assert by_name["region_outage_alert_ttl"]["source"] == "db"
     assert by_name["report_check_interval"]["source"] == "db"
+    assert by_name["report_check_interval"]["field_value"] is None
     assert by_name["budget_alert_ttl"]["source"] == "default"
+    assert by_name["budget_alert_ttl"]["field_value"] is None
 
 
 def test_alerting_settings_reports_config_source_when_db_disagrees(
@@ -339,7 +351,9 @@ def test_alerting_settings_handles_empty_db_args(
     assert response.status_code == 200
     by_name = {entry["field_name"]: entry for entry in response.json()}
     assert by_name["report_check_interval"]["source"] == "config"
+    assert by_name["report_check_interval"]["field_value"] == 300
     assert by_name["budget_alert_ttl"]["source"] == "default"
+    assert by_name["budget_alert_ttl"]["field_value"] is None
 
 
 @pytest.mark.parametrize(
