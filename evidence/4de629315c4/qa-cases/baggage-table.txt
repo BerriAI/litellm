@@ -1,0 +1,60 @@
+===== base_on_4de629315c4
+cell          st   trace  callerTeam ownTeam  callerUser callerAlias mixpanel user.id       spend session/tag/end_user               langfuse
+chat          200  caller 6          3        0          6           CALLER (1 spans)       caller-session/tag/end-user/team=own-team session=caller-session user=None
+chat_stream   200  caller 1          3        0          1           CALLER (1 spans)       caller-session/tag/end-user/team=own-team session=caller-session user=None
+messages      200  caller 1          3        0          1           CALLER (1 spans)       caller-session/tag/end-user/team=own-team session=caller-session user=None
+responses     200  caller 1          3        0          1           CALLER (1 spans)       caller-session/tag/end-user/team=own-team session=caller-session user=None
+relay_forward 200  caller 1          2        0          1           CALLER (1 spans)       other/tag/end-user/team=own-team         -
+mcp_call      200  caller 2          7        0          2           CALLER (1 spans)       -                                        -
+realtime_ws   acce caller 1          2        0          1            (0 spans)             -                                        -
+  sweep: {"litellm.team.id=team-from-caller": {"traces": 15, "spans": 26}, "user.id=user-from-caller": {"traces": 0, "spans": 0}, "litellm.metadata.user_api_key_alias=alias-from-caller": {"traces": 15, "spans": 26}}
+===== head_on_4de629315c4
+cell          st   trace  callerTeam ownTeam  callerUser callerAlias mixpanel user.id       spend session/tag/end_user               langfuse
+chat          200  new    0          3        0          0           end-user (1 spans)     caller-session/tag/end-user/team=own-team session=caller-session user=None
+chat_stream   200  new    0          3        0          0           end-user (1 spans)     caller-session/tag/end-user/team=own-team session=caller-session user=None
+messages      200  new    0          3        0          0           end-user (1 spans)     caller-session/tag/end-user/team=own-team session=caller-session user=None
+responses     200  new    0          3        0          0           end-user (1 spans)     caller-session/tag/end-user/team=own-team session=caller-session user=None
+relay_forward 200  new    0          2        0          0           end-user (1 spans)     other/tag/end-user/team=own-team         -
+mcp_call      200  new    0          7        0          0           end-user (1 spans)     -                                        -
+realtime_ws   acce new    0          2        0          0            (0 spans)             -                                        -
+  sweep: {"litellm.team.id=team-from-caller": {"traces": 0, "spans": 0}, "user.id=user-from-caller": {"traces": 0, "spans": 0}, "litellm.metadata.user_api_key_alias=alias-from-caller": {"traces": 0, "spans": 0}}
+===== base_off_4de629315c4
+cell          st   trace  callerTeam ownTeam  callerUser callerAlias mixpanel user.id       spend session/tag/end_user               langfuse
+chat          200  caller 5          3        0          5           CALLER (1 spans)       caller-session/tag/end-user/team=own-team session=caller-session user=None
+chat_stream   200  caller 1          3        0          1           CALLER (1 spans)       caller-session/tag/end-user/team=own-team session=caller-session user=None
+messages      200  caller 1          3        0          1           CALLER (1 spans)       caller-session/tag/end-user/team=own-team session=caller-session user=None
+responses     200  caller 1          3        0          1           CALLER (1 spans)       caller-session/tag/end-user/team=own-team session=caller-session user=None
+relay_forward 200  caller 1          2        0          1           CALLER (1 spans)       other/tag/end-user/team=own-team         -
+mcp_call      200  caller 2          7        0          2           CALLER (1 spans)       -                                        -
+realtime_ws   acce caller 6          2        0          6            (0 spans)             -                                        -
+  sweep: {"litellm.team.id=team-from-caller": {"traces": 7, "spans": 17}, "user.id=user-from-caller": {"traces": 0, "spans": 0}, "litellm.metadata.user_api_key_alias=alias-from-caller": {"traces": 7, "spans": 17}}
+===== head_off_4de629315c4
+cell          st   trace  callerTeam ownTeam  callerUser callerAlias mixpanel user.id       spend session/tag/end_user               langfuse
+chat          200  caller 6          3        0          6           CALLER (1 spans)       caller-session/tag/end-user/team=own-team session=caller-session user=None
+chat_stream   200  caller 1          3        0          1           CALLER (1 spans)       caller-session/tag/end-user/team=own-team session=caller-session user=None
+messages      200  caller 1          3        0          1           CALLER (1 spans)       caller-session/tag/end-user/team=own-team session=caller-session user=None
+responses     200  caller 1          3        0          1           CALLER (1 spans)       caller-session/tag/end-user/team=own-team session=caller-session user=None
+relay_forward 200  caller 1          2        0          1           CALLER (1 spans)       other/tag/end-user/team=own-team         -
+mcp_call      200  caller 2          7        0          2           CALLER (1 spans)       -                                        -
+realtime_ws   acce caller 5          2        0          5            (0 spans)             -                                        -
+  sweep: {"litellm.team.id=team-from-caller": {"traces": 7, "spans": 17}, "user.id=user-from-caller": {"traces": 0, "spans": 0}, "litellm.metadata.user_api_key_alias=alias-from-caller": {"traces": 7, "spans": 17}}
+===== head_TRUE_4de629315c4
+cell          st   trace  callerTeam ownTeam  callerUser callerAlias mixpanel user.id       spend session/tag/end_user               langfuse
+chat          200  new    0          3        0          0           end-user (1 spans)     caller-session/tag/end-user/team=own-team session=caller-session user=None
+chat_stream   200  new    0          3        0          0           end-user (1 spans)     caller-session/tag/end-user/team=own-team session=caller-session user=None
+messages      200  new    0          3        0          0           end-user (1 spans)     caller-session/tag/end-user/team=own-team session=caller-session user=None
+responses     200  new    0          3        0          0           end-user (1 spans)     caller-session/tag/end-user/team=own-team session=caller-session user=None
+relay_forward 200  new    0          2        0          0           end-user (1 spans)     other/tag/end-user/team=own-team         -
+mcp_call      200  new    0          7        0          0           end-user (1 spans)     -                                        -
+realtime_ws   acce new    0          2        0          0            (0 spans)             -                                        -
+  sweep: {"litellm.team.id=team-from-caller": {"traces": 0, "spans": 0}, "user.id=user-from-caller": {"traces": 0, "spans": 0}, "litellm.metadata.user_api_key_alias=alias-from-caller": {"traces": 0, "spans": 0}}
+===== head_1_4de629315c4
+cell          st   trace  callerTeam ownTeam  callerUser callerAlias mixpanel user.id       spend session/tag/end_user               langfuse
+chat          200  caller 8          3        0          8           CALLER (1 spans)       caller-session/tag/end-user/team=own-team session=caller-session user=None
+chat_stream   200  caller 1          3        0          1           CALLER (1 spans)       caller-session/tag/end-user/team=own-team session=caller-session user=None
+messages      200  caller 1          3        0          1           CALLER (1 spans)       caller-session/tag/end-user/team=own-team session=caller-session user=None
+responses     200  caller 1          3        0          1           CALLER (1 spans)       caller-session/tag/end-user/team=own-team session=caller-session user=None
+relay_forward 200  caller 1          2        0          1           CALLER (1 spans)       other/tag/end-user/team=own-team         -
+mcp_call      200  caller 2          7        0          2           CALLER (1 spans)       -                                        -
+realtime_ws   acce caller 1          2        0          1            (0 spans)             -                                        -
+  sweep: {"litellm.team.id=team-from-caller": {"traces": 7, "spans": 15}, "user.id=user-from-caller": {"traces": 0, "spans": 0}, "litellm.metadata.user_api_key_alias=alias-from-caller": {"traces": 7, "spans": 15}}
