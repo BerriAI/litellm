@@ -497,6 +497,9 @@ class TestStripFilePartsFromMessages:
         ]
         assert items[2]["output"] == screenshot
 
+    def test_drops_a_content_value_that_is_a_single_attachment(self) -> None:
+        assert strip_file_parts_from_messages([{"role": "user", "content": _IMAGE_PART}]) == [{"role": "user"}]
+
     def test_keeps_a_typed_text_part_that_carries_a_file_key(self) -> None:
         text: Final = {"type": "text", "text": "keep me", "file": None}
 
@@ -593,7 +596,7 @@ class TestStripFilePartsFromMessages:
             [],
             ["plain", 3, None],
             [{"role": "user", "content": [{"type": ["image_url"]}, {"type": None}, "text", 7]}],
-            [{"role": "user", "content": {"type": "image_url"}}],
+            [{"role": "user", "content": {"type": "text", "text": "hi"}}],
         ],
     )
     def test_returns_an_equal_value_when_there_is_no_content_list_with_a_typed_attachment(
