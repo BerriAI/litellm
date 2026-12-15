@@ -4,6 +4,7 @@ import {
   guardrail_provider_map,
   loggingOnlyContinueFromParams,
   loggingOnlyScopeToChoice,
+  modeIncludesLoggingOnly,
   skipSystemMessageToChoice,
   skipToolMessageToChoice,
   streamScopeByModeFromConfig,
@@ -28,6 +29,7 @@ export const guardrailInfoToFormValues = (guardrailData: any): GuardrailFormValu
   const storedParams = guardrailData.litellm_params;
   const values: GuardrailFormValues = {
     guardrail_name: guardrailData.guardrail_name,
+    mode: storedParams?.mode,
     default_on: storedParams?.default_on,
     logging_only_scope_choice: loggingOnlyScopeToChoice(storedParams?.logging_only_scope),
     logging_only_continue_on_input_failure: loggingOnlyContinueFromParams(storedParams),
@@ -44,6 +46,7 @@ export const guardrailInfoToFormValues = (guardrailData: any): GuardrailFormValu
 
 interface BuildGuardrailUpdateParams {
   values: GuardrailFormValues;
+  editedFields: ReadonlySet<string>;
   guardrailData: any;
   selectedPiiEntities: string[];
   selectedPiiActions: Record<string, string>;
@@ -56,6 +59,7 @@ interface BuildGuardrailUpdateParams {
 
 export const buildGuardrailUpdatePayload = ({
   values,
+  editedFields,
   guardrailData,
   selectedPiiEntities,
   selectedPiiActions,
@@ -67,7 +71,9 @@ export const buildGuardrailUpdatePayload = ({
 }: BuildGuardrailUpdateParams): Record<string, any> | null => {
   const { logging_only_scope_choice: scopeChoice, logging_only_continue_on_input_failure: continueFlag } = values;
   const updateData: any = {
-    litellm_params: getLoggingOnlyScopeUpdate(guardrailData.litellm_params, scopeChoice, continueFlag),
+    litellm_params: modeIncludesLoggingOnly(values.mode)
+      ? getLoggingOnlyScopeUpdate(guardrailData.litellm_params, scopeChoice, continueFlag)
+      : {},
   };
 
   if (values.guardrail_name !== guardrailData.guardrail_name) {
@@ -78,11 +84,17 @@ export const buildGuardrailUpdatePayload = ({
     updateData.litellm_params.default_on = values.default_on;
   }
 
-  const modes = toModeArray(guardrailData.litellm_params?.mode);
+  const previousModes = toModeArray(guardrailData.litellm_params?.mode);
+  const modes = toModeArray(values.mode);
+  const modeChanged = modes.length !== previousModes.length || modes.some((mode) => !previousModes.includes(mode));
+  if (modeChanged) {
+    updateData.litellm_params.mode = modes.length === 1 ? modes[0] : modes;
+  }
   const nextStreamScope = streamScopeForUpdate(
     modes,
     (values.stream_scope_by_mode as Record<string, GuardrailStreamScope> | undefined) ?? {},
     guardrailData.litellm_params?.stream_scope,
+    previousModes,
   );
   if (nextStreamScope !== undefined) {
     updateData.litellm_params.stream_scope = nextStreamScope;
@@ -196,6 +208,7 @@ export const buildGuardrailUpdatePayload = ({
       if (paramName === "patterns" || paramName === "blocked_words" || paramName === "categories") {
         return;
       }
+      if (modeChanged && !editedFields.has(paramName) && !editedFields.has(`optional_params.${paramName}`)) return;
       const directValue = values[paramName];
       const paramValue =
         directValue === undefined || directValue === null || directValue === ""
