@@ -888,10 +888,16 @@ def _every_tool_use_unavailable(
     return {tool_use.id: _unavailable(reason) for tool_use in tool_uses}
 
 
+def _backend_classified(safeguard_results: object) -> bool:
+    entries: Final = (entry for entry in map(_mapping, _objects(safeguard_results)) if entry is not None)
+    statuses: Final = (_mapping(entry.get("status")) for entry in entries if entry.get("type") == DANGEROUS_TOOL_USE)
+    return any(status is not None and status.get("type") == "available" for status in statuses)
+
+
 async def with_safeguard_results(
     response: AnthropicMessagesResponse, evaluator: SafeguardsEvaluator | None
 ) -> AnthropicMessagesResponse:
-    if evaluator is None or response.get("safeguard_results") is not None:
+    if evaluator is None or _backend_classified(response.get("safeguard_results")):
         return response
     blocks: Final = tuple(response.get("content") or ())
     cut_off_index: Final = len(blocks) - 1 if response.get("stop_reason") == "max_tokens" else None
@@ -957,7 +963,7 @@ class StreamedSafeguardResults:
         stop_reason: Final = delta.get("stop_reason") if delta is not None else None
         if delta is None or stop_reason is None or self._backend_answered:
             return event
-        if delta.get("safeguard_results") is not None:
+        if _backend_classified(delta.get("safeguard_results")):
             self._backend_answered = True
             return event
         results: Final = await self._evaluated_once(self._evaluator, stop_reason == "max_tokens")
