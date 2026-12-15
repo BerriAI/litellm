@@ -96,7 +96,10 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.management_helpers.budget_limits_usage import build_budget_limits_usage
 from litellm.proxy.management_helpers.bulk_user_deletion import delete_scope_error, delete_users_from_current_teams
-from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import refuse_auth_profile_grants
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import (
+    refuse_auth_profile_grants,
+    refuse_default_grants,
+)
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     handle_update_object_permission_common,
@@ -293,10 +296,11 @@ def _update_internal_new_user_params(data_json: dict, data: NewUserRequest) -> d
     if auto_create_key is False:
         data_json["table_name"] = "user"  # only create a user, don't create key if 'auto_create_key' set to False
 
-    if litellm.default_internal_user_params and (
+    defaults: Final = as_str_mapping(attribute_or_none(litellm, "default_internal_user_params"))
+    if defaults and (
         data.user_role != LitellmUserRoles.PROXY_ADMIN.value and data.user_role != LitellmUserRoles.PROXY_ADMIN
     ):
-        for key, value in litellm.default_internal_user_params.items():
+        for key, value in defaults.items():
             if key == "available_teams":
                 continue
             elif (
@@ -306,6 +310,8 @@ def _update_internal_new_user_params(data_json: dict, data: NewUserRequest) -> d
                 and isinstance(data_json[key], list)
                 and len(data_json[key]) == 0
             ):
+                if key == "object_permission":
+                    refuse_default_grants("default_internal_user_params", value)
                 data_json[key] = value
 
     ## INTERNAL USER ROLE ONLY DEFAULT PARAMS ##

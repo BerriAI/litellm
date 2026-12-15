@@ -64,6 +64,20 @@ def requested_grants(object_permission: GrantCarrier, caller: UserAPIKeyAuth) ->
     raise _refuse(describe_grant_error(parsed))
 
 
+def refuse_default_grants(
+    setting: Literal["default_internal_user_params", "default_key_generate_params"], object_permission: object
+) -> None:
+    permission: Final = as_str_mapping(object_permission)
+    if permission is not None and carries_auth_profile_grants(permission):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "error": f"Remove litellm_settings.{setting}.object_permission.mcp_auth_profiles. "
+                "Default grants are not supported."
+            },
+        )
+
+
 def strip_default_team_grants(defaults: Mapping[str, object]) -> Mapping[str, object]:
     if (permission := as_str_mapping(defaults.get("object_permission"))) is None:
         return defaults

@@ -198,7 +198,11 @@ from litellm.proxy.management_helpers.audit_logs import create_object_audit_log,
 from litellm.proxy.management_helpers.budget_limits_usage import budget_limit_windows, build_budget_limits_usage
 from litellm.proxy.management_helpers.key_settings_audit import with_settings_updated_at
 from litellm.proxy.management_helpers.managed_resource_owner_sync import repoint_key_owned_managed_resources
-from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import refuse_unwritten_grants, requested_grants
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import (
+    refuse_default_grants,
+    refuse_unwritten_grants,
+    requested_grants,
+)
 from litellm.proxy.management_helpers.mcp_auth_profile_key_grants import (
     KEY_CHANGED,
     REACH_CHANGE_NOT_YET,
@@ -2012,6 +2016,11 @@ async def _common_key_generation_helper(
         ),
     )
 
+    key_defaults: Final = as_str_mapping(attribute_or_none(litellm, "default_key_generate_params"))
+    _default_object_permission: Final = key_defaults.get("object_permission") if key_defaults else None
+    if data.object_permission is None or not data.object_permission.sends_auth_profile_grants:
+        refuse_default_grants("default_key_generate_params", _default_object_permission)
+
     budget_id, deferred_budget = await _new_key_budget(
         data, prisma_client, user_api_key_dict.user_id or litellm_proxy_admin_name, defer=grants is not None
     )
@@ -2117,11 +2126,6 @@ async def _common_key_generation_helper(
     # checks above, so an admin-configured default (e.g. vector_stores, search_tools)
     # is never mistaken for a caller-requested permission and rejected by those
     # non-admin/no-team checks. Only fields the caller left unset are filled in.
-    _default_object_permission: Final = (
-        litellm.default_key_generate_params.get("object_permission")
-        if litellm.default_key_generate_params is not None
-        else None
-    )
     if isinstance(_default_object_permission, dict):
         _caller_object_permission: Final = data_json.get("object_permission")
         if _caller_object_permission is None:

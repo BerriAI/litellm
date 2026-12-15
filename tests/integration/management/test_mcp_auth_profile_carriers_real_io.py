@@ -61,6 +61,7 @@ from tests.integration._support.prisma_clients import connected_proxy_prisma
 _ADMIN: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin")
 _SENT: Final[Mapping[str, object]] = {"grant": {"tickets": "Reader"}, "empty": {}, "string": "x", "list": []}
 _TABLES: Final = (
+    '"LiteLLM_BudgetTable"',
     '"LiteLLM_ObjectPermissionTable"',
     '"LiteLLM_EndUserTable"',
     '"LiteLLM_UserTable"',
@@ -240,18 +241,77 @@ async def test_a_route_that_is_not_a_grant_carrier_refuses_any_sent_value_and_wr
 
 
 @pytest.mark.asyncio(loop_scope="module")
-async def test_a_config_default_user_permission_cannot_store_a_grant(
-    proxy: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("auto_create_key", [False, True])
+@pytest.mark.parametrize("sent", ["grant", "empty"])
+async def test_an_inherited_user_grant_rejects_creation_before_any_write(
+    proxy: str, monkeypatch: pytest.MonkeyPatch, auto_create_key: bool, sent: str
 ) -> None:
     monkeypatch.setattr(
         litellm,
         "default_internal_user_params",
-        {"object_permission": {"mcp_servers": ["tickets"], **_sent("grant")}},
+        {"object_permission": {"mcp_servers": ["tickets"], **_sent(sent)}},
     )
-    await new_user(NewUserRequest.model_validate({"user_id": "defaults", "auto_create_key": False}), _ADMIN)
+    before: Final = _counts(proxy)
+    with pytest.raises((HTTPException, ProxyException)) as refused:
+        await new_user(
+            NewUserRequest(user_id=f"user-{sent}-{auto_create_key}", auto_create_key=auto_create_key), _ADMIN
+        )
+    assert _status(refused.value) == 500
+    message: Final = _message(refused.value)
+    assert "litellm_settings.default_internal_user_params.object_permission.mcp_auth_profiles" in message
+    assert "tickets" not in message and "Reader" not in message
+    assert _counts(proxy) == before
+
+
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize("sent", ["grant", "empty"])
+async def test_an_inherited_key_grant_rejects_creation_before_even_the_budget_write(
+    proxy: str, monkeypatch: pytest.MonkeyPatch, sent: str
+) -> None:
+    monkeypatch.setattr(
+        litellm, "default_key_generate_params", {"object_permission": {"mcp_servers": ["tickets"], **_sent(sent)}}
+    )
+    before: Final = _counts(proxy)
+    with pytest.raises((HTTPException, ProxyException)) as refused:
+        await generate_key_fn(GenerateKeyRequest(key_alias=f"key-{sent}", soft_budget=5), _ADMIN, None)
+    assert _status(refused.value) == 500
+    message: Final = _message(refused.value)
+    assert "litellm_settings.default_key_generate_params.object_permission.mcp_auth_profiles" in message
+    assert "tickets" not in message and "Reader" not in message
+    assert _counts(proxy) == before
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_an_explicit_user_permission_replaces_an_unsupported_default(
+    proxy: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"object_permission": _sent("grant")})
+    await new_user(
+        NewUserRequest.model_validate(
+            {"user_id": "override", "auto_create_key": False, "object_permission": {"mcp_servers": ["tickets"]}}
+        ),
+        _ADMIN,
+    )
     with psycopg.connect(proxy) as db:
         stored: Final = db.execute(
             'SELECT p.mcp_servers, p.mcp_auth_profiles FROM "LiteLLM_UserTable" u '
+            'JOIN "LiteLLM_ObjectPermissionTable" p USING (object_permission_id) WHERE u.user_id = %s',
+            ("override",),
+        ).fetchone()
+    assert stored == (["tickets"], None)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_auto_created_keys_use_user_defaults_not_key_generate_defaults(
+    proxy: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "default_key_generate_params", {"object_permission": _sent("grant")})
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"object_permission": {"mcp_servers": ["tickets"]}})
+    await new_user(NewUserRequest(user_id="defaults"), _ADMIN)
+    with psycopg.connect(proxy) as db:
+        stored: Final = db.execute(
+            'SELECT p.mcp_servers, p.mcp_auth_profiles FROM "LiteLLM_UserTable" u '
+            'JOIN "LiteLLM_VerificationToken" k USING (user_id, object_permission_id) '
             'JOIN "LiteLLM_ObjectPermissionTable" p USING (object_permission_id) WHERE u.user_id = %s',
             ("defaults",),
         ).fetchone()
@@ -259,13 +319,11 @@ async def test_a_config_default_user_permission_cannot_store_a_grant(
 
 
 @pytest.mark.asyncio(loop_scope="module")
-async def test_a_config_default_key_permission_cannot_store_a_grant(
-    proxy: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_a_null_key_grant_keeps_ordinary_defaults(proxy: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         litellm,
         "default_key_generate_params",
-        {"object_permission": {"mcp_servers": ["tickets"], **_sent("grant")}},
+        {"object_permission": {"mcp_servers": ["tickets"], "mcp_auth_profiles": None}},
     )
     created: Final = await generate_key_fn(GenerateKeyRequest(key_alias="defaults"), _ADMIN, None)
     with psycopg.connect(proxy) as db:
