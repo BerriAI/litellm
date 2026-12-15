@@ -5277,7 +5277,10 @@ async def test_a_passing_raw_logging_only_scan_keeps_its_empty_guardrail_respons
             logging_obj: object = None,
         ) -> GenericGuardrailAPIInputs:
             self.add_standard_logging_guardrail_information_to_request_data(
-                guardrail_json_response=[], request_data=request_data, guardrail_status="success"
+                guardrail_json_response=[],
+                request_data=request_data,
+                guardrail_status="success",
+                tracing_detail={"classification": {"scanned": list(inputs.get("texts") or ())}},
             )
             return inputs
 
@@ -5306,6 +5309,8 @@ async def test_a_passing_raw_logging_only_scan_keeps_its_empty_guardrail_respons
     verdicts: Final = logged[0]["standard_logging_object"]["guardrail_information"]
     assert [(entry["guardrail_status"], entry["guardrail_response"]) for entry in verdicts] == [("success", [])] * 2
     assert [(span["guardrail_status"], span["guardrail_response"]) for span in spans] == [("success", [])] * 2
+    stored: Final = json.dumps([verdicts, spans], default=str)
+    assert ("raw prompt" in stored, "raw reply" in stored) == (False, False), stored
 
 
 @pytest.mark.asyncio
