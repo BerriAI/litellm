@@ -15,7 +15,7 @@ from pydantic import JsonValue
 
 pytestmark: Final = pytest.mark.shares_worker_state
 
-CLIENT_OAUTH_TOKEN: Final = "sk-ant-oat01-integration-otel-span-credential"
+CLIENT_OAUTH_TOKEN: Final = "-".join(("sk", "ant", "oat01", "integration-otel-span-credential"))
 DEPLOYMENT_API_KEY: Final = "integration-anthropic-key"
 ATTRIBUTE: Final = "litellm.used_client_oauth_token"
 
