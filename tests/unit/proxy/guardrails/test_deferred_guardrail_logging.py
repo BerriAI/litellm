@@ -809,8 +809,9 @@ _REPLY_PAST_THE_NEXT_SAMPLED_CHUNK: Final = (
 
 
 async def _stream_guarded_messages(
-    bridged_to: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    bridged_to: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, cache: Cache | None = None
 ) -> tuple[StandardLoggingPayload, ...]:
+    monkeypatch.setattr(litellm, "cache", cache)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", bridged_to == "chat_completions")
@@ -861,15 +862,18 @@ async def _stream_guarded_messages(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bridged_to", ["chat_completions", "responses"])
+@pytest.mark.parametrize("cache_configured", [False, True])
 async def test_an_anthropic_messages_stream_a_guardrail_blocks_in_stream_bills_its_prompt_like_a_chat_stream(
-    bridged_to: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    bridged_to: str, cache_configured: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     chat_rows: Final = (
         await _stream_guarded_chat(
             "gpt-4o-mini", "blocked_with_custom_code_block", _REPORTED_USAGE, respx_mock, monkeypatch
         )
     ).rows
-    messages_rows: Final = await _stream_guarded_messages(bridged_to, respx_mock, monkeypatch)
+    messages_rows: Final = await _stream_guarded_messages(
+        bridged_to, respx_mock, monkeypatch, Cache(type=LiteLLMCacheType.LOCAL) if cache_configured else None
+    )
 
     assert [(row["status"], row["prompt_tokens"]) for row in messages_rows] == [
         (row["status"], row["prompt_tokens"]) for row in chat_rows
