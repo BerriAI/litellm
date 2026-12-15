@@ -618,6 +618,7 @@ from litellm.proxy.common_utils.hook_cache import HookCache
 from litellm.proxy.common_utils.html_forms.default_credentials_hint import should_hide_default_credentials_hint
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF100  # legacy module exports
     check_file_size_under_limit,
+    dispatches_url_model,
     get_form_data,
     read_request_body,
     resolve_inference_model,
@@ -13438,6 +13439,7 @@ async def _stream_text_completion_passthrough_block(
     tags=["chat/completions"],
     responses={200: {"description": "Successful response"}, **ERROR_RESPONSES},
 )  # azure compatible endpoint
+@dispatches_url_model("model", "completion", group_alias="applied")
 async def chat_completion(
     request: Request,
     fastapi_response: Response,
@@ -13570,6 +13572,7 @@ async def chat_completion(
     dependencies=[Depends(user_api_key_auth)],
     tags=["completions"],
 )
+@dispatches_url_model("model", "completion", group_alias="applied")
 async def completion(
     request: Request,
     fastapi_response: Response,
@@ -13734,6 +13737,7 @@ async def completion(
     response_class=MeteorJSONResponse,
     tags=["embeddings"],
 )  # azure compatible endpoint
+@dispatches_url_model("model", "completion", group_alias="applied")
 async def embeddings(
     request: Request,
     fastapi_response: Response,
@@ -20478,6 +20482,7 @@ async def alerting_settings(
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
 )
+@dispatches_url_model("model", "completion", group_alias="ignored")
 async def async_queue_request(
     request: Request,
     fastapi_response: Response,
