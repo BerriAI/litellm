@@ -32,6 +32,12 @@ PERPLEXITY_REASONING_FIELD_VALUES: Final[ReasoningFieldValues] = MappingProxyTyp
 )
 
 
+def is_perplexity_agent_api_model(model: str) -> bool:
+    """Agent API ids keep a vendor namespace after litellm's ``perplexity/`` prefix (``perplexity/sonar``,
+    ``openai/gpt-5.2``, ``preset/pro-search``), while chat completions ids are one segment (``sonar``)."""
+    return "/" in model
+
+
 class PerplexityResponsesConfig(OpenAIResponsesAPIConfig):
     def get_supported_openai_params(self, model: str) -> list[str]:
         """Ref: https://docs.perplexity.ai/api-reference/responses-post"""

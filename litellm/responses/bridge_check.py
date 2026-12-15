@@ -30,6 +30,7 @@ from litellm.llms.azure_ai.common_utils import (
     is_foundry_project_agent,
 )
 from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config
+from litellm.llms.perplexity.responses.transformation import is_perplexity_agent_api_model
 from litellm.llms.vertex_ai.common_utils import VertexAIModelRoute, get_vertex_ai_model_route
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
@@ -480,7 +481,9 @@ def _chat_gate_refuses_reasoning_effort_none(model: str, custom_llm_provider: st
 
 
 def serves_only_responses(model: str, custom_llm_provider: str) -> bool:
-    return custom_llm_provider == LlmProviders.VERTEX_AI.value and is_vertex_muse_model(model)
+    return (custom_llm_provider == LlmProviders.VERTEX_AI.value and is_vertex_muse_model(model)) or (
+        custom_llm_provider == LlmProviders.PERPLEXITY.value and is_perplexity_agent_api_model(model)
+    )
 
 
 def responses_api_bridge_check(
