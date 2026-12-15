@@ -57,6 +57,37 @@ def config_file(directory: Path, upstream: str | Mapping[str, str], protocol: st
 REMOVE_DATABASE = ("DATABASE_URL", "DATABASE_URL_READ_REPLICA", "LITELLM_LICENSE", "LITELLM_LICENSE_PATH")
 
 
+def test_first_gateway_list_returns_every_tool_with_one_list_per_peer(tmp_path: Path) -> None:
+    async def first_list(gateway: Gateway) -> list[str]:
+        async with asyncio.timeout(15), catalog_session(gateway) as session:
+            page = await session.list_tools()
+            assert page.next_cursor is None
+            return sorted(tool.name for tool in page.tools)
+
+    with (
+        paginated_mcp_peer(page_size=2, total_tools=2, ttl_ms=0) as east,
+        paginated_mcp_peer(page_size=2, total_tools=2, ttl_ms=0) as west,
+        httpx.Client() as client,
+    ):
+        peers = {"east": east, "west": west}
+        config = config_file(tmp_path, {name: peer.url for name, peer in peers.items()}, "2025-11-25")
+        with owned_proxy(
+            Gateway(client, MASTER_KEY, east.url),
+            tmp_path / "proxy",
+            {"STORE_MODEL_IN_DB": "False", "DISABLE_SCHEMA_UPDATE": "true"},
+            config=config,
+            database_setup=(),
+            remove_environment=REMOVE_DATABASE,
+        ) as gateway:
+            for peer in peers.values():
+                peer.drain()
+            assert asyncio.run(first_list(gateway)) == ["east-add0", "east-add1", "west-add0", "west-add1"]
+            for name, peer in peers.items():
+                methods = [event["body"]["method"] for event in peer.drain()]
+                assert methods.count("tools/list") == 1, (name, methods)
+                assert methods.count("initialize") <= 3, (name, methods)
+
+
 @pytest.mark.parametrize("protocol", ["2025-11-25", "2026-07-28"])
 def test_catalog_pages_are_portable_repeatable_and_complete(tmp_path: Path, protocol: str) -> None:
     async def exercise(first_replica, second_replica):
