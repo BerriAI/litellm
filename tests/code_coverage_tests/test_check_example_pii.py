@@ -23,6 +23,8 @@ GMAIL: Final = "jane.doe" + "@" + "gmail.com"
 LOOKALIKE_NOREPLY: Final = "user" + "@" + "evilnoreply.github.com"
 REAL_PHONE: Final = "+1 412-" + "612-9992"
 REAL_KEY: Final = "sk-" + "tXL0wt5lOOVK" + "9sfY2UacA"
+DIGIT_FREE_KEY: Final = "sk-" + "tXLawtflOOVK" + "bsfYAUacA"
+REDIS_URL: Final = "redis://" + "default" + ":" + "pass" + "word" + "@cache.internal.net:6379"
 
 
 def _git(root: Path, *args: str) -> None:
@@ -67,7 +69,7 @@ def test_team_personal_and_percent_encoded_addresses_are_flagged() -> None:
         "git clone git@github.com:BerriAI/litellm.git",
         "1+someone@users.noreply.github.com",
         "postgresql://<user>:<password>@db.internal.svc:5432/litellm",
-        "redis://default:s3cret@cache.internal.net:6379",
+        REDIS_URL,
         '@router.post("/key/generate")',
     ],
 )
@@ -88,10 +90,12 @@ def test_real_phone_numbers_are_flagged_and_555_numbers_pass() -> None:
 
 def test_random_looking_keys_are_flagged_and_placeholders_pass() -> None:
     assert checks.example_pii_kinds(f'"key": "{REAL_KEY}"') == ("key",)
+    assert checks.example_pii_kinds(f'"key": "{DIGIT_FREE_KEY}"') == ("key",)
     for line in (
         "sk-your-key",
         "sk-your-virtual-key-here",
         "sk-test-example-key-123",
+        "sk-ExamplePlaceholderKey",
         "sk-ant-api03-YOUR-KEY-HERE",
         "sk-proj-XXXXXXXXXXXXXXXX1a",
     ):
@@ -124,6 +128,7 @@ def test_only_added_lines_in_proxy_and_generated_types_are_reported(tmp_path: Pa
     _write(tmp_path, "litellm/proxy/new_endpoint.py", f'"""Key {REAL_KEY}"""\n')
 
     findings: Final = checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path)
+    assert not isinstance(findings, checks.DiffError)
     locations: Final = sorted((f.path, f.line_no, f.kind) for f in findings)
     assert locations == [
         ("litellm/proxy/_lazy_openapi_snapshot.json", 1, "email address"),
@@ -140,6 +145,7 @@ def test_added_lines_starting_with_plus_signs_are_checked(tmp_path: Path) -> Non
 
     _write(tmp_path, "litellm/proxy/endpoints.py", f'"""Doc\n++ {GMAIL}\nNew {TEAM_EMAIL}\n"""\n')
     findings: Final = checks.example_pii_findings("HEAD", ("litellm/proxy",), repo_root=tmp_path)
+    assert not isinstance(findings, checks.DiffError)
     assert sorted((f.path, f.line_no) for f in findings) == [
         ("litellm/proxy/endpoints.py", 2),
         ("litellm/proxy/endpoints.py", 3),
@@ -155,6 +161,7 @@ def test_diff_prefix_settings_do_not_hide_added_lines(tmp_path: Path, setting: s
 
     _write(tmp_path, "litellm/proxy/endpoints.py", f'"""Doc\nNew {GMAIL}\n"""\n')
     findings: Final = checks.example_pii_findings("HEAD", ("litellm/proxy",), repo_root=tmp_path)
+    assert not isinstance(findings, checks.DiffError)
     assert [(f.path, f.line_no) for f in findings] == [("litellm/proxy/endpoints.py", 2)]
 
 
@@ -170,6 +177,7 @@ def test_filenames_with_spaces_accents_tabs_and_quotes_are_checked(tmp_path: Pat
         _write(tmp_path, f"litellm/proxy/new {name}", f'"""New {GMAIL}"""\n')
 
     findings: Final = checks.example_pii_findings("HEAD", ("litellm/proxy",), repo_root=tmp_path)
+    assert not isinstance(findings, checks.DiffError)
     expected: Final = sorted(
         [(f"litellm/proxy/{name}", 2) for name in names]
         + [(f"litellm/proxy/new {name}", 1) for name in names]

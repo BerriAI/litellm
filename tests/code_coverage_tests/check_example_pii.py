@@ -47,7 +47,7 @@ EXAMPLE_PHONE_RE: Final = re.compile(
 )
 EXAMPLE_KEY_RE: Final = re.compile(r"(?<![\w-])sk-([A-Za-z0-9_-]{16,})")
 URL_USERINFO_RE: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*")
-PLACEHOLDER_KEY_RE: Final = re.compile(r"your|(.)\1{3}", re.IGNORECASE)
+PLACEHOLDER_KEY_RE: Final = re.compile(r"your|example|placeholder|(.)\1{3}", re.IGNORECASE)
 DIFF_HUNK_RE: Final = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 PERCENT_AT_RE: Final = re.compile(r"%40", re.IGNORECASE)
 OCTAL_DIGITS: Final[frozenset[str]] = frozenset("01234567")
@@ -57,6 +57,10 @@ class Finding(NamedTuple):
     path: str
     line_no: int
     kind: Kind
+    message: str
+
+
+class DiffError(NamedTuple):
     message: str
 
 
@@ -85,12 +89,8 @@ def is_real_phone(match: re.Match[str]) -> bool:
 
 
 def is_real_key(suffix: str) -> bool:
-    mixed: Final = (
-        any(ch.isupper() for ch in suffix)
-        and any(ch.islower() for ch in suffix)
-        and any(ch.isdigit() for ch in suffix)
-    )
-    return mixed and not PLACEHOLDER_KEY_RE.search(suffix)
+    mixed_case: Final = any(ch.isupper() for ch in suffix) and any(ch.islower() for ch in suffix)
+    return mixed_case and not PLACEHOLDER_KEY_RE.search(suffix)
 
 
 def example_pii_kinds(line: str) -> tuple[Kind, ...]:
@@ -168,7 +168,51 @@ def unquote_git_path(raw_path: str) -> str:
     return out.decode("utf-8", errors="replace")
 
 
-def added_lines(base_ref: str, roots: Sequence[str], repo_root: Path) -> Iterator[tuple[str, int, str]]:
+def _parse_diff_added_lines(stdout: str) -> Iterator[tuple[str, int, str]]:
+    current_path: str | None = None
+    line_no = 0
+    remaining = 0
+    for raw in stdout.splitlines():
+        if remaining and raw.startswith("+"):
+            if current_path is not None:
+                yield current_path, line_no, raw[1:]
+            line_no += 1
+            remaining -= 1
+            continue
+        if raw.startswith("+++ "):
+            new_path = unquote_git_path(raw[4:])
+            current_path = new_path[2:] if new_path.startswith("b/") else None
+            remaining = 0
+            continue
+        hunk_match = DIFF_HUNK_RE.match(raw)
+        if hunk_match:
+            line_no = int(hunk_match.group(1))
+            count_text = hunk_match.group(2)
+            remaining = int(count_text) if count_text is not None else 1
+
+
+def _read_untracked_lines(stdout: bytes, repo_root: Path) -> Iterator[tuple[str, int, str]]:
+    for raw_entry in stdout.split(b"\0"):
+        if not raw_entry:
+            continue
+        rel_path = os.fsdecode(raw_entry)
+        full_path = repo_root / rel_path
+        if full_path.is_dir():
+            continue
+        try:
+            contents = full_path.read_bytes()
+        except FileNotFoundError:
+            continue
+        if b"\0" in contents:
+            continue
+        text = contents.decode("utf-8", errors="replace")
+        for untracked_line_no, untracked_line in enumerate(text.splitlines(), start=1):
+            yield rel_path, untracked_line_no, untracked_line
+
+
+def added_lines(
+    base_ref: str, roots: Sequence[str], repo_root: Path
+) -> tuple[tuple[str, int, str], ...] | DiffError:
     diff: Final = subprocess.run(
         [
             "git",
@@ -187,28 +231,7 @@ def added_lines(base_ref: str, roots: Sequence[str], repo_root: Path) -> Iterato
         text=True,
     )
     if diff.returncode != 0:
-        raise RuntimeError(diff.stderr.strip())
-
-    current_path: str | None = None
-    line_no = 0
-    remaining = 0
-    for raw in diff.stdout.splitlines():
-        if remaining and raw.startswith("+"):
-            if current_path is not None:
-                yield current_path, line_no, raw[1:]
-            line_no += 1
-            remaining -= 1
-            continue
-        if raw.startswith("+++ "):
-            new_path = unquote_git_path(raw[4:])
-            current_path = new_path[2:] if new_path.startswith("b/") else None
-            remaining = 0
-            continue
-        hunk_match = DIFF_HUNK_RE.match(raw)
-        if hunk_match:
-            line_no = int(hunk_match.group(1))
-            count_text = hunk_match.group(2)
-            remaining = int(count_text) if count_text is not None else 1
+        return DiffError(diff.stderr.strip())
 
     untracked: Final = subprocess.run(
         ["git", "ls-files", "-z", "--others", "--exclude-standard", "--", *roots],
@@ -216,39 +239,31 @@ def added_lines(base_ref: str, roots: Sequence[str], repo_root: Path) -> Iterato
         capture_output=True,
     )
     if untracked.returncode != 0:
-        raise RuntimeError(untracked.stderr.decode("utf-8", errors="replace").strip())
+        return DiffError(untracked.stderr.decode("utf-8", errors="replace").strip())
 
-    for raw_entry in untracked.stdout.split(b"\0"):
-        if not raw_entry:
+    return tuple(_parse_diff_added_lines(diff.stdout)) + tuple(
+        _read_untracked_lines(untracked.stdout, repo_root)
+    )
+
+
+def _iter_findings(lines: Sequence[tuple[str, int, str]]) -> Iterator[Finding]:
+    for path, line_no, text in lines:
+        if not is_checked_path(path):
             continue
-        rel_path = os.fsdecode(raw_entry)
-        full_path = repo_root / rel_path
-        if full_path.is_dir():
-            continue
-        try:
-            contents = full_path.read_bytes()
-        except FileNotFoundError:
-            continue
-        if b"\0" in contents:
-            continue
-        text = contents.decode("utf-8", errors="replace")
-        for untracked_line_no, untracked_line in enumerate(text.splitlines(), start=1):
-            yield rel_path, untracked_line_no, untracked_line
+        for kind in example_pii_kinds(text):
+            yield Finding(path=path, line_no=line_no, kind=kind, message=example_pii_message(kind))
 
 
 def example_pii_findings(
     base_ref: str,
     roots: Sequence[str] = DEFAULT_ROOTS,
     repo_root: Path = REPO_ROOT,
-) -> tuple[Finding, ...]:
+) -> tuple[Finding, ...] | DiffError:
     rel_roots: Final = tuple(os.path.relpath(repo_root / root, repo_root) for root in roots)
-    lines: Final = tuple(added_lines(base_ref, rel_roots, repo_root))
-    return tuple(
-        Finding(path=path, line_no=line_no, kind=kind, message=example_pii_message(kind))
-        for path, line_no, text in lines
-        if is_checked_path(path)
-        for kind in example_pii_kinds(text)
-    )
+    lines_result: Final = added_lines(base_ref, rel_roots, repo_root)
+    if isinstance(lines_result, DiffError):
+        return lines_result
+    return tuple(_iter_findings(lines_result))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -269,20 +284,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Paths relative to the repo root to check.",
     )
     args: Final = parser.parse_args(argv)
-    try:
-        findings: Final = example_pii_findings(args.base, args.paths, args.repo_root)
-    except RuntimeError as exc:
-        print(f"example-pii: cannot diff against `{args.base}`: {exc}", file=sys.stderr)
+    result: Final = example_pii_findings(args.base, args.paths, args.repo_root)
+    if isinstance(result, DiffError):
+        print(f"example-pii: cannot diff against `{args.base}`: {result.message}", file=sys.stderr)
         return 1
 
-    if not findings:
+    if not result:
         print("No real-looking emails, phone numbers, or keys added in checked API examples.")
         return 0
 
-    print(f"example-pii ({len(findings)}):")
-    for finding in findings:
+    print(f"example-pii ({len(result)}):")
+    for finding in result:
         print(f"  {finding.path}:{finding.line_no}  {finding.message}")
-    print(f"{len(findings)} error(s). See tests/code_coverage_tests/check_example_pii.py for details.")
+    print(f"{len(result)} error(s). See tests/code_coverage_tests/check_example_pii.py for details.")
     return 1
 
 
