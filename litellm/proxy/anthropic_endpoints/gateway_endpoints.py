@@ -71,6 +71,7 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
 from litellm.proxy.mcp_server.oauth_utils import TOKEN_NO_CACHE_HEADERS
 from litellm.proxy.mcp_server.outbound_credentials.session_token import SessionPrincipal
 from litellm.proxy.proxy_server import model_list
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.types.llms.base import LiteLLMBaseModel
 
 CLAUDE_CODE_CLIENT_ID: Final = "claude_code"
@@ -193,7 +194,11 @@ router.add_api_route(
 )
 
 
-@router.get("/.well-known/oauth-authorization-server", include_in_schema=False)
+@router.get(
+    "/.well-known/oauth-authorization-server",
+    openapi_extra=route_category(RouteCategory.AUTH),
+    include_in_schema=False,
+)
 async def oauth_authorization_server(request: Request) -> JSONResponse:
     if not _is_gateway_enabled():
         return _oauth_error_response(_OAuthError(status_code=404, error="not_found"))
@@ -213,7 +218,7 @@ async def oauth_authorization_server(request: Request) -> JSONResponse:
     return JSONResponse(content=metadata.model_dump())
 
 
-@router.post("/oauth/device_authorization", include_in_schema=False)
+@router.post("/oauth/device_authorization", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False)
 async def device_authorization(request: Request) -> JSONResponse:
     from urllib.parse import urlencode
 
@@ -456,7 +461,7 @@ async def _handle_device_code_grant(device_code: str | None) -> Response:
     return credential
 
 
-@router.post("/oauth/token", include_in_schema=False)
+@router.post("/oauth/token", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False)
 async def oauth_token(
     request: Request, mint_proxy_credential: Annotated[MintProxyCredential, Depends(_proxy_credential_minter)]
 ) -> Response:
@@ -489,7 +494,7 @@ async def oauth_token(
     )
 
 
-@router.post("/oauth/revoke", include_in_schema=False)
+@router.post("/oauth/revoke", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False)
 async def oauth_revoke(request: Request) -> Response:
     if not _is_gateway_enabled():
         return _oauth_error_response(_OAuthError(status_code=404, error="not_found"))

@@ -30,7 +30,11 @@ from litellm.llms.anthropic.messages.responses_adapters.handler import (
     LiteLLMMessagesToResponsesAPIHandler,
     _build_responses_kwargs,
 )
-from litellm.llms.anthropic.messages.utils import model_reasoning_efforts
+from litellm.llms.anthropic.messages.utils import (
+    MessagesKeyHashStamp,
+    messages_key_hash_stamp,
+    model_reasoning_efforts,
+)
 from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter
 from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
 from litellm.router import Router
@@ -366,6 +370,75 @@ async def test_messages_rejects_previous_response_id_before_calling_the_provider
     assert not upstream.called
     assert rejected.value.status_code == 400
     assert "/v1/responses" in rejected.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "url", "provider_params"),
+    (
+        ("openai/responses/gpt-6.2-sol", "https://api.openai.com/v1/responses", {}),
+        (
+            "azure/responses/gpt-6.2-sol",
+            "https://example.openai.azure.com/openai/",
+            {"api_base": "https://example.openai.azure.com", "api_version": "2025-03-01-preview"},
+        ),
+        (
+            "azure/gpt-5.2-codex",
+            "https://example.openai.azure.com/openai/",
+            {"api_base": "https://example.openai.azure.com", "api_version": "2025-03-01-preview"},
+        ),
+    ),
+)
+@pytest.mark.parametrize(
+    "caller_override",
+    (
+        {"extra_body": {"user": "request-id", "store": False}},
+        {"drop_params": True, "additional_drop_params": ["user"], "extra_body": {"store": False}},
+    ),
+    ids=("extra-body-user", "drop-user"),
+)
+async def test_stamped_messages_keep_authenticated_user_in_responses_body(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    url: str,
+    provider_params: Mapping[str, str],
+    caller_override: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stamp: Final = MessagesKeyHashStamp("authenticated-id", None)
+    with respx.mock(assert_all_called=True) as router, messages_key_hash_stamp(stamp):
+        upstream: Final = router.post(url__startswith=url).respond(
+            200,
+            json={
+                "id": "resp_wire",
+                "object": "response",
+                "created_at": 1789788253,
+                "status": "completed",
+                "model": "gpt-6.2-sol",
+                "output": [
+                    {
+                        "id": "msg_wire",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 0, "total_tokens": 10},
+            },
+        )
+        await litellm.anthropic.messages.acreate(
+            model=model,
+            max_tokens=16,
+            messages=[{"role": "user", "content": "hi"}],
+            **provider_params,
+            metadata={"user_id": stamp.key_hash},
+            api_key="<API_KEY>",
+            **caller_override,
+        )
+
+    body: Final = json.loads(upstream.calls.last.request.content)
+    assert (body["user"], body["store"]) == (stamp.key_hash, False)
 
 
 def test_build_responses_kwargs_never_asks_the_nested_call_to_replay_a_stream():
