@@ -1244,6 +1244,42 @@ async def test_a_download_with_a_byte_limit_refuses_a_compressed_body_still_send
     assert next(empty_blocks, None) is not None
 
 
+_EMPTY_FIXED_HUFFMAN_DEFLATE_BLOCKS: Final = b"\x02\x08\x20\x80\x00" * 13107
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_download_with_a_byte_limit_refuses_a_compressed_body_that_burns_cpu_without_decoding_to_anything(
+    monkeypatch, mode
+):
+    empty_blocks: Final = repeat(_EMPTY_FIXED_HUFFMAN_DEFLATE_BLOCKS, 4096)
+    _serve_stream(
+        monkeypatch,
+        mode,
+        {"content-type": "image/png", "content-encoding": "gzip"},
+        lambda: _gzip_after_empty_blocks(PNG_BODY, empty_blocks),
+    )
+
+    with pytest.raises(litellm.ImageFetchError, match="took too much CPU time"):
+        await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=1024**3)
+    assert next(empty_blocks, None) is not None
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_download_with_a_byte_limit_refuses_a_stacked_body_whose_inner_layer_burns_cpu_without_decoding(
+    monkeypatch, mode
+):
+    inner_layer: Final = b"".join(_gzip_after_empty_blocks(PNG_BODY, repeat(_EMPTY_FIXED_HUFFMAN_DEFLATE_BLOCKS, 1024)))
+    _serve_chunks(
+        monkeypatch,
+        mode,
+        {"content-type": "image/png", "content-encoding": "gzip, gzip"},
+        gzip.compress(inner_layer, compresslevel=1),
+    )
+
+    with pytest.raises(litellm.ImageFetchError, match="took too much CPU time"):
+        await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=2 * len(inner_layer))
+
+
 @pytest.mark.parametrize("mode", ("sync", "async"))
 async def test_a_download_with_a_byte_limit_decodes_every_frame_of_a_zstd_body(monkeypatch, mode):
     first_frame: Final = _zstd(PNG_BODY[:20])
@@ -1299,7 +1335,7 @@ async def test_a_download_with_a_byte_limit_fails_on_a_corrupt_compressed_body(m
         b"not a compressed stream",
     )
 
-    with pytest.raises(litellm.ImageFetchError, match="Unable to fetch image"):
+    with pytest.raises(litellm.ImageFetchError, match="compressed media body is invalid"):
         await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY))
 
 
