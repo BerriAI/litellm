@@ -456,7 +456,10 @@ def test_traceparent_wins_over_a_named_trace(proxy):
     assert OTHER_HEX not in _trace_ids(exporter, "detached")
 
 
-@pytest.mark.parametrize("setting, ignored", [("true", True), ("false", False)])
+@pytest.mark.parametrize(
+    "setting, ignored",
+    [("true", True), ("True", True), (" TRUE ", True), ("false", False), ("1", False), ("yes", False), ("", False)],
+)
 def test_a_callers_traceparent_parents_the_request_unless_the_proxy_ignores_context_propagation(
     monkeypatch: pytest.MonkeyPatch, setting: str, ignored: bool
 ) -> None:
@@ -469,6 +472,61 @@ def test_a_callers_traceparent_parents_the_request_unless_the_proxy_ignores_cont
     assert (server.parent is None) is ignored
     assert (_trace_ids(proxy.otel) != [OTHER_HEX]) is ignored
     assert _trace_ids(proxy.otel, "llm") == _trace_ids(proxy.otel)
+
+
+@pytest.mark.parametrize("kind, detached", [(SpanKind.SERVER, True), (SpanKind.INTERNAL, False), (SpanKind.CLIENT, False)])
+def test_a_proxy_ignoring_context_propagation_starts_only_its_server_spans_in_a_new_trace(
+    monkeypatch: pytest.MonkeyPatch, kind: SpanKind, detached: bool
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    is_otel_v2_enabled.cache_clear()
+    caller: Final = trace.set_span_in_context(
+        trace.NonRecordingSpan(
+            trace.SpanContext(int(OTHER_HEX, 16), 0x00F067AA0BA902B7, is_remote=True, trace_flags=trace.TraceFlags(1))
+        )
+    )
+    tracer: Final = named_trace.ArrivalTimedTracerProvider(TracerProvider()).get_tracer("arrival-timed")
+
+    span: Final = tracer.start_span("span", context=caller, kind=kind)
+
+    assert (span.parent is None) is detached, span.parent
+    assert (f"{span.get_span_context().trace_id:032x}" == OTHER_HEX) is not detached
+
+
+@pytest.mark.parametrize("setting, recorded", [("true", True), ("false", False)])
+def test_a_proxy_ignoring_context_propagation_records_a_request_whose_caller_did_not_sample_it(
+    monkeypatch: pytest.MonkeyPatch, setting: str, recorded: bool
+) -> None:
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
+    proxy: Final = _instrumented(monkeypatch)
+
+    response: Final = proxy.client.post(
+        PATHS[0], json={"model": "m"}, headers={"traceparent": f"00-{OTHER_HEX}-00f067aa0ba902b7-00"}
+    )
+
+    servers: Final = _trace_ids(proxy.otel)
+    assert (len(servers) == 1) is recorded, servers
+    assert OTHER_HEX not in servers
+    assert ("traceresponse" in response.headers) is recorded
+    assert _trace_ids(proxy.otel, "llm") == servers
+
+
+def test_a_proxy_ignoring_context_propagation_names_the_trace_of_a_request_that_sends_a_traceparent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    proxy: Final = _instrumented(monkeypatch)
+
+    proxy.client.post(
+        PATHS[1],
+        json={"litellm_metadata": {"trace_id": UUID}},
+        headers={"traceparent": f"00-{OTHER_HEX}-00f067aa0ba902b7-01"},
+    )
+
+    assert _trace_ids(proxy.langfuse) == [UUID_HEX]
+    assert _trace_ids(proxy.langfuse, "llm") == [UUID_HEX]
+    assert OTHER_HEX not in _trace_ids(proxy.otel)
 
 
 def test_work_the_request_detaches_keeps_its_own_trace(proxy):

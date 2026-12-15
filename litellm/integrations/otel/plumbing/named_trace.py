@@ -39,6 +39,7 @@ from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm.integrations.langfuse.trace_id import resolve_trace_id
+from litellm.integrations.otel.model.config import is_otel_v2_enabled
 from litellm.integrations.otel.model.semconv import LiteLLM
 from litellm.integrations.otel.model.utils import as_str_mapping
 from litellm.secret_managers.main import str_to_bool
@@ -277,9 +278,15 @@ def _arrival(kind: SpanKind, start_time: int | None) -> int | None:
     return _request_started_ns.get() if kind is SpanKind.SERVER and start_time is None else start_time
 
 
+def ignores_context_propagation() -> bool:
+    """Whether OTel V2 is on and ``OTEL_IGNORE_CONTEXT_PROPAGATION`` is ``true``, so each request starts a new trace
+    whatever trace context its caller sends."""
+    return is_otel_v2_enabled() and str_to_bool(os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION")) is True
+
+
 def _server_span_context(kind: SpanKind, context: Context | None) -> Context | None:
-    """``context`` without the caller's span for a server span when ``OTEL_IGNORE_CONTEXT_PROPAGATION`` is true."""
-    if kind is SpanKind.SERVER and str_to_bool(os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION")):
+    """``context`` without the caller's span for a server span when the proxy ignores context propagation."""
+    if kind is SpanKind.SERVER and ignores_context_propagation():
         return set_span_in_context(INVALID_SPAN, context)
     return context
 
@@ -298,7 +305,10 @@ def sdk_named_trace_id(litellm_params: Mapping[str, object]) -> int | None:
 
 
 def _continues_a_trace(scope: Scope) -> bool:
-    """Whether the request's propagation headers carry a valid trace, read the way its server span reads them."""
+    """Whether the request's propagation headers carry a valid trace its server span continues, read the way the
+    server span reads them."""
+    if ignores_context_propagation():
+        return False
     from opentelemetry import propagate, trace
     from opentelemetry.instrumentation.asgi import (  # pyright: ignore[reportMissingTypeStubs]  # upstream ships no py.typed marker
         asgi_getter,
