@@ -237,6 +237,18 @@ def test_missing_usage_is_not_invented(request_ir: DecisionsIRRequest) -> None:
     assert ir_to_systemone_response(response, request_ir).answers == {}
 
 
+@pytest.mark.parametrize("noul", (0.0, 1.0))
+def test_noul_at_either_end_of_the_unit_range_is_returned_unclamped(
+    request_ir: DecisionsIRRequest, noul: float
+) -> None:
+    response: Final = GeminiDecisionsConfig().parse_response(
+        {"answers": {"damaged": {"type": "noul", "noul": noul}}}, request_ir
+    )
+    assert ir_to_systemone_response(response, request_ir).model_dump(exclude_none=True)["answers"] == {
+        "damaged": {"type": "noul", "noul": noul}
+    }
+
+
 @pytest.mark.parametrize(
     "payload",
     [

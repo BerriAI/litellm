@@ -113372,6 +113372,38 @@
         "supports_web_search": false,
         "tpm": 1000000
     },
+    "gemini/gemini-decision-2": {
+        "input_cost_per_token": 1e-07,
+        "litellm_provider": "gemini",
+        "max_input_tokens": 262144,
+        "mode": "decisions",
+        "output_cost_per_token": 0.0,
+        "source": "https://ai.google.dev/gemini-api/docs/pricing",
+        "supported_endpoints": [
+            "/v1/decisions",
+            "/v1/systemone"
+        ],
+        "supported_modalities": [
+            "text",
+            "image",
+            "audio",
+            "video"
+        ],
+        "supports_audio_input": true,
+        "supports_audio_output": false,
+        "supports_computer_use": false,
+        "supports_function_calling": false,
+        "supports_parallel_function_calling": false,
+        "supports_pdf_input": true,
+        "supports_prompt_caching": false,
+        "supports_reasoning": false,
+        "supports_response_schema": false,
+        "supports_tool_choice": false,
+        "supports_url_context": false,
+        "supports_video_input": true,
+        "supports_vision": true,
+        "supports_web_search": false
+    },
     "runwayml/kling_4": {
         "litellm_provider": "runwayml",
         "metadata": {"comment":"15.7 credits per second (720p), 23.5 (1080p) and 54.9 (4K) without input video @ $0.01 per credit = $0.157, $0.235 and $0.549 per second. The with-input-video rate (9.4/14.1/32.9 credits per output second, plus the same per second of the greater of input and output duration at 720p and 1080p), the HDR surcharge (4.7 credits per output second at 1080p, 7.8 at 4K) and rounding up to the next credit are not modeled"},
