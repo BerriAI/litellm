@@ -3,17 +3,26 @@ from dataclasses import dataclass
 from typing import Final, cast  # noqa: TID251  # moved unchanged from litellm/main.py
 from urllib.parse import urlsplit
 
+from pydantic import TypeAdapter, ValidationError
+
 import litellm
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     get_llm_provider,
     resolve_model_and_provider_for_metadata,
 )
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
+from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.prompt_templates.common_utils import is_whitespace_user_message
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
-from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
+from litellm.litellm_core_utils.reasoning_effort_capability import (
+    deployment_reasoning_effort_levels,
+    model_group_from_metadata,
+    resolve_chat_reasoning,
+)
+from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.azure_ai.chat.transformation import AzureAIGPT5Config, AzureAIStudioConfig
 from litellm.llms.azure_ai.common_utils import (
     azure_ai_supports_native_responses,
@@ -25,9 +34,10 @@ from litellm.llms.vertex_ai.common_utils import VertexAIModelRoute, get_vertex_a
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.anthropic import AnthropicThinkingParam
 from litellm.types.llms.openai import ChatCompletionUserMessage, OpenAIWebSearchOptions
 from litellm.types.utils import LlmProviders
-from litellm.utils import ProviderConfigManager, get_model_info_helper, model_cost_registration_row
+from litellm.utils import ProviderConfigManager, catalog_entry, get_model_info_helper, model_cost_registration_row
 
 _OPENAI_DEFAULT_API_BASE: Final = "https://api.openai.com/v1"
 _REASONING_OBJECT_KEYS: Final = ("reasoning_effort", "reasoning")
@@ -148,8 +158,80 @@ def _targets_openai_api(api_base: str | None) -> bool:
     return resolved_api_base == "" or _is_openai_backed_api_base(resolved_api_base)
 
 
+def _catalog_candidates(name: str) -> tuple[str, ...]:
+    """The catalog keys a model name can be listed under: itself, or for a fine-tune (``ft:<base>:<org>:...``)
+    the fine-tune row of its base model and the base model."""
+    bare: Final = name.removeprefix("openai/")
+    parts: Final = bare.split(":")
+    return (f"ft:{parts[1]}", parts[1]) if parts[0].casefold() == "ft" and len(parts) > 1 else (bare,)
+
+
+def _catalog_rows(name: object) -> tuple[Mapping[str, object], ...]:
+    """The loaded catalog's rows for the name, matched ignoring case as other catalog lookups are. A key a
+    concurrent catalog refresh just added has no row in this snapshot and yields nothing."""
+    catalog: Final = GetModelCostMap.loaded_model_cost_map()
+    candidates: Final = _catalog_candidates(name) if isinstance(name, str) else ()
+    keys: Final = (GetModelCostMap.loaded_model_cost_map_key(candidate) for candidate in candidates)
+    rows: Final = (catalog.get(key) for key in keys if key is not None)
+    return tuple(row for row in rows if row is not None)
+
+
+def _is_another_providers_chat_only_row(row: Mapping[str, object]) -> bool:
+    """True for a catalog row of a provider other than OpenAI whose ``supported_endpoints`` are declared and
+    leave out ``/v1/responses``. OpenAI's models listed under Azure, Bedrock or a router either declare
+    ``/v1/responses`` or declare nothing, and are not a match."""
+    supported_endpoints: Final = row.get("supported_endpoints")
+    return (
+        row.get("litellm_provider") != LlmProviders.OPENAI.value
+        and isinstance(supported_endpoints, Sequence)
+        and not isinstance(supported_endpoints, str)
+        and "/v1/responses" not in supported_endpoints
+    )
+
+
+def _is_another_providers_chat_only_model(model: str, deployment_model_info: Mapping[str, object] | None) -> bool:
+    """True when the loaded catalog lists the model, or the deployment's ``base_model``, and every row it lists
+    is another provider's with endpoints that leave out Responses. A name the catalog does not know is not a
+    match."""
+    rows: Final = _catalog_rows(model) + _catalog_rows((deployment_model_info or {}).get("base_model"))
+    return bool(rows) and all(_is_another_providers_chat_only_row(row) for row in rows)
+
+
+def openai_compatible_backend_is_pinned_to_chat(
+    model: str,
+    api_base: str | None,
+    deployment_model_info: Mapping[str, object] | None,
+    shared_model_info: Mapping[str, object],
+) -> bool:
+    """True when an ``openai/`` deployment serving another provider's model pins ``model_info.mode: chat`` and
+    its backend serves chat completions, so a route that only OpenAI's models need must leave it on chat.
+
+    The deployment serves another provider's model when it targets a host other than OpenAI's and the catalog
+    lists its model, or its ``base_model``, under another provider with endpoints that leave out Responses. An
+    OpenAI model reached through a gateway host, under OpenAI's name or another provider's, and a custom name
+    the catalog does not know, keep the route OpenAI's models need."""
+    return (
+        "responses/" not in model
+        and not _targets_openai_api(api_base)
+        and _is_another_providers_chat_only_model(model, deployment_model_info)
+        and deployment_routing_mode(deployment_model_info, "openai") == "chat"
+        and backend_serves_chat_completions(shared_model_info)
+    )
+
+
 def _reaches_openai(custom_llm_provider: str, api_base: str | None) -> bool:
     return custom_llm_provider == "openai" and _targets_openai_api(api_base)
+
+
+def is_openai_compatible_backend(custom_llm_provider: str, api_base: str | None) -> bool:
+    return custom_llm_provider == "openai" and not _targets_openai_api(api_base)
+
+
+_AZURE_CHAT_PROVIDERS: Final = frozenset({LlmProviders.AZURE.value, LlmProviders.AZURE_AI.value})
+
+
+def _checks_chat_reasoning_object(custom_llm_provider: str, api_base: str | None) -> bool:
+    return custom_llm_provider in _AZURE_CHAT_PROVIDERS or _reaches_openai(custom_llm_provider, api_base)
 
 
 def _chat_refuses_effort_level(model: str, level: str) -> bool:
@@ -335,7 +417,7 @@ def settle_chat_reasoning_effort(
     if (
         reasoning_object is None
         or "reasoning_effort" not in chat_params
-        or not _reaches_openai(custom_llm_provider, api_base)
+        or not _checks_chat_reasoning_object(custom_llm_provider, api_base)
     ):
         return chat_params
 
@@ -519,6 +601,16 @@ def responses_api_bridge_check(
             )
         )
     )
+    series_row: Final = model_info if series_model == model else catalog_entry(series_model, custom_llm_provider) or {}
+    supported_endpoints: Final = series_row.get("supported_endpoints")
+    chat_rejects_max_effort: Final = (
+        requested_effort == "max"
+        and (on_constraint_enforcing_endpoint or on_foundry_openai_endpoint)
+        and series_row.get("supports_max_reasoning_effort") is True
+        and isinstance(supported_endpoints, Sequence)
+        and not isinstance(supported_endpoints, str)
+        and "/v1/responses" in supported_endpoints
+    )
     if (
         (custom_llm_provider in ("openai", "azure") or on_foundry_openai_endpoint or on_mantle_responses_endpoint)
         and model_info.get("mode") != "responses"
@@ -531,6 +623,7 @@ def responses_api_bridge_check(
         and (
             (reasoning_effort is not None and summary_requested)
             or chat_rejects_function_tools
+            or chat_rejects_max_effort
             or (carries_tool_search and on_constraint_enforcing_endpoint)
             or (web_search_options is not None and on_mantle_responses_endpoint)
         )
@@ -550,6 +643,7 @@ def chat_completion_ends_in_responses_api(
     reasoning_effort: str | Mapping[str, object] | None = None,
     reasoning_summary: object | None = None,
     api_base: str | None = None,
+    base_model: str | None = None,
 ) -> bool:
     """Whether chat completion for this model is served by a Responses API.
 
@@ -574,9 +668,81 @@ def chat_completion_ends_in_responses_api(
         reasoning_summary=reasoning_summary,
         api_base=api_base,
         deployment_model_info=deployment_model_info,
-        base_model=declared_base_model if isinstance(declared_base_model, str) else None,
+        base_model=base_model or (declared_base_model if isinstance(declared_base_model, str) else None),
     )
     return model_info.get("mode") == "responses"
+
+
+_THINKING: Final[TypeAdapter[AnthropicThinkingParam]] = TypeAdapter(AnthropicThinkingParam)
+
+
+def _optional_str(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _requested_thinking(thinking: object) -> AnthropicThinkingParam | None:
+    if thinking is None:
+        return None
+    try:
+        return _THINKING.validate_python(thinking)
+    except ValidationError:
+        return None
+
+
+def _chat_tools(tools: object) -> tuple[Mapping[str, object], ...]:
+    return tuple(tool for item in as_object_list(tools) or () if (tool := str_keyed_mapping(item)) is not None)
+
+
+def chat_request_ends_in_responses_api(chat_kwargs: Mapping[str, object]) -> bool:
+    model: Final = _optional_str(chat_kwargs.get("model"))
+    custom_llm_provider: Final = _optional_str(chat_kwargs.get("custom_llm_provider"))
+    model_info: Final = str_keyed_mapping(chat_kwargs.get("model_info"))
+    api_base: Final = _optional_str(chat_kwargs.get("api_base"))
+    base_model: Final = _optional_str(chat_kwargs.get("base_model"))
+    if model is None:
+        return False
+    if chat_completion_ends_in_responses_api(model, custom_llm_provider, model_info, api_base=api_base):
+        return True
+    try:
+        bare_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
+    except litellm.BadRequestError:
+        return False
+    reasoning_effort: Final = chat_kwargs.get("reasoning_effort")
+    resolved_effort: Final = resolve_chat_reasoning(
+        _optional_str(reasoning_effort) or str_keyed_mapping(reasoning_effort),
+        _requested_thinking(chat_kwargs.get("thinking")),
+        str_keyed_mapping(chat_kwargs.get("output_config")),
+        model=bare_model,
+        custom_llm_provider=provider,
+        deployment_model_info=model_info,
+        model_group=model_group_from_metadata(chat_kwargs.get("metadata"), chat_kwargs.get("litellm_metadata")),
+        drop_params=drops_unsupported_params(chat_kwargs.get("drop_params")),
+    ).effort.value
+    return chat_completion_ends_in_responses_api(
+        model,
+        custom_llm_provider,
+        model_info,
+        tools=_chat_tools(chat_kwargs.get("tools")),
+        reasoning_effort=bridge_reasoning_effort(
+            resolved_effort, chat_kwargs.get("extra_body"), custom_llm_provider=provider, api_base=api_base
+        ),
+        reasoning_summary=peek_reasoning_summary_aliases(chat_kwargs),
+        api_base=api_base,
+        base_model=base_model,
+    )
+
+
+_CHAT_INSTRUCTIONS_DROPS: Final = frozenset({"instructions", "extra_body.instructions"})
+
+
+def chat_bridge_instructions(params: Mapping[str, object]) -> str | None:
+    if drop_policy(params).additional_drop_params & _CHAT_INSTRUCTIONS_DROPS:
+        return None
+    top_level: Final = params.get("instructions")
+    instructions: Final = (
+        top_level if top_level is not None else (as_str_mapping(params.get("extra_body")) or {}).get("instructions")
+    )
+    return instructions if isinstance(instructions, str) else None
 
 
 _USER_TURN_ROLES: Final = frozenset({"user", "tool", "function"})
@@ -599,14 +765,32 @@ def _uses_gemini_converter(model: str, provider: LlmProviders, litellm_params: M
     )
 
 
-def target_rejects_model_turn_end(
+def target_uses_gemini_converter(
     model: str, custom_llm_provider: str | None, litellm_params: Mapping[str, object]
 ) -> bool:
     try:
-        bare_model, provider, _, _ = get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
+        bare_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
         return _uses_gemini_converter(bare_model, LlmProviders(provider), litellm_params)
     except (litellm.BadRequestError, ValueError):
         return False
+
+
+def target_reads_gemini_slices(
+    model: str, custom_llm_provider: str | None, litellm_params: Mapping[str, object]
+) -> bool:
+    try:
+        bare_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
+        return provider == LlmProviders.LITELLM_PROXY.value or _uses_gemini_converter(
+            bare_model, LlmProviders(provider), litellm_params
+        )
+    except (litellm.BadRequestError, ValueError):
+        return False
+
+
+def target_rejects_model_turn_end(
+    model: str, custom_llm_provider: str | None, litellm_params: Mapping[str, object]
+) -> bool:
+    return target_uses_gemini_converter(model, custom_llm_provider, litellm_params)
 
 
 def needs_empty_user_turn_back(

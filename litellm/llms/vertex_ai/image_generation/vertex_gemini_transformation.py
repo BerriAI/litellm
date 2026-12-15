@@ -1,6 +1,6 @@
 import os
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
@@ -14,6 +14,7 @@ from litellm.llms.gemini.common_utils import (
     get_gemini_image_web_search_requests,
     map_gemini_image_tools_params,
 )
+from litellm.llms.gemini.empty_image_response import empty_image_response_error
 from litellm.llms.gemini.image_usage_transformation import transform_gemini_image_usage
 from litellm.llms.vertex_ai.common_utils import get_vertex_base_url, pop_vertex_request_labels
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexLLM
@@ -22,7 +23,7 @@ from litellm.llms.vertex_ai.gemini_image_params import (
     raise_unsupported_image_param,
     vertex_gemini_image_config,
 )
-from litellm.llms.vertex_ai.request_labels import caller_labels_header_names, vertex_request_label_fields
+from litellm.llms.vertex_ai.request_labels import caller_labels_header_names
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.images.main import IMAGE_CONFIG_FIELDS, UnsupportedImageParam
 from litellm.types.llms.openai import AllMessageValues
@@ -80,6 +81,9 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
 
     def get_request_count(self, model: str, optional_params: Mapping[str, object]) -> int:
         return image_request_count(optional_params.get("n"), model=model, llm_provider="vertex_ai")
+
+    def get_native_response_format(self, model: str) -> Literal["b64_json"]:
+        return "b64_json"
 
     def map_openai_params(
         self,
@@ -161,14 +165,14 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
         messages: list[AllMessageValues],
         optional_params: Mapping[str, object],
         litellm_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         headers = headers or {}
 
         # If a custom api_base is provided, skip credential validation
@@ -225,9 +229,7 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
         optional_fields: Final = {
             "tools": params.get("tools"),
             "toolConfig": params.get("toolConfig"),
-            "labels": pop_vertex_request_labels(optional_params, litellm_params)
-            if vertex_request_label_fields()
-            else None,
+            "labels": pop_vertex_request_labels(optional_params, litellm_params),
         }
         return {**request_body, **{key: value for key, value in optional_fields.items() if value}}
 
@@ -303,5 +305,8 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
         web_search_requests: Final = get_gemini_image_web_search_requests(response_object)
         if web_search_requests and model_response.usage is not None:
             setattr(model_response.usage, "web_search_requests", web_search_requests)
+
+        if not model_response.data:
+            raise empty_image_response_error(response_object, model, "vertex_ai", raw_response, model_response)
 
         return model_response

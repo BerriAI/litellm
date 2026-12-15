@@ -7,16 +7,50 @@ from datetime import datetime
 from typing import Final
 
 import httpx
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
+from litellm.litellm_core_utils.core_helpers import require_get
 from litellm.llms.custom_httpx.http_handler import (
     HTTPHandler,
     get_async_httpx_client,
     httpxSpecialProvider,
 )
+from litellm.types.logged_response import (
+    LoggedChatResponse,
+    LoggedEmbeddingResponse,
+    LoggedImageResponse,
+    LoggedItemsResponse,
+    LoggedOtherResponse,
+    LoggedRerankResponse,
+    LoggedTextResponse,
+    parse_logged_response,
+)
 from litellm.types.utils import StandardLoggingPayload
+
+
+class _LiteralAILoggingKwargs(TypedDict, total=False, extra_items=object):
+    standard_logging_object: ReadOnly[StandardLoggingPayload | None]
+
+
+def _first_message(response: object) -> object:
+    """The first choice's message of a logged chat response, else None."""
+    match parse_logged_response(response):
+        case LoggedChatResponse(choices=(first_choice, *_)):
+            return first_choice.message if first_choice.message is not None else first_choice.extra["message"]
+        case (
+            LoggedChatResponse()
+            | LoggedEmbeddingResponse()
+            | LoggedImageResponse()
+            | LoggedRerankResponse()
+            | LoggedTextResponse()
+            | LoggedItemsResponse()
+            | LoggedOtherResponse()
+            | None
+        ):
+            return None
 
 
 class LiteralAILogger(CustomBatchLogger):
@@ -45,7 +79,9 @@ class LiteralAILogger(CustomBatchLogger):
             batch_size=int(batch_size) if batch_size else None,
         )
 
-    def log_success_event(self, kwargs: object, response_obj: object, start_time: datetime, end_time: datetime):
+    def log_success_event(
+        self, kwargs: _LiteralAILoggingKwargs, response_obj: object, start_time: datetime, end_time: datetime
+    ):
         try:
             verbose_logger.debug(
                 "Literal AI Layer Logging - kwargs: %s, response_obj: %s",
@@ -64,7 +100,9 @@ class LiteralAILogger(CustomBatchLogger):
         except Exception:
             verbose_logger.exception("Literal AI Layer Error - error logging success event.")
 
-    def log_failure_event(self, kwargs: object, response_obj: object, start_time: datetime, end_time: datetime):
+    def log_failure_event(
+        self, kwargs: _LiteralAILoggingKwargs, response_obj: object, start_time: datetime, end_time: datetime
+    ):
         verbose_logger.info("Literal AI Failure Event Logging!")
         try:
             data: Final = self._prepare_log_data(kwargs, response_obj, start_time, end_time)
@@ -104,7 +142,7 @@ class LiteralAILogger(CustomBatchLogger):
             verbose_logger.exception("Literal AI Layer Error")
 
     async def async_log_success_event(
-        self, kwargs: object, response_obj: object, start_time: datetime, end_time: datetime
+        self, kwargs: _LiteralAILoggingKwargs, response_obj: object, start_time: datetime, end_time: datetime
     ):
         try:
             verbose_logger.debug(
@@ -125,7 +163,7 @@ class LiteralAILogger(CustomBatchLogger):
             verbose_logger.exception("Literal AI Layer Error - error logging async success event.")
 
     async def async_log_failure_event(
-        self, kwargs: object, response_obj: object, start_time: datetime, end_time: datetime
+        self, kwargs: _LiteralAILoggingKwargs, response_obj: object, start_time: datetime, end_time: datetime
     ):
         verbose_logger.info("Literal AI Failure Event Logging!")
         try:
@@ -168,35 +206,33 @@ class LiteralAILogger(CustomBatchLogger):
             verbose_logger.exception("Literal AI Layer Error")
 
     def _prepare_log_data(
-        self, kwargs, response_obj: object, start_time: datetime, end_time: datetime
+        self, kwargs: _LiteralAILoggingKwargs, response_obj: object, start_time: datetime, end_time: datetime
     ) -> Mapping[str, object]:
         logging_payload: Final[StandardLoggingPayload | None] = kwargs.get("standard_logging_object", None)
 
         if logging_payload is None:
             raise ValueError("standard_logging_object not found in kwargs")
         clean_metadata: Final = logging_payload["metadata"]
-        metadata: Final = kwargs.get("litellm_params", {}).get("metadata", {})
+        raw_metadata: Final = require_get(kwargs.get("litellm_params", {})).get("metadata", {})
 
         settings: Final = logging_payload["model_parameters"]
         messages: Final = logging_payload["messages"]
         response: Final = logging_payload["response"]
-        choices: list = []
-        if isinstance(response, dict) and "choices" in response:
-            choices = response["choices"]
-        message_completion: Final = choices[0]["message"] if choices else None
+        message_completion: Final = _first_message(response)
         prompt_id = None
         variables = None
 
         if messages and isinstance(messages, list) and isinstance(messages[0], dict):
             for message in messages:
                 literal_prompt: Mapping[str, object] | None = getattr(message, "__literal_prompt__", None)
-                if literal_prompt:
+                if literal_prompt and isinstance(message, dict):
                     prompt_id = literal_prompt.get("prompt_id")
                     variables = literal_prompt.get("variables")
                     message["uuid"] = literal_prompt.get("uuid")
                     message["templated"] = True
 
         tools: Final = settings.pop("tools", None)
+        metadata: Final = require_get(raw_metadata)
 
         step: Final[dict[str, object]] = {
             "id": metadata.get("step_id", str(uuid.uuid4())),

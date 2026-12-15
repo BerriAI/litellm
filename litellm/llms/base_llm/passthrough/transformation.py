@@ -152,6 +152,11 @@ class BasePassthroughConfig(BaseLLMModelInfo):
         """The prompt and settings of a provider-native request body, for providers whose body shape is known."""
         return None
 
+    def price_region(
+        self, model: str, endpoint: str, api_base: str | None, litellm_params: Mapping[str, object]
+    ) -> str | None:
+        return None
+
     def format_url(
         self,
         endpoint: str,
@@ -254,6 +259,7 @@ class BasePassthroughConfig(BaseLLMModelInfo):
         endpoint: str,
         *,
         response_headers: Mapping[str, str] = _NO_RESPONSE_HEADERS,
+        base_model: str | None = None,
     ) -> PassthroughStreamCollector:
         return RawBytesStreamCollector(
             provider_config=self, model=model, custom_llm_provider=custom_llm_provider, endpoint=endpoint

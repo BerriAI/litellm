@@ -93,7 +93,7 @@ pub struct Reservation<'a> {
     pub configured: Option<&'a EstimatedOutputTokens>,
 }
 
-fn saturated(count: i128) -> i64 {
+fn saturate_to_i64(count: i128) -> i64 {
     i64::try_from(count).unwrap_or(if count < 0 { i64::MIN } else { i64::MAX })
 }
 
@@ -147,7 +147,7 @@ impl From<litellm_callbacks::HostCallError> for Stop {
     }
 }
 
-fn refused(abort: Option<Abort>) -> Result<(), Stop> {
+fn stop_on_abort(abort: Option<Abort>) -> Result<(), Stop> {
     abort.map_or(Ok(()), |abort| Err(Stop::Refused(Box::new(abort))))
 }
 
@@ -192,37 +192,55 @@ impl Reservation<'_> {
     /// saturated counts and the exact values the PTU settlement compares in floating point.
     async fn estimate(
         &self,
-        answer: Option<Out<(i128, i128)>>,
+        response: Option<Out<(i128, i128)>>,
         call: MediaEstimate,
-    ) -> Result<(i64, i64, (f64, f64), bool), Stop> {
-        match answer {
-            Some(Ok((input, output))) => Ok((
-                saturated(input),
-                saturated(output),
-                (input as f64, output as f64),
-                false,
-            )),
+    ) -> Result<TokenEstimate, Stop> {
+        match response {
+            Some(Ok((input, output))) => Ok(TokenEstimate {
+                input: saturate_to_i64(input),
+                output: saturate_to_i64(output),
+                exact: (input as f64, output as f64),
+                counts_unpriced_media: false,
+            }),
             _ => {
                 let (
                     WideTokens(input, wide_input),
                     WideTokens(output, wide_output),
                     unpriced_media,
                 ) = self.host.call(call).await?;
-                Ok((input, output, (wide_input, wide_output), unpriced_media))
+                Ok(TokenEstimate {
+                    input,
+                    output,
+                    exact: (wide_input, wide_output),
+                    counts_unpriced_media: unpriced_media,
+                })
             }
         }
     }
+}
+
+/// A request's token estimate as saturated counts, the exact values the PTU settlement compares
+/// in floating point, and whether it counted media it has no price for.
+struct TokenEstimate {
+    input: i64,
+    output: i64,
+    exact: (f64, f64),
+    counts_unpriced_media: bool,
 }
 
 impl ParallelRequestLimiter {
     pub(crate) async fn pre_call_hosted(
         &self,
         state: &LimiterState,
+        held: &LimiterState,
         facts: PreCallFacts,
         ctx: Ctx<'_>,
         reservation: Reservation<'_>,
     ) -> Result<Option<Abort>, CallbackError> {
-        match self.admit_hosted(state, facts, ctx, reservation).await {
+        match self
+            .admit_hosted(state, held, facts, ctx, reservation)
+            .await
+        {
             Ok(()) => Ok(None),
             Err(Stop::Refused(abort)) => Ok(Some(*abort)),
             Err(Stop::Raised(error)) => Err(error),
@@ -232,14 +250,40 @@ impl ParallelRequestLimiter {
     async fn admit_hosted(
         &self,
         state: &LimiterState,
+        held: &LimiterState,
+        facts: PreCallFacts,
+        ctx: Ctx<'_>,
+        reservation: Reservation<'_>,
+    ) -> Result<(), Stop> {
+        stop_on_abort(self.first_pass(state, &facts, ctx).await?)?;
+        if !state.stash().first_pass_admitted {
+            return Ok(());
+        }
+        if !facts.nested_tool_call {
+            return self.reserve_hosted(state, facts, ctx, reservation).await;
+        }
+        held.stash().owned = true;
+        let reserved = self
+            .reserve_hosted(held, facts.clone(), ctx, reservation)
+            .await;
+        self.give_back_tool_call_reservation(
+            state,
+            &facts,
+            held,
+            matches!(reserved, Err(Stop::Refused(_))),
+            ctx,
+        )
+        .await;
+        reserved
+    }
+
+    async fn reserve_hosted(
+        &self,
+        state: &LimiterState,
         facts: PreCallFacts,
         ctx: Ctx<'_>,
         mut reservation: Reservation<'_>,
     ) -> Result<(), Stop> {
-        refused(self.first_pass(state, &facts, ctx).await?)?;
-        if !state.stash().first_pass_admitted {
-            return Ok(());
-        }
         let plan = self.plan(state);
         let cap = self.cap_settings();
         let configured = if plan.reserves {
@@ -256,7 +300,12 @@ impl ParallelRequestLimiter {
                 let split = reservation
                     .request(Some(min), configured, true)
                     .map(|request| estimate::input_and_output_tokens(request, &cap));
-                let (input, output, exact, counts_unpriced_media) = reservation
+                let TokenEstimate {
+                    input,
+                    output,
+                    exact,
+                    counts_unpriced_media,
+                } = reservation
                     .estimate(
                         split,
                         MediaEstimate {
@@ -266,7 +315,7 @@ impl ParallelRequestLimiter {
                         },
                     )
                     .await?;
-                let estimated_tokens = saturated(i128::from(input) + i128::from(output));
+                let estimated_tokens = saturate_to_i64(i128::from(input) + i128::from(output));
                 if let Some(declared) = configured
                     && estimated_tokens > min
                 {
@@ -298,7 +347,7 @@ impl ParallelRequestLimiter {
             None => facts,
         };
         if plan.reserves {
-            refused(self.reserve_tokens(state, &facts, ctx).await?)?;
+            stop_on_abort(self.reserve_tokens(state, &facts, ctx).await?)?;
         }
         if !plan.has_io {
             return Ok(());
@@ -306,7 +355,10 @@ impl ParallelRequestLimiter {
         let split = reservation
             .request(plan.min_otpm_limit, None, false)
             .map(|request| estimate::input_and_output_tokens(request, &cap));
-        let (_, output_tokens, _, _) = reservation
+        let TokenEstimate {
+            output: output_tokens,
+            ..
+        } = reservation
             .estimate(
                 split,
                 MediaEstimate {
@@ -330,7 +382,7 @@ impl ParallelRequestLimiter {
             ..facts
         };
         let amount = self.reservation_amount(&facts);
-        refused(self.reserve_io(state, &facts, amount, ctx).await?)
+        stop_on_abort(self.reserve_io(state, &facts, amount, ctx).await?)
     }
 }
 

@@ -222,11 +222,12 @@ class TestModelRateLimitingCheckIOTokens:
         assert "ITPM limit=5" in str(exc_info.value)
 
     @pytest.mark.asyncio
-    async def test_otpm_atomic_reservation_no_overshoot_under_concurrency(self):
-        from litellm.utils import get_utc_datetime
-
+    async def test_otpm_atomic_reservation_no_overshoot_under_concurrency(self, monkeypatch):
+        monkeypatch.setattr(
+            "litellm.router_utils.pre_call_checks.io_token_rate_limit_check.get_utc_datetime", lambda: _TURN_AT
+        )
         usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage)
+        check = ModelRateLimitingCheck(usage=usage, clock=lambda: _TURN_AT)
         otpm_limit = 10
         max_tokens = 4
         deployment = {
@@ -257,7 +258,7 @@ class TestModelRateLimitingCheckIOTokens:
         results = await asyncio.gather(*[_attempt() for _ in range(8)])
         successes = sum(1 for r in results if r)
 
-        minute = get_utc_datetime().strftime("%H-%M")
+        minute = _TURN_AT.strftime("%H-%M")
         otpm_key = _io("io-otpm-race-id", "bedrock_mantle/anthropic.claude-opus-4-7", "otpm", minute)
         current_otpm = usage.get_local(otpm_key)
 
@@ -492,10 +493,13 @@ class TestModelRateLimitingCheckIOTokens:
         [(MANTLE_OPUS, MANTLE_OPUS_MAX_OUTPUT), (UNMAPPED_MODEL, UNMAPPED_MODEL_DEFAULT_MAX_OUTPUT)],
     )
     async def test_concurrent_requests_without_max_tokens_share_otpm_without_overshoot(
-        self, model: str, otpm_limit: int
+        self, model: str, otpm_limit: int, monkeypatch: pytest.MonkeyPatch
     ):
+        monkeypatch.setattr(
+            "litellm.router_utils.pre_call_checks.io_token_rate_limit_check.get_utc_datetime", lambda: _TURN_AT
+        )
         usage: Final = _memory_usage()
-        check: Final = ModelRateLimitingCheck(usage=usage)
+        check: Final = ModelRateLimitingCheck(usage=usage, clock=lambda: _TURN_AT)
         deployment: Final = {
             "litellm_params": {"model": model, "otpm": otpm_limit},
             "model_info": {"id": "io-no-max-tokens-race-id"},
@@ -1181,13 +1185,14 @@ class TestModelRateLimitingCheckIOTokens:
         assert usage.get_local(otpm_key) == 2
 
     @pytest.mark.asyncio
-    async def test_io_and_tpm_rpm_limits_both_enforced_with_warning(self, caplog):
+    async def test_io_and_tpm_rpm_limits_both_enforced_with_warning(self, caplog, monkeypatch):
         import logging
 
-        from litellm.utils import get_utc_datetime
-
+        monkeypatch.setattr(
+            "litellm.router_utils.pre_call_checks.io_token_rate_limit_check.get_utc_datetime", lambda: _TURN_AT
+        )
         usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage)
+        check = ModelRateLimitingCheck(usage=usage, clock=lambda: _TURN_AT)
         model_id = "io-mixed-id"
         deployment_name = "bedrock_mantle/anthropic.claude-opus-4-7"
         deployment = {
@@ -1200,7 +1205,7 @@ class TestModelRateLimitingCheckIOTokens:
             "model_name": "opus",
         }
 
-        minute = get_utc_datetime().strftime("%H-%M")
+        minute = _TURN_AT.strftime("%H-%M")
         rpm = UsageCounter.for_deployment(model_id, deployment_name, "rpm", minute)
         itpm_key = _io(model_id, deployment_name, "itpm", minute)
         usage.increment_local(CounterIncrement(rpm, 5, 60))

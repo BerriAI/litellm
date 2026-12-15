@@ -2,7 +2,7 @@
 //! cost map, what the background refresh discovered, and the deployment's own `model_info`.
 //!
 //! The merge rules are the Python router core's (`get_router_model_info`,
-//! `get_deployment_model_info`); every cost-map read is a [`RegistryHost::model_info`] lookup asked while
+//! `get_deployment_model_info`); every cost-map read is a [`RegistryHost::find_model_info`] lookup asked while
 //! the query runs, so a price reload or a registration the host made since the router was built is
 //! what the next query reads. The host keeps choosing the keys a lookup tries (`get_model_info`);
 //! the core chooses which lookups a query makes.
@@ -10,11 +10,13 @@
 //! Values the host cannot spell as JSON travel as opaque tokens ([`is_opaque`]): the merge moves
 //! them between layers without reading them, and the host restores them.
 
+use litellm_llms_types::providers::bedrock::bedrock_base_model;
+use litellm_python_compat::{BigInt, number, truthy::json_truthy};
 use serde_json::{Map, Number, Value};
 
 use crate::{
     error::Error,
-    host::{LogLevel, ModelInfoLookup, RegistryHost},
+    host::{ModelInfoLookup, RegistryHost},
 };
 
 /// The key the host wraps a value it cannot spell as JSON in.
@@ -50,36 +52,24 @@ pub struct MergedModelInfo {
     pub user_keys: Vec<String>,
 }
 
-pub(crate) fn raised(exception: &'static str, detail: impl Into<String>) -> Error {
+pub(crate) fn model_info_error(exception: &'static str, detail: impl Into<String>) -> Error {
     Error::ModelInfo {
         exception,
         detail: detail.into(),
     }
 }
 
-pub(crate) fn malformed(lookup: &str) -> Error {
-    raised(
+pub(crate) fn malformed_lookup_error(lookup: &str) -> Error {
+    model_info_error(
         "ValueError",
         format!("the host answered a `{lookup}` lookup malformed"),
     )
 }
 
-/// Python truthiness of a JSON value.
-pub(crate) fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(flag) => *flag,
-        Value::Number(number) => number.as_f64().is_some_and(|n| n != 0.0),
-        Value::String(text) => !text.is_empty(),
-        Value::Array(items) => !items.is_empty(),
-        Value::Object(map) => is_opaque(value) || !map.is_empty(),
-    }
-}
-
 /// `(value or 0) > 0`, for a value that is a number (anything else reads as not positive).
 fn positive_or_zero(value: Option<&Value>) -> bool {
     value
-        .filter(|value| truthy(value))
+        .filter(|value| json_truthy(value))
         .and_then(Value::as_f64)
         .is_some_and(|n| n > 0.0)
 }
@@ -88,7 +78,7 @@ pub(crate) async fn lookup(
     host: &impl RegistryHost,
     lookup: ModelInfoLookup,
 ) -> Result<Value, Error> {
-    host.model_info(&lookup).await
+    host.find_model_info(&lookup).await
 }
 
 /// `get_model_info(model=...)`: the row, or `None` when the lookup tolerates a failure and failed.
@@ -110,7 +100,7 @@ async fn catalog_row(
         Value::Null => Ok(None),
         Value::Object(row) if tolerate && row.get("failed") == Some(&Value::Bool(true)) => Ok(None),
         Value::Object(row) => Ok(Some(row)),
-        _ => Err(malformed("model_info")),
+        _ => Err(malformed_lookup_error("model_info")),
     }
 }
 
@@ -130,42 +120,30 @@ async fn cost_entry(
     .await?
     {
         Value::Null => Ok(None),
-        Value::Object(mut answer) => Ok(Some(answer.remove("entry").unwrap_or(Value::Null))),
-        _ => Err(malformed("cost_entry")),
+        Value::Object(mut looked_up) => Ok(Some(looked_up.remove("entry").unwrap_or(Value::Null))),
+        _ => Err(malformed_lookup_error("cost_entry")),
     }
 }
 
-pub(crate) async fn discovered(
+pub(crate) async fn find_discovered_info(
     host: &impl RegistryHost,
     id: Value,
 ) -> Result<Map<String, Value>, Error> {
     match lookup(host, ModelInfoLookup::Discovered { id }).await? {
         Value::Null => Ok(Map::new()),
         Value::Object(limits) => Ok(limits),
-        _ => Err(malformed("discovered")),
+        _ => Err(malformed_lookup_error("discovered")),
     }
-}
-
-async fn log(host: &impl RegistryHost, level: LogLevel, message: String) -> Result<(), Error> {
-    lookup(host, ModelInfoLookup::Log { level, message })
-        .await
-        .map(|_| ())
 }
 
 /// `_provider_model_id`: the model id a cost-map key or base model names, bedrock base model ids
 /// normalized.
-async fn provider_model_id(
-    host: &impl RegistryHost,
-    name: &str,
-    provider: &str,
-) -> Result<String, Error> {
-    let model_id = name.rsplit('/').next().unwrap_or(name).to_owned();
-    if !provider.starts_with("bedrock") {
-        return Ok(model_id);
-    }
-    match lookup(host, ModelInfoLookup::BedrockBase { model_id }).await? {
-        Value::String(base) => Ok(base),
-        _ => Err(malformed("bedrock_base")),
+pub(crate) fn provider_model_id<'a>(name: &'a str, provider: &str) -> &'a str {
+    let model_id = name.rsplit('/').next().unwrap_or(name);
+    if provider.starts_with("bedrock") {
+        bedrock_base_model(model_id)
+    } else {
+        model_id
     }
 }
 
@@ -175,7 +153,7 @@ async fn exact_base_model_max_input_tokens(
     host: &impl RegistryHost,
     base_model: &str,
 ) -> Result<Option<Value>, Error> {
-    let answer = lookup(
+    let looked_up = lookup(
         host,
         ModelInfoLookup::ModelInfo {
             model: Value::String(base_model.to_owned()),
@@ -184,15 +162,15 @@ async fn exact_base_model_max_input_tokens(
         },
     )
     .await?;
-    let Value::Object(mut answer) = answer else {
+    let Value::Object(mut looked_up) = looked_up else {
         return Ok(None);
     };
-    if answer.get("failed") == Some(&Value::Bool(true))
-        || answer.get("generalized") == Some(&Value::Bool(true))
+    if looked_up.get("failed") == Some(&Value::Bool(true))
+        || looked_up.get("generalized") == Some(&Value::Bool(true))
     {
         return Ok(None);
     }
-    let Some(Value::Object(row)) = answer.remove("row") else {
+    let Some(Value::Object(row)) = looked_up.remove("row") else {
         return Ok(None);
     };
     Ok(row
@@ -220,14 +198,12 @@ async fn base_model_widened_window(
     };
     let route_key = match route.get("key") {
         Some(Value::String(key)) => key.clone(),
-        Some(_) => return Err(raised("AttributeError", "key")),
-        None => return Err(raised("KeyError", "key")),
+        Some(_) => return Err(model_info_error("AttributeError", "key")),
+        None => return Err(model_info_error("KeyError", "key")),
     };
-    let route_id = provider_model_id(host, &route_key, provider).await?;
-    let base_id = provider_model_id(host, base_model, provider).await?;
-    let unversioned = base_id
-        .split_once('@')
-        .map_or(base_id.as_str(), |(id, _)| id);
+    let route_id = provider_model_id(&route_key, provider);
+    let base_id = provider_model_id(base_model, provider);
+    let unversioned = base_id.split_once('@').map_or(base_id, |(id, _)| id);
     if route_id != base_id && route_id != unversioned {
         return Ok(None);
     }
@@ -237,7 +213,7 @@ async fn base_model_widened_window(
     match (base_max.as_f64(), route_max.as_f64()) {
         (Some(base), Some(route)) if base > route => Ok(Some(base_max)),
         (Some(_), Some(_)) => Ok(None),
-        _ => Err(raised(
+        _ => Err(model_info_error(
             "TypeError",
             "'<=' not supported between the base model's and the route's max_input_tokens",
         )),
@@ -276,9 +252,9 @@ pub async fn router_model_info(
             [Value::String(model), Value::String(provider), ..] => {
                 (model.clone(), provider.clone())
             }
-            _ => return Err(malformed("provider")),
+            _ => return Err(malformed_lookup_error("provider")),
         },
-        _ => return Err(malformed("provider")),
+        _ => return Err(malformed_lookup_error("provider")),
     };
 
     if provider == "azure" && base_model.is_null() {
@@ -297,23 +273,13 @@ pub async fn router_model_info(
             _ => false,
         };
         if resolves {
-            log(
-                host,
-                LogLevel::Debug,
-                format!(
-                    "Azure deployment '{resolved_model}' has no base_model set; using '{fallback_key}' from the model cost map for max tokens, cost tracking, etc."
-                ),
-            )
-            .await?;
+            tracing::debug!(
+                "Azure deployment '{resolved_model}' has no base_model set; using '{fallback_key}' from the model cost map for max tokens, cost tracking, etc."
+            );
         } else {
-            log(
-                host,
-                LogLevel::Error,
-                format!(
-                    "Could not identify azure model '{resolved_model}'. Set azure 'base_model' for accurate max tokens, cost tracking, etc.- https://docs.litellm.ai/docs/proxy/cost_tracking#spend-tracking-for-azure-openai-models"
-                ),
-            )
-            .await?;
+            tracing::error!(
+                "Could not identify azure model '{resolved_model}'. Set azure 'base_model' for accurate max tokens, cost tracking, etc.- https://docs.litellm.ai/docs/proxy/cost_tracking#spend-tracking-for-azure-openai-models"
+            );
         }
     } else if provider != "azure" {
         model = Value::String(resolved_model.clone());
@@ -340,7 +306,7 @@ pub async fn router_model_info(
         model = Value::String(resolved_model);
     }
     let Value::String(model) = model else {
-        return Err(raised(
+        return Err(model_info_error(
             "AttributeError",
             format!(
                 "'{}' object has no attribute 'startswith'",
@@ -361,14 +327,14 @@ pub async fn router_model_info(
     let user_model_info = match lookup(host, ModelInfoLookup::UserModelInfo).await? {
         Value::Object(info) => info,
         Value::Null => Map::new(),
-        _ => return Err(malformed("user_model_info")),
+        _ => return Err(malformed_lookup_error("user_model_info")),
     };
     let declared = user_model_info
         .get("base_model")
         .and_then(declared_base_model)
         .or_else(|| declared_base_model(&query.extra_base_model));
     let widened = base_model_widened_window(host, &row, declared, &provider).await?;
-    let discovered = discovered(host, query.deployment_id.clone()).await?;
+    let discovered = find_discovered_info(host, query.deployment_id.clone()).await?;
 
     let mut info = row;
     if let Some(max_input_tokens) = widened {
@@ -388,67 +354,19 @@ pub async fn router_model_info(
 /// `_convert_stringified_numbers`: a string that reads as a number becomes one (a float when it
 /// has an exponent or a point, else an int); any other string stays as written.
 fn convert_stringified_number(text: &str) -> Value {
-    let trimmed = text.trim();
-    let digits = without_digit_underscores(trimmed);
-    let lower = text.to_lowercase();
-    if lower.contains('e') || text.contains('.') {
-        return digits
-            .and_then(|digits| python_float(&digits))
-            .and_then(Number::from_f64)
-            .map_or_else(|| Value::String(text.to_owned()), Value::Number);
-    }
-    digits
-        .and_then(|digits| python_int(&digits))
-        .map_or_else(|| Value::String(text.to_owned()), Value::Number)
+    let converted = if text.to_lowercase().contains('e') || text.contains('.') {
+        number::float(text).and_then(Number::from_f64)
+    } else {
+        number::int(text).and_then(|value| json_int(&value))
+    };
+    converted.map_or_else(|| Value::String(text.to_owned()), Value::Number)
 }
 
-/// The text with the underscores Python's `int()`/`float()` accept between digits removed, or
-/// `None` when an underscore sits anywhere else.
-pub(crate) fn without_digit_underscores(text: &str) -> Option<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    for (index, ch) in chars.iter().enumerate() {
-        if *ch == '_' {
-            let before = index.checked_sub(1).and_then(|i| chars.get(i));
-            let after = chars.get(index + 1);
-            if !(before.is_some_and(char::is_ascii_digit)
-                && after.is_some_and(char::is_ascii_digit))
-            {
-                return None;
-            }
-            continue;
-        }
-        out.push(*ch);
-    }
-    Some(out)
-}
-
-pub(crate) fn python_float(text: &str) -> Option<f64> {
-    let lower = text.to_ascii_lowercase();
-    let unsigned = lower.trim_start_matches(['+', '-']);
-    if matches!(unsigned, "inf" | "infinity" | "nan") {
-        // Not finite: JSON cannot carry it, so the value stays as written.
-        return None;
-    }
-    let well_formed = text
-        .chars()
-        .all(|ch| ch.is_ascii_digit() || matches!(ch, '+' | '-' | '.' | 'e' | 'E'));
-    if !well_formed {
-        return None;
-    }
-    text.parse::<f64>().ok().filter(|n| n.is_finite())
-}
-
-pub(crate) fn python_int(text: &str) -> Option<Number> {
-    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
-    if unsigned.is_empty() || !unsigned.chars().all(|ch| ch.is_ascii_digit()) {
-        return None;
-    }
-    let text = text.strip_prefix('+').unwrap_or(text);
-    text.parse::<i64>()
+fn json_int(value: &BigInt) -> Option<Number> {
+    i64::try_from(value)
         .map(Number::from)
         .ok()
-        .or_else(|| text.parse::<u64>().map(Number::from).ok())
+        .or_else(|| u64::try_from(value).map(Number::from).ok())
 }
 
 /// `update_dictionary`: `new`'s values over `existing`, skipping `None`s; a string that reads as a
@@ -510,7 +428,7 @@ pub async fn deployment_model_info(
 ) -> Result<Option<Map<String, Value>>, Error> {
     let mut custom: Option<Map<String, Value>> = None;
     if let Some(entry) = cost_entry(host, model_id, false).await? {
-        let entry = if truthy(&entry) {
+        let entry = if json_truthy(&entry) {
             match entry {
                 Value::Object(map) if !is_opaque(&Value::Object(map.clone())) => Some(map),
                 // Not a mapping: the Python router's TypeError, which it ignores.
@@ -520,7 +438,7 @@ pub async fn deployment_model_info(
             Some(Map::new())
         };
         if let Some(mut entry) = entry {
-            entry.extend(discovered(host, Value::String(model_id.to_owned())).await?);
+            entry.extend(find_discovered_info(host, Value::String(model_id.to_owned())).await?);
             custom = Some(entry);
         }
     }
@@ -591,7 +509,7 @@ mod tests {
     }
 
     impl RegistryHost for Catalog {
-        async fn model_info(&self, lookup: &ModelInfoLookup) -> Result<Value, Error> {
+        async fn find_model_info(&self, lookup: &ModelInfoLookup) -> Result<Value, Error> {
             self.lookups
                 .lock()
                 .unwrap()
@@ -602,7 +520,7 @@ mod tests {
                 } => match model.as_str().and_then(|model| self.rows.get(model)) {
                     Some(row) => row.clone(),
                     None if *tolerate => json!({"failed": true}),
-                    None => return Err(raised("ValueError", "unmapped")),
+                    None => return Err(model_info_error("ValueError", "unmapped")),
                 },
                 ModelInfoLookup::CostEntry { key, .. } => self
                     .rows

@@ -63,19 +63,19 @@ class AzureFoundryFlux2ImageEditConfig(OpenAIImageEditConfig):
 
     def validate_environment(
         self,
-        headers: dict[str, str],
+        headers: dict[str, object],
         model: str,
         api_key: str | None = None,
         litellm_params: Mapping[str, object] | None = None,
         api_base: str | None = None,
-    ) -> dict[str, str]:
+    ) -> dict[str, object]:
         """
         Validate Azure AI Foundry environment and set up authentication
         """
         headers.update(
             {
                 **get_azure_ai_auth_headers(
-                    api_key=AzureFoundryModelInfo.get_api_key(api_key),
+                    api_key=AzureFoundryModelInfo.get_api_key(api_key, litellm_params=litellm_params),
                     litellm_params=litellm_params,
                     api_key_header="Api-Key",
                 ),

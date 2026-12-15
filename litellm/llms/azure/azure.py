@@ -19,6 +19,7 @@ import litellm
 from litellm.constants import DEFAULT_MAX_RETRIES
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import decoded_json
 from litellm.litellm_core_utils.logging_utils import (
     speech_create_params,
     speech_request_body,
@@ -885,7 +886,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         api_version: str,
         api_key: str,
         data: dict[str, object],
-        headers: dict,
+        headers: Mapping[str, object],
         deployment_name: str | None = None,
     ) -> httpx.Response:
         if client is None:
@@ -904,7 +905,9 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         else:
             async_handler = client
 
-        request_json: Final = azure_deployment_image_generation_json_body(api_base, data, deployment_name)
+        request_json: Final[dict[str, object]] = azure_deployment_image_generation_json_body(
+            api_base, data, deployment_name
+        )
         return await async_handler.post(
             url=api_base,
             json=request_json,
@@ -919,7 +922,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         api_version: str,
         api_key: str,
         data: dict,
-        headers: dict,
+        headers: Mapping[str, object],
         deployment_name: str | None = None,
     ) -> httpx.Response:
         if client is None:
@@ -935,7 +938,9 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         else:
             sync_handler = client
 
-        request_json: Final = azure_deployment_image_generation_json_body(api_base, data, deployment_name)
+        request_json: Final[dict[str, object]] = azure_deployment_image_generation_json_body(
+            api_base, data, deployment_name
+        )
         return sync_handler.post(
             url=api_base,
             json=request_json,
@@ -1007,7 +1012,6 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         timeout: float | httpx.Timeout | None = None,
         model: str | None = None,
     ) -> ImageResponse:
-        response: dict | None = None
         try:
             # response = await azure_client.images.generate(**data, timeout=timeout)
             api_base: str = azure_client_params.get("api_base", "")  # "https://example-endpoint.openai.azure.com"
@@ -1055,9 +1059,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                 )
 
             else:
-                response = httpx_response.json()
-
-                stringified_response: Final = response
+                stringified_response: Final = decoded_json(httpx_response)
                 ## LOGGING
                 logging_obj.post_call(
                     input=input,
@@ -1121,7 +1123,10 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             if not isinstance(max_retries, int):
                 raise AzureOpenAIError(status_code=422, message="max retries must be an int")
 
-            auth_params: Final[dict[str, object]] = {**(litellm_params or {})}  # mutable-ok: SDK init takes a dict
+            auth_params: Final[dict[str, object]] = {  # mutable-ok: SDK init takes a dict
+                **(litellm_params or {}),
+                "max_retries": None,
+            }
             if azure_ad_token is not None:
                 auth_params["azure_ad_token"] = azure_ad_token
             if azure_ad_token_provider is not None:
@@ -1190,7 +1195,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                     encoding=litellm.encoding,
                 )
 
-            response: Final = httpx_response.json()
+            response: Final = decoded_json(httpx_response)
 
             ## LOGGING
             logging_obj.post_call(
@@ -1209,7 +1214,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             raise e
         except Exception as e:
             error_code: Final[object] = getattr(e, "status_code", None)
-            if error_code is not None:
+            if isinstance(error_code, int):
                 raise AzureOpenAIError(status_code=error_code, message=str(e), response=upstream_error_response(e))
             else:
                 raise AzureOpenAIError(status_code=500, message=str(e))
