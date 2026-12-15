@@ -29,6 +29,8 @@ TEST_RUNNER_RE = re.compile(r"\bpytest\b|\bhelm unittest\b|\bplaywright test\b|\
 IMAGE_BUILD_RE = re.compile(r"\bdocker\s+(?:buildx\s+)?build\b")
 TEST_TOKEN_RE = re.compile(r"tests/[A-Za-z0-9_./*?\[\]-]+")
 IGNORE_ARG_RE: Final = re.compile(r"--(?:ignore(?:-glob)?|deselect)[= ](\S+)")
+IGNORE_ONLY_ARG_RE: Final = re.compile(r"--ignore(?:-glob)?[= ](\S+)")
+DESELECT_ARG_RE: Final = re.compile(r"--deselect[= ](\S+)")
 DOCKERFILE_TOKEN_RE = re.compile(r"[A-Za-z0-9_./-]*Dockerfile[A-Za-z0-9_.-]*")
 COMMENT_RE = re.compile(r"^\s*#.*$", re.MULTILINE)
 GLOB_CHARS = frozenset("*?[")
@@ -417,7 +419,36 @@ def _unassigned_shard_children(
 class Shard:
     name: str
     matrix: str
-    selection: Selection
+    included: frozenset[str]
+    ignored: frozenset[str]
+    deselected: frozenset[str]
+
+    def runs(self, relative_path: str) -> bool:
+        """Whether pytest runs this file in the shard.
+
+        The runner lets the shell expand globs, so a file reached by a glob or by its own
+        name is an explicit pytest argument, which `--ignore` does not drop. Only
+        `--deselect` removes it. `--ignore` works on files found by walking a directory.
+        """
+        if any(_token_covers(token, relative_path) for token in self.deselected):
+            return False
+        return any(_token_names(token, relative_path) for token in self.included) or (
+            any(_token_covers(token, relative_path) for token in self.included)
+            and not any(_token_covers(token, relative_path) for token in self.ignored)
+        )
+
+
+def _shard(name: str, matrix: str, test_path: str) -> Shard:
+    text: Final = _uncommented(test_path)
+    return Shard(
+        name=name,
+        matrix=matrix,
+        included=_selection_for_scalar(Scalar(key="test-path", value=text)).included,
+        ignored=frozenset(argument.rstrip("/") for argument in IGNORE_ONLY_ARG_RE.findall(text)),
+        deselected=frozenset(
+            argument.rstrip("/") for argument in DESELECT_ARG_RE.findall(text) if "::" not in argument
+        ),
+    )
 
 
 def _matrix_entries(body: object) -> tuple[Mapping[str, object], ...]:
@@ -429,10 +460,10 @@ def _matrix_entries(body: object) -> tuple[Mapping[str, object], ...]:
 
 def _job_shards(workflow: str, job: str, body: object) -> tuple[Shard, ...]:
     return tuple(
-        Shard(
-            name=str(entry.get("shard", job)),
-            matrix=f"{workflow}:{job}:python-{entry.get('python-version')}",
-            selection=_selection_for_scalar(Scalar(key="test-path", value=str(entry["test-path"]))),
+        _shard(
+            str(entry.get("shard", job)),
+            f"{workflow}:{job}:python-{entry.get('python-version')}",
+            str(entry["test-path"]),
         )
         for entry in _matrix_entries(body)
         if isinstance(entry.get("test-path"), str)
@@ -454,7 +485,7 @@ def _shards(workflows: Iterable[pathlib.Path]) -> tuple[Shard, ...]:
 
 
 def _repeats_in_matrix(siblings: tuple[Shard, ...], relative_path: str) -> tuple[Finding, ...]:
-    owners: Final = tuple(shard.name for shard in siblings if shard.selection.covers(relative_path))
+    owners: Final = tuple(shard.name for shard in siblings if shard.runs(relative_path))
     return (Finding(subject=relative_path, detail=f"runs in {', '.join(owners)}"),) if len(owners) > 1 else ()
 
 

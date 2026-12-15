@@ -370,11 +370,7 @@ def test_a_character_class_glob_in_a_test_path_is_one_token_that_names_only_its_
 
 
 def _shard(name: str, test_path: str, matrix: str = "test-unit.yml:unit:python-3.12"):
-    return coverage.Shard(
-        name=name,
-        matrix=matrix,
-        selection=coverage._selection_for_scalar(coverage.Scalar(key="test-path", value=test_path)),
-    )
+    return coverage._shard(name, matrix, test_path)
 
 
 def test_a_file_named_by_one_shard_and_swept_up_by_anothers_directory_is_reported() -> None:
@@ -388,12 +384,39 @@ def test_a_file_named_by_one_shard_and_swept_up_by_anothers_directory_is_reporte
 
 
 @pytest.mark.parametrize("flag", ["--ignore", "--deselect"])
-def test_a_file_the_broader_shard_excludes_runs_in_one_shard_only(flag: str) -> None:
+def test_a_file_the_broader_directory_shard_excludes_runs_in_one_shard_only(flag: str) -> None:
     shards: Final = (
         _shard("named", "tests/unit/proxy/test_a.py"),
         _shard("directory", f"tests/unit/proxy\n{flag}=tests/unit/proxy/test_a.py"),
     )
     assert coverage._tests_run_by_several_shards(shards, ("tests/unit/proxy/test_a.py",)) == ()
+
+
+@pytest.mark.parametrize("selection", ["tests/unit/proxy/test_[a-c]*.py", "tests/unit/proxy/test_a.py"])
+def test_ignore_does_not_remove_a_file_passed_to_pytest_by_glob_or_by_name(selection: str) -> None:
+    shards: Final = (
+        _shard("named", "tests/unit/proxy/test_a.py"),
+        _shard("explicit", f"{selection}\n--ignore=tests/unit/proxy/test_a.py"),
+    )
+    findings: Final = coverage._tests_run_by_several_shards(shards, ("tests/unit/proxy/test_a.py",))
+    assert [finding.detail for finding in findings] == ["runs in named, explicit"]
+
+
+def test_deselect_removes_a_file_a_glob_passes_to_pytest() -> None:
+    shards: Final = (
+        _shard("named", "tests/unit/proxy/test_a.py"),
+        _shard("glob", "tests/unit/proxy/test_[a-c]*.py\n--deselect=tests/unit/proxy/test_a.py"),
+    )
+    assert coverage._tests_run_by_several_shards(shards, ("tests/unit/proxy/test_a.py",)) == ()
+
+
+def test_deselecting_one_test_leaves_the_rest_of_the_file_running() -> None:
+    shards: Final = (
+        _shard("named", "tests/unit/proxy/test_a.py"),
+        _shard("directory", "tests/unit/proxy\n--deselect=tests/unit/proxy/test_a.py::test_one"),
+    )
+    findings: Final = coverage._tests_run_by_several_shards(shards, ("tests/unit/proxy/test_a.py",))
+    assert [finding.detail for finding in findings] == ["runs in named, directory"]
 
 
 def test_the_same_file_on_another_python_version_is_not_a_repeat() -> None:
