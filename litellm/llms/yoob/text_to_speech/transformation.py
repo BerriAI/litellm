@@ -73,15 +73,15 @@ class YoobTextToSpeechConfig(BaseTextToSpeechConfig):
         )
 
         response_format: Final = optional_params.get("response_format")
-        if isinstance(response_format, str) and response_format not in self.RESPONSE_FORMATS:
-            if not (drop_params or drops_unsupported_params(caller_kwargs.get("drop_params"))):
-                raise litellm.UnsupportedParamsError(
-                    status_code=400,
-                    message=(
-                        f"Yoob TTS does not support response_format={response_format!r}. "
-                        f"Supported values: {sorted(self.RESPONSE_FORMATS)}. Set drop_params to true to drop it."
-                    ),
-                )
+        dropping: Final = drop_params or drops_unsupported_params(caller_kwargs.get("drop_params"))
+        if isinstance(response_format, str) and response_format not in self.RESPONSE_FORMATS and not dropping:
+            raise litellm.UnsupportedParamsError(
+                status_code=400,
+                message=(
+                    f"Yoob TTS does not support response_format={response_format!r}. "
+                    f"Supported values: {sorted(self.RESPONSE_FORMATS)}. Set drop_params to true to drop it."
+                ),
+            )
 
         mapped: Final[dict[str, object]] = {  # mutable-ok: returned to the caller as optional_params
             key: value

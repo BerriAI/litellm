@@ -33,20 +33,24 @@ _YOOB_FORM_FIELDS: Final = ("vocabulary", "emotion")
 
 
 class YoobAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
-    def get_supported_openai_params(self, model: str) -> list[OpenAIAudioTranscriptionOptionalParams]:
+    def get_supported_openai_params(
+        self, model: str
+    ) -> list[  # mutable-ok: overrides the BaseAudioTranscriptionConfig signature
+        OpenAIAudioTranscriptionOptionalParams
+    ]:
         return ["language", "response_format", "timestamp_granularities"]
 
     def map_openai_params(
         self,
         non_default_params: Mapping[str, object],
-        optional_params: dict[str, object],
+        optional_params: dict[str, object],  # mutable-ok: overrides the BaseAudioTranscriptionConfig signature
         model: str,
         drop_params: bool,
-    ) -> dict[str, object]:
+    ) -> dict[str, object]:  # mutable-ok: overrides the BaseAudioTranscriptionConfig signature
         supported_params: Final = self.get_supported_openai_params(model)
-        for k, v in non_default_params.items():
-            if k in supported_params or k in _YOOB_FORM_FIELDS:
-                optional_params[k] = v
+        optional_params.update(
+            {k: v for k, v in non_default_params.items() if k in supported_params or k in _YOOB_FORM_FIELDS}
+        )
         return optional_params
 
     def get_complete_url(
@@ -61,7 +65,10 @@ class YoobAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         return join_api_base(resolve_yoob_api_base(api_base), "audio/transcriptions")
 
     def get_error_class(
-        self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers
+        self,
+        error_message: str,
+        status_code: int,
+        headers: dict[str, object] | httpx.Headers,  # mutable-ok: overrides the BaseAudioTranscriptionConfig signature
     ) -> BaseLLMException:
         return YoobException(message=error_message, status_code=status_code, headers=headers)
 
@@ -69,12 +76,12 @@ class YoobAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         self,
         headers: Mapping[str, str],
         model: str,
-        messages: list[AllMessageValues],
+        messages: list[AllMessageValues],  # mutable-ok: overrides the BaseAudioTranscriptionConfig signature
         optional_params: Mapping[str, object],
         litellm_params: Mapping[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict[str, str]:
+    ) -> dict[str, str]:  # mutable-ok: overrides the BaseAudioTranscriptionConfig signature
         key: Final = resolve_yoob_api_key(api_key)
         if not key:
             raise YoobException(
@@ -93,7 +100,7 @@ class YoobAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
     ) -> AudioTranscriptionRequestData:
         processed_audio: Final = process_audio_file(audio_file)
 
-        form_fields: Final[dict[str, object]] = {"model": model}
+        form_fields: Final[dict[str, object]] = {"model": model}  # mutable-ok: httpx form data
         for key in (*self.get_supported_openai_params(model), *_YOOB_FORM_FIELDS):
             value = optional_params.get(key)
             if isinstance(value, bool):
@@ -120,7 +127,7 @@ class YoobAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
 
         try:
             response_json: Final = _DECODED_JSON.validate_python(raw_response.json())
-        except Exception:
+        except ValueError:  # json.JSONDecodeError and pydantic.ValidationError are both ValueErrors
             raise YoobException(
                 message="Received non-JSON response from Yoob audio transcription",
                 status_code=raw_response.status_code,
