@@ -271,7 +271,7 @@ async def test_insert_data_user_organization_fk_raises_400(
 
 
 @pytest.mark.asyncio
-async def test_a_user_insert_refused_with_a_400_runs_once_and_alerts_once(
+async def test_a_user_insert_refused_with_a_400_stops_after_two_attempts(
     prisma_client: PrismaClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     upsert: Final = AsyncMock(
@@ -286,12 +286,12 @@ async def test_a_user_insert_refused_with_a_400_runs_once_and_alerts_once(
         await prisma_client.insert_data(data={"user_id": "u1", "organization_id": "org-missing"}, table_name="user")
 
     assert refused.value.status_code == 400
-    assert upsert.await_count == 1
-    assert prisma_client.proxy_logging_obj.failure_handler.call_count == 1
+    assert upsert.await_count == 2
+    assert prisma_client.proxy_logging_obj.failure_handler.call_count == 2
 
 
 @pytest.mark.asyncio
-async def test_a_user_insert_refused_with_a_403_runs_once_and_alerts_once(
+async def test_a_user_insert_refused_with_a_403_stops_after_two_attempts(
     prisma_client: PrismaClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     users: Final = _SSOAdmissionUsers(5)
@@ -303,8 +303,28 @@ async def test_a_user_insert_refused_with_a_403_runs_once_and_alerts_once(
         await prisma_client.insert_data(data={"user_id": "new-user"}, table_name="user")
 
     assert refused.value.status_code == 403
-    assert prisma_client.db.tx.call_count == 1
-    assert prisma_client.proxy_logging_obj.failure_handler.call_count == 1
+    assert prisma_client.db.tx.call_count == 2
+    assert prisma_client.proxy_logging_obj.failure_handler.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transient_first", [False, True])
+async def test_insert_succeeds_when_the_organization_appears_after_a_refusal(
+    prisma_client: PrismaClient, monkeypatch: pytest.MonkeyPatch, transient_first: bool
+) -> None:
+    missing: Final = RuntimeError(
+        "Foreign key constraint failed on the field: `LiteLLM_UserTable_organization_id_fkey (index)`"
+    )
+    row: Final = LiteLLM_UserTable(user_id="u1")
+    failures: Final = [httpx.ConnectError("unavailable"), missing] if transient_first else [missing]
+    upsert: Final = AsyncMock(side_effect=[*failures, row])
+    monkeypatch.setattr(prisma_client.db.litellm_usertable, "upsert", upsert)
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+
+    result: Final = await prisma_client.insert_data(data={"user_id": "u1", "organization_id": "org"}, table_name="user")
+
+    assert result is row
+    assert upsert.await_count == len(failures) + 1
 
 
 @pytest.mark.asyncio
