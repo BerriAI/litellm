@@ -48,7 +48,6 @@ from litellm.types.utils import (
     ChatCompletionAudioResponse,
     ChatCompletionCustomToolCallPayload,
     ChatCompletionDeltaCustomToolCall,
-    ChatCompletionDeltaCustomToolCallPayload,
     ChatCompletionDeltaToolCall,
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
@@ -318,10 +317,28 @@ _ToolCallKey: TypeAlias = tuple[int, int]
 @dataclass(frozen=True, slots=True)
 class _ToolCallAccumulator:
     id: str | None = None
-    name: str | None = None
     type: str | None = None
-    custom_name: str | None = None
     provider_specific_fields: Mapping[str, object] | None = None
+
+
+_NamePieces: TypeAlias = dict[tuple[_ToolCallKey, Literal["name", "custom_name"]], list[str]]
+
+
+def _iter_name_pieces(tool_call: object) -> Iterator[tuple[Literal["name", "custom_name"], str]]:
+    kinds: Final[tuple[tuple[str, Literal["name", "custom_name"]], ...]] = (
+        ("function", "name"),
+        ("custom", "custom_name"),
+    )
+    for field, name_kind in kinds:
+        payload = _field_of(tool_call, field)
+        name = _field_of(payload, "name")
+        if isinstance(name, str) and name:
+            yield name_kind, name
+
+
+def _join_name_pieces(pieces: Sequence[str]) -> str:
+    """Join a name split across deltas, keeping a single copy when a relay repeats the whole name on every delta."""
+    return pieces[0] if len(set(pieces)) == 1 else "".join(pieces)
 
 
 class _ToolCallChunk(TypedDict):
@@ -750,6 +767,7 @@ class ChunkProcessor:
     ) -> list[ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall]:
         tool_calls_list: list[ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall] = []
         tool_call_map: Final[dict[_ToolCallKey, _ToolCallAccumulator]] = {}
+        name_pieces: Final[_NamePieces] = {}
 
         for chunk in tool_call_chunks:
             choices = chunk["choices"]
@@ -785,41 +803,25 @@ class ChunkProcessor:
                     if index not in tool_call_map:
                         tool_call_map[index] = _ToolCallAccumulator()
 
-                    # Extract id, type, and function data (handle both dict and object)
+                    delta_id = _field_of(tool_call, "id")
+                    delta_names = tuple(_iter_name_pieces(tool_call))
+                    if delta_names and delta_id and tool_call_map[index].id not in (None, delta_id):
+                        name_pieces.pop((index, "name"), None)
+                        name_pieces.pop((index, "custom_name"), None)
+                        tool_call_map[index] = replace(tool_call_map[index], type=None)
+                    for name_kind, piece in delta_names:
+                        name_pieces.setdefault((index, name_kind), []).append(piece)
+
                     if isinstance(tool_call, dict):
                         if fragment_id := tool_call.get("id"):
                             tool_call_map[index] = replace(tool_call_map[index], id=fragment_id)
                         if fragment_type := tool_call.get("type"):
                             tool_call_map[index] = replace(tool_call_map[index], type=fragment_type)
-
-                        function = tool_call.get("function", {})
-                        if isinstance(function, dict):
-                            if fragment_name := function.get("name"):
-                                tool_call_map[index] = replace(tool_call_map[index], name=fragment_name)
-                        else:
-                            # function is an object
-                            if function_name := getattr(function, "name", None):
-                                tool_call_map[index] = replace(tool_call_map[index], name=function_name)
-
-                        custom = tool_call.get("custom")
-                        if isinstance(custom, dict):
-                            if custom_name := custom.get("name"):
-                                tool_call_map[index] = replace(tool_call_map[index], custom_name=custom_name)
                     else:
-                        # tool_call is an object
                         if hasattr(tool_call, "id") and tool_call.id:
                             tool_call_map[index] = replace(tool_call_map[index], id=tool_call.id)
                         if hasattr(tool_call, "type") and tool_call.type:
                             tool_call_map[index] = replace(tool_call_map[index], type=tool_call.type)
-                        if object_function_name := getattr(getattr(tool_call, "function", None), "name", None):
-                            tool_call_map[index] = replace(tool_call_map[index], name=object_function_name)
-
-                        object_custom: ChatCompletionDeltaCustomToolCallPayload | None = getattr(
-                            tool_call, "custom", None
-                        )
-                        if object_custom is not None:
-                            if getattr(object_custom, "name", None):
-                                tool_call_map[index] = replace(tool_call_map[index], custom_name=object_custom.name)
 
                     # Preserve provider_specific_fields from streaming chunks
                     provider_fields: object = None
@@ -858,23 +860,23 @@ class ChunkProcessor:
         # Convert the map to a list of tool calls
         for index in sorted(tool_call_map.keys()):
             tool_call_data = tool_call_map[index]
-            if tool_call_data.id and tool_call_data.custom_name:
+            if tool_call_data.id and (custom_name_pieces := name_pieces.get((index, "custom_name"))):
                 tool_calls_list.append(
                     ChatCompletionMessageCustomToolCall(
                         id=tool_call_data.id,
                         custom=ChatCompletionCustomToolCallPayload(
-                            name=tool_call_data.custom_name,
+                            name=_join_name_pieces(custom_name_pieces),
                             input=joined_fragments.get((index, "custom_input"), ""),
                         ),
                     )
                 )
-            elif tool_call_data.id and tool_call_data.name:
+            elif tool_call_data.id and (function_name_pieces := name_pieces.get((index, "name"))):
                 combined_arguments = joined_fragments.get((index, "arguments"), "") or "{}"
 
                 # Build function - provider_specific_fields should be on tool_call level, not function level
                 function = Function(
                     arguments=combined_arguments,
-                    name=tool_call_data.name,
+                    name=_join_name_pieces(function_name_pieces),
                 )
 
                 # Prepare params for ChatCompletionMessageToolCall
@@ -1767,6 +1769,11 @@ def _chunk_refusal(chunk: object) -> str:
     return refusal if isinstance(refusal, str) else ""
 
 
+def _message_refusal(choice: object) -> str:
+    refusal: Final = _field_of(_field_of(choice, "message"), "refusal")
+    return refusal if isinstance(refusal, str) else ""
+
+
 _NON_TEXT_DELTA_FIELDS: Final = (
     "tool_calls",
     "function_call",
@@ -2117,7 +2124,7 @@ def _assembled_stream_response(
             for field, value in _assembled_message_fields(processor, choice_chunks):
                 choice.message[field] = value
 
-        completion_output = get_content_from_model_response(response)
+        completion_output = get_content_from_model_response(response) + "".join(map(_message_refusal, response.choices))
 
         reasoning_tokens: Final = processor.count_reasoning_tokens(response)
 

@@ -1,6 +1,7 @@
+import asyncio
 import base64
 import json
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import Final
 from uuid import uuid4
 
@@ -283,6 +284,84 @@ async def test_gemini_pass_through_endpoint_forwards_key_and_body(
     assert json.loads(outbound.content) == json.loads(body)
 
 
+_GOOGLE_QUOTA_ERROR: Final = {"error": {"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}}
+
+
+async def _reset_connection_after_keepalive(request: httpx.Request) -> httpx.Response:
+    await asyncio.sleep(0.25)
+    raise httpx.ReadError("upstream reset the connection", request=request)
+
+
+async def _quota_error_array_after_keepalive(request: httpx.Request) -> httpx.Response:
+    await asyncio.sleep(0.25)
+    return httpx.Response(429, content=json.dumps([_GOOGLE_QUOTA_ERROR], indent=2).encode(), request=request)
+
+
+async def _error_without_a_numeric_code_after_keepalive(request: httpx.Request) -> httpx.Response:
+    await asyncio.sleep(0.25)
+    return httpx.Response(503, json={"error": {"message": "Overloaded", "status": "OVERLOADED"}}, request=request)
+
+
+async def _error_with_a_grpc_code_after_keepalive(request: httpx.Request) -> httpx.Response:
+    await asyncio.sleep(0.25)
+    return httpx.Response(429, json={"error": {"code": 8, "message": "Quota exceeded"}}, request=request)
+
+
+async def _failure_naming_the_upstream_url_after_keepalive(request: httpx.Request) -> httpx.Response:
+    await asyncio.sleep(0.25)
+    raise httpx.RemoteProtocolError(f"Invalid header token, url='{request.url}'", request=request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "upstream_failure, expected_error",
+    [
+        (_reset_connection_after_keepalive, {"code": 500, "status": "INTERNAL"}),
+        (_quota_error_array_after_keepalive, _GOOGLE_QUOTA_ERROR["error"]),
+        (
+            _error_without_a_numeric_code_after_keepalive,
+            {"code": 503, "status": "OVERLOADED", "message": "Overloaded"},
+        ),
+        (
+            _error_with_a_grpc_code_after_keepalive,
+            {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded"},
+        ),
+        (_failure_naming_the_upstream_url_after_keepalive, {"code": 500, "status": "INTERNAL"}),
+    ],
+)
+async def test_gemini_stream_ends_an_upstream_failure_after_keepalive_pings_with_one_bare_google_error_chunk(
+    upstream_failure: Callable[[httpx.Request], Awaitable[httpx.Response]],
+    expected_error: Mapping[str, object],
+    respx_mock: respx.MockRouter,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression for #58160: Google's `:streamGenerateContent?alt=sse` has no `data: [DONE]` frame and its SDK
+    only raises on an `error` object with a numeric `code`, so OpenAI frames or a raw JSON body made
+    `@google/genai` fail with a JSON parse error."""
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", 0.05)
+    endpoint: Final = "v1beta/models/gemini-2.5-pro:streamGenerateContent"
+    respx_mock.post(url__startswith=f"https://generativelanguage.googleapis.com/{endpoint}").mock(
+        side_effect=upstream_failure
+    )
+
+    response: Final = await _call_gemini_pass_through(
+        "POST", endpoint, body=b'{"contents": []}', query_string=b"alt=sse"
+    )
+    collected: Final = [chunk async for chunk in response.body_iterator]
+
+    after_pings: Final = [chunk for chunk in collected if chunk != b": ping\n\n"]
+    assert collected[0] == b": ping\n\n", collected
+    assert len(after_pings) == 1, after_pings
+    bare_chunk: Final = after_pings[0].decode()
+    assert bare_chunk.endswith("\n\n") and bare_chunk.count("\n") == 2, bare_chunk
+    error: Final = json.loads(bare_chunk)["error"]
+    assert {key: error[key] for key in expected_error} == expected_error, bare_chunk
+    assert isinstance(error["message"], str) and error["message"], bare_chunk
+    assert "gemini-test-key" not in bare_chunk, bare_chunk
+
+
 class _DenyingFileAccessGuard:
     def __init__(self) -> None:
         self.checked: tuple[str, ...] = ()
@@ -295,7 +374,11 @@ class _DenyingFileAccessGuard:
 
 
 async def _call_gemini_pass_through(
-    method: str, endpoint: str, override_header: str | None = None, body: bytes | None = None
+    method: str,
+    endpoint: str,
+    override_header: str | None = None,
+    body: bytes | None = None,
+    query_string: bytes = b"key=sk-9876",
 ) -> object:
     from fastapi import Request, Response
 
@@ -309,7 +392,7 @@ async def _call_gemini_pass_through(
         "path": f"/gemini/{endpoint}",
         "raw_path": f"/gemini/{endpoint}".encode(),
         "root_path": "",
-        "query_string": b"key=sk-9876",
+        "query_string": query_string,
         "headers": [
             (b"content-type", b"application/json"),
             *([(override_header.encode(), b"DELETE")] if override_header else []),
@@ -1044,6 +1127,29 @@ def test_vertex_gemini_pass_through_forwards_the_body_untouched_with_the_setting
 
     assert response.status_code == 200
     assert list(json.loads(upstream.calls.last.request.content).items()) == list(body.items())
+
+
+@pytest.mark.usefixtures("search_team_caller")
+def test_vertex_gemini_stream_ends_an_upstream_error_after_keepalive_pings_with_one_bare_google_error_chunk(
+    vertex_proxy: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", 0.05)
+    respx_mock.post(url__startswith=f"https://aiplatform.googleapis.com/{_VERTEX_GEMINI_MODEL_PATH}:").mock(
+        side_effect=_quota_error_array_after_keepalive
+    )
+
+    response: Final = vertex_proxy.post(
+        f"/vertex_ai/{_VERTEX_GEMINI_MODEL_PATH}:streamGenerateContent",
+        json={"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+        headers={"x-litellm-api-key": "sk-caller"},
+    )
+
+    frames: Final = response.text.split("\n\n")
+    assert frames[0] == ": ping", response.text
+    assert [frame for frame in frames if frame != ": ping"] == [
+        json.dumps(_GOOGLE_QUOTA_ERROR),
+        "",
+    ], frames
 
 
 @pytest.mark.usefixtures("search_team_caller")

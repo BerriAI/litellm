@@ -1281,10 +1281,35 @@ class TestACappedTurnEndsWithTheModelAnswer:
 
         bodies = anthropic_messages_upstream.bodies
         assert [body.get("tool_choice") for body in bodies] == [
-            *[{"type": "tool", "name": INTERNAL_TOOL_NAME}] * 3,
-            {"type": "auto"},
+            {"type": "tool", "name": INTERNAL_TOOL_NAME},
+            *[{"type": "auto"}] * 3,
         ]
         assert offered_tool_names(bodies[-1]) == ["get_weather"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("tool_choice", "follow_up_tool_choice"),
+        [
+            ({"type": "tool", "name": INTERNAL_TOOL_NAME}, {"type": "auto"}),
+            ({"type": "any"}, {"type": "auto"}),
+            (
+                {"type": "tool", "name": INTERNAL_TOOL_NAME, "disable_parallel_tool_use": True},
+                {"type": "auto", "disable_parallel_tool_use": True},
+            ),
+            ({"type": "tool", "name": "get_weather"}, {"type": "tool", "name": "get_weather"}),
+            ({"type": "auto"}, {"type": "auto"}),
+        ],
+        ids=["forcing the search", "forcing some tool", "forcing one search at a time", "forcing a client tool", "auto"],
+    )
+    async def test_a_forced_choice_the_search_satisfied_does_not_force_the_call_that_reads_the_results(
+        self, anthropic_messages_upstream, perplexity_search, tool_choice, follow_up_tool_choice
+    ):
+        await self._ask(tools=[get_litellm_web_search_tool(), WEATHER_TOOL], tool_choice=tool_choice)
+
+        assert [body.get("tool_choice") for body in anthropic_messages_upstream.bodies[:2]] == [
+            tool_choice,
+            follow_up_tool_choice,
+        ]
 
     @pytest.mark.asyncio
     async def test_a_choice_naming_a_client_tool_survives(self, anthropic_messages_upstream, perplexity_search):
