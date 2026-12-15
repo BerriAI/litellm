@@ -91,6 +91,23 @@ class _RequestTraceExclusionMiddleware:
                 await self.app(scope, request_receive, send)
 
 
+class _WithoutCallerBaggage:
+    """Runs ``app`` without the Baggage the caller sent, for a proxy that ignores context propagation."""
+
+    def __init__(self, app: "ASGIApp") -> None:
+        self.app = app
+
+    async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
+        from opentelemetry import baggage
+        from opentelemetry.context import attach, detach
+
+        token: Final = attach(baggage.clear())
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            detach(token)
+
+
 class _SupportsSetDefault(Protocol):
     def setdefault(self, key: str, default: object, /) -> object: ...
 
@@ -227,7 +244,11 @@ def instrument_fastapi_app(
         from starlette.middleware.errors import ServerErrorMiddleware
 
         from litellm.integrations.otel.plumbing.context import claim_server_span
-        from litellm.integrations.otel.plumbing.named_trace import ArrivalTimedTracerProvider, forget_named_trace
+        from litellm.integrations.otel.plumbing.named_trace import (
+            ArrivalTimedTracerProvider,
+            forget_named_trace,
+            ignores_context_propagation,
+        )
         from litellm.integrations.otel.trace_response import UpstreamFirstTraceResponsePropagator
 
         def server_request_hook(span: "Span | None", scope: Mapping[str, object]) -> None:
@@ -243,6 +264,9 @@ def instrument_fastapi_app(
         def server_error_stack() -> "ASGIApp":
             stack: Final = plain_stack()
             holder: Final = _holder_of_server_error_middleware(stack, ServerErrorMiddleware)
+            server_error: Final = stack if holder is None else holder.app
+            if ignores_context_propagation() and isinstance(server_error, ServerErrorMiddleware):
+                server_error.app = _WithoutCallerBaggage(server_error.app)
             if holder is None:
                 return stack
             outer_wrappers.append((stack, holder))

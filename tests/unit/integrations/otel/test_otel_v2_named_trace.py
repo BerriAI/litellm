@@ -19,7 +19,7 @@ fastapi: Final = pytest.importorskip("fastapi")
 pytest.importorskip("opentelemetry.instrumentation.fastapi")
 
 from fastapi.testclient import TestClient  # noqa: E402  # optional dependencies are skipped first
-from opentelemetry import trace  # noqa: E402
+from opentelemetry import baggage, trace  # noqa: E402
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor  # noqa: E402
 from opentelemetry.instrumentation.propagators import set_global_response_propagator  # noqa: E402
 from opentelemetry.sdk.trace import TracerProvider  # noqa: E402
@@ -41,6 +41,7 @@ from litellm.integrations.otel.model.semconv import GenAI, LiteLLM  # noqa: E402
 from litellm.integrations.otel.mount import instrument_fastapi_app  # noqa: E402
 from litellm.integrations.otel.plumbing import named_trace  # noqa: E402
 from litellm.integrations.otel.plumbing.context import (  # noqa: E402
+    inbound_user_id,
     reset_request_destinations,
     resolve_request_span_context,
     set_request_destinations,
@@ -472,6 +473,27 @@ def test_a_callers_traceparent_parents_the_request_unless_the_proxy_ignores_cont
     assert (server.parent is None) is ignored
     assert (_trace_ids(proxy.otel) != [OTHER_HEX]) is ignored
     assert _trace_ids(proxy.otel, "llm") == _trace_ids(proxy.otel)
+
+
+@pytest.mark.parametrize("setting, ignored", [("true", True), ("false", False)])
+def test_a_callers_baggage_reaches_the_request_unless_the_proxy_ignores_context_propagation(
+    monkeypatch: pytest.MonkeyPatch, setting: str, ignored: bool
+) -> None:
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
+
+    async def baggage_route(request: fastapi.Request):
+        return {"user": inbound_user_id(), "baggage": dict(baggage.get_all(resolve_request_span_context()))}
+
+    proxy: Final = _instrumented(monkeypatch, route=baggage_route)
+
+    response: Final = proxy.client.post(
+        PATHS[0], json={"model": "m"}, headers={"baggage": "litellm.team.id=team-from-caller,user.id=user-from-caller"}
+    )
+
+    (server,) = [span for span in proxy.otel.get_finished_spans() if span.kind is SpanKind.SERVER]
+    assert (LiteLLM.TEAM_ID not in (server.attributes or {})) is ignored, server.attributes
+    assert (response.json()["user"] is None) is ignored, response.json()
+    assert (response.json()["baggage"] == {}) is ignored, response.json()
 
 
 @pytest.mark.parametrize("kind, detached", [(SpanKind.SERVER, True), (SpanKind.INTERNAL, False), (SpanKind.CLIENT, False)])

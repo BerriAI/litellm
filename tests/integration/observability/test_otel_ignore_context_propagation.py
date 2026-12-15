@@ -157,6 +157,38 @@ def test_a_proxy_ignoring_propagation_starts_its_own_trace_for_a_request_with_a_
     assert sessions[0]["session_id"] == caller_trace_id, sessions
 
 
+def test_a_proxy_ignoring_propagation_stamps_none_of_the_callers_baggage_on_the_request_spans(
+    rig: Rig, audit_sinks: SpanSinks
+) -> None:
+    caller_team: Final = "team-from-caller-" + uuid.uuid4().hex
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model()
+        start, _ = recorded_spans(audit_sinks.operator)
+        response: Final = rig.proxy.request(
+            "POST",
+            "/v1/chat/completions",
+            {"model": model, "messages": [{"role": "user", "content": f"whose baggage {uuid.uuid4().hex}"}]},
+            headers={"baggage": f"litellm.team.id={caller_team}"},
+        )
+        assert response.status_code == 200, response.text
+        call_id: Final = response.headers["x-litellm-call-id"]
+        spans: Final = eventually(
+            lambda: recorded_spans(audit_sinks.operator, start)[1],
+            lambda seen: any(_is_model_call(span) for span in _request_spans(seen, call_id)),
+            seconds=60,
+            return_last_on_timeout=True,
+        )
+
+    request_spans: Final = _request_spans(spans, call_id)
+    (server,) = (span for span in request_spans if span["kind"] == SERVER)
+    stamped: Final = [
+        span["name"] for span in request_spans if span["attributes"].get("litellm.team.id") == caller_team
+    ]
+    assert any(_is_model_call(span) for span in request_spans), sorted(span["name"] for span in request_spans)
+    assert (stamped == []) is rig.ignores, stamped
+    assert (server["attributes"].get("litellm.team.id") == caller_team) is not rig.ignores, server["attributes"]
+
+
 @pytest.mark.parametrize("route", ["/relay/forward", "/relay/plain", "/anthropic/v1/messages"])
 def test_a_relay_sends_the_proxy_trace_upstream_without_the_callers_tracestate_when_ignoring_propagation(
     rig: Rig, route: str

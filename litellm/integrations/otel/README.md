@@ -184,7 +184,9 @@ matching the FastAPI server span); only a genuine error sets `ERROR`.
   in any letter case (`ignores_context_propagation` in `plumbing/named_trace.py`). That flag starts
   every HTTP server span as the root of a new trace, lets a `trace_id` in the request metadata name
   the Langfuse trace, swaps a caller `traceparent` that a pass-through relay copied upstream for
-  the proxy's own, and keeps the MCP SDK's spans off a message's `_meta` trace context. This package does **not** create
+  the proxy's own, keeps the MCP SDK's spans off a message's `_meta` trace context, and runs the
+  request without the caller's `baggage` (`_WithoutCallerBaggage` in `mount.py`), so none of it becomes
+  a span attribute or the request's `user.id`. This package does **not** create
   server spans. It renames passthrough server spans, sets `litellm.call_id` on
   them, and returns each sampled server span to the client in a `traceresponse`
   response header (`trace_response.py`). A relayed upstream `traceresponse` is
