@@ -14663,6 +14663,9 @@ async def _route_realtime_websocket_session(
             route_type="_arealtime",
         )
     except Exception as e:
+        stamp_server_span_metadata(
+            base_llm_response_processor.data  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the processor's data is the untyped request dict
+        )
         if sideband_call_id is None and live_attach is None:
             verbose_proxy_logger.exception("Realtime pre-call error")
         else:
@@ -14680,6 +14683,7 @@ async def _route_realtime_websocket_session(
         await _release_realtime_budget_reservation(user_api_key_dict)
         await _release_realtime_max_parallel_slot(user_api_key_dict)
         raise
+    stamp_server_span_metadata(data)
 
     # Phase 2: route to upstream LLM.
     try:

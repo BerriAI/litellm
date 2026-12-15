@@ -6,6 +6,7 @@ it, and with no list no span carries any of it."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 import uuid
@@ -17,6 +18,7 @@ from typing import Final, Literal
 
 import httpx
 import pytest
+import websockets
 import yaml
 from integration._support.client import Gateway, Scenario, eventually, gateway_from_environment
 from integration._support.mcp import McpCaller, ScriptedTool, echo_tool, register_mcp, scripted_peer
@@ -210,6 +212,8 @@ def _provider(request: Request) -> Reply:
     for suffix, reply in _NON_CHAT_REPLIES.items():
         if path.endswith(suffix):
             return reply()
+    if not request.body:
+        return openai_error(404)
     body: Final = _BODY.validate_json(request.body)
     stream: Final = body.get("stream") is True
     if path.endswith("/responses"):
@@ -893,6 +897,86 @@ def test_a2a_call_stamps_the_values_its_guardrails_left(rig: Rig, method: str, f
     ], [(span["name"], sorted(span["attributes"])) for span in spans]
 
 
+@dataclass(frozen=True, slots=True)
+class Socket:
+    name: str
+    path: str
+    upstream_model: str
+    first_frame: Callable[[str], str | None]
+    open_guardrails: bool
+
+    def expected(self, tag: str) -> dict[str, JsonValue]:
+        if not self.open_guardrails:
+            return {CALLER_TAG: tag}
+        decision: Final = ("block:" if tag.startswith(BLOCK) else "allow:") + tag
+        return {CALLER_TAG: tag, DECISION: decision, RULE: "pii"}
+
+
+SOCKETS: Final = (
+    Socket("realtime", "/v1/realtime", "gpt-realtime", lambda model: None, open_guardrails=True),
+    Socket(
+        "responses",
+        "/v1/responses",
+        "gpt-4o-mini",
+        lambda model: json.dumps({"type": "response.create", "model": model, "input": "hi"}),
+        open_guardrails=False,
+    ),
+)
+
+
+async def _received(connection: websockets.ClientConnection, deadline: float) -> tuple[str, ...]:
+    remaining: Final = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        return ()
+    try:
+        message: Final = await asyncio.wait_for(connection.recv(), remaining)
+    except (websockets.ConnectionClosed, TimeoutError):
+        return ()
+    return (str(message), *await _received(connection, deadline))
+
+
+async def _run_socket(url: str, headers: Mapping[str, str], frame: str | None) -> tuple[str, ...]:
+    async with websockets.connect(url, additional_headers=dict(headers), open_timeout=10) as connection:
+        if frame is not None:
+            await connection.send(frame)
+        return await _received(connection, asyncio.get_running_loop().time() + 30)
+
+
+def _open_socket(rig: Rig, socket: Socket, key: str, model: str, tag: str) -> tuple[str, tuple[str, ...]]:
+    trace_id: Final = uuid.uuid4().hex
+    base: Final = str(rig.proxy.client.base_url).rstrip("/").replace("http", "ws", 1)
+    received: Final = asyncio.run(
+        _run_socket(
+            f"{base}{socket.path}?model={model}",
+            {
+                "Authorization": f"Bearer {key}",
+                "traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01",
+                "x-litellm-spend-logs-metadata": json.dumps({"caller_tag": tag, "caller_private": "unlisted"}),
+            },
+            socket.first_frame(model),
+        )
+    )
+    return trace_id, received
+
+
+@pytest.mark.parametrize("tag_prefix", ["tag-", BLOCK], ids=["allowed", "blocked"])
+@pytest.mark.parametrize("socket", SOCKETS, ids=lambda socket: socket.name)
+def test_a_websocket_carries_the_values_it_opened_with(rig: Rig, socket: Socket, tag_prefix: str) -> None:
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model(**_openai_model(socket.upstream_model)(rig.upstream.url))
+        key: Final = scenario.key()
+        tag: Final = tag_prefix + uuid.uuid4().hex
+        since: Final = recorded_spans(rig.sink)[0]
+        trace_id, received = _open_socket(rig, socket, key, model, tag)
+        assert received, "the socket closed without telling the client why"
+        spans: Final = rig.spans(since, trace_id, with_model_call=False)
+
+    assert [_stamped(span) for span in _server_spans(spans)] == [socket.expected(tag)], [
+        (span["name"], sorted(span["attributes"])) for span in spans
+    ]
+    assert _stamped_off_the_server_span(spans) == []
+
+
 def _tool_call_post(spans: tuple[Span, ...]) -> Span | None:
     by_id: Final = {span["span_id"]: span for span in spans}
     found: Span | None = next(
@@ -975,5 +1059,20 @@ def test_without_the_setting_no_route_stamps_spend_logs_metadata(unlisted_rig: R
         sent: Final = rig.send_route(route, key, model, tag, "hi " + tag)
         assert sent.response.status_code == 200, sent.response.text
         spans: Final = rig.spans(since, sent.trace_id, with_model_call=False)
+
+    assert [(span["name"], _stamped(span)) for span in spans if _stamped(span)] == []
+
+
+@pytest.mark.parametrize("socket", SOCKETS, ids=lambda socket: socket.name)
+def test_without_the_setting_no_websocket_stamps_spend_logs_metadata(unlisted_rig: Rig, socket: Socket) -> None:
+    rig: Final = unlisted_rig
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model(**_openai_model(socket.upstream_model)(rig.upstream.url))
+        key: Final = scenario.key()
+        tag: Final = "tag-" + uuid.uuid4().hex
+        since: Final = recorded_spans(rig.sink)[0]
+        trace_id, received = _open_socket(rig, socket, key, model, tag)
+        assert received, "the socket closed without telling the client why"
+        spans: Final = rig.spans(since, trace_id, with_model_call=False)
 
     assert [(span["name"], _stamped(span)) for span in spans if _stamped(span)] == []

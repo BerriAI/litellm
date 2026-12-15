@@ -51,6 +51,7 @@ from litellm.integrations.custom_guardrail import (
     guardrail_request_data_with_streaming,
     without_server_streaming_classification,
 )
+from litellm.integrations.otel.runtime import stamp_server_span_metadata
 from litellm.litellm_core_utils.attempt_settlement import release_in_background
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
@@ -2918,6 +2919,9 @@ async def _responses_websocket_session(
             skip_guardrails=True,
         )
     except RateLimitError as e:
+        stamp_server_span_metadata(
+            base_llm_response_processor.data  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the processor's data is the untyped request dict
+        )
         await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
         verbose_proxy_logger.info("Responses WebSocket refused at open by a rate limit: %s", e)
         with contextlib.suppress(WebSocketDisconnect, RuntimeError, OSError):
@@ -2925,6 +2929,9 @@ async def _responses_websocket_session(
         await websocket.close(code=1008, reason="Rate limit exceeded")
         return
     except Exception as e:
+        stamp_server_span_metadata(
+            base_llm_response_processor.data  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the processor's data is the untyped request dict
+        )
         await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
         verbose_proxy_logger.exception("Responses WebSocket pre-call error")
         try:
@@ -2937,6 +2944,7 @@ async def _responses_websocket_session(
         await websocket.close(code=1008, reason="Pre-call error")
         return
 
+    stamp_server_span_metadata(data)
     proxy_logging_obj.leave_responses_websocket_reservation_to_close()
     refused_turns: Final = _RefusedTurns()
     unfinished_turn: Final = asyncio.Event()

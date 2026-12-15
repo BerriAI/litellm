@@ -418,8 +418,10 @@ lives in [`plumbing/`](./plumbing):
   moderations, speech, transcription, rerank and the realtime HTTP routes, after the pre-call
   guardrails of a pass-through route, after an MCP tool call, and when a request that passed auth fails.
   Every HTTP route that runs the guardrails is covered, embeddings, images, files, batches and
-  A2A included. WebSocket routes (`/v1/realtime` and the Responses API in WebSocket mode)
-  are not stamped. A post-call guardrail that does not check the stream itself runs after a
+  A2A included. A WebSocket (`/v1/realtime` and the Responses API in WebSocket mode) has one
+  server span for the whole connection, so it is stamped once, when the connection opens or is
+  refused at open, after the guardrails `/v1/realtime` runs at open. A value a guardrail writes for
+  one turn of the session is not stamped. A post-call guardrail that does not check the stream itself runs after a
   streamed chat completion is sent, and a legacy SSE MCP tool call is answered before the
   tool runs, so neither reaches the span. Values are sent whole, and
   `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` caps them. A span attribute can't be removed, so a
