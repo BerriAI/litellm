@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import httpx
 import pytest
+import time_machine
 from fastapi import FastAPI, HTTPException
 
 from litellm.redis.stores.auth_cache import AuthObject
@@ -5317,8 +5318,8 @@ def test_a_failure_row_ends_when_the_call_failed_in_the_hour_the_local_clock_rep
 def test_a_failure_row_ends_now_when_the_request_carries_a_failure_time_the_proxy_did_not_set(
     completed_cost: bool,
 ) -> None:
-    before: Final = datetime.now(timezone.utc)
-    ended: Final = failure_spend_end_time({FAILURE_ROW_END_TIME_KEY: 1700000000}, completed_cost)
-    after: Final = datetime.now(timezone.utc)
+    now: Final = datetime(2026, 7, 15, 10, 17, tzinfo=timezone.utc)
+    with time_machine.travel(now, tick=False):
+        ended: Final = failure_spend_end_time({FAILURE_ROW_END_TIME_KEY: 1700000000}, completed_cost)
 
-    assert before <= ended.astimezone(timezone.utc) <= after
+    assert ended.astimezone(timezone.utc) == now

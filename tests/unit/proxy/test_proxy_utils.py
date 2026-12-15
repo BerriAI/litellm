@@ -1,15 +1,15 @@
 import asyncio
 import functools
 import json
-import time
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Any, ClassVar, Dict, Final, List, Optional, TypeAlias, Union
 from unittest.mock import Mock
 
 import pytest
+import time_machine
 from fastapi import HTTPException, Request
 from opentelemetry.trace import Span
 from starlette.datastructures import State
@@ -4515,6 +4515,15 @@ async def _eventually(condition: Callable[[], bool]) -> None:
         await asyncio.sleep(0.05)
 
 
+@contextmanager
+def _wall_clock_frozen_at(instant: datetime) -> Iterator[time_machine.Coordinates]:
+    with (
+        patch.object(asyncio.get_running_loop(), "time", time_machine.escape_hatch.time.monotonic),
+        time_machine.travel(instant, tick=False) as clock,
+    ):
+        yield clock
+
+
 @pytest.mark.asyncio
 async def test_refused_chat_stream_bills_only_its_failure_when_the_client_disconnects_while_it_is_logged(
     monkeypatch: pytest.MonkeyPatch,
@@ -5166,6 +5175,7 @@ async def _fail_while_a_success_log_is_held(
     failure_hooks: list[object],
     success_logged: Mapping[str, object],
     client_body: Mapping[str, object] = MappingProxyType({}),
+    while_the_success_log_runs: Callable[[], None] = lambda: None,
 ) -> _SpendRowBilledRecorder:
     from litellm.caching.caching import DualCache
     from litellm.proxy.utils import ProxyLogging
@@ -5181,6 +5191,7 @@ async def _fail_while_a_success_log_is_held(
             user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/messages"),
         )
     finally:
+        while_the_success_log_runs()
         logging_obj.model_call_details.update(success_logged)
         success_log_done.set()
     await _eventually(lambda: bool(spend_row_hook.ran_after_the_success_log))
@@ -5252,21 +5263,20 @@ async def test_a_v2_spend_row_hook_deferred_behind_a_streams_success_log_sees_it
 
     reset_host_for_tests()
     v2_spend_row: Final = V2SpendRow()
-    failing_from: Final = time.time()
+    failed_at: Final = datetime(2026, 7, 15, 10, 17, tzinfo=timezone.utc)
     try:
-        _ = await _fail_while_a_success_log_is_held(
-            monkeypatch,
-            [v2_spend_row],
-            {"standard_logging_object": {"id": "msg_success", "status": "success", "model_id": "claude-deployment"}},
-        )
-        await _eventually(lambda: bool(v2_spend_row.calls))
+        with _wall_clock_frozen_at(failed_at) as clock:
+            _ = await _fail_while_a_success_log_is_held(
+                monkeypatch,
+                [v2_spend_row],
+                {"standard_logging_object": {"id": "msg_success", "status": "success", "model_id": "claude-deployment"}},
+                while_the_success_log_runs=lambda: clock.shift(timedelta(seconds=30)),
+            )
+            await _eventually(lambda: bool(v2_spend_row.calls))
     finally:
         reset_host_for_tests()
-    failed_by: Final = time.time()
 
-    [(deployment_id, ended)] = v2_spend_row.calls
-    assert deployment_id == "claude-deployment"
-    assert ended is not None and failing_from <= ended <= failed_by
+    assert v2_spend_row.calls == (("claude-deployment", failed_at.timestamp()),)
 
 
 @pytest.mark.asyncio
@@ -7068,8 +7078,9 @@ _RUST_FAILURE_ROWS: Final = TypeAdapter(tuple[_RustFailureRow, ...])
 class _FailureRowEnds(CustomLogger):
     failure_hook_waits_for_stream_success_log: ClassVar[bool] = True
 
-    def __init__(self) -> None:
+    def __init__(self, clock: time_machine.Coordinates) -> None:
         super().__init__()
+        self.clock: Final = clock
         self.python_writer: tuple[datetime, ...] = ()
         self.rust_writer: tuple[datetime, ...] = ()
         self.success_logged_at: tuple[datetime, ...] = ()
@@ -7081,6 +7092,7 @@ class _FailureRowEnds(CustomLogger):
     async def async_log_success_event(
         self, kwargs: dict, response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
+        self.clock.shift(timedelta(seconds=30))
         self.success_logged_at = (*self.success_logged_at, datetime.now(timezone.utc))
 
     async def async_post_call_failure_hook(
@@ -7111,27 +7123,27 @@ async def test_a_stream_a_callback_fails_after_ends_its_failure_row_when_it_fail
     held: _SuccessLogHold,
     failure: Callable[[], Exception],
 ) -> None:
-    rows: Final = _FailureRowEnds()
-    _ = await _payloads_of_a_stream_a_callback_crashed_after(
-        monkeypatch,
-        request_route,
-        call_type,
-        model,
-        provider,
-        served,
-        held,
-        success_logged_first=False,
-        hooks=(ProxyDBLogger(spend_writer=lambda: rows), rows),
-        loggers=(rows,),
-        failure=failure,
-    )
-    await _eventually(lambda: bool(rows.python_writer) and bool(rows.rust_writer))
+    failed_at: Final = datetime(2026, 7, 15, 10, 17, tzinfo=timezone.utc)
+    with _wall_clock_frozen_at(failed_at) as clock:
+        rows: Final = _FailureRowEnds(clock)
+        _ = await _payloads_of_a_stream_a_callback_crashed_after(
+            monkeypatch,
+            request_route,
+            call_type,
+            model,
+            provider,
+            served,
+            held,
+            success_logged_first=False,
+            hooks=(ProxyDBLogger(spend_writer=lambda: rows), rows),
+            loggers=(rows,),
+            failure=failure,
+        )
+        await _eventually(lambda: bool(rows.python_writer) and bool(rows.rust_writer))
 
-    [success_logged_at] = rows.success_logged_at
-    [python_row_end] = rows.python_writer
-    [rust_row_end] = rows.rust_writer
-    assert python_row_end < success_logged_at
-    assert rust_row_end < success_logged_at
+    assert rows.success_logged_at == (failed_at + timedelta(seconds=30),)
+    assert rows.python_writer == (failed_at,)
+    assert rows.rust_writer == (failed_at,)
 
 
 async def _served_image(call_kwargs: Mapping[str, object], logging_obj: Logging) -> None:
