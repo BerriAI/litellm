@@ -2,6 +2,7 @@ import itertools
 import reprlib
 import time
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
@@ -32,8 +33,9 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     defs_unpacked,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
-from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.cohere import CohereV2ChatResponse
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -923,3 +925,20 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
                     annotations.append(annotation)
 
         return annotations
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            model=target.model.replace("v2/", ""),
+            api_key=target.api_key
+            or litellm.cohere_key
+            or get_secret_str("COHERE_API_KEY")
+            or get_secret_str("CO_API_KEY")
+            or litellm.api_key,
+            api_base=target.api_base
+            or litellm.api_base
+            or get_secret_str("COHERE_API_BASE")
+            or "https://api.cohere.com/v2/chat",
+            headers={**(target.headers or litellm.headers or {}), **(target.extra_headers or {})},
+            optional_params=self.with_extra_body_strict_tools(target.optional_params),
+        )

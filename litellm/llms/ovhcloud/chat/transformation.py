@@ -6,14 +6,17 @@ More information on our website: https://endpoints.ai.cloud.ovh.net
 """
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Final
 
 import httpx
 
+import litellm
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.llms.ovhcloud.utils import OVHCloudException
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 
 
@@ -65,3 +68,13 @@ class OVHCloudChatConfig(OpenAIGPTConfig):
         response: Final = super().transform_request(model, messages, optional_params, litellm_params, headers)
         response.update(extra_body)
         return response
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_key=target.api_key or litellm.ovhcloud_key or get_secret_str("OVHCLOUD_API_KEY") or litellm.api_key,
+            api_base=target.api_base
+            or litellm.api_base
+            or get_secret_str("OVHCLOUD_API_BASE")
+            or "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
+        )
