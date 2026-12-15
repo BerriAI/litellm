@@ -28,7 +28,10 @@ _JWK: Final = TypeAdapter(dict[str, JsonValue])
 
 
 def _proxy_config(
-    directory: Path, public_key_ttl: int = _PUBLIC_KEY_TTL_SECONDS, shared_auth_cache: bool = False
+    directory: Path,
+    public_key_ttl: int = _PUBLIC_KEY_TTL_SECONDS,
+    shared_auth_cache: bool = False,
+    public_key_stale_ttl: int = 3600,
 ) -> Path:
     config: Final = directory / "jwt_jwks_stale_fallback_config.yaml"
     config.write_text(
@@ -40,7 +43,7 @@ def _proxy_config(
                     "master_key": "os.environ/LITELLM_MASTER_KEY",
                     "database_url": "os.environ/DATABASE_URL",
                     "enable_jwt_auth": True,
-                    "litellm_jwtauth": {"public_key_ttl": public_key_ttl},
+                    "litellm_jwtauth": {"public_key_ttl": public_key_ttl, "public_key_stale_ttl": public_key_stale_ttl},
                 },
             }
         )
@@ -378,6 +381,47 @@ def test_jwt_request_on_a_peer_during_a_shared_jwks_refresh_after_a_refusal_reco
         assert during.status_code == 200, during.text
         assert fetches_during == recovered_fetches + 1
         assert refreshed.status_code == 200, refreshed.text
+
+
+def test_jwt_request_during_a_refresh_is_denied_while_a_repeated_refusal_outlives_the_first_ones_window(
+    tmp_path: Path,
+) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    token: Final = _admin_jwt(private_key)
+    idp: Final = _HeldIdp(*(threading.Event() for _ in range(4)))
+    config: Final = _proxy_config(tmp_path, public_key_ttl=3, public_key_stale_ttl=9)
+    with (
+        gateway_from_environment() as base,
+        wire_server(_held_idp_respond(private_key, idp)) as jwks,
+        owned_proxy(base, tmp_path / "proxy", {"JWT_PUBLIC_KEY_URL": f"{jwks.url}/jwks"}, config=config) as gateway,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        warm: Final = gateway.request("GET", "/v1/models", key=token)
+        warmed_at: Final = time.time()
+
+        def status_at(seconds_after_warm: float) -> int:
+            time.sleep(max(0.0, warmed_at + seconds_after_warm - time.time()))
+            return gateway.request("GET", "/v1/models", key=token).status_code
+
+        idp.refusing.set()
+        first_refusal: Final = status_at(9)
+        idp.refusing.clear()
+        recovered: Final = status_at(13)
+        idp.refusing.set()
+        second_refusal: Final = status_at(17)
+        time.sleep(max(0.0, warmed_at + 22.5 - time.time()))
+        idp.holding.set()
+        refreshing: Final = pool.submit(gateway.request, "GET", "/v1/models", key=token)
+        try:
+            assert idp.refresh_held.wait(timeout=_REFRESH_WINDOW_TTL_SECONDS * 15), "the JWKS was never refetched"
+            during: Final = pool.submit(gateway.request, "GET", "/v1/models", key=token)
+            _ = wait([during], timeout=_DURING_REFRESH_TIMEOUT_SECONDS)
+        finally:
+            idp.holding.clear()
+            idp.released.set()
+
+        assert (warm.status_code, first_refusal, recovered, second_refusal) == (200, 401, 200, 401)
+        assert (refreshing.result().status_code, during.result().status_code) == (401, 401), during.result().text
 
 
 def _expired_reply_after_idp_fails(
