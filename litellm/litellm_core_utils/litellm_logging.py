@@ -7200,10 +7200,10 @@ class Logging(LiteLLMLoggingBaseClass):
         and usage on the chunk itself. Build the equivalent non-streaming
         response so cost calculation and spend tracking see one shape.
         """
-        if result.event_type == "interaction.completed" and result.interaction is not None:
-            return InteractionsAPIResponse.model_validate(result.interaction)
-        if result.status == "completed":
-            return InteractionsAPIResponse.model_validate(
+        completed: Final = (
+            InteractionsAPIResponse.model_validate(result.interaction)
+            if result.event_type == "interaction.completed" and result.interaction is not None
+            else InteractionsAPIResponse.model_validate(
                 result.model_dump(
                     exclude={
                         "event_type",
@@ -7215,7 +7215,12 @@ class Logging(LiteLLMLoggingBaseClass):
                     }
                 )
             )
-        return None
+            if result.status == "completed"
+            else None
+        )
+        if completed is not None:
+            completed.hidden_params = {**completed.hidden_params, **result.hidden_params}
+        return completed
 
     def record_streamed_anthropic_message_id(self, message_id: str) -> None:
         self.streamed_anthropic_message_id = message_id

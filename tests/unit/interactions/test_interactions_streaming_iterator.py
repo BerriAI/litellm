@@ -160,11 +160,13 @@ class _CostRecorder(CustomLogger):
     def __init__(self):
         super().__init__()
         self.costs: list[object] = []
+        self.logged_steps: list[object] = []
 
     async def async_log_success_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
         self.costs.append(kwargs.get("response_cost"))
+        self.logged_steps.append(getattr(response_obj, "steps", "not an interaction"))
 
 
 def _song_stream(audio_deltas: int) -> tuple[dict[str, object], ...]:
@@ -226,6 +228,7 @@ async def test_a_streamed_interaction_costs_the_rows_flat_price_for_the_song_it_
 
     assert recorder.costs == [pytest.approx(songs * litellm.model_cost[model]["output_cost_per_image"])]
     assert events[-1].interaction is not None and "steps" not in events[-1].interaction
+    assert recorder.logged_steps == [None], "the logged response is the provider's, with no steps added to it"
 
 
 _LINE_SEPARATED_TEXT: Final = "before\u2028between\u2029after"

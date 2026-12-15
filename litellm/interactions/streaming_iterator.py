@@ -67,7 +67,7 @@ class BaseInteractionsAPIStreamingIterator:
         self.finished = False
         self.interactions_api_config = interactions_api_config
         self.completed_response: InteractionsAPIStreamingResponse | None = None
-        self._audio_by_step: Mapping[int | None, Mapping[str, object]] = {}
+        self._audio_steps: frozenset[int | None] = frozenset()
         self.start_time = logging_obj.start_time
 
         # set request kwargs
@@ -140,22 +140,20 @@ class BaseInteractionsAPIStreamingIterator:
     def _remember_streamed_audio(self, event: InteractionsAPIStreamingResponse) -> None:
         delta: Final = event.delta
         if event.event_type == "step.delta" and delta is not None and delta.get("type") == "audio":
-            audio: Final = {key: value for key, value in delta.items() if key != "data"}
-            self._audio_by_step = {**self._audio_by_step, event.index: audio}
+            self._audio_steps = self._audio_steps | {event.index}
 
     def _completed_response_for_logging(self) -> InteractionsAPIStreamingResponse | None:
         """
         A stream delivers audio in ``step.delta`` and its ``interaction.completed`` carries no steps,
-        so the logged response gets the audio steps back (without the audio bytes) for cost tracking.
+        so the logged copy carries the count of steps that streamed audio for cost tracking.
         """
-        completed: Final = self.completed_response
-        if completed is None:
-            return None
-        interaction: Final = completed.interaction
-        if interaction is None or interaction.get("steps") or not self._audio_by_step:
-            return copy.deepcopy(completed)
-        steps: Final = [{"type": "model_output", "content": [audio]} for audio in self._audio_by_step.values()]
-        return completed.model_copy(update={"interaction": {**copy.deepcopy(interaction), "steps": steps}})
+        logging_response: Final = copy.deepcopy(self.completed_response)
+        if logging_response is not None and self._audio_steps:
+            logging_response.hidden_params = {
+                **logging_response.hidden_params,
+                "generated_audio_outputs": len(self._audio_steps),
+            }
+        return logging_response
 
     def _handle_logging_completed_response(self):
         """Base implementation - should be overridden by subclasses."""
