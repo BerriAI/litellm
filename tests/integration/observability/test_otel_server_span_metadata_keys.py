@@ -55,7 +55,7 @@ STREAM_END: Final = "stream-end-"
 FAIL_UPSTREAM: Final = "fail-upstream-"
 STALL: Final = "stall-"
 BAD_JSON: Final = "bad-json-"
-PLAIN_JSON: Final = "plain-json-"
+PLAIN_TEXT: Final = "plain-text-"
 BEDROCK_MODEL: Final = "anthropic.claude-3-haiku-20240307-v1:0"
 PASS_THROUGH_ROUTE: Final = "/integration-span-metadata-pass-through"
 _STALLED_STREAMS: Final[dict[str, threading.Event]] = {}
@@ -200,8 +200,8 @@ def _provider(request: Request) -> Reply:
         return openai_error(500)
     if BAD_JSON.encode() in request.body:
         return Reply(body=b"not json")
-    if PLAIN_JSON.encode() in request.body:
-        return _json_reply(_CONVERSE_REPLY)
+    if PLAIN_TEXT.encode() in request.body:
+        return Reply(body=b"plain text", content_type="text/plain")
     for marker, gate in tuple(_STALLED_STREAMS.items()):
         if marker.encode() in request.body:
             return Reply(
@@ -774,8 +774,8 @@ def test_a_post_call_removal_holds_on_every_route_with_a_post_call_step(rig: Rig
 
 @pytest.mark.parametrize(
     "route,marker",
-    [(BEDROCK_CONVERSE, BAD_JSON), (BEDROCK_CONVERSE_STREAM, PLAIN_JSON)],
-    ids=["unparsable body", "non-streaming answer to a stream request"],
+    [(BEDROCK_CONVERSE, BAD_JSON), (BEDROCK_CONVERSE_STREAM, PLAIN_TEXT)],
+    ids=["unparsable JSON body", "plain-text answer to a stream request"],
 )
 def test_a_router_model_pass_through_answered_without_the_post_call_step_stamps_the_values(
     rig: Rig, route: Route, marker: str
