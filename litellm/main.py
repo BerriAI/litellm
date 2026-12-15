@@ -9945,8 +9945,15 @@ def speech(
         caller_extra_headers: Final = _FORWARDED_HEADERS_ADAPTER.validate_python(extra_headers) or {}
         overridden_names: Final = {name.lower() for name in caller_extra_headers}
         request_headers: Final = {
-            **{k: v for k, v in (headers or litellm.headers or {}).items() if k.lower() not in overridden_names},
-            **caller_extra_headers,
+            name: str(value)
+            for name, value in oauth_credential_free_headers(
+                {
+                    **{
+                        k: v for k, v in (headers or litellm.headers or {}).items() if k.lower() not in overridden_names
+                    },
+                    **caller_extra_headers,
+                }
+            ).items()
         }
 
         response = openai_chat_completions.audio_speech(

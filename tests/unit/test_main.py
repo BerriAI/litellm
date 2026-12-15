@@ -12955,16 +12955,20 @@ async def test_speech_sends_caller_headers_to_an_openai_compatible_backend(
         "voice": "alloy",
         "api_key": "fake-key",
         "api_base": "https://tts.example.internal/v1",
-        "headers": {"X-Request-Id": "from-headers", "x-tenant": "acme"},
-        "extra_headers": {"x-request-id": "from-extra-headers", "x-trace": "abc"},
+        "headers": {"X-Request-Id": "from-headers", "x-tenant": "acme", "x-attempt": 5},
+        "extra_headers": {"x-request-id": "from-extra-headers", "x-trace": "abc", "authorization": "from-caller"},
     }
     response: Final = litellm.speech(**speech_kwargs) if sync_mode else await litellm.aspeech(**speech_kwargs)
 
     sent: Final = route.calls[0].request.headers
-    assert {name: sent.get_list(name) for name in ("x-request-id", "x-tenant", "x-trace")} == {
+    assert {
+        name: sent.get_list(name) for name in ("x-request-id", "x-tenant", "x-trace", "x-attempt", "authorization")
+    } == {
         "x-request-id": ["from-extra-headers"],
         "x-tenant": ["acme"],
         "x-trace": ["abc"],
+        "x-attempt": ["5"],
+        "authorization": [f"Bearer {speech_kwargs['api_key']}"],
     }
     assert json.loads(route.calls[0].request.content) == {"model": "my-tts", "input": SPEECH_INPUT, "voice": "alloy"}
     assert response.content == b"ID3-fake-mp3"
