@@ -5824,21 +5824,18 @@ class PrometheusLogger(CustomLogger):
             verbose_proxy_logger.debug("Operational metrics are pushed over OTLP, /metrics is not mounted")
             return
 
-        from litellm.integrations.prometheus_metrics_endpoint import make_metrics_asgi_app
+        from litellm.integrations.prometheus_metrics_endpoint import make_metrics_asgi_app, mount_metrics_app
         from litellm.proxy.proxy_server import app
 
-        # Create metrics ASGI app
         if "PROMETHEUS_MULTIPROC_DIR" in os.environ:
             from prometheus_client import CollectorRegistry, multiprocess
 
             registry: Final = CollectorRegistry()
             multiprocess.MultiProcessCollector(registry)
-            metrics_app = make_metrics_asgi_app(registry)
+            mount_metrics_app(app, make_metrics_asgi_app(registry))
         else:
-            metrics_app = make_metrics_asgi_app(REGISTRY)
+            mount_metrics_app(app, make_metrics_asgi_app(REGISTRY))
 
-        # Mount the metrics app to the app
-        app.mount("/metrics", metrics_app)
         verbose_proxy_logger.debug("Starting Prometheus Metrics on /metrics (no authentication)")
 
 
