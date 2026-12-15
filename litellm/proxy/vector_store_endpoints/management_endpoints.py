@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Final, Literal, overload
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import TypeAdapter
-from typing_extensions import ReadOnly, TypedDict
+from typing_extensions import ReadOnly, TypedDict, assert_never
 
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_ManagedVectorStoresTable as _VectorStoreRow
@@ -25,10 +25,12 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 from litellm.proxy._types import (
     LiteLLM_ManagedVectorStoresTable,
+    LitellmUserRoles,
     ResponseLiteLLM_ManagedVectorStore,
     UserAPIKeyAuth,
 )
@@ -43,6 +45,12 @@ from litellm.repositories.table_repositories import ManagedVectorStoresRepositor
 from litellm.types.vector_stores import (
     LiteLLM_ManagedVectorStore,
     LiteLLM_ManagedVectorStoreListResponse,
+    VectorStoreConnectionCheck,
+    VectorStoreConnectionDestinationPolicy,
+    VectorStoreConnectionFailure,
+    VectorStoreConnectionResult,
+    VectorStoreConnectionSkipped,
+    VectorStoreConnectionSuccess,
     VectorStoreDeleteRequest,
     VectorStoreInfoRequest,
     VectorStoreUpdateRequest,
@@ -50,6 +58,10 @@ from litellm.types.vector_stores import (
 from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
 
 router: Final = APIRouter()
+
+# TODO: only these providers are tested on save. Others, such as bedrock, save unchecked with no warning.
+# To add one, implement test_connection on its config first. https://github.com/BerriAI/litellm/issues/53344
+VECTOR_STORE_PROVIDERS_TESTED_ON_SAVE: Final = frozenset({"milvus"})
 
 
 def _vector_store_table(prisma_client: "PrismaClient") -> "TableActions[_VectorStoreRow]":
@@ -155,6 +167,121 @@ def _redact_sensitive_litellm_params(litellm_params: object, _depth: int = 0) ->
         )
         for key, value in fields.items()
     }
+
+
+def _parse_litellm_params(litellm_params: object) -> Mapping[str, object]:
+    if isinstance(litellm_params, str):
+        try:
+            parsed: Final = _DECODED_JSON.validate_python(json.loads(litellm_params))
+        except (TypeError, ValueError):
+            return {}
+        parsed_fields: Final = as_str_mapping(parsed)
+        return dict(parsed_fields) if parsed_fields is not None else {}
+    fields: Final = as_str_mapping(litellm_params)
+    return dict(fields) if fields is not None else {}
+
+
+def _resolve_vector_store_connection_params(
+    litellm_params: object,
+    litellm_credential_name: str | None,
+) -> Mapping[str, object]:
+    credential_values: Final = (
+        CredentialAccessor.get_credential_values(litellm_credential_name) if litellm_credential_name else {}
+    )
+    return {
+        **_parse_litellm_params(litellm_params),
+        **(dict(credential_values) if credential_values else {}),
+    }
+
+
+def _connection_destination_policy(user_api_key_dict: UserAPIKeyAuth) -> VectorStoreConnectionDestinationPolicy:
+    trusts_any_destination: Final = user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN or not getattr(
+        litellm, "user_url_validation", True
+    )
+    return "any" if trusts_any_destination else "public_or_allowlisted"
+
+
+async def _test_vector_store_connection(
+    vector_store_id: str,
+    custom_llm_provider: str,
+    litellm_params: object,
+    litellm_credential_name: str | None,
+    destination_policy: VectorStoreConnectionDestinationPolicy,
+) -> VectorStoreConnectionResult:
+    if litellm_credential_name and CredentialAccessor.find_credential(litellm_credential_name) is None:
+        return VectorStoreConnectionFailure(message=f"Credential {litellm_credential_name!r} was not found.")
+
+    from litellm.llms.milvus.vector_stores.transformation import MilvusVectorStoreConfig
+
+    return await MilvusVectorStoreConfig().test_connection(
+        vector_store_id=vector_store_id,
+        litellm_params=_resolve_vector_store_connection_params(
+            litellm_params=litellm_params,
+            litellm_credential_name=litellm_credential_name,
+        ),
+        destination_policy=destination_policy,
+    )
+
+
+def _raise_if_credential_key_redirected(
+    litellm_params: object,
+    litellm_credential_name: str | None,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    if not litellm_credential_name or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    if CredentialAccessor.find_credential(litellm_credential_name) is None:
+        return
+    credential_api_base: Final = CredentialAccessor.get_credential_values(litellm_credential_name).get("api_base")
+    caller_api_base: Final = _parse_litellm_params(litellm_params).get("api_base")
+    if credential_api_base or not caller_api_base:
+        return
+    raise HTTPException(
+        status_code=400,
+        detail=(
+            f"Credential {litellm_credential_name!r} has no API base, so only a proxy admin can choose "
+            "where its key is sent. Leave the API base empty or ask your proxy admin."
+        ),
+    )
+
+
+async def _check_vector_store_connection(
+    vector_store_id: str,
+    custom_llm_provider: str,
+    litellm_params: object,
+    litellm_credential_name: str | None,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> VectorStoreConnectionCheck:
+    _raise_if_credential_key_redirected(litellm_params, litellm_credential_name, user_api_key_dict)
+    if custom_llm_provider.lower() not in VECTOR_STORE_PROVIDERS_TESTED_ON_SAVE:
+        return {
+            "status": "unsupported",
+            "message": (
+                "Saved, but the connection was not tested. "
+                f"Testing isn't available for {custom_llm_provider} vector stores yet."
+            ),
+        }
+    result: Final = await _test_vector_store_connection(
+        vector_store_id=vector_store_id,
+        custom_llm_provider=custom_llm_provider,
+        litellm_params=litellm_params,
+        litellm_credential_name=litellm_credential_name,
+        destination_policy=_connection_destination_policy(user_api_key_dict),
+    )
+    match result:
+        case VectorStoreConnectionSuccess():
+            return {"status": "verified", "message": "Connection verified."}
+        case VectorStoreConnectionSkipped(message=message):
+            return {"status": "skipped", "message": message}
+        case VectorStoreConnectionFailure(message=message):
+            raise HTTPException(status_code=400, detail=message)
+    assert_never(result)
+
+
+def _normalized_litellm_params(litellm_params: object) -> Mapping[str, object]:
+    from litellm.types.router import GenericLiteLLMParams
+
+    return GenericLiteLLMParams(**_parse_litellm_params(litellm_params)).model_dump(exclude_none=True)
 
 
 async def _fetch_and_authorize_vector_store(
@@ -328,6 +455,14 @@ async def new_vector_store(
             )
         _raise_if_config_owned(vector_store_id)
 
+        connection_check: Final = await _check_vector_store_connection(
+            vector_store_id=vector_store_id,
+            custom_llm_provider=custom_llm_provider,
+            litellm_params=vector_store.get("litellm_params"),
+            litellm_credential_name=vector_store.get("litellm_credential_name"),
+            user_api_key_dict=user_api_key_dict,
+        )
+
         # Extract and validate metadata
         metadata: Final = vector_store.get("vector_store_metadata")
         validated_metadata: Final = metadata if isinstance(metadata, dict) else None
@@ -356,6 +491,7 @@ async def new_vector_store(
             "status": "success",
             "message": f"Vector store {vector_store.get('vector_store_id')} created successfully",
             "vector_store": response_vs,
+            "connection_check": connection_check,
         }
     except HTTPException:
         raise
@@ -662,7 +798,7 @@ async def update_vector_store(
         # Per-store access control: anyone authenticated who passes the
         # premium-feature gate could otherwise update *any* vector store —
         # including stores belonging to other teams.
-        await _fetch_and_authorize_vector_store(
+        existing_vector_store: Final = await _fetch_and_authorize_vector_store(
             vector_store_id=vector_store_id,
             user_api_key_dict=user_api_key_dict,
             prisma_client=prisma_client,
@@ -679,9 +815,41 @@ async def update_vector_store(
         # through the router at request time, so this row only ever stores
         # the user-supplied ``litellm_embedding_model`` reference.
         if "litellm_params" in update_data:
-            _input_litellm_params: Final[dict] = update_data.get("litellm_params", {}) or {}
-            litellm_params_dict: Final = GenericLiteLLMParams(**_input_litellm_params).model_dump(exclude_none=True)
+            existing_litellm_params: Final = _parse_litellm_params(existing_vector_store.get("litellm_params"))
+            submitted_litellm_params: Final = _parse_litellm_params(update_data.get("litellm_params"))
+            merged_litellm_params: Final = {**existing_litellm_params, **submitted_litellm_params}
+            litellm_params_dict: Final = GenericLiteLLMParams(**merged_litellm_params).model_dump(exclude_none=True)
             update_data["litellm_params"] = safe_dumps(litellm_params_dict)
+
+        existing_provider: Final = existing_vector_store.get("custom_llm_provider")
+        effective_provider: Final = update_data.get("custom_llm_provider") or existing_provider
+        effective_credential_name: Final = (
+            update_data["litellm_credential_name"]
+            if "litellm_credential_name" in update_data
+            else existing_vector_store.get("litellm_credential_name")
+        )
+        connection_settings_changed: Final = (
+            str(effective_provider).lower() != str(existing_provider).lower()
+            or effective_credential_name != existing_vector_store.get("litellm_credential_name")
+            or (
+                "litellm_params" in update_data
+                and _normalized_litellm_params(update_data["litellm_params"])
+                != _normalized_litellm_params(existing_vector_store.get("litellm_params"))
+            )
+        )
+        connection_check: Final = (
+            await _check_vector_store_connection(
+                vector_store_id=vector_store_id,
+                custom_llm_provider=effective_provider,
+                litellm_params=update_data.get("litellm_params") or existing_vector_store.get("litellm_params"),
+                litellm_credential_name=(
+                    effective_credential_name if isinstance(effective_credential_name, str) else None
+                ),
+                user_api_key_dict=user_api_key_dict,
+            )
+            if connection_settings_changed and isinstance(effective_provider, str)
+            else None
+        )
 
         # Update in database
         updated: Final = await _vector_store_table(prisma_client).update(
@@ -717,6 +885,7 @@ async def update_vector_store(
             "status": "success",
             "message": f"Vector store {vector_store_id} updated successfully",
             "vector_store": response_vs,
+            **({"connection_check": connection_check} if connection_check is not None else {}),
         }
     except HTTPException:
         # Preserve 403/404 responses from the access-control / not-found

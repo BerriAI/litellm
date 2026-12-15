@@ -352,4 +352,52 @@ describe("VectorStoreForm submit payload", () => {
     expect(await screen.findByText("Please input the vector store ID from your api provider")).toBeInTheDocument();
     expect(mockCreate).not.toHaveBeenCalled();
   });
+
+  it("warns that the connection was not tested when the server skipped the check", async () => {
+    const user = setupUser();
+    const skipped =
+      "Saved, but the connection was not tested. 10.0.0.5 is a private address, and only proxy admins can test private addresses.";
+    mockCreate.mockResolvedValue({ connection_check: { status: "skipped", message: skipped } });
+    renderForm();
+
+    await user.type(screen.getByPlaceholderText("Enter vector store ID from your provider"), "vs-bedrock");
+    await submit(user);
+
+    await vi.waitFor(() =>
+      expect(mockToast.warning).toHaveBeenCalledWith("Vector store created, but its connection was not tested", {
+        description: skipped,
+      }),
+    );
+    expect(mockToast.success).not.toHaveBeenCalled();
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+  });
+
+  it("confirms creation without a warning for a provider whose connection cannot be tested", async () => {
+    const user = setupUser();
+    mockCreate.mockResolvedValue({
+      connection_check: {
+        status: "unsupported",
+        message: "Saved, but the connection was not tested. Testing isn't available for bedrock vector stores yet.",
+      },
+    });
+    renderForm();
+
+    await user.type(screen.getByPlaceholderText("Enter vector store ID from your provider"), "vs-bedrock");
+    await submit(user);
+
+    await vi.waitFor(() => expect(mockToast.success).toHaveBeenCalledWith("Vector store created successfully"));
+    expect(mockToast.warning).not.toHaveBeenCalled();
+  });
+
+  it("confirms creation without a warning when the server verified the connection", async () => {
+    const user = setupUser();
+    mockCreate.mockResolvedValue({ connection_check: { status: "verified", message: "Connection verified." } });
+    renderForm();
+
+    await user.type(screen.getByPlaceholderText("Enter vector store ID from your provider"), "vs-bedrock");
+    await submit(user);
+
+    await vi.waitFor(() => expect(mockToast.success).toHaveBeenCalledWith("Vector store created successfully"));
+    expect(mockToast.warning).not.toHaveBeenCalled();
+  });
 });

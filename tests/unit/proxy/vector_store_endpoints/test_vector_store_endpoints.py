@@ -3,7 +3,9 @@ from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+import respx
 from fastapi import HTTPException, Request
 
 import litellm
@@ -25,6 +27,7 @@ from litellm.proxy.vector_store_endpoints.endpoints import (
 )
 from litellm.proxy.vector_store_endpoints.management_endpoints import (
     _check_vector_store_access,
+    _resolve_vector_store_connection_params,
     create_vector_store_in_db,
     new_vector_store,
 )
@@ -37,7 +40,7 @@ from litellm.proxy.vector_store_files_endpoints.endpoints import (
     _update_request_data_with_model_routing_hint,
 )
 from litellm.types.router import DeploymentTypedDict
-from litellm.types.utils import EmbeddingResponse, LlmProviders
+from litellm.types.utils import CredentialItem, EmbeddingResponse, LlmProviders
 from litellm.types.vector_stores import IndexCreateRequest, IndexListResponse
 from litellm.vector_stores.main import _direct_vector_store_embedding_executor
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
@@ -2394,6 +2397,379 @@ async def test_new_vector_store_auto_resolves_from_router():
     assert "router-resolved-api-key" not in _serialize_litellm_params(
         response_vs.get("litellm_params")
     )
+
+
+
+@pytest.mark.asyncio
+async def test_new_milvus_vector_store_rejects_a_failed_connection_before_database_write(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.types.vector_stores import LiteLLM_ManagedVectorStore
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    vector_store: LiteLLM_ManagedVectorStore = {
+        "vector_store_id": "missing-collection",
+        "custom_llm_provider": "milvus",
+        "litellm_params": {
+            "api_base": "https://8.8.8.8",
+            "api_key": "invalid-key",
+        },
+    }
+    mock_prisma_client = MagicMock()
+    mock_prisma_client.db.litellm_managedvectorstorestable.create = AsyncMock()
+
+    with (
+        patch.object(litellm, "vector_store_registry", None),
+        patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client),
+        respx.mock(
+            base_url="https://8.8.8.8",
+            assert_all_called=True,
+        ) as milvus_api,
+    ):
+        milvus_api.post("/v2/vectordb/collections/describe").mock(
+            return_value=httpx.Response(
+                200, json={"code": 1800, "message": "authentication failed"}
+            )
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            await new_vector_store(
+                vector_store=vector_store,
+                user_api_key_dict=UserAPIKeyAuth(
+                    user_id="admin",
+                    user_role=LitellmUserRoles.PROXY_ADMIN,
+                ),
+            )
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "Milvus rejected the request: authentication failed"
+    mock_prisma_client.db.litellm_managedvectorstorestable.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_update_milvus_vector_store_preserves_the_existing_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.proxy.vector_store_endpoints.management_endpoints import (
+        update_vector_store,
+    )
+    from litellm.types.vector_stores import VectorStoreUpdateRequest
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored_row = MagicMock()
+    stored_row.model_dump.return_value = {
+        "vector_store_id": "books",
+        "custom_llm_provider": "Milvus",
+        "team_id": "team-a",
+        "litellm_params": json.dumps(
+            {
+                "api_base": "https://8.8.8.8",
+                "api_key": "existing-secret",
+                "litellm_embedding_model": "text-embedding-3-small",
+            }
+        ),
+    }
+    updated_row = MagicMock()
+    updated_row.model_dump.return_value = stored_row.model_dump.return_value
+    mock_prisma_client = MagicMock()
+    mock_prisma_client.db.litellm_managedvectorstorestable.find_unique = AsyncMock(
+        return_value=stored_row
+    )
+    mock_prisma_client.db.litellm_managedvectorstorestable.update = AsyncMock(
+        return_value=updated_row
+    )
+
+    with (
+        patch.object(litellm, "vector_store_registry", None),
+        patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client),
+        respx.mock(base_url="https://8.8.4.4", assert_all_called=True) as milvus_api,
+    ):
+        describe_route = milvus_api.post("/v2/vectordb/collections/describe").mock(
+            return_value=httpx.Response(
+                200, json={"code": 0, "data": {"collectionName": "books"}}
+            )
+        )
+        await update_vector_store(
+            data=VectorStoreUpdateRequest(
+                vector_store_id="books",
+                litellm_params={"api_base": "https://8.8.4.4"},
+            ),
+            user_api_key_dict=UserAPIKeyAuth(
+                user_id="owner",
+                team_id="team-a",
+                user_role=LitellmUserRoles.PROXY_ADMIN,
+            ),
+        )
+
+    written = (
+        mock_prisma_client.db.litellm_managedvectorstorestable.update.await_args.kwargs[
+            "data"
+        ]
+    )
+    written_params = json.loads(written["litellm_params"])
+    assert written_params["api_base"] == "https://8.8.4.4"
+    assert written_params["api_key"] == "existing-secret"
+    assert written_params["litellm_embedding_model"] == "text-embedding-3-small"
+    assert describe_route.call_count == 1
+    assert (
+        describe_route.calls.last.request.headers["authorization"]
+        == "Bearer existing-secret"
+    )
+    assert json.loads(describe_route.calls.last.request.read()) == {
+        "collectionName": "books"
+    }
+
+
+def test_named_credential_overrides_inline_vector_store_connection_params(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="milvus-prod",
+                credential_info={},
+                credential_values={
+                    "api_base": "https://8.8.4.4",
+                    "api_key": "credential-secret",
+                },
+            )
+        ],
+    )
+
+    resolved = _resolve_vector_store_connection_params(
+        litellm_params={
+            "api_base": "https://8.8.8.8",
+            "api_key": "inline-secret",
+            "litellm_embedding_model": "text-embedding-3-small",
+        },
+        litellm_credential_name="milvus-prod",
+    )
+
+    assert resolved == {
+        "api_base": "https://8.8.4.4",
+        "api_key": "credential-secret",
+        "litellm_embedding_model": "text-embedding-3-small",
+    }
+
+
+def _prisma_client_that_creates_vector_stores() -> MagicMock:
+    async def create(**kwargs: object) -> MagicMock:
+        data = kwargs["data"]
+        assert isinstance(data, dict)
+        row = MagicMock()
+        row.model_dump.return_value = {**data}
+        return row
+
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_managedvectorstorestable.find_unique = AsyncMock(return_value=None)
+    prisma_client.db.litellm_managedvectorstorestable.create = AsyncMock(side_effect=create)
+    return prisma_client
+
+
+async def _create_vector_store(
+    vector_store: dict[str, object], user_role: LitellmUserRoles
+) -> tuple[dict[str, object], MagicMock]:
+    from litellm.types.vector_stores import LiteLLM_ManagedVectorStore
+
+    prisma_client = _prisma_client_that_creates_vector_stores()
+    with (
+        patch.object(litellm, "vector_store_registry", None),
+        patch("litellm.proxy.proxy_server.prisma_client", prisma_client),
+    ):
+        result = await new_vector_store(
+            vector_store=LiteLLM_ManagedVectorStore(**vector_store),
+            user_api_key_dict=UserAPIKeyAuth(user_id="caller", user_role=user_role),
+        )
+    return result, prisma_client.db.litellm_managedvectorstorestable.create
+
+
+PRIVATE_MILVUS_STORE: Final = {
+    "vector_store_id": "books",
+    "custom_llm_provider": "milvus",
+    "litellm_params": {"api_base": "http://10.0.0.5:19530", "api_key": "user:password"},
+}
+PRIVATE_DESCRIBE_URL: Final = "http://10.0.0.5:19530/v2/vectordb/collections/describe"
+
+
+@pytest.mark.asyncio
+async def test_new_milvus_vector_store_reports_a_verified_connection(respx_mock: respx.MockRouter):
+    respx_mock.post("https://8.8.8.8/v2/vectordb/collections/describe").respond(200, json={"code": 0})
+
+    result, create = await _create_vector_store(
+        {**PRIVATE_MILVUS_STORE, "litellm_params": {"api_base": "https://8.8.8.8", "api_key": "user:password"}},
+        LitellmUserRoles.INTERNAL_USER,
+    )
+
+    assert result["connection_check"] == {"status": "verified", "message": "Connection verified."}
+    create.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_proxy_admin_gets_a_real_connection_test_on_a_private_milvus_address(respx_mock: respx.MockRouter):
+    route = respx_mock.post(PRIVATE_DESCRIBE_URL).respond(
+        200, json={"code": 100, "message": "collection not found[collection=books]"}
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _create_vector_store(PRIVATE_MILVUS_STORE, LitellmUserRoles.PROXY_ADMIN)
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "Milvus rejected the request: collection not found[collection=books]"
+    assert route.called
+
+
+@pytest.mark.asyncio
+async def test_internal_user_saves_a_private_milvus_address_as_not_tested(respx_mock: respx.MockRouter):
+    route = respx_mock.post(PRIVATE_DESCRIBE_URL).respond(200, json={"code": 0})
+
+    result, create = await _create_vector_store(PRIVATE_MILVUS_STORE, LitellmUserRoles.INTERNAL_USER)
+
+    connection_check = result["connection_check"]
+    assert isinstance(connection_check, dict)
+    assert connection_check["status"] == "skipped"
+    assert "10.0.0.5 is a private address" in connection_check["message"]
+    create.assert_awaited_once()
+    assert not route.called
+
+
+@pytest.mark.asyncio
+async def test_internal_user_gets_a_real_connection_test_when_url_validation_is_disabled(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    respx_mock.post(PRIVATE_DESCRIBE_URL).respond(200, json={"code": 0})
+
+    result, _ = await _create_vector_store(PRIVATE_MILVUS_STORE, LitellmUserRoles.INTERNAL_USER)
+
+    assert result["connection_check"] == {"status": "verified", "message": "Connection verified."}
+
+
+@pytest.mark.asyncio
+async def test_new_vector_store_without_a_connection_test_is_saved_as_unsupported():
+    result, create = await _create_vector_store(
+        {"vector_store_id": "kb-1", "custom_llm_provider": "bedrock"}, LitellmUserRoles.PROXY_ADMIN
+    )
+
+    assert result["connection_check"] == {
+        "status": "unsupported",
+        "message": "Saved, but the connection was not tested. Testing isn't available for bedrock vector stores yet.",
+    }
+    create.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_new_milvus_vector_store_rejects_an_unknown_credential(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "credential_list", [])
+    route = respx_mock.post(PRIVATE_DESCRIBE_URL).respond(200, json={"code": 0})
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _create_vector_store(
+            {**PRIVATE_MILVUS_STORE, "litellm_credential_name": "milvus-prod"}, LitellmUserRoles.PROXY_ADMIN
+        )
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "Credential 'milvus-prod' was not found."
+    assert not route.called
+
+
+KEY_ONLY_CREDENTIAL: Final = CredentialItem(
+    credential_name="milvus-key", credential_info={}, credential_values={"api_key": "credential-secret"}
+)
+PUBLIC_DESCRIBE_URL: Final = "https://8.8.8.8/v2/vectordb/collections/describe"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("custom_llm_provider", ["milvus", "bedrock"])
+async def test_non_admin_cannot_send_a_credential_key_to_an_api_base_they_chose(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, custom_llm_provider: str
+):
+    monkeypatch.setattr(litellm, "credential_list", [KEY_ONLY_CREDENTIAL])
+    route = respx_mock.post(PUBLIC_DESCRIBE_URL).respond(200, json={"code": 0})
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _create_vector_store(
+            {
+                "vector_store_id": "books",
+                "custom_llm_provider": custom_llm_provider,
+                "litellm_params": {"api_base": "https://8.8.8.8"},
+                "litellm_credential_name": "milvus-key",
+            },
+            LitellmUserRoles.INTERNAL_USER,
+        )
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == (
+        "Credential 'milvus-key' has no API base, so only a proxy admin can choose where its key is sent. "
+        "Leave the API base empty or ask your proxy admin."
+    )
+    assert not route.called
+
+
+@pytest.mark.asyncio
+async def test_proxy_admin_can_send_a_credential_key_to_an_api_base_they_chose(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "credential_list", [KEY_ONLY_CREDENTIAL])
+    route = respx_mock.post(PUBLIC_DESCRIBE_URL).respond(200, json={"code": 0})
+
+    result, create = await _create_vector_store(
+        {
+            "vector_store_id": "books",
+            "custom_llm_provider": "milvus",
+            "litellm_params": {"api_base": "https://8.8.8.8"},
+            "litellm_credential_name": "milvus-key",
+        },
+        LitellmUserRoles.PROXY_ADMIN,
+    )
+
+    assert result["connection_check"] == {"status": "verified", "message": "Connection verified."}
+    assert route.calls.last.request.headers["Authorization"] == "Bearer credential-secret"
+    create.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_updating_only_the_description_does_not_retest_the_connection(respx_mock: respx.MockRouter):
+    from litellm.proxy.vector_store_endpoints.management_endpoints import update_vector_store
+    from litellm.types.vector_stores import VectorStoreUpdateRequest
+
+    stored = {
+        "vector_store_id": "books",
+        "custom_llm_provider": "Milvus",
+        "litellm_credential_name": None,
+        "litellm_params": json.dumps(
+            {"api_base": "http://10.0.0.5:19530", "api_key": "user:password", "litellm_embedding_model": "emb"}
+        ),
+    }
+    stored_row = MagicMock()
+    stored_row.model_dump.return_value = stored
+    updated_row = MagicMock()
+    updated_row.model_dump.return_value = {**stored, "vector_store_description": "new"}
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_managedvectorstorestable.find_unique = AsyncMock(return_value=stored_row)
+    prisma_client.db.litellm_managedvectorstorestable.update = AsyncMock(return_value=updated_row)
+    route = respx_mock.post(PRIVATE_DESCRIBE_URL).respond(503)
+
+    with (
+        patch.object(litellm, "vector_store_registry", None),
+        patch("litellm.proxy.proxy_server.prisma_client", prisma_client),
+    ):
+        result = await update_vector_store(
+            data=VectorStoreUpdateRequest(
+                vector_store_id="books",
+                custom_llm_provider="milvus",
+                vector_store_description="new",
+                litellm_credential_name=None,
+                litellm_params={"api_base": "http://10.0.0.5:19530", "litellm_embedding_model": "emb"},
+            ),
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+
+    assert "connection_check" not in result
+    assert not route.called
+    prisma_client.db.litellm_managedvectorstorestable.update.assert_awaited_once()
 
 
 def _stub_user_api_key(
