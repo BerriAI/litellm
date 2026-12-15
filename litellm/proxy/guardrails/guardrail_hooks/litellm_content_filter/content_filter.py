@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Final, Literal, Optional, TypedDict, TypeVar, 
 import yaml
 from fastapi import HTTPException
 from pydantic import TypeAdapter
+from typing_extensions import NotRequired, ReadOnly
 
 from litellm import Router
 from litellm._logging import verbose_proxy_logger
@@ -89,6 +90,8 @@ _StreamItemT = TypeVar("_StreamItemT")
 _JSON_ENTRIES: Final = TypeAdapter(list[object])
 GAP_WORD_TOKENIZER: Final = re.compile(r"\b\w+\b")
 SENTENCE_TERMINATORS: Final = re.compile(r"[.!?]+")
+_STREET_ADDRESS: Final = get_compiled_pattern("street_address")
+_STREET_ADDRESS_MASK: Final = re.compile(f"(?=({_STREET_ADDRESS.pattern}))", _STREET_ADDRESS.flags)
 
 
 WORD_NUMBER_MAP: Final = {
@@ -129,6 +132,7 @@ class ConditionalCategoryConfig(TypedDict):
 
 class CompiledPatternEntry(TypedDict):
     regex: Pattern[str]
+    mask_overlaps: NotRequired[ReadOnly[bool]]
     pattern_name: str
     action: ContentFilterAction
     keyword_regex: Pattern[str] | None
@@ -923,6 +927,11 @@ class ContentFilterGuardrail(CustomGuardrail):
             self.compiled_patterns.append(
                 {
                     "regex": compiled,
+                    "mask_overlaps": (
+                        pattern_config.pattern_type == "prebuilt"
+                        and pattern_name == "street_address"
+                        and pattern_config.action == ContentFilterAction.MASK
+                    ),
                     "pattern_name": pattern_name,
                     "action": pattern_config.action,
                     "keyword_regex": keyword_regex,
@@ -985,6 +994,10 @@ class ContentFilterGuardrail(CustomGuardrail):
         """Return all match spans for a pattern, applying contextual rules if required."""
 
         regex: Final[Pattern[str]] = pattern_entry["regex"]
+        if pattern_entry.get("mask_overlaps"):
+            # A preceding number's window can end at "St" inside "St Louis Avenue".
+            return [match.span(1) for match in _STREET_ADDRESS_MASK.finditer(text)]
+
         keyword_regex: Final[Pattern[str] | None] = pattern_entry.get("keyword_regex")
         allow_word_numbers: Final[bool] = pattern_entry.get("allow_word_numbers", False)
 
