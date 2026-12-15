@@ -7891,6 +7891,599 @@
       }
     }
   },
+  "change_requests": {
+    "components": {
+      "schemas": {
+        "DecideRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "deploy": {
+              "title": "Deploy",
+              "type": "boolean"
+            },
+            "note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Note"
+            }
+          },
+          "required": [
+            "deploy"
+          ],
+          "title": "DecideRequest",
+          "type": "object"
+        },
+        "HTTPValidationError": {
+          "properties": {
+            "detail": {
+              "items": {
+                "$ref": "#/components/schemas/ValidationError"
+              },
+              "title": "Detail",
+              "type": "array"
+            }
+          },
+          "title": "HTTPValidationError",
+          "type": "object"
+        },
+        "JsonValue": {},
+        "Proposal": {
+          "properties": {
+            "config": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "$ref": "#/components/schemas/JsonValue"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Config"
+            },
+            "created_at": {
+              "format": "date-time",
+              "title": "Created At",
+              "type": "string"
+            },
+            "created_by": {
+              "title": "Created By",
+              "type": "string"
+            },
+            "decided_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Decided At"
+            },
+            "decided_by": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Decided By"
+            },
+            "hidden_changes": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Hidden Changes",
+              "type": "array"
+            },
+            "id": {
+              "title": "Id",
+              "type": "string"
+            },
+            "is_create": {
+              "title": "Is Create",
+              "type": "boolean"
+            },
+            "live_config": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "$ref": "#/components/schemas/JsonValue"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Live Config"
+            },
+            "made_from": {
+              "title": "Made From",
+              "type": "integer"
+            },
+            "note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Note"
+            },
+            "out_of_date": {
+              "title": "Out Of Date",
+              "type": "boolean"
+            },
+            "resource_id": {
+              "title": "Resource Id",
+              "type": "string"
+            },
+            "resource_type": {
+              "title": "Resource Type",
+              "type": "string"
+            },
+            "restored_from": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Restored From"
+            },
+            "status": {
+              "enum": [
+                "proposed",
+                "deployed",
+                "rejected",
+                "withdrawn"
+              ],
+              "title": "Status",
+              "type": "string"
+            },
+            "team_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Team Id"
+            },
+            "version": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          },
+          "required": [
+            "id",
+            "resource_type",
+            "resource_id",
+            "made_from",
+            "is_create",
+            "out_of_date",
+            "status",
+            "version",
+            "config",
+            "team_id",
+            "created_by",
+            "decided_by",
+            "note",
+            "created_at",
+            "decided_at"
+          ],
+          "title": "Proposal",
+          "type": "object"
+        },
+        "ProposeRequest": {
+          "additionalProperties": false,
+          "description": "Dashboard sessions specify a team_id they belong to. Other keys use their own team.",
+          "properties": {
+            "change": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "$ref": "#/components/schemas/JsonValue"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Change"
+            },
+            "expected_version": {
+              "anyOf": [
+                {
+                  "exclusiveMaximum": 2147483648.0,
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Expected Version"
+            },
+            "resource_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Resource Id"
+            },
+            "resource_type": {
+              "const": "agent",
+              "title": "Resource Type",
+              "type": "string"
+            },
+            "team_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Team Id"
+            }
+          },
+          "required": [
+            "resource_type",
+            "change"
+          ],
+          "title": "ProposeRequest",
+          "type": "object"
+        },
+        "ValidationError": {
+          "properties": {
+            "ctx": {
+              "title": "Context",
+              "type": "object"
+            },
+            "input": {
+              "title": "Input"
+            },
+            "loc": {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "title": "Location",
+              "type": "array"
+            },
+            "msg": {
+              "title": "Message",
+              "type": "string"
+            },
+            "type": {
+              "title": "Error Type",
+              "type": "string"
+            }
+          },
+          "required": [
+            "loc",
+            "msg",
+            "type"
+          ],
+          "title": "ValidationError",
+          "type": "object"
+        }
+      }
+    },
+    "paths": {
+      "/v1/change_requests": {
+        "get": {
+          "description": "List up to 100 requests, newest first. Use mine=true for your own.\nFor history, proxy admins pass resource_id and page back with before_version (exclusive).",
+          "operationId": "list_change_requests_v1_change_requests_get",
+          "parameters": [
+            {
+              "in": "query",
+              "name": "status",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "proposed",
+                      "deployed",
+                      "rejected",
+                      "withdrawn"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Status"
+              }
+            },
+            {
+              "in": "query",
+              "name": "resource_id",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Resource Id"
+              }
+            },
+            {
+              "in": "query",
+              "name": "mine",
+              "required": false,
+              "schema": {
+                "default": false,
+                "title": "Mine",
+                "type": "boolean"
+              }
+            },
+            {
+              "in": "query",
+              "name": "before_version",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "exclusiveMaximum": 2147483648,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Before Version"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "items": {
+                      "$ref": "#/components/schemas/Proposal"
+                    },
+                    "title": "Response List Change Requests V1 Change Requests Get",
+                    "type": "array"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "List Change Requests",
+          "tags": [
+            "change_requests"
+          ]
+        },
+        "post": {
+          "description": "Propose a change for another person to review. Omit resource_id to create an agent.\nThe change field is required. To edit, send the changed fields. To delete, send change=null.\nFor edits and deletions, send expected_version to require the version you reviewed.",
+          "operationId": "propose_v1_change_requests_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposeRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Proposal"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Propose",
+          "tags": [
+            "change_requests"
+          ]
+        }
+      },
+      "/v1/change_requests/{proposal_id}/decide": {
+        "post": {
+          "description": "A different reviewer sets deploy=true to apply or false to reject. Stale changes return 409.\nProxy admins can review any change. Opted-in team admins can review new agents for their own team.",
+          "operationId": "decide_v1_change_requests__proposal_id__decide_post",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "proposal_id",
+              "required": true,
+              "schema": {
+                "title": "Proposal Id",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecideRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Proposal"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Decide",
+          "tags": [
+            "change_requests"
+          ]
+        }
+      },
+      "/v1/change_requests/{proposal_id}/withdraw": {
+        "post": {
+          "description": "Withdraw your pending proposal. Omit the request body or send an empty JSON object.",
+          "operationId": "withdraw_v1_change_requests__proposal_id__withdraw_post",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "proposal_id",
+              "required": true,
+              "schema": {
+                "title": "Proposal Id",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "maxProperties": 0,
+                  "type": "object"
+                }
+              }
+            },
+            "required": false
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Proposal"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Withdraw",
+          "tags": [
+            "change_requests"
+          ]
+        }
+      }
+    }
+  },
   "claude_code_gateway": {
     "components": {
       "schemas": {}

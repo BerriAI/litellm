@@ -476,7 +476,7 @@ from litellm.llms.openai.live.handler import LiveAttach, LiveProviderFrameGate
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.messages.dispatch import messages_target
-from litellm.proxy._lazy_features import attach_lazy_features, reserve_lazy_slot
+from litellm.proxy._lazy_features import LazyFeature, attach_lazy_features, reserve_lazy_slot
 from litellm.proxy._types import *
 from litellm.proxy.agent_endpoints.auth.agent_access_groups import CeilingResolver, resolve_agent_access_group_ceiling
 from litellm.proxy.alerting_endpoints.alerts import router as alerts_router
@@ -2474,7 +2474,7 @@ vertex_live_passthrough_vertex_base: Final = VertexBase()
 ### CUSTOM API DOCS [ENTERPRISE FEATURE] ###
 # Custom OpenAPI schema generator to include only selected routes
 from fastapi.routing import APIWebSocketRoute
-from starlette.routing import BaseRoute
+from starlette.routing import BaseRoute, Route
 
 from litellm.proxy.common_utils.openapi_route import OpenAPISchema, serve_openapi_off_the_event_loop
 
@@ -2541,12 +2541,15 @@ def _inject_websocket_stubs_into_openapi_schema(openapi_schema: dict, websocket_
 class _OpenAPIInputs:
     routes: tuple[BaseRoute, ...]
     loaded_lazy_modules: frozenset[str]
+    features: tuple[LazyFeature, ...]
 
 
 def _openapi_inputs() -> _OpenAPIInputs:
-    from litellm.proxy._lazy_features import loaded_lazy_modules
+    from litellm.proxy._lazy_features import loaded_lazy_modules, openapi_features
 
-    return _OpenAPIInputs(routes=tuple(app.routes), loaded_lazy_modules=loaded_lazy_modules(app))
+    return _OpenAPIInputs(
+        routes=tuple(app.routes), loaded_lazy_modules=loaded_lazy_modules(app), features=openapi_features(app)
+    )
 
 
 def _build_openapi_schema(inputs: _OpenAPIInputs) -> OpenAPISchema:
@@ -2578,7 +2581,7 @@ def _build_openapi_schema(inputs: _OpenAPIInputs) -> OpenAPISchema:
     # Stub unloaded lazy features so they appear as Swagger sections.
     from litellm.proxy._lazy_features import inject_lazy_stubs
 
-    openapi_schema = inject_lazy_stubs(openapi_schema, inputs.loaded_lazy_modules)
+    openapi_schema = inject_lazy_stubs(openapi_schema, inputs.loaded_lazy_modules, features=inputs.features)
     openapi_schema = ensure_unique_openapi_operation_ids(openapi_schema)
 
     # Fix Swagger UI execute path error when server_root_path is set
@@ -2596,7 +2599,12 @@ def get_openapi_schema():
 
 
 def _build_docs_filtered_openapi_schema(inputs: _OpenAPIInputs) -> OpenAPISchema:
-    openapi_schema = _build_openapi_schema(inputs)
+    change_paths: Final = LiteLLMRoutes.change_request_routes.value
+    routes: Final = tuple(
+        route for route in inputs.routes if not isinstance(route, Route) or route.path not in change_paths
+    )
+    features: Final = tuple(feature for feature in inputs.features if feature.name != "change_requests")
+    openapi_schema = _build_openapi_schema(replace(inputs, routes=routes, features=features))
 
     all_paths: Final = openapi_schema.get("paths")
     openapi_schema["paths"] = (
@@ -2610,10 +2618,10 @@ def _build_docs_filtered_openapi_schema(inputs: _OpenAPIInputs) -> OpenAPISchema
 
     openapi_schema = CustomOpenAPISpec.add_llm_api_request_schema_body(openapi_schema)
 
-    # Stub unloaded lazy features so they appear as Swagger sections.
+    # Keep change requests out of filtered docs before their router loads, too.
     from litellm.proxy._lazy_features import inject_lazy_stubs
 
-    openapi_schema = inject_lazy_stubs(openapi_schema, inputs.loaded_lazy_modules)
+    openapi_schema = inject_lazy_stubs(openapi_schema, inputs.loaded_lazy_modules, features=features)
     openapi_schema = ensure_unique_openapi_operation_ids(openapi_schema)
 
     # Fix Swagger UI execute path error when server_root_path is set
