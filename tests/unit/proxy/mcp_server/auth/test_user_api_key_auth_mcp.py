@@ -14793,7 +14793,8 @@ async def test_grant_reach_denies_when_the_catalog_revision_cannot_be_read(
 async def test_grant_reach_sees_an_allow_all_keys_flip_made_on_another_replica(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.proxy._types import LiteLLM_MCPServerTable
+    from prisma.models import LiteLLM_MCPServerTable
+
     from litellm.proxy.mcp_server import db, mcp_server_manager
     from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 
@@ -14812,10 +14813,22 @@ async def test_grant_reach_sees_an_allow_all_keys_flip_made_on_another_replica(
         transport=MCPTransport.http,
         auth_type="none",
         allow_all_keys=True,
+        mcp_access_groups=[],
+        allowed_tools=[],
+        extra_headers=[],
+        args=[],
+        available_on_public_internet=False,
+        delegate_auth_to_upstream=False,
+        oauth_passthrough=False,
+        per_server_oauth_discovery=False,
+        forward_client_meta=False,
+        is_byok=False,
+        byok_description=[],
     )
     monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
     monkeypatch.setattr(db, "get_mcp_catalog_revision", AsyncMock(return_value=2))
-    monkeypatch.setattr(db, "get_runtime_mcp_server_rows", AsyncMock(return_value=[flipped]))
+    snapshot: Final = db.RuntimeMCPServerRows((flipped,), {})
+    monkeypatch.setattr(db, "get_runtime_mcp_server_rows", AsyncMock(return_value=snapshot))
     _grant_reach_prisma(monkeypatch)
 
     assert await MCPRequestHandler.grant_reach(_key(mcp_servers=["tickets"])) == frozenset({"tickets", "open-srv"})

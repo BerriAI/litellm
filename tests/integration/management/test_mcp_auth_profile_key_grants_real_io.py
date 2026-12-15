@@ -3,6 +3,7 @@ import json
 import os
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from itertools import count
 from pathlib import Path
 from types import CoroutineType
 from typing import Final
@@ -43,6 +44,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
     regenerate_key_fn,
     update_key_fn,
 )
+from litellm.proxy.management_helpers.mcp_auth_profile_key_grants import GrantedKeyWriter
 from litellm.proxy.mcp_server.catalog import CatalogSnapshots
 from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
 from litellm.proxy.utils import ProxyLogging, hash_token
@@ -298,6 +300,14 @@ async def test_a_refused_grant_creates_neither_the_key_nor_its_permission_and_is
     message: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    attempts: Final = count()
+    write: Final = GrantedKeyWriter.__call__
+
+    async def counted_write(writer: GrantedKeyWriter, data: Mapping[str, object]) -> object:
+        next(attempts)
+        return await write(writer, data)
+
+    monkeypatch.setattr(GrantedKeyWriter, "__call__", counted_write)
     failures: Final = _CountedFailures()
     monkeypatch.setattr(proxy_server.prisma_client, "proxy_logging_obj", failures)
 
@@ -306,7 +316,8 @@ async def test_a_refused_grant_creates_neither_the_key_nor_its_permission_and_is
 
     assert _refusal(refused.value) == (400, str({"error": message}))
     assert _written(proxy) == (0, 0, 0)
-    assert failures.failed_calls == ("insert_data",)
+    assert next(attempts) == 1
+    assert failures.failed_calls == ()
 
 
 @pytest.fixture
@@ -579,6 +590,46 @@ async def test_a_grant_on_a_config_server_names_a_profile_its_yaml_declares(prox
     )
 
     assert _stored(proxy, created.token_id) == ({"yaml-docs": "Reader"}, ["yaml-docs"])
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+@pytest.mark.usefixtures("tickets_group_and_project")
+@pytest.mark.parametrize("changed", [None, "membership", "grant", "budget"])
+async def test_retry_after_a_lost_commit_response_only_returns_the_unchanged_key(
+    proxy: str, monkeypatch: pytest.MonkeyPatch, changed: str | None
+) -> None:
+    write: Final = GrantedKeyWriter.__call__
+    attempts: Final = count()
+
+    async def lose_first_response(writer: GrantedKeyWriter, data: Mapping[str, object]) -> object:
+        attempt: Final = next(attempts)
+        key: Final = await write(writer, data)
+        if attempt:
+            return key
+        with psycopg.connect(proxy) as db:
+            if changed == "membership":
+                db.execute('UPDATE "LiteLLM_AccessGroupTable" SET assigned_key_ids = ARRAY[]::text[]')
+            if changed == "grant":
+                db.execute(
+                    'UPDATE "LiteLLM_ObjectPermissionTable" SET mcp_auth_profiles = NULL WHERE object_permission_id = %s',
+                    (key.object_permission_id,),
+                )
+            if changed == "budget":
+                db.execute('UPDATE "LiteLLM_BudgetTable" SET soft_budget = 8 WHERE budget_id = %s', (key.budget_id,))
+        raise ConnectionError("commit response lost")
+
+    monkeypatch.setattr(GrantedKeyWriter, "__call__", lose_first_response)
+    request: Final = _request(_GRANT, _TICKETS_FIELDS)
+    if changed:
+        with pytest.raises((HTTPException, ProxyException)) as refused:
+            await generate_key_fn(request, _ADMIN, None)
+        assert _refusal(refused.value)[0] == 409
+    else:
+        created: Final = await generate_key_fn(request, _ADMIN, None)
+        assert _stored(proxy, created.token_id) == ({"tickets": "Reader"}, ["tickets"])
+        assert _assigned_keys(proxy) == ([created.token_id],)
+    assert next(attempts) == 2
+    assert _written(proxy) == (1, 1, 1)
 
 
 @pytest.mark.asyncio(loop_scope=_LOOP)
