@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import Mapping
 from pathlib import Path
@@ -382,3 +383,28 @@ async def test_azure_transcription_retries_max_retries_times_on_new_and_cached_c
         with pytest.raises(RateLimitError):
             await transcribe(max_retries)
         assert route.call_count == max_retries + 1
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_azure_transcription_without_max_retries_uses_the_configured_default(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    use_async: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr("litellm.llms.azure.common_utils.DEFAULT_MAX_RETRIES", 1)
+    host: Final = f"transcribe-default-retries-{'async' if use_async else 'sync'}.openai.azure.com"
+    route: Final = respx_mock.route(host=host).mock(return_value=_rate_limited())
+    params: Final = {
+        "model": "azure/whisper",
+        "file": _audio_file(),
+        "api_key": "test-key",
+        "api_base": f"https://{host}",
+        "api_version": "2024-06-01",
+    }
+
+    with pytest.raises(RateLimitError):
+        await (litellm.atranscription(**params) if use_async else asyncio.to_thread(litellm.transcription, **params))
+
+    assert route.call_count == 2
