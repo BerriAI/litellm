@@ -4000,28 +4000,26 @@ async def test_add_guardrail_rolls_back_a_custom_code_guardrail_that_fails_to_co
 
 
 @pytest.mark.asyncio
-async def test_add_guardrail_rolls_back_a_content_filter_with_an_uncompilable_regex(mocker, mock_guardrail_registry):
-    stored = {
-        "guardrail_id": "content-filter-bad-regex",
-        "guardrail_name": "content-filter-bad-regex",
-        "litellm_params": {
-            "guardrail": "litellm_content_filter",
-            "mode": "pre_call",
-            "patterns": [{"pattern_type": "regex", "pattern": "([a-z", "name": "bad", "action": "MASK"}],
-        },
-        "guardrail_info": {},
-    }
-    mock_guardrail_registry.add_guardrail_to_db = AsyncMock(return_value=stored)
-    mocker.patch("litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", mock_guardrail_registry)
-    mocker.patch("litellm.proxy.proxy_server.prisma_client", mocker.Mock())
-    delete_row = mocker.patch("litellm.proxy.guardrails.guardrail_endpoints._delete_guardrail_row", AsyncMock())
+async def test_add_guardrail_rolls_back_a_content_filter_with_an_uncompilable_regex(mocker: MockerFixture) -> None:
+    table: Final = Mock()
+    table.create = AsyncMock(return_value=Mock(guardrail_id="content-filter-bad-regex"))
+    table.delete = AsyncMock()
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", Mock(db=Mock(litellm_guardrailstable=table)))
+    guardrail: Final = Guardrail(
+        guardrail_name="content-filter-bad-regex",
+        litellm_params=LitellmParams(
+            guardrail="litellm_content_filter",
+            mode="pre_call",
+            patterns=[{"pattern_type": "regex", "pattern": "([a-z", "name": "bad", "action": "MASK"}],
+        ),
+    )
 
     with pytest.raises(HTTPException) as exc_info:
-        await create_guardrail(CreateGuardrailRequest(guardrail=stored), user_api_key_dict=MOCK_ADMIN_USER)
+        await create_guardrail(CreateGuardrailRequest(guardrail=guardrail), user_api_key_dict=MOCK_ADMIN_USER)
 
     assert exc_info.value.status_code == 400
     assert "'bad'" in exc_info.value.detail
-    delete_row.assert_awaited_once_with(mocker.ANY, where={"guardrail_id": "content-filter-bad-regex"})
+    table.delete.assert_awaited_once_with(where={"guardrail_id": "content-filter-bad-regex"})
 
 
 @pytest.mark.asyncio
