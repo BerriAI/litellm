@@ -1,3 +1,4 @@
+import asyncio
 import json
 import traceback
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
@@ -7,6 +8,7 @@ from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypeAlias, TypedDict, overload
 
+import anyio
 from openai.types.chat import ChatCompletionToolParam
 from openai.types.responses.function_tool_param import FunctionToolParam
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -922,6 +924,24 @@ class LiteLLM_Proxy_MCP_Handler:
         return result_text or "Tool executed successfully"
 
     @staticmethod
+    def _configured_tool_call_cost(
+        tool_server_map: Mapping[str, str],
+        tool_call: object,
+    ) -> float:
+        from litellm.cost.tools.mcp import mcp_tool_cost_per_query
+
+        tool_name, _, _ = LiteLLM_Proxy_MCP_Handler.extract_tool_call_details(tool_call)
+        if not tool_name or (server_name := tool_server_map.get(tool_name)) is None:
+            return 0.0
+        mcp_server, sanitized_tool_name = _served_tool(tool_name, server_name)
+        if mcp_server is None:
+            return 0.0
+        return mcp_tool_cost_per_query(
+            cost_info=(mcp_server.mcp_info or {}).get("mcp_server_cost_info"),
+            tool_name=sanitized_tool_name,
+        )
+
+    @staticmethod
     @catalog_operation(global_manager)
     async def execute_tool_calls(
         tool_server_map: dict[str, str],
@@ -939,6 +959,120 @@ class LiteLLM_Proxy_MCP_Handler:
         request_trace_id: str | None = None,
     ) -> list[MCPToolResult]:
         """Execute tool calls and return results."""
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.spend_tracking.budget_reservation import (
+            release_additional_budget,
+            reserve_additional_budget,
+        )
+
+        typed_user_api_key_auth: Final[UserAPIKeyAuth | None] = (
+            user_api_key_auth if isinstance(user_api_key_auth, UserAPIKeyAuth) else None
+        )
+        tool_logging_auth: Final[UserAPIKeyAuth | None] = (
+            typed_user_api_key_auth.model_copy(update={"budget_reservation": None})
+            if typed_user_api_key_auth is not None
+            else user_api_key_auth
+        )
+        budget_reservation: Final = (
+            typed_user_api_key_auth.budget_reservation if typed_user_api_key_auth is not None else None
+        )
+        reserved_batch_cost: Final[float] = (
+            LiteLLM_Proxy_MCP_Handler._surcharged_tool_batch_cost(
+                tool_server_map=tool_server_map,
+                tool_calls=tool_calls,
+                user_api_key_auth=typed_user_api_key_auth,
+            )
+            if budget_reservation is not None
+            else 0.0
+        )
+        batch_reserved_at: Final = (
+            await reserve_additional_budget(
+                budget_reservation=budget_reservation,
+                additional_cost=reserved_batch_cost,
+            )
+            if budget_reservation is not None and reserved_batch_cost > 0
+            else None
+        )
+        executed_tool_calls: Final[list[object]] = []  # mutable-ok: tracks whether any tool call started
+        succeeded_tool_calls: Final[list[object]] = []  # mutable-ok: tracks completed tools for local accounting
+        try:
+            return list(
+                await LiteLLM_Proxy_MCP_Handler._execute_tool_calls_loop(
+                    tool_server_map=tool_server_map,
+                    tool_calls=tool_calls,
+                    tool_logging_auth=tool_logging_auth,
+                    on_tool_start=executed_tool_calls.append,
+                    on_tool_unbilled=succeeded_tool_calls.append,
+                    mcp_auth_header=mcp_auth_header,
+                    mcp_server_auth_headers=mcp_server_auth_headers,
+                    oauth2_headers=oauth2_headers,
+                    raw_headers=raw_headers,
+                    litellm_call_id=litellm_call_id,
+                    litellm_trace_id=litellm_trace_id,
+                    request_tags=request_tags,
+                    guardrail_context=guardrail_context,
+                    served_tools=served_tools,
+                    request_trace_id=request_trace_id,
+                )
+            )
+        finally:
+            if batch_reserved_at is not None:
+                from litellm.proxy import proxy_server as _proxy_server
+
+                # With collector billing enabled on shared Redis, tool spend events are queued
+                # asynchronously and have not yet incremented shared counters; keep the hold
+                # attached to the parent reservation so collector settlement reconciles it.
+                # Without Redis, keep the local counter increment so later batches cannot reuse
+                # the budget before collector writes land, while dropping the hold from the
+                # parent reservation so parent settlement does not double-refund it.
+                if not executed_tool_calls or _proxy_server.spend_event_producer is None:
+                    await release_additional_budget(
+                        budget_reservation=budget_reservation,
+                        additional_cost=reserved_batch_cost,
+                        reserved_at=batch_reserved_at,
+                    )
+                elif not _proxy_server.spend_counter_store.has_redis:
+                    charged_batch_cost: Final = min(
+                        reserved_batch_cost,
+                        LiteLLM_Proxy_MCP_Handler._surcharged_tool_batch_cost(
+                            tool_server_map=tool_server_map,
+                            tool_calls=succeeded_tool_calls,
+                            user_api_key_auth=typed_user_api_key_auth,
+                        ),
+                    )
+                    unbilled_batch_cost: Final = max(reserved_batch_cost - charged_batch_cost, 0.0)
+                    if charged_batch_cost > 0:
+                        await release_additional_budget(
+                            budget_reservation=budget_reservation,
+                            additional_cost=charged_batch_cost,
+                            reserved_at=batch_reserved_at,
+                            decrement_counters=False,
+                        )
+                    if unbilled_batch_cost > 0:
+                        await release_additional_budget(
+                            budget_reservation=budget_reservation,
+                            additional_cost=unbilled_batch_cost,
+                            reserved_at=batch_reserved_at,
+                        )
+
+    @staticmethod
+    async def _execute_tool_calls_loop(
+        tool_server_map: Mapping[str, str],
+        tool_calls: Sequence[object],
+        tool_logging_auth: "UserAPIKeyAuth | None",
+        on_tool_start: Callable[[object], None],
+        on_tool_unbilled: Callable[[object], None],
+        mcp_auth_header: str | None = None,
+        mcp_server_auth_headers: Mapping[str, Mapping[str, str]] | None = None,
+        oauth2_headers: Mapping[str, str] | None = None,
+        raw_headers: Mapping[str, str] | None = None,
+        litellm_call_id: str | None = None,
+        litellm_trace_id: str | None = None,
+        request_tags: Sequence[str] | None = None,
+        guardrail_context: Mapping[str, object] | None = None,
+        served_tools: Sequence[MCPTool] | None = None,
+        request_trace_id: str | None = None,
+    ) -> Sequence[MCPToolResult]:
         from fastapi import HTTPException
 
         from litellm._uuid import uuid
@@ -954,7 +1088,6 @@ class LiteLLM_Proxy_MCP_Handler:
         tool_call_id: str | None = None
         rules_obj: Final = Rules()
         logging_safe_headers: Final = logging_safe_mcp_headers(raw_headers)
-        typed_user_api_key_auth: Final[UserAPIKeyAuth | None] = user_api_key_auth
         for tool_call in tool_calls:
             logging_request_data: dict[str, object] = {}
             tool_name: str | None = None
@@ -1020,18 +1153,18 @@ class LiteLLM_Proxy_MCP_Handler:
                     logging_metadata["existing_trace_id"] = request_trace_id
                 if request_tags:
                     logging_metadata["tags"] = request_tags
-                if typed_user_api_key_auth is not None:
+                if tool_logging_auth is not None:
                     from litellm.proxy.litellm_pre_call_utils import (
                         LiteLLMProxyRequestSetup,
                     )
 
                     LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
                         data=logging_request_data,
-                        user_api_key_dict=typed_user_api_key_auth.model_copy(update={"budget_reservation": None}),
+                        user_api_key_dict=tool_logging_auth,
                         _metadata_variable_name="metadata",
                     )
-                    user_identifier = getattr(typed_user_api_key_auth, "end_user_id", None) or getattr(
-                        typed_user_api_key_auth, "user_id", None
+                    user_identifier = getattr(tool_logging_auth, "end_user_id", None) or getattr(
+                        tool_logging_auth, "user_id", None
                     )
                     if user_identifier:
                         logging_request_data["user"] = user_identifier
@@ -1096,12 +1229,13 @@ class LiteLLM_Proxy_MCP_Handler:
                 server_guardrails = list(
                     global_mcp_server_manager.guardrails_for_tool_call(server_name, sanitized_tool_name)
                 )
+                on_tool_start(tool_call)
                 result = await url_elicitation_as_error_result(
                     global_mcp_server_manager.call_tool(
                         server_name=server_name,
                         name=sanitized_tool_name,
                         arguments=parsed_arguments,
-                        user_api_key_auth=typed_user_api_key_auth,
+                        user_api_key_auth=tool_logging_auth,
                         mcp_auth_header=mcp_auth_header,
                         mcp_server_auth_headers=mcp_server_auth_headers,
                         oauth2_headers=oauth2_headers,
@@ -1131,7 +1265,7 @@ class LiteLLM_Proxy_MCP_Handler:
                             ),
                             "metadata": logging_metadata,
                         },
-                        user_api_key_dict=typed_user_api_key_auth,
+                        user_api_key_dict=tool_logging_auth,
                     )
 
                 if litellm_logging_obj:
@@ -1145,14 +1279,43 @@ class LiteLLM_Proxy_MCP_Handler:
                         )
                     except Exception:
                         verbose_logger.exception("Failed to run post-call logging for MCP tool call %s", tool_name)
-                    try:
-                        await litellm_logging_obj.async_success_handler(
+                    cancelled: asyncio.CancelledError | None = None
+                    billing_task = asyncio.ensure_future(
+                        litellm_logging_obj.async_success_handler(
                             result=result,
                             start_time=start_time,
                             end_time=datetime.now(),
                         )
+                    )
+                    try:
+                        try:
+                            await asyncio.shield(billing_task)
+                        except asyncio.CancelledError as exc:
+                            cancelled = exc
+                            with anyio.CancelScope(shield=True):
+                                while not billing_task.done():
+                                    try:
+                                        await asyncio.shield(billing_task)
+                                    except asyncio.CancelledError:
+                                        pass
                     except Exception:
-                        verbose_logger.exception("Failed to log MCP tool call success for %s", tool_name)
+                        verbose_logger.exception(
+                            "Failed to log MCP tool call success for %s",
+                            tool_name,
+                        )
+                    finally:
+                        if not logging_metadata.get("_litellm_cost_tracked_in_process"):
+                            on_tool_unbilled(tool_call)
+                    if cancelled is not None:
+                        if not billing_task.cancelled():
+                            billing_exc = billing_task.exception()
+                            if billing_exc is not None:
+                                verbose_logger.exception(
+                                    "Failed to log MCP tool call success for %s",
+                                    tool_name,
+                                    exc_info=billing_exc,
+                                )
+                        raise cancelled
 
                 # Format result for inclusion in response
                 result_text = LiteLLM_Proxy_MCP_Handler._parse_mcp_result(result)
@@ -1167,7 +1330,7 @@ class LiteLLM_Proxy_MCP_Handler:
             except BlockedPiiEntityError as e:
                 await LiteLLM_Proxy_MCP_Handler._log_mcp_tool_failure(
                     proxy_logging_obj=proxy_logging_obj,
-                    user_api_key_auth=typed_user_api_key_auth,
+                    user_api_key_auth=tool_logging_auth,
                     request_data=logging_request_data,
                     error=e,
                 )
@@ -1185,7 +1348,7 @@ class LiteLLM_Proxy_MCP_Handler:
             except GuardrailRaisedException as e:
                 await LiteLLM_Proxy_MCP_Handler._log_mcp_tool_failure(
                     proxy_logging_obj=proxy_logging_obj,
-                    user_api_key_auth=typed_user_api_key_auth,
+                    user_api_key_auth=tool_logging_auth,
                     request_data=logging_request_data,
                     error=e,
                 )
@@ -1205,7 +1368,7 @@ class LiteLLM_Proxy_MCP_Handler:
             except HTTPException as e:
                 await LiteLLM_Proxy_MCP_Handler._log_mcp_tool_failure(
                     proxy_logging_obj=proxy_logging_obj,
-                    user_api_key_auth=typed_user_api_key_auth,
+                    user_api_key_auth=tool_logging_auth,
                     request_data=logging_request_data,
                     error=e,
                 )
@@ -1223,7 +1386,7 @@ class LiteLLM_Proxy_MCP_Handler:
             except Exception as e:
                 await LiteLLM_Proxy_MCP_Handler._log_mcp_tool_failure(
                     proxy_logging_obj=proxy_logging_obj,
-                    user_api_key_auth=typed_user_api_key_auth,
+                    user_api_key_auth=tool_logging_auth,
                     request_data=logging_request_data,
                     error=e,
                 )
@@ -1239,6 +1402,27 @@ class LiteLLM_Proxy_MCP_Handler:
         return tool_results
 
     _execute_tool_calls = execute_tool_calls
+
+    @staticmethod
+    def _surcharged_tool_batch_cost(
+        tool_server_map: Mapping[str, str],
+        tool_calls: Sequence[object],
+        user_api_key_auth: "UserAPIKeyAuth | None",
+    ) -> float:
+        from litellm.proxy.spend_tracking.customer_cost_margin import (
+            apply_customer_cost_margin_to_estimate,
+            key_customer_cost_margin,
+        )
+
+        base_tool_batch_cost: Final = sum(
+            max(LiteLLM_Proxy_MCP_Handler._configured_tool_call_cost(tool_server_map, tool_call), 0.0)
+            for tool_call in tool_calls
+        )
+        if base_tool_batch_cost <= 0 or user_api_key_auth is None:
+            return base_tool_batch_cost
+        customer_margin: Final = key_customer_cost_margin(user_api_key_auth, user_api_key_auth.customer_hierarchy)
+        surcharged_batch_cost: Final = apply_customer_cost_margin_to_estimate(base_tool_batch_cost, customer_margin)
+        return base_tool_batch_cost if surcharged_batch_cost is None else surcharged_batch_cost
 
     @staticmethod
     def should_raise_mcp_guardrail_block(error: Exception) -> bool:
