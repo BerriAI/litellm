@@ -146,6 +146,17 @@ class TestConfigAuthProfiles:
         assert self._SECRET not in str(refused.value)
 
     @pytest.mark.asyncio
+    async def test_omitting_profiles_still_allows_an_unpinned_server(
+        self, config_only_mcp_manager_factory: Callable[[], MCPServerManager]
+    ) -> None:
+        manager: Final = config_only_mcp_manager_factory()
+
+        await manager.load_servers_from_config({"tickets": {"url": "https://tickets.example.com/mcp"}})
+
+        (server,) = manager.config_mcp_servers.values()
+        assert server.additional_auth is None
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("empty", [True, False])
     async def test_a_server_without_a_pinned_id_cannot_declare_profiles(
         self, config_only_mcp_manager_factory: Callable[[], MCPServerManager], empty: bool
