@@ -47,7 +47,6 @@ pub trait Callback: Send + Sync + 'static {
         self.handle(input, state)
     }
 
-    // No caller yet: a port that queues (s3_v2) loses unsent rows at shutdown until the host calls this.
     fn flush(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
@@ -76,7 +75,7 @@ pub trait ErasedCallback: Send + Sync + 'static {
     fn flush(&self) -> BoxFuture<'_, ()>;
 }
 
-fn typed<S: 'static>(state: Option<&RequestState>) -> Result<Option<&S>, CallbackError> {
+fn downcast_state<S: 'static>(state: Option<&RequestState>) -> Result<Option<&S>, CallbackError> {
     state
         .map(|state| {
             state
@@ -100,7 +99,7 @@ impl<C: Callback> ErasedCallback for C {
         input: &'a HookInput,
         state: Option<&'a RequestState>,
     ) -> BoxFuture<'a, HookOutput> {
-        match typed::<C::State>(state) {
+        match downcast_state::<C::State>(state) {
             Ok(state) => Callback::handle(self, input, state),
             Err(error) => Box::pin(async move { Err(error) }),
         }
@@ -112,7 +111,7 @@ impl<C: Callback> ErasedCallback for C {
         state: Option<&'a RequestState>,
         host: Host,
     ) -> BoxFuture<'a, HookOutput> {
-        match typed::<C::State>(state) {
+        match downcast_state::<C::State>(state) {
             Ok(state) => Callback::handle_hosted(self, input, state, host),
             Err(error) => Box::pin(async move { Err(error) }),
         }
@@ -168,7 +167,7 @@ mod tests {
 
     fn counting() -> Arc<dyn ErasedCallback> {
         Arc::new(Counting(Manifest {
-            selection: Selection::named("counting"),
+            selection: Selection::with_name("counting"),
             subscriptions: vec![Subscription::on(Hook::PreCall)],
             has_request_state: true,
         }))

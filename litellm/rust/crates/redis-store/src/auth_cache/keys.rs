@@ -1,13 +1,18 @@
 use litellm_python_compat::{Value, json};
+use sha2::{Digest, Sha256};
 
-/// One object the auth cache holds. `key` writes the bytes `main`'s Python writes for it. Some of
+pub(super) const LENS_PRIVACY_PREFIX: &str = "lens_user_privacy:\0";
+
+/// One object the auth cache holds. `key` writes the bytes Python writes for it. Some of
 /// those spellings are ambiguous (a bare user id, `{team_id}_{user_id}`, a JWT claim value holding
 /// `:`), so a key is never parsed back: writers name the object, and evictions carry wire keys.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum AuthObject {
     /// A virtual key, cached under its bare `hash_token` digest.
     Key(String),
     User(String),
+    LensUserPrivacy(String),
     Team(String),
     TeamAlias(String),
     /// The admission check's `LiteLLM_TeamMembership` row.
@@ -15,7 +20,7 @@ pub enum AuthObject {
         team_id: String,
         user_id: String,
     },
-    /// The budget reservation's copy of the same row, under a key of its own on `main`.
+    /// The budget reservation's copy of the same row, under a key of its own in Python.
     TeamMembershipReservation {
         user_id: String,
         team_id: String,
@@ -32,6 +37,18 @@ pub enum AuthObject {
     CustomerOrgAlias(String),
     /// The one customer app definition every app shares.
     CustomerAppDefinition,
+    CustomerApp {
+        resource_type: String,
+        resource_id: String,
+    },
+    CustomerAppAssociation {
+        scope: String,
+        app_id: String,
+        customer_id: String,
+    },
+    CustomerAppBudget(String),
+    CustomerAppKeyResource(String),
+    CustomerAppSharedProfiles,
     DefaultEndUserBudget(String),
     TeamMemberDefaultBudget(String),
     Tag(String),
@@ -50,6 +67,7 @@ pub enum AuthObject {
         claim_value: String,
     },
     AgentIdentity {
+        provider: String,
         tenant_id: String,
         client_id: String,
     },
@@ -61,6 +79,11 @@ impl AuthObject {
         match self {
             Self::Key(hashed_token) => hashed_token.clone(),
             Self::User(user_id) => user_id.clone(),
+            // Bare Postgres user IDs cannot contain NUL. A digest also keeps Redis hash tags out of the ID.
+            Self::LensUserPrivacy(user_id) => format!(
+                "{LENS_PRIVACY_PREFIX}{:x}",
+                Sha256::digest(user_id.as_bytes())
+            ),
             Self::Team(id) => format!("team_id:{id}"),
             Self::TeamAlias(alias) => format!("team_alias:{alias}"),
             Self::TeamMembership { team_id, user_id } => format!("{team_id}_{user_id}"),
@@ -78,6 +101,26 @@ impl AuthObject {
             Self::CustomerMember(id) => format!("customer_member_id:{id}"),
             Self::CustomerOrgAlias(alias) => format!("customer_org_alias:{alias}"),
             Self::CustomerAppDefinition => "customer_app_definition:global".to_owned(),
+            Self::CustomerApp {
+                resource_type,
+                resource_id,
+            } => format!(
+                "customer_app:{}",
+                json_strings(&[resource_type, resource_id])
+            ),
+            Self::CustomerAppAssociation {
+                scope,
+                app_id,
+                customer_id,
+            } => format!(
+                "customer_app_association:{}",
+                json_strings(&[scope, app_id, customer_id])
+            ),
+            Self::CustomerAppBudget(id) => format!("customer_app_budget:{id}"),
+            Self::CustomerAppKeyResource(hashed_token) => {
+                format!("customer_app_key_resource:{hashed_token}")
+            }
+            Self::CustomerAppSharedProfiles => "customer_app_shared_profiles".to_owned(),
             Self::DefaultEndUserBudget(id) => format!("default_end_user_budget:{id}"),
             Self::TeamMemberDefaultBudget(id) => format!("team_member_default_budget:{id}"),
             Self::Tag(name) => format!("tag:{name}"),
@@ -101,9 +144,13 @@ impl AuthObject {
                 Some(issuer) => format!("jwt_key_mapping:{issuer}:{claim_name}:{claim_value}"),
             },
             Self::AgentIdentity {
+                provider,
                 tenant_id,
                 client_id,
-            } => format!("agent_identity:{}", json_pair(tenant_id, client_id)),
+            } => format!(
+                "agent_identity:{}",
+                json_strings(&[provider, tenant_id, client_id])
+            ),
             Self::GlobalProxySpend => "default_user_id:spend".to_owned(),
         }
     }
@@ -115,17 +162,13 @@ impl AuthObject {
     }
 }
 
-/// `json.dumps((first, second))`.
-fn json_pair(first: &str, second: &str) -> String {
-    let pair = Value::List(vec![Value::from(first), Value::from(second)]);
-    json::dumps(&pair).expect("json.dumps never refuses a pair of strings")
-}
-
-/// `is_user_key_cache_key`: user-key objects are cached under a bare `hash_token` digest, every
-/// other object under a prefixed key.
-pub fn is_key_object(key: &str) -> bool {
-    key.len() == 64
-        && key
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+/// `json.dumps(tuple(items))`.
+fn json_strings(items: &[&String]) -> String {
+    let list = Value::List(
+        items
+            .iter()
+            .map(|item| Value::from(item.as_str()))
+            .collect(),
+    );
+    json::dumps(&list).expect("json.dumps never refuses a list of strings")
 }

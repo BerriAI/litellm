@@ -235,6 +235,18 @@ OUTPUT_COST_PER_TOKEN: Final = 0.002
 BATCH_PROMPT_TOKENS: Final = FIRST_LINE["prompt_tokens"] + SECOND_LINE["prompt_tokens"]
 BATCH_COMPLETION_TOKENS: Final = FIRST_LINE["completion_tokens"] + SECOND_LINE["completion_tokens"]
 BATCH_SPEND: Final = (BATCH_PROMPT_TOKENS * INPUT_COST_PER_TOKEN + BATCH_COMPLETION_TOKENS * OUTPUT_COST_PER_TOKEN) / 2
+CHAT_USAGE: Final = {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7}
+CHAT_SPEND: Final = (
+    CHAT_USAGE["prompt_tokens"] * INPUT_COST_PER_TOKEN + CHAT_USAGE["completion_tokens"] * OUTPUT_COST_PER_TOKEN
+)
+CHAT_COMPLETION: Final[dict[str, JsonValue]] = {
+    "id": "chatcmpl-$REQUEST_ID",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "gpt-4o-mini",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
+    "usage": CHAT_USAGE,
+}
 
 
 def test_completed_batch_spend_lands_under_batches_in_team_endpoint_activity(gateway: Gateway) -> None:
@@ -304,6 +316,81 @@ def test_completed_batch_spend_lands_under_batches_in_team_endpoint_activity(gat
         endpoint_metrics: Final = object_value(object_value(endpoints["/batches"])["metrics"])
         assert float(endpoint_metrics["spend"]) == pytest.approx(BATCH_SPEND), endpoints
         assert endpoint_metrics["total_tokens"] == BATCH_PROMPT_TOKENS + BATCH_COMPLETION_TOKENS, endpoints
+
+
+def test_a_key_retrieving_a_batch_its_teammate_already_paid_for_keeps_its_model_budget(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        scenario_id: Final = f"batch-teammate-{uuid.uuid4().hex[:12]}"
+        routes: Final = batch_routes("gpt-4o-mini").routes
+        chat_reply: Final = JsonResponse(content_type="application/json", body=CHAT_COMPLETION)
+        handle: Final = register_scenario(
+            scenario_id,
+            RoutedResponse(
+                content_type="application/x-routed", routes={**routes, "POST /chat/completions": chat_reply}
+            ),
+        )
+        scenario.cleanups.callback(delete_scenario, handle)
+        model: Final = scenario.model(
+            api_base=handle.api_base(),
+            input_cost_per_token=INPUT_COST_PER_TOKEN,
+            output_cost_per_token=OUTPUT_COST_PER_TOKEN,
+        )
+        chat: Final[dict[str, JsonValue]] = {
+            "model": model,
+            "messages": [{"role": "user", "content": "after the batch"}],
+        }
+        team: Final = scenario.team(models=[model])
+        payer: Final = scenario.key(team_id=team, models=[model])
+        teammate_budget: Final[JsonValue] = {
+            model: {"max_budget": CHAT_SPEND + BATCH_SPEND / 2, "budget_duration": "1d"}
+        }
+        teammate: Final = scenario.key(team_id=team, models=[model], model_max_budget=teammate_budget)
+        file_response: Final = gateway.request_multipart(
+            "/v1/files",
+            {"purpose": "batch", "model": model},
+            {"file": ("in.jsonl", batch_input_file(model), "application/jsonl")},
+            key=payer,
+        )
+        assert file_response.status_code == 200, file_response.text
+        batch_response: Final = gateway.request(
+            "POST",
+            "/v1/batches",
+            {
+                "input_file_id": string_value(JSON_OBJECT.validate_json(file_response.content)["id"]),
+                "endpoint": "/v1/chat/completions",
+                "completion_window": "24h",
+                "model": model,
+            },
+            key=payer,
+        )
+        assert batch_response.status_code == 200, batch_response.text
+        batch_id: Final = string_value(JSON_OBJECT.validate_json(batch_response.content)["id"])
+        paid_retrieval: Final = gateway.request("GET", f"/v1/batches/{batch_id}", key=payer)
+        assert paid_retrieval.status_code == 200, paid_retrieval.text
+        paid_rows: Final = eventually(
+            lambda: read_rows(
+                "SELECT spend FROM \"LiteLLM_SpendLogs\" WHERE api_key=%s AND call_type='aretrieve_batch'",
+                (sha256(payer.encode()).hexdigest(),),
+            ),
+            lambda values: len(values) == 1,
+            seconds=70,
+        )
+        assert float(paid_rows[0]["spend"]) == pytest.approx(BATCH_SPEND), dict(paid_rows[0])
+        teammate_retrieval: Final = gateway.request("GET", f"/v1/batches/{batch_id}", key=teammate)
+        assert teammate_retrieval.status_code == 200, teammate_retrieval.text
+        assert JSON_OBJECT.validate_json(teammate_retrieval.content)["status"] == "completed", teammate_retrieval.text
+        first_chat: Final = gateway.request("POST", "/v1/chat/completions", chat, key=teammate)
+        assert first_chat.status_code == 200, first_chat.text
+        eventually(
+            lambda: read_rows(
+                "SELECT spend FROM \"LiteLLM_SpendLogs\" WHERE api_key=%s AND call_type='acompletion'",
+                (sha256(teammate.encode()).hexdigest(),),
+            ),
+            lambda values: [float(value["spend"]) for value in values] == [pytest.approx(CHAT_SPEND)],
+            seconds=70,
+        )
+        second_chat: Final = gateway.request("POST", "/v1/chat/completions", chat, key=teammate)
+        assert second_chat.status_code == 200, second_chat.text
 
 
 def test_batch_reconciliation_delivers_each_configured_logger_once(gateway: Gateway, tmp_path: Path) -> None:

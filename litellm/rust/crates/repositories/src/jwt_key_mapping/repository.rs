@@ -5,6 +5,7 @@ use litellm_db::Call;
 use uuid::Uuid;
 
 use super::queries::{self, MappedClaim};
+use crate::database::DefaultSchema;
 use crate::{Database, Inserted, Side, database::Connections};
 
 const MAPPED_TOKEN: Call = Call {
@@ -48,7 +49,7 @@ impl JwtKeyMappingRepository {
 
     /// The hashed key an active mapping gives the claim in exactly the scope of `jwt_issuer`, where `None` is
     /// the issuer-agnostic scope. It never falls back from an issuer's scope to the agnostic one.
-    pub async fn mapped_token(
+    pub async fn find_mapped_token(
         &self,
         jwt_claim_name: &str,
         jwt_claim_value: &str,
@@ -56,21 +57,18 @@ impl JwtKeyMappingRepository {
     ) -> Result<Option<String>, litellm_db::Error> {
         let issuer = jwt_issuer.unwrap_or_default();
         self.database
-            .run(MAPPED_TOKEN, || async {
-                let mut session = self.database.session(Side::Read).await?;
-                queries::find_mapped_token(
-                    session.executor(),
-                    jwt_claim_name,
-                    jwt_claim_value,
-                    issuer,
-                )
-                .await
+            .run(MAPPED_TOKEN, || {
+                self.database
+                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                        queries::find_mapped_token(db, jwt_claim_name, jwt_claim_value, issuer)
+                            .await
+                    })
             })
             .await
     }
 
     /// Every claim, active or not, mapped to any of `tokens`, so their cached answers can be evicted.
-    pub async fn mapped_claims(
+    pub async fn find_mapped_claims(
         &self,
         tokens: &[String],
     ) -> Result<Vec<MappedClaim>, litellm_db::Error> {
@@ -78,9 +76,11 @@ impl JwtKeyMappingRepository {
             return Ok(Vec::new());
         }
         self.database
-            .run(MAPPED_CLAIMS, || async {
-                let mut session = self.database.session(Side::Read).await?;
-                queries::mapped_claims_for_tokens(session.executor(), tokens).await
+            .run(MAPPED_CLAIMS, || {
+                self.database
+                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                        queries::mapped_claims_for_tokens(db, tokens).await
+                    })
             })
             .await
     }
