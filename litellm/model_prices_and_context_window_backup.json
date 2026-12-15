@@ -276,7 +276,6 @@
     "abliteration/abliterated-model-large": {
         "cache_read_input_token_cost": 3e-07,
         "deprecation_date": "2026-12-24",
-        "deprecation_source": "https://docs.abliteration.ai/models",
         "input_cost_per_token": 3e-06,
         "litellm_provider": "abliteration",
         "max_input_tokens": 1000000,
