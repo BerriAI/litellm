@@ -1,0 +1,28 @@
+$ grep -A1 -E '^environment_variables' rig/legs/head_cfg_ec9332f412c/config.yaml
+environment_variables:
+  OTEL_IGNORE_CONTEXT_PROPAGATION: "true"
+
+$ ps eww 68794 | grep -o -E '(LITELLM_OTEL_V2|OTEL_IGNORE_CONTEXT_PROPAGATION)=[^ ]*'
+LITELLM_OTEL_V2=true
+
+$ curl -s -D rig/legs/head_cfg_ec9332f412c/headline.headers -o rig/legs/head_cfg_ec9332f412c/headline.body http://127.0.0.1:15856/v1/chat/completions -H "Authorization: Bearer $VKEY" -H 'Content-Type: application/json' -H 'traceparent: 00-8e18172ef9ee45229d848e6e26d1bc06-00f067aa0ba902b7-01' -H 'baggage: litellm.team.id=team-from-caller,user.id=user-from-caller,session.id=sess-2b50170e-f126-49f6-98f7-a52a76322978,litellm.metadata.user_api_key_alias=alias-from-caller,qa.tenant=acme' -d '{"model":"live-nano","user":"end-user-e1c778f8-d751-4f52-acfe-653e9a9b9534","messages":[{"role":"user","content":"Say hi in one word"}]}'; grep -i -E '^(HTTP/|traceresponse|x-litellm-call-id)' rig/legs/head_cfg_ec9332f412c/headline.headers
+HTTP/1.1 200 OK
+x-litellm-call-id: 15f5c5ae-aabe-4f0f-afb3-5d00db93b87c
+traceresponse: 00-75f61a5324a5b46eadaabeb0fdc8634a-0d1882481454d2da-03
+
+$ python3 rig/jaeger_spans.py 75f61a5324a5b46eadaabeb0fdc8634a
+POST /v1/chat/completions      parent=none (root)                  litellm.team.id=f118ea97-4d47-4e66-9feb-3f1d9e91bf54   alias=qa-own-alias       user.id=-
+auth /v1/chat/completions      parent=POST /v1/chat/completions    litellm.team.id=-                                      alias=-                  user.id=-
+route live-nano                parent=POST /v1/chat/completions    litellm.team.id=f118ea97-4d47-4e66-9feb-3f1d9e91bf54   alias=qa-own-alias       user.id=-
+chat live-nano                 parent=POST /v1/chat/completions    litellm.team.id=f118ea97-4d47-4e66-9feb-3f1d9e91bf54   alias=qa-own-alias       user.id=-
+
+$ grep 75f61a5324a5b46eadaabeb0fdc8634a rig/legs/head_cfg_ec9332f412c/mixpanel.jsonl | python3 -c 'import json,sys; [print(r["name"], "user.id =", r["attrs"].get("user.id")) for r in map(json.loads, sys.stdin)]'
+chat live-nano user.id = end-user-e1c778f8-d751-4f52-acfe-653e9a9b9534
+
+$ curl -s 'http://127.0.0.1:15856/spend/logs?request_id=15f5c5ae-aabe-4f0f-afb3-5d00db93b87c' -H "Authorization: Bearer $LITELLM_MASTER_KEY" | python3 -c 'import json,sys; r=json.load(sys.stdin)[0]; print({k: r.get(k) for k in ("session_id", "end_user", "request_tags")})'
+{'session_id': 'sess-2b50170e-f126-49f6-98f7-a52a76322978', 'end_user': 'end-user-e1c778f8-d751-4f52-acfe-653e9a9b9534', 'request_tags': ['tenant:acme', 'User-Agent: curl', 'User-Agent: curl/8.7.1']}
+
+$ curl -s -u "$LF_PK:$LF_SK" http://127.0.0.1:15890/api/public/traces/75f61a5324a5b46eadaabeb0fdc8634a | python3 -c 'import json,sys; print("langfuse sessionId:", json.load(sys.stdin).get("sessionId"))'
+langfuse sessionId: sess-2b50170e-f126-49f6-98f7-a52a76322978
+
+own team id for this key: f118ea97-4d47-4e66-9feb-3f1d9e91bf54
