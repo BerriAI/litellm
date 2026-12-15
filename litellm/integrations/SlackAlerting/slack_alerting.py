@@ -1380,7 +1380,9 @@ Model Info:
 
         return f"{base_url.rstrip('/')}/ui/onboarding?invitation_id={invitation.id}"
 
-    async def send_key_created_or_user_invited_email(self, webhook_event: WebhookEvent) -> bool:
+    async def send_key_created_or_user_invited_email(
+        self, webhook_event: WebhookEvent, virtual_key: str | None = None
+    ) -> bool:
         try:
             from litellm.proxy.utils import send_email
 
@@ -1426,7 +1428,7 @@ Model Info:
                     email_logo_url=email_logo_url,
                     recipient_email=recipient_email,
                     key_budget=key_budget,
-                    key_token=key_token,
+                    key_token=virtual_key or key_token,
                     base_url=base_url,
                     email_support_contact=email_support_contact,
                 )

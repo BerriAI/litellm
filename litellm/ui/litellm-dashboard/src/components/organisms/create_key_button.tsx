@@ -874,7 +874,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
       }
     </MountedFormField>
   );
-  const ownerEmailField = keyOwner === "another_user" && (
+  const ownerEmailField = (keyOwner === "you" || keyOwner === "another_user") && (
     <MountedFormField
       label={
         <span>
