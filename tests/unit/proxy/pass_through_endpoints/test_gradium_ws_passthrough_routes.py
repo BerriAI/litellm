@@ -36,6 +36,12 @@ TTS_PATH: Final = "/gradium/api/speech/tts"
 EU_TARGET: Final = "wss://eu.api.gradium.ai/api/speech/tts"
 VIRTUAL_KEY: Final = "-".join(("sk", "virtual"))
 MASTER_KEY: Final = "-".join(("sk", "master"))
+PASS_THROUGH_DEPLOYMENT: Final[Mapping[str, object]] = MappingProxyType(
+    {"api_key": "gradium-provider-key", "api_base": "https://eu.api.gradium.ai", "use_in_pass_through": True}
+)
+UNCONFIGURED_REASON: Final = (
+    "Gradium pass-through needs a Gradium deployment with api_key, api_base, and use_in_pass_through: true"
+)
 
 pytestmark: Final = pytest.mark.usefixtures("local_model_cost_map")
 
@@ -110,9 +116,15 @@ async def _serve(websocket: _FakeWebSocket, user_api_key_dict: UserAPIKeyAuth | 
     return relay
 
 
-def _configure_gradium(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("GRADIUM_API_KEY", "gradium-provider-key")
-    monkeypatch.setenv("GRADIUM_API_BASE", "https://eu.api.gradium.ai")
+def _configure_gradium(
+    monkeypatch: pytest.MonkeyPatch, litellm_params: Mapping[str, object] = PASS_THROUGH_DEPLOYMENT
+) -> None:
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router",
+        Router(
+            model_list=[{"model_name": "gradium-tts", "litellm_params": {"model": "gradium/default", **litellm_params}}]
+        ),
+    )
 
 
 def _setup(model_name: str) -> str:
@@ -203,28 +215,16 @@ async def test_gradium_tts_bills_at_the_connect_time_rate_after_a_cost_map_reloa
 
 
 @pytest.mark.asyncio
-async def test_gradium_tts_takes_key_and_base_from_a_pass_through_deployment_over_the_environment(
+async def test_gradium_tts_takes_key_and_base_from_the_pass_through_deployment_and_not_the_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _configure_gradium(monkeypatch)
-    llm_router: Final = Router(
-        model_list=[
-            {
-                "model_name": "gradium-tts",
-                "litellm_params": {
-                    "model": "gradium/default",
-                    "api_key": "deployment-provider-key",
-                    "api_base": "https://us.api.gradium.ai",
-                    "use_in_pass_through": True,
-                },
-            }
-        ]
+    monkeypatch.setenv("GRADIUM_API_KEY", "environment-provider-key")
+    _configure_gradium(
+        monkeypatch,
+        {"api_key": "deployment-provider-key", "api_base": "https://us.api.gradium.ai", "use_in_pass_through": True},
     )
 
-    with patch.multiple(  # test-quality-ok: the pass-through credential lookup reads this proxy_server global and the route has no injection seam for it
-        "litellm.proxy.proxy_server", llm_router=llm_router
-    ):
-        relay: Final = await _serve(_FakeWebSocket())
+    relay: Final = await _serve(_FakeWebSocket())
 
     assert [(call.target, call.custom_headers) for call in relay.calls] == [
         ("wss://us.api.gradium.ai/api/speech/tts", MappingProxyType({"x-api-key": "deployment-provider-key"}))
@@ -233,27 +233,29 @@ async def test_gradium_tts_takes_key_and_base_from_a_pass_through_deployment_ove
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("configured", "missing"),
+    "litellm_params",
     [
-        pytest.param({"GRADIUM_API_BASE": "https://eu.api.gradium.ai"}, "GRADIUM_API_KEY", id="no key"),
-        pytest.param({"GRADIUM_API_KEY": "gradium-provider-key"}, "GRADIUM_API_BASE", id="no base"),
+        pytest.param(
+            {"api_key": "gradium-provider-key", "api_base": "https://eu.api.gradium.ai"},
+            id="not marked for pass-through",
+        ),
+        pytest.param({"api_key": "gradium-provider-key", "use_in_pass_through": True}, id="no api_base"),
+        pytest.param({"api_base": "https://eu.api.gradium.ai", "use_in_pass_through": True}, id="no api_key"),
     ],
 )
-async def test_gradium_tts_closes_cleanly_when_provider_configuration_is_missing(
-    configured: Mapping[str, str], missing: str, monkeypatch: pytest.MonkeyPatch
+async def test_gradium_tts_closes_cleanly_without_a_complete_pass_through_deployment(
+    litellm_params: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv(missing, raising=False)
-    for name, value in configured.items():
-        monkeypatch.setenv(name, value)
+    """A key in the environment is not enough, since Gradium has no default host to send it to."""
+    monkeypatch.setenv("GRADIUM_API_KEY", "environment-provider-key")
+    _configure_gradium(monkeypatch, litellm_params)
     websocket: Final = _FakeWebSocket()
 
     relay: Final = await _serve(websocket)
 
     assert relay.calls == []
     assert websocket.accepts == []
-    assert websocket.closed is not None
-    assert websocket.closed[0] == 1011
-    assert missing in websocket.closed[1]
+    assert websocket.closed == (1011, UNCONFIGURED_REASON)
 
 
 @pytest.mark.asyncio
@@ -309,7 +311,6 @@ def _connect_with_a_key_allowed_only(models: list[str], query: str, relay: _Fake
         prisma_client=prisma_with_empty_config(),
         user_api_key_cache=cache,
         llm_model_list=None,
-        llm_router=None,
     ):
         with client.websocket_connect(f"{TTS_PATH}?{query}", headers={"Authorization": f"Bearer {VIRTUAL_KEY}"}):
             pass

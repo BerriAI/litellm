@@ -4645,11 +4645,8 @@ async def deepgram_speak_websocket_route(
     )
 
 
-_GRADIUM_WS_MISSING_KEY_REASON: Final = (
-    "Required 'GRADIUM_API_KEY' in environment to make pass-through calls to Gradium."
-)
-_GRADIUM_WS_MISSING_BASE_REASON: Final = (
-    "Required 'GRADIUM_API_BASE' in environment to make pass-through calls to Gradium."
+_GRADIUM_WS_UNCONFIGURED_REASON: Final = (
+    "Gradium pass-through needs a Gradium deployment with api_key, api_base, and use_in_pass_through: true"
 )
 _GRADIUM_WS_UNPRICED_REASON: Final = (
     "No character price for '{registry_key}': add it to the model cost map to enable it"
@@ -4668,15 +4665,12 @@ async def gradium_tts_websocket_route(
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(gradium_tts_user_api_key_auth)],
     relay: Annotated[_WebsocketRelay, Depends(_websocket_relay)],
 ) -> None:
-    credentials: Final = passthrough_endpoint_router.get_proxy_wide_credentials(
+    credentials: Final = passthrough_endpoint_router.get_proxy_wide_deployment_credentials(
         custom_llm_provider=litellm.LlmProviders.GRADIUM.value
     )
-    if credentials is None:
-        await websocket.close(code=1011, reason=_GRADIUM_WS_MISSING_KEY_REASON)
-        return
-    api_base: Final = credentials.api_base or get_secret_str("GRADIUM_API_BASE")
-    if not api_base:
-        await websocket.close(code=1011, reason=_GRADIUM_WS_MISSING_BASE_REASON)
+    api_base: Final = None if credentials is None else credentials.api_base
+    if credentials is None or not api_base:
+        await websocket.close(code=1011, reason=_GRADIUM_WS_UNCONFIGURED_REASON)
         return
 
     await websocket.accept(subprotocol=_negotiated_websocket_subprotocol(websocket))
