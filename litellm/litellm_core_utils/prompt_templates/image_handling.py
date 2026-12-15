@@ -260,6 +260,9 @@ _GZIP_OR_ZLIB_WINDOW_BITS: Final = zlib.MAX_WBITS | 32
 _RAW_DEFLATE_WINDOW_BITS: Final = -zlib.MAX_WBITS
 _COMPRESSION_HEADER_SIZE: Final = 2
 _MAX_WIRE_BYTES_PER_LIMIT_BYTE: Final = 2
+_DECODE_CPU_GRACE_SECONDS: Final = 0.25
+_MIN_DECODED_BYTES_PER_CPU_SECOND: Final = 50 * 1024 * 1024
+_LAYER_SLICE_BYTES: Final = 64 * 1024
 _CODINGS_NEEDING_A_PACKAGE: Final = frozenset({"br", "zstd"})
 _LZW_CODINGS: Final = frozenset({"compress", "x-compress"})
 _LZW_MAGIC: Final = b"\x1f\x9d"
@@ -285,8 +288,8 @@ def _identity_prefix(chunk: bytes, limit: int) -> _Decoded:
     return _Decoded(chunk[:limit], finished=False)
 
 
-def _invalid_body(error: Exception) -> httpx.DecodingError:
-    return httpx.DecodingError(f"Error: The compressed media body is invalid: {error}")
+def _invalid_body(error: Exception) -> ImageFetchError:
+    return ImageFetchError(f"Error: The compressed media body is invalid: {error}")
 
 
 class _Decompressor(Protocol):
@@ -492,9 +495,27 @@ def _without_lzw_body(response: Response, decoded: bytes) -> bytes:
 
 
 @dataclass(slots=True)
+class _DecodeBudget:
+    cpu_seconds: float = 0.0
+    decoded_bytes: int = 0
+
+    def __call__(
+        self, decode: Callable[[bytes, int], _Decoded], chunk: bytes, limit: int, *, credited: bool = True
+    ) -> _Decoded:
+        started: Final = time.thread_time()
+        decoded: Final = decode(chunk, limit)
+        self.cpu_seconds += time.thread_time() - started
+        self.decoded_bytes += len(decoded.data) if credited else 0
+        if self.cpu_seconds > _DECODE_CPU_GRACE_SECONDS + self.decoded_bytes / _MIN_DECODED_BYTES_PER_CPU_SECOND:
+            raise litellm.ImageFetchError("Error: Decoding the compressed media body took too much CPU time")
+        return decoded
+
+
+@dataclass(slots=True)
 class _WireLimited:
     decode: Callable[[bytes, int], _Decoded]
     max_wire_bytes: int
+    budget: _DecodeBudget
     wire_bytes: int = 0
 
     def __call__(self, chunk: bytes, limit: int) -> _Decoded:
@@ -503,27 +524,47 @@ class _WireLimited:
                 f"Error: The compressed media body is larger than {self.max_wire_bytes} bytes"
             )
         self.wire_bytes += len(chunk)
-        return self.decode(chunk, limit)
+        return self.budget(self.decode, chunk, limit)
 
 
 def _streaming_decoder(
-    codings: tuple[str, ...], first_chunk: bytes, max_bytes: int
+    codings: tuple[str, ...], first_chunk: bytes, max_bytes: int, budget: _DecodeBudget
 ) -> Callable[[bytes, int], _Decoded]:
     match codings:
         case (coding,):
-            return _WireLimited(_LAYER_DECODERS[coding](first_chunk), _MAX_WIRE_BYTES_PER_LIMIT_BYTE * max_bytes)
+            return _WireLimited(
+                _LAYER_DECODERS[coding](first_chunk), _MAX_WIRE_BYTES_PER_LIMIT_BYTE * max_bytes, budget
+            )
         case _:
             return _identity_prefix
 
 
-def _decoded_layer(data: bytes, coding: str, max_bytes: int) -> bytes:
-    return data if len(data) >= max_bytes else _LAYER_DECODERS[coding](data)(data, max_bytes).data
+def _decoded_prefix(decode: Callable[[bytes, int], _Decoded], chunks: Iterable[bytes], max_bytes: int) -> bytes:
+    body: Final = bytearray()
+    for decoded in (decode(chunk, max_bytes - len(body)) for chunk in chunks):
+        body.extend(decoded.data)
+        if decoded.finished or len(body) >= max_bytes:
+            break
+    return bytes(body)
 
 
-def _decoded_layers(codings: tuple[str, ...], body: bytes, max_bytes: int) -> bytes:
+def _decoded_layer(data: bytes, coding: str, max_bytes: int, budget: _DecodeBudget, *, credited: bool) -> bytes:
+    if len(data) >= max_bytes:
+        return data
+    decode: Final = _LAYER_DECODERS[coding](data)
+    slices: Final = (data[start : start + _LAYER_SLICE_BYTES] for start in range(0, len(data), _LAYER_SLICE_BYTES))
+    return _decoded_prefix(lambda piece, limit: budget(decode, piece, limit, credited=credited), slices, max_bytes)
+
+
+def _decoded_layers(codings: tuple[str, ...], body: bytes, max_bytes: int, budget: _DecodeBudget) -> bytes:
     if len(codings) < 2:
         return body
-    return reduce(lambda data, coding: _decoded_layer(data, coding, max_bytes), reversed(codings), body)
+    inner: Final = reduce(
+        lambda data, coding: _decoded_layer(data, coding, max_bytes, budget, credited=False),
+        reversed(codings[1:]),
+        body,
+    )
+    return _decoded_layer(inner, codings[0], max_bytes, budget, credited=True)
 
 
 def _deadline_after(timeout: float | httpx.Timeout | None) -> float:
@@ -548,13 +589,10 @@ def _body_within(response: Response, max_bytes: int, deadline: float) -> bytes:
     chunks: Final = _chunks_before(response.iter_raw(), deadline)
     first: Final = _leading_bytes(chunks)
     codings: Final = _content_codings(response, first)
-    decode: Final = _streaming_decoder(codings, first, max_bytes)
-    body: Final = bytearray()
-    for decoded in (decode(chunk, max_bytes - len(body)) for chunk in chain((first,), chunks)):
-        body.extend(decoded.data)
-        if decoded.finished or len(body) >= max_bytes:
-            break
-    return _without_lzw_body(response, _decoded_layers(codings, bytes(body), max_bytes))
+    budget: Final = _DecodeBudget()
+    decode: Final = _streaming_decoder(codings, first, max_bytes, budget)
+    body: Final = _decoded_prefix(decode, chain((first,), chunks), max_bytes)
+    return _without_lzw_body(response, _decoded_layers(codings, body, max_bytes, budget))
 
 
 @dataclass(frozen=True, slots=True)
@@ -596,13 +634,14 @@ async def _async_decoded_prefix(response: Response, max_bytes: int) -> bytes:
     chunks: Final = response.aiter_raw()
     first: Final = await _async_leading_bytes(chunks)
     codings: Final = _content_codings(response, first)
-    decode: Final = _streaming_decoder(codings, first, max_bytes)
+    budget: Final = _DecodeBudget()
+    decode: Final = _streaming_decoder(codings, first, max_bytes, budget)
     body: Final = bytearray()
     async for decoded in (decode(chunk, max_bytes - len(body)) async for chunk in _starting_with(first, chunks)):
         body.extend(decoded.data)
         if decoded.finished or len(body) >= max_bytes:
             break
-    return _without_lzw_body(response, _decoded_layers(codings, bytes(body), max_bytes))
+    return _without_lzw_body(response, _decoded_layers(codings, bytes(body), max_bytes, budget))
 
 
 @dataclass(frozen=True, slots=True)
