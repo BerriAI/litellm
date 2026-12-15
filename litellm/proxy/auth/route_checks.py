@@ -86,6 +86,17 @@ _PROXY_ADMIN_VIEW_ONLY_BLOCKED_KEY_SUFFIXES: Final = ("/regenerate", "/reset_spe
 _LLM_API_ROUTE_GROUPS: Final = frozenset(("llm_api_routes", "llm_api_routes_without_mcp"))
 _EU_JEV_DECISION_ROUTE: Final = "/eu_jev/v1/systemone"
 _AUTH_ENFORCED_PASS_THROUGH_ROUTE_GROUPS: Final = frozenset(("openai_routes", *_LLM_API_ROUTE_GROUPS))
+_METHOD_SCOPED_ROUTE_GROUPS: Final[Mapping[str, tuple[tuple[str, str], ...]]] = {
+    "skill_hub_catalog_routes": (
+        ("GET", "/skill-hub/skills"),
+        ("GET", "/skill-hub/skills/{name}"),
+        ("GET", "/skill-hub/skills/{name}/archive"),
+    ),
+    "skill_hub_upload_routes": (("POST", "/skill-hub/skills/upload"),),
+}
+"""Groups a key's ``allowed_routes`` may name that grant a path for one HTTP method alone, so reading a
+skill cannot reach the update or delete on the same path. They are kept out of ``LiteLLMRoutes``
+because everything else that reads that table, the JWT route lists included, matches by path only."""
 
 # Writes that only touch the caller's own credential row (BYOK connections and
 # per-user MCP credentials). Method-scoped because the generic credential CRUD
@@ -216,6 +227,10 @@ class RouteChecks:
         # explicit check for allowed routes (exact match or prefix match)
         for allowed_route in valid_token.allowed_routes:
             if RouteChecks._route_matches_allowed_route(route=route, allowed_route=allowed_route):
+                return True
+            if allowed_route in _METHOD_SCOPED_ROUTE_GROUPS and RouteChecks._is_method_scoped_route(
+                route, request, _METHOD_SCOPED_ROUTE_GROUPS[allowed_route]
+            ):
                 return True
 
         ## check if 'allowed_route' is a field name in LiteLLMRoutes
@@ -790,12 +805,14 @@ class RouteChecks:
 
     @staticmethod
     def is_self_scoped_credential_route(route: str, request: Request | None) -> bool:
+        return RouteChecks._is_method_scoped_route(route, request, _SELF_SCOPED_CREDENTIAL_ROUTES)
+
+    @staticmethod
+    def _is_method_scoped_route(route: str, request: Request | None, scoped_routes: Iterable[tuple[str, str]]) -> bool:
         method: Final = RouteChecks.get_request_method(request)
-        if method is None:
-            return False
         return any(
             method == expected_method and RouteChecks.check_route_access(route=route, allowed_routes=(pattern,))
-            for expected_method, pattern in _SELF_SCOPED_CREDENTIAL_ROUTES
+            for expected_method, pattern in scoped_routes
         )
 
     @staticmethod
