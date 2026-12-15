@@ -22506,8 +22506,8 @@ _GENERAL_SETTINGS_UI_LITELLM_FIELDS: Final[dict[str, GeneralSettingsUILiteLLMFie
     "strip_base64_files_from_logs": {
         "type": "Boolean",
         "description": (
-            "Drops file, image, audio and video parts from the request messages in the standard logging payload "
-            "that callbacks receive, keeping the text parts. The request sent to the provider is unchanged."
+            "Drops file, image, audio, and video parts from the request messages that logging callbacks receive, "
+            "keeping the text parts. The request sent to the provider is unchanged."
         ),
     },
     "personal_key_model_access_from_teams": {
