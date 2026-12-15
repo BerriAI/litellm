@@ -8,6 +8,7 @@ import pytest
 from integration._support.oauth_server import oauth_server
 from integration._support.redis_process import owned_redis
 from integration._support.wire import Reply, Request, Wire, wire_server
+from redis import Redis
 
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_cache import RedisCache
@@ -15,11 +16,45 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helpe
 from litellm.proxy.mcp_server.outbound_credentials.adapter import to_server_spec, to_subject
 from litellm.proxy.mcp_server.outbound_credentials.client_credentials import ClientCredentialsTokenSource
 from litellm.proxy.mcp_server.outbound_credentials.dual_cache_token_backend import DualCacheTokenCacheBackend
+from litellm.proxy.mcp_server.outbound_credentials.oauth_token_store import CachedOAuthTokenStore, OAuthToken
 from litellm.proxy.mcp_server.outbound_credentials.resolver import UpstreamCredentialProvider
 from litellm.proxy.mcp_server.outbound_credentials.result import Ok
 from litellm.proxy.mcp_server.outbound_credentials.token_cache_codec import OAuthTokenCacheCodec
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+
+@pytest.mark.asyncio
+async def test_workers_share_only_tokens_with_whole_seconds_left_after_skew(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", token_urlsafe())
+    codec: Final = OAuthTokenCacheCodec(encrypt_value_helper, partial(decrypt_value_helper, key="mcp"))
+    short: Final = OAuthToken(access_token=token_urlsafe(), expires_at=160.999)
+    longer: Final = OAuthToken(access_token=token_urlsafe(), expires_at=162.75)
+
+    class Source:
+        async def fetch(self, user_id: str, server_id: str) -> OAuthToken:
+            return short if server_id == "short" else longer
+
+    with owned_redis(tmp_path) as redis, Redis(host=redis.host, port=redis.port) as client:
+        shared: Final = RedisCache(host=redis.host, port=redis.port)
+        try:
+            writer: Final = DualCacheTokenCacheBackend(DualCache(redis_cache=shared), codec)
+            reader: Final = DualCacheTokenCacheBackend(DualCache(redis_cache=shared), codec)
+            store: Final = CachedOAuthTokenStore(
+                Source(), backend=writer, default_ttl_seconds=300, expiry_skew_seconds=60, clock=lambda: 100
+            )
+            assert await store.fetch("user", "short") == short
+            assert "cmdstat_set" not in client.info("commandstats")
+            assert await writer.get("user", "short") is None
+            assert await reader.get("user", "short") is None
+            assert await store.fetch("user", "longer") == longer
+            assert 0 < client.pttl("mcp:per_user_token:user:longer") <= 2000
+            cached: Final = await reader.get("user", "longer")
+            assert cached is not None and cached.access_token == longer.access_token
+        finally:
+            await shared.disconnect()
 
 
 async def _call(server: MCPServer, upstream: Wire, redis: RedisCache) -> tuple[str, ...]:

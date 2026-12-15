@@ -1,5 +1,7 @@
 """Tests for the DualCache-backed token cache backend: encrypted round-trip, key, TTL, miss."""
 
+from secrets import token_urlsafe
+
 import pytest
 
 from litellm.proxy.mcp_server.outbound_credentials.dual_cache_token_backend import (
@@ -75,10 +77,19 @@ async def test_undecryptable_blob_is_a_miss():
 
 
 @pytest.mark.asyncio
-async def test_non_positive_ttl_is_not_written():
+@pytest.mark.parametrize("ttl", [-1.0, 0.0, 0.001, 0.999])
+async def test_no_write_without_a_whole_second_left(ttl: float) -> None:
     cache = _FakeCache()
-    await _backend(cache).set("alice", "srv", OAuthToken(access_token="at"), 0.0)
-    assert cache.values == {}  # an already-expired token is not cached
+    await _backend(cache).set("alice", "srv", OAuthToken(access_token=token_urlsafe()), ttl)
+    assert cache.values == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("ttl", "seconds"), [(1.0, 1), (1.001, 1), (1.999, 1), (2.0, 2)])
+async def test_writes_only_whole_seconds_within_the_remaining_lifetime(ttl: float, seconds: int) -> None:
+    cache = _FakeCache()
+    await _backend(cache).set("alice", "srv", OAuthToken(access_token=token_urlsafe()), ttl)
+    assert cache.ttls == {"mcp:per_user_token:alice:srv": seconds}
 
 
 @pytest.mark.asyncio
