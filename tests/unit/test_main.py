@@ -8884,6 +8884,54 @@ def test_speech_openai_compatible_keeps_stream_format_from_the_provider(
 
 
 @pytest.mark.parametrize(
+    "format_fields",
+    [
+        {"extra_body": {"response_format": "pcm"}},
+        {"response_format": "wav", "extra_body": {"response_format": "pcm"}},
+        {"response_format": "pcm"},
+    ],
+    ids=["nested", "nested-over-top-level", "top-level"],
+)
+def test_speech_openai_compatible_labels_unlabelled_audio_with_the_format_it_sent(
+    respx_mock: respx.MockRouter, format_fields: dict[str, object]
+):
+    raw_pcm: Final = bytes(480)
+    route: Final = respx_mock.post("https://vllm.internal/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=raw_pcm, headers={"content-type": "application/octet-stream"})
+    )
+
+    response: Final = litellm.speech(
+        model="hosted_vllm/Qwen/Qwen3-TTS-12Hz-1.7B",
+        input="Salom.",
+        voice="Vivian",
+        api_base="https://vllm.internal/v1",
+        api_key="vllm-key",
+        **format_fields,
+    )
+
+    assert json.loads(route.calls.last.request.content)["response_format"] == "pcm"
+    assert response.content == raw_pcm
+    assert response.content_type == "audio/pcm"
+
+
+def test_speech_openai_compatible_keeps_the_upstream_audio_content_type(respx_mock: respx.MockRouter):
+    respx_mock.post("https://vllm.internal/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/L16; rate=24000"})
+    )
+
+    response: Final = litellm.speech(
+        model="hosted_vllm/Qwen/Qwen3-TTS-12Hz-1.7B",
+        input="Salom.",
+        voice="Vivian",
+        api_base="https://vllm.internal/v1",
+        api_key="vllm-key",
+        response_format="pcm",
+    )
+
+    assert response.content_type == "audio/L16; rate=24000"
+
+
+@pytest.mark.parametrize(
     "deployment_credential",
     [
         {"aws_secret_access_key": "aws-secret"},

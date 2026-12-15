@@ -9906,7 +9906,7 @@ def speech(
             speech_request_kwargs.get("drop_params") or litellm.drop_params
         ):
             raise litellm.BadRequestError(
-                message="'extra_body' must be a JSON object for OpenAI TTS",
+                message="'extra_body' must be a JSON object",
                 model=model,
                 llm_provider=custom_llm_provider,
             )

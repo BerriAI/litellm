@@ -10,6 +10,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils import model_cost_table
+from litellm.litellm_core_utils.audio_utils.utils import resolve_speech_media_type
 from litellm.types.llms.openai import HttpxBinaryResponseContent
 from litellm.types.utils import CompletionTokensDetailsWrapper, Usage
 
@@ -413,13 +414,29 @@ def _audio_headers(headers: httpx.Headers, response_format: object) -> httpx.Hea
     return httpx.Headers((*kept, ("content-type", media_type)))
 
 
+def _labelled_as_sent_audio(raw_response: httpx.Response, response_format: object) -> HttpxBinaryResponseContent:
+    unchanged: Final = HttpxBinaryResponseContent(response=raw_response)
+    media_type: Final = resolve_speech_media_type(
+        unchanged.content_type, response_format if isinstance(response_format, str) else None
+    )
+    if (unchanged.content_type or "").lower().startswith(media_type):
+        return unchanged
+    raw_response.headers = httpx.Headers(  # rebind-ok: the provider response is what streams the audio to the caller
+        (
+            *((name, value) for name, value in raw_response.headers.multi_items() if name.lower() != "content-type"),
+            ("content-type", media_type),
+        )
+    )
+    return HttpxBinaryResponseContent(response=raw_response)
+
+
 def speech_response_with_usage(
     raw_response: httpx.Response, model: str, optional_params: Mapping[str, object]
 ) -> HttpxBinaryResponseContent:
     """The speech response the caller gets. The SSE answer we asked for is decoded back to audio with its usage."""
     unchanged: Final = HttpxBinaryResponseContent(response=raw_response)
     if not wants_usage_stream(model, optional_params) or not (unchanged.content_type or "").startswith(_SSE_MEDIA_TYPE):
-        return unchanged
+        return _labelled_as_sent_audio(raw_response, optional_params.get("response_format"))
     response_format: Final = optional_params.get("response_format")
     headers: Final = _audio_headers(raw_response.headers, response_format)
     decoder: Final = SpeechUsageDecoder(response_format, optional_params.get("speed"))
