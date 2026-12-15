@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { renderWithProviders } from "@/../tests/test-utils";
 import AddPluginForm from "./add_plugin_form";
 import { importSkillHubSkill, scanDraftSkill, uploadSkillHubSkill } from "@/components/networking";
+import { toast } from "@/lib/toast";
 
 vi.mock("@/components/networking", () => ({
   importSkillHubSkill: vi.fn().mockResolvedValue({ id: "skill" }),
@@ -259,6 +260,18 @@ describe("AddPluginForm", () => {
     submit();
     await waitFor(() =>
       expect(uploadSkill).toHaveBeenCalledWith("sk-test", file, "", { skill: undefined, metadata: { name: "review" } }),
+    );
+  });
+
+  it("imports a GitHub browser URL in one step without requiring manual Git ref input", async () => {
+    const browserUrl = "https://github.com/anthropics/skills/tree/main/skills/brand-guidelines";
+    importSkill.mockResolvedValueOnce({ id: "skill-2", name: "brand-guidelines" });
+    openImport(browserUrl);
+    expect(screen.getByText(/Detected:.*anthropics\/skills.*skills\/brand-guidelines/)).toBeInTheDocument();
+    submit();
+    await waitFor(() => expect(importSkill).toHaveBeenCalledWith("sk-test", { url: browserUrl }));
+    expect(toast.success).toHaveBeenCalledWith(
+      "Loaded brand-guidelines into LiteLLM. Teammates can install it without GitHub access.",
     );
   });
 

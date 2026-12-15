@@ -117,12 +117,21 @@ describe("skill form payloads", () => {
     expect(buildSkillUpdate(replacement, authored)).toEqual({ ...intent, source });
     expect(buildSkillUpdate({ ...replacement, mode: "metadata" }, authored)).toEqual(intent);
     const browserUrl = `${imported.url}/tree/release/v2/skills/review`;
-    for (const mode of ["replace", "import"] as const) {
-      const unresolved = { ...replacement, mode, url: browserUrl, ref: "" };
-      expect(skillFormSchema(authored).safeParse(unresolved).error?.issues).toContainEqual(
-        expect.objectContaining({ path: ["ref"] }),
-      );
-    }
+    const unresolvedReplace = { ...replacement, mode: "replace" as const, url: browserUrl, ref: "" };
+    expect(skillFormSchema(authored).safeParse(unresolvedReplace).error?.issues).toContainEqual(
+      expect.objectContaining({ path: ["ref"] }),
+    );
+    const autoBrowserValues = {
+      ...imported,
+      url: browserUrl,
+      ref: "",
+      path: "",
+      skill: "",
+    };
+    const autoBrowserImport = skillFormSchema().parse(autoBrowserValues);
+    expect(buildSkillImport(autoBrowserImport)).toMatchObject({ url: browserUrl });
+    expect(buildSkillImport(autoBrowserImport)?.ref).toBeUndefined();
+    expect(buildSkillImport(autoBrowserImport)?.path).toBeUndefined();
     for (const revision of ["release%2Fv2", "a".repeat(40)]) {
       const unambiguous = { ...values, ref: "", url: values.url.replace("release/v2", revision) };
       expect(skillFormSchema().safeParse(unambiguous).success).toBe(true);

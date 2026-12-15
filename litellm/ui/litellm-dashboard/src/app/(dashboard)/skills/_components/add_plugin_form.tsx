@@ -59,6 +59,20 @@ const ADVANCED_FIELDS = [
   "homepage",
 ] as const;
 
+const IMPORT_ADVANCED_FIELDS = [
+  "skill",
+  "ref",
+  "path",
+  "gitHost",
+  "accessToken",
+  "name",
+  "description",
+  "version",
+  ...ADVANCED_FIELDS,
+] as const;
+
+const URL_PLACEHOLDER = "https://github.com/org/repo/tree/main/skills/my-skill";
+
 interface AddPluginFormProps {
   visible: boolean;
   onClose: () => void;
@@ -137,7 +151,7 @@ function resolveSourceSelectorMeta(
   sourceRef: string,
 ) {
   const sourcePreview = source?.preview;
-  const needsRef = requiresBrowserRefConfirmation(sourcePreview, sourceRef);
+  const needsRef = mode !== "import" && requiresBrowserRefConfirmation(sourcePreview, sourceRef);
   const displayPreview = needsRef ? null : sourcePreview;
   const isArchive = sourcePreview?.parsed.source === "archive";
   const archivePathLock: "archive" | undefined = isArchive ? "archive" : undefined;
@@ -192,8 +206,8 @@ function SkillSourceSelectors({ form, mode }: SkillSourceSelectorsProps) {
         </FormField>
       ))}
       {mode === "import" && <SkillImportAuthFields form={form} sourceUrl={sourceUrl} />}
-      <p className="text-sm text-muted-foreground">{t(`skills.addForm.${mode}Hint`)}</p>
-      {displayPreview && (
+      {mode !== "import" && <p className="text-sm text-muted-foreground">{t(`skills.addForm.${mode}Hint`)}</p>}
+      {mode !== "import" && displayPreview && (
         <p className="text-sm text-muted-foreground">
           {t("skills.addForm.detected", { source: displayPreview.label })}
         </p>
@@ -202,15 +216,55 @@ function SkillSourceSelectors({ form, mode }: SkillSourceSelectorsProps) {
   );
 }
 
+function SkillUrlStorageField({
+  form,
+  sourceUrl,
+  changeMode,
+}: {
+  form: UseFormReturn<SkillFormValues>;
+  sourceUrl: string;
+  changeMode: (value: string) => void;
+}) {
+  const { t } = useTranslation();
+  const urlModes = availableSkillUrlModes(sourceUrl);
+  return (
+    <FormField
+      control={form.control}
+      name="mode"
+      label={t("skills.addForm.urlStorage")}
+      description={t("skills.addForm.urlStorageHint")}
+    >
+      {({ value }) => (
+        <RadioGroup
+          value={value}
+          onValueChange={changeMode}
+          aria-label={t("skills.addForm.urlStorage")}
+          className="gap-3"
+        >
+          {URL_SKILL_SOURCES.map((option) => (
+            <label key={option} className="flex items-center gap-2 text-sm has-[[aria-disabled=true]]:opacity-50">
+              <RadioGroupItem value={option} disabled={!urlModes.some((mode) => mode === option)} />
+              {t(`skills.addForm.urlModes.${option}`)}
+            </label>
+          ))}
+        </RadioGroup>
+      )}
+    </FormField>
+  );
+}
+
 function SkillSourceFields({
   form,
   skill,
+  submission,
   changeMode,
-}: SkillFormFieldsProps & { changeMode: (value: string) => void }) {
+}: SkillFormFieldsProps & Pick<AddPluginFormProps, "submission"> & { changeMode: (value: string) => void }) {
   const { t } = useTranslation();
   const mode = form.watch("mode");
   const sourceUrl = form.watch("url");
-  const urlModes = availableSkillUrlModes(sourceUrl);
+  const sourcePath = form.watch("path");
+  const sourceRef = form.watch("ref");
+  const gitHost = form.watch("gitHost");
   const changeSourceMode = (previousUrl: string, nextUrl: string) => {
     if (skill) return;
     const previous = availableSkillUrlModes(previousUrl);
@@ -249,38 +303,52 @@ function SkillSourceFields({
       </FormField>
     );
   }
+  const importPreview =
+    mode === "import" ? parseSkillImportSource(sourceUrl, sourcePath, sourceRef, { gitHost })?.preview : null;
+  const hasImportAdvancedOpen =
+    IMPORT_ADVANCED_FIELDS.some((field) => form.formState.errors[field]) || isCustomGitImportHost(sourceUrl);
   return (
     <>
-      <FormField key="url" control={form.control} name="url" label={t("skills.addForm.neutralLabels.url")}>
+      <FormField
+        key="url"
+        control={form.control}
+        name="url"
+        label={t("skills.addForm.neutralLabels.url")}
+        description={mode === "import" ? t("skills.addForm.importShortHint") : undefined}
+      >
         {(field) => (
-          <Input {...field} onChange={(event) => handleUrlChange(field.onChange, event.target.value)} />
+          <Input
+            {...field}
+            placeholder={mode === "import" ? URL_PLACEHOLDER : undefined}
+            onChange={(event) => handleUrlChange(field.onChange, event.target.value)}
+          />
         )}
       </FormField>
-      {!skill && (
-        <FormField
-          control={form.control}
-          name="mode"
-          label={t("skills.addForm.urlStorage")}
-          description={t("skills.addForm.urlStorageHint")}
-        >
-          {({ value }) => (
-            <RadioGroup
-              value={value}
-              onValueChange={changeMode}
-              aria-label={t("skills.addForm.urlStorage")}
-              className="gap-3"
-            >
-              {URL_SKILL_SOURCES.map((option) => (
-                <label key={option} className="flex items-center gap-2 text-sm has-[[aria-disabled=true]]:opacity-50">
-                  <RadioGroupItem value={option} disabled={!urlModes.some((mode) => mode === option)} />
-                  {t(`skills.addForm.urlModes.${option}`)}
-                </label>
-              ))}
-            </RadioGroup>
+      {mode === "import" ? (
+        <>
+          {importPreview && (
+            <p className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200">
+              {t("skills.addForm.detected", { source: importPreview.label })}
+            </p>
           )}
-        </FormField>
+          <details open={hasImportAdvancedOpen || undefined} className="space-y-4">
+            <summary className="cursor-pointer text-sm font-medium text-muted-foreground">
+              {t("skills.addForm.advancedImportOptions")}
+            </summary>
+            <FieldGroup>
+              {!skill && <SkillUrlStorageField form={form} sourceUrl={sourceUrl} changeMode={changeMode} />}
+              <SkillSourceSelectors form={form} mode={mode} />
+              <SkillMetadataFields form={form} skill={skill} />
+              <SkillVersionField form={form} skill={skill} submission={submission} />
+            </FieldGroup>
+          </details>
+        </>
+      ) : (
+        <>
+          {!skill && <SkillUrlStorageField form={form} sourceUrl={sourceUrl} changeMode={changeMode} />}
+          <SkillSourceSelectors form={form} mode={mode} />
+        </>
       )}
-      <SkillSourceSelectors form={form} mode={mode} />
     </>
   );
 }
@@ -412,8 +480,13 @@ export default function AddPluginForm({
       };
       const response = await write();
       if (!response) return;
-      const publishedMessage = skill ? "skills.addForm.toasts.updated" : "skills.addForm.toasts.registered";
-      toast.success(t(isPendingSkill(response) ? "skills.addForm.toasts.submitted" : publishedMessage));
+      if (isPendingSkill(response)) {
+        toast.success(t("skills.addForm.toasts.submitted"));
+      } else if (!skill && values.mode === "import") {
+        toast.success(t("skills.addForm.toasts.imported", { name: response.name }));
+      } else {
+        toast.success(t(skill ? "skills.addForm.toasts.updated" : "skills.addForm.toasts.registered"));
+      }
       onSuccess?.(response);
       onClose();
     } catch (err) {
@@ -462,9 +535,13 @@ export default function AddPluginForm({
               )}
             </FormField>
             <FieldGroup>
-              <SkillSourceFields form={form} skill={skill} changeMode={selectMode} />
-              <SkillMetadataFields form={form} skill={skill} />
-              <SkillVersionField form={form} skill={skill} submission={submission} />
+              <SkillSourceFields form={form} skill={skill} submission={submission} changeMode={selectMode} />
+              {form.watch("mode") !== "import" && (
+                <>
+                  <SkillMetadataFields form={form} skill={skill} />
+                  <SkillVersionField form={form} skill={skill} submission={submission} />
+                </>
+              )}
               {accessToken && <DraftSkillScan form={form} accessToken={accessToken} />}
             </FieldGroup>
           </fieldset>

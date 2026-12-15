@@ -1,7 +1,7 @@
 import type { SkillListQuery } from "@/components/claude_code_plugins/types";
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls } from "@/components/shared/PageHeader";
-import { Blocks } from "lucide-react";
+import { Blocks, CheckCircle2, X } from "lucide-react";
 import { SkillFilters } from "@/components/claude_code_plugins/SkillFilters";
 import { useSkillFilters, skillSortQuery } from "@/components/claude_code_plugins/skillCatalog";
 import React, { useState } from "react";
@@ -120,6 +120,46 @@ function CatalogSkillDetail({
   );
 }
 
+const importedSkillBanner = (
+  response: SkillMutationResponse,
+  editingSkill: SkillHubSkill | undefined,
+): { id: string; name: string } | null => {
+  if (isPendingSkill(response) || editingSkill || !response.import_source) return null;
+  return { id: response.id, name: response.name };
+};
+
+function LoadedSkillBanner({
+  skill,
+  onOpen,
+  onDismiss,
+}: {
+  skill: { id: string; name: string } | null;
+  onOpen: () => void;
+  onDismiss: () => void;
+}) {
+  const { t } = useTranslation();
+  if (!skill) return null;
+  return (
+    <div
+      role="status"
+      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-100"
+    >
+      <div className="flex items-center gap-2">
+        <CheckCircle2 className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+        <span>{t("skills.panel.loadedBanner", { name: skill.name })}</span>
+      </div>
+      <div className="flex items-center gap-2">
+        <Button type="button" size="sm" variant="outline" onClick={onOpen}>
+          {t("skills.panel.viewAndInstall")}
+        </Button>
+        <Button type="button" size="icon-sm" variant="ghost" aria-label={t("skills.panel.dismiss")} onClick={onDismiss}>
+          <X className="size-4" />
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
   accessToken,
   userRole = "",
@@ -136,6 +176,7 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
     displayName: string;
   } | null>(null);
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
+  const [loadedSkill, setLoadedSkill] = useState<{ id: string; name: string } | null>(null);
   const { readOnly, canWrite, isAdmin, adminView } = skillPermissions(accessToken, userRole, isViewOnly);
   const queryScope = ["skill-hub", accessToken, userRole, readOnly] as const;
   const showForm = Boolean(isAddModalVisible || editingSkill) && canWrite;
@@ -172,7 +213,14 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
       await queryClient.invalidateQueries({ queryKey: [...queryScope, "submissions"], refetchType: "all" });
       return;
     }
+    const imported = importedSkillBanner(response, editingSkill);
+    if (imported) setLoadedSkill(imported);
     await refreshSkills();
+  };
+  const openLoadedSkill = () => {
+    if (!loadedSkill) return;
+    setSelectedSkillId(loadedSkill.id);
+    setLoadedSkill(null);
   };
 
   const handleDeleteClick = (pluginName: string, displayName: string) => {
@@ -225,6 +273,8 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
               </Button>
             </PageHeaderControls>
           </PageHeader>
+
+          <LoadedSkillBanner skill={loadedSkill} onOpen={openLoadedSkill} onDismiss={() => setLoadedSkill(null)} />
 
           <Tabs
             value={tab}
