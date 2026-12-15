@@ -1,0 +1,4 @@
+initialize 200 session id issued: True
+initialized 202
+tools/call 200 result has 42: True traceresponse: 00-a687dd64dd6c47e984d216c78765c326-b5ca2e39699e1fb6-01
+{"caller": "a687dd64dd6c47e984d216c78765c326", "meta": "a8d996286e864eaaa030c7ab0a2c15ed", "tr": "00-a687dd64dd6c47e984d216c78765c326-b5ca2e39699e1fb6-01"}
