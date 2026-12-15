@@ -778,18 +778,25 @@ def test_a_router_model_pass_through_answered_with_unparsable_json_stamps_the_va
     ]
 
 
-def test_realtime_call_redeemed_with_a_minted_secret_stamps_the_values(rig: Rig) -> None:
+@pytest.mark.parametrize(
+    "tag_prefix,offer_suffix,decision",
+    [("tag-", "", "allow:"), (BLOCK, "", "block:"), ("tag-", "a=x-" + FAIL_UPSTREAM + "\r\n", "allow:")],
+    ids=["answered", "blocked", "upstream fails"],
+)
+def test_realtime_call_redeemed_with_a_minted_secret_stamps_the_values(
+    rig: Rig, tag_prefix: str, offer_suffix: str, decision: str
+) -> None:
     with rig.proxy.scenario() as scenario:
         model: Final = scenario.model(model="openai/gpt-realtime", api_base=rig.upstream.url + "/v1")
         key: Final = scenario.key()
         minted: Final = rig.proxy.request("POST", "/v1/realtime/client_secrets", {"model": model}, key=key)
         assert minted.status_code == 200, minted.text
-        tag: Final = "tag-" + uuid.uuid4().hex
+        tag: Final = tag_prefix + uuid.uuid4().hex
         trace_id: Final = uuid.uuid4().hex
         since: Final = recorded_spans(rig.sink)[0]
         answered: Final = rig.proxy.client.post(
             "/v1/realtime/calls",
-            content=OFFER.encode(),
+            content=(OFFER + offer_suffix).encode(),
             headers={
                 "Content-Type": "application/sdp",
                 "Authorization": "Bearer " + str(minted.json()["value"]),
@@ -797,11 +804,11 @@ def test_realtime_call_redeemed_with_a_minted_secret_stamps_the_values(rig: Rig)
                 "x-litellm-spend-logs-metadata": json.dumps({"caller_tag": tag}),
             },
         )
-        assert answered.status_code == 201, answered.text
+        assert (answered.status_code == 201) == (decision == "allow:" and not offer_suffix), answered.text
         spans: Final = rig.spans(since, trace_id, with_model_call=False)
 
     assert [_stamped(span) for span in _server_spans(spans)] == [
-        {CALLER_TAG: tag, DECISION: "allow:" + tag, RULE: "pii"}
+        {CALLER_TAG: tag, DECISION: decision + tag, RULE: "pii"}
     ], [(span["name"], sorted(span["attributes"])) for span in spans]
 
 

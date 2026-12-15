@@ -830,6 +830,7 @@ async def proxy_realtime_calls(
         stamp_server_span_metadata(data)
 
     except Exception as e:
+        stamp_server_span_metadata(data)
         await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=token_caller_auth,
             original_exception=e,
