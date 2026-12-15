@@ -360,6 +360,38 @@ def test_a_jsonrpc_refusal_raised_without_a_status_answers_500() -> None:
     }
 
 
+def test_a_jsonrpc_refusal_keeps_a_redirect_custom_auth_raised() -> None:
+    from fastapi import APIRouter, FastAPI
+
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.agent_endpoints.a2a_endpoints import (
+        _JsonRpcRefusalRoute,  # pyright: ignore[reportPrivateUsage]  # the JSON-RPC refusal shape is only reachable through this route class
+    )
+
+    router: Final = APIRouter(route_class=_JsonRpcRefusalRoute)
+
+    @router.post("/a2a/guarded")
+    async def guarded() -> None:
+        raise ProxyException(
+            message="sign in first",
+            type="auth_error",
+            param=None,
+            code=302,
+            headers={"location": "https://sso.example.com/login"},
+        )
+
+    app: Final = FastAPI()
+    app.include_router(router)
+
+    response: Final = TestClient(app, follow_redirects=False).post(
+        "/a2a/guarded", json={"jsonrpc": "2.0", "id": "req-1", "method": "message/send"}
+    )
+
+    assert response.status_code == 302
+    assert response.headers["location"] == "https://sso.example.com/login"
+    assert response.json()["error"]["data"]["code"] == "302"
+
+
 @pytest.mark.parametrize(
     "provider, model, key, subject, verified, expected_prefix",
     [
