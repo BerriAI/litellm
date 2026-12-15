@@ -24067,6 +24067,7 @@ async def _stream_mcp_asgi_response(
     # instead of waiting for the header timeout.
     def _ensure_eof(task: asyncio.Task[object]) -> None:
         if task.cancelled():
+            headers_ready.cancel()
             body_queue.put_nowait(None)
             return
 

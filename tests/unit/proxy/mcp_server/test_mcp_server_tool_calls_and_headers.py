@@ -3210,7 +3210,7 @@ async def test_initialize_response_capture_accepts_str_headers_and_sets_auth_con
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "outcome",
-    ["complete", "cancelled", "stopped", "disconnected", "bridge", "failed_body", "cancelled_body"],
+    ["complete", "cancelled", "stopped", "disconnected", "bridge", "bridge_cancel", "failed_body", "cancelled_body"],
 )
 async def test_initialize_request_tracks_active_session_after_response_header(outcome: str) -> None:
     try:
@@ -3259,7 +3259,7 @@ async def test_initialize_request_tracks_active_session_after_response_header(ou
         assert session_id in mcp_server._stateful_session_auth_contexts
         await se({"type": "http.response.body", "body": b": ping\r\n\r\n", "more_body": True})
         send.assert_not_awaited()
-        if outcome == "cancelled":
+        if outcome in ("cancelled", "bridge_cancel"):
             raise asyncio.CancelledError
         if outcome in ("disconnected", "bridge"):
             assert (await r())["type"] == "http.request"
@@ -3305,7 +3305,12 @@ async def test_initialize_request_tracks_active_session_after_response_header(ou
             ),
             patch.object(session_manager_stateful, "_server_instances", instances),
         ):
-            if outcome == "cancelled":
+            if outcome == "bridge_cancel":
+                from litellm.proxy.proxy_server import _stream_mcp_asgi_response
+
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(_stream_mcp_asgi_response(handle_streamable_http_mcp, scope, receive), 2)
+            elif outcome == "cancelled":
                 with pytest.raises(asyncio.CancelledError):
                     await handle_streamable_http_mcp(scope, receive, send)
             elif outcome in ("failed_body", "cancelled_body"):
