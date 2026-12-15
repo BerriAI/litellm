@@ -403,7 +403,10 @@ class PrismaDBExceptionHandler:
         """True iff Postgres refused the connection because it is starting up, shutting
         down or in crash recovery (SQLSTATE 57P03). The refusal comes before any statement
         runs, so nothing the write carried was applied."""
-        import prisma
+        try:
+            import prisma
+        except ImportError:
+            return False
 
         if not isinstance(e, _exception_types(prisma.errors.PrismaError)):
             return False
