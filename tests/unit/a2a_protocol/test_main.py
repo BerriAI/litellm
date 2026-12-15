@@ -1217,10 +1217,12 @@ class MockA2AResponse:
     def model_dump(self, mode="json", exclude_none=True):
         return self._payload
 
+
 class MockA2AStreamingChunk(MockA2AResponse):
     def __init__(self, text: str, state: str):
         super().__init__(text=text)
         self._payload["result"]["status"] = {"state": state}
+
 
 class MockA2AClient:
     def __init__(self):
@@ -1237,6 +1239,7 @@ class MockA2AClient:
             message.parts.add().text = text
             yield event
 
+
 @pytest.fixture
 def mock_a2a_client(monkeypatch):
     import litellm.a2a_protocol.main as a2a_main
@@ -1247,6 +1250,7 @@ def mock_a2a_client(monkeypatch):
         return MockA2AClient()
 
     monkeypatch.setattr(a2a_main, "create_a2a_client", _fake_create_a2a_client)
+
 
 @pytest.mark.asyncio
 async def test_a2a_non_streaming(mock_a2a_client):
@@ -1273,6 +1277,7 @@ async def test_a2a_non_streaming(mock_a2a_client):
 
     assert response is not None
     print(f"\nNon-streaming response: {response}")
+
 
 @pytest.mark.asyncio
 async def test_a2a_streaming(mock_a2a_client):
@@ -1302,3 +1307,110 @@ async def test_a2a_streaming(mock_a2a_client):
 
     assert len(chunks) > 0, "Should receive at least one chunk"
     print(f"\nTotal chunks received: {len(chunks)}")
+
+
+class _CallbackKwargsRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final = asyncio.Event()
+        self.kwargs: Mapping[str, object] = {}
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.kwargs = kwargs
+        self.logged.set()
+
+
+def _streaming_request() -> SendStreamingMessageRequest:
+    return SendStreamingMessageRequest(
+        id="reply",
+        params=MessageSendParams(
+            message={"messageId": "m-user", "role": "user", "parts": [{"kind": "text", "text": "hi"}]}
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_streamed_send_is_logged_as_a_streaming_request(
+    isolated_client_cache: LLMClientCache, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.a2a_protocol import main as a2a_main
+
+    await _seed_shared_a2a_client(rpc_stream_events=_LANGGRAPH_STREAM_EVENTS)
+    logger: Final = _CallbackKwargsRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    monkeypatch.setattr(litellm, "success_callback", [logger])
+    monkeypatch.setattr(litellm, "_async_success_callback", [logger])
+
+    _ = [
+        chunk
+        async for chunk in a2a_main.asend_message_streaming(request=_streaming_request(), api_base="http://127.0.0.1:9")
+    ]
+    await asyncio.wait_for(logger.logged.wait(), timeout=10)
+
+    assert logger.kwargs["optional_params"]["stream"] is True
+    assert logger.kwargs["standard_logging_object"]["model_parameters"]["stream"] is True
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.asyncio
+async def test_agent_request_carries_the_callers_w3c_trace_context(
+    streaming: bool, isolated_client_cache: LLMClientCache
+):
+    from opentelemetry.sdk.trace import TracerProvider
+
+    from litellm.a2a_protocol import main as a2a_main
+
+    recorder: Final = await _seed_shared_a2a_client(rpc_stream_events=_LANGGRAPH_STREAM_EVENTS if streaming else None)
+    server_span: Final = TracerProvider().get_tracer(__name__).start_span("Received Proxy Server Request")
+    span_context: Final = server_span.get_span_context()
+    metadata: Final = {"litellm_parent_otel_span": server_span}
+
+    if streaming:
+        _ = [
+            chunk
+            async for chunk in a2a_main.asend_message_streaming(
+                request=_streaming_request(), api_base="http://127.0.0.1:9", metadata=metadata
+            )
+        ]
+    else:
+        await a2a_main.asend_message(request=_send_request("reply"), api_base="http://127.0.0.1:9", metadata=metadata)
+    server_span.end()
+
+    assert recorder.rpc_requests[0]["traceparent"] == (
+        f"00-{span_context.trace_id:032x}-{span_context.span_id:016x}-{span_context.trace_flags:02x}"
+    )
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [
+        {"traceparent": "00-{trace_id}-1111222233334444-01", "tracestate": "vendor=abc"},
+        {"tracestate": "vendor=abc"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_agent_request_keeps_a_trace_context_the_agent_headers_already_carry(
+    configured: Mapping[str, str], isolated_client_cache: LLMClientCache
+):
+    from opentelemetry.sdk.trace import TracerProvider
+
+    from litellm.a2a_protocol import main as a2a_main
+
+    recorder: Final = await _seed_shared_a2a_client()
+    server_span: Final = TracerProvider().get_tracer(__name__).start_span("Received Proxy Server Request")
+    trace_id: Final = f"{server_span.get_span_context().trace_id:032x}"
+    forwarded: Final = {name: value.format(trace_id=trace_id) for name, value in configured.items()}
+
+    await a2a_main.asend_message(
+        request=_send_request("reply"),
+        api_base="http://127.0.0.1:9",
+        agent_extra_headers=forwarded,
+        metadata={"litellm_parent_otel_span": server_span},
+    )
+    server_span.end()
+
+    sent: Final = recorder.rpc_requests[0]
+    assert {name: sent.get(name) for name in ("traceparent", "tracestate")} == {
+        "traceparent": forwarded.get("traceparent"),
+        "tracestate": forwarded["tracestate"],
+    }

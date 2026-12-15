@@ -181,7 +181,7 @@ def test_environment_credentials_cannot_be_sent_to_a_caller_controlled_host(
 ) -> None:
     monkeypatch.setenv("XAI_API_KEY", "server-test-key")
     monkeypatch.delenv("XAI_API_BASE", raising=False)
-    with pytest.raises(ValueError, match="Refusing to send the server-configured"):
+    with pytest.raises(ValueError, match=r"Refusing to send .+ from the environment"):
         XAISearchConfig().validate_environment({}, api_base="https://untrusted.example/v1")
 
 

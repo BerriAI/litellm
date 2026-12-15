@@ -3,7 +3,7 @@ import contextlib
 import json
 import math
 import re
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
@@ -19,11 +19,14 @@ from litellm.constants import (
     ANTHROPIC_MESSAGES_STREAM_CLIENT_STALL_TIMEOUT_SECONDS,
     ANTHROPIC_MESSAGES_STREAM_RELAY_QUEUE_MAXSIZE,
 )
-from litellm.litellm_core_utils.core_helpers import loads_json_object, process_response_headers
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object, process_response_headers
 from litellm.litellm_core_utils.exception_mapping_utils import with_deployment_debug_info
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.common_utils import ANTHROPIC_ERROR_STATUS_CODE_MAP
+from litellm.llms.anthropic.messages.native.detached_stream_reader import (
+    DetachedAwareUpstreamReader,
+)
 from litellm.llms.anthropic.messages.native.utils import (
     INCOMPLETE_STREAM_ERROR_MESSAGE,
     MESSAGE_DELTA_OPTIONAL_KEYS,
@@ -84,11 +87,15 @@ async def _next_relay_item(
     return _PUMP_EXITED
 
 
+def sse_event_name(line: bytes | bytearray) -> bytes | None:
+    return bytes(line[len(b"event:") :].removeprefix(b" ")) if line.startswith(b"event:") else None
+
+
 def is_message_stop_chunk(chunk: object) -> bool:
     if isinstance(chunk, dict):
         return chunk.get("type") == "message_stop"
     if isinstance(chunk, (bytes, bytearray)):
-        return any(line == b"event: message_stop" for line in chunk.splitlines())
+        return any(sse_event_name(line) == b"message_stop" for line in chunk.splitlines())
     return False
 
 
@@ -115,13 +122,18 @@ def is_anthropic_ping_chunk(chunk: object) -> bool:
         return chunk.get("type") == "ping"
     if not isinstance(chunk, (bytes, bytearray)):
         return False
-    event_lines: Final = tuple(line for line in chunk.splitlines() if line.startswith(b"event:"))
+    lines: Final = chunk.splitlines()
+    event_names: Final = tuple(name for name in map(sse_event_name, lines) if name is not None)
     return (
-        bool(event_lines)
-        and all(line == b"event: ping" for line in event_lines)
-        and chunk.startswith(b"event: ping")
+        bool(event_names)
+        and all(name == b"ping" for name in event_names)
+        and sse_event_name(lines[0]) == b"ping"
         and chunk.endswith((b"\n\n", b"\r\n\r\n"))
     )
+
+
+_MAX_CARRIED_LINE_BYTES: Final = 64 * 1024
+_NOT_A_LINE_START: Final = b"\xff"
 
 
 def is_anthropic_content_delta_chunk(chunk: object) -> bool:
@@ -135,8 +147,50 @@ def is_anthropic_content_delta_chunk(chunk: object) -> bool:
     if isinstance(chunk, dict):
         return chunk.get("type") == "content_block_delta"
     if isinstance(chunk, (bytes, bytearray)):
-        return any(line == b"event: content_block_delta" for line in chunk.splitlines())
+        return any(sse_event_name(line) == b"content_block_delta" for line in chunk.splitlines())
     return False
+
+
+_TOOL_CALL_BLOCK_TYPES: Final = frozenset(("tool_use", "server_tool_use"))
+
+
+def _starts_tool_use_block(event: object) -> bool:
+    payload: Final = as_str_mapping(event)
+    if payload is None or payload.get("type") != "content_block_start":
+        return False
+    block: Final = as_str_mapping(payload.get("content_block"))
+    return block is not None and block.get("type") in _TOOL_CALL_BLOCK_TYPES
+
+
+def is_anthropic_first_output_chunk(chunk: object) -> bool:
+    """Whether a chunk carries the model's first output: a ``content_block_delta``, or a
+    ``content_block_start`` that already names the tool the model calls."""
+    if is_anthropic_content_delta_chunk(chunk):
+        return True
+    if isinstance(chunk, (bytes, bytearray)):
+        return any(_starts_tool_use_block(_decoded_sse_data_line(line)) for line in bytes(chunk).splitlines())
+    return _starts_tool_use_block(chunk)
+
+
+def anthropic_first_output_detector() -> Callable[[object], bool]:
+    """Detect the first output frame across transport chunk boundaries."""
+    pending = b""  # rebind-ok: the unterminated last line carried into the next chunk
+
+    def is_first_output(chunk: object) -> bool:
+        nonlocal pending
+        if not isinstance(chunk, (bytes, bytearray)):
+            pending = b""  # rebind-ok: a non-byte chunk ends any split line
+            return is_anthropic_first_output_chunk(chunk)
+        window: Final = pending + bytes(chunk)
+        if is_anthropic_first_output_chunk(window):
+            return True
+        last_line: Final = window.rpartition(b"\n")[2]
+        pending = (  # rebind-ok: carry this chunk's unterminated line
+            last_line if len(last_line) <= _MAX_CARRIED_LINE_BYTES else _NOT_A_LINE_START
+        )
+        return False
+
+    return is_first_output
 
 
 def _decoded_sse_data_line(line: bytes) -> object | None:
@@ -149,6 +203,8 @@ def _anthropic_event_payload(chunk: object, event_type: str) -> Mapping[str, obj
     if isinstance(chunk, dict):
         return chunk if chunk.get("type") == event_type else None
     if isinstance(chunk, (bytes, bytearray)):
+        if event_type.encode() not in chunk:
+            return None
         decoded_lines: Final = (_decoded_sse_data_line(line) for line in chunk.splitlines())
         return next(
             (
@@ -646,13 +702,16 @@ class BaseAnthropicMessagesStreamingIterator:
         Generic async SSE wrapper that converts streaming chunks to SSE format
         and handles logging.
 
-        The upstream read runs in a detached background task (``_pump_upstream``)
-        so that a client disconnect tears down only this client-facing generator,
-        never the upstream drain + billing. The provider (e.g. Bedrock) keeps
-        generating and billing the full response regardless of the client, so
-        draining it to completion is what lets spend tracking see the real
-        terminal ``message_delta`` / ``message_stop`` usage instead of a
-        truncated placeholder count.
+        The upstream read runs in a detached background task
+        (``_pump_upstream_to_queue``) so that a client disconnect tears down only
+        this client-facing generator while the proxy can optionally finish
+        draining the upstream stream to capture the terminal ``message_delta`` /
+        ``message_stop`` usage for spend tracking. Providers such as Bedrock stop
+        generating and billing when the caller closes the stream, so draining
+        after disconnect trades continued upstream generation for terminal usage
+        accounting. Setting ``ANTHROPIC_MESSAGES_MAX_DETACHED_STREAM_DRAINS=0``
+        disables detached draining and aborts the upstream stream immediately on
+        disconnect without waiting for the next chunk.
 
         Chunks reach the client through a bounded queue. While the client is
         connected the pump blocks on a full queue (racing the disconnect
@@ -825,28 +884,31 @@ class BaseAnthropicMessagesStreamingIterator:
 
         collected_chunks: Final[list[bytes]] = []  # mutable-ok: SSE billing buffer appended to across the drain
         saw_terminal_event = False  # rebind-ok: accumulates across the upstream loop
-        draining_detached = False  # rebind-ok: set once this pump claims a detached-drain slot
         over_drain_cap = False  # rebind-ok: set when no detached-drain slot is free
+        upstream_reads: Final = DetachedAwareUpstreamReader(
+            completion_stream, client_detached, _try_claim_detached_drain_slot
+        )
         try:
             with drain_deadline:
-                async for chunk in completion_stream:
+                while True:
+                    chunk = await upstream_reads.next_chunk()
+                    if chunk is None:
+                        over_drain_cap = upstream_reads.drain_cap_hit
+                        break
                     if self.completion_start_time is None:
                         self.completion_start_time = datetime.now()
                     saw_terminal_event = saw_terminal_event or _is_terminal_stream_chunk(chunk)
                     encoded_chunk = self._convert_chunk_to_sse_format(chunk)
                     collected_chunks.append(encoded_chunk)
-                    if not client_detached.is_set():
-                        if not await self._enqueue_for_client(queue, client_detached, encoded_chunk):
-                            _start_detached_drain_deadline(drain_deadline)
-                        continue
-                    if not draining_detached:
-                        if not _try_claim_detached_drain_slot():
-                            over_drain_cap = True
-                            break
-                        draining_detached = True
+                    if not client_detached.is_set() and not await self._enqueue_for_client(
+                        queue, client_detached, encoded_chunk
+                    ):
+                        _start_detached_drain_deadline(drain_deadline)
         except Exception as exc:  # noqa: BLE001  # upstream errors are handled/forwarded by _handle_pump_upstream_error
             await self._handle_pump_upstream_error(queue, client_detached, collected_chunks, exc)
             return
+        finally:
+            await upstream_reads.aclose()
 
         if over_drain_cap or drain_deadline.cancelled_caught:
             verbose_proxy_logger.warning(

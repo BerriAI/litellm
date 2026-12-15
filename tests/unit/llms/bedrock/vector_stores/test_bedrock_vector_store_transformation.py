@@ -58,8 +58,7 @@ def test_transform_search_request_encodes_vector_store_id():
     )
 
     assert (
-        url
-        == "https://bedrock-agent-runtime.us-west-2.amazonaws.com/knowledgebases/..%2F..%2Fknowledgebases%2Fother"
+        url == "https://bedrock-agent-runtime.us-west-2.amazonaws.com/knowledgebases/..%2F..%2Fknowledgebases%2Fother"
         "%3Fx%3D1%23frag/retrieve"
     )
     assert body["retrievalQuery"].get("text") == "hello"
@@ -90,12 +89,7 @@ def test_transform_search_request_uses_only_retrieval_config_from_extra_body():
 
     assert url.endswith("/kb123/retrieve")
     assert body["retrievalQuery"].get("text") == "hello"
-    assert (
-        body["retrievalConfiguration"]["vectorSearchConfiguration"][
-            "overrideSearchType"
-        ]
-        == "HYBRID"
-    )
+    assert body["retrievalConfiguration"]["vectorSearchConfiguration"]["overrideSearchType"] == "HYBRID"
     assert "unrelatedField" not in body
     assert "userContext" not in body
 
@@ -123,16 +117,8 @@ def test_transform_search_request_does_not_mutate_extra_body_and_overrides_numbe
         extra_body=extra_body,
     )
 
-    assert (
-        body["retrievalConfiguration"]["vectorSearchConfiguration"]["numberOfResults"]
-        == 10
-    )
-    assert (
-        extra_body["retrievalConfiguration"]["vectorSearchConfiguration"][
-            "numberOfResults"
-        ]
-        == 8
-    )
+    assert body["retrievalConfiguration"]["vectorSearchConfiguration"]["numberOfResults"] == 10
+    assert extra_body["retrievalConfiguration"]["vectorSearchConfiguration"]["numberOfResults"] == 8
 
 
 def test_transform_search_request_overrides_filter_without_mutating_extra_body():
@@ -140,11 +126,7 @@ def test_transform_search_request_overrides_filter_without_mutating_extra_body()
     mock_log = MagicMock()
     mock_log.model_call_details = {}
     extra_body = {
-        "retrievalConfiguration": {
-            "vectorSearchConfiguration": {
-                "filter": {"equals": {"key": "tenant", "value": "a"}}
-            }
-        }
+        "retrievalConfiguration": {"vectorSearchConfiguration": {"filter": {"equals": {"key": "tenant", "value": "a"}}}}
     }
     new_filter = {"equals": {"key": "tenant", "value": "b"}}
 
@@ -158,16 +140,8 @@ def test_transform_search_request_overrides_filter_without_mutating_extra_body()
         extra_body=extra_body,
     )
 
-    assert (
-        body["retrievalConfiguration"]["vectorSearchConfiguration"]["filter"]
-        == new_filter
-    )
-    assert (
-        extra_body["retrievalConfiguration"]["vectorSearchConfiguration"]["filter"][
-            "equals"
-        ]["value"]
-        == "a"
-    )
+    assert body["retrievalConfiguration"]["vectorSearchConfiguration"]["filter"] == new_filter
+    assert extra_body["retrievalConfiguration"]["vectorSearchConfiguration"]["filter"]["equals"]["value"] == "a"
 
 
 def _search_body(extra_body: dict[str, object] | None, litellm_params: dict[str, object]) -> dict[str, object]:
@@ -211,43 +185,185 @@ def test_transform_search_request_prefers_extra_body_user_context_over_top_level
     assert body["userContext"] == {"userId": "alice@example.com"}
 
 
-def test_get_file_id_from_metadata():
-    """Test that file_id is correctly extracted from metadata."""
-    config = BedrockVectorStoreConfig()
+S3_VECTORS_METADATA: Final = {
+    "x-amz-bedrock-kb-chunk-id": "764f684b-5a68-4950-9881-50250f22e87d",
+    "x-amz-bedrock-kb-data-source-id": "CYQOANZ7OJ",
+}
 
-    metadata_with_uri = {
-        "x-amz-bedrock-kb-source-uri": "https://www.litellm.ai",
-        "x-amz-bedrock-kb-chunk-id": "1%3A0%3AjNYPg5YByRuP5PdK96co",
+
+@pytest.mark.parametrize(
+    ("location", "metadata", "expected_filename", "expected_file_id"),
+    [
+        (
+            {"type": "S3", "s3Location": {"uri": "s3://kb-docs/hr/hr-2024.txt"}},
+            S3_VECTORS_METADATA,
+            "hr-2024.txt",
+            "s3://kb-docs/hr/hr-2024.txt",
+        ),
+        (
+            {"type": "WEB", "webLocation": {"url": "https://docs.litellm.ai/tutorial/setup.html"}},
+            S3_VECTORS_METADATA,
+            "setup.html",
+            "https://docs.litellm.ai/tutorial/setup.html",
+        ),
+        (
+            {"type": "CONFLUENCE", "confluenceLocation": {"url": "https://wiki.example.com/display/ENG/Runbook"}},
+            S3_VECTORS_METADATA,
+            "bedrock-kb-document-CYQOANZ7OJ",
+            "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d",
+        ),
+        (
+            {"type": "SALESFORCE", "salesforceLocation": {"url": "https://example.my.salesforce.com/0015g00000Abc"}},
+            S3_VECTORS_METADATA,
+            "bedrock-kb-document-CYQOANZ7OJ",
+            "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d",
+        ),
+        (
+            {
+                "type": "SHAREPOINT",
+                "sharePointLocation": {"url": "https://example.sharepoint.com/sites/hr/policy.docx"},
+            },
+            S3_VECTORS_METADATA,
+            "bedrock-kb-document-CYQOANZ7OJ",
+            "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d",
+        ),
+        (
+            {"type": "GOOGLEDRIVE", "googleDriveLocation": {"url": "https://drive.google.com/file/d/1AbC/view"}},
+            S3_VECTORS_METADATA,
+            "bedrock-kb-document-CYQOANZ7OJ",
+            "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d",
+        ),
+        (
+            {"type": "ONEDRIVE", "oneDriveLocation": {"url": "https://onedrive.live.com/docs/plan.pdf"}},
+            S3_VECTORS_METADATA,
+            "bedrock-kb-document-CYQOANZ7OJ",
+            "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d",
+        ),
+        (
+            {"type": "KENDRA", "kendraDocumentLocation": {"uri": "https://kendra.example.com/faq.html"}},
+            S3_VECTORS_METADATA,
+            "faq.html",
+            "https://kendra.example.com/faq.html",
+        ),
+        (
+            {"type": "CUSTOM", "customDocumentLocation": {"id": "manual:folder/doc-42"}},
+            S3_VECTORS_METADATA,
+            "manual:folder/doc-42",
+            "manual:folder/doc-42",
+        ),
+        (
+            {"type": "S3", "s3Location": {"uri": "s3://kb-docs/reports/Q1#draft?.txt"}},
+            S3_VECTORS_METADATA,
+            "Q1#draft?.txt",
+            "s3://kb-docs/reports/Q1#draft?.txt",
+        ),
+        (
+            {"type": "S3", "s3Location": {"uri": "s3://kb-docs/?summary.txt"}},
+            S3_VECTORS_METADATA,
+            "?summary.txt",
+            "s3://kb-docs/?summary.txt",
+        ),
+        (
+            {"type": "WEB", "webLocation": {"url": "https://blog.example.com/?p=123"}},
+            S3_VECTORS_METADATA,
+            "blog.example.com",
+            "https://blog.example.com/?p=123",
+        ),
+        (
+            {"type": "WEB", "webLocation": {"url": "https://docs.example.com/guide/setup/"}},
+            S3_VECTORS_METADATA,
+            "setup",
+            "https://docs.example.com/guide/setup/",
+        ),
+        ({"type": "S3", "s3Location": {"uri": "s3://kb-docs/"}}, S3_VECTORS_METADATA, "kb-docs", "s3://kb-docs/"),
+        (
+            {"type": "S3", "s3Location": {"uri": "s3://kb-docs/reports/"}},
+            S3_VECTORS_METADATA,
+            "reports",
+            "s3://kb-docs/reports/",
+        ),
+        (
+            {"type": "S3", "s3Location": {"uri": "s3:///"}},
+            S3_VECTORS_METADATA,
+            "bedrock-kb-document-CYQOANZ7OJ",
+            "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d",
+        ),
+        (
+            {"type": "WEB", "webLocation": {"url": "https://docs.example.com/"}},
+            S3_VECTORS_METADATA,
+            "docs.example.com",
+            "https://docs.example.com/",
+        ),
+        (
+            {"type": "WEB", "webLocation": {"url": "http://[::1/broken"}},
+            S3_VECTORS_METADATA,
+            "http://[::1/broken",
+            "http://[::1/broken",
+        ),
+        (
+            {"type": "KENDRA", "kendraDocumentLocation": {"uri": "/"}},
+            S3_VECTORS_METADATA,
+            "bedrock-kb-document-CYQOANZ7OJ",
+            "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d",
+        ),
+        (
+            {"type": "SQL", "sqlLocation": {"query": "SELECT * FROM policies"}},
+            S3_VECTORS_METADATA,
+            "bedrock-kb-document-CYQOANZ7OJ",
+            "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d",
+        ),
+        (
+            {"type": "S3", "s3Location": {"uri": "s3://kb-docs/hr/hr-2024.txt"}},
+            {**S3_VECTORS_METADATA, "x-amz-bedrock-kb-source-uri": "https://www.litellm.ai"},
+            "www.litellm.ai",
+            "https://www.litellm.ai",
+        ),
+        (
+            None,
+            {**S3_VECTORS_METADATA, "x-amz-bedrock-kb-source-uri": "s3://kb-docs/reports/Q1#draft?.txt"},
+            "Q1",
+            "s3://kb-docs/reports/Q1#draft?.txt",
+        ),
+        (
+            None,
+            {**S3_VECTORS_METADATA, "x-amz-bedrock-kb-source-uri": "https://docs.example.com/guide/setup/"},
+            "docs.example.com",
+            "https://docs.example.com/guide/setup/",
+        ),
+        (None, {**S3_VECTORS_METADATA, "x-amz-bedrock-kb-source-uri": "s3://kb-docs"}, "kb-docs", "s3://kb-docs"),
+        (
+            None,
+            {"x-amz-bedrock-kb-source-uri": "http://[::1/broken"},
+            "http://[::1/broken",
+            "http://[::1/broken",
+        ),
+        (
+            None,
+            S3_VECTORS_METADATA,
+            "bedrock-kb-document-CYQOANZ7OJ",
+            "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d",
+        ),
+        (None, {}, "bedrock-kb-document-unknown", "bedrock-kb-unknown"),
+    ],
+)
+def test_search_hit_names_its_source_document_from_metadata_or_location(
+    location: dict[str, object] | None,
+    metadata: dict[str, str],
+    expected_filename: str,
+    expected_file_id: str,
+):
+    retrieval_result: Final = {"content": {"text": "chunk"}, "metadata": metadata, "score": 0.7}
+    body: Final = {
+        "retrievalResults": [retrieval_result if location is None else {**retrieval_result, "location": location}]
     }
-    file_id = config._get_file_id_from_metadata(metadata_with_uri)
-    assert file_id == "https://www.litellm.ai"
+    logging_obj: Final = MagicMock(model_call_details={"query": "vacation policy"})
 
-    metadata_without_uri = {"x-amz-bedrock-kb-chunk-id": "1%3A0%3AjNYPg5YByRuP5PdK96co"}
-    file_id = config._get_file_id_from_metadata(metadata_without_uri)
-    assert file_id == "bedrock-kb-1%3A0%3AjNYPg5YByRuP5PdK96co"
+    response: Final = BedrockVectorStoreConfig().transform_search_vector_store_response(
+        httpx.Response(200, json=body), logging_obj
+    )
 
-    file_id = config._get_file_id_from_metadata({})
-    assert file_id == "bedrock-kb-unknown"
-
-
-def test_get_filename_from_metadata():
-    """Test that filename is correctly extracted from metadata."""
-    config = BedrockVectorStoreConfig()
-
-    metadata_with_path = {"x-amz-bedrock-kb-source-uri": "https://docs.litellm.ai/tutorial/setup.html"}
-    filename = config._get_filename_from_metadata(metadata_with_path)
-    assert filename == "setup.html"
-
-    metadata_domain_only = {"x-amz-bedrock-kb-source-uri": "https://www.litellm.ai"}
-    filename = config._get_filename_from_metadata(metadata_domain_only)
-    assert filename == "www.litellm.ai"
-
-    metadata_without_uri = {"x-amz-bedrock-kb-data-source-id": "CCEJIRXXFI"}
-    filename = config._get_filename_from_metadata(metadata_without_uri)
-    assert filename == "bedrock-kb-document-CCEJIRXXFI"
-
-    filename = config._get_filename_from_metadata({})
-    assert filename == "bedrock-kb-document-unknown"
+    assert [(hit["filename"], hit["file_id"]) for hit in response["data"]] == [(expected_filename, expected_file_id)]
+    assert response["data"][0]["attributes"] == metadata
 
 
 def test_get_attributes_from_metadata():

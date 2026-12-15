@@ -149,7 +149,10 @@ mod tests {
                 "mcp_toolsets": [],
                 "search_tools": [],
                 "mcp_tool_search_enabled": null,
+                "mcp_tool_search_ranking": null,
+                "mcp_tool_search_embedding_model": null,
                 "skills": [],
+                "mcp_auth_profiles": null,
             })
         );
         assert_eq!(

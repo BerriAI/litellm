@@ -16,7 +16,7 @@ struct Output {
 }
 
 impl Sink for Output {
-    fn enabled(&self, _: &Metadata<'_>) -> bool {
+    fn is_enabled(&self, _: &Metadata<'_>) -> bool {
         self.enabled.load(Ordering::Relaxed)
     }
 
