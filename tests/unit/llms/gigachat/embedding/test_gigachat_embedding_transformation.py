@@ -87,8 +87,7 @@ class TestGetOpenaiCompatibleProviderInfo:
         provider, api_base, api_key = self.config._get_openai_compatible_provider_info(
             api_base=None, api_key="key"
         )
-        assert api_base is not None
-        assert api_base.endswith("/api/v1")
+        assert api_base == "https://api.giga.chat/v1"
 
     def test_returns_none_api_key(self):
         _, _, api_key = self.config._get_openai_compatible_provider_info(

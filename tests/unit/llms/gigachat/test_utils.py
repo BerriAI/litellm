@@ -3,8 +3,34 @@ Tests for litellm.llms.gigachat.utils
 """
 
 import pytest
-from litellm.llms.gigachat.utils import convert_usage
+
+from litellm.llms.gigachat.utils import convert_usage, get_api_base
 from litellm.types.utils import PromptTokensDetailsWrapper, Usage
+
+
+@pytest.mark.parametrize(
+    ("explicit_base", "env_base", "expected_base"),
+    [
+        (None, None, "https://api.giga.chat/v1"),
+        (None, "https://env.example/v1/", "https://env.example/v1"),
+        ("https://explicit.example/v1/", "https://env.example/v1", "https://explicit.example/v1"),
+    ],
+)
+def test_get_api_base_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+    explicit_base: str | None,
+    env_base: str | None,
+    expected_base: str,
+) -> None:
+    if env_base is None:
+        monkeypatch.delenv("GIGACHAT_API_BASE", raising=False)
+    else:
+        monkeypatch.setenv("GIGACHAT_API_BASE", env_base)
+
+    assert get_api_base(explicit_base) == expected_base, (
+        "GigaChat REST migration, 2026-12-04: "
+        "https://developers.sber.ru/docs/ru/gigachat/api/reference/rest/gigachat-api"
+    )
 
 
 class TestConvertUsage:
