@@ -4,11 +4,36 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
+_OPENAI_ASSISTANTS_SDK_TYPES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
+    {
+        "AssistantEventHandler": ("openai.lib.streaming._assistants", "AssistantEventHandler"),
+        "AssistantStreamManager": ("openai.lib.streaming._assistants", "AssistantStreamManager"),
+        "AsyncAssistantEventHandler": ("openai.lib.streaming._assistants", "AsyncAssistantEventHandler"),
+        "AsyncAssistantStreamManager": ("openai.lib.streaming._assistants", "AsyncAssistantStreamManager"),
+        "Assistant": ("openai.types.beta.assistant", "Assistant"),
+        "AssistantToolParam": ("openai.types.beta.assistant_tool_param", "AssistantToolParam"),
+        "OpenAICreateThreadParamsMessage": ("openai.types.beta.thread_create_params", "Message"),
+        "OpenAIMessage": ("openai.types.beta.threads.message", "Message"),
+        "MessageContent": ("openai.types.beta.threads.message_content", "MessageContent"),
+        "Run": ("openai.types.beta.threads.run", "Run"),
+    }
+)
+_OPENAI_ASSISTANTS_SDK_TYPES_WITH_DELETED: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
+    {
+        **_OPENAI_ASSISTANTS_SDK_TYPES,
+        "AssistantDeleted": ("openai.types.beta.assistant_deleted", "AssistantDeleted"),
+    }
+)
+
 LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingProxyType(
     {
         "litellm": MappingProxyType(
             {
-                "completion_cost": (".cost_calculator", "completion_cost"),
+                **_OPENAI_ASSISTANTS_SDK_TYPES_WITH_DELETED,
+                "completion_cost": (".cost.entry", "completion_cost"),
+                "Router": (".router", "Router"),
+                "anthropic_messages": (".messages.dispatch", "anthropic_messages"),
+                "anthropic_messages_handler": (".messages.dispatch", "anthropic_messages_handler"),
                 "_arealtime": (".realtime_api.main", "_arealtime"),
                 "acreate_realtime_client_secret": (".realtime_api.main", "acreate_realtime_client_secret"),
                 "acreate_realtime_transcription_session": (
@@ -21,8 +46,53 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 ),
                 "arealtime_calls": (".realtime_api.main", "arealtime_calls"),
                 "arealtime_translation_calls": (".realtime_api.main", "arealtime_translation_calls"),
-                "cost_per_token": (".cost_calculator", "cost_per_token"),
-                "response_cost_calculator": (".cost_calculator", "response_cost_calculator"),
+                "acancel_fine_tuning_job": (".fine_tuning.main", "acancel_fine_tuning_job"),
+                "acreate_fine_tuning_job": (".fine_tuning.main", "acreate_fine_tuning_job"),
+                "alist_fine_tuning_jobs": (".fine_tuning.main", "alist_fine_tuning_jobs"),
+                "aretrieve_fine_tuning_job": (".fine_tuning.main", "aretrieve_fine_tuning_job"),
+                "cancel_fine_tuning_job": (".fine_tuning.main", "cancel_fine_tuning_job"),
+                "create_fine_tuning_job": (".fine_tuning.main", "create_fine_tuning_job"),
+                "list_fine_tuning_jobs": (".fine_tuning.main", "list_fine_tuning_jobs"),
+                "retrieve_fine_tuning_job": (".fine_tuning.main", "retrieve_fine_tuning_job"),
+                "azure_fine_tuning_apis_instance": (".fine_tuning.main", "azure_fine_tuning_apis_instance"),
+                "openai_fine_tuning_apis_instance": (".fine_tuning.main", "openai_fine_tuning_apis_instance"),
+                "vertex_fine_tuning_apis_instance": (".fine_tuning.main", "vertex_fine_tuning_apis_instance"),
+                "AzureOpenAIFineTuningAPI": (".fine_tuning.main", "AzureOpenAIFineTuningAPI"),
+                "OpenAIFineTuningAPI": (".fine_tuning.main", "OpenAIFineTuningAPI"),
+                "VertexFineTuningAPI": (".fine_tuning.main", "VertexFineTuningAPI"),
+                "LiteLLMFineTuningJob": (".fine_tuning.main", "LiteLLMFineTuningJob"),
+                "AzureOpenAIFilesAPI": (".files.main", "AzureOpenAIFilesAPI"),
+                "BedrockFilesHandler": (".files.main", "BedrockFilesHandler"),
+                "FILE_CONTENT_STREAMING_PROVIDERS": (".files.main", "FILE_CONTENT_STREAMING_PROVIDERS"),
+                "FileContentProvider": (".files.main", "FileContentProvider"),
+                "FileContentStreamingResponse": (".files.main", "FileContentStreamingResponse"),
+                "FileContentStreamingResult": (".files.main", "FileContentStreamingResult"),
+                "FileCreateProvider": (".files.main", "FileCreateProvider"),
+                "FileDeleteProvider": (".files.main", "FileDeleteProvider"),
+                "FileDeleted": (".files.main", "FileDeleted"),
+                "FileListProvider": (".files.main", "FileListProvider"),
+                "FileRetrieveProvider": (".files.main", "FileRetrieveProvider"),
+                "OpenAIFilesAPI": (".files.main", "OpenAIFilesAPI"),
+                "acreate_file": (".files.main", "acreate_file"),
+                "afile_content": (".files.main", "afile_content"),
+                "afile_delete": (".files.main", "afile_delete"),
+                "afile_list": (".files.main", "afile_list"),
+                "afile_retrieve": (".files.main", "afile_retrieve"),
+                "azure_files_instance": (".files.main", "azure_files_instance"),
+                "bedrock_files_instance": (".files.main", "bedrock_files_instance"),
+                "create_file": (".files.main", "create_file"),
+                "file_content": (".files.main", "file_content"),
+                "file_content_streaming": (".files.main", "file_content_streaming"),
+                "file_delete": (".files.main", "file_delete"),
+                "file_list": (".files.main", "file_list"),
+                "file_retrieve": (".files.main", "file_retrieve"),
+                "get_azure_credentials": (".files.main", "get_azure_credentials"),
+                "is_xai_batch_results_id": (".files.main", "is_xai_batch_results_id"),
+                "openai_files_instance": (".files.main", "openai_files_instance"),
+                "uuid_module": (".files.main", "uuid_module"),
+                "xai_batch_results_instance": (".files.main", "xai_batch_results_instance"),
+                "cost_per_token": (".cost.dispatch", "cost_per_token"),
+                "response_cost_calculator": (".cost.entry", "response_cost_calculator"),
                 "Logging": ("litellm.litellm_core_utils.litellm_logging", "Logging"),
                 "modify_integration": ("litellm.litellm_core_utils.litellm_logging", "modify_integration"),
                 "run_server": ("litellm.proxy.proxy_cli", "run_server"),
@@ -320,10 +390,6 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                     ".llms.bedrock.image_generation.amazon_stability3_transformation",
                     "AmazonStability3Config",
                 ),
-                "AmazonNovaCanvasConfig": (
-                    ".llms.bedrock.image_generation.amazon_nova_canvas_transformation",
-                    "AmazonNovaCanvasConfig",
-                ),
                 "AmazonTitanG1Config": (".llms.bedrock.embed.amazon_titan_g1_transformation", "AmazonTitanG1Config"),
                 "AmazonTitanMultimodalEmbeddingG1Config": (
                     ".llms.bedrock.embed.amazon_titan_multimodal_transformation",
@@ -576,6 +642,10 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                     ".llms.soniox.audio_transcription.transformation",
                     "SonioxAudioTranscriptionConfig",
                 ),
+                "ZoomAIAudioTranscriptionConfig": (
+                    ".llms.zoom_ai.audio_transcription.transformation",
+                    "ZoomAIAudioTranscriptionConfig",
+                ),
                 "GuardrailItem": ("litellm.types.guardrails", "GuardrailItem"),
                 "DefaultTeamSSOParams": ("litellm.types.proxy.management_endpoints.ui_sso", "DefaultTeamSSOParams"),
                 "LiteLLM_UpperboundKeyGenerateParams": (
@@ -824,5 +894,13 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "LiteLLM_Params": ("litellm.types.router", "LiteLLM_Params"),
             }
         ),
+        "litellm.types.llms.openai": _OPENAI_ASSISTANTS_SDK_TYPES,
+        "litellm.assistants.utils": _OPENAI_ASSISTANTS_SDK_TYPES,
+        "litellm.assistants.main": _OPENAI_ASSISTANTS_SDK_TYPES_WITH_DELETED,
+        "litellm.llms.openai.openai": _OPENAI_ASSISTANTS_SDK_TYPES_WITH_DELETED,
+        "litellm.llms.azure.assistants": _OPENAI_ASSISTANTS_SDK_TYPES,
+        "litellm.llms.azure.files.handler": _OPENAI_ASSISTANTS_SDK_TYPES,
+        "litellm.llms.azure.responses.transformation": _OPENAI_ASSISTANTS_SDK_TYPES,
+        "litellm.llms.openai.responses.transformation": _OPENAI_ASSISTANTS_SDK_TYPES,
     }
 )

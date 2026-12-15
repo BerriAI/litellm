@@ -17,8 +17,8 @@ use axum::{
 use litellm_config::{Config, Environment};
 use litellm_env::Lookup;
 use litellm_gateway::{
-    Admit, AppState, CostMapRefresh, Live, Loaded, Poller, Refused, Resources, Served, Source,
-    StoredConfig, middleware::InFlight,
+    Admit, AppState, Companion, CostMapRefresh, Live, Loaded, Poller, PythonEnforced, Refused,
+    Resources, Served, Source, StoredConfig, middleware::InFlight,
 };
 use litellm_tracing::{KeyLength, Level, Logger, Metadata, Record, Scrubbed, Sink};
 use serde_json::json;
@@ -33,7 +33,7 @@ struct StderrSink {
 }
 
 impl Sink for StderrSink {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+    fn is_enabled(&self, metadata: &Metadata<'_>) -> bool {
         *metadata.level() <= self.level && metadata.target().starts_with("litellm")
     }
 
@@ -95,7 +95,7 @@ fn scrub_at_the_configs_key_length(key_length: &KeyLength, environment: &dyn Loo
     }
 }
 
-/// Serves natively the requests the gateway admits, on its own listener with nothing behind it.
+/// Serves in Rust the requests the gateway admits, on its own listener with nothing behind it.
 async fn standalone(
     settings: Standalone,
     environment: &Environment,
@@ -107,19 +107,18 @@ async fn standalone(
         stored,
         source,
     } = litellm_gateway::load_config(settings.litellm_config).await?;
-    let state = AppState::build(&config, environment).await?;
+    let (state, admit) = alone_state(&config, environment, stored).await?;
     scrub_at_the_configs_key_length(key_length, &*state.environment);
-    let admit = Arc::new(Admit::new(&config, &state, stored));
     refresh_cost_map(environment, &state, &config)?;
     let in_flight = InFlight::new();
-    let live = Arc::new(Live::new(served(
+    let live = Arc::new(Live::new(build_served(
         state,
-        Some(admit),
+        Some(Arc::new(admit)),
         &config,
         environment,
         &in_flight,
     )));
-    let poller = polled(source, &config, &live, environment, &in_flight);
+    let poller = start_config_poller(source, &config, &live, environment, &in_flight);
     let app = alone(live.clone());
     let listener = tokio::net::TcpListener::bind((settings.host.as_str(), settings.port)).await?;
 
@@ -131,11 +130,26 @@ async fn standalone(
     )
     .with_graceful_shutdown(shutdown_signal())
     .await;
-    closed(poller, &live).await;
+    shut_down(poller, &live).await;
     Ok(served?)
 }
 
-/// The native app with nothing behind it. `admit` sees every request first, as it does in front
+/// The state standalone serves `config` from, which nothing enforces a setting only the Python
+/// proxy enforces in, so the gateway does not start over one.
+async fn alone_state(
+    config: &Config,
+    environment: &Environment,
+    stored: StoredConfig,
+) -> Result<(AppState, Admit), litellm_gateway::Error> {
+    PythonEnforced::refuse_alone(config).inspect_err(|error| {
+        tracing::error!(error = %litellm_error::Report::new(error), "the gateway cannot start");
+    })?;
+    let state = AppState::build(config, environment).await?;
+    let admit = Admit::new(config, &state, stored, Companion::Alone);
+    Ok((state, admit))
+}
+
+/// The Rust app with nothing behind it. `admit` sees every request first, as it does in front
 /// of Python, and a request it refuses is answered 501 with why, since nothing else can serve it.
 fn alone(
     live: Arc<Live>,
@@ -143,16 +157,16 @@ fn alone(
 + Clone
 + Send
 + 'static {
-    from_fn_with_state(live.clone(), admitted_or_not_served).layer(live.native())
+    from_fn_with_state(live.clone(), admitted_or_not_served).layer(live.rust())
 }
 
 async fn admitted_or_not_served(
     State(live): State<Arc<Live>>,
     request: Request,
-    native: Next,
+    rust: Next,
 ) -> Response {
-    match live.admitted(request).await {
-        Ok(request) => native.run(request).await,
+    match live.admit(request).await {
+        Ok(request) => rust.run(request).await,
         Err((_, why)) => not_served(why),
     }
 }
@@ -191,14 +205,14 @@ async fn pythons_config(path: Option<&Path>) -> Option<Loaded> {
     }
 }
 
-/// The native app's state for the config Python runs with, and which requests it answers. When
-/// that config cannot be loaded, or the native app cannot be built from it, the state is built
+/// The Rust app's state for the config Python runs with, and which requests it answers. When
+/// that config cannot be loaded, or the Rust app cannot be built from it, the state is built
 /// from an empty config and Python answers every request, because failing here would stop Python
 /// too.
-async fn native_state(
+async fn rust_state(
     loaded: Option<Loaded>,
     environment: &Environment,
-) -> Result<NativeState, litellm_gateway::Error> {
+) -> Result<RustState, litellm_gateway::Error> {
     if let Some(Loaded {
         config,
         stored,
@@ -207,7 +221,7 @@ async fn native_state(
     {
         match admitted_state(&config, environment, stored).await {
             Ok((state, admit)) => {
-                return Ok(NativeState {
+                return Ok(RustState {
                     config,
                     state,
                     admit: Some(Arc::new(admit)),
@@ -216,13 +230,13 @@ async fn native_state(
             }
             Err(error) => tracing::error!(
                 error = %litellm_error::Report::new(&error),
-                "could not build the native app from the config python runs with, so python answers every request"
+                "could not build the Rust app from the config python runs with, so python answers every request"
             ),
         }
     }
     let config = Config::default();
     let state = AppState::build(&config, environment).await?;
-    Ok(NativeState {
+    Ok(RustState {
         config,
         state,
         admit: None,
@@ -230,9 +244,9 @@ async fn native_state(
     })
 }
 
-/// What the native app in front of Python is built from, and where the config stored in the
-/// database is read again, which is only when the native app answers anything.
-struct NativeState {
+/// What the Rust app in front of Python is built from, and where the config stored in the
+/// database is read again, which is only when the Rust app answers anything.
+struct RustState {
     config: Config,
     state: AppState,
     admit: Option<Arc<Admit>>,
@@ -246,11 +260,11 @@ async fn admitted_state(
 ) -> Result<(AppState, Admit), litellm_gateway::Error> {
     let resources = Resources::build(config)?;
     let state = AppState::over(config, environment, &resources).await?;
-    let admit = Admit::new(config, &state, stored);
+    let admit = Admit::new(config, &state, stored, Companion::Python);
     Ok((state, admit))
 }
 
-/// Serves natively the requests the gateway admits, in front of the Python proxy, which answers
+/// Serves in Rust the requests the gateway admits, in front of the Python proxy, which answers
 /// everything else.
 async fn in_front_of_python(
     forward: litellm_gateway_forward::Settings,
@@ -259,91 +273,114 @@ async fn in_front_of_python(
 ) -> Result<(), Box<dyn Error>> {
     let stdin_closed = litellm_gateway_forward::input_closed(std::io::stdin());
     let loaded = pythons_config(forward.config.as_deref()).await;
-    let NativeState {
+    let RustState {
         config,
         state,
         admit,
         source,
-    } = native_state(loaded, environment).await?;
+    } = rust_state(loaded, environment).await?;
     scrub_at_the_configs_key_length(key_length, &*state.environment);
     if admit.is_some() {
+        PythonEnforced::log_delegated(&config);
         refresh_cost_map(environment, &state, &config)?;
     }
     let in_flight = InFlight::new();
-    let live = Arc::new(Live::new(served(
+    let live = Arc::new(Live::new(build_served(
         state,
         admit,
         &config,
         environment,
         &in_flight,
     )));
-    let poller = polled(source, &config, &live, environment, &in_flight);
+    let poller = start_config_poller(source, &config, &live, environment, &in_flight);
     let admitting = live.clone();
     let ran = litellm_gateway_forward::run(
         forward,
-        live.clone().native(),
-        move |request| admitting.clone().admitted(request),
+        live.clone().rust(),
+        move |request| admitting.clone().admit(request),
         async move {
             tokio::select! { () = shutdown_signal() => (), () = stdin_closed => () }
         },
     )
     .await;
-    closed(poller, &live).await;
+    shut_down(poller, &live).await;
     Ok(ran?)
 }
 
 /// Reads the config stored in the database again on the interval `config` sets, and on every
 /// change the proxy announces on Redis, when boot read it from a database, and swaps `live` to each
 /// config that changed. Both modes start it here, so they reload alike.
-fn polled(
+fn start_config_poller(
     source: Option<Source>,
     config: &Config,
     live: &Arc<Live>,
     environment: &Environment,
     in_flight: &InFlight,
 ) -> Option<Poller> {
-    let environment = environment.clone();
-    let in_flight = in_flight.clone();
+    let rebuild = Rebuild::of(live, environment, in_flight)?;
     Some(source?.reload_on(
         litellm_gateway::reload_every(config),
         live.clone(),
-        move |config, stored, current| {
-            let environment = environment.clone();
-            let in_flight = in_flight.clone();
-            async move {
-                let state = current.state.next(&config).await?;
-                let admit = Arc::new(Admit::new(&config, &state, stored));
-                Ok(served(
-                    state,
-                    Some(admit),
-                    &config,
-                    &environment,
-                    &in_flight,
-                ))
-            }
-        },
+        move |config, stored, current| rebuild.clone().build(config, stored, current),
     ))
 }
 
+/// How a reload of the gateway builds what it serves from a config, beside the Python proxy
+/// exactly when boot was.
+#[derive(Clone)]
+struct Rebuild {
+    companion: Companion,
+    environment: Environment,
+    in_flight: InFlight,
+}
+
+impl Rebuild {
+    /// `None` when the Rust app `live` serves answers nothing, so a reload has nothing to build.
+    fn of(live: &Live, environment: &Environment, in_flight: &InFlight) -> Option<Self> {
+        Some(Self {
+            companion: live.current().admit.as_ref()?.companion(),
+            environment: environment.clone(),
+            in_flight: in_flight.clone(),
+        })
+    }
+
+    async fn build(
+        self,
+        config: Config,
+        stored: StoredConfig,
+        current: Arc<Served>,
+    ) -> Result<Served, litellm_gateway::Error> {
+        let state = current.state.next(&config).await?;
+        let admit = Arc::new(Admit::new(&config, &state, stored, self.companion));
+        Ok(build_served(
+            state,
+            Some(admit),
+            &config,
+            &self.environment,
+            &self.in_flight,
+        ))
+    }
+}
+
 /// Stops the poller before the database pools close, so no read is left on a closed pool.
-async fn closed(poller: Option<Poller>, live: &Live) {
+async fn shut_down(poller: Option<Poller>, live: &Live) {
     if let Some(poller) = poller {
         poller.stop().await;
     }
     live.current().state.close().await;
 }
 
-/// What both modes serve from `config`: the native app built from `state`, with `admit` deciding
+/// What both modes serve from `config`: the Rust app built from `state`, with `admit` deciding
 /// which requests it answers. `in_flight` counts requests across every config the process serves.
-fn served(
+fn build_served(
     state: AppState,
     admit: Option<Arc<Admit>>,
     config: &Config,
     environment: &Environment,
     in_flight: &InFlight,
 ) -> Served {
-    let native = native(state.clone(), config, environment, in_flight);
-    Served::new(state, admit, native)
+    let rust = rust(state.clone(), config, environment, in_flight);
+    Served::new(state, admit, rust)
 }
 
 /// Installs the remote cost map in the background once it is read, as Python's import does.
@@ -358,9 +395,9 @@ fn refresh_cost_map(
     Ok(())
 }
 
-/// The native app, which both modes build here so they cannot differ in its layers. `admit` goes
+/// The Rust app, which both modes build here so they cannot differ in its layers. `admit` goes
 /// around all of it in both.
-fn native(
+fn rust(
     state: AppState,
     config: &Config,
     environment: &Environment,
@@ -481,7 +518,7 @@ mod tests {
     }
 
     fn live(state: AppState, admit: Option<Arc<Admit>>, config: &Config) -> Arc<Live> {
-        let served = served(
+        let served = build_served(
             state,
             admit,
             config,
@@ -498,7 +535,7 @@ mod tests {
             .body(axum::body::Body::empty())
             .unwrap();
         live(state.clone(), admit, &Config::default())
-            .admitted(request)
+            .admit(request)
             .await
             .err()
             .map(|(_, why)| why.into())
@@ -513,7 +550,7 @@ mod tests {
             )))
             .unwrap();
         live.clone()
-            .admitted(request)
+            .admit(request)
             .await
             .err()
             .map(|(_, why)| why.into())
@@ -523,15 +560,15 @@ mod tests {
     async fn from_the_file(yaml_text: &str) -> Served {
         let file = yaml(yaml_text);
         let environment = Environment::default();
-        let NativeState {
+        let RustState {
             config,
             state,
             admit,
             ..
-        } = native_state(pythons_config(Some(file.path())).await, &environment)
+        } = rust_state(pythons_config(Some(file.path())).await, &environment)
             .await
             .unwrap();
-        served(state, admit, &config, &environment, &InFlight::new())
+        build_served(state, admit, &config, &environment, &InFlight::new())
     }
 
     fn deploying(model: &str) -> String {
@@ -571,12 +608,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::a_setting_the_native_app_does_not_honor(
+    #[case::a_setting_the_rust_app_does_not_honor(
         "litellm_settings:\n  cache: true\n",
         StoredConfig::Unused,
         "settings"
     )]
-    #[case::a_config_the_native_app_cannot_be_built_from(
+    #[case::a_config_the_rust_app_cannot_be_built_from(
         "general_settings:\n  coordination_redis:\n    host: coord\n    port: not-a-port\n",
         StoredConfig::Unused,
         "configuration"
@@ -587,7 +624,7 @@ mod tests {
         "db_config_not_loaded"
     )]
     #[tokio::test]
-    async fn python_answers_every_request_of_a_config_the_native_app_does_not_run(
+    async fn python_answers_every_request_of_a_config_the_rust_app_does_not_run(
         #[case] settings: &str,
         #[case] stored: StoredConfig,
         #[case] why: &str,
@@ -598,7 +635,7 @@ mod tests {
         ))
         .unwrap();
 
-        let NativeState { state, admit, .. } = native_state(
+        let RustState { state, admit, .. } = rust_state(
             Some(Loaded {
                 config,
                 stored,
@@ -641,7 +678,7 @@ mod tests {
             "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n      api_key: provider-key\ngeneral_settings:\n  master_key: gateway-key\n  supported_db_objects: [models]\n",
         )
         .unwrap();
-        let NativeState { state, admit, .. } = native_state(
+        let RustState { state, admit, .. } = rust_state(
             Some(Loaded {
                 config,
                 stored,
@@ -651,7 +688,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let native = tower::service_fn(|_: Request| async {
+        let rust = tower::service_fn(|_: Request| async {
             Ok::<_, Infallible>(Response::new(axum::body::Body::empty()))
         });
         let request = Request::post(path)
@@ -661,7 +698,7 @@ mod tests {
             ))
             .unwrap();
 
-        let live = Arc::new(Live::new(Served::new(state.clone(), admit, native)));
+        let live = Arc::new(Live::new(Served::new(state.clone(), admit, rust)));
         let response = tower::ServiceExt::oneshot(alone(live), request)
             .await
             .unwrap();
@@ -692,26 +729,94 @@ mod tests {
         Python,
     }
 
+    fn retaining_spend_logs(model: &str) -> Config {
+        Config::from_yaml(&format!(
+            "{}  maximum_spend_logs_retention_period: 7d\n",
+            deploying(model)
+        ))
+        .unwrap()
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn standalone_does_not_start_over_a_setting_only_python_enforces() {
+        litellm_gateway::install_crypto_provider();
+
+        let booted = alone_state(
+            &retaining_spend_logs("claude"),
+            &Environment::default(),
+            StoredConfig::Unused,
+        )
+        .await;
+
+        assert!(matches!(
+            booted,
+            Err(litellm_gateway::Error::PythonEnforced(_))
+        ));
+    }
+
+    #[rstest]
+    #[case::standalone(Front::Nothing, Some("settings"))]
+    #[case::in_front_of_python(Front::Python, None)]
+    #[tokio::test]
+    async fn a_reload_that_brings_in_a_setting_only_python_enforces_is_served_only_beside_python(
+        #[case] front: Front,
+        #[case] refused: Option<&str>,
+    ) {
+        litellm_gateway::install_crypto_provider();
+        let environment = Environment::default();
+        let config = Config::from_yaml(&deploying("claude")).unwrap();
+        let (state, admit) = match front {
+            Front::Nothing => alone_state(&config, &environment, StoredConfig::Unused).await,
+            Front::Python => admitted_state(&config, &environment, StoredConfig::Unused).await,
+        }
+        .unwrap();
+        let in_flight = InFlight::new();
+        let live = Arc::new(Live::new(build_served(
+            state,
+            Some(Arc::new(admit)),
+            &config,
+            &environment,
+            &in_flight,
+        )));
+        let rebuild = Rebuild::of(&live, &environment, &in_flight).unwrap();
+
+        let replaced = live
+            .swap(|current| {
+                rebuild.build(
+                    retaining_spend_logs("claude"),
+                    StoredConfig::Unused,
+                    current,
+                )
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(refused_for(&live, "claude").await, refused);
+        replaced.state.close().await;
+        live.current().state.close().await;
+    }
+
     /// What the client gets for `request`, with `general` added to the config's
     /// `general_settings`, through `alone` with nothing in front, and through what
     /// `in_front_of_python` hands `gateway-forward` in front of Python, where a request `admitted`
     /// refuses is Python's.
-    async fn answered(front: Front, general: &str, request: Request) -> Option<StatusCode> {
+    async fn status_for(front: Front, general: &str, request: Request) -> Option<StatusCode> {
         litellm_gateway::install_crypto_provider();
         let config = Config::from_yaml(&format!(
             "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n      api_key: provider-key\n      api_base: http://127.0.0.1:9\ngeneral_settings:\n  master_key: gateway-key\n{general}"
         ))
         .unwrap();
         let environment = Environment::default();
-        let NativeState {
+        let RustState {
             config,
             state,
             admit,
             ..
-        } = native_state(Some(unstored(config)), &environment)
+        } = rust_state(Some(unstored(config)), &environment)
             .await
             .unwrap();
-        let live = Arc::new(Live::new(served(
+        let live = Arc::new(Live::new(build_served(
             state.clone(),
             admit,
             &config,
@@ -725,9 +830,9 @@ mod tests {
                     .unwrap()
                     .status(),
             ),
-            Front::Python => match live.clone().admitted(request).await {
+            Front::Python => match live.clone().admit(request).await {
                 Ok(request) => Some(
-                    tower::ServiceExt::oneshot(live.native(), request)
+                    tower::ServiceExt::oneshot(live.rust(), request)
                         .await
                         .unwrap()
                         .status(),
@@ -766,25 +871,25 @@ mod tests {
         Some("10.0.0.9")
     )]
     #[tokio::test]
-    async fn the_native_app_answers_the_proxys_403_for_what_the_allowlists_leave_out(
+    async fn the_rust_app_answers_the_proxys_403_for_what_the_allowlists_leave_out(
         #[values(Front::Nothing, Front::Python)] front: Front,
         #[case] general: &str,
         #[case] peer: &str,
         #[case] forwarded_for: Option<&str>,
     ) {
         assert_eq!(
-            answered(front, general, sent_from(peer, forwarded_for)).await,
+            status_for(front, general, sent_from(peer, forwarded_for)).await,
             Some(StatusCode::FORBIDDEN)
         );
     }
 
     #[rstest]
     #[tokio::test]
-    async fn a_listed_address_is_served_natively(
+    async fn a_listed_address_is_served_in_rust(
         #[values(Front::Nothing, Front::Python)] front: Front,
     ) {
         assert_eq!(
-            answered(
+            status_for(
                 front,
                 "  allowed_ips: [10.0.0.1]\n",
                 sent_from("10.0.0.1", None)
@@ -800,7 +905,7 @@ mod tests {
     #[tokio::test]
     async fn a_forwarded_address_python_resolves_itself_is_left_to_python() {
         assert_eq!(
-            answered(
+            status_for(
                 Front::Python,
                 "  allowed_ips: [10.0.0.1]\n",
                 sent_from("10.0.0.9", Some("10.0.0.1"))
@@ -815,8 +920,8 @@ mod tests {
     async fn without_a_config_python_answers_every_request() {
         litellm_gateway::install_crypto_provider();
 
-        let NativeState { state, admit, .. } =
-            native_state(None, &Environment::default()).await.unwrap();
+        let RustState { state, admit, .. } =
+            rust_state(None, &Environment::default()).await.unwrap();
 
         assert_eq!(refused(&state, admit).await, Some("configuration"));
         state.close().await;
@@ -825,7 +930,7 @@ mod tests {
     struct Lines(std::sync::mpsc::Sender<String>);
 
     impl Sink for Lines {
-        fn enabled(&self, _: &Metadata<'_>) -> bool {
+        fn is_enabled(&self, _: &Metadata<'_>) -> bool {
             true
         }
 
@@ -880,7 +985,7 @@ mod tests {
             .await
             .unwrap();
 
-        let response = native(
+        let response = rust(
             state.clone(),
             &config,
             &Environment::default(),
