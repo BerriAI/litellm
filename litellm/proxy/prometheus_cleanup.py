@@ -46,13 +46,18 @@ def configured_directory(environ: Mapping[str, str]) -> str | None:
     return environ.get("PROMETHEUS_MULTIPROC_DIR") or environ.get("prometheus_multiproc_dir") or None
 
 
+def metrics_only_pushed(litellm_settings: Mapping[str, object] | None) -> bool:
+    """Whether config.yaml has each worker push its metrics over OTLP and serve none for a scrape."""
+    return settings_export_mode(litellm_settings) == "otlp"
+
+
 def forget_directory_when_only_pushed(
     litellm_settings: Mapping[str, object] | None,
     environ: MutableMapping[str, str],  # mutable-ok: the variable is dropped for every process started after this
 ) -> None:
     """Drop the operator's multiprocess directory from the environment when metrics are only pushed over OTLP,
     so no worker writes sample files that nothing scrapes."""
-    if settings_export_mode(litellm_settings) == "otlp":
+    if metrics_only_pushed(litellm_settings):
         environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
         environ.pop("prometheus_multiproc_dir", None)
 

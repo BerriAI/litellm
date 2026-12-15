@@ -244,10 +244,11 @@ def test_multiprocess_directory_is_prepared_only_when_a_scrape_reads_it(
     assert ("PROMETHEUS_MULTIPROC_DIR" in supervisor_environ) is is_scraped
 
 
+@pytest.mark.parametrize("metrics_port", [None, 4001])
 @pytest.mark.parametrize("spelling", ["PROMETHEUS_MULTIPROC_DIR", "prometheus_multiproc_dir"])
 @pytest.mark.parametrize(("mode", "is_kept"), [("prometheus", True), ("both", True), ("otlp", False)])
 def test_an_operator_set_multiprocess_directory_is_dropped_only_when_metrics_are_only_pushed(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, spelling: str, mode: str, is_kept: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, spelling: str, mode: str, is_kept: bool, metrics_port: int | None
 ) -> None:
     litellm_settings: Final = {"callbacks": ["prometheus"], "prometheus_metrics_export_mode": mode}
     config: Final = tmp_path / "config.yaml"
@@ -256,7 +257,9 @@ def test_an_operator_set_multiprocess_directory_is_dropped_only_when_metrics_are
     monkeypatch.setenv(spelling, str(tmp_path))
     supervisor_environ: Final = {spelling: str(tmp_path)}
 
-    ProxyInitializationHelpers.maybe_setup_prometheus_multiproc_dir(num_workers=2, litellm_settings=litellm_settings)
+    ProxyInitializationHelpers.maybe_setup_prometheus_multiproc_dir(
+        num_workers=2, litellm_settings=litellm_settings, prometheus_metrics_port=metrics_port
+    )
     shared_multiproc_dir(str(config), supervisor_environ)
 
     assert (os.environ.get("PROMETHEUS_MULTIPROC_DIR") == str(tmp_path)) is is_kept

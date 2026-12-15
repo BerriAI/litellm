@@ -1058,6 +1058,7 @@ class ProxyInitializationHelpers:
         from litellm.proxy.prometheus_cleanup import (
             configured_directory,
             forget_directory_when_only_pushed,
+            metrics_only_pushed,
             prepare_shared_directory,
             wipe_directory,
         )
@@ -1069,6 +1070,15 @@ class ProxyInitializationHelpers:
             if configured_dir:
                 wipe_directory(configured_dir)
             forget_directory_when_only_pushed(litellm_settings, os.environ)
+            return None
+        if metrics_only_pushed(litellm_settings):
+            if configured_dir:
+                wipe_directory(configured_dir)
+            forget_directory_when_only_pushed(litellm_settings, os.environ)
+            print_startup_warning(
+                "\033[1;33mLiteLLM: --prometheus_metrics_port is ignored because prometheus_metrics_export_mode is "
+                "otlp, so metrics are pushed over OTLP and none are served for a scrape.\033[0m"
+            )
             return None
         directory: Final = prepare_shared_directory(os.environ)
         if directory is not None:

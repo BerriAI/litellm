@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 _LabelValues: TypeAlias = tuple[str, ...]
 _HistogramTotals: TypeAlias = tuple[tuple[int, ...], float]
 _Point = TypeVar("_Point", float, HistogramPoint)
+_Totals = TypeVar("_Totals")
 _PUSHED_KINDS: Final = frozenset({"counter", "gauge", "histogram"})
 
 PUSHED_REGISTRY_METRIC_PREFIX: Final = "litellm_"
@@ -135,6 +136,16 @@ def _histogram_changes(
     }
 
 
+def _continued(
+    before: Mapping[_LabelValues, _Totals],
+    created: Mapping[_LabelValues, float],
+    created_before: Mapping[_LabelValues, float],
+) -> Mapping[_LabelValues, _Totals]:
+    """The earlier totals of the series that are still the same series. A series whose creation time moved was
+    removed and recreated, so it has no earlier totals even when it has climbed back past them."""
+    return {labels: totals for labels, totals in before.items() if created.get(labels) == created_before.get(labels)}
+
+
 def _without_empty(metrics: Mapping[str, Mapping[_LabelValues, _Point]]) -> Mapping[str, Mapping[_LabelValues, _Point]]:
     return {name: series for name, series in metrics.items() if series}
 
@@ -151,6 +162,10 @@ class RegistryMetricsReader:
     )
     _histograms: Mapping[str, Mapping[_LabelValues, _HistogramTotals]] = field(
         default_factory=dict[str, Mapping[_LabelValues, _HistogramTotals]]
+    )
+
+    _created: Mapping[str, Mapping[_LabelValues, float]] = field(
+        default_factory=dict[str, Mapping[_LabelValues, float]]
     )
 
     def _families(self) -> tuple[Metric, ...]:
@@ -181,13 +196,22 @@ class RegistryMetricsReader:
             for family in families
             if family.type == "histogram"
         }
+        created: Final = {
+            family.name: _cumulative_values(family, _labelnames(family), "_created") for family in families
+        }
         counters: Final = {
-            name: _increases(totals, self._counters.get(name, {})) for name, totals in counter_totals.items()
+            name: _increases(
+                totals, _continued(self._counters.get(name, {}), created[name], self._created.get(name, {}))
+            )
+            for name, totals in counter_totals.items()
         }
         histograms: Final = {
-            name: _histogram_changes(totals, self._histograms.get(name, {}))
+            name: _histogram_changes(
+                totals, _continued(self._histograms.get(name, {}), created[name], self._created.get(name, {}))
+            )
             for name, totals in histogram_totals.items()
         }
+        self._created = created
         self._counters = counter_totals
         self._histograms = histogram_totals
         return RegistryMetrics(
