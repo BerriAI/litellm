@@ -7,7 +7,13 @@
     <title>Agent discovery | LiteLLM</title>
   </head>
   <body>
-    <button id="lock" hidden>Lock view</button>
+    <header>
+      <a class="brand" id="home"><img id="monogram" width="32" height="32" alt="" />LiteLLM</a>
+      <nav aria-label="Agents">
+        <a id="registry">Agent registry</a><a id="discovery" aria-current="page">Discovery</a>
+      </nav>
+      <button class="right" id="lock" hidden>Lock view</button>
+    </header>
     <main>
       <form id="login">
         <h2>Open agent discovery</h2>
@@ -21,13 +27,34 @@
         <p id="note" role="alert"></p>
       </form>
       <div id="view" hidden>
-        <h1>Agent discovery</h1>
-        <button id="refresh">Refresh</button>
+        <div class="line">
+          <div>
+            <h1>Agent discovery</h1>
+            <p>Compare the last cloud inventory with the agents registered on this proxy.</p>
+          </div>
+          <button id="refresh">Refresh</button>
+        </div>
         <div id="issue" role="alert" hidden></div>
         <div id="data">
-          <p id="scope"></p>
-          <p id="health" role="status"></p>
+          <div class="source">
+            <div>
+              <h3 id="platform"></h3>
+              <div class="sub" id="scope"></div>
+            </div>
+            <div class="right action">
+              <span class="sub" id="updated"></span><span class="pill" id="health" role="status"></span>
+            </div>
+          </div>
+          <div class="stats">
+            <div class="card"><span>Discovered</span><strong id="total"></strong></div>
+            <div class="card"><span id="risk-label">Governance unknown</span><strong id="risk"></strong></div>
+            <div class="card"><span>Local registry entries</span><strong id="routes"></strong></div>
+          </div>
           <section>
+            <div class="line heading">
+              <h2>Discovered agents</h2>
+              <small id="summary"></small>
+            </div>
             <div class="empty" id="empty">
               <h2 id="empty-title"></h2>
             </div>
@@ -36,8 +63,9 @@
                 <thead>
                   <tr>
                     <th>Agent name</th>
-                    <th>Resource ID</th>
+                    <th>Region / project</th>
                     <th>Governance</th>
+                    <th aria-label="Details"></th>
                   </tr>
                 </thead>
                 <tbody id="rows"></tbody>
@@ -51,6 +79,16 @@
         </div>
       </div>
     </main>
+    <dialog id="detail" aria-labelledby="agent-name">
+      <div class="line">
+        <h2>Agent details</h2>
+        <button id="close">Close</button>
+      </div>
+      <h1 id="agent-name"></h1>
+      <span id="detail-status" class="pill"></span>
+      <p id="explain"></p>
+      <dl id="facts"></dl>
+    </dialog>
     <script>
       "use strict";
       const el = (id) => document.getElementById(id);
@@ -64,6 +102,10 @@
         pending = false,
         lastScan = null;
       const root = new URL(location.pathname.replace(/ui\/agents\/discovery\/?(?:index\.html)?$/, ""), location.origin);
+      el("home").href = new URL("ui/", root);
+      el("monogram").src = new URL("ui/assets/logos/litellm_monogram.svg", root);
+      el("registry").href = new URL("ui/agents/", root);
+      el("discovery").href = new URL("ui/agents/discovery/", root);
       async function configure() {
         if (!window.isSecureContext) return text("note", "Use HTTPS or a localhost port forward.");
         const config = new URL("ui/litellm-runtime-config.json", root);
@@ -96,31 +138,116 @@
       function text(id, value) {
         el(id).textContent = value;
       }
-      function render({ inventory: scan, registered, database_backed, database_empty }) {
+      function node(tag, value, cls = "") {
+        const child = document.createElement(tag);
+        child.className = cls;
+        child.textContent = value;
+        return child;
+      }
+      const time = (stamp) => new Date(stamp).toISOString().slice(0, 19).replace("T", " ") + " UTC";
+      function render({ inventory: scan, registered, database_backed, database_empty }, restore) {
         const platform = providers[scan.provider];
         const published = Boolean(scan.active_scan && scan.published_at);
         const scope = [scan.account, scan.project, scan.region].filter(Boolean).join(" · ") || scan.source;
+        const scopeId = JSON.stringify([scan.provider, scan.source, scan.account, scan.project, scan.region]);
         const stale = published && (scan.stale !== false || scan.retired || !scan.enabled || scan.last_error);
         const absent = published && !stale && registered === 0 && database_backed === true && database_empty === true;
         const status = absent ? "Ungoverned in this database" : "Unknown";
-        text("scope", platform + " · " + scope);
-        text("health", stale ? "Stale inventory" : published ? "Scan complete" : "Waiting for scan");
-        text("help", absent ? "No agents registered in this gateway database." : "Registry coverage is unknown.");
+        const badge = "pill amber";
+        const registry =
+          database_backed === false
+            ? "This proxy uses an in-memory registry."
+            : database_backed === true
+              ? "This proxy uses a database."
+              : "The registry type is unknown.";
+        const details = absent
+          ? "The gateway database had no registered agents at the last check. Other gateways and external controls are outside this view."
+          : registry +
+            " The local count cannot establish whether this provider ID is governed. Check the authorized registry before granting access.";
+        text("risk-label", absent ? status : "Governance unknown");
+        text("platform", platform);
+
+        text("scope", scope === scan.source ? scope : scope + "   ·   " + scan.source);
+        text("updated", published ? "Last complete scan  " + time(scan.published_at) : "No completed scan");
+        const label = scan.retired
+          ? "Retired"
+          : !scan.enabled
+            ? "Paused"
+            : scan.scanning && scan.failures
+              ? "Retrying"
+              : scan.scanning
+                ? "Scanning"
+                : scan.last_error
+                  ? "Scan failed"
+                  : published
+                    ? "Scan complete"
+                    : "Waiting for scan";
+        text("health", stale ? (label === "Scan complete" ? "Stale inventory" : label + " · Stale inventory") : label);
+        el("health").className =
+          "pill " + (stale ? "amber" : label === "Scan complete" ? "good" : label === "Scan failed" ? "bad" : "");
+        text("total", published ? scan.total : "—");
+        text("risk", published ? scan.total : "—");
+        text("routes", registered);
+        text(
+          "summary",
+          published && scan.agents.length ? offset + 1 + "–" + (offset + scan.agents.length) + " of " + scan.total : "",
+        );
+        text(
+          "help",
+          scan.last_error
+            ? "The last scan failed. " +
+                (published ? "Showing the last complete inventory." : "No results are available.")
+            : details,
+        );
         text("empty-title", published ? "No agents discovered" : "Waiting for a complete scan");
         el("empty").hidden = published && scan.total > 0;
         el("list").hidden = !published || !scan.total;
         el("paging").hidden = !published || scan.total <= 25;
         el("prev").disabled = offset === 0;
         el("next").disabled = offset + 25 >= scan.total;
+        const focused = document.activeElement;
+        const selected = focused?.dataset?.agentId;
         el("rows").replaceChildren();
+        const detail = el("detail");
+        const match = published && detail.dataset.scope === scopeId && scan.agents.find((a) => a.id === detail.dataset.agent);
+        if (detail.open && !match) detail.close();
         for (const agent of published ? scan.agents : []) {
+          function show(event) {
+            if (event) el("detail").dataset.trigger = event.currentTarget === name ? "name" : "action";
+            text("agent-name", agent.name);
+            text("detail-status", status);
+            el("detail-status").className = badge;
+            text("explain", details);
+            const facts = [
+              ["Provider", platform],
+              ["Location", scope],
+              ["Resource ID", agent.id],
+              ["Version", agent.version || "—"],
+              ["Source", scan.source],
+              ["Last complete scan", new Date(scan.published_at).toUTCString()],
+            ];
+            el("facts").replaceChildren(...facts.flatMap(([label, value]) => [node("dt", label), node("dd", value)]));
+            el("detail").dataset.agent = agent.id;
+            el("detail").dataset.scope = scopeId;
+            if (!el("detail").open) el("detail").showModal();
+          }
+          if ((detail.open || restore) && agent === match) show();
           const row = el("rows").insertRow();
-          row.insertCell().textContent = agent.name;
-          row.insertCell().textContent = agent.id;
-          row.insertCell().textContent = status;
+          const name = node("button", agent.name, "name");
+          const open = node("button", "View details");
+          name.dataset.agentId = open.dataset.agentId = agent.id;
+          name.onclick = open.onclick = show;
+          row.insertCell().append(name, node("span", agent.id, "sub"));
+          row.insertCell().textContent = scope;
+          row.insertCell().append(node("span", status, badge));
+          row.insertCell().append(open);
+          if (selected === agent.id) {
+            const target = focused.classList.contains("name") ? name : open;
+            target.focus({ preventScroll: true });
+          }
         }
       }
-      async function load() {
+      async function load(restore = false) {
         if (pending || !key) return;
         pending = el("refresh").disabled = true;
         try {
@@ -132,10 +259,12 @@
             redirect: "error",
             cache: "no-store",
           });
+          const reopen = el("detail").open;
+          if (!response.ok) el("detail").close();
           if (offset && response.status === 409) {
             offset = 0;
             el("data").hidden = true;
-            setTimeout(load, 0);
+            setTimeout(() => load(reopen), 0);
             return;
           }
           if ([401, 403].includes(response.status)) {
@@ -152,15 +281,19 @@
           if (!response.ok) throw Error();
           const snapshot = await response.json();
           if (offset && (snapshot.inventory.total <= offset || lastScan !== snapshot.inventory.active_scan)) {
+            const open = el("detail").open;
+            el("detail").close();
             offset = 0;
-            setTimeout(load, 0);
+            el("data").hidden = true;
+            setTimeout(() => load(open), 0);
             return;
           }
           lastScan = snapshot.inventory.active_scan;
-          render(snapshot);
+          render(snapshot, restore);
           el("login").hidden = el("issue").hidden = true;
           el("data").hidden = el("view").hidden = el("lock").hidden = false;
         } catch (error) {
+          el("detail").close();
           if (!el("login").hidden) key = "";
           const msg = error.message.startsWith("Configure ")
             ? error.message
@@ -180,6 +313,15 @@
         el("key").value = "";
         load();
       };
+      el("close").onclick = () => el("detail").close();
+      el("detail").onclose = () => {
+        const { agent, trigger } = el("detail").dataset;
+        const controls = el("rows").querySelectorAll("button");
+        const target = Array.from(controls).find(
+          (control) => control.dataset.agentId === agent && control.classList.contains("name") === (trigger === "name"),
+        );
+        target?.focus({ preventScroll: true });
+      };
       el("lock").onclick = () => location.reload();
       function move(distance) {
         if (pending) return;
@@ -188,7 +330,10 @@
       }
       el("prev").onclick = () => move(-25);
       el("next").onclick = () => move(25);
-      el("refresh").onclick = load;
+      el("refresh").onclick = () => load();
+      setInterval(() => {
+        if (!document.hidden && el("login").hidden) load();
+      }, 10000);
     </script>
   </body>
 </html>

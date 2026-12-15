@@ -5,6 +5,12 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import AgentsPanel from "./AgentsPanel";
 import * as networking from "@/components/networking";
 
+const config = vi.hoisted(() => ({ agent_discovery_enabled: false }));
+
+vi.mock("@/app/(dashboard)/hooks/uiConfig/useUIConfig", () => ({
+  useUIConfig: () => ({ data: config }),
+}));
+
 vi.mock("@/components/networking", () => ({
   getAgentsList: vi.fn().mockResolvedValue({ agents: [] }),
   deleteAgentCall: vi.fn().mockResolvedValue({}),
@@ -20,10 +26,46 @@ vi.mock("./agent_info", () => ({
 
 describe("AgentsPanel", () => {
   beforeEach(() => {
+    config.agent_discovery_enabled = false;
     // mockReset (not mockClear) so an unconsumed *Once queue cannot leak into the next test
     vi.mocked(networking.getAgentsList).mockReset().mockResolvedValue({ agents: [] });
     vi.mocked(networking.deleteAgentCall).mockReset().mockResolvedValue({});
   });
+
+  it.each([
+    ["Admin", true, true],
+    ["Admin Viewer", true, true],
+    ["Admin", false, false],
+    ["org_admin", true, false],
+    ["Internal User", true, false],
+  ] as const)("discovery link for %s when enabled is %s", (role, enabled, visible) => {
+    config.agent_discovery_enabled = enabled;
+    render(<AgentsPanel accessToken="test-token" userRole={role} />);
+    const link = screen.queryByRole("link", { name: "Agent discovery" });
+    if (visible) {
+      expect(link).toHaveAttribute("href", "./discovery/");
+    } else {
+      expect(link).not.toBeInTheDocument();
+    }
+  });
+
+  it.each(["/ui/agents", "/ui/agents/", "/ui/agents/index.html", "/edge/ui/agents", "/edge/ui/agents/"])(
+    "keeps the dashboard prefix when opening discovery from %s",
+    (path) => {
+      const previous = window.location.href;
+      try {
+        window.history.replaceState(null, "", path);
+        config.agent_discovery_enabled = true;
+        render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
+        const link = screen.getByRole("link", { name: "Agent discovery" }) as HTMLAnchorElement;
+        expect(new URL(link.href).pathname).toBe(
+          path.startsWith("/edge/") ? "/edge/ui/agents/discovery/" : "/ui/agents/discovery/",
+        );
+      } finally {
+        window.history.replaceState(null, "", previous);
+      }
+    },
+  );
 
   it("should render the Agents panel title", () => {
     render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
