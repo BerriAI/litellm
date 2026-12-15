@@ -141,8 +141,9 @@ class AgentTableClient(Protocol):
     ) -> AgentRecord | None: ...
 
 
-def agents_table(prisma_client: PrismaClient) -> AgentTableClient:
-    table: Final[AgentTableClient] = AgentsRepository(prisma_client).table  # pyright: ignore[reportAssignmentType]  # prisma rows type model_dump() as dict[str, Any]
+def agents_table(prisma_client: PrismaClient, *, use_writer: bool = False) -> AgentTableClient:
+    repository: Final = AgentsRepository(prisma_client, use_writer=use_writer)
+    table: Final[AgentTableClient] = repository.table  # pyright: ignore[reportAssignmentType]  # prisma rows type model_dump() as dict[str, Any]
     return table
 
 
@@ -877,7 +878,7 @@ class AgentRegistry:
         Returns:
             The patched agent
         """
-        existing_record: Final = await agents_table(prisma_client).find_unique(
+        existing_record: Final = await agents_table(prisma_client, use_writer=True).find_unique(
             where={"agent_id": agent_id}, include={"identity": True}
         )
         if existing_record is None:
@@ -969,7 +970,7 @@ class AgentRegistry:
         # existing row is read up front to restore any sensitive key the
         # caller echoed back redacted (or omitted) rather than persisting
         # the marker -- or nothing -- over the real stored credential.
-        existing_row: Final = await agents_table(prisma_client).find_unique(
+        existing_row: Final = await agents_table(prisma_client, use_writer=True).find_unique(
             where={"agent_id": agent_id}, include={"identity": True}
         )
         try:
