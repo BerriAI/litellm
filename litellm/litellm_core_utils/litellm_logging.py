@@ -3490,6 +3490,11 @@ class Logging(LiteLLMLoggingBaseClass):
                 self.async_success_handler(result=result, start_time=start_time, end_time=end_time)
             )
 
+    def _batch_apart_from_the_response_sent_to_the_client(self, result: object) -> object:
+        if self.call_type != CallTypes.aretrieve_batch.value or not isinstance(result, LiteLLMBatch):  # pyright: ignore[reportUnknownMemberType]  # Logging.call_type is untyped
+            return result
+        return result.model_copy(deep=True)
+
     def _log_batch_again_once_priced(
         self, result: object, start_time: datetime.datetime | None, end_time: datetime.datetime | None
     ) -> None:
@@ -3967,13 +3972,14 @@ class Logging(LiteLLMLoggingBaseClass):
     ) -> None:
         """Restores trace_id/session_id contextvars once this attempt's own success
         logging (including any nested calls its callbacks trigger) is fully done."""
+        logged_result: Final = self._batch_apart_from_the_response_sent_to_the_client(result)
         try:
             with post_response_phase():
                 return await self._async_success_handler_body(
-                    result=result, start_time=start_time, end_time=end_time, cache_hit=cache_hit, **kwargs
+                    result=logged_result, start_time=start_time, end_time=end_time, cache_hit=cache_hit, **kwargs
                 )
         except asyncio.CancelledError:
-            self._log_batch_again_once_priced(result, start_time, end_time)
+            self._log_batch_again_once_priced(logged_result, start_time, end_time)
             raise
         finally:
             self._restore_correlation_context()

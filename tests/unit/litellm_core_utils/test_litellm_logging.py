@@ -1759,6 +1759,36 @@ class TestRetrieveBatchCostPassesModelIdentity:
         assert price.await_count == LOGGING_WORKER_CONCURRENCY
 
     @pytest.mark.asyncio
+    async def test_pricing_a_finished_batch_leaves_the_batch_sent_to_the_client_unchanged(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.batches.batch_utils import BatchCostUsageResult
+        from litellm.litellm_core_utils import litellm_logging as logging_module
+
+        recorder: Final = _use_vertex_batch_test_env(monkeypatch, {"VERTEXAI_LOCATION": "us-central1"})
+
+        async def handle_completed_batch(**kwargs: object) -> BatchCostUsageResult:
+            return BatchCostUsageResult(
+                cost=0.75,
+                usage=Usage(prompt_tokens=20, completion_tokens=5, total_tokens=25),
+                models=["fake-regional-batch-model"],
+                successful_requests=1,
+                failed_requests=0,
+            )
+
+        monkeypatch.setattr(logging_module, "handle_completed_batch", handle_completed_batch)
+        batch_sent_to_the_client: Final = _finished_batch("batch-sent-to-the-client")
+        await _batch_read_logging("batch-sent-to-the-client-call", {"vertex_project": "proj-1"}).async_success_handler(
+            result=batch_sent_to_the_client
+        )
+        logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+
+        assert logged["response_cost"] == 0.75
+        assert cast(StandardLoggingPayload, logged["standard_logging_object"])["total_tokens"] == 25
+        assert batch_sent_to_the_client.usage is None
+        assert "response_cost" not in batch_sent_to_the_client._hidden_params
+
+    @pytest.mark.asyncio
     async def test_a_finished_batch_that_takes_longer_to_price_than_the_logging_deadline_is_still_billed_once(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

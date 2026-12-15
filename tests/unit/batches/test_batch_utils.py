@@ -15,6 +15,7 @@ deterministic stand-ins so the arithmetic under test is the only variable.
 """
 
 import asyncio
+import datetime
 import json
 import logging
 import threading
@@ -38,6 +39,7 @@ from litellm.batches.batch_utils import (
     get_file_content_as_dictionary,
 )
 from litellm.cost_calculator import batch_cost_calculator
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.types.utils import LiteLLMBatch, ModelInfo, Usage
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
@@ -3014,6 +3016,22 @@ def test_get_response_from_batch_job_output_file(sample_file_content_dict):
     assert result["usage"]["total_tokens"] == 30
 
 
+class _BatchReadRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: asyncio.Queue[LiteLLMBatch] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+    ) -> None:
+        if isinstance(response_obj, LiteLLMBatch):
+            self.logged.put_nowait(response_obj)
+
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
 async def test_batch_retrieve_cost_tracking_with_completed_batch_no_explicit_cost():
@@ -3058,6 +3076,7 @@ async def test_batch_retrieve_cost_tracking_with_completed_batch_no_explicit_cos
     mock_batch._hidden_params = {}
 
     # Create logging object
+    recorder: Final = _BatchReadRecorder()
     logging_obj = Logging(
         model="gpt-5-mini",
         messages=[{"role": "user", "content": "test"}],
@@ -3067,6 +3086,7 @@ async def test_batch_retrieve_cost_tracking_with_completed_batch_no_explicit_cos
         function_id="test-function",
         start_time=time.time(),
         dynamic_success_callbacks=[],
+        dynamic_async_success_callbacks=[recorder],
     )
     logging_obj.custom_llm_provider = "openai"
 
@@ -3103,12 +3123,14 @@ async def test_batch_retrieve_cost_tracking_with_completed_batch_no_explicit_cos
         # Verify handle_completed_batch was called
         mock_handle_batch.assert_called_once()
 
-        # Verify cost and usage were set on the batch result
-        assert mock_batch._hidden_params["response_cost"] == expected_cost
-        assert mock_batch._hidden_params["batch_models"] == expected_models
-        assert mock_batch._hidden_params["batch_successful_requests"] == 10
-        assert mock_batch._hidden_params["batch_failed_requests"] == 0
-        assert mock_batch.usage == expected_usage
+        logged_batch: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+        assert logged_batch._hidden_params["response_cost"] == expected_cost
+        assert logged_batch._hidden_params["batch_models"] == expected_models
+        assert logged_batch._hidden_params["batch_successful_requests"] == 10
+        assert logged_batch._hidden_params["batch_failed_requests"] == 0
+        assert logged_batch.usage == expected_usage
+        assert mock_batch.usage is None
+        assert "response_cost" not in mock_batch._hidden_params
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
@@ -3200,6 +3222,7 @@ async def test_batch_retrieve_cost_tracking_with_explicit_cost_data():
     mock_batch._hidden_params = {}
 
     # Create logging object
+    recorder: Final = _BatchReadRecorder()
     logging_obj = Logging(
         model="gpt-5-mini",
         messages=[{"role": "user", "content": "test"}],
@@ -3209,6 +3232,7 @@ async def test_batch_retrieve_cost_tracking_with_explicit_cost_data():
         function_id="test-function",
         start_time=time.time(),
         dynamic_success_callbacks=[],
+        dynamic_async_success_callbacks=[recorder],
     )
     logging_obj.custom_llm_provider = "openai"
 
@@ -3238,10 +3262,12 @@ async def test_batch_retrieve_cost_tracking_with_explicit_cost_data():
         # Verify handle_completed_batch was NOT called (since explicit data provided)
         mock_handle_batch.assert_not_called()
 
-        # Verify explicit cost data was used
-        assert mock_batch._hidden_params["response_cost"] == explicit_cost
-        assert mock_batch._hidden_params["batch_models"] == explicit_models
-        assert mock_batch.usage == explicit_usage
+        logged_batch: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+        assert logged_batch._hidden_params["response_cost"] == explicit_cost
+        assert logged_batch._hidden_params["batch_models"] == explicit_models
+        assert logged_batch.usage == explicit_usage
+        assert mock_batch.usage is None
+        assert "response_cost" not in mock_batch._hidden_params
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
@@ -3420,6 +3446,7 @@ async def test_batch_retrieve_cost_tracking_with_partial_explicit_data():
     mock_batch._hidden_params = {}
 
     # Create logging object
+    recorder: Final = _BatchReadRecorder()
     logging_obj = Logging(
         model="gpt-5-mini",
         messages=[{"role": "user", "content": "test"}],
@@ -3429,6 +3456,7 @@ async def test_batch_retrieve_cost_tracking_with_partial_explicit_data():
         function_id="test-function",
         start_time=time.time(),
         dynamic_success_callbacks=[],
+        dynamic_async_success_callbacks=[recorder],
     )
 
     logging_obj.custom_llm_provider = "openai"
@@ -3469,12 +3497,14 @@ async def test_batch_retrieve_cost_tracking_with_partial_explicit_data():
         # Verify handle_completed_batch WAS called (since not all data provided)
         mock_handle_batch.assert_called_once()
 
-        # Verify computed cost data was used (not partial explicit data)
-        assert mock_batch._hidden_params["response_cost"] == expected_cost
-        assert mock_batch._hidden_params["batch_models"] == expected_models
-        assert mock_batch._hidden_params["batch_successful_requests"] == 8
-        assert mock_batch._hidden_params["batch_failed_requests"] == 0
-        assert mock_batch.usage == expected_usage
+        logged_batch: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+        assert logged_batch._hidden_params["response_cost"] == expected_cost
+        assert logged_batch._hidden_params["batch_models"] == expected_models
+        assert logged_batch._hidden_params["batch_successful_requests"] == 8
+        assert logged_batch._hidden_params["batch_failed_requests"] == 0
+        assert logged_batch.usage == expected_usage
+        assert mock_batch.usage is None
+        assert "response_cost" not in mock_batch._hidden_params
 
 
 @pytest.mark.parametrize("provider", ("openai", "anthropic"))
