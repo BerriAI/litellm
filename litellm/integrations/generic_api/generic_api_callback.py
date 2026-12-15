@@ -370,10 +370,8 @@ class GenericAPILogger(CustomBatchLogger):
                 # New logging payload, StandardLoggingPayload
                 logger.log_queue.append(standard_logging_payload)
 
-            if logger._stop_flush.is_set():
-                await asyncio.shield(logger._send_full_queue_in_background())
-            elif len(logger.log_queue) >= logger.batch_size:
-                logger._send_full_queue_in_background()
+            if logger._stop_flush.is_set() or len(logger.log_queue) >= logger.batch_size:
+                await logger._send_batch_shielded_from_caller_cancellation()
 
         except Exception as e:
             verbose_logger.exception("Generic API Logger Error - %s\n%s", e, traceback.format_exc())
@@ -407,10 +405,8 @@ class GenericAPILogger(CustomBatchLogger):
             else:
                 logger.log_queue.append(standard_logging_payload)
 
-            if logger._stop_flush.is_set():
-                await asyncio.shield(logger._send_full_queue_in_background())
-            elif len(logger.log_queue) >= logger.batch_size:
-                logger._send_full_queue_in_background()
+            if logger._stop_flush.is_set() or len(logger.log_queue) >= logger.batch_size:
+                await logger._send_batch_shielded_from_caller_cancellation()
 
         except Exception as e:
             verbose_logger.exception("Generic API Logger Error - %s\n%s", e, traceback.format_exc())
@@ -418,13 +414,10 @@ class GenericAPILogger(CustomBatchLogger):
     async def flush_queue(self) -> None:
         await self.async_send_batch()
 
-    async def async_close_proxy(self) -> None:
-        await self.flush_queue()
-
-    def _send_full_queue_in_background(self) -> asyncio.Task[None]:
+    async def _send_batch_shielded_from_caller_cancellation(self) -> None:
         if self._full_queue_send is None or self._full_queue_send.done():
             self._full_queue_send = asyncio.create_task(self._send_until_queue_is_below_batch_size())
-        return self._full_queue_send
+        await asyncio.shield(self._full_queue_send)
 
     async def _send_until_queue_is_below_batch_size(self) -> None:
         while self.log_queue and (self._stop_flush.is_set() or len(self.log_queue) >= self.batch_size):

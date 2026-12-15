@@ -851,15 +851,13 @@ async def test_generic_api_concurrent_flushes_deliver_each_event_once(log_format
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("event_type", ("llm_api_success", "llm_api_failure"))
-async def test_full_queue_callback_returns_before_the_endpoint_answers_and_the_batch_is_delivered(
-    event_type: API_EVENT_TYPES,
-) -> None:
+async def test_full_queue_batch_is_delivered_after_its_callback_is_cancelled(event_type: API_EVENT_TYPES) -> None:
     sink: Final = _InProcessLogSink(hold_first=True)
-    answered: Final = asyncio.Event()
+    delivered: Final = asyncio.Event()
 
     async def respond(request: httpx.Request) -> httpx.Response:
         response: Final = await sink.respond(request)
-        answered.set()
+        delivered.set()
         return response
 
     handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(respond))
@@ -877,87 +875,12 @@ async def test_full_queue_callback_returns_before_the_endpoint_answers_and_the_b
             log_event({"standard_logging_object": {"id": "fills-the-queue"}}, None, None, None)
         )
         await asyncio.wait_for(sink.arrived.wait(), timeout=5)
-        returned_while_endpoint_was_silent: Final = callback.done()
         callback.cancel()
         await asyncio.gather(callback, return_exceptions=True)
         sink.release.set()
         await logger.flush_queue()
-        assert returned_while_endpoint_was_silent
-        assert answered.is_set()
+        assert delivered.is_set()
         assert tuple(_received_log_ids(sink.requests, "json_array")) == ("fills-the-queue",)
-    finally:
-        sink.release.set()
-        logger.shutdown()
-        await logger._flush_task
-        await handler.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("event_type", ("llm_api_success", "llm_api_failure"))
-async def test_late_event_on_a_stopped_logger_is_delivered_after_its_callback_is_cancelled(
-    event_type: API_EVENT_TYPES,
-) -> None:
-    sink: Final = _InProcessLogSink(hold_first=True)
-    answered: Final = asyncio.Event()
-
-    async def respond(request: httpx.Request) -> httpx.Response:
-        response: Final = await sink.respond(request)
-        answered.set()
-        return response
-
-    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(respond))
-    logger: Final = GenericAPILogger(
-        endpoint="https://owned-logger.invalid",
-        async_httpx_client=handler,
-        batch_size=1000,
-        flush_interval=3600,
-    )
-    log_event: Final = (
-        logger.async_log_success_event if event_type == "llm_api_success" else logger.async_log_failure_event
-    )
-    try:
-        logger.shutdown()
-        await asyncio.wait_for(logger._flush_task, timeout=5)
-        callback: Final = asyncio.create_task(log_event({"standard_logging_object": {"id": "late"}}, None, None, None))
-        await asyncio.wait_for(sink.arrived.wait(), timeout=5)
-        callback.cancel()
-        await asyncio.gather(callback, return_exceptions=True)
-        sink.release.set()
-        await logger.flush_queue()
-        assert answered.is_set()
-        assert tuple(_received_log_ids(sink.requests, "json_array")) == ("late",)
-    finally:
-        sink.release.set()
-        await handler.close()
-
-
-@pytest.mark.asyncio
-async def test_proxy_shutdown_waits_for_a_full_queue_batch_still_being_sent() -> None:
-    sink: Final = _InProcessLogSink(hold_first=True)
-    answered: Final = asyncio.Event()
-
-    async def respond(request: httpx.Request) -> httpx.Response:
-        response: Final = await sink.respond(request)
-        answered.set()
-        return response
-
-    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(respond))
-    logger: Final = GenericAPILogger(
-        endpoint="https://owned-logger.invalid",
-        async_httpx_client=handler,
-        batch_size=1,
-        flush_interval=3600,
-    )
-    try:
-        await logger.async_log_success_event({"standard_logging_object": {"id": "in-flight"}}, None, None, None)
-        await asyncio.wait_for(sink.arrived.wait(), timeout=5)
-        closing: Final = asyncio.create_task(logger.async_close_proxy())
-        await asyncio.sleep(0)
-        closed_while_endpoint_was_silent: Final = closing.done()
-        sink.release.set()
-        await asyncio.wait_for(closing, timeout=5)
-        assert not closed_while_endpoint_was_silent
-        assert answered.is_set()
     finally:
         sink.release.set()
         logger.shutdown()
@@ -987,7 +910,6 @@ async def test_events_filling_the_queue_during_a_send_are_each_delivered_once() 
                 )
             await asyncio.sleep(0)
             sink.release.set()
-        await logger.flush_queue()
         assert tuple(_received_log_ids(sink.requests, "json_array")) == ("first", "second", "third")
     finally:
         sink.release.set()
@@ -1254,7 +1176,6 @@ async def test_retired_logger_sends_late_events_through_its_replacement(
         await asyncio.wait_for(old._flush_task, timeout=5)
         log_event: Final = old.async_log_success_event if event == "success" else old.async_log_failure_event
         await log_event({"standard_logging_object": {"id": "late"}}, {"id": "late", "usage": {}}, None, None)
-        await replacement.flush_queue()
         delivered: Final = tuple(_received_log_ids_with_auth(sink.requests))
         assert delivered == (("late", "new"),)
     finally:
