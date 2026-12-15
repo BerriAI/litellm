@@ -1,9 +1,10 @@
 import hashlib
 import json
 import os
+import socket
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Final
 
@@ -33,7 +34,7 @@ if sys.argv[1:] in (["service", "restart"], ["service", "start"]):
     state = os.path.join(os.environ["XDG_STATE_HOME"], "opencode")
     os.makedirs(state, exist_ok=True)
     with open(os.path.join(state, "service.json"), "w") as f:
-        json.dump({"id": str(uuid.uuid4()), "url": "http://127.0.0.1:4096", "pid": os.getpid()}, f)
+        json.dump({"id": str(uuid.uuid4()), "url": os.environ["STAND_IN_SERVER_URL"], "pid": os.getpid()}, f)
 """
 
 _OPENCODE_CONFIG: Final = '{"provider":{"litellm":{"models":{"gpt":{"name":"gpt"}}}}}'
@@ -46,7 +47,13 @@ def _sha256(key: str) -> str:
 
 
 @pytest.fixture
-def launch_lite_opencode(tmp_path: Path) -> _Launch:
+def opencode_server_url() -> Iterator[str]:
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        yield f"http://127.0.0.1:{server.getsockname()[1]}"
+
+
+@pytest.fixture
+def launch_lite_opencode(tmp_path: Path, opencode_server_url: str) -> _Launch:
     bin_dir: Final = tmp_path / "bin"
     bin_dir.mkdir()
     log: Final = tmp_path / "invocations.jsonl"
@@ -91,6 +98,7 @@ def launch_lite_opencode(tmp_path: Path) -> _Launch:
                 "STAND_IN_LOG": str(log),
                 "STAND_IN_RESTART_EXIT": str(restart_exit),
                 "STAND_IN_STATUS": status,
+                "STAND_IN_SERVER_URL": opencode_server_url,
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
                 **({} if config is None else {"OPENCODE_CONFIG_CONTENT": config}),
             },
@@ -140,12 +148,28 @@ def test_lite_opencode_starts_a_stopped_background_server_with_the_launch_key(la
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="the stand-in opencode is a POSIX shell script")
 def test_a_background_server_restarted_outside_lite_is_restarted_by_the_next_same_key_launch(
-    launch_lite_opencode: _Launch, tmp_path: Path
+    launch_lite_opencode: _Launch, tmp_path: Path, opencode_server_url: str
 ):
     restart_then_launch = [_service("status", "sk-key"), _service("restart", "sk-key"), _launch("sk-key", "run", "x")]
     assert launch_lite_opencode("sk-key", "run", "x")[0] == restart_then_launch
-    (tmp_path / "state" / "opencode" / "service.json").write_text('{"id": "started-by-plain-opencode"}')
+    (tmp_path / "state" / "opencode" / "service.json").write_text(
+        json.dumps({"id": "started-by-plain-opencode", "url": opencode_server_url})
+    )
     assert launch_lite_opencode("sk-key", "run", "x")[0] == restart_then_launch
+    assert launch_lite_opencode("sk-key", "run", "x")[0] == [_launch("sk-key", "run", "x")]
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the stand-in opencode is a POSIX shell script")
+def test_a_background_server_that_crashed_is_started_once_and_then_left_alone(
+    launch_lite_opencode: _Launch, tmp_path: Path
+):
+    launch_lite_opencode("sk-key", "run", "x")
+    state_file: Final = tmp_path / "state" / "opencode" / "service.json"
+    with socket.create_server(("127.0.0.1", 0)) as closed:
+        dead_url: Final = f"http://127.0.0.1:{closed.getsockname()[1]}"
+    state_file.write_text(json.dumps({**json.loads(state_file.read_text()), "url": dead_url}))
+    restarted, _ = launch_lite_opencode("sk-key", "run", "x", status="stopped")
+    assert restarted == [_service("status", "sk-key"), _service("start", "sk-key"), _launch("sk-key", "run", "x")]
     assert launch_lite_opencode("sk-key", "run", "x")[0] == [_launch("sk-key", "run", "x")]
 
 

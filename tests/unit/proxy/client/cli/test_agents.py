@@ -30,7 +30,7 @@ from litellm.proxy.client.cli.commands.agents import (
     build_agent_env,
     codex_model_sync_args,
     opencode_model_sync_env,
-    opencode_server_id,
+    running_opencode_server_id,
     run_agent,
     verify_proxy_key,
     verify_subscription_key,
@@ -3007,31 +3007,48 @@ class TestOpencodeServiceRestart:
         assert not fingerprint[0].exists()
 
 
-class TestOpencodeServerId:
+class TestRunningOpencodeServerId:
+    _STATE = '{"id":"4a3c44f3-0000","version":"2.5.1","url":"http://127.0.0.1:49374","pid":1607018,"password":"p"}'
+
     @staticmethod
     def _write_state(state_home, text):
         (state_home / "opencode").mkdir(parents=True)
         (state_home / "opencode" / "service.json").write_text(text)
 
-    def test_reads_the_id_opencode_writes_for_its_running_server(self, tmp_path):
-        self._write_state(
-            tmp_path,
-            '{"id":"4a3c44f3-0000","version":"2.5.1","url":"http://127.0.0.1:49374","pid":1607018,"password":"p"}',
-        )
-        assert opencode_server_id({"XDG_STATE_HOME": str(tmp_path)}) == "4a3c44f3-0000"
+    def test_reads_the_id_while_the_server_at_its_url_accepts_connections(self, tmp_path):
+        self._write_state(tmp_path, self._STATE)
+        probed = []
+
+        def accepts_connections(host, port):
+            probed.append((host, port))
+            return True
+
+        server_id = running_opencode_server_id({"XDG_STATE_HOME": str(tmp_path)}, accepts_connections=accepts_connections)
+        assert server_id == "4a3c44f3-0000"
+        assert probed == [("127.0.0.1", 49374)]
+
+    def test_a_crashed_server_that_left_its_file_behind_has_no_id(self, tmp_path):
+        self._write_state(tmp_path, self._STATE)
+        env = {"XDG_STATE_HOME": str(tmp_path)}
+        assert running_opencode_server_id(env, accepts_connections=lambda host, port: False) is None
 
     @pytest.mark.parametrize("env", [{}, {"XDG_STATE_HOME": ""}], ids=["unset", "empty"])
     def test_falls_back_to_the_home_state_dir_like_opencode(self, env, tmp_path, monkeypatch):
         monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.setenv("USERPROFILE", str(tmp_path))
-        self._write_state(tmp_path / ".local" / "state", '{"id":"home-server"}')
-        assert opencode_server_id(env) == "home-server"
+        self._write_state(tmp_path / ".local" / "state", '{"id":"home-server","url":"http://127.0.0.1:4096"}')
+        assert running_opencode_server_id(env, accepts_connections=lambda host, port: True) == "home-server"
 
-    @pytest.mark.parametrize("text", [None, "not json", '{"pid":1}'], ids=["missing", "malformed", "no_id"])
+    @pytest.mark.parametrize(
+        "text",
+        [None, "not json", '{"url":"http://127.0.0.1:4096"}', '{"id":"x"}'],
+        ids=["missing", "malformed", "no_id", "no_url"],
+    )
     def test_an_unreadable_state_file_has_no_id(self, text, tmp_path):
         if text is not None:
             self._write_state(tmp_path, text)
-        assert opencode_server_id({"XDG_STATE_HOME": str(tmp_path)}) is None
+        env = {"XDG_STATE_HOME": str(tmp_path)}
+        assert running_opencode_server_id(env, accepts_connections=lambda host, port: True) is None
 
 
 _WINDOWS_CLAUDE_EXE = "C:\\Program Files\\Claude\\claude.exe"

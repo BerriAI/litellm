@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,7 @@ from urllib.parse import urlencode, urlsplit
 
 import click
 import requests
-from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
+from pydantic import ConfigDict, HttpUrl, JsonValue, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.private_json import ensure_private_dir
 from litellm.proxy.common_utils.codex_model_catalog import (
@@ -1110,6 +1111,7 @@ def codex_model_sync_args(
 _OPENCODE_STATUS_TIMEOUT_SECONDS: Final = 10.0
 _OPENCODE_RESTART_TIMEOUT_SECONDS: Final = 30.0
 _OPENCODE_CONFIG_LOAD_TIMEOUT_SECONDS: Final = 30.0
+_OPENCODE_SERVER_CONNECT_TIMEOUT_SECONDS: Final = 1.0
 _OPENCODE_SERVERLESS_FLAGS: Final = frozenset(
     {"--standalone", "--server", "--help", "-h", "--version", "-v", "--completions"}
 )
@@ -1192,16 +1194,36 @@ class _OpenCodeServiceState(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: str
+    url: HttpUrl
 
 
-def opencode_server_id(env: Mapping[str, str]) -> str | None:
-    """Read the id OpenCode 2.x gives its background server each time it starts, from the file the server writes."""
+def _read_opencode_service_state(env: Mapping[str, str]) -> _OpenCodeServiceState | None:
     try:
         state_home: Final = env.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
-        state: Final = Path(state_home, "opencode", "service.json").read_bytes()
-        return _OpenCodeServiceState.model_validate_json(state).id
+        return _OpenCodeServiceState.model_validate_json(Path(state_home, "opencode", "service.json").read_bytes())
     except (OSError, RuntimeError, ValidationError):
         return None
+
+
+def _accepts_connections(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=_OPENCODE_SERVER_CONNECT_TIMEOUT_SECONDS):
+            return True
+    except OSError:
+        return False
+
+
+def running_opencode_server_id(
+    env: Mapping[str, str], *, accepts_connections: Callable[[str, int], bool] = _accepts_connections
+) -> str | None:
+    """The id OpenCode 2.x gives its background server each time it starts, from the file that server writes.
+
+    A server that crashed leaves the file behind, so the id counts only while its address accepts connections.
+    """
+    state: Final = _read_opencode_service_state(env)
+    if state is None or state.url.host is None or state.url.port is None:
+        return None
+    return state.id if accepts_connections(state.url.host, state.url.port) else None
 
 
 def _run_opencode(
@@ -1491,7 +1513,7 @@ def run_agent(
     key_from_stored_login: bool = False,
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     opencode_fingerprint_path: Callable[[], Path] = opencode_service_fingerprint_path,
-    opencode_service_id: Callable[[Mapping[str, str]], str | None] = opencode_server_id,
+    opencode_service_id: Callable[[Mapping[str, str]], str | None] = running_opencode_server_id,
 ) -> None:
     """Validate, wire the environment, and hand off to the agent.
 
