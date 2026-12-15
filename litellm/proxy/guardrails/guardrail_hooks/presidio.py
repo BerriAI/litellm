@@ -2123,6 +2123,14 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             message: Message | None = getattr(choice, "message", None)
             if message is not None and held_text.get(choice.index):
                 message.content = held_text[choice.index] + (message.content or "")
+
+        await self._process_response_for_pii(
+            response=assembled_model_response,
+            request_data=request_data,
+            mode="unmask",
+        )
+
+        mock_response_stream: Final = convert_model_response_to_streaming(assembled_model_response)
         for held_chunk in _held_text_chunk(
             last_text_chunk,
             {
@@ -2132,14 +2140,6 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             },
         ):
             yield held_chunk
-
-        await self._process_response_for_pii(
-            response=assembled_model_response,
-            request_data=request_data,
-            mode="unmask",
-        )
-
-        mock_response_stream: Final = convert_model_response_to_streaming(assembled_model_response)
         yield mock_response_stream
 
     async def _stream_pii_unmasking(
