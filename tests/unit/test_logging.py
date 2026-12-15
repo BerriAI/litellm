@@ -342,7 +342,7 @@ def test_json_formatter_extra_component_not_overwritten():
 def test_json_formatter_severity_is_the_record_level(level: int):
     """Cloud Run promotes a top-level `severity` to the entry's severity, so it must be the record's own level
     even when the message or an extra carries a `severity` key of its own."""
-    record = logging.LogRecord(
+    record: Final = logging.LogRecord(
         name="LiteLLM",
         level=level,
         pathname="",
@@ -352,7 +352,7 @@ def test_json_formatter_severity_is_the_record_level(level: int):
         exc_info=None,
     )
     record.severity = "ALERT"
-    obj = json.loads(JsonFormatter().format(record))
+    obj: Final = json.loads(JsonFormatter().format(record))
     assert (obj["level"], obj["severity"]) == (logging.getLevelName(level), logging.getLevelName(level))
 
 
