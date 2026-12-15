@@ -27,10 +27,10 @@ from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig
 from litellm.llms.bedrock.embed.cohere_transformation import (
     BedrockCohereEmbeddingConfig,
 )
-from litellm.llms.cohere.embed.transformation import is_cohere_embedding_image
 from litellm.llms.cohere.embed.v1_transformation import CohereEmbeddingConfig
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import EmbeddingResponse
+from litellm.utils import is_base64_encoded
 
 from ..common_utils import SagemakerError
 
@@ -53,7 +53,7 @@ def cohere_extra_body_params(
     if not isinstance(config, SagemakerCohereEmbeddingConfig) or "input_type" not in extra_body:
         return {}
     items: Final = (input,) if isinstance(input, str) else input
-    if items and all(isinstance(item, str) and is_cohere_embedding_image(item) for item in items):
+    if items and all(isinstance(item, str) and is_base64_encoded(item) for item in items):
         return {}
     return {"input_type": extra_body["input_type"]}
 

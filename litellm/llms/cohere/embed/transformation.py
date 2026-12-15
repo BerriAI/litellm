@@ -172,12 +172,8 @@ def _cohere_embedding_content(item: str, is_image: bool) -> CohereEmbeddingTextC
     return CohereEmbeddingTextContent(type="text", text=item)
 
 
-def is_cohere_embedding_image(item: str) -> bool:
-    return item[:11].lower() == "data:image/" and is_base64_encoded(item)
-
-
 def cohere_embedding_request(model: str, input: Sequence[str]) -> CohereEmbeddingRequestWithModel:
-    image_flags: Final = tuple(map(is_cohere_embedding_image, input))
+    image_flags: Final = tuple(map(is_base64_encoded, input))
     if not any(image_flags):
         return CohereEmbeddingRequestWithModel(
             model=model, texts=list(input), input_type=COHERE_DEFAULT_EMBEDDING_INPUT_TYPE

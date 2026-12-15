@@ -476,17 +476,40 @@ async def test_cohere_embed_v4_sends_a_mixed_image_and_text_list_as_inputs_in_or
     }
 
 
+OCTET_STREAM_PNG: Final = ONE_PIXEL_PNG.replace("data:image/png", "data:application/octet-stream", 1)
 TEXT_DATA_URI: Final = "data:text/plain;base64,aGVsbG8gd29ybGQ="
 
 
 @pytest.mark.usefixtures("_cohere_httpx_transport")
 @pytest.mark.respx(assert_all_called=True)
 @pytest.mark.parametrize(
-    "embed_input",
-    [[TEXT_DATA_URI, "a caption"], ["a caption", TEXT_DATA_URI], [TEXT_DATA_URI]],
+    ("embed_input", "expected_body"),
+    [
+        ([OCTET_STREAM_PNG], {"images": [OCTET_STREAM_PNG], "input_type": "image"}),
+        (
+            [OCTET_STREAM_PNG, "a red pixel"],
+            {
+                "inputs": [
+                    {"content": [{"type": "image_url", "image_url": {"url": OCTET_STREAM_PNG}}]},
+                    {"content": [CAPTION_CONTENT]},
+                ],
+                "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+            },
+        ),
+        (
+            ["a red pixel", TEXT_DATA_URI],
+            {
+                "inputs": [
+                    {"content": [CAPTION_CONTENT]},
+                    {"content": [{"type": "image_url", "image_url": {"url": TEXT_DATA_URI}}]},
+                ],
+                "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+            },
+        ),
+    ],
 )
-async def test_cohere_embed_sends_a_non_image_data_uri_as_text(
-    respx_mock: respx.MockRouter, embed_input: list[str]
+async def test_cohere_embed_sends_a_base64_data_uri_of_any_media_type_as_an_image(
+    respx_mock: respx.MockRouter, embed_input: list[str], expected_body: dict[str, object]
 ) -> None:
     route: Final = respx_mock.post(COHERE_V2_EMBED_URL).mock(
         return_value=httpx.Response(200, json=_cohere_v2_embed_response(FLOAT_VECTORS[: len(embed_input)], []))
@@ -494,11 +517,7 @@ async def test_cohere_embed_sends_a_non_image_data_uri_as_text(
 
     await _embed(False, input=embed_input)
 
-    assert json.loads(route.calls.last.request.content) == {
-        "model": "embed-v4.0",
-        "texts": embed_input,
-        "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
-    }
+    assert json.loads(route.calls.last.request.content) == {"model": "embed-v4.0", **expected_body}
 
 
 @pytest.mark.usefixtures("_cohere_httpx_transport")

@@ -20,7 +20,6 @@ from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.embedding.transformation import extra_body_fields, with_base64_embeddings
 from litellm.llms.cohere.embed.handler import embedding as cohere_embedding
-from litellm.llms.cohere.embed.transformation import is_cohere_embedding_image
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
@@ -35,6 +34,7 @@ from litellm.types.llms.bedrock import (
     TwelveLabsAsyncInvokeStatusResponse,
 )
 from litellm.types.utils import EmbeddingResponse, LlmProviders
+from litellm.utils import is_base64_encoded
 
 from ..base_aws_llm import (
     AWSPreparedRequest,
@@ -176,7 +176,7 @@ def _caller_values_for_defaults(
     if provider == "twelvelabs" and is_marengo_3_model(model):
         marengo_3_fields: Final = {**extra_body, **_fields(extra_body.get("modelInput"))}
         return {k: marengo_3_fields[k] for k in _MARENGO_3_PLACED_FIELDS if k in marengo_3_fields}
-    if provider == "cohere" and input and all(map(is_cohere_embedding_image, input)):
+    if provider == "cohere" and input and all(map(is_base64_encoded, input)):
         return {}
     source: Final = (
         _nova_options(_nova_model_input(extra_body))
