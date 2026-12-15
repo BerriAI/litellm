@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { ComponentProps } from "react";
 import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event";
-import { fireEvent, renderWithProviders, screen, waitFor } from "../../tests/test-utils";
+import { chooseSelectOption, fireEvent, renderWithProviders, screen, waitFor } from "../../tests/test-utils";
 import PassThroughInfoView from "./pass_through_info";
 
 const updatePassThroughEndpoint = vi.fn();
@@ -53,7 +53,7 @@ describe("pass_through_info update payload", () => {
     updatePassThroughEndpoint.mockResolvedValue({});
   });
 
-  it("sends exactly the antd payload, once, for an untouched save", async () => {
+  it("sends exactly the stored settings, once, for an untouched save", async () => {
     const user = setup();
     renderView();
     await openEditForm(user);
@@ -127,6 +127,30 @@ describe("pass_through_info update payload", () => {
     expect(lastPayload().timeout).toBeUndefined();
   });
 
+  it("sends timeout null when the stored timeout is cleared", async () => {
+    const user = setup();
+    renderView();
+    await openEditForm(user);
+
+    await user.clear(screen.getByLabelText("Request Timeout (seconds)"));
+    await save(user);
+
+    await waitFor(() => expect(updatePassThroughEndpoint).toHaveBeenCalled());
+    expect(lastPayload().timeout).toBeNull();
+  });
+
+  it("sends cost_per_request 0 when the stored cost is cleared", async () => {
+    const user = setup();
+    renderView();
+    await openEditForm(user);
+
+    await user.clear(screen.getByLabelText("Cost per Request"));
+    await save(user);
+
+    await waitFor(() => expect(updatePassThroughEndpoint).toHaveBeenCalled());
+    expect(lastPayload().cost_per_request).toBe(0);
+  });
+
   it("keeps the path from the loaded endpoint rather than the form", async () => {
     const user = setup();
     renderView();
@@ -179,7 +203,7 @@ describe("pass_through_info update payload", () => {
     }
   });
 
-  it("sends methods undefined when the endpoint has none", async () => {
+  it("leaves methods out when the endpoint has none", async () => {
     const user = setup();
     renderView({ ...endpoint, methods: [] });
     await openEditForm(user);
@@ -188,6 +212,53 @@ describe("pass_through_info update payload", () => {
 
     await waitFor(() => expect(updatePassThroughEndpoint).toHaveBeenCalled());
     expect(lastPayload().methods).toBeUndefined();
+  });
+
+  it("sends methods null when every stored method is deselected", async () => {
+    const user = setup();
+    renderView({ ...endpoint, methods: ["GET", "POST"] });
+    await openEditForm(user);
+
+    await chooseSelectOption(user, screen.getByLabelText("HTTP Methods (Optional)"), "GET");
+    await user.click(screen.getByRole("option", { name: "POST" }));
+    await user.keyboard("{Escape}");
+    await save(user);
+
+    await waitFor(() => expect(updatePassThroughEndpoint).toHaveBeenCalled());
+    expect(lastPayload().methods).toBeNull();
+  });
+
+  it("sends guardrails null when every stored guardrail is removed", async () => {
+    const user = setup();
+    renderView({ ...endpoint, guardrails: { "pii-mask": null } });
+    await openEditForm(user);
+
+    await user.click(await screen.findByRole("button", { name: "Clear all" }));
+    await save(user);
+
+    await waitFor(() => expect(updatePassThroughEndpoint).toHaveBeenCalled());
+    expect(lastPayload().guardrails).toBeNull();
+  });
+
+  it("keeps the stored guardrails and methods after a cancelled edit", async () => {
+    const user = setup();
+    renderView({ ...endpoint, methods: ["GET", "POST"], guardrails: { "pii-mask": null } });
+    await openEditForm(user);
+
+    await user.click(await screen.findByRole("button", { name: "Clear all" }));
+    await chooseSelectOption(user, screen.getByLabelText("HTTP Methods (Optional)"), "GET");
+    await user.click(screen.getByRole("option", { name: "POST" }));
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+
+    await openEditForm(user);
+    await user.clear(screen.getByLabelText("Target URL"));
+    await user.type(screen.getByLabelText("Target URL"), "https://new.example.com");
+    await save(user);
+
+    await waitFor(() => expect(updatePassThroughEndpoint).toHaveBeenCalled());
+    expect(lastPayload().guardrails).toStrictEqual({ "pii-mask": null });
+    expect(lastPayload().methods).toStrictEqual(["GET", "POST"]);
   });
 
   it("rounds cost_per_request to two decimals", async () => {

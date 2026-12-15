@@ -108,11 +108,26 @@ interface PassThroughEndpoint {
   cost_per_request?: number;
   timeout?: number | null;
   auth?: boolean;
-  methods?: string[];
-  guardrails?: Record<string, { request_fields?: string[]; response_fields?: string[] } | null>;
+  methods?: string[] | null;
+  guardrails?: Record<string, { request_fields?: string[]; response_fields?: string[] } | null> | null;
   display_name?: string | null;
   show_in_model_hub?: boolean;
 }
+
+const formValuesFrom = (endpoint: PassThroughEndpoint): EndpointSettingsValues => ({
+  target: endpoint.target,
+  headers: endpoint.headers ? JSON.stringify(endpoint.headers, null, 2) : "",
+  methods: endpoint.methods || [],
+  include_subpath: endpoint.include_subpath || false,
+  cost_per_request: endpoint.cost_per_request,
+  timeout: endpoint.timeout ?? undefined,
+  auth: endpoint.auth ?? true,
+  display_name: endpoint.display_name ?? undefined,
+  show_in_model_hub: endpoint.show_in_model_hub ?? false,
+});
+
+const editedOrCleared = <T,>(edited: T | undefined, wasStored: boolean): T | null | undefined =>
+  edited ?? (wasStored ? null : undefined);
 
 // Password field component for headers
 const PasswordField: React.FC<{ value: Record<string, any> }> = ({ value }) => {
@@ -157,18 +172,15 @@ const PassThroughInfoView: React.FC<PassThroughInfoProps> = ({
   >(initialEndpointData?.guardrails || {});
 
   const form = useZodForm(endpointSettingsSchema, {
-    defaultValues: {
-      target: initialEndpointData.target,
-      headers: initialEndpointData.headers ? JSON.stringify(initialEndpointData.headers, null, 2) : "",
-      methods: initialEndpointData.methods || [],
-      include_subpath: initialEndpointData.include_subpath || false,
-      cost_per_request: initialEndpointData.cost_per_request,
-      timeout: initialEndpointData.timeout ?? undefined,
-      auth: initialEndpointData.auth ?? true,
-      display_name: initialEndpointData.display_name ?? undefined,
-      show_in_model_hub: initialEndpointData.show_in_model_hub ?? false,
-    },
+    defaultValues: formValuesFrom(initialEndpointData),
   });
+
+  const cancelEditing = () => {
+    setIsEditing(false);
+    if (!endpointData) return;
+    form.reset(formValuesFrom(endpointData));
+    setGuardrails(endpointData.guardrails || {});
+  };
 
   const selectedMethods = useWatch({ control: form.control, name: "methods" });
 
@@ -196,11 +208,17 @@ const PassThroughInfoView: React.FC<PassThroughInfoProps> = ({
         target: values.target,
         headers: headers,
         include_subpath: values.include_subpath,
-        cost_per_request: values.cost_per_request,
-        timeout: values.timeout,
+        cost_per_request: values.cost_per_request ?? 0,
+        timeout: editedOrCleared(values.timeout, endpointData.timeout != null),
         auth: values.auth,
-        methods: values.methods.length > 0 ? values.methods : undefined,
-        guardrails: guardrails && Object.keys(guardrails).length > 0 ? guardrails : undefined,
+        methods: editedOrCleared(
+          values.methods.length > 0 ? values.methods : undefined,
+          (endpointData.methods ?? []).length > 0,
+        ),
+        guardrails: editedOrCleared(
+          Object.keys(guardrails).length > 0 ? guardrails : undefined,
+          Object.keys(endpointData.guardrails ?? {}).length > 0,
+        ),
         display_name: values.display_name?.trim() ?? "",
         show_in_model_hub: values.show_in_model_hub,
       };
@@ -562,7 +580,7 @@ const PassThroughInfoView: React.FC<PassThroughInfoProps> = ({
                     </div>
 
                     <div className="mt-6 flex justify-end gap-2">
-                      <Button type="button" variant="outline" onClick={() => setIsEditing(false)}>
+                      <Button type="button" variant="outline" onClick={cancelEditing}>
                         {t("passThroughInfo.form.cancel")}
                       </Button>
                       <Button type="submit">{t("passThroughInfo.form.saveChanges")}</Button>
