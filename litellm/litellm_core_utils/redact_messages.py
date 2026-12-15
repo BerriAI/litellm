@@ -10,7 +10,6 @@
 import asyncio
 import copy
 import inspect
-import pickle
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
@@ -61,16 +60,13 @@ def redacted_model_call_details_for_custom_logger(
     """
     Returns a copy of model_call_details with the request messages, request fields and streaming responses
     redacted when the custom logger has opted out of message logging. The shared model_call_details is left
-    untouched so other callbacks and the spend log still receive the unredacted values, and the metadata dicts are
-    the logger's own so a hook writing into them reaches no other callback.
+    untouched so other callbacks and the spend log still receive the unredacted values, and every dict and list in it
+    is the logger's own so a hook writing into any of them reaches no other callback.
     """
     if not opted_out_of_message_logging(custom_logger):
         return model_call_details
-    params: Final = _as_mapping(model_call_details.get("litellm_params"))
     redacted_details: Final = {
-        **model_call_details,
-        **_metadata_copies(model_call_details),
-        **({"litellm_params": {**params, **_metadata_copies(params)}} if params is not None else {}),
+        **_own_containers(model_call_details),
         **{
             streaming_key: _redacted_streaming_response_copy(model_call_details[streaming_key])
             for streaming_key in ("complete_streaming_response", "async_complete_streaming_response")
@@ -81,22 +77,54 @@ def redacted_model_call_details_for_custom_logger(
     return redacted_details
 
 
-_METADATA_KEYS: Final = ("metadata", "litellm_metadata")
+_PLAIN_DICT: Final = TypeAdapter(dict[object, object])
+_PLAIN_LIST: Final = TypeAdapter(list[object])
 
 
-def _metadata_copies(details: Mapping[str, object]) -> Mapping[str, object]:
-    return {
-        key: {name: _own_copy(value) for name, value in metadata.items()}
-        for key in _METADATA_KEYS
-        if (metadata := _as_mapping(details.get(key))) is not None
+def _is_container(value: object) -> bool:
+    return type(value) is dict or type(value) is list
+
+
+def _entries(node: object) -> tuple[tuple[object, object], ...]:
+    """A plain dict's items or a plain list's indexed items, read in one pass so a writer elsewhere cannot tear the
+    copy."""
+    if isinstance(node, dict):
+        return tuple(_PLAIN_DICT.validate_python(node).items())
+    if isinstance(node, list):
+        return tuple(enumerate(_PLAIN_LIST.validate_python(node)))
+    return ()
+
+
+def _reachable_containers(root: object) -> Mapping[int, tuple[object, tuple[tuple[object, object], ...]]]:
+    """Each plain dict and list reachable from root through dicts and lists, by id, with a snapshot of its entries."""
+    found: Final[dict[int, tuple[object, tuple[tuple[object, object], ...]]]] = {}  # mutable-ok: id memo of the walk
+    pending: Final[list[object]] = [root]  # mutable-ok: iterative walk, recursive_detector bans recursion here
+    while pending:
+        node = pending.pop()
+        if id(node) in found:
+            continue
+        entries = _entries(node)
+        found[id(node)] = (node, entries)
+        pending.extend(value for _, value in entries if _is_container(value))
+    return found
+
+
+def _own_containers(details: Mapping[str, object]) -> Mapping[str, object]:
+    """Copies every dict and list reachable from details once, so aliases stay aliased in the copy and a write
+    through any of them stays the copy's own, while every other object, such as a span or a result, stays shared."""
+    root: Final = dict(details)
+    found: Final = _reachable_containers(root)
+    copies: Final[Mapping[int, dict[object, object] | list[object]]] = {  # mutable-ok: hooks write into these copies
+        node_id: {} if type(node) is dict else [] for node_id, (node, _) in found.items()
     }
-
-
-def _own_copy(value: object) -> object:
-    try:
-        return copy.deepcopy(value)
-    except (TypeError, copy.Error, pickle.PickleError, AttributeError, RuntimeError):
-        return value
+    for node_id, (_, entries) in found.items():
+        own = copies[node_id]
+        if isinstance(own, dict):
+            own.update({key: copies.get(id(value), value) for key, value in entries})
+        else:
+            own.extend([copies.get(id(value), value) for _, value in entries])
+    own_root: Final = copies[id(root)]
+    return {str(key): value for key, value in own_root.items()} if isinstance(own_root, dict) else root
 
 
 def _redacted_streaming_response_copy(streaming_response):

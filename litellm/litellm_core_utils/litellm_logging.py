@@ -4114,23 +4114,28 @@ class Logging(LiteLLMLoggingBaseClass):
 
         ## LOGGING HOOK ##
 
-        own_hook_outputs: Mapping[int, _OwnLoggingHookOutput] = MappingProxyType({})  # rebind-ok: per opted-out hook
         for callback in callbacks:
+            if not isinstance(callback, CustomLogger):
+                continue
             try:
                 if isinstance(callback, CustomGuardrail):
                     result = await self._run_guardrail_logging_hook(callback, result)
-                elif isinstance(callback, CustomLogger) and opted_out_of_message_logging(callback):
-                    own_hook_outputs = MappingProxyType(
-                        {**own_hook_outputs, id(callback): await self._own_logging_hook_output(callback, result)}
-                    )
-                elif isinstance(callback, CustomLogger):
+                elif not opted_out_of_message_logging(callback):
                     result = await self._run_custom_logger_logging_hook(callback, result)
             except Exception:  # noqa: BLE001  # one failing hook must not skip later callbacks (slot release)
-                verbose_logger.error(
-                    "LiteLLM.LoggingError: [Non-Blocking] Exception occurred in async_logging_hook %s",
-                    traceback.format_exc(),
-                )
-                self._handle_callback_failure(callback=callback)
+                self._log_async_logging_hook_failure(callback)
+
+        opted_out_loggers: Final = tuple(
+            callback
+            for callback in callbacks
+            if isinstance(callback, CustomLogger) and opted_out_of_message_logging(callback)
+        )
+        own_outputs: Final = [
+            await self._own_logging_hook_output_or_none(logger, result) for logger in opted_out_loggers
+        ]
+        own_hook_outputs: Final = MappingProxyType(
+            {id(logger): output for logger, output in zip(opted_out_loggers, own_outputs) if output is not None}
+        )
 
         self.mark_logging_complete(event_type="async_success")
 
@@ -4286,6 +4291,22 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
                 self._handle_callback_failure(callback=callback)
         await flush_post_call_redis_batches()
+
+    def _log_async_logging_hook_failure(self, callback: CustomLogger) -> None:
+        verbose_logger.error(
+            "LiteLLM.LoggingError: [Non-Blocking] Exception occurred in async_logging_hook %s",
+            traceback.format_exc(),
+        )
+        self._handle_callback_failure(callback=callback)
+
+    async def _own_logging_hook_output_or_none(
+        self, callback: CustomLogger, result: object
+    ) -> _OwnLoggingHookOutput | None:
+        try:
+            return await self._own_logging_hook_output(callback, result)
+        except Exception:  # noqa: BLE001  # one failing hook must not skip later callbacks (slot release)
+            self._log_async_logging_hook_failure(callback)
+            return None
 
     async def _own_logging_hook_output(self, callback: CustomLogger, result: object) -> _OwnLoggingHookOutput:
         """A logger that opted out of message logging runs its hook on redacted copies, and what the hook returns
