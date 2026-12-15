@@ -189,6 +189,7 @@ class OpenAILikeChatHandler(OpenAILikeBase):
         headers={},
         timeout: float | httpx.Timeout | None = None,
         json_mode: bool = False,
+        normalize_response: Callable[[object], object] | None = None,
     ) -> ModelResponse:
         if timeout is None:
             timeout = httpx.Timeout(timeout=600.0, connect=5.0)
@@ -224,6 +225,7 @@ class OpenAILikeChatHandler(OpenAILikeBase):
             json_mode=json_mode,
             custom_llm_provider=custom_llm_provider,
             base_model=base_model,
+            normalize_response=normalize_response,
         )
 
     def completion(
@@ -250,6 +252,7 @@ class OpenAILikeChatHandler(OpenAILikeBase):
         streaming_decoder: CustomStreamingDecoder
         | None = None,  # if openai-compatible api needs custom stream decoder - e.g. sagemaker
         fake_stream: bool = False,
+        normalize_response: Callable[[object], object] | None = None,
     ):
         custom_endpoint = custom_endpoint or optional_params.pop("custom_endpoint", None)
         base_model: Final[str | None] = optional_params.pop("base_model", None)
@@ -343,6 +346,7 @@ class OpenAILikeChatHandler(OpenAILikeBase):
                     base_model=base_model,
                     client=client,
                     json_mode=json_mode,
+                    normalize_response=normalize_response,
                 )
         else:
             ## COMPLETION CALL
@@ -397,4 +401,5 @@ class OpenAILikeChatHandler(OpenAILikeBase):
             json_mode=json_mode,
             custom_llm_provider=custom_llm_provider,
             base_model=base_model,
+            normalize_response=normalize_response,
         )

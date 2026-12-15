@@ -2,6 +2,7 @@
 OpenAI-like chat completion transformation
 """
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
@@ -136,6 +137,7 @@ class OpenAILikeChatConfig(OpenAIGPTConfig):
         json_mode: bool | None,
         custom_llm_provider: str | None,
         base_model: str | None,
+        normalize_response: Callable[[object], object] | None = None,
     ) -> ModelResponse:
         response_json: Final = _DECODED_JSON.validate_python(response.json())
         logging_obj.post_call(
@@ -146,7 +148,8 @@ class OpenAILikeChatConfig(OpenAIGPTConfig):
         )
 
         # Sanitize the usage object at the source
-        sanitized_json: Final = OpenAILikeChatConfig._sanitize_usage_obj(response_json)
+        normalized_json: Final = normalize_response(response_json) if normalize_response is not None else response_json
+        sanitized_json: Final = OpenAILikeChatConfig._sanitize_usage_obj(normalized_json)
         converted_json: Final = (
             OpenAILikeChatConfig._json_mode_convert_choices(sanitized_json, json_mode) if json_mode else sanitized_json
         )

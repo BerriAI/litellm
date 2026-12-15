@@ -136,6 +136,7 @@ class VertexAIPartnerModels(VertexBase):
                 CodestralTextCompletion,
             )
             from litellm.llms.openai_like.chat.handler import OpenAILikeChatHandler
+            from litellm.llms.vertex_ai.vertex_ai_partner_models.mistral.transformation import VertexAIMistralConfig
         except Exception as e:
             raise VertexAIError(
                 status_code=400,
@@ -294,6 +295,9 @@ class VertexAIPartnerModels(VertexBase):
                 custom_endpoint=True,
                 headers={"Content-Type": "application/json", **vertex_labels_headers}
                 if vertex_labels_headers
+                else None,
+                normalize_response=VertexAIMistralConfig.content_chunks_as_text
+                if partner == VertexPartnerProvider.mistralai
                 else None,
             )
 

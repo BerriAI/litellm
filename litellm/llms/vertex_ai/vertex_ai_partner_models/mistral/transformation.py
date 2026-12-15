@@ -1,6 +1,7 @@
 from collections.abc import Coroutine, Mapping, Sequence
 from typing import Final, Literal, overload
 
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.llms.mistral.chat.transformation import MistralConfig
 from litellm.llms.mistral.common_utils import with_mistral_tool_call_ids
@@ -38,6 +39,14 @@ class VertexAIMistralConfig(MistralConfig):
 
     def get_supported_openai_params(self, model: str) -> list[str]:  # mutable-ok: mirrors override contract
         return [*super().get_supported_openai_params(model), *_PARAMS_VERTEX_AI_ADDS]
+
+    @staticmethod
+    def content_chunks_as_text(response_json: object) -> object:
+        if not is_str_keyed_dict(response_json):
+            return response_json
+        return MistralConfig._handle_content_list_to_str_conversion(  # pyright: ignore[reportUnknownMemberType]  # the helper's parameter is a bare dict
+            response_json
+        )
 
     @overload
     def _transform_messages(

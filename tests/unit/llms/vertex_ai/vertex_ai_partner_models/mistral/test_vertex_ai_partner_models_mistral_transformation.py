@@ -12,7 +12,7 @@ from pydantic import TypeAdapter
 
 import litellm
 import litellm.main
-from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager
 
@@ -420,3 +420,50 @@ def test_mistral_chat_sends_a_list_with_a_non_text_part_the_way_the_mistral_api_
     assert vertex_config.transform_messages(
         messages=copy.deepcopy(messages), model="mistral-medium-3"
     ) == mistral_config.transform_messages(messages=copy.deepcopy(messages), model="mistral-medium-3")
+
+
+CITED_ANSWER_CHUNKS: Final = (
+    {"type": "text", "text": "The sky is blue because of Rayleigh scattering"},
+    {"type": "reference", "reference_ids": [0]},
+    {"type": "text", "text": ", and it turns red at sunset"},
+    {"type": "reference", "reference_ids": [1]},
+    {"type": "text", "text": "."},
+)
+CITED_ANSWER_TEXT: Final = "The sky is blue because of Rayleigh scattering, and it turns red at sunset."
+
+
+def _cited_answer_reply(_: httpx.Request) -> httpx.Response:
+    message: Final = {"role": "assistant", "content": list(CITED_ANSWER_CHUNKS)}
+    return httpx.Response(
+        200, json={**CHAT_REPLY, "choices": [{"index": 0, "message": message, "finish_reason": "stop"}]}
+    )
+
+
+def test_mistral_chat_returns_the_joined_text_of_a_cited_answer():
+    with patch.object(
+        litellm.main.vertex_partner_models_chat_completion, "_ensure_access_token", return_value=("token", "proj")
+    ):
+        response: Final = litellm.completion(
+            model="vertex_ai/mistral-medium-3",
+            messages=[{"role": "user", "content": "Why is the sky blue?"}],
+            vertex_location="us-central1",
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_cited_answer_reply))),
+        )
+
+    assert response.choices[0].message.content == CITED_ANSWER_TEXT
+
+
+async def test_mistral_chat_returns_the_joined_text_of_a_cited_answer_on_async_requests():
+    client: Final = AsyncHTTPHandler()
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(_cited_answer_reply))
+    with patch.object(
+        litellm.main.vertex_partner_models_chat_completion, "_ensure_access_token", return_value=("token", "proj")
+    ):
+        response: Final = await litellm.acompletion(
+            model="vertex_ai/mistral-medium-3",
+            messages=[{"role": "user", "content": "Why is the sky blue?"}],
+            vertex_location="us-central1",
+            client=client,
+        )
+
+    assert response.choices[0].message.content == CITED_ANSWER_TEXT
