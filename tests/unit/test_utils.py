@@ -11120,6 +11120,32 @@ def test_validate_environment_keeps_the_wandb_key_check_for_bare_ids_wandb_share
         shared_bare_ids, {"keys_in_environment": False, "missing_keys": ["WANDB_API_KEY"]}
     )
     assert with_key == dict.fromkeys(shared_bare_ids, {"keys_in_environment": True, "missing_keys": []})
+_PROVIDER_KEY_NAMES: Final = (
+    ("perplexity/sonar", ("PERPLEXITYAI_API_KEY", "PERPLEXITY_API_KEY")),
+    ("replicate/meta/llama-3-8b-instruct", ("REPLICATE_API_KEY", "REPLICATE_API_TOKEN")),
+    ("openrouter/openai/gpt-4o", ("OPENROUTER_API_KEY", "OR_API_KEY")),
+    ("featherless_ai/featherless-ai/Qwerky-72B", ("FEATHERLESS_AI_API_KEY", "FEATHERLESS_API_KEY")),
+    ("voyage/voyage-3", ("VOYAGE_API_KEY", "VOYAGE_AI_API_KEY", "VOYAGE_AI_TOKEN")),
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "key_names", "key_name"),
+    [(model, key_names, key_name) for model, key_names in _PROVIDER_KEY_NAMES for key_name in key_names],
+)
+def test_validate_environment_takes_every_key_name_the_provider_authenticates_with(
+    monkeypatch: pytest.MonkeyPatch, model: str, key_names: tuple[str, ...], key_name: str
+) -> None:
+    for name in key_names:
+        monkeypatch.delenv(name, raising=False)
+    without_key: Final = validate_environment(model=model)
+    monkeypatch.setenv(key_name, "provider-test-key")
+    with_key: Final = validate_environment(model=model)
+
+    assert without_key == {"keys_in_environment": False, "missing_keys": [key_names[0]]}
+    assert with_key == {"keys_in_environment": True, "missing_keys": []}
+
+
 
 
 def test_get_supported_openai_params() -> None:
