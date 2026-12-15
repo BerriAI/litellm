@@ -7,9 +7,9 @@ import pytest
 import tiktoken.load
 from tiktoken_ext import openai_public
 
-import litellm.litellm_core_utils.default_encoding as default_encoding
+import litellm
 
-BUNDLED_TOKENIZERS: Final = Path(default_encoding.filename)
+BUNDLED_TOKENIZERS: Final = Path(litellm.__file__).parent / "litellm_core_utils" / "tokenizers"
 
 
 def _refuse_download(blobpath: str) -> bytes:
