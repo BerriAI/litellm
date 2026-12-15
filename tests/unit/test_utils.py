@@ -11122,6 +11122,27 @@ def test_validate_environment_keeps_the_wandb_key_check_for_bare_ids_wandb_share
     assert with_key == dict.fromkeys(shared_bare_ids, {"keys_in_environment": True, "missing_keys": []})
 
 
+@pytest.mark.parametrize(
+    ("model", "primary_key_name", "alternate_key_name"),
+    [
+        ("openrouter/openai/gpt-4o", "OPENROUTER_API_KEY", "OR_API_KEY"),
+        ("voyage/voyage-3", "VOYAGE_API_KEY", "VOYAGE_AI_API_KEY"),
+        ("voyage/voyage-3", "VOYAGE_API_KEY", "VOYAGE_AI_TOKEN"),
+    ],
+)
+def test_validate_environment_takes_the_alternate_key_names_openrouter_and_voyage_authenticate_with(
+    monkeypatch: pytest.MonkeyPatch, model: str, primary_key_name: str, alternate_key_name: str
+) -> None:
+    for name in ("OPENROUTER_API_KEY", "OR_API_KEY", "VOYAGE_API_KEY", "VOYAGE_AI_API_KEY", "VOYAGE_AI_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    without_key: Final = validate_environment(model=model)
+    monkeypatch.setenv(alternate_key_name, "provider-test-key")
+    with_alternate_key: Final = validate_environment(model=model)
+
+    assert without_key == {"keys_in_environment": False, "missing_keys": [primary_key_name]}
+    assert with_alternate_key == {"keys_in_environment": True, "missing_keys": []}
+
+
 def test_get_supported_openai_params() -> None:
     assert isinstance(get_supported_openai_params("gpt-4"), list)
 
