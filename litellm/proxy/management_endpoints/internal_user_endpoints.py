@@ -18,21 +18,20 @@ import traceback
 from collections.abc import Awaitable, Mapping, Sequence
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import Any, Final, Literal, Protocol, cast, overload
+from typing import Any, Final, Literal, Protocol, TypeVar, cast, overload
 
 import fastapi
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from pydantic import TypeAdapter, ValidationError
-from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
-    delete_cache_key_objects,
     forget_missing_user,
     get_team_object,
     get_user_object,
@@ -45,6 +44,7 @@ from litellm.proxy.auth.password_policy import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.auth_cache_invalidation_pubsub import evict_and_broadcast
+from litellm.proxy.common_utils.callback_utils import strip_callback_config
 from litellm.proxy.common_utils.timezone_utils import keeps_due_budget_reset
 from litellm.proxy.common_utils.user_api_key_cache import (
     AUTH_OBJECTS_TARGET,
@@ -52,7 +52,6 @@ from litellm.proxy.common_utils.user_api_key_cache import (
     user_object_permission_id_cache_key,
 )
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
-from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
 from litellm.proxy.hooks.model_max_budget_limiter import build_model_max_budget_usage
 from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventHooks
 from litellm.proxy.management.teams.authz import is_team_admin
@@ -75,8 +74,9 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
     check_permissions_caller_permission,
     generate_key_helper_fn,
     prepare_metadata_fields,
+    raise_on_key_config_model_list_change,
 )
-from litellm.proxy.management_helpers.bulk_user_deletion import delete_users_from_current_teams
+from litellm.proxy.management_helpers.bulk_user_deletion import delete_scope_error, delete_users_from_current_teams
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     handle_update_object_permission_common,
@@ -570,6 +570,11 @@ async def new_user(
             )
 
         if data.auto_create_key and isinstance(user_api_key_dict, UserAPIKeyAuth):
+            check_opted_out_global_guardrails_caller_permission(
+                data.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
+                user_api_key_dict,
+            )
+            raise_on_key_config_model_list_change(data.config, None, user_api_key_dict)
             enforce_batch_limits_are_admin_only(data, None, user_api_key_dict, "key")
 
         check_permissions_caller_permission(
@@ -925,7 +930,7 @@ def _build_user_info_response(
         user_id=user_id,
         user_info=_user_info,
         keys=returned_keys,
-        teams=team_list,
+        teams=sanitized_team_list,
     )
 
 
@@ -1008,6 +1013,23 @@ async def user_info(
     except Exception as e:
         verbose_proxy_logger.exception("litellm.proxy.proxy_server.user_info(): Exception occured - %s", e)
         raise handle_exception_on_proxy(e)
+
+
+async def _target_in_caller_admin_org(
+    prisma_client: "PrismaClient",
+    caller_user_id: str,
+    target_user_id: str,
+) -> bool:
+    admin_memberships: Final = await _organization_membership_table(prisma_client).find_many(
+        where={"user_id": caller_user_id, "user_role": LitellmUserRoles.ORG_ADMIN.value}
+    )
+    if not admin_memberships:
+        return False
+    admin_org_ids: Final = {membership.organization_id for membership in admin_memberships}
+    target_memberships: Final = await _organization_membership_table(prisma_client).find_many(
+        where={"user_id": target_user_id}
+    )
+    return any(membership.organization_id in admin_org_ids for membership in target_memberships)
 
 
 async def _check_user_info_v2_access(
@@ -2540,48 +2562,14 @@ async def delete_user(
                         ),
                         changed_by_api_key=user_api_key_dict.api_key,
                         table_name=LitellmTableNames.USER_TABLE_NAME,
-                        object_id=user_id,
+                        object_id=user_row.user_id,
                         action="deleted",
                         updated_values="{}",
-                        before_value=_user_row,
+                        before_value=user_row.model_dump_json(exclude_none=True),
                     )
                 )
             )
 
-    # End of Audit logging
-
-    ## DELETE ASSOCIATED KEYS
-    key_filter: Final[_UserIdInFilter] = {"user_id": {"in": data.user_ids}}
-    keys_to_delete: Final = await _verification_token_table(prisma_client).find_many(where=key_filter)
-    hashed_tokens_to_delete: Final = tuple(key.token for key in keys_to_delete)
-    jwt_mapping_cache_keys: Final = await get_jwt_key_mapping_cache_keys_for_tokens(
-        hashed_tokens=hashed_tokens_to_delete,
-        prisma_client=prisma_client,
-    )
-    await _verification_token_table(prisma_client).delete_many(where=key_filter)
-    if keys_to_delete:
-        KeyManagementEventHooks.create_key_deleted_audit_logs(
-            keys_being_deleted=keys_to_delete,
-            user_api_key_dict=user_api_key_dict,
-            litellm_changed_by=litellm_changed_by,
-        )
-    await delete_cache_key_objects(
-        hashed_tokens=hashed_tokens_to_delete,
-        user_api_key_cache=user_api_key_cache,
-        proxy_logging_obj=proxy_logging_obj,
-    )
-    await evict_and_broadcast(cache_keys=jwt_mapping_cache_keys, user_api_key_cache=user_api_key_cache)
-
-    deleted_users: Final = await delete_users_from_current_teams(
-        prisma_client=prisma_client,
-        user_ids=data.user_ids,
-        user_api_key_dict=user_api_key_dict,
-        user_api_key_cache=user_api_key_cache,
-        proxy_logging_obj=proxy_logging_obj,
-        litellm_changed_by=litellm_changed_by,
-    )
-    if isinstance(deleted_users, str):
-        raise HTTPException(status_code=500, detail={"error": deleted_users})
     return deleted_users
 
 

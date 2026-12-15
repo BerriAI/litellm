@@ -637,7 +637,7 @@ def test_outbound_url_header_reports_the_origin_of_the_server_url(server_url: st
 
 def test_request_debug_headers_report_the_origin_of_the_resolved_server(monkeypatch: pytest.MonkeyPatch):
     from litellm.proxy._types import MCPTransport
-    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.proxy._experimental.mcp_server.mcp_server_manager import global_mcp_server_manager
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
     monkeypatch.setattr(

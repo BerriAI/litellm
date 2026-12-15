@@ -2375,6 +2375,16 @@ async def _authenticate_oauth2_proxy(
     return oauth2_proxy_auth.model_copy(update={"user_role": oauth2_proxy_role})
 
 
+def _should_enforce_custom_auth_key_models() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    settings: Final = general_settings_view()
+    return bool(
+        settings.get("custom_auth_run_common_checks", False)
+        and settings.get("custom_auth_enforce_key_models", True) is not False
+    )
+
+
 async def user_api_key_auth_builder(
     request: Request,
     api_key: str,
@@ -2478,6 +2488,15 @@ async def user_api_key_auth_builder(
                     route=route,
                     parent_otel_span=parent_otel_span,
                 )
+            elif _should_enforce_custom_auth_key_models():
+                await enforce_key_and_fallback_model_access(
+                    valid_token=validated,
+                    request_data=request_data,
+                    route=route,
+                    request=request,
+                    llm_model_list=litellm.proxy.proxy_server.llm_model_list,
+                    llm_router=llm_router,
+                )
             validated.authenticated_by_custom_auth = True
             return validated
 
@@ -2527,7 +2546,13 @@ async def user_api_key_auth_builder(
 
         if general_settings.get("enable_oauth2_proxy_auth", False) is True:
             with refusals_fail_authentication():
-                return await handle_oauth2_proxy_request(request=request)
+                return await _authenticate_oauth2_proxy(
+                    request=request,
+                    prisma_client=prisma_client,
+                    user_api_key_cache=user_api_key_cache,
+                    parent_otel_span=parent_otel_span,
+                    proxy_logging_obj=proxy_logging_obj,
+                )
 
         if general_settings.get("enable_jwt_auth", False) is True:
             is_jwt = jwt_handler.is_jwt(token=api_key)
@@ -4772,15 +4797,8 @@ async def enforce_key_and_fallback_model_access(
     """
     await _normalize_claude_model(request_data, valid_token, request, route)
     await _resolve_router_settings_model_group_alias(request_data, valid_token, request, route)
-    config: Final = valid_token.config
 
-    if config != {}:
-        model_list: Final = config.get("model_list", [])
-        new_model_list: Final = model_list
-        verbose_proxy_logger.debug("\n new llm router model list %s", new_model_list)
-    elif isinstance(valid_token.models, list) and "all-team-models" in valid_token.models:
-        pass
-    else:
+    if not (isinstance(valid_token.models, list) and "all-team-models" in valid_token.models):
         model: Final = _get_model_from_request_context(
             request_data=request_data,
             route=route,
@@ -4874,7 +4892,7 @@ async def _run_post_custom_auth_checks(
             mark_authentication_failure(expired)
             raise expired
 
-    if general_settings.get("custom_auth_run_common_checks", False):
+    if _should_enforce_custom_auth_key_models():
         await enforce_key_and_fallback_model_access(
             valid_token=valid_token,
             request_data=request_data,

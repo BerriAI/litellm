@@ -68,6 +68,7 @@ from litellm.proxy.auth.auth_utils import (
     abbreviate_api_key,
     enforce_batch_limits_are_admin_only,
     enforce_output_token_estimates_are_admin_only,
+    key_config_model_list_denial,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.auth_cache_invalidation_pubsub import (
@@ -1313,6 +1314,7 @@ async def _common_key_generation_helper(
         user_api_key_dict=user_api_key_dict,
         entity="key",
     )
+    raise_on_key_config_model_list_change(data.config, None, user_api_key_dict)
     enforce_batch_limits_are_admin_only(
         data=data,
         existing_metadata=None,
@@ -3325,6 +3327,14 @@ async def _acting_as_team_admin_for_key_update(
     return True
 
 
+def raise_on_key_config_model_list_change(
+    requested_config: object, existing_config: object, user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    denial: Final = key_config_model_list_denial(requested_config, existing_config, user_api_key_dict)
+    if denial is not None:
+        raise HTTPException(status_code=403, detail={"error": denial})
+
+
 async def _validate_update_key_data(
     data: UpdateKeyRequest,
     existing_key_row: LiteLLM_VerificationToken,
@@ -3460,6 +3470,7 @@ async def _validate_update_key_data(
         user_api_key_dict=user_api_key_dict,
         entity="key",
     )
+    raise_on_key_config_model_list_change(data.config, existing_key_row.config, user_api_key_dict)
     enforce_batch_limits_are_admin_only(
         data=data,
         existing_metadata=_existing_metadata if isinstance(_existing_metadata, dict) else None,
@@ -5890,6 +5901,7 @@ async def _execute_virtual_key_regeneration(
             user_api_key_dict=user_api_key_dict,
             entity="key",
         )
+        raise_on_key_config_model_list_change(data.config, key_in_db.config, user_api_key_dict)
         enforce_batch_limits_are_admin_only(
             data=data,
             existing_metadata=_existing_key_metadata if isinstance(_existing_key_metadata, dict) else None,

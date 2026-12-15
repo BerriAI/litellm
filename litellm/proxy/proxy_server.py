@@ -818,6 +818,7 @@ from litellm.proxy.telemetry.middleware import TelemetryMiddleware
 from litellm.proxy.telemetry.runtime import TelemetryRuntime
 from litellm.proxy.telemetry.settings import describe_errors as describe_telemetry_errors
 from litellm.proxy.telemetry.settings import load_settings as load_telemetry_settings
+from litellm.types.caching import EXACT_CACHE_SCOPE_PARAM, ExactCacheScope
 
 try:
     from litellm.proxy.enterprise_billing.billing_metrics import (
@@ -6157,7 +6158,9 @@ class ProxyConfig:
         if "default_redis_ttl" in cache_params:
             litellm.default_redis_ttl = cache_params["default_redis_ttl"]
 
-        litellm.cache = Cache(**cache_params)
+        next_scope: Final = ExactCacheScope(cache_params.get(EXACT_CACHE_SCOPE_PARAM, self.exact_cache_scope))
+        litellm.cache = Cache(**{key: value for key, value in cache_params.items() if key != EXACT_CACHE_SCOPE_PARAM})
+        self.exact_cache_scope = next_scope
 
         resolved_usage_cache = redis_usage_cache
         cache_backend: Final = litellm.cache.cache if litellm.cache is not None else None
@@ -6505,8 +6508,8 @@ class ProxyConfig:
 
                     verbose_proxy_logger.debug("passed cache type=%s", cache_type)
 
-                    if (cache_type == "redis" or cache_type == "redis-semantic") and not without(
-                        cache_params, EXACT_CACHE_SCOPE_PARAM
+                    if (cache_type == "redis" or cache_type == "redis-semantic") and not (
+                        cache_params.keys() - {EXACT_CACHE_SCOPE_PARAM}
                     ):
                         cache_host = get_secret("REDIS_HOST", None)
                         cache_port = get_secret("REDIS_PORT", None)

@@ -20,7 +20,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid as uuid_module
 from litellm.constants import EXACT_CACHE_PARTITION_METADATA_KEY, LITELLM_EXECUTED_BATCH_CONCURRENCY
 from litellm.integrations.prometheus import PrometheusLogger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, without
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
@@ -118,7 +118,10 @@ def _without_cache_partition_claim(body: Mapping[str, object]) -> Mapping[str, o
     claimed: Final = as_str_mapping(body.get("litellm_metadata"))
     if claimed is None:
         return body
-    return {**body, "litellm_metadata": without(claimed, EXACT_CACHE_PARTITION_METADATA_KEY)}
+    return {
+        **body,
+        "litellm_metadata": {key: value for key, value in claimed.items() if key != EXACT_CACHE_PARTITION_METADATA_KEY},
+    }
 
 
 @dataclass(frozen=True, slots=True)

@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from typing import Final, cast
 
 import pytest
+from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 import litellm
@@ -203,20 +204,6 @@ class _Tx:
         return len(detached)
 
 
-class _ChatDb:
-    def __init__(self, chats: Sequence[Mapping[str, str]]) -> None:
-        self.chats = [dict(c) for c in chats]  # mutable-ok: the DELETE below rewrites the table
-
-    async def execute_raw(
-        self, sql: str, owners: Sequence[str], key_hashes: Sequence[str], user_ids: Sequence[str]
-    ) -> int:
-        assert sql.startswith('DELETE FROM "LiteLLM_ChatUIConversation"')
-        kept: Final = [c for c in self.chats if c["key"] not in key_hashes and c["user"] not in user_ids]
-        deleted: Final = len(self.chats) - len(kept)
-        self.chats = kept
-        return deleted
-
-
 class _FakePrisma:
     def __init__(
         self,
@@ -233,7 +220,6 @@ class _FakePrisma:
         on_user_lock: Callable[[_Db], None] = lambda _: None,
         before_key_delete: Callable[[_Db], None] = lambda _: None,
         after_user_read: Callable[[dict[str, _UserRow]], None] = lambda _: None,
-        chats: Sequence[Mapping[str, str]] = (),
     ) -> None:
         self.db = _Db(users, teams, memberships, tokens, invitations, org_memberships, jwt_mappings, after_user_read)
         self._on_lock = on_lock
@@ -1300,7 +1286,7 @@ def _moved_before_the_key_delete(token: str, **owner: str) -> Callable[[_Db], No
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("team_id", [None, "t1"], ids=["personal-keys", "team-keys"])
-async def test_user_delete_keeps_the_chats_of_a_key_reassigned_to_another_user_after_it_was_read(
+async def test_user_delete_keeps_a_key_reassigned_to_another_user_after_it_was_read(
     team_id: str | None,
 ) -> None:
     prisma: Final = _FakePrisma(
@@ -1312,11 +1298,6 @@ async def test_user_delete_keeps_the_chats_of_a_key_reassigned_to_another_user_a
             {"token": "k2", "user_id": "target", "team_id": team_id},
         ],
         before_key_delete=_moved_before_the_key_delete("k2", user_id="new-owner"),
-        chats=[
-            {"key": "k1", "user": "target"},
-            {"key": "k2", "user": "new-owner"},
-            {"key": "k3", "user": "new-owner"},
-        ],
     )
     cache: Final = _cache_with("k1", "k2")
 
@@ -1333,9 +1314,8 @@ async def test_user_delete_keeps_the_chats_of_a_key_reassigned_to_another_user_a
     assert deleted == 1
     assert prisma.db.litellm_verificationtoken.rows == [{"token": "k2", "user_id": "new-owner", "team_id": team_id}]
     assert [k["token"] for k in prisma.db.litellm_deletedverificationtoken.rows] == ["k1"]
-    assert prisma.writer_db.chats == [{"key": "k2", "user": "new-owner"}, {"key": "k3", "user": "new-owner"}]
-    assert cache.get_cache(key=AuthObject.virtual_key("k1")) is None
-    assert cache.get_cache(key=AuthObject.virtual_key("k2")) is not None
+    assert cache.get_cache(key="k1") is None
+    assert cache.get_cache(key="k2") is not None
 
 
 @pytest.mark.asyncio
@@ -1355,13 +1335,13 @@ async def test_team_member_removal_keeps_a_key_moved_away_after_it_was_read(move
     assert [(r.user_id, r.success) for r in results] == [("u1", True)]
     assert prisma.db.litellm_verificationtoken.rows == [{"token": "k2", "user_id": "u1", "team_id": "t1", **moved_to}]
     assert [k["token"] for k in prisma.db.litellm_deletedverificationtoken.rows] == ["k1"]
-    assert cache.get_cache(key=AuthObject.virtual_key("k1")) is None
-    assert cache.get_cache(key=AuthObject.virtual_key("k2")) is not None
+    assert cache.get_cache(key="k1") is None
+    assert cache.get_cache(key="k2") is not None
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("team_id", [None, "t1"], ids=["personal-keys", "team-keys"])
-async def test_user_delete_deletes_evicts_and_clears_the_chats_of_a_key_moved_to_the_user_after_it_was_read(
+async def test_user_delete_deletes_and_evicts_a_key_moved_to_the_user_after_it_was_read(
     team_id: str | None,
 ) -> None:
     prisma: Final = _FakePrisma(
@@ -1373,7 +1353,6 @@ async def test_user_delete_deletes_evicts_and_clears_the_chats_of_a_key_moved_to
             {"token": "k2", "user_id": "old-owner", "team_id": team_id},
         ],
         before_key_delete=_moved_before_the_key_delete("k2", user_id="target"),
-        chats=[{"key": "k2", "user": "old-owner"}, {"key": "k3", "user": "old-owner"}],
     )
     cache: Final = _cache_with("k1", "k2")
 
@@ -1390,8 +1369,7 @@ async def test_user_delete_deletes_evicts_and_clears_the_chats_of_a_key_moved_to
     assert deleted == 1
     assert prisma.db.litellm_verificationtoken.rows == []
     assert sorted(k["token"] for k in prisma.db.litellm_deletedverificationtoken.rows) == ["k1", "k2"]
-    assert [cache.get_cache(key=AuthObject.virtual_key(t)) for t in ("k1", "k2")] == [None, None]
-    assert prisma.writer_db.chats == [{"key": "k3", "user": "old-owner"}]
+    assert [cache.get_cache(key=t) for t in ("k1", "k2")] == [None, None]
 
 
 @pytest.mark.asyncio
@@ -1416,4 +1394,4 @@ async def test_team_member_removal_deletes_and_evicts_a_key_moved_in_after_it_wa
     assert [(r.user_id, r.success) for r in results] == [("u1", True)]
     assert prisma.db.litellm_verificationtoken.rows == []
     assert sorted(k["token"] for k in prisma.db.litellm_deletedverificationtoken.rows) == ["k1", "k2"]
-    assert [cache.get_cache(key=AuthObject.virtual_key(t)) for t in ("k1", "k2")] == [None, None]
+    assert [cache.get_cache(key=t) for t in ("k1", "k2")] == [None, None]

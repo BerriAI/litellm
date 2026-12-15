@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -17,6 +17,7 @@ from pytest_mock import MockerFixture
 
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import (
+    LiteLLM_TeamTable,
     LiteLLM_UserTable,
     LiteLLM_UserTableFiltered,
     LiteLLM_VerificationToken,
@@ -2898,7 +2899,7 @@ def _serve_locked_user_delete(
         return list(keys)
 
     prisma_client.tx = tx
-    prisma_client.db.query_raw = AsyncMock(return_value=[])
+    prisma_client.db.query_raw = query_raw
     prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=list(users))
     prisma_client.db.litellm_teammembership.find_many = AsyncMock(return_value=[])
     prisma_client.db.litellm_deletedverificationtoken.create_many = AsyncMock(return_value=0)
@@ -5403,3 +5404,297 @@ async def test_user_update_without_password_revokes_nothing(_admin_prisma, mocke
     await _update_single_user_helper(user_request=user_request, user_api_key_dict=admin_caller)
 
     revoke_mock.assert_not_awaited()
+
+
+def _user_info_prisma(*users: LiteLLM_UserTable) -> MagicMock:
+    by_id: Final = {row.user_id: row for row in users}
+    prisma: Final = MagicMock()
+    prisma.db.litellm_usertable.find_unique = AsyncMock(side_effect=lambda where, **_: by_id.get(where["user_id"]))
+    return prisma
+
+
+class _TeamTable:
+    def __init__(self, admin_user_id: str, admin_of: Sequence[str]) -> None:
+        self._admin_user_id: Final = admin_user_id
+        self._admin_of: Final = frozenset(admin_of)
+
+    async def find_many(self, where: Mapping[str, Mapping[str, Sequence[str]]]) -> tuple[LiteLLM_TeamTable, ...]:
+        return tuple(
+            LiteLLM_TeamTable(
+                team_id=team_id,
+                members_with_roles=[
+                    Member(user_id=self._admin_user_id, role="admin" if team_id in self._admin_of else "user")
+                ],
+            )
+            for team_id in where["team_id"]["in"]
+        )
+
+
+class _OrgMembershipTable:
+    def __init__(self, memberships: Sequence[SimpleNamespace]) -> None:
+        self._memberships: Final = memberships
+
+    async def find_many(self, where: Mapping[str, object]) -> Sequence[SimpleNamespace]:
+        return [
+            membership
+            for membership in self._memberships
+            if membership.user_id == where["user_id"]
+            and ("user_role" not in where or membership.user_role == where["user_role"])
+        ]
+
+
+_CALLER_IS_ORG_ADMIN_OF_TARGET_ORG: Final = (
+    SimpleNamespace(user_id="user-a", organization_id="org-a", user_role="org_admin"),
+    SimpleNamespace(user_id="user-b", organization_id="org-a", user_role="internal_user"),
+)
+
+
+async def _user_info_v2_teams(
+    monkeypatch: pytest.MonkeyPatch,
+    caller: UserAPIKeyAuth,
+    caller_teams: Sequence[str],
+    caller_admin_of: Sequence[str],
+    target_teams: Sequence[str],
+    memberships: Sequence[SimpleNamespace] = (),
+) -> Sequence[str]:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import user_info_v2
+
+    users: Final = _user_info_prisma(
+        LiteLLM_UserTable(user_id="user-a", teams=list(caller_teams), organization_memberships=[]),
+        LiteLLM_UserTable(user_id="user-b", teams=list(target_teams), organization_memberships=[]),
+    )
+    prisma_client: Final = users
+    prisma_client.db.litellm_teamtable = _TeamTable("user-a", caller_admin_of)
+    prisma_client.db.litellm_organizationmembership = _OrgMembershipTable(memberships)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
+
+    response: Final = await user_info_v2(request=MagicMock(), user_id="user-b", user_api_key_dict=caller)
+    return response.teams
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller_role, caller_teams, caller_admin_of, target_teams, expected",
+    (
+        (LitellmUserRoles.INTERNAL_USER, ["team-a"], ["team-a"], ["team-a", "team-b", "team-c"], ["team-a"]),
+        (
+            LitellmUserRoles.INTERNAL_USER,
+            ["team-a", "team-d"],
+            ["team-a"],
+            ["team-b", "team-d", "team-a"],
+            ["team-d", "team-a"],
+        ),
+        (LitellmUserRoles.INTERNAL_USER, ["team-a"], ["team-a"], ["team-a"], ["team-a"]),
+        (LitellmUserRoles.PROXY_ADMIN, [], [], ["team-a", "team-b"], ["team-a", "team-b"]),
+        (LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, [], [], ["team-a", "team-b"], ["team-a", "team-b"]),
+    ),
+    ids=(
+        "team_admin_sees_only_teams_both_belong_to",
+        "team_admin_keeps_teams_where_caller_is_a_member",
+        "team_admin_with_only_shared_team_unchanged",
+        "proxy_admin_sees_every_team",
+        "proxy_admin_viewer_sees_every_team",
+    ),
+)
+async def test_user_info_v2_teams_are_scoped_to_the_callers_teams(
+    monkeypatch: pytest.MonkeyPatch,
+    caller_role: LitellmUserRoles,
+    caller_teams: Sequence[str],
+    caller_admin_of: Sequence[str],
+    target_teams: Sequence[str],
+    expected: Sequence[str],
+) -> None:
+    teams: Final = await _user_info_v2_teams(
+        monkeypatch,
+        UserAPIKeyAuth(user_id="user-a", user_role=caller_role),
+        caller_teams,
+        caller_admin_of,
+        target_teams,
+    )
+
+    assert teams == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller_teams, caller_admin_of",
+    ((["team-a"], ["team-a"]), ([], [])),
+    ids=("team_admin_who_is_also_org_admin", "org_admin_without_teams"),
+)
+async def test_user_info_v2_org_admin_sees_every_team_only_with_shared_team_access(
+    monkeypatch: pytest.MonkeyPatch, caller_teams: Sequence[str], caller_admin_of: Sequence[str]
+) -> None:
+    if not caller_teams:
+        # This release requires shared team access before considering organization membership.
+        with pytest.raises(ProxyException) as error:
+            await _user_info_v2_teams(
+                monkeypatch,
+                UserAPIKeyAuth(user_id="user-a", user_role=LitellmUserRoles.INTERNAL_USER),
+                caller_teams,
+                caller_admin_of,
+                ["team-a", "team-b", "team-c"],
+                memberships=_CALLER_IS_ORG_ADMIN_OF_TARGET_ORG,
+            )
+        assert str(error.value.code) == "404"
+        return
+    teams: Final = await _user_info_v2_teams(
+        monkeypatch,
+        UserAPIKeyAuth(user_id="user-a", user_role=LitellmUserRoles.INTERNAL_USER),
+        caller_teams,
+        caller_admin_of,
+        ["team-a", "team-b", "team-c"],
+        memberships=_CALLER_IS_ORG_ADMIN_OF_TARGET_ORG,
+    )
+
+    assert teams == ["team-a", "team-b", "team-c"]
+
+
+@pytest.mark.asyncio
+async def test_user_info_v2_user_sees_every_team_of_their_own_record(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import user_info_v2
+
+    users: Final = _user_info_prisma(
+        LiteLLM_UserTable(user_id="user-b", teams=["team-a", "team-b"], organization_memberships=[])
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", users)
+
+    response: Final = await user_info_v2(
+        request=MagicMock(),
+        user_id="user-b",
+        user_api_key_dict=UserAPIKeyAuth(user_id="user-b", user_role=LitellmUserRoles.INTERNAL_USER),
+    )
+
+    assert response.teams == ["team-a", "team-b"]
+
+
+def _prisma_for_user_creation(mocker: MockerFixture) -> None:
+    prisma: Final = mocker.MagicMock()
+    prisma.db.litellm_usertable.count = mocker.AsyncMock(return_value=0)
+    license_check: Final = mocker.MagicMock()
+    license_check.is_over_limit.return_value = False
+    mocker.patch(  # test-quality-ok: same module-global mocking every test in this file already uses
+        "litellm.proxy.proxy_server.prisma_client", prisma
+    )
+    mocker.patch(  # test-quality-ok: same module-global mocking every test in this file already uses
+        "litellm.proxy.proxy_server._license_check", license_check
+    )
+
+
+@pytest.mark.asyncio
+async def test_new_user_refuses_an_org_admin_opting_the_new_key_out_of_default_guardrails(
+    mocker: MockerFixture,
+) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import new_user
+
+    _prisma_for_user_creation(mocker)
+    generate_key_helper: Final = mocker.patch(  # test-quality-ok: the user write must not run
+        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        new=mocker.AsyncMock(),
+    )
+
+    with pytest.raises(ProxyException) as exc_info:
+        await new_user(
+            data=NewUserRequest(metadata={"opted_out_global_guardrails": ["pii"]}),
+            user_api_key_dict=UserAPIKeyAuth(user_id="org-admin", user_role=LitellmUserRoles.ORG_ADMIN),
+        )
+
+    assert str(exc_info.value.code) == "403"
+    generate_key_helper.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_new_user_keeps_accepting_the_disable_flag_from_an_org_admin(mocker: MockerFixture) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import new_user
+
+    _prisma_for_user_creation(mocker)
+    generate_key_helper: Final = mocker.patch(  # test-quality-ok: the user write is outside what this test is about
+        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        new=mocker.AsyncMock(return_value={"user_id": "new-user", "key": "test-new-user-token", "expires": None}),
+    )
+
+    response: Final = await new_user(
+        data=NewUserRequest(metadata={"disable_global_guardrails": True}),
+        user_api_key_dict=UserAPIKeyAuth(user_id="org-admin", user_role=LitellmUserRoles.ORG_ADMIN),
+    )
+
+    assert response.user_id == "new-user"
+    generate_key_helper.assert_awaited_once()
+    assert generate_key_helper.call_args.kwargs["metadata"] == {"disable_global_guardrails": True}
+
+
+def test_build_user_info_response_strips_team_callback_config_and_keeps_other_metadata() -> None:
+    from litellm.proxy._types import TeamListResponseObject
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _build_user_info_response
+
+    team_with_callbacks: Final = TeamListResponseObject(
+        team_id="team-b",
+        team_alias="beta",
+        team_memberships=[],
+        keys=[],
+        metadata={
+            "logging": [
+                {
+                    "callback_name": "langfuse",
+                    "callback_type": "success",
+                    "callback_vars": {"langfuse_secret_key": "fake-callback-value"},
+                }
+            ],
+            "department": "platform",
+        },
+    )
+    team_without_metadata: Final = TeamListResponseObject(
+        team_id="team-a",
+        team_alias="alpha",
+        team_memberships=[],
+        keys=[],
+        metadata=None,
+    )
+
+    response: Final = _build_user_info_response(
+        user_id="user-1",
+        user_info={"user_id": "user-1"},
+        keys=[],
+        team_list=[team_with_callbacks, team_without_metadata],
+        teams_1=None,
+    )
+
+    assert [team.team_id for team in response.teams] == ["team-a", "team-b"]
+    assert response.teams[0].metadata is None
+    assert response.teams[1].metadata == {"department": "platform"}
+    assert team_with_callbacks.metadata is not None and "logging" in team_with_callbacks.metadata
+
+
+@pytest.mark.asyncio
+async def test_get_user_info_for_proxy_admin_strips_team_callback_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints import internal_user_endpoints
+
+    raw_team_row: Final = {
+        "team_id": "team-admin-1",
+        "team_alias": "alpha",
+        "metadata": {
+            "logging": [
+                {
+                    "callback_name": "langfuse",
+                    "callback_type": "success",
+                    "callback_vars": {"langfuse_secret_key": "fake-callback-value"},
+                }
+            ],
+            "cost_center": "eng",
+        },
+    }
+
+    async def _fake_fetch_rows(_prisma_client: object, _sql: str) -> Sequence[Mapping[str, object]]:
+        return ({"teams": [raw_team_row], "keys": []},)
+
+    prisma: Final = SimpleNamespace(get_data=AsyncMock(return_value={"user_id": "admin-1"}))
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    monkeypatch.setattr(internal_user_endpoints, "_fetch_admin_teams_and_keys_rows", _fake_fetch_rows)
+
+    response: Final = await internal_user_endpoints._get_user_info_for_proxy_admin(
+        UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN)
+    )
+
+    assert len(response.teams) == 1
+    assert response.teams[0].metadata == {"cost_center": "eng"}

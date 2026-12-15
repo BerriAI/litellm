@@ -11,13 +11,15 @@ from typing import Final
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import httpx
+from collections.abc import Mapping
+import copy
+from litellm.constants import EXACT_CACHE_NO_PARTITION, EXACT_CACHE_PARTITION_METADATA_KEY
 import pytest
 import respx
 
 import litellm
 from litellm import acompletion, aembedding, completion, embedding
 import litellm.caching.redis_cache as redis_cache_module
-from litellm import CustomLLM, acompletion, aembedding, completion, embedding
 from litellm._internal_context import current_service_target
 from litellm.caching.caching import Cache, CacheMode, response_cache_phase
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES

@@ -180,6 +180,8 @@ from .auth_utils import (
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
 
+    from litellm.proxy.auth.resolvers.grants import UserModelGrant
+
     Span = _Span
 else:
     Span = Any
@@ -5494,7 +5496,7 @@ async def can_key_call_resolved_model(
         user_api_key_cache,
     )
 
-    skip_key_model_check: Final = valid_token.config or (
+    skip_key_model_check: Final = (
         isinstance(valid_token.models, list) and SpecialModelNames.all_team_models.value in valid_token.models
     )
     if not skip_key_model_check:
@@ -5870,6 +5872,39 @@ async def can_user_call_model(
             )
 
 
+def user_grant_allows_model(
+    *,
+    model: str,
+    grant: "UserModelGrant",
+    llm_router: Router | None,
+    key_model_aliases: Mapping[str, str] | None = None,
+) -> bool:
+    from litellm.proxy.auth.resolvers.grants import (
+        RestrictedModelGrant,
+        UnreadableModelGrant,
+        UnrestrictedModelGrant,
+    )
+
+    match grant:
+        case UnreadableModelGrant():
+            return False
+        case UnrestrictedModelGrant():
+            return True
+        case RestrictedModelGrant(models=models):
+            if SpecialModelNames.no_default_models.value in models:
+                return False
+            try:
+                return can_object_call_model(
+                    model=model,
+                    llm_router=llm_router,
+                    models=list(models),
+                    key_model_aliases=key_model_aliases,
+                    object_type="user",
+                )
+            except ProxyException:
+                return False
+
+
 def personal_key_owner_model_access_applies(
     *,
     user_api_key_dict: UserAPIKeyAuth,
@@ -5886,7 +5921,6 @@ def personal_key_owner_model_access_applies(
         and user_api_key_dict.user_role not in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
         and not key_models
         and not team_models
-        and not (_is_dashboard_session(user_api_key_dict) and personal_key_team_model_access_applies(user_api_key_dict))
     )
 
 
@@ -5894,7 +5928,7 @@ async def personal_key_owner_visible_models(
     *,
     models: Sequence[str],
     user_api_key_dict: UserAPIKeyAuth,
-    llm_router: RegistryReader | None,
+    llm_router: Router | None,
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache | None,
     proxy_logging_obj: ProxyLogging | None,
@@ -7843,6 +7877,13 @@ async def vector_store_access_check(
     registry_ids: Final = (
         _strict_requested_vector_store_ids(_typed_request_body(request_body))
         if deny_by_default
+        or (
+            project_object is not None
+            and (
+                project_object.object_permission_id is not None
+                or (project_object.object_permission is not None and project_object.object_permission.vector_stores)
+            )
+        )
         else (
             litellm.vector_store_registry.get_vector_store_ids_to_run(
                 non_default_params=request_body, tools=request_body.get("tools", None)

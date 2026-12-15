@@ -11377,3 +11377,164 @@ async def test_authoritative_group_grants_propagate_policy_outages(
             await get_agent_ids_from_access_groups(["group"], check_db_only=True)
     else:
         assert await get_agent_ids_from_access_groups(["group"]) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "project_vector_stores,requested_store,denied_by",
+    [
+        (["vs-allowed"], "vs-private", ProxyErrorTypes.project_vector_store_access_denied),
+        (["vs-allowed"], "vs-allowed", None),
+        ([], "vs-private", None),
+        (None, "vs-private", None),
+    ],
+    ids=["project-denies-private", "project-allows-listed", "project-empty-allows-all", "project-none-allows-all"],
+)
+async def test_vector_store_access_check_enforces_project_allowlist(
+    project_vector_stores: list[str] | None,
+    requested_store: str,
+    denied_by: ProxyErrorTypes | None,
+) -> None:
+    from litellm.proxy._types import LiteLLM_ProjectTableCachedObj
+
+    valid_token: Final = UserAPIKeyAuth(
+        token="project-bound-key",
+        project_id="proj-1",
+        object_permission_id="key-permission",
+        object_permission=_allowlist("key-permission", ["vs-allowed", "vs-private"]),
+    )
+    project_object: Final = LiteLLM_ProjectTableCachedObj(
+        project_id="proj-1",
+        object_permission_id="proj-permission" if project_vector_stores is not None else None,
+        object_permission=_allowlist("proj-permission", project_vector_stores)
+        if project_vector_stores is not None
+        else None,
+    )
+    request_body: Final[dict[str, object]] = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "lookup"}],
+        "retrieval_config": {"vector_store_id": requested_store},
+    }
+    with (
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.proxy.proxy_server.prisma_client", MagicMock()
+        ),
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.vector_store_registry", VectorStoreRegistry()
+        ),
+    ):
+        await _assert_rag_query_outcome(
+            vector_store_access_check(
+                request_body=request_body,
+                team_object=None,
+                valid_token=valid_token,
+                project_object=project_object,
+            ),
+            denied_by,
+        )
+
+
+@pytest.mark.asyncio
+async def test_vector_store_access_check_rejects_malformed_ids_when_project_restricts() -> None:
+    from litellm.proxy._types import LiteLLM_ProjectTableCachedObj
+
+    valid_token: Final = UserAPIKeyAuth(token="project-bound-key", project_id="proj-1")
+    project_object: Final = LiteLLM_ProjectTableCachedObj(
+        project_id="proj-1",
+        object_permission_id="proj-permission",
+        object_permission=_allowlist("proj-permission", ["vs-allowed"]),
+    )
+    request_body: Final[dict[str, object]] = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "lookup"}],
+        "vector_store_ids": 7,
+    }
+    with (
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.proxy.proxy_server.prisma_client", MagicMock()
+        ),
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.vector_store_registry", VectorStoreRegistry()
+        ),
+    ):
+        with pytest.raises(ProxyException) as exc_info:
+            await vector_store_access_check(
+                request_body=request_body,
+                team_object=None,
+                valid_token=valid_token,
+                project_object=project_object,
+            )
+    assert exc_info.value.code == "400"
+    assert exc_info.value.type == "invalid_request_error"
+
+
+@pytest.mark.asyncio
+async def test_vector_store_access_check_fails_closed_when_project_permission_unreadable() -> None:
+    from litellm.proxy._types import LiteLLM_ProjectTableCachedObj
+
+    valid_token: Final = UserAPIKeyAuth(token="project-bound-key", project_id="proj-1")
+    project_object: Final = LiteLLM_ProjectTableCachedObj(
+        project_id="proj-1",
+        object_permission_id="proj-permission",
+        object_permission=None,
+    )
+    request_body: Final[dict[str, object]] = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "lookup"}],
+        "retrieval_config": {"vector_store_id": "vs-private"},
+    }
+    failing_prisma: Final = MagicMock()
+    failing_prisma.db.litellm_objectpermissiontable.find_unique = AsyncMock(side_effect=RuntimeError("db down"))
+    with (
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.proxy.proxy_server.prisma_client", failing_prisma
+        ),
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()
+        ),
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.vector_store_registry", VectorStoreRegistry()
+        ),
+    ):
+        await _assert_rag_query_outcome(
+            vector_store_access_check(
+                request_body=request_body,
+                team_object=None,
+                valid_token=valid_token,
+                project_object=project_object,
+            ),
+            ProxyErrorTypes.project_vector_store_access_denied,
+        )
+
+
+@pytest.mark.asyncio
+async def test_vector_store_access_check_fails_closed_when_project_row_missing() -> None:
+    valid_token: Final = UserAPIKeyAuth(token="project-bound-key", project_id="proj-1")
+    request_body: Final[dict[str, object]] = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "lookup"}],
+        "retrieval_config": {"vector_store_id": "vs-private"},
+    }
+    with (
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.proxy.proxy_server.prisma_client", MagicMock()
+        ),
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.vector_store_registry", VectorStoreRegistry()
+        ),
+    ):
+        await _assert_rag_query_outcome(
+            vector_store_access_check(
+                request_body=request_body,
+                team_object=None,
+                valid_token=valid_token,
+                project_object=None,
+            ),
+            ProxyErrorTypes.project_vector_store_access_denied,
+        )
+
+
+def _allowlist(object_permission_id: str, vector_stores: list[str] | None) -> LiteLLM_ObjectPermissionTable | None:
+    if vector_stores is None:
+        return None
+    return LiteLLM_ObjectPermissionTable(object_permission_id=object_permission_id, vector_stores=vector_stores)

@@ -62,7 +62,11 @@ from litellm.proxy._experimental.mcp_server.outbound_credentials.session_token i
     mint_session_refresh_token,
     mint_session_token,
 )
-from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
+from litellm.proxy.common_utils.encrypt_decrypt_utils import (
+    decrypt_bearer_token,
+    encrypt_bearer_token,
+    encrypt_value_helper,
+)
 
 MASTER_KEY = "sk-gateway-dcr-flow-tests"
 REDIRECT_URI = "https://claude.ai/api/mcp/auth_callback"
@@ -3502,3 +3506,43 @@ def test_aggregate_metadata_advertises_basic_client_auth_only_with_the_grant_tha
     assert isinstance(methods, list)
     assert ("client_secret_basic" in methods) is jwt_bearer_available
     assert "none" in methods and "client_secret_post" in methods
+
+
+@pytest.mark.asyncio
+async def test_gateway_auth_code_rejects_generic_and_reprefixed_ciphertexts() -> None:
+    now: Final = int(datetime.now(timezone.utc).timestamp())
+    payload: Final = json.dumps(
+        {
+            "user_id": "u1",
+            "client_id": "llm_dcrc_x",
+            "redirect_uri": REDIRECT_URI,
+            "code_challenge": CODE_CHALLENGE,
+            "jti": "forged-jti",
+            "iat": now,
+            "exp": now + GATEWAY_AUTH_CODE_TTL_SECONDS,
+        }
+    )
+    generic_ciphertext: Final = encrypt_value_helper(payload)
+    assert isinstance(generic_ciphertext, str)
+    forged_from_generic: Final = f"{GATEWAY_AUTH_CODE_PREFIX}{generic_ciphertext}"
+    other_purpose_ciphertext: Final = encrypt_bearer_token(payload, prefix="llm_other_")
+    reprefixed: Final = f"{GATEWAY_AUTH_CODE_PREFIX}{other_purpose_ciphertext.removeprefix('llm_other_')}"
+
+    assert _open_sealed(forged_from_generic, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode, _AUTH_CODE_DEBUG_KEY) is None
+    assert _open_sealed(reprefixed, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode, _AUTH_CODE_DEBUG_KEY) is None
+
+    for bad_code in (forged_from_generic, reprefixed):
+        response: Final = await aggregate_token(
+            request=_request("/token", method="POST"),
+            grant_type="authorization_code",
+            code=bad_code,
+            redirect_uri=REDIRECT_URI,
+            client_id="llm_dcrc_x",
+            code_verifier=CODE_VERIFIER,
+            refresh_token=None,
+            master_key=MASTER_KEY,
+            reload_user=_reload_user_active,
+            cache=DualCache(),
+        )
+        assert response.status_code == 400
+        assert json.loads(response.body)["error"] == "invalid_grant"

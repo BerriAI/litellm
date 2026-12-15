@@ -11,6 +11,7 @@ import sys
 sys.path.insert(0, os.path.abspath("../.."))  # Adds the parent directory to the system path
 import json
 import sys
+from collections.abc import Mapping
 from typing import Final, Literal
 
 import httpx
@@ -22,6 +23,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_items, object_mapping
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -44,6 +46,14 @@ INPUT_POSITIONING_MAP: Final = {
     Role.USER.value: 1,
     Role.ASSISTANT.value: 2,
 }
+
+
+THRESHOLD_CATEGORIES: Final[tuple[Literal["jailbreak", "prompt_injection"], ...]] = ("jailbreak", "prompt_injection")
+
+
+def _category_score(scores: Mapping[str, object], category: str) -> float | None:
+    score: Final = scores.get(category)
+    return float(score) if isinstance(score, (int, float)) else None
 
 
 class lakeraAI_Moderation(CustomGuardrail):
@@ -71,9 +81,19 @@ class lakeraAI_Moderation(CustomGuardrail):
         super().__init__(**kwargs)
 
     #### CALL HOOKS - proxy only ####
+    @staticmethod
+    def _flagged_error(response: Mapping[str, object]) -> HTTPException:
+        return HTTPException(
+            status_code=400,
+            detail={
+                "error": "Violated content safety policy",
+                "lakera_ai_response": response,
+            },
+        )
+
     def _check_response_flagged(self, response: dict) -> None:
-        _results: Final = response.get("results", [])
-        if len(_results) <= 0:
+        result: Final = object_mapping(next(iter(object_items(response.get("results"))), None))
+        if result is None:
             return
 
         flagged: Final = result.get("flagged", False)

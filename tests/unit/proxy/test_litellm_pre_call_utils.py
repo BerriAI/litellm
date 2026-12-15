@@ -10,6 +10,14 @@ from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from collections.abc import Mapping, Sequence
+import httpx
+from openai import AsyncOpenAI
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+from litellm.constants import EXACT_CACHE_PARTITION_METADATA_KEY, UI_SESSION_TOKEN_TEAM_ID
+from litellm.proxy._types import LitellmUserRoles
+from litellm.caching.caching import Cache
+from litellm.types.caching import LiteLLMCacheType, ExactCacheScope
 import pytest
 from botocore.credentials import Credentials
 from fastapi import Request

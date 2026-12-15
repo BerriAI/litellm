@@ -657,10 +657,6 @@ async def delete_users_from_current_teams(
     await _after_users_deleted(
         deletion, unique_ids, user_api_key_dict, user_api_key_cache, proxy_logging_obj, litellm_changed_by
     )
-    if user_keys == "delete":
-        await PrismaChatStore(prisma_client).delete_for_principals(
-            user_ids=sorted(unique_ids), key_hashes=deletion.deleted_key_tokens
-        )
     return deletion.deleted_users
 
 

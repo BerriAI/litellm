@@ -23,8 +23,9 @@ from pydantic import BaseModel, TypeAdapter
 import litellm
 from litellm._internal_context import current_service_target, service_target
 from litellm._logging import verbose_logger
-from litellm.constants import CACHED_STREAMING_CHUNK_DELAY
+from litellm.constants import CACHED_STREAMING_CHUNK_DELAY, EXACT_CACHE_NO_PARTITION, EXACT_CACHE_PARTITION_METADATA_KEY
 from litellm.integrations.otel.runtime import phase_span
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper, peek_reasoning_summary_aliases
 from litellm.types.caching import *
 from litellm.types.utils import EmbeddingResponse, Usage, is_litellm_owned_kwarg
@@ -469,7 +470,7 @@ class Cache:
         hashed_cache_key = Cache._get_hashed_cache_key(
             cache_key + _extra_body_cache_material(kwargs) + reasoning_summary_material
         )
-        hashed_cache_key = self._add_namespace_to_cache_key(hashed_cache_key, **kwargs)
+        hashed_cache_key = self.scoped_cache_key(self._add_namespace_to_cache_key(hashed_cache_key, **kwargs), kwargs)
         verbose_logger.debug(
             "\nCreated cache key: %s (source material length: %d)",
             hashed_cache_key,

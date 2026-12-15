@@ -92,7 +92,9 @@ from litellm.proxy._experimental.mcp_server.outbound_credentials.session_token i
     open_session_token,
 )
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
+    decrypt_bearer_token,
     decrypt_value_helper,
+    encrypt_bearer_token,
     encrypt_value_helper,
 )
 from litellm.proxy.common_utils.html_forms.native_client_consent import (
