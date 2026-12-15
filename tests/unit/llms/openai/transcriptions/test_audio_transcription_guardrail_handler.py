@@ -842,6 +842,7 @@ class TestPIIMaskingScenario:
         [
             ("Dana Whitfield.", ["Dana", "Whitfield"]),
             ("It's 555-0142.", ["It's", "555-0142"]),
+            ("It's 555-0142", ["It's", "555-0142"]),
             ("The team met Dana Whitfield in last meeting.", None),
         ],
     )
@@ -876,6 +877,41 @@ class TestPIIMaskingScenario:
         assert result.text == mask(text)
         assert [segment["text"] for segment in result.segments] == [f" {mask(text)}"]
         assert "Dana" not in str(result.model_dump()) and "555" not in str(result.model_dump())
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("note_first", [True, False])
+    @pytest.mark.parametrize("note", ["[flagged]", "Contains personal data.", "Flagged [PII] and sent for review."])
+    @pytest.mark.parametrize(
+        "text, segment",
+        [
+            ("Dana Whitfield.", " Dana Whitfield."),
+            ("Dana Whitfield", " Dana Whitfield"),
+            ("Dana Whitfield.", "Dana Whitfield."),
+        ],
+    )
+    async def test_a_note_per_text_beside_the_unchanged_texts_changes_no_field(
+        self, note_first: bool, note: str, text: str, segment: str
+    ):
+        class FlagEveryText(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                notes = [note for _ in inputs["texts"]]
+                return {"texts": [*notes, *inputs["texts"]] if note_first else [*inputs["texts"], *notes]}
+
+        response = TranscriptionResponse(
+            text=text,
+            segments=[{"id": 0, "start": 0.0, "end": 2.0, "text": segment}],
+            words=[{"word": "Dana", "start": 0.0, "end": 1.0}, {"word": "Whitfield", "start": 1.0, "end": 2.0}],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FlagEveryText(guardrail_name="flag_every_text")
+        )
+
+        assert result.text == text
+        assert [entry["text"] for entry in result.segments] == [segment]
+        assert [word["word"] for word in result.words] == ["Dana", "Whitfield"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1083,18 +1119,32 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("note_first", [False, True])
-    async def test_a_bracketed_note_never_replaces_a_lone_transcript_the_guardrail_left_alone(self, note_first: bool):
+    @pytest.mark.parametrize("note", ["[flagged]", "[flagged]."])
+    @pytest.mark.parametrize("segment", [None, "Dana Whitfield."])
+    async def test_one_bracketed_note_never_replaces_a_transcript_the_guardrail_left_alone(
+        self, note_first: bool, note: str, segment: Optional[str]
+    ):
         class BracketedNote(CustomGuardrail):
             async def apply_guardrail(
                 self, inputs: dict, request_data: dict, input_type: str, **kwargs
             ) -> dict:
-                return {"texts": ["[flagged]", *inputs["texts"]] if note_first else [*inputs["texts"], "[flagged]"]}
+                return {"texts": [note, *inputs["texts"]] if note_first else [*inputs["texts"], note]}
+
+        response = (
+            TranscriptionResponse(text="Dana Whitfield.")
+            if segment is None
+            else TranscriptionResponse(
+                text="Dana Whitfield.",
+                segments=[{"id": "seg_0", "start": 0.0, "end": 2.0, "text": segment, "speaker": "A"}],
+            )
+        )
 
         result = await OpenAIAudioTranscriptionHandler().process_output_response(
-            TranscriptionResponse(text="Dana Whitfield."), BracketedNote(guardrail_name="bracketed_note")
+            response, BracketedNote(guardrail_name="bracketed_note")
         )
 
         assert result.text == "Dana Whitfield."
+        assert [entry["text"] for entry in getattr(result, "segments", None) or []] == ([] if segment is None else [segment])
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

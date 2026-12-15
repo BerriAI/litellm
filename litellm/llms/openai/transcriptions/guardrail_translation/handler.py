@@ -697,9 +697,12 @@ def _source_index(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) 
     return best if _places_every_word(_tokens(sent_texts[best]), returned) else 0
 
 
+def _shared(first: Mapping[str, int], second: Mapping[str, int]) -> int:
+    return sum(min(count, second.get(token, 0)) for token, count in first.items())
+
+
 def _resembles(first: Mapping[str, int], second: Mapping[str, int], masks: int = 0) -> bool:
-    shared: Final = sum(min(count, second.get(token, 0)) for token, count in first.items())
-    return 0 < 2 * (shared + masks) >= min(sum(first.values()), sum(second.values()))
+    return 0 < 2 * (_shared(first, second) + masks) >= min(sum(first.values()), sum(second.values()))
 
 
 def _copies(text: Mapping[str, int], copy: Mapping[str, int]) -> bool:
@@ -711,10 +714,26 @@ def _fits(
 ) -> bool:
     if not all(map(_copies, sent, window)):
         return False
-    if len(sent) > 1 and extra == sent:
-        return True
     uncopied: Final = sum((Counter(text) - Counter(copy) for text, copy in zip(sent, window)), Counter[str]())
     return not any(_resembles(piece, uncopied) for piece in extra)
+
+
+def _closely_copies(text: Mapping[str, int], copy: Mapping[str, int]) -> bool:
+    return 2 * (_shared(text, copy) + copy.get(_MASK_TOKEN, 0)) >= max(sum(text.values()), sum(copy.values()))
+
+
+def _keeps_edges(text: str, copy: str) -> bool:
+    closing: Final = text.rstrip()[-1:]
+    return text[:1].isspace() == copy[:1].isspace() and (closing.isalnum() or copy.rstrip().endswith(closing))
+
+
+def _echoes(sent_texts: tuple[str, ...], window: tuple[str, ...], extra: tuple[str, ...]) -> bool:
+    return (
+        len(sent_texts) > 1
+        and extra == sent_texts
+        and all(map(_keeps_edges, sent_texts, window))
+        and all(map(_closely_copies, map(_masked_counts, sent_texts), map(_masked_counts, window)))
+    )
 
 
 def _masked_counts(text: str) -> Mapping[str, int]:
@@ -752,6 +771,9 @@ def _windowed_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]
         start
         for start in starts
         if _fits(sent, returned[start : start + size], returned[:start] + returned[start + size :])
+        or _echoes(
+            sent_texts, returned_texts[start : start + size], returned_texts[:start] + returned_texts[start + size :]
+        )
     )
     best: Final = min(
         fitting,
