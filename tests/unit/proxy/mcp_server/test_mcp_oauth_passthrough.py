@@ -1021,9 +1021,10 @@ async def test_dashboard_uses_first_usable_issuer(config_only_mcp_manager_factor
     assert requests == expected
 
 
+@pytest.mark.parametrize("tenant_oidc", [False, True])
 @pytest.mark.asyncio
-async def test_dashboard_skips_the_default_issuer_when_tenant_discovery_fails(
-    config_only_mcp_manager_factory, delegate_upstream
+async def test_dashboard_skips_default_issuer_and_tries_tenant_oidc_before_next_issuer(
+    config_only_mcp_manager_factory, delegate_upstream, tenant_oidc
 ):
     origin: Final = "https://tools.example.com"
     server: Final = MCPServer(
@@ -1039,9 +1040,13 @@ async def test_dashboard_skips_the_default_issuer_when_tenant_discovery_fails(
         200, json={"resource": server.url, "authorization_servers": [origin + "/first", origin + "/second"]}
     )
     discovery: Final = origin + "/.well-known/oauth-authorization-server"
-    for path in ("", "/second"):
+    candidates: Final = {discovery: "", discovery + "/second": "/second"}
+    if tenant_oidc:
+        candidates[discovery + "/first"] = ""
+        candidates[origin + "/first/.well-known/openid-configuration"] = "/first"
+    for url, path in candidates.items():
         issuer = origin + path
-        delegate_upstream.get(discovery + path).respond(
+        delegate_upstream.get(url).respond(
             200,
             json={
                 "issuer": issuer,
@@ -1055,8 +1060,9 @@ async def test_dashboard_skips_the_default_issuer_when_tenant_discovery_fails(
     metadata: Final = await config_only_mcp_manager_factory()._discover_oauth_metadata_for_server(server)
 
     assert metadata is not None
-    assert metadata.authorization_url == origin + "/second/authorize"
-    assert metadata.token_url == origin + "/second/token"
+    expected: Final = origin + ("/first" if tenant_oidc else "/second")
+    assert metadata.authorization_url == expected + "/authorize"
+    assert metadata.token_url == expected + "/token"
 
 
 @pytest.mark.asyncio

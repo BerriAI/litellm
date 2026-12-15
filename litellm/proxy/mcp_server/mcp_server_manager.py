@@ -2426,10 +2426,10 @@ class MCPServerManager:
         origin: Final = anchor or server.url or ""
         trusted_url: Final = server.authorization_url
         for issuer in issuers:
-            oauth = await self._fetch_single_authorization_server_metadata(issuer, origin, require_issuer=anchor)
+            oauth = await self._fetch_single_authorization_server_metadata(
+                issuer, origin, require_issuer=anchor, match_if_present=anchor is None
+            )
             if not oauth or not _endpoints_corroborate_authorization_url(oauth.authorization_url, trusted_url):
-                continue
-            if oauth.discovered_issuer is not None and oauth.discovered_issuer != issuer:
                 continue
             merged = self._merge_discovered_oauth_metadata(server, oauth)
             if oauth_endpoints_unresolved(merged):
@@ -6124,7 +6124,7 @@ class MCPServerManager:
         return metadata.model_copy(update={"scopes": resource_scopes})
 
     async def _fetch_single_authorization_server_metadata(
-        self, issuer_url: str, server_url: str, require_issuer: str | None = None
+        self, issuer_url: str, server_url: str, require_issuer: str | None = None, *, match_if_present: bool = False
     ) -> MCPOAuthMetadata | None:
         try:
             parsed: Final = urlparse(issuer_url)
@@ -6178,6 +6178,8 @@ class MCPServerManager:
                 data.get("grant_types_supported"),
                 data.get("token_endpoint_auth_methods_supported"),
             )
+            if match_if_present and claimed_issuer is not None and claimed_issuer != issuer_url:
+                continue
             if require_issuer is not None and not _issuer_matches(claimed_issuer, require_issuer):
                 verbose_logger.warning(
                     "MCP OAuth issuer-anchored discovery: metadata at %s self-attests issuer %r, which "
