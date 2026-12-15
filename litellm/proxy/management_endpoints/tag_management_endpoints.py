@@ -42,6 +42,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import (
     tag_counter,
 )
+from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.daily_activity_buckets import api_key_from_bucket
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.table_repositories import (
@@ -440,7 +441,7 @@ async def _deployment_model_ids(models: Sequence[str], llm_router: "Router") -> 
 async def _require_models_in_database(prisma_client: "PrismaClient", model_ids: Sequence[str]) -> None:
     if not model_ids:
         return
-    stored: Final = await ModelRepository(prisma_client).writer_table.find_many(where={"model_id": {"in": model_ids}})
+    stored: Final = await find_many_in(ModelRepository(prisma_client).writer_table, "model_id", model_ids)
     stored_ids: Final = frozenset(model.model_id for model in stored)
     missing: Final = next((model_id for model_id in model_ids if model_id not in stored_ids), None)
     if missing is not None:
