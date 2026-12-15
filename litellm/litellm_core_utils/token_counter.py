@@ -1379,7 +1379,9 @@ def _count_tool_definitions(
     if not tools:
         return 0
     if tool_section is not None:
-        return _count_chat_template_tools(count_function, tools, includes_system_message, tool_section)
+        template_count: Final = _count_chat_template_tools(count_function, tools, includes_system_message, tool_section)
+        if template_count is not None:
+            return template_count
     system_message_discount: Final = 4 if includes_system_message else 0
     return count_function(_format_function_definitions(tools)) + 9 - system_message_discount
 
@@ -1435,8 +1437,12 @@ def _count_chat_template_tools(
     tools: Sequence[object],
     includes_system_message: bool,
     tool_section: ChatTemplateToolSection,
-) -> int:
-    schemas: Final = chat_template_tool_schemas(tools, tool_section)
+) -> int | None:
+    try:
+        schemas: Final = chat_template_tool_schemas(tools, tool_section)
+    except (TypeError, ValueError):
+        # A Python-only schema value can still be counted by the generic tool estimator.
+        return None
     if schemas is None:
         return 0
     system_turn_tokens: Final = 0 if includes_system_message else tool_section.implicit_system_turn_tokens
