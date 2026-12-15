@@ -3314,3 +3314,58 @@ def test_completion_sends_extra_body_tools_and_max_tokens_to_databricks_unchange
     request_body: Final = json.loads(upstream.calls[0].request.read())
     assert request_body["tools"] == tools
     assert request_body["max_tokens"] == 60
+
+
+_DATABRICKS_LOGPROBS: Final = {
+    "content": [
+        {"token": "Hi", "logprob": -0.1, "bytes": [72, 105], "top_logprobs": [{"token": "Hi", "logprob": -0.1}]}
+    ]
+}
+
+
+def test_completion_sends_logprobs_and_returns_them(respx_mock: respx.MockRouter) -> None:
+    upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-123",
+                "object": "chat.completion",
+                "created": 1677652288,
+                "model": "databricks-meta-llama-3-3-70b-instruct",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Hi"},
+                        "finish_reason": "stop",
+                        "logprobs": _DATABRICKS_LOGPROBS,
+                    }
+                ],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model="databricks/databricks-meta-llama-3-3-70b-instruct",
+        messages=[{"role": "user", "content": "Hello"}],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="fake-databricks-api-key",
+        num_retries=0,
+        logprobs=True,
+        top_logprobs=1,
+    )
+
+    request_body: Final = json.loads(upstream.calls[0].request.read())
+    assert (request_body["logprobs"], request_body["top_logprobs"]) == (True, 1)
+    assert response.choices[0].logprobs.model_dump(exclude_none=True) == _DATABRICKS_LOGPROBS
+
+
+def test_claude_models_still_reject_logprobs() -> None:
+    with pytest.raises(litellm.UnsupportedParamsError):
+        litellm.completion(
+            model="databricks/databricks-claude-sonnet-4",
+            messages=[{"role": "user", "content": "Hello"}],
+            api_base="https://example.databricks.test/serving-endpoints",
+            api_key="fake-databricks-api-key",
+            logprobs=True,
+        )
