@@ -1852,6 +1852,20 @@ _PROVIDER_REQUEST_WITHOUT_CONTENT: Final = {
 }
 _RAW_RESPONSE: Final = '{"choices": [{"message": {"content": "secret answer"}}]}'
 _REQUEST_STR: Final = 'curl -X POST https://api.openai.com/v1 -d \'{"messages": "secret prompt"}\''
+_HIDDEN_PARAMS: Final = MappingProxyType(
+    {
+        "model_id": "deployment",
+        "response_cost": 0.25,
+        "region_name": None,
+        "original_response": _RAW_RESPONSE,
+        "scaledown_response": {"summary": "secret answer"},
+    }
+)
+_HIDDEN_PARAMS_WITHOUT_CONTENT: Final = {
+    **_HIDDEN_PARAMS,
+    "original_response": REDACTED_BY_LITELLM,
+    "scaledown_response": REDACTED_BY_LITELLM,
+}
 
 
 @pytest.mark.parametrize(
@@ -1861,48 +1875,53 @@ _REQUEST_STR: Final = 'curl -X POST https://api.openai.com/v1 -d \'{"messages": 
             "redact",
             {"no-log": True},
             _PROVIDER_REQUEST,
-            (_PROVIDER_REQUEST_WITHOUT_CONTENT, REDACTED_BY_LITELLM, REDACTED_BY_LITELLM),
+            (
+                _PROVIDER_REQUEST_WITHOUT_CONTENT,
+                REDACTED_BY_LITELLM,
+                REDACTED_BY_LITELLM,
+                _HIDDEN_PARAMS_WITHOUT_CONTENT,
+            ),
             id="redacted-no-log-request",
         ),
         pytest.param(
             "redact",
             {"no-log": True},
             json.dumps(_PROVIDER_REQUEST),
-            ({}, REDACTED_BY_LITELLM, REDACTED_BY_LITELLM),
+            ({}, REDACTED_BY_LITELLM, REDACTED_BY_LITELLM, _HIDDEN_PARAMS_WITHOUT_CONTENT),
             id="redacted-no-log-request-with-a-text-provider-request",
         ),
         pytest.param(
             "redact",
             {},
             _PROVIDER_REQUEST,
-            (_PROVIDER_REQUEST, _RAW_RESPONSE, _REQUEST_STR),
+            (_PROVIDER_REQUEST, _RAW_RESPONSE, _REQUEST_STR, _HIDDEN_PARAMS),
             id="request-without-no-log",
         ),
         pytest.param(
             "skip",
             {"no-log": True},
             _PROVIDER_REQUEST,
-            (_PROVIDER_REQUEST, _RAW_RESPONSE, _REQUEST_STR),
+            (_PROVIDER_REQUEST, _RAW_RESPONSE, _REQUEST_STR, _HIDDEN_PARAMS),
             id="skip-mode",
         ),
     ],
 )
+@pytest.mark.parametrize("metadata_field", ["metadata", "litellm_metadata"])
 def test_redaction_drops_the_raw_provider_request_and_response_of_a_no_log_request_that_redact_mode_logs(
     monkeypatch: pytest.MonkeyPatch,
     no_log_mode: str,
     client_body: Mapping[str, object],
     provider_request: object,
-    logged: tuple[object, str, str],
+    logged: tuple[object, str, str, Mapping[str, object]],
+    metadata_field: str,
 ) -> None:
     monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
-    metadata: Final[dict[str, object]] = {
-        "hidden_params": {"original_response": _RAW_RESPONSE, "model_id": "deployment"}
-    }
+    metadata: Final[dict[str, object]] = {"hidden_params": {**_HIDDEN_PARAMS}}
     details: Final[dict[str, object]] = {
         "litellm_params": {
             "no-log": False,
-            "metadata": metadata,
-            "proxy_server_request": {"body": {"model": "gpt-4o", "metadata": metadata, **client_body}},
+            metadata_field: metadata,
+            "proxy_server_request": {"body": {"model": "gpt-4o", metadata_field: metadata, **client_body}},
         },
         "additional_args": {
             "api_base": "https://api.openai.com/v1",
@@ -1927,7 +1946,7 @@ def test_redaction_drops_the_raw_provider_request_and_response_of_a_no_log_reque
         {"api_base": "https://api.openai.com/v1", "complete_input_dict": logged[0], "request_str": logged[2]},
         logged[1],
         {"raw_request_api_base": "https://api.openai.com/v1", "raw_request_body": logged[0]},
-        {"original_response": logged[1], "model_id": "deployment"},
+        logged[3],
     )
 
 

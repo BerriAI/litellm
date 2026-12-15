@@ -51,6 +51,7 @@ from litellm.types.router import BaselineRouteStamp
 from litellm.types.utils import (
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
     StandardCallbackDynamicParams,
+    StandardLoggingHiddenParams,
     StandardLoggingRecoveredProviderError,
 )
 from litellm.types.vector_stores import RETRIEVAL_QUERY_PARAMS
@@ -926,6 +927,7 @@ _REDACTED_REQUEST_FIELDS: Final = (
 )
 _NESTED_REQUEST_FIELDS: Final = ("extra_body", "additional_args", "complete_input_dict")
 _PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG: Final = ("model", "tools", "toolConfig", "tool_choice")
+_HIDDEN_PARAMS_KEPT_FOR_NO_LOG: Final = frozenset(StandardLoggingHiddenParams.__annotations__)
 
 
 def _redacted_recovered_provider_errors(entries: object, redacted_str: str) -> Sequence[object] | None:
@@ -1095,19 +1097,20 @@ def _redact_hidden_provider_specific_fields(params: Mapping[str, object]) -> Non
             }
 
 
-def _hidden_params_with_redacted_original_response(metadata: object) -> Mapping[str, object] | None:
+def _hidden_params_without_content(metadata: object) -> Mapping[str, object] | None:
     hidden_params: Final = _as_mapping((_as_mapping(metadata) or {}).get("hidden_params"))
-    if hidden_params is None or hidden_params.get("original_response") is None:
+    if hidden_params is None:
         return None
-    return {**hidden_params, "original_response": REDACTED_BY_LITELLM}
+    return {
+        field: value if field in _HIDDEN_PARAMS_KEPT_FOR_NO_LOG or value is None else REDACTED_BY_LITELLM
+        for field, value in hidden_params.items()
+    }
 
 
-def _redact_hidden_original_response(params: Mapping[str, object]) -> None:
-    """Redact the raw provider response copied into metadata hidden_params, keeping each metadata dict."""
+def _redact_hidden_params_content(params: Mapping[str, object]) -> None:
+    """Redact the metadata hidden_params values the standard logging payload leaves out, keeping each dict."""
     for metadata in (params.get("metadata"), params.get("litellm_metadata")):
-        if (redacted := _hidden_params_with_redacted_original_response(metadata)) is not None and isinstance(
-            metadata, dict
-        ):
+        if (redacted := _hidden_params_without_content(metadata)) is not None and isinstance(metadata, dict):
             metadata["hidden_params"] = redacted
 
 
@@ -1150,7 +1153,7 @@ def perform_redaction(
         if redact_streaming_responses:
             _redact_hidden_provider_specific_fields(params)
             if is_redacted_no_log_call(params):
-                _redact_hidden_original_response(params)
+                _redact_hidden_params_content(params)
         model_call_details["litellm_params"] = redacted_litellm_params(
             params, redact_request_body=redact_streaming_responses
         )

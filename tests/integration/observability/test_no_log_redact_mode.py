@@ -1,3 +1,4 @@
+import base64
 import json
 import re
 import uuid
@@ -83,8 +84,15 @@ _KEEPS_MESSAGES: Final[JsonValue] = {
 }
 
 
+def _sent_text(request: Request) -> str:
+    if not request.target.endswith("/ocr"):
+        return request.body.decode()
+    document: Final = str(json.loads(request.body)["document"]["document_url"])
+    return base64.b64decode(document.split(",", 1)[1]).decode()
+
+
 def _upstream(request: Request) -> Reply:
-    found: Final = _MARKER.search(request.body.decode())
+    found: Final = _MARKER.search(_sent_text(request))
     marker: Final = found.group(0) if found else "nothing"
     if marker.startswith(_REJECTED_PREFIX):
         return Reply(
@@ -116,6 +124,18 @@ def _upstream(request: Request) -> Reply:
                         "output_tokens": _COMPLETION_TOKENS,
                         "total_tokens": _PROMPT_TOKENS + _COMPLETION_TOKENS,
                     },
+                }
+            ).encode()
+        )
+    if request.target.endswith("/summarization/abstractive"):
+        return Reply(body=json.dumps({"summary": f"answer to {marker}", "input_tokens": _PROMPT_TOKENS}).encode())
+    if request.target.endswith("/ocr"):
+        return Reply(
+            body=json.dumps(
+                {
+                    "pages": [{"index": 0, "markdown": f"answer to {marker}", "images": [], "dimensions": None}],
+                    "model": "mistral-ocr-latest",
+                    "usage_info": {"pages_processed": 1, "doc_size_bytes": 10},
                 }
             ).encode()
         )
@@ -183,6 +203,13 @@ def _body(endpoint: str, model: str, marker: str) -> Mapping[str, JsonValue]:
             return {"model": model, "max_tokens": 50, "messages": [{"role": "user", "content": marker}]}
         case "/v1/completions":
             return {"model": model, "prompt": marker}
+        case "/v1/ocr":
+            document: Final = "data:application/pdf;base64," + base64.b64encode(marker.encode()).decode()
+            return {
+                "model": model,
+                "document": {"type": "document_url", "document_url": document},
+                "req_format": "native",
+            }
         case _:
             return {"model": model, "messages": [{"role": "user", "content": marker}], "cache": {"no-cache": True}}
 
@@ -203,6 +230,8 @@ class _Rig:
     bucket: Wire
     model: str
     text_model: str
+    scaledown_model: str
+    ocr_model: str
     batches: list[Request]  # mutable-ok: drain() consumes the sink queue, later polls must keep earlier batches
     exported: list[Request]  # mutable-ok: drain() consumes the collector queue, later polls must keep earlier spans
     uploads: list[Request]  # mutable-ok: drain() consumes the bucket queue, later polls must keep earlier objects
@@ -213,6 +242,7 @@ class _Rig:
         *,
         no_log: bool,
         endpoint: str = "/v1/chat/completions",
+        model: str | None = None,
         rejected: bool = False,
         stream: bool = False,
         headers: Mapping[str, str] = MappingProxyType({}),
@@ -220,13 +250,13 @@ class _Rig:
     ) -> _Call:
         alias: Final = f"integration-no-log-mode-{uuid.uuid4().hex}"
         marker: Final = (_REJECTED_PREFIX if rejected else "") + f"prompt-marker-{uuid.uuid4().hex}"
-        model: Final = self.text_model if endpoint == "/v1/completions" else self.model
-        key: Final = self.scenario.key(key_alias=alias, models=[model], **key_fields)
+        chosen: Final = model or (self.text_model if endpoint == "/v1/completions" else self.model)
+        key: Final = self.scenario.key(key_alias=alias, models=[chosen], **key_fields)
         response: Final = self.proxy.request(
             "POST",
             endpoint,
             {
-                **_body(endpoint, model, marker),
+                **_body(endpoint, chosen, marker),
                 **({"no-log": True} if no_log else {}),
                 **({"stream": True} if stream else {}),
             },
@@ -342,6 +372,18 @@ def _rig(
                 input_cost_per_token=_INPUT_COST,
                 output_cost_per_token=_OUTPUT_COST,
             )
+            scaledown_model: Final = scenario.model(
+                model="scaledown/summarize",
+                api_base=provider.url,
+                input_cost_per_token=_INPUT_COST,
+                output_cost_per_token=_OUTPUT_COST,
+            )
+            ocr_model: Final = scenario.model(
+                model="mistral/mistral-ocr-latest",
+                api_base=provider.url + "/v1",
+                input_cost_per_token=_INPUT_COST,
+                output_cost_per_token=_OUTPUT_COST,
+            )
             yield _Rig(
                 proxy=proxy,
                 scenario=scenario,
@@ -350,6 +392,8 @@ def _rig(
                 bucket=bucket,
                 model=model,
                 text_model=text_model,
+                scaledown_model=scaledown_model,
+                ocr_model=ocr_model,
                 batches=[],
                 exported=[],
                 uploads=[],
@@ -470,6 +514,25 @@ def test_redact_mode_keeps_the_answer_of_a_no_log_text_completion_out_of_a_custo
     assert f"answer to {plain.marker}" in plain_record, "an ordinary text completion must reach it with its answer"
     assert no_log.marker not in no_log_record, no_log_record
     rig.assert_redacted_everywhere(no_log)
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("endpoint", ["/v1/chat/completions", "/v1/ocr"], ids=["scaledown", "native-ocr"])
+def test_redact_mode_keeps_a_raw_provider_payload_of_a_no_log_request_out_of_a_custom_callback_and_spend_logs(
+    redact_rig: _Rig, endpoint: str
+) -> None:
+    rig: Final = redact_rig
+    model: Final = rig.ocr_model if endpoint == "/v1/ocr" else rig.scaledown_model
+    plain: Final = rig.call(no_log=False, endpoint=endpoint, model=model)
+    no_log: Final = rig.call(no_log=True, endpoint=endpoint, model=model)
+
+    plain_record: Final = eventually(lambda: rig.raw_records(plain), lambda found: len(found) == 1, seconds=60)[0]
+    no_log_record: Final = eventually(lambda: rig.raw_records(no_log), lambda found: len(found) == 1, seconds=60)[0]
+    assert f"answer to {plain.marker}" in json.dumps(json.loads(plain_record)["hidden_params"]), (
+        "an ordinary request must reach it with the provider payload kept in hidden_params"
+    )
+    assert no_log.marker not in no_log_record, no_log_record
+    assert no_log.marker not in str(rig.spend_row(no_log)["stored"])
 
 
 @pytest.mark.timeout(300)
