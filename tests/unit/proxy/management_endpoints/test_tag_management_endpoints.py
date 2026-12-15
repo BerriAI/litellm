@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -88,8 +89,29 @@ class _BudgetRows:
         return SimpleNamespace(budget_id=f"budget-{len(self.rows)}")
 
 
+class _TxModelRows(_ModelRows):
+    """Reads see what other transactions committed, as Postgres READ COMMITTED does. Writes stay local until commit."""
+
+    def __init__(self, committed: _ModelRows) -> None:
+        super().__init__({}, committed.unwritable)
+        self._committed: Final = committed
+
+    def _row(self, model_id: str) -> SimpleNamespace:
+        params: Final = {**self._committed.params_by_model_id, **self.params_by_model_id}[model_id]
+        return SimpleNamespace(model_id=model_id, model_name=model_id, litellm_params=params)
+
+    async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
+        row: Final = self._row(where["model_id"]) if where["model_id"] in self._committed.params_by_model_id else None
+        await asyncio.sleep(0)
+        return row
+
+
 class _RollbackDb:
-    """Tag and model tables whose ``tx`` keeps its writes only when the block exits cleanly."""
+    """Tag and model tables whose ``tx`` keeps its writes only when the block exits cleanly.
+
+    ``query_raw`` inside a transaction takes the row locks of the model ids it is given and holds them until
+    the transaction ends, so a second transaction asking for the same rows waits for the first to finish.
+    """
 
     def __init__(
         self, params_by_model_id: Mapping[str, Mapping[str, object]], unwritable: frozenset[str] = frozenset()
@@ -97,16 +119,30 @@ class _RollbackDb:
         self.litellm_proxymodeltable = _ModelRows(params_by_model_id, unwritable)
         self.litellm_tagtable = _TagRows({})
         self.litellm_budgettable = _BudgetRows()
+        self._row_locks: Final = {model_id: asyncio.Lock() for model_id in params_by_model_id}
+        self._held_locks: Final[list[asyncio.Lock]] = []
+
+    async def query_raw(self, _query: str, model_ids: Sequence[str]) -> list[SimpleNamespace]:
+        for model_id in sorted(model_ids):
+            await self._row_locks[model_id].acquire()
+            self._held_locks.append(self._row_locks[model_id])
+        return []
 
     @asynccontextmanager
     async def tx(self, **_: object) -> AsyncIterator["_RollbackDb"]:
-        transaction: Final = _RollbackDb(
-            self.litellm_proxymodeltable.params_by_model_id, self.litellm_proxymodeltable.unwritable
-        )
+        transaction: Final = _RollbackDb({})
+        transaction.litellm_proxymodeltable = _TxModelRows(self.litellm_proxymodeltable)
         transaction.litellm_tagtable = _TagRows(self.litellm_tagtable.rows_by_name)
-        yield transaction
-        self.litellm_proxymodeltable = transaction.litellm_proxymodeltable
-        self.litellm_tagtable = transaction.litellm_tagtable
+        transaction._row_locks.update(self._row_locks)
+        try:
+            yield transaction
+            self.litellm_proxymodeltable.params_by_model_id.update(
+                transaction.litellm_proxymodeltable.params_by_model_id
+            )
+            self.litellm_tagtable.rows_by_name.update(transaction.litellm_tagtable.rows_by_name)
+        finally:
+            for lock in transaction._held_locks:
+                lock.release()
 
 
 class FakeVerificationTokenTable:
@@ -707,6 +743,7 @@ async def test_update_tag_clears_or_sets_only_provided_budget_fields(
 @pytest.mark.asyncio
 async def test_update_tag_explicit_null_clears_budget_duration():
     from datetime import datetime
+
     from prisma.models import LiteLLM_BudgetTable
 
     from litellm.proxy.management_endpoints.tag_management_endpoints import update_tag
@@ -984,6 +1021,23 @@ async def test_new_tag_whose_model_write_fails_keeps_neither_the_tag_nor_the_mod
 
     assert db.litellm_tagtable.rows_by_name == {}
     assert db.litellm_proxymodeltable.params_by_model_id == untagged
+
+
+@pytest.mark.asyncio
+async def test_two_tags_created_on_one_model_at_the_same_time_both_land_on_the_model():
+    from litellm.proxy.management_endpoints.tag_management_endpoints import new_tag
+
+    db: Final = _RollbackDb({"db-model": {"model": "gpt-4"}})
+    admin: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    with _new_tag_doubles(db):
+        await asyncio.gather(
+            new_tag(tag=TagNewRequest(name="tag-a", models=["db-model"]), user_api_key_dict=admin),
+            new_tag(tag=TagNewRequest(name="tag-b", models=["db-model"]), user_api_key_dict=admin),
+        )
+
+    assert sorted(db.litellm_tagtable.rows_by_name) == ["tag-a", "tag-b"]
+    assert db.litellm_proxymodeltable.params_by_model_id == {"db-model": {"model": "gpt-4", "tags": ["tag-a", "tag-b"]}}
 
 
 @pytest.mark.asyncio

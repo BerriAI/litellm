@@ -115,12 +115,20 @@ class _TaggableModelTable(Protocol):
     async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> object: ...
 
 
+_LOCK_MODEL_ROWS: Final = (
+    'SELECT model_id FROM "LiteLLM_ProxyModelTable" WHERE model_id = ANY($1::text[]) '
+    'ORDER BY model_id COLLATE "C" FOR UPDATE'
+)
+
+
 class _NewTagTx(Protocol):
     @property
     def litellm_tagtable(self) -> _TagTableClient: ...
 
     @property
     def litellm_proxymodeltable(self) -> _TaggableModelTable: ...
+
+    async def query_raw(self, query: str, *args: object) -> object: ...
 
 
 @runtime_checkable
@@ -360,6 +368,8 @@ async def new_tag(
                     "created_by": user_api_key_dict.user_id,
                 }
             )
+            if model_ids:
+                await transaction.query_raw(_LOCK_MODEL_ROWS, model_ids)
             for model_id in model_ids:
                 await _add_tag_to_model(transaction=transaction, model_id=model_id, tag=tag.name)
 
