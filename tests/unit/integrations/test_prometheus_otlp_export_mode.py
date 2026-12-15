@@ -15,7 +15,7 @@ from prometheus_client.metrics_core import Metric
 
 import litellm
 from litellm.integrations.prometheus import PrometheusLogger
-from litellm.integrations.prometheus_helpers.metrics_export_mode import store_export_mode_setting
+from litellm.integrations.prometheus_helpers.metrics_export_mode import store_prometheus_startup_settings
 from litellm.proxy import proxy_server
 from litellm.proxy.prometheus_cleanup import prometheus_scrape_configured
 from litellm.proxy.proxy_cli import ProxyInitializationHelpers
@@ -271,14 +271,14 @@ def test_an_operator_set_multiprocess_directory_is_dropped_only_when_metrics_are
 def test_export_mode_is_stored_before_callbacks_whatever_the_yaml_key_order(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "prometheus_metrics_export_mode", "prometheus")
 
-    store_export_mode_setting({"callbacks": ["prometheus"], "prometheus_metrics_export_mode": "otlp"})
+    store_prometheus_startup_settings({"callbacks": ["prometheus"], "prometheus_metrics_export_mode": "otlp"})
     assert litellm.prometheus_metrics_export_mode == "otlp"
 
-    store_export_mode_setting({"callbacks": ["prometheus"]})
+    store_prometheus_startup_settings({"callbacks": ["prometheus"]})
     assert litellm.prometheus_metrics_export_mode == "otlp"
 
     with pytest.raises(ValueError, match="prometheus_metrics_export_mode"):
-        store_export_mode_setting({"prometheus_metrics_export_mode": "push"})
+        store_prometheus_startup_settings({"prometheus_metrics_export_mode": "push"})
 
 
 @pytest.mark.parametrize("mode", ["otlp", "both"])

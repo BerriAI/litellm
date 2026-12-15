@@ -146,6 +146,13 @@ def _continued(
     return {labels: totals for labels, totals in before.items() if created.get(labels) == created_before.get(labels)}
 
 
+def _values_outlive_removal() -> bool:
+    """Whether a removed series keeps its value, as it does in the sample file of multiprocess mode."""
+    from prometheus_client import values
+
+    return values.ValueClass is not values.MutexValue
+
+
 def _without_empty(metrics: Mapping[str, Mapping[_LabelValues, _Point]]) -> Mapping[str, Mapping[_LabelValues, _Point]]:
     return {name: series for name, series in metrics.items() if series}
 
@@ -184,6 +191,19 @@ class RegistryMetricsReader:
         families: Final = chain.from_iterable(collector.collect() for collector in collectors.values())
         return tuple(family for family in families if family.type in _PUSHED_KINDS and family.name not in skipped)
 
+    def _restartable(self) -> Collection[str]:
+        """The metrics whose series start again from zero under a new creation time when removed and recreated.
+        A collector of another kind may report any creation time, and in multiprocess mode a recreated series
+        keeps its value, so neither is read as starting again."""
+        from prometheus_client.metrics import MetricWrapperBase
+
+        if _values_outlive_removal():
+            return ()
+        names_to_collectors: Final[Mapping[str, Collector]] = self.registry._names_to_collectors  # pyright: ignore[reportPrivateUsage]  # Registry lookup has no public API
+        return {
+            name for name, collector in tuple(names_to_collectors.items()) if isinstance(collector, MetricWrapperBase)
+        }
+
     def read(self) -> RegistryMetrics:
         families: Final = self._families()
         counter_totals: Final = {
@@ -196,18 +216,21 @@ class RegistryMetricsReader:
             for family in families
             if family.type == "histogram"
         }
-        created: Final = {
-            family.name: _cumulative_values(family, _labelnames(family), "_created") for family in families
+        restartable: Final = self._restartable()
+        created: Final[Mapping[str, Mapping[_LabelValues, float]]] = {
+            family.name: _cumulative_values(family, _labelnames(family), "_created")
+            for family in families
+            if family.name in restartable
         }
         counters: Final = {
             name: _increases(
-                totals, _continued(self._counters.get(name, {}), created[name], self._created.get(name, {}))
+                totals, _continued(self._counters.get(name, {}), created.get(name, {}), self._created.get(name, {}))
             )
             for name, totals in counter_totals.items()
         }
         histograms: Final = {
             name: _histogram_changes(
-                totals, _continued(self._histograms.get(name, {}), created[name], self._created.get(name, {}))
+                totals, _continued(self._histograms.get(name, {}), created.get(name, {}), self._created.get(name, {}))
             )
             for name, totals in histogram_totals.items()
         }

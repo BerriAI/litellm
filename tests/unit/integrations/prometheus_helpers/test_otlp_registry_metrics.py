@@ -1,11 +1,14 @@
 """Metrics the proxy creates outside the Prometheus callback are read from the registry and pushed as deltas."""
 
+from collections.abc import Iterable, Sequence
 from itertools import count
-from typing import Final
+from typing import ClassVar, Final
 
 import pytest
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
-from prometheus_client.metrics_core import Metric
+from prometheus_client.metrics_core import CounterMetricFamily, Metric
+from prometheus_client.registry import Collector
+from prometheus_client.values import MutexValue
 
 from litellm.integrations.prometheus_helpers.otlp_push_metrics import HistogramPoint, PushedMetric
 from litellm.integrations.prometheus_helpers.otlp_registry_metrics import RegistryMetricsReader
@@ -175,3 +178,79 @@ def test_a_histogram_series_recreated_and_back_at_its_old_counts_is_read_from_ze
     assert reader.read().histograms == {
         "litellm_redis_latency": {("redis",): HistogramPoint((1, 1, 0), 0.55, 2, None, None)}
     }
+
+
+class _KeptValue(MutexValue):
+    """A value that survives its series being removed, as a multiprocess sample file keeps it."""
+
+    kept: ClassVar[dict[tuple[str, tuple[str, ...]], float]] = {}
+
+    def __init__(
+        self,
+        typ: str,
+        metric_name: str,
+        name: str,
+        labelnames: Sequence[str],
+        labelvalues: Sequence[str],
+        help_text: str,
+        **kwargs: object,
+    ) -> None:
+        super().__init__(typ, metric_name, name, labelnames, labelvalues, help_text, **kwargs)
+        self._series: Final = (name, tuple(labelvalues))
+        self._value = self.kept.get(self._series, 0.0)
+
+    def inc(self, amount: float) -> None:
+        super().inc(amount)
+        self.kept[self._series] = self.get()
+
+
+@pytest.mark.usefixtures("creation_clock")
+def test_a_recreated_series_whose_value_survived_its_removal_is_read_as_its_increase(
+    monkeypatch: pytest.MonkeyPatch, registry: CollectorRegistry
+) -> None:
+    monkeypatch.setattr("prometheus_client.values.ValueClass", _KeptValue)
+    monkeypatch.setattr(_KeptValue, "kept", {})
+    failures: Final = Counter("litellm_redis_failed_requests", "Failures", ("redis",), registry=registry)
+    latency: Final = Histogram("litellm_redis_latency", "Latency", ("redis",), buckets=(0.1, 1.0), registry=registry)
+    reader: Final = _reader(registry)
+    failures.labels("redis").inc(5)
+    latency.labels("redis").observe(0.05)
+    reader.read()
+
+    failures.remove("redis")
+    latency.remove("redis")
+    failures.labels("redis").inc(4)
+    latency.labels("redis").observe(0.5)
+    read: Final = reader.read()
+
+    assert read.counters == {"litellm_redis_failed_requests": {("redis",): 4.0}}
+    assert read.histograms == {"litellm_redis_latency": {("redis",): HistogramPoint((0, 1, 0), 0.5, 1, None, None)}}
+
+
+class _RestampedCollector(Collector):
+    """A collector that reports a new creation time on every collection while its total only grows."""
+
+    def __init__(self) -> None:
+        self.total = 0.0
+        self._stamps: Final = count(1_800_000_000)
+
+    def describe(self) -> Iterable[Metric]:
+        return [CounterMetricFamily("litellm_restamped_rows", "Rows")]
+
+    def collect(self) -> Iterable[Metric]:
+        return [
+            CounterMetricFamily("litellm_restamped_rows", "Rows", value=self.total, created=float(next(self._stamps)))
+        ]
+
+
+def test_a_collector_that_restamps_its_creation_time_is_still_read_as_its_increase(registry: CollectorRegistry) -> None:
+    rows: Final = _RestampedCollector()
+    registry.register(rows)
+    reader: Final = _reader(registry)
+    rows.total = 10.0
+    assert reader.read().counters == {"litellm_restamped_rows": {(): 10.0}}
+
+    rows.total = 11.0
+
+    assert reader.read().counters == {"litellm_restamped_rows": {(): 1.0}}
+    assert reader.read().counters == {}
