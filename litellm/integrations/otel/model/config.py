@@ -368,8 +368,8 @@ class OpenTelemetryV2Config(BaseSettings):
         description=(
             "Keys of the request's ``spend_logs_metadata``, written ``spend_logs_metadata.<key>``, "
             "stamped on the request's server span as ``litellm.metadata.spend_logs_metadata.<key>`` "
-            "on every route that runs the guardrails, with each value a guardrail wrote before the "
-            "response was sent. A dotted key reads a nested value, and an escaped dot (``a\\.b``) reads a key "
+            "on every HTTP route that runs the guardrails, with each value a guardrail wrote before the "
+            "response was sent. WebSocket routes are not stamped. A dotted key reads a nested value, and an escaped dot (``a\\.b``) reads a key "
             "that holds the dot. Numbers and booleans are stamped as text. A request refused at auth "
             "gets none of them. An entry in another form is logged and ignored. Empty by default. "
             "Configure via the "

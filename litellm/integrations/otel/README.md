@@ -415,10 +415,11 @@ lives in [`plumbing/`](./plumbing):
   on the server span alone, as `litellm.metadata.spend_logs_metadata.<key>`, stamped
   once the request's guardrails ran: after the post-call guardrails of a non-streaming
   response, when a stream starts and again after its last chunk, after the model call on
-  moderations, speech, transcription, rerank and the realtime routes, after the pre-call
+  moderations, speech, transcription, rerank and the realtime HTTP routes, after the pre-call
   guardrails of a pass-through route, after an MCP tool call, and when a request that passed auth fails.
-  Every route that runs the guardrails is covered, embeddings, images, files, batches and
-  A2A included. A post-call guardrail that does not check the stream itself runs after a
+  Every HTTP route that runs the guardrails is covered, embeddings, images, files, batches and
+  A2A included. WebSocket routes (`/v1/realtime` and the Responses API in WebSocket mode)
+  are not stamped. A post-call guardrail that does not check the stream itself runs after a
   streamed chat completion is sent, and a legacy SSE MCP tool call is answered before the
   tool runs, so neither reaches the span. Values are sent whole, and
   `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` caps them. A span attribute can't be removed, so a
