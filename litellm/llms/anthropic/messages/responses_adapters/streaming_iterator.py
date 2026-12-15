@@ -590,10 +590,10 @@ class AnthropicResponsesStreamWrapper:
         ):
             response_obj: Final = getattr(event, "response", None) or _dict_value(event, "response")
             output: Final[Iterable[object]] = (
-                (getattr(response_obj, "output", None) or ()) if response_obj is not None else ()
+                (self._field(response_obj, "output") or ()) if response_obj is not None else ()  # type: ignore[assignment]
             )
             refusal_text: Final = responses_output_refusal_text(output) or (self._refusal_text or None)
-            status: Final = getattr(response_obj, "status", None) if response_obj is not None else None
+            status: Final = self._field(response_obj, "status") if response_obj is not None else None
             tool_call_types: Final = (
                 frozenset({"function_call", "tool_search_call"})
                 if self._tool_search_name is not None
@@ -602,7 +602,7 @@ class AnthropicResponsesStreamWrapper:
             has_tool_call: Final = any(self._field(item, "type") in tool_call_types for item in output)
             stop_reason: Final = (
                 "max_tokens"
-                if status == "incomplete"
+                if event_type == "response.incomplete" or status == "incomplete"
                 else "refusal"
                 if refusal_text is not None
                 else "tool_use"
@@ -611,7 +611,7 @@ class AnthropicResponsesStreamWrapper:
             )
             anthropic_usage: Final[AnthropicUsage] = (
                 LiteLLMAnthropicToResponsesAPIAdapter.translate_responses_api_usage_to_anthropic_usage(
-                    getattr(response_obj, "usage", None)
+                    self._field(response_obj, "usage")  # type: ignore[arg-type]
                 )
                 if response_obj is not None
                 else AnthropicUsage(input_tokens=0, output_tokens=0)

@@ -1868,3 +1868,60 @@ class TestClientToolSearchStream:
 
         assert not [c for c in chunks if c["type"] == "content_block_start"]
         assert [_delta(c, "stop_reason") for c in chunks if c["type"] == "message_delta"] == ["end_turn"]
+
+
+def test_response_incomplete_with_dict_payload_preserves_max_tokens_and_usage():
+    events: list[object] = [
+        {
+            "type": "response.incomplete",
+            "response": {
+                "status": "incomplete",
+                "incomplete_details": {"reason": "context_limit"},
+                "usage": {"input_tokens": 1200, "output_tokens": 360, "total_tokens": 1560},
+                "output": [],
+            },
+        }
+    ]
+
+    async def _gen() -> AsyncIterator[object]:
+        for ev in events:
+            yield ev
+
+    async def _run() -> list[Mapping[str, object]]:
+        wrapper = AnthropicResponsesStreamWrapper(responses_stream=_gen(), model="m")
+        return [chunk async for chunk in wrapper]
+
+    chunks = asyncio.run(_run())
+    deltas = [c for c in chunks if c["type"] == "message_delta"]
+    assert len(deltas) == 1
+    assert deltas[0]["delta"]["stop_reason"] == "max_tokens"  # type: ignore[index]
+    assert deltas[0]["usage"]["input_tokens"] == 1200  # type: ignore[index]
+    assert deltas[0]["usage"]["output_tokens"] == 360  # type: ignore[index]
+
+
+def test_response_completed_with_dict_tool_output_reports_tool_use_and_usage():
+    events: list[object] = [
+        {
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "usage": {"input_tokens": 50, "output_tokens": 12, "total_tokens": 62},
+                "output": [{"type": "function_call", "id": "fc_1"}],
+            },
+        }
+    ]
+
+    async def _gen() -> AsyncIterator[object]:
+        for ev in events:
+            yield ev
+
+    async def _run() -> list[Mapping[str, object]]:
+        wrapper = AnthropicResponsesStreamWrapper(responses_stream=_gen(), model="m")
+        return [chunk async for chunk in wrapper]
+
+    chunks = asyncio.run(_run())
+    deltas = [c for c in chunks if c["type"] == "message_delta"]
+    assert len(deltas) == 1
+    assert deltas[0]["delta"]["stop_reason"] == "tool_use"  # type: ignore[index]
+    assert deltas[0]["usage"]["input_tokens"] == 50  # type: ignore[index]
+    assert deltas[0]["usage"]["output_tokens"] == 12  # type: ignore[index]
