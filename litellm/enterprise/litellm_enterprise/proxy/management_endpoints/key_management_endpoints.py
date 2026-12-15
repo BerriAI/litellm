@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Final, Optional
 
 from litellm.proxy._types import GenerateKeyRequest, LiteLLM_TeamTable
 
@@ -13,7 +13,7 @@ def add_team_member_key_duration(
     if data.user_id is None:  # only apply for team member keys, not service accounts
         return data
 
-    team_duration = (team_table.metadata or {}).get("team_member_key_duration")
+    team_duration: Final = (team_table.metadata or {}).get("team_member_key_duration")
     if isinstance(team_duration, str) and team_duration.strip():
         data.duration = team_duration
 
