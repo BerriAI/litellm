@@ -6,6 +6,7 @@ import re
 from collections.abc import Mapping
 from typing import Final
 
+import litellm
 from litellm.constants import (
     TOGETHER_AI_4_B,
     TOGETHER_AI_8_B,
@@ -94,3 +95,10 @@ def get_model_params_and_category_embeddings(model_name: str) -> str:
             return category
 
     return model_name
+
+
+def is_priced_by_together_model_size(model: str, custom_llm_provider: str | None) -> bool:
+    """A Together AI model with no cost map row of its own is billed by its parameter count."""
+    return (
+        "togethercomputer" in model or "together_ai" in model or custom_llm_provider == "together_ai"
+    ) and not has_together_registry_pricing(model, litellm.model_cost)

@@ -75,7 +75,6 @@ def case() -> Iterator[_Case]:
     "outcome,failure,messages",
     [
         ("sent", None, ()),
-        ("queued", None, ()),
         ("skipped", None, ()),
         ("failed", None, ()),
         ("sent", "lease", ("lease release failed",)),
@@ -100,7 +99,7 @@ async def test_only_accepted_handoffs_suppress_retries_despite_dependency_failur
     elif failure == "sender":
         case.sender.side_effect = RuntimeError(_SECRET)
     healthy: Final = AsyncMock(return_value="sent")
-    marked: Final = outcome in ("sent", "queued") and failure != "markers"
+    marked: Final = outcome == "sent" and failure != "markers"
     with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
         assert tuple(await asyncio.gather(case.send(_SECRET), case.send("healthy", healthy))) == (outcome, "sent")
         assert await case.send(_SECRET) == ("skipped" if marked else outcome)
