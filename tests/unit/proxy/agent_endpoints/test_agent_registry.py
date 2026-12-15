@@ -12,11 +12,11 @@ import pytest
 from prisma.models import LiteLLM_AgentsTable
 
 from litellm.constants import REDACTED_BY_LITELM_STRING
+from litellm.proxy.agent_endpoints.agent_redaction import redact_sensitive_agent_litellm_params
 from litellm.proxy.agent_endpoints.agent_registry import (
     AgentRegistry,
     GrantMigrationResult,
     _restore_redacted_litellm_params,
-    redact_sensitive_agent_litellm_params,
 )
 from litellm.types.agents import AgentCard, AgentConfig, PatchAgentRequest
 

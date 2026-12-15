@@ -14,7 +14,13 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
+from litellm.proxy.agent_endpoints.agent_redaction import (
+    AGENT_PARAMS_ADAPTER,
+    AGENT_PARAMS_MASKER,
+    AGENT_PARAMS_SEQUENCE_ADAPTER,
+    EMPTY_LITELLM_PARAMS,
+    parse_agent_litellm_params,
+)
 from litellm.proxy.agent_endpoints.identity_store import evict_cached_bindings
 from litellm.proxy.agent_endpoints.kill_switch import restore_kill_switch
 from litellm.proxy.agent_endpoints.managed_identity import (
@@ -164,7 +170,7 @@ async def _permission_write(
     raw: Final = incoming.get("object_permission")
     if raw is None:
         return None
-    permission: Final = _AGENT_PARAMS_ADAPTER.validate_python(raw)
+    permission: Final = AGENT_PARAMS_ADAPTER.validate_python(raw)
     prepared: Final = await prepare_object_permission_upsert(permission, existing_id, client)
     if existing_id is None:
         created: Final[AgentPermissionWrite] = {"create": prepared.record}
@@ -275,84 +281,6 @@ def _dump_agent_params(raw: Mapping[str, object]) -> dict[str, object]:
     return dict(raw) if raw else {}
 
 
-_AGENT_PARAMS_MASKER: Final = SensitiveDataMasker()
-_REDACT_AGENT_PARAMS_MAX_DEPTH: Final = 10
-_AGENT_PARAMS_ADAPTER: Final[TypeAdapter[dict[str, object]]] = TypeAdapter(dict[str, object])
-_AGENT_PARAMS_SEQUENCE_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
-_EMPTY_LITELLM_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
-
-
-def redact_sensitive_agent_litellm_params(litellm_params: object, _depth: int = 0) -> object:
-    """
-    Replace credential-bearing values in an agent's litellm_params with
-    ``REDACTED_BY_LITELM_STRING`` while preserving non-secret keys (``model``,
-    ``is_public``, rate-limit config). Used so list/get/create/update
-    responses never echo a stored provider credential back to the caller.
-
-    Handles a plain dict, a JSON-serialized string (some callers hold the
-    in-memory registry's params that way), and ``None`` at the top level;
-    anything else is passed through. Recursion depth is bounded to match the
-    convention documented in ``tests/code_coverage_tests/recursive_detector.py``.
-    """
-    if litellm_params is None:
-        return None
-    if isinstance(litellm_params, str):
-        if _depth >= _REDACT_AGENT_PARAMS_MAX_DEPTH:
-            return REDACTED_BY_LITELM_STRING
-        try:
-            parsed_params: Final = _AGENT_PARAMS_ADAPTER.validate_json(litellm_params)
-        except ValidationError:
-            return REDACTED_BY_LITELM_STRING
-        return json.dumps(_redact_agent_params_tree(parsed_params, _depth + 1))
-    return _redact_agent_params_tree(litellm_params, _depth)
-
-
-def _redact_agent_params_tree(value: object, _depth: int) -> object:
-    """Structural recursion over an already-parsed litellm_params value: a
-    dict redacts sensitive keys and recurses into the rest, a list redacts
-    each element (so a secret nested inside a list of provider configs is
-    still caught), and anything else -- including a plain string leaf, which
-    must never be re-interpreted as a JSON blob -- passes through unchanged.
-    """
-    if _depth >= _REDACT_AGENT_PARAMS_MAX_DEPTH:
-        return REDACTED_BY_LITELM_STRING
-    if isinstance(value, list):
-        typed_items: Final = _AGENT_PARAMS_SEQUENCE_ADAPTER.validate_python(value)
-        return tuple(_redact_agent_params_tree(item, _depth + 1) for item in typed_items)
-    if not isinstance(value, dict):
-        return value
-    typed_params: Final = _AGENT_PARAMS_ADAPTER.validate_python(value)
-    return {
-        key: (
-            REDACTED_BY_LITELM_STRING
-            if _AGENT_PARAMS_MASKER.is_sensitive_key(key)
-            else _redact_agent_params_tree(nested_value, _depth + 1)
-        )
-        for key, nested_value in typed_params.items()
-    }
-
-
-def parse_agent_litellm_params(value: object) -> Mapping[str, object]:
-    """Normalize a stored litellm_params column to a read-only mapping.
-
-    The prisma Json column comes back as either an already-parsed dict or a
-    JSON string depending on the read path, so handle both rather than
-    assuming one. Only ever read from (merge-source lookups), never mutated
-    or re-serialized directly, so a read-only view is enough here.
-    """
-    if isinstance(value, str):
-        try:
-            return _AGENT_PARAMS_ADAPTER.validate_json(value)
-        except ValidationError:
-            return _EMPTY_LITELLM_PARAMS
-    if isinstance(value, Mapping):
-        try:
-            return _AGENT_PARAMS_ADAPTER.validate_python(value)
-        except ValidationError:
-            return _EMPTY_LITELLM_PARAMS
-    return _EMPTY_LITELLM_PARAMS
-
-
 _KILL_SWITCH_ADAPTER: Final[TypeAdapter[AgentKillSwitchConfig | None]] = TypeAdapter(AgentKillSwitchConfig | None)
 
 
@@ -409,17 +337,17 @@ def _restore_redacted_nested_value(incoming_value: object, existing_value: objec
     if _depth >= _RESTORE_AGENT_PARAMS_MAX_DEPTH:
         return incoming_value
     if isinstance(incoming_value, Mapping):
-        typed_incoming_map: Final = _AGENT_PARAMS_ADAPTER.validate_python(incoming_value)
+        typed_incoming_map: Final = AGENT_PARAMS_ADAPTER.validate_python(incoming_value)
         existing_map: Final = (
-            _AGENT_PARAMS_ADAPTER.validate_python(existing_value)
+            AGENT_PARAMS_ADAPTER.validate_python(existing_value)
             if isinstance(existing_value, Mapping)
-            else _EMPTY_LITELLM_PARAMS
+            else EMPTY_LITELLM_PARAMS
         )
         return _restore_redacted_litellm_params(typed_incoming_map, existing_map, _depth + 1)
     if isinstance(incoming_value, (list, tuple)):
-        typed_incoming_seq: Final = _AGENT_PARAMS_SEQUENCE_ADAPTER.validate_python(incoming_value)
+        typed_incoming_seq: Final = AGENT_PARAMS_SEQUENCE_ADAPTER.validate_python(incoming_value)
         existing_seq: Final = (
-            _AGENT_PARAMS_SEQUENCE_ADAPTER.validate_python(existing_value)
+            AGENT_PARAMS_SEQUENCE_ADAPTER.validate_python(existing_value)
             if isinstance(existing_value, (list, tuple))
             else ()
         )
@@ -444,10 +372,10 @@ def _resolved_agent_param_value(
     ``_MISSING_AGENT_PARAM`` when it should be dropped entirely."""
     if key in incoming:
         value: Final = incoming[key]
-        if _AGENT_PARAMS_MASKER.is_sensitive_key(key):
+        if AGENT_PARAMS_MASKER.is_sensitive_key(key):
             return existing.get(key, _MISSING_AGENT_PARAM) if value == REDACTED_BY_LITELM_STRING else value
         return _restore_redacted_nested_value(value, existing.get(key), _depth)
-    if _AGENT_PARAMS_MASKER.is_sensitive_key(key):
+    if AGENT_PARAMS_MASKER.is_sensitive_key(key):
         return existing.get(key, _MISSING_AGENT_PARAM)
     return _MISSING_AGENT_PARAM
 
@@ -700,7 +628,7 @@ class AgentRegistry:
             # persisted as the literal placeholder string.
             litellm_params_obj: Final = agent.get("litellm_params", {})
             litellm_params_dict: Final = _restore_redacted_litellm_params(
-                _dump_agent_params(litellm_params_obj), _EMPTY_LITELLM_PARAMS
+                _dump_agent_params(litellm_params_obj), EMPTY_LITELLM_PARAMS
             )
             litellm_params: Final[str] = safe_dumps(litellm_params_dict)
 
@@ -836,7 +764,7 @@ class AgentRegistry:
                 existing_litellm_params: Final = parse_agent_litellm_params(existing_agent.get("litellm_params"))
                 update_data["litellm_params"] = safe_dumps(
                     _restore_redacted_litellm_params(
-                        _dump_agent_params(agent.get("litellm_params") or _EMPTY_LITELLM_PARAMS),
+                        _dump_agent_params(agent.get("litellm_params") or EMPTY_LITELLM_PARAMS),
                         existing_litellm_params,
                     )
                 )
