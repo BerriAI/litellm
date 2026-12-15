@@ -5,6 +5,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from itertools import chain
 from typing import Final, NoReturn
+from weakref import WeakValueDictionary
 
 import anyio
 from anyio.abc import TaskGroup, TaskStatus
@@ -26,6 +27,7 @@ from mcp.shared.subscriptions import (
 )
 from mcp.types import (
     EmptyResult,
+    InitializeRequestParams,
     ListPromptsRequest,
     ListPromptsResult,
     ListResourcesRequest,
@@ -211,6 +213,10 @@ class _SubscriptionTargets(tuple[SubscriptionTarget, ...]):
         return instance
 
 
+def _ambiguous_resource_target() -> MCPError:
+    return MCPError(code=-32602, message="Resource subscriptions require exactly one allowed server")
+
+
 async def _targets(context: OperationContext, *, allow_partial_refusal: bool = True) -> tuple[SubscriptionTarget, ...]:
     manager: Final = operations.global_mcp_server_manager
     auth, token, servers, server_headers, oauth_headers, headers, ip = context.legacy_auth()
@@ -221,8 +227,6 @@ async def _targets(context: OperationContext, *, allow_partial_refusal: bool = T
             auth,
             preflight_token=False,
         )
-        if resolutions.left_out:
-            raise_unusable_profile(resolutions.left_out[0][1])
         from litellm.proxy.mcp_server.artifact_tools import BuiltinArtifactsServer
 
         allowed: Final = tuple(
@@ -256,14 +260,19 @@ async def _targets(context: OperationContext, *, allow_partial_refusal: bool = T
                 return refusal
             return SubscriptionTarget(server, client, await client.subscription_auth_fingerprint())
 
+        if resolutions.left_out:
+            if not allowed:
+                raise_unusable_profile(resolutions.left_out[0][1])
+            if not allow_partial_refusal:
+                raise _ambiguous_resource_target()
         prepared: Final = [await prepare(server) for server in allowed]
         targets: Final = tuple(item for item in prepared if isinstance(item, SubscriptionTarget))
         refusals: Final = [item for item in prepared if isinstance(item, MCPUpstreamAuthError)]
         if refusals and not targets:
             raise refusals[0]
         if refusals and not allow_partial_refusal:
-            raise MCPError(code=-32602, message="Resource subscriptions require exactly one allowed server")
-        return _SubscriptionTargets(targets, has_refusals=bool(refusals))
+            raise _ambiguous_resource_target()
+        return _SubscriptionTargets(targets, has_refusals=bool(refusals or resolutions.left_out))
 
 
 async def _resource_targets(context: OperationContext) -> tuple[SubscriptionTarget, ...]:
@@ -425,7 +434,8 @@ class GatewaySubscriptions:
         self._max_per_caller = max_per_caller
         self._owners: tuple[str, ...] = ()
         self._legacy: Mapping[int, LegacySubscriptionSession] = {}
-        self._legacy_started = asyncio.Event()
+        self._legacy_changed = asyncio.Condition()
+        self._legacy_ended: Final = WeakValueDictionary[int, InitializeRequestParams]()
         self._initializing: Mapping[int, asyncio.Event] = {}
 
     async def listen(
@@ -458,19 +468,26 @@ class GatewaySubscriptions:
 
     @asynccontextmanager
     async def initializing(self, ctx: ServerRequestContext) -> AsyncGenerator[bool]:
-        key: Final = id(ctx.session.client_params)
+        params: Final = ctx.session.client_params
+        key: Final = id(params)
         if key in self._initializing:
             yield False
             return
         ready: Final = asyncio.Event()
+        self._legacy_ended.pop(key, None)
         self._initializing = {**self._initializing, key: ready}
         try:
             yield True
         finally:
-            ready.set()
-            self._initializing = {
-                registered: event for registered, event in self._initializing.items() if registered != key
-            }
+            with anyio.CancelScope(shield=True):
+                if params is not None:
+                    async with self._legacy_changed:
+                        self._legacy_ended[key] = params
+                        self._legacy_changed.notify_all()
+                ready.set()
+                self._initializing = {
+                    registered: event for registered, event in self._initializing.items() if registered != key
+                }
 
     async def wait_initialized(self, ctx: ServerRequestContext) -> None:
         ready: Final = self._initializing.get(id(ctx.session.client_params))
@@ -486,8 +503,9 @@ class GatewaySubscriptions:
             return
         async with anyio.create_task_group() as group:
             state: Final = LegacySubscriptionSession(group, authorization, {}, asyncio.Lock())
-            self._legacy = {**self._legacy, key: state}
-            self._legacy_started.set()
+            async with self._legacy_changed:
+                self._legacy = {**self._legacy, key: state}
+                self._legacy_changed.notify_all()
             try:
                 await group.start(
                     self._legacy_listener,
@@ -533,9 +551,10 @@ class GatewaySubscriptions:
             raise MCPError(code=-32602, message="Resource subscriptions require a live legacy session")
         key: Final = id(ctx.session.client_params)
         with anyio.fail_after(10):
-            while key not in self._legacy:
-                self._legacy_started.clear()
-                await self._legacy_started.wait()
+            async with self._legacy_changed:
+                await self._legacy_changed.wait_for(lambda: key in self._legacy or key in self._legacy_ended)
+        if key not in self._legacy:
+            raise MCPError(code=-32602, message="Resource subscriptions are unavailable for this session")
         state: Final = self._legacy[key]
         async with state.lock:
             await state.authorization()
@@ -576,7 +595,7 @@ class GatewaySubscriptions:
         if not targets:
             raise HTTPException(status_code=403, detail="No authorized MCP subscription targets")
         if params.notifications.resource_subscriptions and len(targets) != 1:
-            raise MCPError(code=-32602, message="Resource subscriptions require exactly one allowed server")
+            raise _ambiguous_resource_target()
         bus: Final = _ListenerBus()
         handler: Final = ListenHandler(bus, max_subscriptions=1, max_buffered_events=128)
 

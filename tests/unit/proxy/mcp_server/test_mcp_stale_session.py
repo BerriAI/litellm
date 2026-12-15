@@ -372,7 +372,76 @@ async def test_delete_stale_mcp_session_returns_success():
 
 
 @pytest.mark.asyncio
-async def test_failed_delete_preserves_stateful_session_tracking():
+@pytest.mark.parametrize(("grant", "status"), [("ghost", 500), (None, 503)])
+async def test_session_close_needs_no_usable_profile(
+    monkeypatch: pytest.MonkeyPatch, grant: str | None, status: int
+) -> None:
+    import httpx2
+    from mcp.server.lowlevel import Server
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+    from litellm.proxy.mcp_server import server
+    from tests._support.mcp_auth_profiles import (
+        ProfileUpstream,
+        caller_granted,
+        install_profile_manager,
+        plain_server,
+        profile_manager,
+        stored_caller_granted,
+        tickets_server,
+    )
+
+    peer: Final = ProfileUpstream()
+    registry: Final = profile_manager(tickets_server(profiles=()), peer)
+    install_profile_manager(monkeypatch, registry)
+    manager: Final = StreamableHTTPSessionManager(Server[object]("gateway"), stateless=False)
+    monkeypatch.setattr(server, "session_manager_stateful", manager)
+    monkeypatch.setattr(server, "_SESSION_MANAGERS_INITIALIZED", True)
+    auth: Final = AsyncMock(return_value=(caller_granted("default"), None, None, None, None, {}))
+    monkeypatch.setattr(server, "extract_mcp_auth_context", auth)
+    async with (
+        manager.run(),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=server.app),
+            base_url="http://localhost/mcp/",
+            headers={"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-11-25"},
+        ) as client,
+    ):
+        response: Final = await client.post(
+            "",
+            json={
+                "jsonrpc": "2.0",
+                "method": "initialize",
+                "id": 1,
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "clientInfo": {"name": "test", "version": "1"},
+                    "capabilities": {},
+                },
+            },
+        )
+        assert response.status_code == 200, response.text
+        client.headers["MCP-Session-Id"] = response.headers["mcp-session-id"]
+        ready: Final = await client.post("", json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+        assert ready.status_code == 202, ready.text
+        assert server.get_mcp_gateway_sessions_report().total_sessions == 1
+        calls: Final = peer.request_count()
+        caller: Final = caller_granted(grant) if grant else stored_caller_granted("unavailable")
+        auth.return_value = (caller, None, None, None, None, {})
+        denied: Final = await client.post("", json={"jsonrpc": "2.0", "method": "resources/list", "id": 2})
+        assert denied.status_code == status, denied.text
+        registry.config_mcp_servers["plain"] = plain_server()
+        closed: Final = await client.delete("")
+        assert closed.status_code == 200, closed.text
+        assert server.get_mcp_gateway_sessions_report().total_sessions == 0
+        repeated: Final = await client.delete("")
+        assert repeated.status_code == 200, repeated.text
+        assert peer.request_count() == calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("removed", "failed"), [(False, True), (False, False), (True, True)])
+async def test_delete_tracking_follows_transport_even_on_error(removed: bool, failed: bool) -> None:
     """
     When the SDK fails to terminate an existing stateful session, keep the
     owner/auth tracking so the session cannot be hijacked or hidden from cleanup.
@@ -416,6 +485,12 @@ async def test_failed_delete_preserves_stateful_session_tracking():
     _stateful_session_owners[session_id] = _owner_fingerprint_for(user_auth)
     _stateful_session_locks[session_id] = session_lock
 
+    async def close(_scope: object, _receive: object, _send: object) -> None:
+        if removed:
+            mock_instances.pop(session_id)
+        if failed:
+            raise RuntimeError("delete failed")
+
     try:
         with (
             patch(
@@ -431,7 +506,7 @@ async def test_failed_delete_preserves_stateful_session_tracking():
                 session_manager_stateful,
                 "handle_request",
                 new_callable=AsyncMock,
-                side_effect=RuntimeError("delete failed"),
+                side_effect=close,
             ) as mock_handle_request,
             patch.object(
                 session_manager_stateful,
@@ -442,11 +517,11 @@ async def test_failed_delete_preserves_stateful_session_tracking():
             await handle_streamable_http_mcp(scope, receive, send)
 
         assert mock_handle_request.await_count == 1
-        assert _stateful_session_auth_contexts[session_id] is auth_context
-        assert _stateful_session_auth_context_last_seen[session_id] == 1.0
-        assert _stateful_session_owners[session_id] == _owner_fingerprint_for(user_auth)
-        assert _stateful_session_locks[session_id] is session_lock
-        assert session_id in mock_instances
+        assert _stateful_session_auth_contexts.get(session_id) is (None if removed else auth_context)
+        assert _stateful_session_auth_context_last_seen.get(session_id) == (None if removed else 1.0)
+        assert _stateful_session_owners.get(session_id) == (None if removed else _owner_fingerprint_for(user_auth))
+        assert _stateful_session_locks.get(session_id) is (None if removed else session_lock)
+        assert (session_id in mock_instances) == (not removed)
     finally:
         _stateful_session_auth_contexts.pop(session_id, None)
         _stateful_session_auth_context_last_seen.pop(session_id, None)

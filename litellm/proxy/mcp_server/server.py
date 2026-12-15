@@ -108,6 +108,7 @@ from litellm.proxy.mcp_server.utils import (
     string_field,
 )
 from litellm.types.mcp import (
+    MCP_LEGACY_VERSIONS,
     MCPAuth,
     MCPGatewaySession,
     MCPGatewaySessionGroupCount,
@@ -2509,7 +2510,7 @@ if MCP_AVAILABLE:
             user_api_key_auth=context.user_api_key_auth, mcp_servers=targets, client_ip=context.client_ip
         )
         if state is not None and not any(target.server_id == state.target_id for target in allowed):
-            raise HTTPException(status_code=403, detail="MCP continuation target is no longer authorized")
+            raise HTTPException(status_code=403, detail=operations.CONTINUATION_ACCESS_DENIED)
         authorized_names: Final = [target.alias or target.name for target in allowed]
         await _raise_preemptive_401_for_unauthenticated_servers(
             scope=scope,
@@ -2773,8 +2774,8 @@ if MCP_AVAILABLE:
             # Run before ``_handle_stale_mcp_session`` so a non-owner cannot
             # force-clean another caller's residual tracking entries via a
             # stale DELETE.
+            expected_owner: Final = _stateful_session_owners.get(session_id) if session_id else None
             if session_id:
-                expected_owner: Final = _stateful_session_owners.get(session_id)
                 request_owner = _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip)
                 if expected_owner is not None and expected_owner != request_owner:
                     verbose_logger.warning(
@@ -2963,9 +2964,20 @@ if MCP_AVAILABLE:
                         client_info=_extract_initialize_client_info(body),
                     )
 
+                closing_legacy_session: Final = (
+                    request_method == "DELETE"
+                    and session_id is not None
+                    and expected_owner is not None
+                    and request_headers.get("mcp-protocol-version") in (None, *MCP_LEGACY_VERSIONS)
+                )
+                if closing_legacy_session:
+                    # Enforce the requested server scope without opening upstream sessions to close a local one.
+                    await operations._get_allowed_mcp_servers(
+                        user_api_key_auth=user_api_key_auth, mcp_servers=mcp_servers, client_ip=_client_ip
+                    )
                 async with (
                     contextlib.nullcontext()
-                    if defer_upstream_probes
+                    if defer_upstream_probes or closing_legacy_session
                     else _gateway_initialize_instructions_request_scope(
                         user_api_key_auth,
                         mcp_servers,
@@ -2992,9 +3004,11 @@ if MCP_AVAILABLE:
                             media_type="application/json",
                         )(scope, receive, send)
                         return
-                    await target_manager.handle_request(scope, receive, local_send)
-                    if use_stateful and session_id and scope.get("method") == "DELETE":
-                        _remove_stateful_session_tracking(session_id)
+                    try:
+                        await target_manager.handle_request(scope, receive, local_send)
+                    finally:
+                        if request_method == "DELETE" and session_id and session_id not in _stateful_server_instances():
+                            _remove_stateful_session_tracking(session_id)
 
             try:
                 if session_lock is not None:
