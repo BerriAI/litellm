@@ -116,7 +116,11 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: F401 
     _is_mcp_admitted_user_subject,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     is_mcp_admitted_user_subject,
 )
-from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server, verify_profile_token
+from litellm.proxy.mcp_server.auth_profile_selection import (
+    has_auth_profiles,
+    resolve_usable_server,
+    verify_profile_token,
+)
 from litellm.proxy.mcp_server.catalog import _configuration_identity, _DiscoveryCache, _DiscoveryKey
 from litellm.proxy.mcp_server.contracts import OperationContext
 from litellm.proxy.mcp_server.elicitation_handler import (
@@ -3890,15 +3894,26 @@ class MCPServerManager:
             if mcp_server.server_id in self.registry:
                 # See add_server: db.py helpers already decrypted env var
                 # values, so don't decrypt them a second time here.
-                new_server: Final = await self.build_mcp_server_from_table(mcp_server, env_vars_are_encrypted=False)
+                built: Final = await self.build_mcp_server_from_table(mcp_server, env_vars_are_encrypted=False)
                 # Carry the previously-resolved short prefix across so the
                 # tool names stay stable for clients holding cached lists.
-                existing_prefix: Final = self.registry[mcp_server.server_id].short_prefix
+                existing: Final = self.registry[mcp_server.server_id]
+                new_server: Final = (
+                    built.model_copy(
+                        update={
+                            "additional_auth": existing.additional_auth,
+                            "auth_profiles_unreadable": existing.auth_profiles_unreadable,
+                        }
+                    )
+                    if has_auth_profiles(existing)
+                    else built
+                )
+                existing_prefix: Final = existing.short_prefix
                 if existing_prefix and not new_server.short_prefix:
                     new_server.short_prefix = existing_prefix
                 carry_forward_resolved_oauth_endpoints(
                     new_server=new_server,
-                    previous_server=self.registry[mcp_server.server_id],
+                    previous_server=existing,
                 )
                 self.assign_unique_short_prefix(new_server)
                 self.invalidate_server_definition_caches(mcp_server.server_id)
@@ -4709,7 +4724,11 @@ class MCPServerManager:
 
     async def profile_token_failure(self, server: MCPServer, caller: UserAPIKeyAuth | None) -> str | None:
         """The ``CredError`` tag that stops the profile's token being minted, or None when it mints."""
-        spec: Final = to_server_spec(server)
+        self.catalog.assert_current(server)
+        spec: Final = to_server_spec(
+            server,
+            profile_is_current=partial(self.catalog.profile_is_current, server) if server.uses_auth_profile else None,
+        )
         if spec is None:
             return "misconfigured"
         match await self._cred_provider.resolve_credentials(to_subject(caller, None), spec):
@@ -4819,6 +4838,9 @@ class MCPServerManager:
             ),
             upstream_transport=self._upstream_transport,
             for_tool_listing=for_tool_listing,
+            profile_is_current=(
+                partial(self.catalog.profile_is_current, resolved_server) if resolved_server.uses_auth_profile else None
+            ),
         )
 
     _create_mcp_client = create_mcp_client
@@ -7066,10 +7088,15 @@ class MCPServerManager:
             or mcp_server.transport == MCPTransport.stdio
         ):
             return None
+        auth_fingerprint: Final = await client.discovery_auth_fingerprint()
         key: Final[_UpstreamSessionKey] = (
             gateway_session_id,
             mcp_server.server_id,
-            await client.discovery_auth_fingerprint(),
+            (
+                auth_fingerprint + ":" + hashlib.sha256(_configuration_identity(mcp_server).encode()).hexdigest()
+                if mcp_server.uses_auth_profile
+                else auth_fingerprint
+            ),
             client.session_settings(),
         )
         if gateway_session_id not in self._live_gateway_sessions:

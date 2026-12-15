@@ -48,6 +48,7 @@ from litellm.proxy.utils import ProxyLogging
 from litellm.rust_bridge._rust import RustOrganizationRepository, RustTeamRepository, RustUserRepository
 from litellm.types.mcp import MCPAuth, MCPCredentials
 from litellm.types.mcp_server.mcp_server_manager import MCPOAuthIdentityBinding, MCPServer, PinnedMCPTool
+from tests.unit.proxy.mcp_server.conftest import stub_mcp_catalog_transaction
 from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores
 
 
@@ -3159,6 +3160,7 @@ class TestTemporaryMCPSessionEndpoints:
         manager: Final = MCPServerManager()
         prisma: Final = MagicMock()
         prisma.writer_db = prisma.db
+        stub_mcp_catalog_transaction(prisma.writer_db)
 
         async def persisted_rows(*, where: Mapping[str, object]) -> list[LiteLLM_MCPServerTable]:
             return [] if where.get("approval_status") == "draft" else [row]
@@ -8852,6 +8854,7 @@ async def test_saved_server_authorize_denial_does_not_dispatch_upstream():
     )
     prisma: Final = MagicMock()
     prisma.writer_db = prisma.db
+    stub_mcp_catalog_transaction(prisma.writer_db)
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[row])
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
     user: Final = generate_mock_user_api_key_auth(user_role=LitellmUserRoles.INTERNAL_USER)
@@ -9975,6 +9978,7 @@ class TestMCPServerResolutionCharacterization:
     ) -> None:
         server_id: Final = "lit3974_hidden_submission"
         prisma, manager, auth = await self._resolution_case("db_runtime", caller, server_id)
+        stub_mcp_catalog_transaction(prisma.writer_db)
         hidden: Final = generate_mock_mcp_server_db_record(server_id=server_id).model_copy(
             update={
                 "approval_status": approval_status,

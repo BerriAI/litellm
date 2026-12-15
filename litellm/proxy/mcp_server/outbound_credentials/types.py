@@ -25,7 +25,7 @@ union (see `result.py`), not `expression.Result`.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Annotated, Final, Literal
@@ -281,6 +281,7 @@ class ClientCredentialsConfig(HeaderCarrier):
     model_config = ConfigDict(frozen=True)
     kind: Literal[AuthSpecKind.client_credentials] = AuthSpecKind.client_credentials
     profile_id: str | None = None
+    profile_is_current: Callable[[], bool] | None = Field(default=None, exclude=True, repr=False)
     client_id: str | None = None
     client_secret: SecretStr | None = None
     token_url: str | None = None

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from functools import reduce
 from itertools import chain
 from typing import Final
@@ -85,14 +85,16 @@ def passthrough_token_from_mcp_auth_header(
     return None
 
 
-def to_server_spec_fail_closed(server: MCPServer) -> ServerSpec | None:
+def to_server_spec_fail_closed(
+    server: MCPServer, *, profile_is_current: Callable[[], bool] | None = None
+) -> ServerSpec | None:
     """`to_server_spec`, except a half-configured `oauth2_id_jag` server refuses instead of deferring.
 
     ID-JAG has no v1 arm, so deferring to v1 would let `resolve_mcp_auth` honor a caller x-mcp-*
     override or fall through to the static `authentication_token`, both of which bypass the per-user
     identity assertion the mode promises. That is an operator misconfiguration, not a fallback.
     """
-    spec: Final = to_server_spec(server)
+    spec: Final = to_server_spec(server, profile_is_current=profile_is_current)
     if spec is None and server.auth_type == MCPAuth.oauth2_id_jag:
         raise_public(
             CredError.of_misconfigured(
@@ -419,6 +421,7 @@ async def prepare_upstream_client(
     elicitation_callback: ElicitationCallback | None = None,
     upstream_transport: httpx2.AsyncBaseTransport | None = None,
     for_tool_listing: bool = False,
+    profile_is_current: Callable[[], bool] | None = None,
 ) -> MCPClient:
     if isinstance(server, BuiltinLensServer):
         auth: Final = await lens_upstream_auth(server, user_api_key_auth)
@@ -431,7 +434,11 @@ async def prepare_upstream_client(
             upstream_transport=upstream_transport,
         )
     transport: Final[MCPTransportType] = server.transport or MCPTransport.sse
-    server_spec: Final = None if transport == MCPTransport.stdio else to_server_spec_fail_closed(server)
+    server_spec: Final = (
+        None
+        if transport == MCPTransport.stdio
+        else to_server_spec_fail_closed(server, profile_is_current=profile_is_current)
+    )
     spec: Final = (
         None
         if server_spec is not None

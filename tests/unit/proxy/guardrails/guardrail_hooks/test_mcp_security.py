@@ -200,12 +200,14 @@ async def test_guardrail_observes_saved_server_creation_and_deletion_on_another_
 
     from litellm.proxy._types import LiteLLM_MCPServerTable
     from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+    from tests.unit.proxy.mcp_server.conftest import stub_mcp_catalog_transaction
 
     manager = MCPServerManager()
     row = LiteLLM_MCPServerTable(server_id="peer-server", alias="peer_server", transport="http",
         url="https://upstream.example/mcp")
     prisma = MagicMock()
     prisma.writer_db = prisma.db
+    stub_mcp_catalog_transaction(prisma.writer_db)
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(side_effect=([row], []))
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
     prisma.db.litellm_mcptoolsettable.find_first = AsyncMock(return_value=None)
