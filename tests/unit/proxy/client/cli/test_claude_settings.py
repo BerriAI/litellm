@@ -819,8 +819,8 @@ class TestConfigureAndUnconfigure:
         assert "sk-virtual-key-never-on-disk-twice" not in rig.state.read_text()
 
     @posix_file_modes
-    def test_configure_writes_the_settings_and_the_receipt_owner_only(self, tmp_path):
-        rig = _Rig(tmp_path, ORIGINAL)
+    def test_configure_writes_the_settings_and_the_receipt_owner_only(self, tmp_path: Path) -> None:
+        rig: Final = _Rig(tmp_path, ORIGINAL)
         rig.configure()
         assert stat.S_IMODE(rig.settings.stat().st_mode) == 0o600 == stat.S_IMODE(rig.state.stat().st_mode)
 
