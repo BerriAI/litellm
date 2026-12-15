@@ -12,6 +12,7 @@ use std::{
 };
 
 use litellm_cache::Error;
+use litellm_router_types::CooldownId;
 use parking_lot::Mutex;
 use serde::Deserialize;
 
@@ -78,12 +79,12 @@ pub trait RouterCache: Send + Sync {
     /// The stored cooldown of each of `ids`, in order, `None` for one without.
     fn get_cooldowns(
         &self,
-        ids: &[String],
+        ids: &[CooldownId],
     ) -> impl Future<Output = Result<Vec<Option<CooldownValue>>, Error>> + Send;
 
     fn put_cooldown(
         &self,
-        id: &str,
+        id: &CooldownId,
         cooldown: &CooldownValue,
         ttl: Duration,
     ) -> impl Future<Output = Result<(), Error>> + Send;
@@ -92,7 +93,7 @@ pub trait RouterCache: Send + Sync {
     /// return the count. `ttl` applies when the counter is created.
     fn increment_allowed_fails(
         &self,
-        id: &str,
+        id: &CooldownId,
         suffix: Option<&str>,
         ttl: Duration,
     ) -> impl Future<Output = Result<f64, Error>> + Send;
@@ -119,11 +120,12 @@ pub trait RouterCache: Send + Sync {
     ) -> impl Future<Output = Result<HashMap<String, HealthState>, Error>> + Send;
 
     /// `id`'s outcomes in this worker, which no other worker sees.
-    fn get_outcomes(&self, id: &str) -> impl Future<Output = Result<Outcomes, Error>> + Send;
+    fn get_outcomes(&self, id: &CooldownId)
+    -> impl Future<Output = Result<Outcomes, Error>> + Send;
 
-    fn count_success(&self, id: &str) -> impl Future<Output = Result<(), Error>> + Send;
+    fn count_success(&self, id: &CooldownId) -> impl Future<Output = Result<(), Error>> + Send;
 
-    fn count_failure(&self, id: &str) -> impl Future<Output = Result<(), Error>> + Send;
+    fn count_failure(&self, id: &CooldownId) -> impl Future<Output = Result<(), Error>> + Send;
 
     /// The model rate limit check's current count (`RouterUsage.current`): this worker's when it
     /// already reaches `limit`, else every worker's. `None` for a counter nothing has written.
@@ -152,11 +154,11 @@ pub trait RouterCache: Send + Sync {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Counter {
-    AllowedFails(String, Option<String>),
+    AllowedFails(CooldownId, Option<String>),
     Tokens(UsageWindow),
     Requests(UsageWindow),
-    Successes(String),
-    Fails(String),
+    Successes(CooldownId),
+    Fails(CooldownId),
     Limit(LimitCounter),
 }
 
@@ -177,7 +179,7 @@ fn live<K: Eq + Hash, T: Clone>(entries: &mut HashMap<K, Expiring<T>>, key: &K) 
 
 #[derive(Default)]
 struct State {
-    cooldowns: HashMap<String, Expiring<CooldownValue>>,
+    cooldowns: HashMap<CooldownId, Expiring<CooldownValue>>,
     counters: HashMap<Counter, Expiring<f64>>,
     health_states: HashMap<String, HealthState>,
 }
@@ -223,7 +225,7 @@ impl InMemoryRouterCache {
 }
 
 impl RouterCache for InMemoryRouterCache {
-    async fn get_cooldowns(&self, ids: &[String]) -> Result<Vec<Option<CooldownValue>>, Error> {
+    async fn get_cooldowns(&self, ids: &[CooldownId]) -> Result<Vec<Option<CooldownValue>>, Error> {
         let mut state = self.state.lock();
         Ok(ids
             .iter()
@@ -233,7 +235,7 @@ impl RouterCache for InMemoryRouterCache {
 
     async fn put_cooldown(
         &self,
-        id: &str,
+        id: &CooldownId,
         cooldown: &CooldownValue,
         ttl: Duration,
     ) -> Result<(), Error> {
@@ -249,7 +251,7 @@ impl RouterCache for InMemoryRouterCache {
 
     async fn increment_allowed_fails(
         &self,
-        id: &str,
+        id: &CooldownId,
         suffix: Option<&str>,
         ttl: Duration,
     ) -> Result<f64, Error> {
@@ -281,7 +283,7 @@ impl RouterCache for InMemoryRouterCache {
         Ok(self.state.lock().health_states.clone())
     }
 
-    async fn get_outcomes(&self, id: &str) -> Result<Outcomes, Error> {
+    async fn get_outcomes(&self, id: &CooldownId) -> Result<Outcomes, Error> {
         let count = |counter: Counter| self.count(&counter).map_or(0, |count| count as u64);
         Ok(Outcomes {
             successes: count(Counter::Successes(id.to_owned())),
@@ -289,12 +291,12 @@ impl RouterCache for InMemoryRouterCache {
         })
     }
 
-    async fn count_success(&self, id: &str) -> Result<(), Error> {
+    async fn count_success(&self, id: &CooldownId) -> Result<(), Error> {
         self.increment(Counter::Successes(id.to_owned()), 1.0, MINUTE);
         Ok(())
     }
 
-    async fn count_failure(&self, id: &str) -> Result<(), Error> {
+    async fn count_failure(&self, id: &CooldownId) -> Result<(), Error> {
         self.increment(Counter::Fails(id.to_owned()), 1.0, MINUTE);
         Ok(())
     }

@@ -204,6 +204,15 @@ where
     }
 }
 
+/// The model `deployment` served, when it is a copy filled from a wildcard pattern: its outcomes
+/// count and cool for that model alone.
+fn served_model(deployment: &Deployment) -> Option<String> {
+    deployment
+        .filled_from
+        .is_some()
+        .then(|| deployment.params.model.clone())
+}
+
 /// A stream's failure after its attempt returned it, recorded against `deployment` as Python's
 /// `report_stream_failure` records it: counted, and cooled down by the rules for the
 /// deployment's own `cooldown_time`.
@@ -216,6 +225,7 @@ async fn record_failure<C: RouterCache>(
     let report = FailureReport {
         deployment_cooldown: true,
         cooldown_time: deployment.cooldown_time(),
+        usage_model: served_model(deployment),
         ..FailureReport::default()
     };
     if let Err(error) = router
@@ -263,7 +273,10 @@ pub(crate) fn reporting_outcome<H: routing::Host>(
                         &deployment.id,
                         total_tokens as f64,
                         0.0,
-                        SuccessReport::default(),
+                        SuccessReport {
+                            usage_model: served_model(&deployment),
+                            ..SuccessReport::default()
+                        },
                     )
                     .await;
                 if let Err(error) = recorded {

@@ -11,6 +11,7 @@ from litellm._internal_context import service_target
 from litellm._logging import verbose_router_logger
 from litellm.caching.redis_batch import Batch, active_request_redis_batches
 from litellm.redis.stores.router_cooldowns import ROUTER_COOLDOWNS_TARGET, ActiveCooldowns, RouterCooldowns
+from litellm.redis.stores.router_cooldowns.types import CooldownId
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET, RouterUsage, UsageCounter, UsageRead
 
 _USAGE_SLOT: Final = "routing_read"
@@ -33,11 +34,11 @@ def arm(store: RouterUsage, counters: Sequence[UsageCounter]) -> None:
 
 @dataclass(frozen=True, slots=True)
 class ArmedCooldowns:
-    model_ids: frozenset[str]
+    model_ids: frozenset[CooldownId]
     result: Awaitable[ActiveCooldowns]
 
 
-def arm_cooldowns(store: RouterCooldowns, model_ids: Sequence[str]) -> None:
+def arm_cooldowns(store: RouterCooldowns, model_ids: Sequence[CooldownId]) -> None:
     if not model_ids:
         return
     request: Final = active_request_redis_batches()
@@ -52,7 +53,7 @@ def armed() -> bool:
     return request is not None and (_USAGE_SLOT in request.prefetched or _COOLDOWNS_SLOT in request.prefetched)
 
 
-async def _armed_cooldowns(model_ids: Sequence[str]) -> ActiveCooldowns | None:
+async def _armed_cooldowns(model_ids: Sequence[CooldownId]) -> ActiveCooldowns | None:
     request: Final = active_request_redis_batches()
     taken: Final = None if request is None else request.prefetched.pop(_COOLDOWNS_SLOT, None)
     if not isinstance(taken, ArmedCooldowns):
@@ -69,7 +70,7 @@ async def _armed_cooldowns(model_ids: Sequence[str]) -> ActiveCooldowns | None:
 
 
 async def read_cooldowns(
-    store: RouterCooldowns, model_ids: Sequence[str], parent_otel_span: Span | None
+    store: RouterCooldowns, model_ids: Sequence[CooldownId], parent_otel_span: Span | None
 ) -> ActiveCooldowns:
     """The armed cooldown read when it covers ``model_ids``, taken once; otherwise the store reads on its own."""
     with service_target(ROUTER_COOLDOWNS_TARGET):

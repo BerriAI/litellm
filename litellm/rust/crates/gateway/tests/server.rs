@@ -1050,6 +1050,104 @@ async fn a_failed_stream_cools_its_deployment_down_for_the_deployments_own_coold
 }
 
 #[tokio::test]
+async fn a_wildcard_route_whose_every_deployment_cools_for_the_model_names_them_all_and_their_cooldown_time()
+ {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(streamed(&[MESSAGE_START, OVERLOADED].concat()))
+        .mount(&upstream)
+        .await;
+    let cooling_for_7s = |id: &str| {
+        format!(
+            "  - model_name: anthropic/*\n    litellm_params:\n      model: anthropic/*\n      api_base: {}\n      api_key: test-key\n      cooldown_time: 7\n    model_info:\n      id: {id}\n",
+            upstream.uri()
+        )
+    };
+    let config = Config::from_yaml(&format!(
+        "model_list:\n{}{}router_settings:\n  allowed_fails: 0\n  cooldown_time: 30\n  num_retries: 0\ngeneral_settings:\n  master_key: gateway-key\n",
+        cooling_for_7s("wild-1"),
+        cooling_for_7s("wild-2"),
+    ))
+    .unwrap();
+    let app = global(litellm_gateway::router(
+        without_stores(inference_for(&config).await),
+        &config,
+    ));
+
+    stream_read_to_its_end(&app, "anthropic/claude-unlisted-9").await;
+    stream_read_to_its_end(&app, "anthropic/claude-unlisted-9").await;
+    let (status, refused) = stream_read_to_its_end(&app, "anthropic/claude-unlisted-9").await;
+
+    assert!(
+        status == 429
+            && refused.contains("Try again in 7 seconds")
+            && refused.contains("All deployments for selected model are in cooldown"),
+        "{status} {refused}"
+    );
+}
+
+/// A stream that goes out whole is a success of the model it served, so a model that mostly
+/// succeeds keeps its deployment, whether the group names one model or a wildcard pattern.
+#[rstest]
+#[case::a_named_group("primary", "anthropic/claude-unlisted-9", "primary")]
+#[case::a_wildcard_route("anthropic/*", "anthropic/*", "anthropic/claude-unlisted-9")]
+#[tokio::test]
+async fn a_mostly_served_model_keeps_its_deployment_through_a_minute_of_streams(
+    #[case] model_name: &str,
+    #[case] configured: &str,
+    #[case] requested: &str,
+) {
+    let first = MockServer::start().await;
+    let second = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(streamed(&[MESSAGE_START, TEXT, MESSAGE_END].concat()))
+        .up_to_n_times(20)
+        .with_priority(1)
+        .mount(&first)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(streamed(&[MESSAGE_START, OVERLOADED].concat()))
+        .with_priority(2)
+        .mount(&first)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(streamed(&[MESSAGE_START, TEXT, MESSAGE_END].concat()))
+        .mount(&second)
+        .await;
+    let entry = |id: &str, upstream: &MockServer, weight: u8| {
+        format!(
+            "  - model_name: {model_name}\n    litellm_params:\n      model: {configured}\n      api_base: {}\n      api_key: test-key\n      weight: {weight}\n    model_info:\n      id: {id}\n",
+            upstream.uri()
+        )
+    };
+    let config = Config::from_yaml(&format!(
+        "model_list:\n{}{}router_settings:\n  cooldown_time: 30\n  num_retries: 0\ngeneral_settings:\n  master_key: gateway-key\n",
+        entry("d1", &first, 1),
+        entry("d2", &second, 0),
+    ))
+    .unwrap();
+    let app = global(litellm_gateway::router(
+        without_stores(inference_for(&config).await),
+        &config,
+    ));
+
+    for _ in 0..26 {
+        let (status, _) = stream_read_to_its_end(&app, requested).await;
+        assert_eq!(status, 200);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert_eq!(
+        (
+            first.received_requests().await.unwrap().len(),
+            second.received_requests().await.unwrap().len()
+        ),
+        (26, 0),
+        "the deployment that served 20 of its 25 streams takes the next one"
+    );
+}
+
+#[tokio::test]
 async fn a_stream_that_ends_cleanly_keeps_its_deployment_serving() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))

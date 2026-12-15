@@ -14,6 +14,7 @@ litellm-cache-memory.workspace = true
 litellm-config.workspace = true
 litellm-python-compat.workspace = true
 litellm-redis-client.workspace = true
+litellm-router-types.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -10,6 +10,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use litellm_router_types::CooldownId;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
@@ -179,6 +180,75 @@ pub(crate) fn batch_cooldown_id(id: &str) -> String {
     format!("{id}:batch-calls")
 }
 
+/// The typed identity of one model on a wildcard deployment.
+pub(crate) fn model_cooldown_id(id: &str, model: &str, batch: bool) -> CooldownId {
+    CooldownId::Model {
+        deployment_id: id.to_owned(),
+        model: model.to_owned(),
+        batch,
+    }
+}
+
+/// The model `deployment` was configured with: the pattern a filled copy came from, else its own.
+fn configured_model(deployment: &Deployment) -> &str {
+    deployment
+        .filled_from
+        .as_deref()
+        .unwrap_or(&deployment.params.model)
+}
+
+/// The one model a failure of `deployment` cools it for, given the model the failed call was
+/// `served` when that is not the deployment's own: a deployment configured with a wildcard pattern
+/// serves every model the pattern fills in, so one of them failing leaves the others routable.
+pub(crate) fn wildcard_model<'a>(
+    deployment: &'a Deployment,
+    served: Option<&'a str>,
+) -> Option<&'a str> {
+    let model = served.unwrap_or(&deployment.params.model);
+    (configured_model(deployment).contains('*') && !model.contains('*')).then_some(model)
+}
+
+/// The identity under which a call's cooldown and outcomes are stored.
+pub(crate) fn cooldown_scope(
+    deployment: &Deployment,
+    served: Option<&str>,
+    batch_call: bool,
+) -> CooldownId {
+    match wildcard_model(deployment, served) {
+        Some(model) => model_cooldown_id(&deployment.id, model, batch_call),
+        None if batch_call => CooldownId::Deployment(batch_cooldown_id(&deployment.id)),
+        None => CooldownId::Deployment(deployment.id.clone()),
+    }
+}
+
+/// Every identity a candidate reads, paired with its configured deployment id.
+pub fn cooldown_scopes(
+    deployments: &[Arc<Deployment>],
+    batch_call: bool,
+) -> Vec<(CooldownId, String)> {
+    deployments
+        .iter()
+        .flat_map(|deployment| {
+            let owner = deployment.id.clone();
+            let model = wildcard_model(deployment, None)
+                .map(|model| model_cooldown_id(&deployment.id, model, false));
+            let batch =
+                batch_call.then(|| CooldownId::Deployment(batch_cooldown_id(&deployment.id)));
+            let model_batch = batch_call
+                .then(|| {
+                    wildcard_model(deployment, None)
+                        .map(|model| model_cooldown_id(&deployment.id, model, true))
+                })
+                .flatten();
+            std::iter::once(CooldownId::Deployment(deployment.id.clone()))
+                .chain(model)
+                .chain(batch)
+                .chain(model_batch)
+                .map(move |id| (id, owner.clone()))
+        })
+        .collect()
+}
+
 /// `_core_team_model_has_alternatives`: another routable deployment serves the deployment's team
 /// public name.
 pub(crate) fn team_model_has_alternatives(
@@ -269,10 +339,14 @@ impl CooldownRule {
 }
 
 /// `_should_run_cooldown_logic`: the failure, the deployment or the router rules a cooldown out
-/// before any counting.
+/// before any counting. A deployment whose model is a wildcard pattern never cools as a whole, since
+/// that would cover every model the pattern fills in, only for one model it serves (`per_model`);
+/// nor does one `provider_default_deployment_ids` holds. One configured with a single model cools
+/// as a whole, also when a pattern routes to it, since the registry lists it as no provider default.
 fn skips_cooldown_logic(
     settings: &Settings,
     deployment: &Deployment,
+    per_model: bool,
     failure: &AttemptError,
     cooldown: Duration,
 ) -> bool {
@@ -285,26 +359,30 @@ fn skips_cooldown_logic(
     let policy = deployment.model_info.allowed_fails_policy.as_ref();
     let status_cools =
         is_cooldown_required(failure) || deployment_allowed_fails(policy, failure).is_some();
-    let provider_default = settings
-        .provider_default_deployment_ids
-        .contains(&deployment.id);
+    let exempt_whole = !per_model
+        && (configured_model(deployment).contains('*')
+            || settings
+                .provider_default_deployment_ids
+                .contains(&deployment.id));
     caller_owned
         || cooldown.is_zero()
         || settings.disable_cooldowns
         || !status_cools
-        || provider_default
+        || exempt_whole
 }
 
 /// `_should_run_cooldown_logic` and the branches of `_should_cooldown_deployment`, as the rule a
-/// failure of `deployment` follows when it would cool it down for `cooldown`.
+/// failure of `deployment` follows when it would cool it down for `cooldown`, for one model it
+/// serves when `per_model`.
 pub(crate) fn cooldown_rule(
     settings: &Settings,
     deployment: &Deployment,
+    per_model: bool,
     shape: GroupShape,
     failure: &AttemptError,
     cooldown: Duration,
 ) -> CooldownRule {
-    if skips_cooldown_logic(settings, deployment, failure, cooldown) {
+    if skips_cooldown_logic(settings, deployment, per_model, failure, cooldown) {
         return CooldownRule::Never;
     }
     let status = failure.cooldown_status();
@@ -412,42 +490,53 @@ impl<'a, C: RouterCache> Health<'a, C> {
     /// The ids among `ids` with an unexpired cooldown (`async_get_active_cooldowns`).
     pub async fn active_cooldowns(
         &self,
-        ids: &[String],
-    ) -> Result<Vec<(String, CooldownValue)>, Error> {
-        let values = self.cache.get_cooldowns(ids).await?;
-        let now = self.now();
+        ids: &[CooldownId],
+    ) -> Result<Vec<(CooldownId, CooldownValue)>, Error> {
+        let values = self.unexpired_cooldowns(ids).await?;
         Ok(ids
             .iter()
             .zip(values)
-            .filter_map(|(id, value)| {
-                let value = value?;
-                (value.timestamp + value.cooldown_time - now > 0.0).then(|| (id.clone(), value))
-            })
+            .filter_map(|(id, value)| Some((id.clone(), value?)))
             .collect())
     }
 
-    /// [`Self::active_cooldowns`] for a call, which on a batch or file call (`batch_call`) also
-    /// finds the cooldowns covering only those calls, each under its deployment's own id.
+    /// The cooldown of each of `ids`, in order, `None` for one without or past its end.
+    async fn unexpired_cooldowns(
+        &self,
+        ids: &[CooldownId],
+    ) -> Result<Vec<Option<CooldownValue>>, Error> {
+        let values = self.cache.get_cooldowns(ids).await?;
+        let now = self.now();
+        Ok(values
+            .into_iter()
+            .map(|value| value.filter(|value| value.timestamp + value.cooldown_time - now > 0.0))
+            .collect())
+    }
+
+    /// The cooling deployments among a call's `deployments`, each under its own id. A copy of a
+    /// wildcard deployment also cools for the model it serves alone, and on a batch or file call
+    /// (`batch_call`) a deployment also cools for those calls alone ([`cooldown_scope`]).
     pub async fn cooling(
         &self,
-        ids: &[String],
+        deployments: &[Arc<Deployment>],
         batch_call: bool,
     ) -> Result<Vec<(String, CooldownValue)>, Error> {
-        if !batch_call {
-            return self.active_cooldowns(ids).await;
+        let scopes = cooldown_scopes(deployments, batch_call);
+        let (ids, owners): (Vec<CooldownId>, Vec<String>) = scopes.into_iter().unzip();
+        let values = self.unexpired_cooldowns(&ids).await?;
+        let mut found: std::collections::HashMap<String, CooldownValue> =
+            std::collections::HashMap::with_capacity(deployments.len());
+        for (owner, value) in owners.into_iter().zip(values) {
+            if let Some(value) = value {
+                found.entry(owner).or_insert(value);
+            }
         }
-        let batch_ids: Vec<String> = ids.iter().map(|id| batch_cooldown_id(id)).collect();
-        let found = self
-            .active_cooldowns(&[ids, batch_ids.as_slice()].concat())
-            .await?;
-        Ok(ids
+        Ok(deployments
             .iter()
-            .zip(&batch_ids)
-            .filter_map(|(id, batch_id)| {
+            .filter_map(|deployment| {
                 found
-                    .iter()
-                    .find(|(cooled, _)| cooled == id || cooled == batch_id)
-                    .map(|(_, value)| (id.clone(), value.clone()))
+                    .get(deployment.id.as_str())
+                    .map(|value| (deployment.id.clone(), value.clone()))
             })
             .collect())
     }
@@ -455,7 +544,7 @@ impl<'a, C: RouterCache> Health<'a, C> {
     /// `add_deployment_to_cooldown`.
     pub async fn add_cooldown(
         &self,
-        id: &str,
+        id: impl Into<CooldownId>,
         failure: &AttemptError,
         cooldown: Duration,
     ) -> Result<(), Error> {
@@ -465,23 +554,40 @@ impl<'a, C: RouterCache> Health<'a, C> {
             timestamp: self.now(),
             cooldown_time: cooldown.as_secs_f64(),
         };
-        self.cache.put_cooldown(id, &value, cooldown).await?;
+        self.cache
+            .put_cooldown(&id.into(), &value, cooldown)
+            .await?;
         Ok(())
     }
 
     /// The successes and fails this worker saw this minute.
-    pub async fn outcomes_this_minute(&self, id: &str) -> Result<Outcomes, Error> {
-        Ok(self.cache.get_outcomes(id).await?)
+    pub async fn outcomes_this_minute(&self, id: impl Into<CooldownId>) -> Result<Outcomes, Error> {
+        Ok(self.cache.get_outcomes(&id.into()).await?)
     }
 
     /// `increment_deployment_successes_for_current_minute`.
-    pub async fn count_success(&self, id: &str) -> Result<(), Error> {
-        Ok(self.cache.count_success(id).await?)
+    pub async fn count_success(&self, id: impl Into<CooldownId>) -> Result<(), Error> {
+        Ok(self.cache.count_success(&id.into()).await?)
     }
 
     /// `increment_deployment_failures_for_current_minute`.
-    pub async fn count_failure(&self, id: &str) -> Result<(), Error> {
-        Ok(self.cache.count_failure(id).await?)
+    pub async fn count_failure(&self, id: impl Into<CooldownId>) -> Result<(), Error> {
+        Ok(self.cache.count_failure(&id.into()).await?)
+    }
+
+    /// [`Self::count_failure`] under `scope`, and under the deployment's own id too when `scope` is
+    /// one model it serves: that model's count decides its cooldown, and the deployment's own count
+    /// stays what a reader of the whole deployment sees, such as the dynamic rate limiter.
+    pub async fn count_failure_in(
+        &self,
+        deployment_id: &str,
+        scope: &CooldownId,
+    ) -> Result<(), Error> {
+        self.count_failure(scope).await?;
+        if matches!(scope, CooldownId::Model { .. }) {
+            self.count_failure(deployment_id).await?;
+        }
+        Ok(())
     }
 
     /// Cooldown duration precedence from `deployment_callback_on_failure`: the deployment's
@@ -527,29 +633,44 @@ impl<'a, C: RouterCache> Health<'a, C> {
         if failure.outside_deployment {
             return Ok(None);
         }
-        self.count_failure(&deployment.id).await?;
+        self.count_failure_in(&deployment.id, &cooldown_scope(deployment, None, false))
+            .await?;
         let cooldown = Self::cooldown_for_call(settings, deployment, call_cooldown, failure);
-        self.cool_down_after(settings, deployment, shape, failure, cooldown)
+        self.cool_down_after(settings, deployment, None, shape, failure, cooldown)
             .await
     }
 
     /// `set_cooldown_deployments` for a failure already counted: cool the deployment down for
-    /// `cooldown` when the rules say so. Returns the cooldown applied, if any.
+    /// `cooldown` when the rules say so, given the model the failed call was `served` when
+    /// `deployment` is the configured one rather than the copy that served it. A wildcard
+    /// deployment's failures count and cool for that model alone ([`cooldown_scope`]). Returns
+    /// the cooldown applied, if any.
     pub async fn cool_down_after(
         &self,
         settings: &Settings,
         deployment: &Deployment,
+        served: Option<&str>,
         shape: GroupShape,
         failure: &AttemptError,
         cooldown: Duration,
     ) -> Result<Option<Duration>, Error> {
-        let cools = match cooldown_rule(settings, deployment, shape, failure, cooldown) {
+        let model = wildcard_model(deployment, served);
+        let scope = cooldown_scope(deployment, served, false);
+        let rule = cooldown_rule(
+            settings,
+            deployment,
+            model.is_some(),
+            shape,
+            failure,
+            cooldown,
+        );
+        let cools = match rule {
             CooldownRule::Never => false,
             CooldownRule::Ratio {
                 status,
                 single_deployment,
             } => {
-                let outcomes = self.outcomes_this_minute(&deployment.id).await?;
+                let outcomes = self.outcomes_this_minute(&scope).await?;
                 CooldownRule::ratio_cools(status, single_deployment, outcomes)
             }
             // `should_cooldown_based_on_allowed_fails_policy`: count this failure, then compare.
@@ -560,7 +681,7 @@ impl<'a, C: RouterCache> Health<'a, C> {
             } => {
                 let fails = self
                     .cache
-                    .increment_allowed_fails(&deployment.id, suffix.as_deref(), ttl)
+                    .increment_allowed_fails(&scope, suffix.as_deref(), ttl)
                     .await?;
                 fails > allowed
             }
@@ -568,12 +689,8 @@ impl<'a, C: RouterCache> Health<'a, C> {
         if !cools {
             return Ok(None);
         }
-        debug!(deployment_id = %deployment.id, cooldown_seconds = cooldown.as_secs_f64(), batch_calls_only = shape.batch_calls_only, "cooling deployment down");
-        let id = if shape.batch_calls_only {
-            batch_cooldown_id(&deployment.id)
-        } else {
-            deployment.id.clone()
-        };
+        let id = cooldown_scope(deployment, served, shape.batch_calls_only);
+        debug!(deployment_id = %deployment.id, cooldown_id = ?id, cooldown_seconds = cooldown.as_secs_f64(), "cooling deployment down");
         self.add_cooldown(&id, failure, cooldown).await?;
         Ok(Some(cooldown))
     }
@@ -589,7 +706,10 @@ impl<'a, C: RouterCache> Health<'a, C> {
         tracks: bool,
     ) -> Result<(), Error> {
         callbacks
-            .record(OutcomeWrite::Success, self.count_success(&deployment.id))
+            .record(
+                OutcomeWrite::Success,
+                self.count_success(&cooldown_scope(deployment, None, false)),
+            )
             .await?;
         if !tracks {
             return Ok(());
@@ -1016,10 +1136,6 @@ mod tests {
         router(serde_json::json!({"disable_cooldowns": true}), RouterDynamicConfig::default()),
         serde_json::json!({}), AMONG_OTHERS, server_error(), CooldownRule::Never
     )]
-    #[case::a_provider_default_deployment(
-        router(serde_json::json!({"provider_default_deployment_ids": ["a"]}), RouterDynamicConfig::default()),
-        serde_json::json!({}), AMONG_OTHERS, server_error(), CooldownRule::Never
-    )]
     #[case::a_lone_deployment_out_of_credit(
         defaults(), serde_json::json!({}), ALONE_WITH_A_FALLBACK, failed(FailureKind::Other, 402), CooldownRule::Never
     )]
@@ -1034,7 +1150,72 @@ mod tests {
         #[case] expected: CooldownRule,
     ) {
         let deployment = Deployment::from_spec(deployment("a", info)).unwrap();
-        let rule = cooldown_rule(&settings, &deployment, shape, &failure, MINUTE);
+        let rule = cooldown_rule(&settings, &deployment, false, shape, &failure, MINUTE);
+        assert_eq!(rule, expected);
+    }
+
+    /// A deployment whose model is a wildcard pattern never cools as a whole, since that covers
+    /// every model the pattern fills in, whatever routes to it: its own pattern `model_name` (a
+    /// provider default) or a team's pattern public name. It cools for one model it serves. One
+    /// whose model names one model cools as a whole, also when a pattern `model_name` routes to it,
+    /// unless `provider_default_deployment_ids` was set to hold it.
+    #[rstest]
+    #[case::a_provider_default_as_a_whole(
+        "chat/*",
+        "anthropic/*",
+        true,
+        false,
+        CooldownRule::Never
+    )]
+    #[case::a_provider_default_for_one_model(
+        "chat/*",
+        "anthropic/*",
+        true,
+        true,
+        ratio(500, false)
+    )]
+    #[case::a_team_copy_as_a_whole("team-copy", "anthropic/*", false, false, CooldownRule::Never)]
+    #[case::a_pattern_route_to_one_model(
+        "chat/*",
+        "anthropic/claude-a",
+        false,
+        false,
+        ratio(500, false)
+    )]
+    #[case::an_assigned_provider_default(
+        "named",
+        "anthropic/claude-a",
+        true,
+        false,
+        CooldownRule::Never
+    )]
+    fn only_a_whole_cooldown_of_a_wildcard_model_or_a_provider_default_is_skipped(
+        #[case] model_name: &str,
+        #[case] model: &str,
+        #[case] listed: bool,
+        #[case] per_model: bool,
+        #[case] expected: CooldownRule,
+    ) {
+        let spec: DeploymentSpec = serde_json::from_value(serde_json::json!({
+            "model_name": model_name,
+            "litellm_params": {"model": model},
+            "model_info": {"id": "a"},
+        }))
+        .unwrap();
+        let deployment = Deployment::from_spec(spec).unwrap();
+        let provider_defaults: &[&str] = if listed { &["a"] } else { &[] };
+        let settings = router(
+            serde_json::json!({"provider_default_deployment_ids": provider_defaults}),
+            RouterDynamicConfig::default(),
+        );
+        let rule = cooldown_rule(
+            &settings,
+            &deployment,
+            per_model,
+            AMONG_OTHERS,
+            &server_error(),
+            MINUTE,
+        );
         assert_eq!(rule, expected);
     }
 
@@ -1044,6 +1225,7 @@ mod tests {
         let rule = cooldown_rule(
             &defaults(),
             &deployment,
+            false,
             AMONG_OTHERS,
             &server_error(),
             Duration::ZERO,
@@ -1202,7 +1384,7 @@ mod tests {
         let cache = &cache;
         let next = |suffix| async move {
             cache
-                .increment_allowed_fails("a", suffix, MINUTE)
+                .increment_allowed_fails(&"a".into(), suffix, MINUTE)
                 .await
                 .unwrap()
         };

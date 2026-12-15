@@ -28,6 +28,7 @@ from litellm.router_api import RoutingContext
 from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2, PrefetchedUsage
 from litellm.router_utils import routing_prefetch
 from litellm.router_utils.cooldown_cache import CooldownCache
+from litellm.router_utils.cooldown_handlers import wildcard_cooldown_id
 from litellm.router_utils.routing_prefetch import arm_cooldowns, read_cooldowns
 from litellm.router_utils.routing_read_batch import RoutingReadBatch
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
@@ -295,7 +296,7 @@ def _router_recording_cooldown_reads() -> tuple[Router, FakeCooldowns]:
                 "model_info": {"id": "dep-other"},
             },
         ],
-        model_group_alias={"claude-alias": _MODEL_GROUP},
+        model_group_alias={"claude-alias": _MODEL_GROUP, "wild-alias": "openai/gpt-4o"},
         routing_strategy="simple-shuffle",
     )
     router.cooldown_cache = CooldownCache(store=RouterCooldownStore(handle), default_cooldown_time=60)
@@ -315,6 +316,12 @@ _CLAUDE: Final = frozenset({"dep-a", "dep-b"})
 _WILD: Final = frozenset({"dep-wild"})
 
 
+def _scope(deployment_id: str, served_model: str) -> object:
+    scope: Final = wildcard_cooldown_id(deployment_id, "x/*", served_model)
+    assert scope is not None
+    return scope
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("armed_for", "routed", "reads", "pickable"),
@@ -324,7 +331,12 @@ _WILD: Final = frozenset({"dep-wild"})
         ),
         pytest.param(_MODEL_GROUP, _MODEL_GROUP, [_CLAUDE], _CLAUDE, id="group"),
         pytest.param("claude-alias", "claude-alias", [_CLAUDE], _CLAUDE, id="alias"),
-        pytest.param("openai/gpt-4o", "openai/gpt-4o", [_WILD], _WILD, id="wildcard"),
+        pytest.param(
+            "openai/gpt-4o", "openai/gpt-4o", [_WILD | {_scope("dep-wild", "openai/gpt-4o")}], _WILD, id="wildcard"
+        ),
+        pytest.param(
+            "wild-alias", "wild-alias", [_WILD | {_scope("dep-wild", "openai/gpt-4o")}], _WILD, id="alias_to_wildcard"
+        ),
         pytest.param("other", _MODEL_GROUP, [frozenset({"dep-other"}), _CLAUDE], _CLAUDE, id="uncovered"),
         pytest.param("bedrock/nothing-serves-this", _MODEL_GROUP, [_CLAUDE], _CLAUDE, id="no_candidates_arms_nothing"),
     ],
@@ -350,6 +362,30 @@ async def test_the_request_cooldown_prefetch_reads_only_the_requested_groups_can
         picked: Final = await _pick(router, _MODEL_GROUP)
 
     assert (_reads(handle), picked in _CLAUDE) == ([_CLAUDE], True)
+
+
+@pytest.mark.asyncio
+async def test_request_prefetch_declares_team_only_wildcard_cooldowns():
+    handle = FakeCooldowns(has_redis=True)
+    router = Router(
+        model_list=[
+            {
+                "model_name": "private",
+                "litellm_params": {"model": "openai/*", "api_key": "test", "mock_response": "pong"},
+                "model_info": {"id": "team-deployment", "team_id": "team-1", "team_public_model_name": "public/*"},
+            }
+        ],
+        routing_strategy="simple-shuffle",
+    )
+    router.cooldown_cache = CooldownCache(store=RouterCooldownStore(handle), default_cooldown_time=60)
+    request_kwargs = {"metadata": {"user_api_key_team_id": "team-1"}}
+    with request_redis_batch_scope(native_factory=FakeNatives(), native_send_factory=fake_send):
+        RoutingContext(router).arm_read_prefetch("public/gpt-4o", request_kwargs)
+        assert _reads(handle) == [frozenset({"team-deployment", _scope("team-deployment", "openai/gpt-4o")})]
+        deployment = await router.async_get_available_deployment(
+            model="public/gpt-4o", messages=_PING, request_kwargs=request_kwargs
+        )
+    assert deployment["model_info"]["id"] == "team-deployment"
 
 
 def _user_entry() -> tuple[_CacheEntry, LiteLLM_UserTable]:

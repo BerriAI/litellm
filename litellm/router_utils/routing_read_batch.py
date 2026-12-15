@@ -5,6 +5,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Final
 
 from litellm._logging import verbose_router_logger
+from litellm.redis.stores.router_cooldowns.types import CooldownId
 from litellm.redis.stores.router_usage import UsageCounter
 from litellm.router_deprecated import renamed_router_param
 from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2, PrefetchedUsage
@@ -30,17 +31,17 @@ class RoutingPrefetch:
         ctx: "RoutingContext",
         usage_selector: LowestTPMLoggingHandler_v2 | None,
         deployments: Sequence[object],
-        model_ids: Collection[str] | None = None,
+        model_ids: Collection[CooldownId] | None = None,
     ) -> None:
         RoutingPrefetch.arm_cooldowns(ctx, model_ids)
         if usage_selector is not None:
             routing_prefetch.arm(usage_selector.usage, _selector_counters(usage_selector, deployments))
 
     @staticmethod
-    def arm_cooldowns(ctx: "RoutingContext", model_ids: Collection[str] | None = None) -> None:
+    def arm_cooldowns(ctx: "RoutingContext", model_ids: Collection[CooldownId] | None = None) -> None:
         """The cooldown read routing takes later, declared on the request's native pre-call batch now. Every
         deployment's when ``model_ids`` is not given."""
-        ids: Final = ctx.registry().names(kind="ids") if model_ids is None else sorted(model_ids)
+        ids: Final = ctx.registry().names(kind="ids") if model_ids is None else sorted(model_ids, key=repr)
         routing_prefetch.arm_cooldowns(ctx.health().cooldowns.cooldown_store, ids)
 
     @staticmethod
@@ -88,7 +89,7 @@ class RoutingReadBatch:
             self.read_usage(healthy_deployments, parent_otel_span),
         )
         verbose_router_logger.debug("retrieve cooldown models: %s", cooldowns)
-        return [model_id for model_id, _ in cooldowns]
+        return [model_id if isinstance(model_id, str) else model_id.deployment_id for model_id, _ in cooldowns]
 
     async def read_usage(self, deployments: Sequence[object], parent_otel_span: "Span | None") -> None:
         """The selector's tpm/rpm counters for ``deployments``, kept as ``prefetched_usage``."""

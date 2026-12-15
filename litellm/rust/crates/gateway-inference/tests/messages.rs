@@ -6,6 +6,8 @@ use axum::{
     body::{Body, to_bytes},
     http::Request,
 };
+use litellm_router_core::{AttemptError, FailureKind};
+use litellm_router_types::CooldownId;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -1372,4 +1374,229 @@ async fn azure_ai_keeps_the_inline_tools_beta_and_the_tool_it_adds_under_drop_pa
         tool_addition
     );
     assert_eq!(sent.headers["anthropic-beta"], "inline-tools-2026-09-15");
+}
+
+/// A wildcard copy's cooldown is scoped by the concrete model it served
+/// (`anthropic/claude-luna`), while the no-healthy error carries the alias's pattern
+/// (`anthropic/*`) as its display model. The gateway must read the cooldown ids the selection
+/// carried: the pattern's own deployments hold no cooldown under their bare ids, so an error that
+/// read only those would miss every cooling deployment.
+#[tokio::test]
+async fn no_healthy_error_names_the_wildcard_copies_cooling_under_their_served_model() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+            "type": "error", "error": {"type": "rate_limit_error", "message": "slow down"},
+        })))
+        .mount(&upstream)
+        .await;
+    let deployment = |id: &str| {
+        json!({"model_name": "anthropic/*", "model_info": {"id": id},
+            "litellm_params": {"model": "anthropic/claude-*", "api_base": upstream.uri(),
+                "api_key": "test-key"}})
+    };
+    let app = support::app_with_models(
+        json!([deployment("a"), deployment("b")]),
+        json!({"model_group_alias": {"anthropic/luna": "anthropic/*"}, "num_retries": 1}),
+    );
+    let ask = || {
+        json!({"model": "anthropic/luna", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]})
+    };
+
+    // Each attempt serves `anthropic/claude-luna` and cools that scope; both copies cool.
+    let first = support::post(app.clone(), "/v1/messages", ask()).await;
+    assert_eq!(first.status(), 429);
+
+    // The next request finds both copies cooling and is refused with their ids.
+    let refused = support::post(app, "/v1/messages", ask()).await;
+    assert_eq!(refused.status(), 429);
+    let body = support::json(refused).await;
+    assert_eq!(body["error"]["type"], "rate_limit_error");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("cooldown_list=['a', 'b']")
+            && message.contains("All deployments for selected model are in cooldown"),
+        "{message}"
+    );
+}
+
+/// Control: cooling one served model of a wildcard route must not refuse a sibling served model.
+/// The carried scopes are the concrete model each copy served, so `anthropic/claude-luna` cooling
+/// leaves `anthropic/claude-star` routable: that request reaches the provider and reads its error,
+/// never the router's "No deployments available" refusal.
+#[tokio::test]
+async fn a_cooled_wildcard_served_model_does_not_refuse_a_sibling_served_model() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+            "type": "error", "error": {"type": "rate_limit_error", "message": "slow down"},
+        })))
+        .mount(&upstream)
+        .await;
+    let deployment = |id: &str| {
+        json!({"model_name": "anthropic/*", "model_info": {"id": id},
+            "litellm_params": {"model": "anthropic/claude-*", "api_base": upstream.uri(),
+                "api_key": "test-key"}})
+    };
+    let app = support::app_with_models(
+        json!([deployment("a"), deployment("b")]),
+        json!({"model_group_alias": {"anthropic/luna": "anthropic/*"}, "num_retries": 1}),
+    );
+    let ask = |model: &str| {
+        json!({"model": model, "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]})
+    };
+
+    // Cool `anthropic/claude-luna` on both copies.
+    assert_eq!(
+        support::post(app.clone(), "/v1/messages", ask("anthropic/luna"))
+            .await
+            .status(),
+        429
+    );
+
+    // The sibling served model reaches the provider and reads its error, not a router refusal.
+    let sibling = support::post(app, "/v1/messages", ask("anthropic/star")).await;
+    assert_eq!(sibling.status(), 429);
+    let message = support::json(sibling).await["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(message, "slow down", "{message}");
+}
+
+/// A deployment `id` of `model_name` calling `model` at a provider no test call reaches.
+fn unreached(model_name: &str, id: &str, model: &str) -> Value {
+    json!({"model_name": model_name, "model_info": {"id": id},
+        "litellm_params": {"model": model, "api_base": "http://127.0.0.1:9", "api_key": "test-key"}})
+}
+
+fn ask(model: &str) -> Value {
+    json!({"model": model, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})
+}
+
+async fn refusal_message(response: axum::response::Response) -> String {
+    assert_eq!(response.status(), 429);
+    support::json(response).await["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Cools `id` on `gateway` for `seconds`, as a provider's rate limit does.
+async fn cool(gateway: &litellm_gateway::Gateway, id: impl Into<CooldownId>, seconds: u64) {
+    let failure = AttemptError::new(FailureKind::RateLimit, Some(429));
+    gateway
+        .router
+        .health(gateway.routing())
+        .add_cooldown(id, &failure, Duration::from_secs(seconds))
+        .await
+        .unwrap();
+}
+
+/// The cooldown of wildcard deployment `id` for `anthropic/claude-luna` alone.
+fn for_luna(id: &str) -> CooldownId {
+    CooldownId::Model {
+        deployment_id: id.to_owned(),
+        model: "anthropic/claude-luna".to_owned(),
+        batch: false,
+    }
+}
+
+/// A deployment is routable again only once every cooldown it carries has cleared, so the refusal
+/// waits for the soonest deployment to clear its longest cooldown: `a` cools for 12 seconds as a
+/// whole and for 120 for the model, `b` for 60 for the model, so the model is tried again in 60
+/// seconds, neither `a`'s shorter cooldown nor its longer one.
+#[tokio::test]
+async fn no_healthy_error_waits_for_the_deployment_that_clears_every_cooldown_first() {
+    let (app, gateway) = support::app_and_gateway_with_models(
+        json!([
+            unreached("anthropic/*", "a", "anthropic/claude-*"),
+            unreached("anthropic/*", "b", "anthropic/claude-*"),
+        ]),
+        json!({}),
+    );
+    cool(&gateway, "a", 12).await;
+    cool(&gateway, for_luna("a"), 120).await;
+    cool(&gateway, for_luna("b"), 60).await;
+
+    let message =
+        refusal_message(support::post(app, "/v1/messages", ask("anthropic/luna")).await).await;
+
+    assert!(
+        message.contains("Try again in 60 seconds")
+            && message.contains("All deployments for selected model are in cooldown"),
+        "{message}"
+    );
+}
+
+/// A routing group is a named pick, so its refusal answers for the model group its name resolves
+/// to, as Python's `_no_healthy_fallback_ids` does, never for the members its selection tried: with
+/// both members cooling it lists them, waits the router's `cooldown_time` rather than their
+/// cooldown, and does not report every deployment of the selected model cooling. A cooling wildcard
+/// deployment the pick never selected, whose pattern matches the group's name, is listed with them
+/// and changes neither.
+#[rstest]
+#[case::no_wildcard(false, "cooldown_list=['d1', 'd2']")]
+#[case::a_matching_wildcard(true, "cooldown_list=['d1', 'd2', 'unselected']")]
+#[tokio::test]
+async fn no_healthy_error_for_a_routing_group_does_not_answer_for_its_cooling_members(
+    #[case] overlap: bool,
+    #[case] cooling: &str,
+) {
+    let members = [
+        unreached("m1", "d1", "anthropic/claude-d1"),
+        unreached("m2", "d2", "anthropic/claude-d2"),
+    ];
+    let unselected = overlap.then(|| unreached("anthropic/*", "unselected", "anthropic/*"));
+    let (app, gateway) = support::app_and_gateway_with_models(
+        Value::Array(members.into_iter().chain(unselected).collect()),
+        json!({"cooldown_time": 7, "routing_groups": [
+            {"group_name": "anthropic/rg", "models": ["m1", "m2"], "routing_strategy": "simple-shuffle"},
+        ]}),
+    );
+    cool(&gateway, "d1", 45).await;
+    cool(&gateway, "d2", 45).await;
+    if overlap {
+        cool(&gateway, "unselected", 30).await;
+    }
+
+    let message =
+        refusal_message(support::post(app, "/v1/messages", ask("anthropic/rg")).await).await;
+
+    assert!(
+        message.contains(cooling)
+            && message.contains("Try again in 7 seconds")
+            && !message.contains("All deployments for selected model are in cooldown"),
+        "{message}"
+    );
+}
+
+/// A routing group whose members are wildcard deployments fills each member with the model its
+/// name asks for, so a member cools for that model alone. The refusal lists the members cooling
+/// that way, while it still answers for the model group the name resolves to.
+#[rstest]
+#[tokio::test]
+async fn no_healthy_error_for_a_routing_group_lists_its_members_cooling_for_the_served_model() {
+    let (app, gateway) = support::app_and_gateway_with_models(
+        json!([
+            unreached("public/*", "w1", "anthropic/*"),
+            unreached("public/*", "w2", "anthropic/*"),
+        ]),
+        json!({"cooldown_time": 7, "routing_groups": [
+            {"group_name": "public/x", "models": ["public/*"], "routing_strategy": "simple-shuffle"},
+        ]}),
+    );
+    let for_x = |id: &str| CooldownId::Model {
+        deployment_id: id.to_owned(),
+        model: "anthropic/x".to_owned(),
+        batch: false,
+    };
+    cool(&gateway, for_x("w1"), 45).await;
+    cool(&gateway, for_x("w2"), 45).await;
+
+    let message = refusal_message(support::post(app, "/v1/messages", ask("public/x")).await).await;
+
+    assert!(message.contains("cooldown_list=['w1', 'w2']"), "{message}");
 }

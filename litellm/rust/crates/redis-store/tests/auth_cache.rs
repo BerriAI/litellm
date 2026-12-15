@@ -18,6 +18,7 @@ use litellm_redis_store::{
     router_cooldowns::RouterCooldowns,
 };
 use litellm_redis_testing::{RedisDeployment, Topology};
+use litellm_router_types::CooldownId;
 use rstest::rstest;
 use support::{COOLDOWN_POLICY, connect, connect_observed, remote, within};
 use tokio::runtime::Handle;
@@ -823,7 +824,10 @@ async fn pre_call_writes_and_reads_ride_one_pipeline_with_the_cooldown_read(
         )
         .unwrap();
     let active = cooldowns
-        .active(RedisSend::PreCall(&request), &["dep-a".to_owned()])
+        .active(
+            RedisSend::PreCall(&request),
+            &[CooldownId::Deployment("dep-a".to_owned())],
+        )
         .unwrap();
     let written = store
         .declare_set(

@@ -463,7 +463,10 @@ impl RouterCoreHandle {
             router
                 .report_failure(&PythonRouterCache, &id, &failure, report)
                 .await
-                .map(|cooldown| Finish::Reported { cooldown })
+                .map(|reported| {
+                    let (cooldown, model) = reported.map_or((None, None), |(d, m)| (Some(d), m));
+                    Finish::Reported { cooldown, model }
+                })
         }))
     }
 
@@ -503,12 +506,13 @@ impl RouterCoreHandle {
         }))
     }
 
-    /// Count a success against `id`, configured or not; ends with `done` (`counted`: whether it
-    /// counted one). `callbacks`: see `report_failure`.
-    #[pyo3(signature = (id, callbacks=None))]
+    /// Count a success against `id`, configured or not, for the model it served (`usage_model`);
+    /// ends with `done` (`counted`: whether it counted one). `callbacks`: see `report_failure`.
+    #[pyo3(signature = (id, usage_model=None, callbacks=None))]
     fn count_success(
         &self,
         id: &str,
+        usage_model: Option<String>,
         callbacks: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<RouterCall> {
         let router = self.router.clone();
@@ -516,7 +520,7 @@ impl RouterCoreHandle {
         let callbacks = outcome_callbacks(callbacks)?;
         Ok(RouterCall::new(async move {
             router
-                .count_success(&PythonRouterCache, &id, callbacks)
+                .count_success(&PythonRouterCache, &id, usage_model.as_deref(), callbacks)
                 .await
                 .map(|counted| Finish::SuccessCounted { counted })
         }))
@@ -1504,9 +1508,19 @@ fn error_items(dict: &Bound<'_, PyDict>, error: &Error) -> PyResult<()> {
             dict.set_item("error_detail", format!("{until} {timezone}"))
         }
         Error::NoHealthyDeployments {
-            request_ids: Some(ids),
+            request_ids,
+            resolved_via_wildcard,
+            cooldown_scopes,
             ..
-        } => dict.set_item("error_request_ids", PyList::new(dict.py(), ids)?),
+        } => {
+            if let Some(ids) = request_ids {
+                dict.set_item("error_request_ids", PyList::new(dict.py(), ids)?)?;
+            }
+            dict.set_item("error_resolved_via_wildcard", resolved_via_wildcard)?;
+            let scopes =
+                serde_json::to_value(cooldown_scopes).expect("cooldown identities serialize");
+            dict.set_item("error_cooldown_scopes", to_py(dict.py(), &scopes)?)
+        }
         Error::NonNumericWeight { metric } => dict.set_item("error_detail", metric),
         Error::MissingRoutingGroup { group } => dict.set_item("error_model", group),
         Error::ModelInfo { exception, detail } => {
@@ -1804,6 +1818,8 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
             routed,
             target_order,
             candidate_ids,
+            cooldown_scopes,
+            resolved_via_wildcard,
             retry,
             fallback_depth,
             fallback_level,
@@ -1829,6 +1845,10 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
             dict.set_item("model_group", model_group)?;
             dict.set_item("target_order", target_order)?;
             dict.set_item("candidate_ids", PyList::new(py, candidate_ids)?)?;
+            let scopes =
+                serde_json::to_value(cooldown_scopes).expect("cooldown identities serialize");
+            dict.set_item("cooldown_scopes", to_py(py, &scopes)?)?;
+            dict.set_item("resolved_via_wildcard", resolved_via_wildcard)?;
             dict.set_item("retry", retry)?;
             dict.set_item("fallback_depth", fallback_depth)?;
             dict.set_item("fallback_level", fallback_level)?;
@@ -1981,8 +2001,9 @@ fn done_items(dict: &Bound<'_, PyDict>, finish: Finish) -> PyResult<()> {
             dict.set_item("model_group", model_group)?;
             dict.set_item("deployment", to_py(dict.py(), &deployment)?)
         }
-        Finish::Reported { cooldown } => {
+        Finish::Reported { cooldown, model } => {
             dict.set_item("cooled", cooldown.is_some())?;
+            dict.set_item("cooled_model", model)?;
             dict.set_item("cooldown_time", cooldown.map(|c| c.as_secs_f64()))
         }
         Finish::Built(built) => {

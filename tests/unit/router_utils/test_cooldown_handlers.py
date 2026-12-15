@@ -12,6 +12,7 @@ from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
+import openai
 import pytest
 import respx
 
@@ -25,7 +26,7 @@ from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_cooldowns import RouterCooldowns, RouterCooldownStore
 from litellm.router_api import RoutingContext
-from litellm.router_utils.cooldown_cache import CooldownCache, CooldownCacheValue
+from litellm.router_utils.cooldown_cache import CooldownCache, CooldownCacheValue, ModelCooldownId
 from litellm.router_utils.cooldown_callbacks import router_cooldown_event_callback
 from litellm.router_utils.cooldown_handlers import (
     _get_deployment_cooldown_policy,
@@ -41,11 +42,14 @@ from litellm.router_utils.cooldown_handlers import (
     get_cooldown_deployments,
     is_deployment_stream_ttft_expiry,
     is_failure_outside_selected_deployment,
+    is_resource_lookup_not_found,
     is_response_lookup_not_found,
     is_stream_stall,
+    is_video_lookup_not_found,
     mark_advisor_orchestration_failure,
     set_cooldown_deployments,
     should_cooldown_based_on_allowed_fails_policy,
+    wildcard_cooldown_id,
 )
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
     get_deployment_failures_for_current_minute,
@@ -167,7 +171,9 @@ def _ctx_double(
     ctx.settings.return_value.allowed_fails_policy = None
     ctx.settings.return_value.allowed_fails_for.return_value = None
     ctx.health.return_value.store = store if store is not None else DualCache(in_memory_cache=InMemoryCache())
-    ctx.health.return_value.cooldowns = CooldownCache(RouterCooldownStore(connect(None).router_cooldowns()), cooldown_time)
+    ctx.health.return_value.cooldowns = CooldownCache(
+        RouterCooldownStore(connect(None).router_cooldowns()), cooldown_time
+    )
     return ctx
 
 
@@ -457,7 +463,9 @@ class TestShouldCooldownBasedOnDeploymentPolicy:
 class TestShouldCooldownBasedOnAllowedFailsPolicy:
     def _make_router(self, cooldown_time: float = 60.0, store: RouterCooldowns | None = None) -> MagicMock:
         ctx: Final = _ctx_double(cooldown_time=cooldown_time, allowed_fails=0)
-        ctx.health.return_value.cooldowns = CooldownCache(store or RouterCooldownStore(connect(None).router_cooldowns()), cooldown_time)
+        ctx.health.return_value.cooldowns = CooldownCache(
+            store or RouterCooldownStore(connect(None).router_cooldowns()), cooldown_time
+        )
         return ctx
 
     def test_cooldown_time_override_zero_is_not_falsy(self):
@@ -928,8 +936,6 @@ class TestCooldownCacheTTLCorrection:
         assert result == ([("deployment", value)] if active else [])
 
 
-
-
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestSingleDeploymentModelGroupProtection:
     def test_generic_allowed_fails_does_not_bypass_single_deployment_protection(self):
@@ -1179,8 +1185,6 @@ class TestCallerScopedOAuthAuthFailureCooldown:
         assert get_cooldown_deployments(RoutingContext(router), parent_otel_span=None) == [model_id]
 
 
-
-
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestPerUserCopilotAuthFailureCooldown:
     @staticmethod
@@ -1263,10 +1267,6 @@ class TestPerUserCopilotAuthFailureCooldown:
             )
         assert get_deployment_failures_for_current_minute(RoutingContext(router), model_id) == 1
         assert get_cooldown_deployments(RoutingContext(router), parent_otel_span=None) == [model_id]
-
-
-
-
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
@@ -2709,6 +2709,109 @@ async def test_bad_request_error_does_not_cool_down_a_deployment(
     assert tuple(cooldown_deployments) == ()
 
 
+_OPENAI_NOT_FOUND: Final = httpx.Response(
+    404, json={"error": {"message": "not found", "type": "invalid_request_error", "param": None, "code": None}}
+)
+
+
+def _openai_wildcard(deployment_id: str, weight: int) -> DeploymentTypedDict:
+    return {
+        "model_name": "openai/*",
+        "litellm_params": {"model": "openai/*", "api_key": "test-key", "weight": weight},
+        "model_info": {"id": deployment_id},
+    }
+
+
+_MISSING_RESOURCE_CALLS: Final[Mapping[str, Callable[[Router], Awaitable[object]]]] = {
+    "file-content": lambda router: router.afile_content(model="openai/gpt-4o", file_id="file-missing"),
+    "vector-store": lambda router: router.avector_store_retrieve(model="openai/gpt-4o", vector_store_id="vs_missing"),
+    "vector-store-file": lambda router: router.avector_store_file_retrieve(
+        model="openai/gpt-4o", vector_store_id="vs_missing", file_id="file-missing"
+    ),
+    "fine-tuning-job": lambda router: router.aretrieve_fine_tuning_job(
+        model="openai/gpt-4o", fine_tuning_job_id="ftjob-missing"
+    ),
+    "container-upload": lambda router: router.aupload_container_file(
+        model="openai/gpt-4o", container_id="cntr_missing", file=("notes.txt", b"hi")
+    ),
+    "batch-cancel": lambda router: router.acancel_batch(model="openai/gpt-4o", batch_id="batch_missing"),
+}
+
+
+async def _raised_status(call: Awaitable[object]) -> object:
+    try:
+        _ = await call
+    except Exception as error:  # noqa: BLE001  # each resource call raises its own client's 404 class
+        return getattr(error, "status_code", None)
+    return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", sorted(_MISSING_RESOURCE_CALLS))
+async def test_a_missing_resource_never_cools_a_wildcard_deployment_for_its_model(
+    operation: str,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.route(host="api.openai.com").mock(return_value=_OPENAI_NOT_FOUND)
+    router: Final = Router(model_list=[_openai_wildcard("w1", 1), _openai_wildcard("w2", 0)], num_retries=0)
+
+    status: Final = await _raised_status(_MISSING_RESOURCE_CALLS[operation](router))
+
+    assert (status, len(route.calls)) == (404, 1)
+    assert (await _picked_id(router, "openai/gpt-4o"), router.health().failures_this_minute("w1")) == ("w1", 0), (
+        "a missing resource says nothing about the model, so it neither cools nor counts"
+    )
+
+
+@pytest.mark.parametrize(
+    ("status_code", "operation", "expected"),
+    [
+        (404, "afile_content", True),
+        (404, "aretrieve_fine_tuning_job", True),
+        (404, "avector_store_file_retrieve", True),
+        (404, "aupload_container_file", True),
+        (404, "alist_containers", True),
+        (404, "aget_skill", True),
+        (404, "acancel_interaction", True),
+        (404, "adelete_agent", True),
+        (404, "avideo_list", True),
+        (404, "acancel_batch", True),
+        ("404", "avector_store_retrieve", True),
+        (404, "acompletion", False),
+        (404, "aresponses", False),
+        (404, "acreate_fine_tuning_job", False),
+        (404, None, False),
+        (500, "avector_store_retrieve", False),
+        (429, "afile_content", False),
+    ],
+)
+def test_is_resource_lookup_not_found(status_code: object, operation: str | None, expected: bool) -> None:
+    error: Final = litellm.NotFoundError(message="gone", llm_provider="openai", model="gpt-4o")
+    error.status_code = status_code  # pyright: ignore[reportAttributeAccessIssue]  # a provider can set the status as text
+
+    assert is_resource_lookup_not_found(error, operation) is expected
+
+
+@pytest.mark.asyncio
+async def test_a_model_404_still_cools_a_wildcard_deployment_for_its_model(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(return_value=_OPENAI_NOT_FOUND)
+    router: Final = Router(model_list=[_openai_wildcard("w1", 1), _openai_wildcard("w2", 0)], num_retries=0)
+
+    with pytest.raises(litellm.NotFoundError):
+        await router.acompletion(model="openai/gpt-4o", messages=[{"role": "user", "content": "hi"}])
+
+    assert (await _picked_id(router, "openai/gpt-4o-mini"), await _picked_id(router, "openai/gpt-4o")) == (
+        "w1",
+        "w2",
+    )
+
+
 async def _complete_like_the_proxy(router: Router, model: str) -> str:
     logging_obj, request = litellm.utils.function_setup(
         original_function="acompletion",
@@ -3394,15 +3497,224 @@ class TestMessageThreadNotFoundCooldown:
         (404, "acancel_responses", True),
         (404, "alist_input_items", True),
         (404, "get_responses", True),
+        ("404", "aget_responses", True),
         (404, "aresponses", False),
+        ("404", "aresponses", False),
         (404, "acompact_responses", False),
         (404, "acompletion", False),
         (500, "aget_responses", False),
         (429, "alist_input_items", False),
     ],
 )
-def test_is_response_lookup_not_found(status_code: int, call_type: str, expected: bool) -> None:
+def test_is_response_lookup_not_found(status_code: object, call_type: str, expected: bool) -> None:
     error: Final = litellm.NotFoundError(message="gone", llm_provider="openai", model="gpt-4o-mini")
-    error.status_code = status_code
+    error.status_code = status_code  # pyright: ignore[reportAttributeAccessIssue]  # a provider can set the status as text
 
     assert is_response_lookup_not_found(error, {"call_type": call_type}) is expected
+
+
+@pytest.mark.parametrize(
+    ("status_code", "call_type", "expected"),
+    [
+        (404, "avideo_status", True),
+        ("404", "avideo_status", True),
+        ("404", "avideo_content", True),
+        ("404", "avideo_generation", False),
+        (500, "avideo_status", False),
+    ],
+)
+def test_is_video_lookup_not_found(status_code: object, call_type: str, expected: bool) -> None:
+    error: Final = litellm.NotFoundError(message="gone", llm_provider="openai", model="sora-2")
+    error.status_code = status_code  # pyright: ignore[reportAttributeAccessIssue]  # a provider can set the status as text
+
+    assert is_video_lookup_not_found(error, {"call_type": call_type}) is expected
+
+
+def _wildcard_deployment(deployment_id: str, weight: int) -> DeploymentTypedDict:
+    return {
+        "model_name": "anthropic/*",
+        "litellm_params": {"model": "anthropic/*", "api_key": "fake", "weight": weight},
+        "model_info": {"id": deployment_id},
+    }
+
+
+async def _picked_id(router: Router, model: str) -> object:
+    picked: Final = await RoutingContext(router).select(model, {}, messages=[{"role": "user", "content": "hi"}])
+    assert isinstance(picked, Mapping), picked
+    return picked["model_info"]["id"]
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limit_at_a_wildcard_deployment_cools_it_for_the_failed_model_alone() -> None:
+    router: Final = Router(
+        model_list=[_wildcard_deployment("dep-1", 1), _wildcard_deployment("dep-2", 0)],
+        num_retries=0,
+    )
+
+    with pytest.raises(litellm.RateLimitError):
+        await router.acompletion(
+            model="anthropic/claude-a",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response=litellm.RateLimitError(message="limit", llm_provider="anthropic", model="claude-a"),
+        )
+
+    assert (await _picked_id(router, "anthropic/claude-b"), await _picked_id(router, "anthropic/claude-a")) == (
+        "dep-1",
+        "dep-2",
+    ), "dep-1 wins every pick it is offered (weight 1 against 0), so each pick names whether it is cooling"
+    assert router.health().failures_this_minute("dep-1") == 1, "the dynamic rate limiter reads the deployment's count"
+
+
+def _pattern_route(deployment_id: str, model: str, weight: int, model_name: str = "chat/*") -> DeploymentTypedDict:
+    return {
+        "model_name": model_name,
+        "litellm_params": {"model": model, "api_key": "fake", "weight": weight},
+        "model_info": {"id": deployment_id},
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limit_at_a_pattern_route_to_one_model_cools_the_whole_deployment() -> None:
+    router: Final = Router(
+        model_list=[
+            _pattern_route("route-1", "anthropic/claude-a", 1),
+            _pattern_route("route-2", "anthropic/claude-a", 0),
+        ],
+        num_retries=0,
+    )
+
+    with pytest.raises(litellm.RateLimitError):
+        await router.acompletion(
+            model="chat/x",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response=litellm.RateLimitError(message="limit", llm_provider="anthropic", model="claude-a"),
+        )
+
+    assert (await _picked_id(router, "chat/x"), await _picked_id(router, "chat/y")) == (
+        "route-2",
+        "route-2",
+    ), "route-1 wins every pick it is offered (weight 1 against 0), so each pick names whether it is cooling"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_name", "configured", "cooling"),
+    [
+        ("chat/*", "anthropic/claude-a", ["route-1"]),
+        ("chat/*", "anthropic/*", []),
+        ("claude-pool", "anthropic/*", []),
+    ],
+    ids=["pattern-route-to-one-model", "pattern-route-to-a-wildcard-model", "named-route-to-a-wildcard-model"],
+)
+async def test_a_whole_cooldown_is_skipped_only_for_a_wildcard_model(
+    model_name: str, configured: str, cooling: list[str]
+) -> None:
+    router: Final = Router(
+        model_list=[
+            _pattern_route("route-1", configured, 1, model_name),
+            _pattern_route("route-2", configured, 0, model_name),
+        ]
+    )
+    exception: Final = litellm.RateLimitError(message="limit", llm_provider="anthropic", model="claude-a")
+
+    set_cooldown_deployments(
+        ctx=RoutingContext(router),
+        original_exception=exception,
+        exception_status=exception.status_code,
+        deployment="route-1",
+        time_to_cooldown=60,
+    )
+
+    assert await async_get_cooldown_deployments(RoutingContext(router), parent_otel_span=None) == cooling
+
+
+@pytest.mark.asyncio
+async def test_a_logged_failure_never_cools_a_wildcard_deployment_for_a_model_the_caller_names() -> None:
+    router: Final = Router(model_list=[_wildcard_deployment("dep-1", 1), _wildcard_deployment("dep-2", 0)])
+    logged: Final = {
+        "exception": litellm.RateLimitError(message="limit", llm_provider="anthropic", model="claude-a"),
+        "litellm_params": {
+            "model_info": {"id": "dep-1"},
+            "metadata": {"deployment": "anthropic/claude-a"},
+            "litellm_metadata": {"deployment": "anthropic/claude-b"},
+        },
+    }
+
+    assert router.deployment_callback_on_failure(logged, None, None, None) is False
+    assert router.health().failures_this_minute("dep-1") == 1
+    assert (await _picked_id(router, "anthropic/claude-a"), await _picked_id(router, "anthropic/claude-b")) == (
+        "dep-1",
+        "dep-1",
+    ), "the logged kwargs name a model the caller sent, so no model of dep-1 cools"
+
+
+async def _rate_limited_for_two_minutes(router: Router, model: str) -> None:
+    with pytest.raises(litellm.RateLimitError):
+        await router.acompletion(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response=litellm.RateLimitError(
+                message="limit",
+                llm_provider="anthropic",
+                model="claude-a",
+                response=httpx.Response(429, headers={"retry-after": "120"}),
+            ),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_name", "configured", "requested", "model_group_alias"),
+    [
+        ("named", "anthropic/claude-a", "named", {}),
+        ("anthropic/*", "anthropic/*", "anthropic/claude-a", {}),
+        ("anthropic/*", "anthropic/*", "claude", {"claude": "anthropic/claude-a"}),
+    ],
+    ids=["named", "wildcard", "alias-to-wildcard"],
+)
+async def test_a_group_whose_every_deployment_cools_names_each_and_the_providers_retry_after(
+    model_name: str, configured: str, requested: str, model_group_alias: Mapping[str, str]
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": model_name,
+                "litellm_params": {"model": configured, "api_key": "fake", "weight": weight},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id, weight in (("d1", 1), ("d2", 0))
+        ],
+        model_group_alias=dict(model_group_alias),
+        num_retries=0,
+        cooldown_time=5,
+    )
+    await _rate_limited_for_two_minutes(router, requested)
+    await _rate_limited_for_two_minutes(router, requested)
+
+    with pytest.raises(RouterRateLimitError) as refused:
+        await RoutingContext(router).select(requested, {})
+
+    assert (
+        refused.value.cooldown_time,
+        sorted(refused.value.cooldown_list),
+        refused.value.all_deployments_in_cooldown,
+    ) == (120, ["d1", "d2"], True)
+
+
+@pytest.mark.parametrize(
+    ("deployment_id", "configured", "served", "expected"),
+    [
+        ("w1", "openai/*", "openai/x", ModelCooldownId(deployment_id="w1", model="openai/x")),
+        ("w1", "openai/*", "anthropic/claude-a", ModelCooldownId(deployment_id="w1", model="anthropic/claude-a")),
+        ("w1", "openai/gpt-4o", "openai/gpt-4o", None),
+        ("w1", "openai/*", "openai/*", None),
+    ],
+)
+def test_wildcard_cooldown_id_is_a_distinct_model_identity(deployment_id, configured, served, expected):
+    # A wildcard-served model is a typed identity, never a string that could equal a deployment id,
+    # so the store keys it in a namespace disjoint from deployment:{id}:cooldown.
+    scope = wildcard_cooldown_id(deployment_id, configured, served)
+    assert scope == expected
+    if scope is not None:
+        assert not isinstance(scope, str)
+        assert (scope.deployment_id, scope.model, scope.batch) == (deployment_id, served, False)

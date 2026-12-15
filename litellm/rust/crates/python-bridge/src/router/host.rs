@@ -28,6 +28,7 @@ use litellm_router_core::{
     build::BuiltDeployment, health::CooldownValue, host::ModelInfoLookup,
     model_info::MergedModelInfo, precall::PreCallFacts, shape::AttemptShape,
 };
+use litellm_router_types::CooldownId;
 use pyo3::{PyResult, Python, types::PyAnyMethods};
 use serde_json::{Map, Value};
 
@@ -109,16 +110,16 @@ pub(crate) enum Stage {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum CacheCall {
     /// Answered with one stored cooldown or `None` per id.
-    Cooldowns { ids: Vec<String> },
+    Cooldowns { ids: Vec<CooldownId> },
     /// Answered with `None`.
     PutCooldown {
-        id: String,
+        id: CooldownId,
         cooldown: CooldownValue,
         ttl: f64,
     },
     /// Answered with the count after this failure.
     IncrementAllowedFails {
-        id: String,
+        id: CooldownId,
         suffix: Option<String>,
         ttl: f64,
     },
@@ -137,11 +138,11 @@ pub(crate) enum CacheCall {
     /// Answered with each checked deployment's `{is_healthy, timestamp}` by id, or `None`.
     HealthStates,
     /// Answered with this worker's `[successes, fails]` of the current minute.
-    Outcomes { id: String },
+    Outcomes { id: CooldownId },
     /// Answered with `None`.
-    CountSuccess { id: String },
+    CountSuccess { id: CooldownId },
     /// Answered with `None`.
-    CountFailure { id: String },
+    CountFailure { id: CooldownId },
 }
 
 /// The `op` of a `cache` step.
@@ -248,6 +249,8 @@ pub(crate) enum HostCall {
         target_order: Option<i64>,
         /// Every deployment `model` resolved to for this caller, the picked one included.
         candidate_ids: Vec<String>,
+        cooldown_scopes: Vec<(CooldownId, String)>,
+        resolved_via_wildcard: bool,
         retry: u32,
         fallback_depth: u32,
         fallback_level: u32,
@@ -485,7 +488,10 @@ pub(crate) enum Finish {
         deployments: Vec<Value>,
     },
     /// `report_failure`: the cooldown applied, if the deployment was cooled down.
-    Reported { cooldown: Option<Duration> },
+    Reported {
+        cooldown: Option<Duration>,
+        model: Option<String>,
+    },
     /// `report_success`: the tokens counter's key, if usage was added.
     Counted { key: Option<String> },
     /// `count_success`: whether a success was counted.
@@ -669,7 +675,7 @@ async fn read_values(call: CacheCall) -> Result<Vec<Option<Value>>, litellm_cach
 impl RouterCache for PythonRouterCache {
     async fn get_cooldowns(
         &self,
-        ids: &[String],
+        ids: &[CooldownId],
     ) -> Result<Vec<Option<CooldownValue>>, litellm_cache::Error> {
         let stored = read_values(CacheCall::Cooldowns { ids: ids.to_vec() }).await?;
         // A cooldown that does not read as one is no cooldown.
@@ -681,7 +687,7 @@ impl RouterCache for PythonRouterCache {
 
     async fn put_cooldown(
         &self,
-        id: &str,
+        id: &CooldownId,
         cooldown: &CooldownValue,
         ttl: Duration,
     ) -> Result<(), litellm_cache::Error> {
@@ -695,7 +701,7 @@ impl RouterCache for PythonRouterCache {
 
     async fn increment_allowed_fails(
         &self,
-        id: &str,
+        id: &CooldownId,
         suffix: Option<&str>,
         ttl: Duration,
     ) -> Result<f64, litellm_cache::Error> {
@@ -747,7 +753,7 @@ impl RouterCache for PythonRouterCache {
             .unwrap_or_default())
     }
 
-    async fn get_outcomes(&self, id: &str) -> Result<Outcomes, litellm_cache::Error> {
+    async fn get_outcomes(&self, id: &CooldownId) -> Result<Outcomes, litellm_cache::Error> {
         let read = read_values(CacheCall::Outcomes { id: id.to_owned() }).await?;
         let count = |index: usize| {
             read.get(index)
@@ -762,11 +768,11 @@ impl RouterCache for PythonRouterCache {
         })
     }
 
-    async fn count_success(&self, id: &str) -> Result<(), litellm_cache::Error> {
+    async fn count_success(&self, id: &CooldownId) -> Result<(), litellm_cache::Error> {
         store_in_cache(CacheCall::CountSuccess { id: id.to_owned() }).await
     }
 
-    async fn count_failure(&self, id: &str) -> Result<(), litellm_cache::Error> {
+    async fn count_failure(&self, id: &CooldownId) -> Result<(), litellm_cache::Error> {
         store_in_cache(CacheCall::CountFailure { id: id.to_owned() }).await
     }
 
@@ -877,6 +883,8 @@ impl RouterHost for PythonRouterHost {
             routed: attempt.routed.clone(),
             target_order: attempt.target_order,
             candidate_ids: attempt.candidate_ids.clone(),
+            cooldown_scopes: attempt.cooldown_scopes.clone(),
+            resolved_via_wildcard: attempt.resolved_via_wildcard,
             retry: attempt.retry,
             fallback_depth: attempt.fallback_depth,
             fallback_level: attempt.fallback_level,
@@ -1472,7 +1480,7 @@ mod tests {
         let Step::HostCall(HostCall::Cache(CacheCall::Cooldowns { ids })) = step else {
             panic!("the call should read cooldowns first, got {step:?}");
         };
-        assert_eq!(ids, ["a1", "a2"]);
+        assert_eq!(ids, [CooldownId::from("a1"), CooldownId::from("a2")]);
     }
 
     #[rstest]
@@ -1524,7 +1532,7 @@ mod tests {
         store
             .cache
             .put_cooldown(
-                "a1",
+                &"a1".into(),
                 &CooldownValue {
                     exception_received: "slow down".to_owned(),
                     status_code: "429".to_owned(),

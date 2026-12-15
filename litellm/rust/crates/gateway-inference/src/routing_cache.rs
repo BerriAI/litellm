@@ -15,6 +15,7 @@ use litellm_router_core::{
     HealthState, LimitCounter, LimitKind, Outcomes, RouterCache, UsageCounts, UsageWindow,
     health::CooldownValue,
 };
+use litellm_router_types::CooldownId;
 
 use crate::worker_outcomes::WorkerOutcomes;
 
@@ -119,7 +120,7 @@ fn limit_counter(counter: &LimitCounter) -> Counter {
 impl RouterCache for RoutingCache {
     async fn get_cooldowns(
         &self,
-        ids: &[String],
+        ids: &[CooldownId],
     ) -> Result<Vec<Option<CooldownValue>>, litellm_cache::Error> {
         let active = self
             .cooldowns
@@ -127,7 +128,7 @@ impl RouterCache for RoutingCache {
             .map_err(cache_error)?
             .await
             .map_err(cache_error)?;
-        let found: HashMap<String, Cooldown> = active.into_iter().collect();
+        let found: HashMap<CooldownId, Cooldown> = active.into_iter().collect();
         Ok(ids
             .iter()
             .map(|id| found.get(id).cloned().map(read))
@@ -136,7 +137,7 @@ impl RouterCache for RoutingCache {
 
     async fn put_cooldown(
         &self,
-        id: &str,
+        id: &CooldownId,
         cooldown: &CooldownValue,
         ttl: Duration,
     ) -> Result<(), litellm_cache::Error> {
@@ -148,7 +149,7 @@ impl RouterCache for RoutingCache {
 
     async fn increment_allowed_fails(
         &self,
-        id: &str,
+        id: &CooldownId,
         suffix: Option<&str>,
         ttl: Duration,
     ) -> Result<f64, litellm_cache::Error> {
@@ -258,16 +259,16 @@ impl RouterCache for RoutingCache {
             .map(|counts| counts.into_iter().map(Number::as_f64).collect()))
     }
 
-    async fn get_outcomes(&self, id: &str) -> Result<Outcomes, litellm_cache::Error> {
+    async fn get_outcomes(&self, id: &CooldownId) -> Result<Outcomes, litellm_cache::Error> {
         Ok(self.outcomes.of(id))
     }
 
-    async fn count_success(&self, id: &str) -> Result<(), litellm_cache::Error> {
+    async fn count_success(&self, id: &CooldownId) -> Result<(), litellm_cache::Error> {
         self.outcomes.count_success(id);
         Ok(())
     }
 
-    async fn count_failure(&self, id: &str) -> Result<(), litellm_cache::Error> {
+    async fn count_failure(&self, id: &CooldownId) -> Result<(), litellm_cache::Error> {
         self.outcomes.count_failure(id);
         Ok(())
     }

@@ -150,6 +150,15 @@ def cooled_down(core: RouterCore, ids: list[str]) -> dict[str, Mapping[str, obje
     return dict(core.health().cooldowns.get_active_cooldowns(ids, None))
 
 
+def model_scope(deployment_id: str, served_model: str) -> object:
+    """The per-model cooldown identity of ``deployment_id`` serving ``served_model``, as the router keys it."""
+    from litellm.router_utils.cooldown_handlers import wildcard_cooldown_id
+
+    scope: Final = wildcard_cooldown_id(deployment_id, "x/*", served_model)
+    assert scope is not None
+    return scope
+
+
 def headers_of(response: object) -> Mapping[str, object]:
     hidden: Final = getattr(response, "_hidden_params", None) or {}
     return hidden.get("additional_headers") or {}
