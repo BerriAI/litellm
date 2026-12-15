@@ -431,7 +431,7 @@ def drop_params_from_unprocessable_entity_error(
 
         if isinstance(detail, list):
             for entry in detail:
-                loc = (as_str_mapping(entry) or {}).get("loc")
+                loc: Final = (as_str_mapping(entry) or {}).get("loc")
                 if isinstance(loc, list) and len(loc) == 2:
                     invalid_params.append(loc[1])
 
