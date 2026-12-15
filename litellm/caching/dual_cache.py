@@ -635,7 +635,7 @@ class DualCache(BaseCache):
         for start in range(0, len(keys), DEFAULT_MAX_REDIS_BATCH_CACHE_SIZE):
             await self.redis_cache.delete_cache_keys(keys[start : start + DEFAULT_MAX_REDIS_BATCH_CACHE_SIZE])
 
-    async def async_get_ttl(self, key: str) -> int | None:
+    async def async_get_ttl(self, key: str) -> float | None:
         """
         Get the remaining TTL of a key in in-memory cache or redis
         """

@@ -926,7 +926,11 @@ def _health_connection_response(
             elif request.target == "/v1/images/generations":
                 assert body == {"model": model, "prompt": "test from litellm"}, request.body.decode()
             elif request.target == "/v1/responses":
-                assert body == {"model": model, "input": "test from litellm"}, request.body.decode()
+                assert body == {
+                    "model": model,
+                    "input": "test from litellm",
+                    "max_output_tokens": 16,
+                }, request.body.decode()
             else:
                 assert body in (
                     {
