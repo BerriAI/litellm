@@ -488,8 +488,11 @@ def test_sync_stream_prices_its_final_event_before_the_spend_handler_gets_the_lo
         hand_off.priced_after_hand_off = (*hand_off.priced_after_hand_off, hand_off.handed_off)
         return price(*args, **kwargs)
 
-    async def recording_async_handler(*_args: object, **_kwargs: object) -> None:
+    log_success: Final = logging_obj.async_success_handler
+
+    async def recording_async_handler(*args: object, **kwargs: object) -> None:
         hand_off.cost_details_at_hand_off = (*hand_off.cost_details_at_hand_off, logging_obj.cost_breakdown)
+        await log_success(*args, **kwargs)
 
     monkeypatch.setattr(logging_obj, "response_cost_calculator", recording_price)
     monkeypatch.setattr(logging_obj, "async_success_handler", recording_async_handler)
