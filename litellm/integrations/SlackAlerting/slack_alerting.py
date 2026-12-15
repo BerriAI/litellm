@@ -58,6 +58,7 @@ from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.table_repositories import InvitationLinkRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
+from litellm.secret_managers.main import get_secret_bool
 from litellm.types.integrations.slack_alerting import *
 from litellm.types.integrations.slack_alerting import (
     AlertType,
@@ -107,6 +108,12 @@ def _destination_digest(value: str) -> str:
 
 class _SupportsLookup(Protocol):
     def get(self, key: str, default: object, /) -> object: ...
+
+
+def _key_shown_in_email(key: str) -> str:
+    if get_secret_bool("EMAIL_INCLUDE_API_KEY", default_value=True) is False:
+        return "[Key hidden for security - retrieve from dashboard]"
+    return key
 
 
 def _proxy_llm_router() -> Router | None:
@@ -1429,7 +1436,7 @@ Model Info:
                     email_logo_url=email_logo_url,
                     recipient_email=recipient_email,
                     key_budget=key_budget,
-                    key_token=html.escape(virtual_key or key_token or ""),
+                    key_token=html.escape(_key_shown_in_email(virtual_key or key_token or "")),
                     base_url=base_url,
                     email_support_contact=email_support_contact,
                 )
