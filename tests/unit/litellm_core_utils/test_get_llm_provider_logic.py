@@ -925,3 +925,26 @@ def test_metadata_callers_never_log_in_for_a_declared_chatgpt_deployment(
         .group("codex")
     )
     assert group is not None and group.providers == ["chatgpt"]
+
+
+@pytest.mark.parametrize(
+    ("env", "expected_key"),
+    [
+        ({"VOLCENGINE_API_KEY": "volcengine-value"}, "volcengine-value"),
+        ({"ARK_API_KEY": "ark-value"}, "ark-value"),
+        ({"VOLCENGINE_API_KEY": "volcengine-value", "ARK_API_KEY": "ark-value"}, "volcengine-value"),
+    ],
+)
+def test_volcengine_chat_resolves_every_key_name_validate_environment_accepts(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], expected_key: str
+) -> None:
+    for name in ("VOLCENGINE_API_KEY", "ARK_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    model: Final = "volcengine/doubao-seed-1-6-250615"
+
+    _, provider, api_key, _ = get_llm_provider(model=model)
+
+    assert litellm.validate_environment(model=model)["keys_in_environment"] is True
+    assert (provider, api_key) == ("volcengine", expected_key)
