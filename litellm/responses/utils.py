@@ -234,7 +234,8 @@ def _param_mapping_model(config: BaseResponsesAPIConfig, model: str, base_model:
     """The catalogued base model of a deployment whose name says nothing about its model, else the name itself.
 
     A GPT-5 name keeps its own rules, and so does an o-series base model, because Azure picks its o-series config
-    from the deployment name.
+    from the deployment name. A regional row such as azure/eu/gpt-5.2 reads as its global row, which is the one that
+    carries the reasoning flags.
     """
     from litellm.utils import has_catalog_entry
 
@@ -244,7 +245,11 @@ def _param_mapping_model(config: BaseResponsesAPIConfig, model: str, base_model:
         return model
     if litellm.openaiOSeriesConfig.is_model_o_series_model(model=base_model):
         return model
-    return base_model if has_catalog_entry(base_model, config.custom_llm_provider.value) else model
+    provider: Final = config.custom_llm_provider.value
+    global_row: Final = base_model.rsplit("/", 1)[-1]
+    if has_catalog_entry(global_row, provider):
+        return global_row
+    return base_model if has_catalog_entry(base_model, provider) else model
 
 
 class ResponsesAPIRequestUtils:
