@@ -285,6 +285,12 @@ def guardrail_from_db_row(row: Iterable[tuple[str, object]]) -> Guardrail:
     return cast(Guardrail, stored)  # cast-ok: Prisma rows carry the Guardrail fields plus server-owned state
 
 
+def _team_guardrails_resolve_env_references() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("team_guardrails_resolve_os_environ") is True
+
+
 def _team_scope(team_id: object) -> str | None:
     if not team_id:
         return None
@@ -969,7 +975,8 @@ class InMemoryGuardrailHandler:
             self._sources[guardrail_id] = source
             return self.IN_MEMORY_GUARDRAILS[guardrail_id]
 
-        litellm_params: Final = self._runtime_params(guardrail, reject_invalid_logging_only_scope)
+        team_id: Final = guardrail.get("team_id") if source == "db" else None
+        litellm_params: Final = self._runtime_params(guardrail, reject_invalid_logging_only_scope, team_id=team_id)
         guardrail_type: Final = litellm_params.guardrail
 
         if guardrail_type is None:
@@ -1000,7 +1007,9 @@ class InMemoryGuardrailHandler:
         return self._store_guardrail(guardrail_id, guardrail, litellm_params, created_callbacks, source)
 
     @staticmethod
-    def _runtime_params(guardrail: Guardrail, reject_invalid_logging_only_scope: bool) -> LitellmParams:
+    def _runtime_params(
+        guardrail: Guardrail, reject_invalid_logging_only_scope: bool, *, team_id: object
+    ) -> LitellmParams:
         litellm_params_data: Final = guardrail["litellm_params"]
         verbose_proxy_logger.debug("litellm_params= %s", litellm_params_data)
 
@@ -1022,8 +1031,9 @@ class InMemoryGuardrailHandler:
             )
             litellm_params.category_thresholds = lakera_category_thresholds
 
-        litellm_params.api_key = resolve_secret_reference(litellm_params.api_key)
-        litellm_params.api_base = resolve_secret_reference(litellm_params.api_base)
+        if not team_id or _team_guardrails_resolve_env_references():
+            litellm_params.api_key = resolve_secret_reference(litellm_params.api_key)
+            litellm_params.api_base = resolve_secret_reference(litellm_params.api_base)
 
         return litellm_params
 
@@ -1040,7 +1050,7 @@ class InMemoryGuardrailHandler:
             guardrail_name=guardrail["guardrail_name"],
             litellm_params=litellm_params,
             guardrail_info=guardrail.get("guardrail_info"),
-            team_id=team_id,
+            team_id=guardrail.get("team_id") if source == "db" else None,
         )
 
         # store references to the guardrail in memory
@@ -1105,7 +1115,7 @@ class InMemoryGuardrailHandler:
         if class_name is None:
             return None
         try:
-            params: Final = self._runtime_params(deepcopy(guardrail), True)
+            params: Final = self._runtime_params(deepcopy(guardrail), True, team_id=guardrail.get("team_id"))
             previous: Final = (
                 self.guardrail_id_to_custom_guardrail.get(guardrail_id) if guardrail_id is not None else None
             )
@@ -1338,6 +1348,8 @@ class InMemoryGuardrailHandler:
     def _normalize_litellm_params_for_comparison(
         params: LitellmParams | Mapping[str, object] | None,
         guardrail_name: str,
+        *,
+        resolve_references: bool = True,
     ) -> Mapping[str, object] | None:
         """
         Render litellm_params to a canonical dict so an in-memory LitellmParams and
@@ -1354,9 +1366,10 @@ class InMemoryGuardrailHandler:
             return params.model_dump()
         if isinstance(params, dict):
             try:
-                return _with_resolved_secret_references(
-                    parse_tolerant_litellm_params(with_tolerated_stream_scope(params), guardrail_name).model_dump()
-                )
+                parsed: Final = parse_tolerant_litellm_params(
+                    with_tolerated_stream_scope(params), guardrail_name
+                ).model_dump()
+                return _with_resolved_secret_references(parsed) if resolve_references else parsed
             except ValidationError as e:
                 verbose_proxy_logger.warning(
                     "Could not normalize guardrail litellm_params for comparison; treating the guardrail as changed. Error: %s",
@@ -1383,7 +1396,9 @@ class InMemoryGuardrailHandler:
             existing.get("litellm_params"), existing.get("guardrail_name", "Unknown")
         )
         new_dict: Final = self._normalize_litellm_params_for_comparison(
-            new_guardrail.get("litellm_params"), new_guardrail.get("guardrail_name", "Unknown")
+            new_guardrail.get("litellm_params"),
+            new_guardrail.get("guardrail_name", "Unknown"),
+            resolve_references=not new_guardrail.get("team_id") or _team_guardrails_resolve_env_references(),
         )
 
         # Compare and identify specific differences

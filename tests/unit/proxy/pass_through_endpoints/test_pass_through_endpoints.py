@@ -8291,6 +8291,7 @@ async def test_websocket_passthrough_team_guardrail_follows_the_key_team(key_tea
         ),
         patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as mock_worker,
     ):
+        mock_proxy_logging.arelease_responses_websocket_slot = AsyncMock()
         mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=_pre_call)
         mock_proxy_logging.post_call_success_hook = AsyncMock(side_effect=_post_call)
         mock_proxy_logging.post_call_failure_hook = AsyncMock()
@@ -15530,3 +15531,160 @@ async def test_parse_request_data_by_content_type_reads_json_sent_as_multipart(
     request: Final = _request_with_body("multipart/form-data; boundary=x", body)
 
     assert await _parse_request_data_by_content_type(request) == expected
+
+
+_LANGFUSE_HOST_ADDRESSES: Final = MappingProxyType(
+    {"a.test": "93.184.216.34", "b.test": "93.184.216.35", "lan.test": "10.0.0.5"}
+)
+_GET: Final = MappingProxyType({"method": "GET"})
+_POST: Final = MappingProxyType({"method": "POST", "json": {"q": 1}})
+_STREAM: Final = MappingProxyType({"method": "POST", "json": {"q": 1, "stream": True}})
+_FILES: Final = MappingProxyType({"method": "POST", "files": {"file": ("t.txt", b"trace")}})
+
+
+def _from_start(status: int, location: str) -> Mapping[str, tuple[int, str]]:
+    return {"a.test/api/public/start": (status, location)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_kwargs", "dynamic_host", "settings", "hops", "status", "hosts"),
+    [
+        (_GET, True, {}, _from_start(302, "http://10.0.0.5/x"), 400, ["a.test"]),
+        (_POST, True, {}, _from_start(307, "http://lan.test/x"), 400, ["a.test"]),
+        (_POST, True, {}, _from_start(308, "http://[::1]/x"), 400, ["a.test"]),
+        (
+            _POST,
+            True,
+            {},
+            {**_from_start(302, "http://b.test/hop"), "b.test/hop": (302, "http://lan.test/x")},
+            400,
+            ["a.test", "b.test"],
+        ),
+        (_POST, True, {}, _from_start(302, "https://missing.test/x"), 500, ["a.test"]),
+        (_POST, True, {}, _from_start(303, "/api/public/final"), 200, ["a.test", "a.test"]),
+        (_POST, True, {}, _from_start(307, "/api/public/final"), 200, ["a.test", "a.test"]),
+        (_GET, True, {}, _from_start(301, "https://a.test/api/public/final"), 200, ["a.test", "a.test"]),
+        (_STREAM, True, {}, _from_start(302, "http://lan.test/x"), 400, ["a.test"]),
+        (_STREAM, True, {}, _from_start(302, "/api/public/final"), 200, ["a.test", "a.test"]),
+        (_FILES, True, {}, _from_start(307, "http://lan.test/x"), 400, ["a.test"]),
+        (_FILES, True, {}, _from_start(307, "/api/public/final"), 200, ["a.test", "a.test"]),
+        (
+            _POST,
+            True,
+            {"user_url_allowed_hosts": ["lan.test"]},
+            _from_start(307, "http://lan.test/x"),
+            200,
+            ["a.test", "lan.test"],
+        ),
+        (
+            _POST,
+            True,
+            {"user_url_validation": False},
+            _from_start(302, "http://lan.test/x"),
+            200,
+            ["a.test", "lan.test"],
+        ),
+        (_POST, False, {}, _from_start(302, "http://lan.test/x"), 200, ["a.test", "lan.test"]),
+        (_POST, True, {}, _from_start(304, ""), 304, ["a.test"]),
+        (_POST, True, {}, _from_start(302, ""), 302, ["a.test"]),
+        (_POST, True, {}, _from_start(300, "/api/public/final"), 300, ["a.test"]),
+    ],
+    ids=[
+        "get-ipv4-literal",
+        "post-private-hostname",
+        "post-ipv6-loopback",
+        "later-hop",
+        "name-does-not-resolve",
+        "same-origin-303",
+        "same-origin-307",
+        "http-to-https",
+        "streaming-private",
+        "streaming-same-origin",
+        "multipart-private",
+        "multipart-same-origin",
+        "allowlisted-internal-target",
+        "validation-off",
+        "env-host",
+        "not-modified",
+        "redirect-without-location",
+        "multiple-choices",
+    ],
+)
+@pytest.mark.parametrize("metadata_source", ["key", "team"])
+async def test_langfuse_route_checks_redirect_hops_only_for_a_key_or_team_host(
+    tmp_path: Path,
+    metadata_source: str,
+    monkeypatch: pytest.MonkeyPatch,
+    request_kwargs: Mapping[str, object],
+    dynamic_host: bool,
+    settings: Mapping[str, object],
+    hops: Mapping[str, tuple[int, str]],
+    status: int,
+    hosts: Sequence[str],
+) -> None:
+    import socket
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.proxy_server import ProxyLogging, app, hash_token, user_api_key_cache
+
+    def resolve(host: str, port: int, *, proto: int) -> Sequence[tuple[int, int, int, str, tuple[str, int]]]:
+        if host == "missing.test":
+            raise socket.gaierror("Name or service not known")
+        address: Final = _LANGFUSE_HOST_ADDRESSES.get(host, host)
+        family: Final = socket.AF_INET6 if ":" in address else socket.AF_INET
+        return [(family, socket.SOCK_STREAM, proto, "", (address, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(litellm, "ssl_verify", True)
+    for name, value in settings.items():
+        monkeypatch.setattr(litellm, name, value, raising=False)
+    for name, value in {
+        "LANGFUSE_HOST": "http://a.test",
+        "LANGFUSE_PUBLIC_KEY": "pk",
+        "LANGFUSE_SECRET_KEY": "sk",
+    }.items():
+        monkeypatch.setenv(name, value)
+    await _boot_db_backed_proxy(
+        tmp_path, monkeypatch, config_pass_through_endpoints=[], db_pass_through_endpoints=[], master_key=MASTER_KEY
+    )
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", user_api_key_cache)
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=user_api_key_cache))
+    proxy_server.proxy_logging_obj._init_litellm_callbacks()
+    key: Final = f"virtual-key-stub-{uuid.uuid4().hex}"
+    callback_vars: Final = {"langfuse_public_key": "pk", "langfuse_secret_key": "sk", "langfuse_host": "http://a.test"}
+    callback: Final = {"callback_name": "langfuse", "callback_type": "success", "callback_vars": callback_vars}
+    user_api_key_cache.set_cache(
+        key=AuthObject.virtual_key(hash_token(key)),
+        value=UserAPIKeyAuth(
+            token=hash_token(key),
+            metadata={
+                "allowed_passthrough_routes": ["/langfuse"],
+                **({"logging": [callback]} if dynamic_host and metadata_source == "key" else {}),
+            },
+            team_metadata={"logging": [callback]} if dynamic_host and metadata_source == "team" else {},
+        ),
+    )
+    upstream_requests: Final[list[httpx.Request]] = []  # mutable-ok: records what the fake upstream received
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        upstream_requests.append(request)
+        hop_status, location = hops.get(f"{request.headers['host']}{request.url.path}", (200, ""))
+        return httpx.Response(hop_status, headers={"Location": location} if location else {}, request=request)
+
+    fake_client, cleanup = _inject_fake_passthrough_client(httpx.MockTransport(upstream), timeout=None)
+    fake_client.follow_redirects = True
+    basic_auth: Final = base64.b64encode(f"pk:{key}".encode()).decode("ascii")
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as client:
+            response: Final = await client.request(
+                url="/langfuse/api/public/start", headers={"Authorization": f"Basic {basic_auth}"}, **request_kwargs
+            )
+    finally:
+        cleanup()
+        await fake_client.aclose()
+
+    assert response.status_code == status
+    assert [request.headers["host"] for request in upstream_requests] == hosts
+    assert all(r.content == upstream_requests[0].content for r in upstream_requests if r.method == "POST")

@@ -583,7 +583,7 @@ async def create_guardrail(
     _reject_encrypted_litellm_params(guardrail.get("litellm_params"))
 
     try:
-        result = await _save_admin_guardrail(guardrail=request.guardrail, prisma_client=prisma_client)
+        result = await _save_admin_guardrail(guardrail=guardrail, prisma_client=prisma_client)
 
         guardrail_name: Final = result.get("guardrail_name", "Unknown")
         guardrail_id: Final = result.get("guardrail_id", "Unknown")
@@ -962,7 +962,7 @@ async def register_guardrail(
             detail=f"Only guardrails with litellm_params.guardrail={GENERIC_GUARDRAIL_API!r} are accepted for registration",
         )
     api_base: Final = params.get("api_base")
-    if not api_base:
+    if not isinstance(api_base, str) or not api_base:
         raise HTTPException(
             status_code=400,
             detail="litellm_params.api_base is required for generic_guardrail_api",
@@ -1528,7 +1528,7 @@ async def patch_guardrail(
             guardrail_name=guardrail_name or "",
             litellm_params=litellm_params,
             guardrail_info=guardrail_info,
-            team_id=existing_guardrail.get("team_id"),
+            team_id=_as_str_object_mapping(existing_guardrail).get("team_id"),
         )
         result: Final = _as_str_object_mapping(
             await _save_admin_guardrail(

@@ -4066,6 +4066,11 @@ class MCPServerManager:
         resource_server_ids: Final = user_api_key_auth.mcp_session_resource_server_ids
         return None if resource_server_ids is None else frozenset(resource_server_ids)
 
+    @staticmethod
+    def _is_visible_to(user_api_key_auth: UserAPIKeyAuth | None, server: MCPServer | None) -> bool:
+        skipped_sign_in: Final = user_api_key_auth is None or isinstance(user_api_key_auth, MCPUnsignedCaller)
+        return not skipped_sign_in or has_upstream_auth_boundary(server)
+
     def _filter_builtin_artifacts_for_caller(
         self,
         server_ids: Sequence[str],

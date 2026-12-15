@@ -13,6 +13,7 @@ from collections.abc import (
     Callable,
     Coroutine,
     Iterable,
+    Iterator,
     Mapping,
     MutableMapping,
     Sequence,
@@ -687,6 +688,8 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                 params=requested_query_params,  # pyright: ignore[reportUnknownArgumentType]  # legacy shared sender accepts untyped query parameters
                 content=raw_body,
             )
+            if validate_redirects and not raw_response:
+                return await _send_with_redirect_check(async_client, raw_request, stream=True, validate_redirects=True)
             return await async_client.send(
                 raw_request,
                 stream=True,
@@ -1887,6 +1890,7 @@ async def pass_through_request(
             litellm_params the request is logged with
         operation: Optional GenAI operation the route reports, unless the upstream names its own
         keep_target_query: Send the target URL's query exactly as given, adding none of the caller's query params
+        validate_redirects: Validate each redirect before sending a request to a caller-selected host
         raw_response: Relay opaque response bytes without parsing, buffering or following redirects
         response_owner: Request-scoped owner that closes the upstream even if streaming never starts
         preserve_trace_context: Relay the caller trace context without injecting the proxy span
@@ -2042,6 +2046,7 @@ async def pass_through_request(
             guardrail_body, client_body.forwarded_litellm_params
         )
         logging_obj.passthrough_client_params_before_hooks = client_params_before_hooks
+        stamp_request_team_id(guardrail_body, user_api_key_dict.team_id)
 
         ### CALL HOOKS ### - modify incoming data / reject request before calling the model
         _parsed_body = await proxy_logging_obj.pre_call_hook(
@@ -2420,6 +2425,7 @@ async def pass_through_request(
             requested_query_params=requested_query_params,
             _parsed_body=forwarded_json_body,
             forward_multipart=is_multipart,
+            validate_redirects=validate_redirects,
             raw_body=state_raw_body,
             raw_response=raw_response,
         )
@@ -2605,7 +2611,7 @@ async def pass_through_request(
             hook_data["metadata"] = {
                 **existing_metadata,
                 "guardrails": guardrails_to_run,
-                "user_api_key_team_id": user_api_key_dict.team_id or None,
+                "user_api_key_team_id": user_api_key_dict.team_id,
             }
             post_call_guardrail_data = hook_data
             response_body = await proxy_logging_obj.post_call_success_hook(
@@ -5003,9 +5009,7 @@ class InitPassThroughEndpointHelpers:
         return next(InitPassThroughEndpointHelpers.registered_pass_through_routes(route=route, method=method), None)
 
     @staticmethod
-    def registered_pass_through_routes(
-        route: str, method: str | None = None
-    ) -> Iterator[dict[str, Any]]:  # mutable-ok: callers share the registry's live rows
+    def registered_pass_through_routes(route: str, method: str | None = None) -> Iterator[_RegisteredPassThroughRoute]:
         """Preserve registration order for callers that take the first match."""
         comparison_route: Final = InitPassThroughEndpointHelpers._route_for_registry_lookup(route)
         for key in _registered_pass_through_routes:

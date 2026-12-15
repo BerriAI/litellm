@@ -1099,7 +1099,7 @@ async def test_execute_tool_calls_sets_proxy_server_request_arguments(monkeypatc
         mock_call_tool,
     )
 
-    from litellm.proxy._experimental.mcp_server.mcp_server_manager import (
+    from litellm.proxy.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
     )
     from litellm.types.mcp import MCPTransport

@@ -3766,6 +3766,10 @@ class MCPRequestHandler:
             return []
 
     @staticmethod
+    async def get_key_access_group_mcp_server_extras(user_api_key_auth: UserAPIKeyAuth) -> Sequence[str]:
+        return await MCPRequestHandler._get_key_access_group_mcp_server_extras(user_api_key_auth)
+
+    @staticmethod
     def _server_grants_with_group_scope(
         servers: AbstractSet[str],
         permission: LiteLLM_ObjectPermissionTable,

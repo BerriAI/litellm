@@ -280,7 +280,8 @@ async def test_a_team_guardrail_whose_name_does_not_resolve_follows_its_unreacha
 
 @pytest.mark.asyncio
 async def test_a_team_guardrail_over_unverified_https_keeps_its_server_name(monkeypatch, dns):
-    monkeypatch.setattr("litellm.llms.custom_httpx.http_handler.get_ssl_verify", lambda ssl_verify=None: False)
+    monkeypatch.delenv("SSL_VERIFY", raising=False)
+    monkeypatch.setattr(litellm, "ssl_verify", False)
     handler = InMemoryGuardrailHandler()
     handler.initialize_guardrail(guardrail=_guardrail_row("team-a"), source="db")
     seen: list[httpx.Request] = []
@@ -348,4 +349,3 @@ async def test_a_slow_callback_address_lookup_follows_the_unreachable_fallback(m
 
     assert (passed, seen) == (passes, [])
     assert time.monotonic() - started < 0.9
-

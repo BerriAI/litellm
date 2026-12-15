@@ -107,16 +107,25 @@ def pass_through_entry_serves(endpoint: Mapping[str, object], route: str, reques
     if not isinstance(methods, (list, tuple)) or not methods:
         return True
     method: Final = request.scope.get("method")
-    return isinstance(method, str) and method.upper() in (str(m).upper() for m in methods)
+    return isinstance(method, str) and method.upper() in (
+        str(m).upper() for m in _LIST_ENTRIES.validate_python(methods)
+    )
 
 
 def pass_through_serving_entries(
     endpoints: Sequence[object], route: str, request: Request
 ) -> tuple[Mapping[str, object], ...]:
     """The proxy falls back to GET when no route handles HEAD directly."""
-    entries: Final = tuple(endpoint for endpoint in endpoints if isinstance(endpoint, dict))
+    entries: Final = tuple(
+        cast(Mapping[str, object], endpoint)  # cast-ok: pass-through config keys are field names
+        for endpoint in endpoints
+        if isinstance(endpoint, dict)
+    )
     serving: Final = tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, request))
-    if serving or str(request.scope.get("method", "")).upper() != "HEAD":
+    if not entries or serving:
+        return serving
+    method: Final[object] = request.scope.get("method")
+    if not isinstance(method, str) or method.upper() != "HEAD":
         return serving
     as_get: Final = Request(scope={**request.scope, "method": "GET"})
     return tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, as_get))
