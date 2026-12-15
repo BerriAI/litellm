@@ -6175,6 +6175,13 @@ def _complete_databricks_agent(ctx: CompletionDispatchContext) -> _CompletionDis
     )
 
 
+def _is_router_call(kwargs: Mapping[str, object]) -> bool:
+    return any(
+        isinstance(metadata := kwargs.get(key), Mapping) and "model_group" in metadata
+        for key in ("metadata", "litellm_metadata")
+    )
+
+
 @tracer.wrap()
 @client
 def completion(
@@ -6515,7 +6522,7 @@ def completion(
     try:
         if base_url is not None:
             api_base = base_url
-        is_router_call: Final = any("model_group" in (kwargs.get(k) or ()) for k in ("metadata", "litellm_metadata"))
+        is_router_call: Final = _is_router_call(kwargs)
         if is_router_call:
             max_retries = 0
         elif num_retries is not None:
@@ -9464,6 +9471,9 @@ def transcription(
         litellm_logging_obj.model_call_details["client"] = str(client)
 
     resolved_max_retries: Final = openai.DEFAULT_MAX_RETRIES if max_retries is None else max_retries
+    is_router_call: Final = _is_router_call(
+        cast("Mapping[str, object]", kwargs)  # cast-ok: transcription takes untyped kwargs
+    )
 
     model_response: Final = litellm.utils.TranscriptionResponse()
 
@@ -9571,7 +9581,7 @@ def transcription(
             api_key=api_key,
             api_version=azure_api_version,
             azure_ad_token=azure_ad_token,
-            max_retries=max_retries,
+            max_retries=0 if is_router_call else max_retries,
             litellm_params=litellm_params_dict,
             custom_llm_provider=custom_llm_provider,
         )

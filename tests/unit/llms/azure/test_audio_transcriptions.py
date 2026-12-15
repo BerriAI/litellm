@@ -326,8 +326,10 @@ def _rate_limited() -> httpx.Response:
     return httpx.Response(429, headers={"retry-after": "0"}, json={"error": {"code": "429", "message": "Rate limit"}})
 
 
+@pytest.mark.parametrize("call_params", [{}, {"max_retries": 6}, {"max_retries": "abc"}], ids=["unset", "6", "abc"])
 @pytest.mark.asyncio
 async def test_azure_router_transcription_sends_one_request_when_num_retries_is_zero(
+    call_params: dict[str, int | str],
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -349,7 +351,7 @@ async def test_azure_router_transcription_sends_one_request_when_num_retries_is_
     )
 
     with pytest.raises(litellm.RateLimitError):
-        await router.atranscription(model="transcriber", file=_audio_file())
+        await router.atranscription(model="transcriber", file=_audio_file(), **call_params)
 
     assert route.call_count == 1
 
