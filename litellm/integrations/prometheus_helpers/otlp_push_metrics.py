@@ -638,6 +638,7 @@ class OtlpMetricsPusher:
         self._interval_seconds: Final = interval_seconds
         self._resource: Final = _worker_resource(instance_id or _worker_instance_id())
         self._stopped: Final = threading.Event()
+        self._stop_lock: Final = threading.Lock()
         self._push_lock: Final = threading.Lock()
         self._thread: Final = threading.Thread(target=self._run, name="litellm-otlp-metrics-push", daemon=True)
 
@@ -646,12 +647,14 @@ class OtlpMetricsPusher:
         atexit.register(self.stop)
 
     def stop(self) -> None:
-        """Push what is left and shut the exporter down. Safe to call more than once."""
-        if self._stopped.is_set():
-            return
-        self._stopped.set()
-        self.push()
-        self._exporter.shutdown()
+        """Push what is left and shut the exporter down. Safe to call more than once, and a call made while
+        another is stopping returns only once that last push is out."""
+        with self._stop_lock:
+            if self._stopped.is_set():
+                return
+            self._stopped.set()
+            self.push()
+            self._exporter.shutdown()
 
     def wait_until_stopped(self, timeout: float) -> bool:
         """True once the push thread has ended, which it does after ``stop``. False if it never started."""

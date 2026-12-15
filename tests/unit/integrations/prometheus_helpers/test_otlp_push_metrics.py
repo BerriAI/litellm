@@ -1,4 +1,5 @@
 import json
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import chain
@@ -227,6 +228,42 @@ def test_failed_push_is_reported_and_its_window_is_dropped_instead_of_kept_in_me
 
     assert _pusher(store, exporter).push() is False
     assert store.drain().series_count == 0
+
+
+class HeldExporter(RecordingExporter):
+    """An exporter whose export waits to be released, so a test can act while a push is in flight."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.exporting: Final = threading.Event()
+        self.released: Final = threading.Event()
+
+    def export(self, metrics_data: MetricsData) -> MetricExportResult:
+        self.exporting.set()
+        assert self.released.wait(10), "the held export was never released"
+        return super().export(metrics_data)
+
+
+def test_a_stop_called_while_another_is_stopping_waits_for_the_last_push() -> None:
+    store: Final = PushedSeriesStore()
+    exporter: Final = HeldExporter()
+    pusher: Final = _pusher(store, exporter)
+    PushedCounter("t_stop_twice", "s", push_store=store, keeps_prometheus=False).inc(2)
+    first: Final = threading.Thread(target=pusher.stop)
+    second: Final = threading.Thread(target=pusher.stop)
+
+    first.start()
+    assert exporter.exporting.wait(10), "the first stop never reached its last push"
+    second.start()
+    second.join(0.2)
+    was_waiting: Final = second.is_alive()
+    exporter.released.set()
+    first.join(10)
+    second.join(10)
+
+    assert was_waiting, "the second stop returned before the last push was out"
+    assert len(exporter.pushes) == 1
+    assert exporter.shutdowns == 1
 
 
 def test_stop_pushes_the_last_window_once_and_shuts_the_exporter_down() -> None:
