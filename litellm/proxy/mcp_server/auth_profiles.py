@@ -88,7 +88,8 @@ def profile_host_error(
 def _missing_credentials(profile: MCPAuthProfile) -> tuple[str, ...]:
     match profile:
         case StaticAuthProfile():
-            return () if profile.authentication_token else ("authentication_token",)
+            token: Final = profile.authentication_token
+            return () if token and token.get_secret_value().strip() else ("authentication_token",)
         case ClientCredentialsAuthProfile():
             fields: Final = (
                 ("client_id", profile.client_id),

@@ -95,6 +95,10 @@ class TestConfigAuthProfiles:
         [
             ({"additional_auth": {"id": "bots"}}, "must be a list"),
             ({"additional_auth": [{"id": "bots", "auth_type": "bearer_token"}]}, "requires authentication_token"),
+            (
+                {"additional_auth": [{"id": "bots", "auth_type": "bearer_token", "authentication_token": "   "}]},
+                "requires authentication_token",
+            ),
             ({"additional_auth": [{"id": "default", "auth_type": "bearer_token", "auth_value": "x"}]}, "default"),
             (
                 {
@@ -118,6 +122,7 @@ class TestConfigAuthProfiles:
         ids=[
             "not-a-list",
             "no-credential",
+            "blank-token",
             "reserved-id",
             "repeated-id",
             "blank-server-id",
