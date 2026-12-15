@@ -111,11 +111,7 @@ from litellm.types.responses.streaming_websocket import (
     ResponsesWsTurnTokenReserver,
 )
 from litellm.types.utils import CallTypes, ModelResponse
-from litellm.utils import (
-    async_post_call_success_deployment_hook,
-    responses_input_without_foreign_thought_signatures,
-    should_retry,
-)
+from litellm.utils import async_post_call_success_deployment_hook, responses_input_without_foreign_thought_signatures
 
 if TYPE_CHECKING:
     from litellm.caching.caching_handler import LLMCachingHandler
@@ -448,11 +444,18 @@ def _error_event_error_object(event: object) -> object:
     }
 
 
+_FALLBACK_ELIGIBLE_CLIENT_ERROR_STATUSES: Final = frozenset({401, 403, 404, 408, 429})
+
+
 def _mid_stream_fallback_eligible(mapped_exception: Exception) -> bool:
     if isinstance(mapped_exception, litellm.ContentPolicyViolationError):
         return True
     status_code: Final = getattr(mapped_exception, "status_code", None)
-    return not isinstance(status_code, int) or should_retry(status_code)
+    return (
+        not isinstance(status_code, int)
+        or status_code >= 500
+        or status_code in _FALLBACK_ELIGIBLE_CLIENT_ERROR_STATUSES
+    )
 
 
 PRE_OUTPUT_LIFECYCLE_EVENT_TYPES: Final = frozenset({"response.created", "response.in_progress", "response.queued"})

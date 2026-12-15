@@ -30,6 +30,7 @@ from unittest.mock import Mock, patch
 
 import httpx
 import pytest
+import respx
 
 import litellm
 from litellm.exceptions import MidStreamFallbackError
@@ -1189,18 +1190,147 @@ _MANTLE_ACCESS_DENIED_FAILED_EVENT: Final = {
     ),
     ids=("error", "error type only", "response.failed"),
 )
-async def test_mantle_mid_stream_access_denied_raises_the_403_the_non_streamed_call_raises(
+async def test_mantle_mid_stream_access_denied_carries_the_403_the_non_streamed_call_raises(
     denial: Mapping[str, object],
 ) -> None:
     iterator: Final = _real_config_iterator("bedrock_mantle", "openai.gpt-6.2-sol", (_MANTLE_TEXT_DELTA, denial))
     stream: Final = aiter(iterator)
     assert (await anext(stream)).type == ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA
 
-    with pytest.raises(litellm.PermissionDeniedError) as exc_info:
+    with pytest.raises(MidStreamFallbackError) as exc_info:
         await anext(stream)
     assert exc_info.value.status_code == 403
-    assert not isinstance(exc_info.value, MidStreamFallbackError)
-    assert "Access denied." in str(exc_info.value)
+    assert type(exc_info.value.original_exception) is litellm.PermissionDeniedError
+    assert "Access denied." in str(exc_info.value.original_exception)
+
+
+def _router_stream_sse(model: str, failure: Mapping[str, object] | None) -> str:
+    pending: Final = {
+        "id": f"resp_{model}",
+        "object": "response",
+        "created_at": 1790000000,
+        "status": "in_progress",
+        "model": model,
+        "output": [],
+    }
+    completed: Final = {
+        **pending,
+        "status": "completed",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_ok",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "from fallback", "annotations": []}],
+            }
+        ],
+        "usage": {"input_tokens": 1, "output_tokens": 2, "total_tokens": 3},
+    }
+    tail: Final = (
+        (failure,)
+        if failure is not None
+        else (
+            {
+                "type": "response.output_text.delta",
+                "item_id": "msg_ok",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "from fallback",
+                "sequence_number": 1,
+            },
+            {"type": "response.completed", "sequence_number": 2, "response": completed},
+        )
+    )
+    events: Final = ({"type": "response.created", "sequence_number": 0, "response": pending}, *tail)
+    return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+
+
+async def _stream_through_router(
+    failure: Mapping[str, object], fallbacks: list[dict[str, list[str]]]
+) -> tuple[tuple[object, ...], tuple[str, ...]]:
+    requested: Final[list[str]] = []  # mutable-ok: the mock transport records each upstream call
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        model: Final = json.loads(request.content)["model"]
+        requested.append(model)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=_router_stream_sse(model, failure if model == "deny-model" else None),
+        )
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": f"openai/{model}", "api_base": "https://upstream.test/v1", "api_key": "sk-test"},
+            }
+            for name, model in (("a", "deny-model"), ("b", "ok-model"))
+        ],
+        fallbacks=fallbacks,
+        num_retries=0,
+    )
+    try:
+        with respx.mock(assert_all_called=False) as upstream_mock:
+            _ = upstream_mock.post("https://upstream.test/v1/responses").mock(side_effect=upstream)
+            stream: Final = await router.aresponses(model="a", input="hi", stream=True)
+            event_types: Final = tuple([getattr(event, "type", None) async for event in stream])
+    finally:
+        router.retire()
+    return event_types, tuple(requested)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    (
+        {"type": "error", "sequence_number": 1, "code": "permission_error", "message": "denied", "param": None},
+        {**_MANTLE_ACCESS_DENIED_ERROR_EVENT, "sequence_number": 1},
+        {"type": "error", "sequence_number": 1, "code": "authentication_error", "message": "bad key", "param": None},
+        {"type": "error", "sequence_number": 1, "code": "not_found_error", "message": "no model", "param": None},
+    ),
+    ids=("permission_error", "mantle access_denied", "authentication_error", "not_found_error"),
+)
+async def test_a_stream_refused_before_output_is_served_by_the_configured_fallback(
+    failure: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    event_types, requested = await _stream_through_router(failure, [{"a": ["b"]}])
+
+    assert requested == ("deny-model", "ok-model")
+    assert event_types[-1] == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_stream_refused_before_output_without_a_fallback_reaches_the_client_as_a_403(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    with pytest.raises(litellm.PermissionDeniedError) as exc_info:
+        _ = await _stream_through_router({**_MANTLE_ACCESS_DENIED_ERROR_EVENT, "sequence_number": 1}, [])
+
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_a_stream_conflict_before_output_still_reaches_the_client_without_a_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    with pytest.raises(litellm.APIError) as exc_info:
+        _ = await _stream_through_router(
+            {"type": "error", "sequence_number": 1, "code": "409", "message": "conflict", "param": None},
+            [{"a": ["b"]}],
+        )
+
+    assert exc_info.value.status_code == 409
 
 
 @pytest.mark.parametrize("status_code", (400, 401, 403, 404, 408, 429, 500, 503))
