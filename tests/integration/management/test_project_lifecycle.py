@@ -1184,6 +1184,7 @@ def quota_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]
 
 
 @pytest.mark.parametrize("operation", ["new", "update"])
+@pytest.mark.parametrize("grant_kind", ["exact", "openai-wildcard", "dotted-wildcard"])
 @pytest.mark.parametrize(
     ("inherit", "has_quota", "message"),
     [
@@ -1194,17 +1195,23 @@ def quota_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]
     ],
 )
 def test_project_save_with_quota_requires_concrete_granted_models(
-    quota_gateway: Gateway, operation: str, inherit: bool, has_quota: bool, message: str | None
+    quota_gateway: Gateway, operation: str, inherit: bool, has_quota: bool, message: str | None, grant_kind: str
 ) -> None:
     with quota_gateway.scenario() as scenario:
-        model: Final = scenario.model()
+        name: Final = {
+            "exact": None,
+            "openai-wildcard": "openai/gpt-4o-mini",
+            "dotted-wildcard": f"{uuid4().hex}/allowed.v1",
+        }[grant_kind]
+        model: Final = scenario.model(name=name)
+        grant: Final = model if grant_kind == "exact" else f"{model.partition('/')[0]}/*"
         team: Final = scenario.team(models=["no-default-models"])
         group: Final = quota_gateway.request(
             "POST",
             "/v1/access_group",
             {
                 "access_group_name": model,
-                "access_model_names": [model],
+                "access_model_names": [grant],
                 "assigned_team_ids": [team],
             },
         )
@@ -1258,10 +1265,13 @@ def test_project_create_rejects_non_admin_before_model_validation(gateway: Gatew
 
 @pytest.mark.parametrize("operation", ["new", "update"])
 @pytest.mark.parametrize("group_grant", [False, True])
-def test_project_save_matches_team_model_wildcards(gateway: Gateway, operation: str, group_grant: bool) -> None:
+@pytest.mark.parametrize("model_suffix", ["allowed", "allowed.v1", "openai/gpt-4o-mini"])
+def test_project_save_matches_team_model_wildcards(
+    gateway: Gateway, operation: str, group_grant: bool, model_suffix: str
+) -> None:
     with gateway.scenario() as scenario:
-        prefix: Final = uuid4().hex
-        allowed: Final = scenario.model(name=f"{prefix}/allowed")
+        prefix: Final = "openai" if model_suffix.startswith("openai/") else uuid4().hex
+        allowed: Final = scenario.model(name=model_suffix if prefix == "openai" else f"{prefix}/{model_suffix}")
         outside: Final = scenario.model()
         pattern: Final = f"{prefix}/*"
         team: Final = scenario.team(models=["no-default-models"] if group_grant else [pattern])
@@ -1297,12 +1307,13 @@ def test_project_save_matches_team_model_wildcards(gateway: Gateway, operation: 
 @pytest.mark.parametrize("operation", ["generate", "update"])
 @pytest.mark.parametrize("group_grant", [False, True])
 @pytest.mark.parametrize("wildcard_grant", [False, True])
+@pytest.mark.parametrize("model_suffix", ["allowed", "allowed.v1"])
 def test_project_key_uses_inherited_team_models(
-    gateway: Gateway, operation: str, group_grant: bool, wildcard_grant: bool
+    gateway: Gateway, operation: str, group_grant: bool, wildcard_grant: bool, model_suffix: str
 ) -> None:
     with gateway.scenario() as scenario:
         prefix: Final = uuid4().hex
-        allowed: Final = scenario.model(name=f"{prefix}/allowed")
+        allowed: Final = scenario.model(name=f"{prefix}/{model_suffix}")
         grant: Final = f"{prefix}/*" if wildcard_grant else allowed
         outside: Final = scenario.model()
         team: Final = scenario.team(models=["no-default-models"] if group_grant else [grant])
