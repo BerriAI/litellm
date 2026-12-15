@@ -36,12 +36,8 @@ from litellm.proxy.a2a.agent_card import (
     normalize_protocol_version,
     point_agent_card_at_proxy,
 )
-from litellm.proxy.agent_endpoints.agent_registry import (
-    AgentIdWhere,
-    parse_agent_kill_switch,
-    parse_agent_litellm_params,
-    redact_sensitive_agent_litellm_params,
-)
+from litellm.proxy.agent_endpoints.agent_redaction import redact_agent_secrets
+from litellm.proxy.agent_endpoints.agent_registry import AgentIdWhere, parse_agent_kill_switch
 from litellm.proxy.agent_endpoints.agent_search import (
     DEFAULT_AGENT_SEARCH_TOP_K,
     AgentSearchEmbeddingFailed,
@@ -64,7 +60,6 @@ from litellm.proxy.agent_endpoints.kill_switch import (
     default_kill_switch_audit_log_writer,
     default_kill_switch_http_client,
     fire_kill_switch,
-    redact_kill_switch,
 )
 from litellm.proxy.agent_endpoints.managed_identity import raise_identity_failure
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -175,15 +170,6 @@ async def _attach_keys_to_agents(agents: Sequence[AgentResponse], prisma_client)
         agent.keys = matched_keys or None
 
 
-def _redact_agent_litellm_params_dict(
-    litellm_params: Mapping[str, object],
-) -> dict[str, object]:  # mutable-ok: AgentResponse.litellm_params is declared as a plain dict, not Mapping
-    """Type-narrowing wrapper: a dict in always yields a dict back from
-    ``redact_sensitive_agent_litellm_params``, which the function's general
-    (possible-JSON-string, possibly-None) signature can't express."""
-    return dict(parse_agent_litellm_params(redact_sensitive_agent_litellm_params(litellm_params)))
-
-
 def _non_admin_agent_card(
     card: Mapping[str, object], proxy_url: str
 ) -> dict[str, object]:  # mutable-ok: AgentResponse.agent_card_params requires a mutable dictionary
@@ -242,10 +228,7 @@ def _redact_sensitive_agent_fields(
                     copy.agent_card_params,
                     get_custom_url(request_base_url, route=f"a2a/{copy.agent_id}"),
                 )
-        if copy.litellm_params:
-            copy.litellm_params = _redact_agent_litellm_params_dict(copy.litellm_params)
-        copy.kill_switch = redact_kill_switch(copy.kill_switch)
-        redacted.append(copy)
+        redacted.append(redact_agent_secrets(copy))
     return redacted
 
 
