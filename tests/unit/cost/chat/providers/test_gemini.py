@@ -2,6 +2,7 @@ import pytest
 
 import litellm
 from litellm.cost.entry import completion_cost
+from litellm.types.interactions import InteractionsAPIResponse
 from litellm.cost.chat.providers.gemini import (
     cost_per_google_maps_grounding_request,
     cost_per_web_search_request,
@@ -406,3 +407,34 @@ def test_a_deployment_row_override_bills_its_own_flat_song_price():
     )
 
     assert (prompt_cost, song_cost) == (0.0, 0.25)
+
+
+@pytest.mark.parametrize("model", _rows_priced_per_song())
+@pytest.mark.parametrize(
+    ("steps", "songs"),
+    [
+        (
+            [
+                {"type": "model_output", "content": [{"type": "text", "text": "lyrics"}]},
+                {"type": "thought", "signature": ""},
+                {"type": "model_output", "content": [{"type": "audio", "mime_type": "audio/mpeg", "data": ""}]},
+            ],
+            1,
+        ),
+        ([{"type": "model_output", "content": [{"type": "text", "text": "lyrics"}]}], 0),
+        (None, 0),
+    ],
+)
+def test_an_interaction_costs_the_rows_flat_price_for_each_song_it_returns(monkeypatch, model, steps, songs):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    interaction = InteractionsAPIResponse(
+        model=model.removeprefix("gemini/"),
+        status="completed",
+        steps=steps,
+        usage={"total_input_tokens": 11, "total_output_tokens": 0, "total_tokens": 11},
+    )
+
+    cost = completion_cost(completion_response=interaction, model=model, custom_llm_provider="gemini")
+
+    assert cost == pytest.approx(songs * litellm.model_cost[model]["output_cost_per_image"]), model
