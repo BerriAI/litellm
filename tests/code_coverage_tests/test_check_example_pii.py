@@ -106,6 +106,25 @@ def test_random_looking_keys_are_flagged_and_placeholders_pass() -> None:
         assert checks.example_pii_kinds("sk-" + suffix) == (), suffix
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        "AIza" + "SyB7vQ2mK9pW4xR8nB3hT6yU1oL5zC0dE9f",
+        "ghp_" + "Q7vZ2mK9pW4xR8nB3hT6yU1oL5zC0dE9fA2s",
+        "sk_live_" + "Q7vZ2mK9pW4xR8nB3hT6yU1o",
+        "AKIA" + "Q7VZ2MK9PW4XR8NB",
+    ],
+    ids=["google", "github", "stripe", "aws"],
+)
+def test_common_non_sk_key_formats_are_flagged(key: str) -> None:
+    assert checks.example_pii_kinds(f'api_key="{key}"') == ("key",)
+
+
+def test_documented_aws_example_key_and_region_constants_pass() -> None:
+    assert checks.example_pii_kinds("AKIA" + "IOSFODNN7EXAMPLE") == ()
+    assert checks.example_pii_kinds("ASIA_PACIFIC_SOUTHEAST_1 = 'ap-southeast-1'") == ()
+
+
 def test_keys_without_mixed_case_are_flagged_and_low_entropy_or_sequential_placeholders_pass() -> None:
     assert checks.example_pii_kinds("sk-" + "9f86d081884c7d65" + "9a2feaa0c55ad015") == ("key",)
     assert checks.example_pii_kinds("sk-" + "q8w3e9r2t7y4u1i6o5p0a9s8d7f6g5h4j3k2l1z0x9c8v7b6") == ("key",)
@@ -135,8 +154,31 @@ def test_one_placeholder_word_makes_an_otherwise_random_key_pass(word: str) -> N
     assert checks.example_pii_kinds("sk-" + word + random_part) == ()
 
 
-def test_marker_skips_the_line() -> None:
-    assert checks.example_pii_kinds(f'"{TEAM_EMAIL}"  # keep-example-pii') == ()
+def test_marker_counts_only_as_a_python_comment_never_inside_a_docstring(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _commit_all(tmp_path)
+    _write(
+        tmp_path,
+        "litellm/proxy/vendor.py",
+        f'VENDOR_SUPPORT = "{TEAM_EMAIL}"  # keep-example-pii\n'
+        f'def route():\n    """Contact {PERSONAL_EMAIL}  # keep-example-pii"""\n',
+    )
+
+    findings: Final = checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path)
+    assert not isinstance(findings, checks.DiffError)
+    assert [(f.path, f.line_no) for f in findings] == [("litellm/proxy/vendor.py", 3)]
+
+
+def test_generated_files_never_suggest_the_marker_they_cannot_keep(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _commit_all(tmp_path)
+    _write(tmp_path, "litellm/ui/litellm-dashboard/src/lib/http/schema.d.ts", f"/** Key {REAL_KEY} */\n")
+    _write(tmp_path, "litellm/proxy/route.py", f'"""Key {REAL_KEY}"""\n')
+
+    findings: Final = checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path)
+    assert not isinstance(findings, checks.DiffError)
+    hints: Final = {f.path: "keep-example-pii" in f.message for f in findings}
+    assert hints == {"litellm/ui/litellm-dashboard/src/lib/http/schema.d.ts": False, "litellm/proxy/route.py": True}
 
 
 def test_only_added_lines_in_proxy_and_generated_types_are_reported(tmp_path: Path) -> None:
@@ -252,15 +294,21 @@ def test_cli_reports_a_base_git_cannot_diff_against(tmp_path: Path) -> None:
     assert "cannot diff against `no-such-ref`" in result.stderr
 
 
-def test_published_route_folders_outside_proxy_are_checked(tmp_path: Path) -> None:
+def test_python_files_anywhere_in_the_package_are_checked_and_other_files_are_not(tmp_path: Path) -> None:
     published: Final = (
         "litellm/enterprise/litellm_enterprise/proxy/audit_endpoints.py",
-        "litellm/integrations/lens/proxy/lens_endpoints.py",
-        "litellm/types/proxy/guardrails/vendor.py",
+        "litellm/models/user.py",
+        "litellm/router_strategy/complexity_router/config.py",
+        "litellm/llms/vendor/chat.py",
+    )
+    unchecked: Final = (
+        "tests/unit/test_vendor.py",
+        "litellm/proxy/README.md",
+        "litellm/vscode-extension/src/vscode.proposed.d.ts",
     )
     _init_repo(tmp_path)
     _commit_all(tmp_path)
-    for rel_path in (*published, "litellm/llms/vendor/chat.py"):
+    for rel_path in (*published, *unchecked):
         _write(tmp_path, rel_path, f'"""Contact {PERSONAL_EMAIL}"""\n')
 
     findings: Final = checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path)

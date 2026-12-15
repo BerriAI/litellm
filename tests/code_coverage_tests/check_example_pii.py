@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Reject real-looking email addresses, phone numbers, and keys added to API examples.
 
-Checks lines added since ``--base=<git ref>`` in the Python files that feed the proxy's
-OpenAPI (``litellm/proxy/``, ``litellm/enterprise/``, ``litellm/integrations/lens/proxy/``
-and ``litellm/types/``), ``litellm/proxy/_lazy_openapi_snapshot.json``, and
-``litellm/ui/litellm-dashboard/src/lib/http/schema.d.ts`` so real team emails, phone
-numbers, and realistic ``sk-`` keys do not re-enter API docstrings or generated types.
-The key, phone, and connection-string rules match the litellm-docs example-pii check.
+Checks lines added since ``--base=<git ref>`` in every Python file under ``litellm/``,
+since route models, docstrings, and field descriptions anywhere in the package can reach the
+proxy's OpenAPI, plus ``litellm/proxy/_lazy_openapi_snapshot.json`` and the generated API
+types under ``litellm/ui/litellm-dashboard/src/lib/http/``, so real team emails, phone
+numbers, and realistic keys do not re-enter API docstrings or generated types. The rules
+follow the litellm-docs example-pii check, plus this repo's public inboxes, ``%40``
+decoding, and the common non-``sk-`` key prefixes.
 
 Never prints the flagged value to stdout or stderr so a real key or address is never
 copied into public CI logs.
@@ -16,24 +17,22 @@ from __future__ import annotations
 
 import argparse
 import collections
+import io
 import itertools
 import math
 import os
 import re
 import subprocess
 import sys
+import tokenize
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Final, Literal, NamedTuple
 
 REPO_ROOT: Final = Path(__file__).resolve().parents[2]
-DEFAULT_ROOTS: Final[tuple[str, ...]] = (
-    "litellm/proxy",
-    "litellm/enterprise",
-    "litellm/integrations/lens/proxy",
-    "litellm/types",
-    "litellm/ui/litellm-dashboard/src/lib/http/schema.d.ts",
-)
+DEFAULT_ROOTS: Final[tuple[str, ...]] = ("litellm",)
+GENERATED_TYPES_DIR: Final = "litellm/ui/litellm-dashboard/src/lib/http/"
+KEEP_MARKER: Final = "keep-example-pii"
 
 Kind = Literal["email address", "phone number", "key"]
 
@@ -57,7 +56,10 @@ EXAMPLE_PHONE_RE: Final = re.compile(
     r"(?<![\w.+-])(?<!\d[ \t])(?:\+1(\d{3})(\d{3})\d{4}"
     r"|(?:(?:\+\d{1,3}|1)[\s.-]?)?(?:\((\d{3})\)[\s.-]?|(\d{3})[\s.-])(\d{3})[\s.-]\d{4})(?![\w-]|[ \t]+\d[\d.]*(?![\w/:]))"
 )
-EXAMPLE_KEY_RE: Final = re.compile(r"(?<![\w-])sk-([A-Za-z0-9_-]{16,})")
+EXAMPLE_KEY_RE: Final = re.compile(
+    r"(?<![\w-])(?:sk-|sk_live_|gh[pousr]_|xox[abprs]-|AIza)([A-Za-z0-9_-]{16,})"
+    r"|(?<![\w-])(?:AKIA|ASIA)([A-Z0-9]{16})(?![\w-])"
+)
 URL_USERINFO_RE: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*\Z")
 PLACEHOLDER_KEY_RE: Final = re.compile(r"your|example|placeholder|test|(.)\1{3}", re.IGNORECASE)
 MIN_KEY_BITS_PER_CHAR: Final = 3.5
@@ -81,7 +83,23 @@ class DiffError(NamedTuple):
 
 
 def is_checked_path(path: str) -> bool:
-    return path.endswith((".py", ".d.ts")) or path.endswith("_lazy_openapi_snapshot.json")
+    return path.endswith((".py", "_lazy_openapi_snapshot.json")) or (
+        path.startswith(GENERATED_TYPES_DIR) and path.endswith(".d.ts")
+    )
+
+
+def comment_marker_lines(source_path: Path) -> frozenset[int]:
+    try:
+        tokens: Final = tuple(tokenize.tokenize(io.BytesIO(source_path.read_bytes()).readline))
+    except (OSError, SyntaxError, tokenize.TokenError):
+        return frozenset()
+    return frozenset(
+        token.start[0] for token in tokens if token.type == tokenize.COMMENT and KEEP_MARKER in token.string
+    )
+
+
+def is_kept(repo_root: Path, path: str, line_no: int, text: str) -> bool:
+    return KEEP_MARKER in text and path.endswith(".py") and line_no in comment_marker_lines(repo_root / path)
 
 
 def is_real_email(match: re.Match[str], line: str) -> bool:
@@ -121,8 +139,6 @@ def is_real_key(suffix: str) -> bool:
 
 
 def example_pii_kinds(line: str) -> tuple[Kind, ...]:
-    if "keep-example-pii" in line:
-        return ()
     email_line: Final = PERCENT_AT_RE.sub("@", line)
     emails: Final[tuple[Kind, ...]] = tuple(
         "email address" for match in EXAMPLE_EMAIL_RE.finditer(email_line) if is_real_email(match, email_line)
@@ -131,7 +147,7 @@ def example_pii_kinds(line: str) -> tuple[Kind, ...]:
         "phone number" for match in EXAMPLE_PHONE_RE.finditer(line) if is_real_phone(match)
     )
     keys: Final[tuple[Kind, ...]] = tuple(
-        "key" for match in EXAMPLE_KEY_RE.finditer(line) if is_real_key(match.group(1))
+        "key" for match in EXAMPLE_KEY_RE.finditer(line) if is_real_key(match.group(1) or match.group(2))
     )
     return emails + phones + keys
 
@@ -146,16 +162,20 @@ def _example_replacement(kind: Kind) -> str:
             return "`sk-your-key` or an environment variable"
 
 
-def _keep_hint(kind: Kind) -> str:
-    match kind:
-        case "email address":
-            return "list a public inbox in PUBLIC_CONTACT_EMAILS or add `# keep-example-pii` outside docstrings"
-        case "phone number" | "key":
-            return "add `# keep-example-pii` outside docstrings"
-
-
-def example_pii_message(kind: Kind) -> str:
-    return f"real-looking {kind}; use {_example_replacement(kind)} instead, or when the real one is the point {_keep_hint(kind)}"
+def example_pii_message(kind: Kind, path: str) -> str:
+    use: Final = f"real-looking {kind}; use {_example_replacement(kind)} instead"
+    match (kind, path.endswith(".py")):
+        case ("email address", True):
+            return (
+                f"{use}, or when the real one is the point list a public inbox in PUBLIC_CONTACT_EMAILS"
+                " or add a `# keep-example-pii` comment"
+            )
+        case (_, True):
+            return f"{use}, or when the real one is the point add a `# keep-example-pii` comment"
+        case ("email address", False):
+            return f"{use} in the source this file is generated from, or list a public inbox in PUBLIC_CONTACT_EMAILS"
+        case _:
+            return f"{use} in the source this file is generated from"
 
 
 def unquote_git_path(raw_path: str) -> str:
@@ -245,12 +265,12 @@ def added_lines(base_ref: str, roots: Sequence[str], repo_root: Path) -> tuple[A
     )
 
 
-def _iter_findings(lines: Sequence[AddedLine]) -> Iterator[Finding]:
+def _iter_findings(lines: Sequence[AddedLine], repo_root: Path) -> Iterator[Finding]:
     for path, line_no, text in lines:
-        if not is_checked_path(path):
+        if not is_checked_path(path) or is_kept(repo_root, path, line_no, text):
             continue
         for kind in example_pii_kinds(text):
-            yield Finding(path=path, line_no=line_no, kind=kind, message=example_pii_message(kind))
+            yield Finding(path=path, line_no=line_no, kind=kind, message=example_pii_message(kind, path))
 
 
 def example_pii_findings(
@@ -262,7 +282,7 @@ def example_pii_findings(
     lines_result: Final = added_lines(base_ref, rel_roots, repo_root)
     if isinstance(lines_result, DiffError):
         return lines_result
-    return tuple(_iter_findings(lines_result))
+    return tuple(_iter_findings(lines_result, repo_root))
 
 
 def main(argv: Sequence[str] | None = None) -> int:

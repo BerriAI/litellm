@@ -634,7 +634,8 @@ jobs:
         run: |
           BASE_SHA=$(git cat-file -p HEAD | sed -n 's/^parent //p' | head -1)
           test -n "$BASE_SHA"
-          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          retry() { "$@" || { sleep 15; "$@"; } || { sleep 30; "$@"; }; }
+          retry git fetch --no-tags --depth=1 origin "$BASE_SHA"
           uv run --no-sync python ./tests/code_coverage_tests/check_example_pii.py --base="$BASE_SHA"
 
       - name: Run ggshield secret scan
