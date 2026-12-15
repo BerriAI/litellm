@@ -13663,7 +13663,7 @@ async def test_stored_model_with_an_encrypted_format_checked_param_can_be_blocke
 
 @pytest.mark.asyncio
 async def test_stored_row_keeps_every_string_param_as_its_ciphertext(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A string param whose validator rejects ciphertext fails here until it joins the params a stored row skips."""
+    """Every string param is stored as ciphertext, so a format check on any of them must not stop the row loading."""
     from typing import get_args
 
     from litellm.proxy.management_endpoints.model_management_endpoints import get_db_model
@@ -13689,3 +13689,25 @@ async def test_stored_row_keeps_every_string_param_as_its_ciphertext(monkeypatch
     assert deployment is not None
     assert {"daily_reset_time", "provider_affinity_header"} <= stored.keys()
     assert {name: deployment.litellm_params[name] for name in stored} == stored
+
+
+@pytest.mark.asyncio
+async def test_stored_row_with_a_wrongly_typed_param_is_still_rejected() -> None:
+    from pydantic import ValidationError
+
+    from litellm.proxy.management_endpoints.model_management_endpoints import get_db_model
+
+    prisma: Final = MagicMock()
+    prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(
+        return_value=LiteLLM_ProxyModelTable(
+            model_id=_STORED_ROW_ID,
+            model_name="gpt-4o-mini",
+            litellm_params={"model": "openai/gpt-4o-mini", "max_retries": ["not", "a", "number"]},
+            model_info={"id": _STORED_ROW_ID},
+        )
+    )
+
+    with pytest.raises(ValidationError) as exc_info:
+        await get_db_model(model_id=_STORED_ROW_ID, prisma_client=prisma)
+
+    assert [failure["loc"] for failure in exc_info.value.errors()] == [("litellm_params", "max_retries")]

@@ -448,23 +448,24 @@ class _DumpedModelRow:
     deployment: Deployment
 
 
-# String litellm_params that LiteLLM_Params checks the format of. A stored row holds every string param as
-# ciphertext, which those checks reject, so these are held out of validation and put back as stored.
-_FORMAT_CHECKED_STRING_PARAMS: Final = ("daily_reset_time", "provider_affinity_header")
-
-
 def _stored_deployment(fields: Mapping[str, object]) -> Deployment:
-    stored_params: Final = as_str_mapping(fields.get("litellm_params"))
-    if stored_params is None:
+    """A stored row holds every string param as ciphertext, which a format check rejects, so a string param
+    that fails validation is held out and put back as stored."""
+    try:
         return Deployment.model_validate(fields)
-    as_stored: Final = {
-        name: value for name in _FORMAT_CHECKED_STRING_PARAMS if isinstance(value := stored_params.get(name), str)
-    }
+    except ValidationError as error:
+        stored_params: Final = as_str_mapping(fields.get("litellm_params")) or {}
+        rejected: Final = {
+            name
+            for location in (failure["loc"] for failure in error.errors())
+            if len(location) == 2 and location[0] == "litellm_params" and isinstance(name := location[1], str)
+        }
+        as_stored: Final = {name: value for name in rejected if isinstance(value := stored_params.get(name), str)}
+        if not as_stored:
+            raise
     validated: Final = Deployment.model_validate(
         {**fields, "litellm_params": {name: value for name, value in stored_params.items() if name not in as_stored}}
     )
-    if not as_stored:
-        return validated
     return validated.model_copy(update={"litellm_params": validated.litellm_params.model_copy(update=as_stored)})
 
 
