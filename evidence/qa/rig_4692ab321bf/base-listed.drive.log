@@ -1,0 +1,239 @@
+warm-up done
+chat sync post-call guardrail                  status=200  srv=1 applied=decision-guardrail,post-call-decision-guardrail  stamped=[{}] elsewhere=[] leaked=[]
+chat blocked                                   status=400  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[] body='{"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provider_specific_fields":{"error":"blocked by'
+chat stream allow                              status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+responses sync post-call guardrail             status=200  srv=1 applied=decision-guardrail,post-call-decision-guardrail  stamped=[{}] elsewhere=[] leaked=[]
+responses stream allow                         status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+messages(gemini) sync post-call guardrail      status=200  srv=1 applied=decision-guardrail,post-call-decision-guardrail  stamped=[{}] elsewhere=[] leaked=[]
+messages(gemini) stream allow                  status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+messages(gemini) stream post-call guardrail    status=200  srv=1 applied=decision-guardrail,post-call-decision-guardrail  stamped=[{}] elsewhere=[] leaked=[]
+messages(gpt) sync allow                       status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+messages(gpt) stream allow                     status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+messages blocked                               status=400  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[] body='{"type":"error","error":{"type":"invalid_request_error","message":"blocked by the decision guardrail","provider_specific_fields":{"error":"blocked by the decisi'
+chat sync allow                                status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+chat stream post-call guardrail                status=200  srv=1 applied=decision-guardrail,post-call-decision-guardrail  stamped=[{}] elsewhere=[] leaked=[]
+responses sync allow                           status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+responses blocked                              status=400  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[] body='{"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provider_specific_fields":{"error":"blocked by'
+responses stream post-call guardrail           status=200  srv=1 applied=decision-guardrail,post-call-decision-guardrail  stamped=[{}] elsewhere=[] leaked=[]
+responses key+team values                      status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+chat key+team values                           status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+chat key+team blocked                          status=400  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[] body='{"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provider_specific_fields":{"error":"blocked by'
+chat header-sent values                        status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+chat provider failure sync                     status=401  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[] body='{"error":{"message":"litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect API key provided: sk-not-a**************************case. You'
+chat provider failure stream                   status=401  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[] body='{"error":{"message":"litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect API key provided: sk-not-a**************************case. You'
+chat fallback to good deployment               status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+chat unknown model                             status=400  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[] body='{"error":{"message":"/chat/completions: Invalid model name passed in model=no-such-model. Call `/v1/models` to view available models for your key.","type":"inva'
+chat invalid api key 401                       status=401  srv=1 applied=                                                 stamped=[{}] elsewhere=[] leaked=[] body='{"error":{"message":"Authentication Error, Invalid API key provided.","type":"token_not_found_in_db","param":"key","code":"401"}}'
+chat stream client leaves early                status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+embeddings sync                                status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+chat body has litellm_metadata and metadata    status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+passthrough /openai chat                       status=200  srv=1 applied=                                                 stamped=[{}] elsewhere=[] leaked=[]
+shape: slm is a string                         status=400  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[] body='{"error":{"message":"Invalid request format: \'str\' object has no attribute \'get\'","type":"invalid_request_error","param":null,"code":"400"}}'
+shape: slm is a list                           status=400  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[] body='{"error":{"message":"Invalid request format: \'list\' object has no attribute \'get\'","type":"invalid_request_error","param":null,"code":"400"}}'
+shape: slm is null                             status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+shape: slm is an int                           status=400  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[] body='{"error":{"message":"Invalid request format: \'int\' object has no attribute \'get\'","type":"invalid_request_error","param":null,"code":"400"}}'
+shape: value int                               status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+shape: value bool                              status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+shape: value float                             status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+shape: value null                              status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+shape: value list                              status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+shape: value dict                              status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+shape: value empty string                      status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+shape: value 128 chars                         status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+shape: value 129 chars                         status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+shape: value unicode                           status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+shape: caller literal dotted key               status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+shape: caller presets guardrail key            status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+shape: 5000 keys                               status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+shape: metadata is a JSON string               status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+shape: header invalid JSON                     status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+shape: header JSON array                       status=400  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[] body='{"error":{"message":"Invalid request format: \'list\' object has no attribute \'get\'","type":"invalid_request_error","param":null,"code":"400"}}'
+shape: header on responses, value int          status=200  srv=1 applied=decision-guardrail                               stamped=[{}] elsewhere=[] leaked=[]
+spend-log chat sync post-call guardrail                  /spend/logs spend_logs_metadata={"gr_detail": {"rule": "pii", "score": 0.5}, "caller_tag": "tag-90312700", "gr_private": "private:tag-90312700", "gr_decision": "allow:tag-90312700", "post_decision": "passed:tag-90312700", "caller_private": "unlisted"}
+spend-log responses sync post-call guardrail             /spend/logs spend_logs_metadata={"gr_detail": {"rule": "pii", "score": 0.5}, "caller_tag": "tag-6d2d918e", "gr_private": "private:tag-6d2d918e", "gr_decision": "allow:tag-6d2d918e", "post_decision": "passed:tag-6d2d918e", "caller_private": "unlisted"}
+spend-log messages(gemini) sync post-call guardrail      /spend/logs spend_logs_metadata={"gr_detail": {"rule": "pii", "score": 0.5}, "caller_tag": "tag-29a17dee", "gr_private": "private:tag-29a17dee", "gr_decision": "allow:tag-29a17dee", "post_decision": "passed:tag-29a17dee", "caller_private": "unlisted"}
+spend-log chat stream post-call guardrail                /spend/logs spend_logs_metadata={"gr_detail": {"rule": "pii", "score": 0.5}, "caller_tag": "tag-3576521c", "gr_private": "private:tag-3576521c", "gr_decision": "allow:tag-3576521c", "post_decision": "passed:tag-3576521c", "caller_private": "unlisted"}
+spend-log responses key+team values                      /spend/logs spend_logs_metadata={"key_tag": "from-key", "team_tag": "from-team", "gr_detail": {"rule": "pii", "score": 0.5}, "caller_tag": "tag-03904ddf", "gr_private": "private:tag-03904ddf", "gr_decision": "allow:tag-03904ddf", "caller_private": "unlisted"}
+spend-log chat key+team values                           /spend/logs spend_logs_metadata={"key_tag": "from-key", "team_tag": "from-team", "gr_detail": {"rule": "pii", "score": 0.5}, "caller_tag": "tag-0cab5c8d", "gr_private": "private:tag-0cab5c8d", "gr_decision": "allow:tag-0cab5c8d", "caller_private": "unlisted"}
+spend-log chat body has litellm_metadata and metadata    /spend/logs spend_logs_metadata={"gr_detail": {"rule": "pii", "score": 0.5}, "caller_tag": "tag-fa741682", "gr_private": "private:tag-fa741682", "gr_decision": "allow:tag-fa741682", "caller_private": "unlisted"}
+BURST MISMATCH burst 0 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCg7WUsx489bB7oKH5GmBUOPlcqJ","created":1797302139,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 1 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCg8hsSfZPBstuYVwWxxFjyqlyv9","created":1797302140,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 2 responses sync tag 200 [{}] [] [] {"id":"resp_hqQvsfSmIl6nP-mWEyzlaT5Lu6c3SJlrhjCaYUZhC-NIx5pg7FCcMV9l-VRZAvK_c_mLt-bKpT20HIw6RxlUzWhqtkSP6iWBq4DHeXcoVOT5
+BURST MISMATCH burst 3 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 4 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_SwFjdq2_xEWCk9h1bgAi5ElYnyOzYWXB2C_Zg2QA
+BURST MISMATCH burst 5 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCg8J7NkFH1ipz0EITPSBteojLhv","created":1797302140,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 6 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCg8A6MU0fDjajsLnv9KX1dONtYC","created":1797302140,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 7 responses sync tag 200 [{}] [] [] {"id":"resp_KgNm9vdmJMBIqAxlklX0NFlyJBLKZYjmw_FwhtOmqz4W4DJS564GFUt1gYMHhIVxdSqR5E0a1l4bBZLuILXcuj2AXm6nKjWsmrke9v481aVO
+BURST MISMATCH burst 8 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 9 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_G2sukeAUkzKXP3wNGUHmoFEfqznEUDU10LkYYGK9
+BURST MISMATCH burst 10 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCg7hbwnbBboay96DaCHAu7UYQw5","created":1797302139,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 11 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCg7jgmFe7Jnvwxknmg7vaMXXa36","created":1797302140,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 12 responses sync tag 200 [{}] [] [] {"id":"resp_Arxs9CtM80sD11MQrV1mYekkXy70dj6SpTQvN2Zc5wQu0Mdkau1S6L606yh8LvNyqLN56cNCwocWy39HRqHu12YU3jgOqWnxn4DQMi1TC52f
+BURST MISMATCH burst 13 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 14 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp__fr90thQVvC1HRevjdPyeu0yfqARjXBEmoPmald2
+BURST MISMATCH burst 15 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCg80nGiBdaeNoBgSSVPRtw97iHQ","created":1797302140,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 16 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCg7cZ8YjccRjki4CqIEwRoZd1w8","created":1797302140,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 17 responses sync tag 200 [{}] [] [] {"id":"resp_A1KDKIlKgBwYHUA4Gh8Q-rYKt4ei24Q5cbEJt71LQcBtCjXl9DeG5WXHTmKn2Wjk0vFwQ1cRzv4fodbdGvY4lbmZk95qaJJcWf6yEsYBXhCF
+BURST MISMATCH burst 18 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 19 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_SKmsvvfmwMDKt711JeO1knyxWMgdY_7fCRAn0e81
+BURST MISMATCH burst 20 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCg8cBC2VI4gc9QOrPnAuucmMVX2","created":1797302140,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 21 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCg8XtLixOJjuZqro6envuWHwiJi","created":1797302140,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 22 responses sync tag 200 [{}] [] [] {"id":"resp_ESpYHR7sM80V3sjJiq350JIBG1BLH-vWLC1NruiD8iE3yvTMTi3_N4tDqhMUaZubycl7AWxEgeHl4jPrkBAqu5rHoSScxEQ_jvVzYUIkb2AF
+BURST MISMATCH burst 23 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 24 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_PAq0VHB-XHQtA_pwUzEzW5_9JuW5fVmwAfgvaO8h
+BURST MISMATCH burst 25 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCg8m1UOxMPo8poWDaFpxG2ozx85","created":1797302140,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 26 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCg8tr53dHBwK2d6RAqmsBu1Wqib","created":1797302140,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 27 responses sync tag 200 [{}] [] [] {"id":"resp_ghh5NE2D8lFt-HQgIEtxZLpPDYX0ZGn78uxViM_MA5xkHrXGs16_eywT2Pv5wijmUBU-JAzTkQuBF3H0giLyuDK47G_qvC4HICG2ZcabfwJl
+BURST MISMATCH burst 28 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 29 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_Gr-7QcGItq0j3k-Sv98laAstnHjoJ2bjPzXQfpqL
+BURST MISMATCH burst 30 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCg8TJHTno0Q3mP4Wmj6rYmi7z4A","created":1797302140,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 31 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCg8VVQtBHVjxaA3x5qEw7JdFOek","created":1797302140,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 32 responses sync tag 200 [{}] [] [] {"id":"resp_1BJWiDGV8dKapgoxRKrBMhHliBjM_QOqFp85u4s_-LAJU0Yc_uqyVqH2kqDP81svSROqXzwna1Vdt9ZqJE2lQ6Y5f-eKq8OrtdEM34Kb2yak
+BURST MISMATCH burst 33 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 34 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_V7l6Bes6NdLeE1cM_APuq7dT6YZGit06D0n8na0o
+BURST MISMATCH burst 35 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCg8LXIkMpM0fkXAcOVz2dOi79l0","created":1797302140,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 36 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCg8YYNqRC8V7oESA6RTuffLpSpx","created":1797302140,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 37 responses sync tag 200 [{}] [] [] {"id":"resp_aU4A7FNh424bkK18CsIolCK6890VGS7du29BA24zfaX93S7H9dwZa5lGIa2YLYhDgxKvYW_FYyH2ZRTdlnsqIl7bb3Km_QRDpWnfYSqly8IH
+BURST MISMATCH burst 38 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 39 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_Cx9MgwsVnpuFrYUGkFm5DMuKWePwU-5ij36Qo5nK
+BURST MISMATCH burst 40 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCg8YzejOB3de7cJf8XFdbmGOd4N","created":1797302140,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 41 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCg8FLYyRIykBLxwIf0JtDUzeHTy","created":1797302141,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 42 responses sync tag 200 [{}] [] [] {"id":"resp_G6yeeXIfg5cU5n5SkqmBg_95EG514Eu84_Eps2hgJPkJqsfWcEv33H_ce6Wx1b11-xYNkHho_UUKOWaNkcAJ4Hb3D4xK9T4d9ru5HymGvfZa
+BURST MISMATCH burst 43 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 44 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_o00UwET1U4B15IPnZA3YXfvsGKZzS_zLutZqNIRE
+BURST MISMATCH burst 45 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCg9snjS3yCfsiwxA4mPuXpU2iVq","created":1797302141,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 46 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCg9H5o8oWXmYsuXjEfp6NFtlsNz","created":1797302141,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 47 responses sync tag 200 [{}] [] [] {"id":"resp_j0KF2DVdCUKjglGWQEuyR1R3uX-C9ZCFTLbhN5btZJf3geDRU2q5SITlNLMETv3i4HsutCbFO8-Ijcia1dtLFzlZaB67eQS_UoqgqG0U8LsD
+BURST MISMATCH burst 48 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 49 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_C8DtodH5fzosf_4W0Eb3zEjN190zrIAaTVicycBA
+BURST MISMATCH burst 50 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCg9dWRaN1C2h6C4vZ5YF7dIDCfK","created":1797302141,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 51 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCg9cWJTrKoO66x0c8NQLvHLAlN7","created":1797302141,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 52 responses sync tag 200 [{}] [] [] {"id":"resp_fch_M5TZR1Ot_GaHlaJ4mdZeKKubrRl6UR_Z-MFCDjUy-ZLu7gJ0_VRFoVnyXkgjtYfOhdqkZo8_QKssb4eaDwqQvBfbSjC1GB1S4JDy_pfx
+BURST MISMATCH burst 53 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 54 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_rcvW2ewW8omXrJKeMB9oZyeC38uLJ3HFc56GmRF0
+BURST MISMATCH burst 55 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCg9jDqGnsnduQuhmvcnPOWFqRBk","created":1797302141,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 56 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCgAcMS3lZaS8Et1PgNyHJ3rObii","created":1797302142,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 57 responses sync tag 200 [{}] [] [] {"id":"resp_Oe2mqoredP3qBewr42Vpl5NJ0OSQSLUytxLkwaY8tAnyaofzGdn5I8MU0ev57RiqIrkfU93J2KAbnApzY4tlr0DXLp1xz1o0GnOJ9HB6_MpO
+BURST MISMATCH burst 58 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 59 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_Zvqo3J9lJsLRiQbAbKH33tdQuWFf1nMVJYAao8c0
+BURST MISMATCH burst 60 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCgAzjqbByTfRMNfp9LqXqLiz0JC","created":1797302142,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 61 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCgAjrfvh7bhFDj8CryeiYulX02w","created":1797302142,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 62 responses sync tag 200 [{}] [] [] {"id":"resp_zXZv2UDpjafRMbOsjkAqBwi7TNGwXofzJT6PUtO_JCmlFGsiZ5j3O_nAxYPMHbkzO3ZZgF91rqqqoHrc7QJ_7jln8wdBricWuVsR4GRQdECA
+BURST MISMATCH burst 63 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 64 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_9RLRGOt9FK3zDlcMOFS_DVAiEtj4IMJ6iU7N5nrs
+BURST MISMATCH burst 65 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCg9MbzjvpQ4Z9zfSNRdEE2Wq8Wa","created":1797302141,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 66 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCgAA2fwMcckcpcu5iPLFr5c8kXR","created":1797302142,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 67 responses sync tag 200 [{}] [] [] {"id":"resp_RcdyG0ud3jqDVezlpUN0rDwhT2zqawgLGW2FfCYfIK56y2fnRFKstAvpp4rZ9clSz9y5I5q8OW4O75I1RYS5mgfN_Uz-H4kdNw71VbF4BJVQ
+BURST MISMATCH burst 68 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 69 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_qF9K40iDjca3NRmG0S5H1FuAZ5x39whOQnNQjLa2
+BURST MISMATCH burst 70 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCgAAga7e7MR66gtv3LQacYtG7ux","created":1797302142,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 71 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCgAZgEDAzlmnlxei1Mp6F6SQw9y","created":1797302142,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 72 responses sync tag 200 [{}] [] [] {"id":"resp_HsU_7visbLGFvVeGmDWg7LEPG4J50oykq7uCXe5ug5612hLptwJ1OQjQ7TsJfnS0E7x0sTIN9XUwv-Qb05jEnev8dpUyB020vXh3_b679I5_
+BURST MISMATCH burst 73 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 74 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_XyJJ8qNinSzH280yCeWiLxCtXZtZC3heTmnl7ixO
+BURST MISMATCH burst 75 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCgAOSeWhJ3Ad2JytqiY2PNiXPho","created":1797302142,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 76 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCgA17tDPR06ASNZ0KXtbpE2PuNI","created":1797302142,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 77 responses sync tag 200 [{}] [] [] {"id":"resp_JyiRpXom9hvo9AnMOBy6UWg-L6dpfDKRbf-16agCgMnVORb-bfPxSL8PYDNbAsrsBCwOnW1wzd_8IO73ZJaG_56T5Eao1k1p2CKdba-v2PhA
+BURST MISMATCH burst 78 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 79 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_W3YaE5tvG1fMN3yOejCn3KWE2jGectdEj9Et8xhS
+BURST MISMATCH burst 80 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCgAwpvRUcYqUzPisAPLCMlZ8iTj","created":1797302142,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 81 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCgAF8XBHAQ5walbzMgdLQWBW9ix","created":1797302143,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 82 responses sync tag 200 [{}] [] [] {"id":"resp_-k-XU0fxVQ1JyS_pd4dPiP8f6GhjsMQHwMeA0ifhm_AKWCp9lirRm3b223SA9W-nEhmCKACvBCeV0ixB90p3RDfAHnE6dA9301bg0UbPwknZ
+BURST MISMATCH burst 83 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 84 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_ATWw9L9e1r2G15uJ9BZAjyi__NuPGbTP5MDGLq8H
+BURST MISMATCH burst 85 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCgAcPrNwYseMrAT0v3nVOCuXwYi","created":1797302142,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 86 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCgALCFWyJZw55LtuE8ci5JNATvz","created":1797302142,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 87 responses sync tag 200 [{}] [] [] {"id":"resp_CDLcgJ-lXT2SVVmCHkssLWVBrYPS0OmCQ8tQRBRaB9G0LQJFRLIM5VDXdZjLW3QrzCGjljcZtdhwodKa0pNeafO7F1J5RMd2dMsUyDkJpuD2
+BURST MISMATCH burst 88 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 89 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_lbx6eTBhvPgv6ONTzxSqpWMYZP5C-A-MTWHlOyQP
+BURST MISMATCH burst 90 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCgAIpvrKXG7dzpWlBDuNEGIekoi","created":1797302142,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 91 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCgBOtu213f9w8mhdGbQ5LqrSrGM","created":1797302143,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 92 responses sync tag 200 [{}] [] [] {"id":"resp_pgRz4NceGtWE_eJVxEDbbBVSDGfC9msbBNpVMMhaQQw3I7BbhtilCKEWzXajl1shVJFYK6gJD-t8MJldbIDrgKsATVPzNWIdVpiBqI7k8yXT
+BURST MISMATCH burst 93 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 94 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_BSrxP6a3H7fzVIVU6AJDXtwFnVFYF7c91meiOqXr
+BURST MISMATCH burst 95 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCgBJkG1XqdWqFB5aG1WXrw6sf0o","created":1797302143,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 96 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCgBzlJ5OG5oQCVuPhKInpheQcru","created":1797302143,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 97 responses sync tag 200 [{}] [] [] {"id":"resp_tPUGgcVYhpnjMUq_NmNVNDhBZvYmwzy3esYZ1DGnn79ze6pdsFpXT3WSzeKeG-bKLbQNHgvpLxLikWJb8GAPeXOjSxAJ-tLfbFq2nYcvORJ-
+BURST MISMATCH burst 98 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 99 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_LWfMSCgzndhXU7FiwomZwCFUkBeR_mwhMxXg4b2R
+BURST MISMATCH burst 100 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCgBzmvYgMgBUtWKT6TzlrwTyOzl","created":1797302143,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 101 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCgBJoltnLms2QoCuYMvw98ar4Of","created":1797302143,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 102 responses sync tag 200 [{}] [] [] {"id":"resp_gLIYG_b9jickGOdn0HFN2L1RPaNO3agB7WH8AMMT13huPWHux5mPGDuebtxBFwP-7rgAB3WBrKPRUy9kRN_Cp-lhRTQB7K-dvIkGFtOW0aMU
+BURST MISMATCH burst 103 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 104 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_U1O2vKwSNnV8snz7rqsj1LhKE7HbrT1tIGP8IRaV
+BURST MISMATCH burst 105 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCgBGgYlFLcWsWIlUEIxdOKRxNdY","created":1797302143,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 106 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCgBqViqiebaJtcYWXdk5GxXN2Iu","created":1797302144,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 107 responses sync tag 200 [{}] [] [] {"id":"resp_XkbuJgFhLm6iowmlebdWr37k2-_fh-SZLoWlMJAuGVyMqixvNeJHMbrHMV5-lG9wbG9CEQmyUZCCUlK4XO1jFa3ijS8bJtsPuz1PNly7yIbi
+BURST MISMATCH burst 108 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 109 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_XqxaPpdlAf1TEU1gg6aQQn3Bp4fI6gztVeX0m72b
+BURST MISMATCH burst 110 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCgBLkmk15tFw7Nsf3xJkEZ72X2K","created":1797302143,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 111 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCgBxRItoI04QTrVDYYpPVuzGgUc","created":1797302144,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 112 responses sync tag 200 [{}] [] [] {"id":"resp_JzzNKO1u-4o8HDhJJgLoY34GHKmWLWsvYsxoWs9Fl6IX1yMkyXAngWWHBSyu59nVN4wJY_iOgZKkFTMGwZdl07pb_fyT9mG9CsTyq4RcsyNz
+BURST MISMATCH burst 113 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 114 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_aHOpPDr6PsD2tYmp6kk03Kk0-HaFAWw6aL2wDkKN
+BURST MISMATCH burst 115 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCgCwk2uMkR8IKxeEdcuzA30suYv","created":1797302144,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 116 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCgCz3GaG7aVj29etBTnbaC8XDNp","created":1797302144,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 117 responses sync tag 200 [{}] [] [] {"id":"resp_xy7nTEER5qfPksFrBlF-wVGOuB5qoN4oHZ6-VKOjGloq2vCKgcXS6yQU308PT7lxSQ79ptAKnO0HRhFsCdnMh4nAjBeqiicW7qW2558q8XWO
+BURST MISMATCH burst 118 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 119 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_TXkLpDJhPeeCW3yjR47fjaiD1ng2YFxd0_gmXjkU
+BURST MISMATCH burst 120 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCgCpQwIpy8TQNt2kxaDzWbY9I5p","created":1797302144,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 121 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCgCsDddRX7cjWNJxY3ZtJb4b34c","created":1797302144,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 122 responses sync tag 200 [{}] [] [] {"id":"resp_w4AAbWVVk2PdlDwYswmVitVCGdOLhIVXlFtxpXBCUuWm3Zf5FyS1tzpukMgg3tHaIqo7DuSojXY7RSRYd0kJIC3Zc5BBq8x_5vUMK6i4joRu
+BURST MISMATCH burst 123 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 124 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_bOjUPxbkXnq0nEwIr2mdFggGLueSbmFK3OmWlPan
+BURST MISMATCH burst 125 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCgC3dC5ocpMa0Qi0X8ABd6IWl8p","created":1797302144,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 126 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCgCH29noahjOZ97N4ZbPxhj3QUE","created":1797302144,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 127 responses sync tag 200 [{}] [] [] {"id":"resp_--ToO9drWEibWPVVN7hKpFNHxvoRJJbcuKSerGW_zlsLCwSECVAwiL4XwG3I666gn1XlvMglHQ27Sk0Q8V2A4h97KxkbN0iK5BfNuFz_v3Sg
+BURST MISMATCH burst 128 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 129 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_qMDuCnjIcNmtqJDuHJDbfPq61_qXVHbTLkiUc53H
+BURST MISMATCH burst 130 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCgCrW8tCOG3kCjZarMYUr0hr9oo","created":1797302144,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 131 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCgCE6Nx45OiCF95jnJFCK4MijpU","created":1797302144,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 132 responses sync tag 200 [{}] [] [] {"id":"resp_Lv_8E501mh-IInlN2z82MNQ8MDR-DjDkq3OFrA2wf0LjSPZyiigCJYZfwprW-mnNioV4ZAYR16HnmhXTcO8RY8tIvUTQ2ASujzAF1x5_9V25
+BURST MISMATCH burst 133 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 134 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_EuCtb6tN8MgNiQY0KRHcLA6vkgbMTuayr2gZqejZ
+BURST MISMATCH burst 135 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCgDjMi8b3vlnVz5J7zUtDKrRtPi","created":1797302145,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 136 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCgDPNxclheLTEaevtZ467e81Sap","created":1797302145,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 137 responses sync tag 200 [{}] [] [] {"id":"resp_oeOC2gdDkSYQP57_7-I_7tTWRF3--Na6vfTyi7uYSvBcBW5xizL6Y-znUuPT_Y7qSe-4Mq-FnuUTl-ZPL4pl5GZ2L0Fdy_tlN1sMxCQxQ8vJ
+BURST MISMATCH burst 138 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 139 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_P08o0zyQ5pVLpX9afa2MjVuihwVGls69RqqhKNKb
+BURST MISMATCH burst 140 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCgDYBxb9rFw9NTgIIYqVFItwNga","created":1797302145,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 141 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCgDKl0IFhqZeBHHyZmTIiPSvL6E","created":1797302145,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 142 responses sync tag 200 [{}] [] [] {"id":"resp_Jru9ANN1pvm1Ykvg6FoN3al5x7BOKRWonKQwx7C3b4XsAar_Kie6BAxDolTHMTZ69pxTs3xyRC0mI5clImhHpGBFVG3qwZvcmNxF5J-Yn0ey
+BURST MISMATCH burst 143 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 144 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_c0ZfcrPMK8I9kRJiHa7oFD-jjHI6BfbWEu2zXfIv
+BURST MISMATCH burst 145 completions sync tag 200 [{}] [] [] {"id":"chatcmpl-EvCgDT5uUDKy3xrMGNC18nHSW4QWQ","created":1797302145,"model":"gpt-real","object":"chat.completion","syste
+BURST MISMATCH burst 146 completions stream tag 200 [{}] [] [] data: {"id":"chatcmpl-EvCgDWFLv8Z57GMNEVdPqheXFdzAd","created":1797302145,"model":"gpt-real","object":"chat.completion.c
+BURST MISMATCH burst 147 responses sync tag 200 [{}] [] [] {"id":"resp_iP_a2RwuyB1BEsugOw6swA8GOlfENOC0ppMOTUwzW07okZVA3dzUVkLpusyFHqGtB-zo6hnmBQBna_MaUXE3o0VhNTo4auhXa2PSM512M-ma
+BURST MISMATCH burst 148 completions sync block 400 [{}] [] [] {"error":{"message":"blocked by the decision guardrail","type":"invalid_request_error","param":null,"code":"400","provid
+BURST MISMATCH burst 149 responses stream tag 200 [{}] [] [] event: response.created
+data: {"type":"response.created","response":{"id":"resp_F_WSFL5tSlGzlKapGgjxFhYJEMbHEWTkLP9ioe88
+burst: n=150 conc=30 wall=6.7s statuses={200: 120, 400: 30} mismatched=150 p50=1.136 p95=2.743 max=3.124
