@@ -18,6 +18,9 @@ from litellm import Router, mock_completion
 from litellm.proxy.utils import ProxyLogging, hash_token
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.caching.caching import DualCache
+from fastapi import HTTPException
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.types.utils import Choices, Delta, Message, ModelResponse, ModelResponseStream, StreamingChoices
 
 
 @pytest.mark.asyncio
@@ -58,3 +61,59 @@ async def test_banned_keywords_check():
         )
     except Exception as e:
         pytest.fail(f"An error occurred - {str(e)}")
+
+
+_REFUSAL = "I'm sorry, but I can't assist with that request."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message",
+    [Message(content=_REFUSAL, role="assistant"), Message(content=None, refusal=_REFUSAL, role="assistant")],
+    ids=["content", "refusal"],
+)
+async def test_a_banned_keyword_in_the_answer_is_blocked_whether_it_is_content_or_a_refusal(monkeypatch, message):
+    monkeypatch.setattr(litellm, "banned_keywords_list", ["sorry"])
+
+    with pytest.raises(HTTPException) as blocked:
+        await ENTERPRISE_BannedKeywords().async_post_call_success_hook(
+            data={}, user_api_key_dict=UserAPIKeyAuth(), response=ModelResponse(choices=[Choices(message=message)])
+        )
+
+    assert blocked.value.status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "delta",
+    [Delta(content=" sorry", role=None), Delta(content=None, refusal=" sorry", role=None)],
+    ids=["content", "refusal"],
+)
+async def test_a_banned_keyword_streamed_through_the_proxy_stops_the_stream_whether_it_is_content_or_a_refusal(
+    monkeypatch, delta
+):
+    monkeypatch.setattr(litellm, "banned_keywords_list", ["sorry"])
+    monkeypatch.setattr(litellm, "callbacks", [ENTERPRISE_BannedKeywords()])
+    chunk = ModelResponseStream(choices=[StreamingChoices(index=0, delta=delta)])
+
+    with pytest.raises(HTTPException) as blocked:
+        await ProxyLogging(user_api_key_cache=UserApiKeyCache()).async_post_call_streaming_hook(
+            data={}, response=chunk, user_api_key_dict=UserAPIKeyAuth(), str_so_far="I'm"
+        )
+
+    assert blocked.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_refusal_without_a_banned_keyword_passes_through_the_proxy(monkeypatch):
+    monkeypatch.setattr(litellm, "banned_keywords_list", ["sorry"])
+    monkeypatch.setattr(litellm, "callbacks", [ENTERPRISE_BannedKeywords()])
+    chunk = ModelResponseStream(
+        choices=[StreamingChoices(index=0, delta=Delta(content=None, refusal=" can't help", role=None))]
+    )
+
+    served = await ProxyLogging(user_api_key_cache=UserApiKeyCache()).async_post_call_streaming_hook(
+        data={}, response=chunk, user_api_key_dict=UserAPIKeyAuth(), str_so_far="I"
+    )
+
+    assert served is chunk

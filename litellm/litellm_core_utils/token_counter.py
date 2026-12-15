@@ -10,6 +10,7 @@ from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from functools import cached_property, partial
 from itertools import accumulate, chain, islice
 from types import MappingProxyType
@@ -412,6 +413,7 @@ def calculate_img_tokens(
 
 
 _IMAGE_HEADER_BASE64_CHARS: Final = 65_536
+_JPEG_MAX_MARKERS_PAST_HEADER: Final = 1024
 _MAX_IMAGE_PATCHES: Final = 30_000
 _MEDIA_FILE_CHARS_PER_TOKEN: Final = 4
 _ANTHROPIC_IMAGE_LIMITS: Final = MappingProxyType(
@@ -458,37 +460,57 @@ _BOUNDED_PATCH_IMAGE_TOKENS: Final = MappingProxyType(
 )
 
 
-_JPEG_FRAME_MARKERS: Final = frozenset(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}
-_MAX_JPEG_SEGMENTS: Final = 64
+@dataclass(frozen=True, slots=True)
+class _CohereImagePolicy:
+    patch_px: int
+    overhead_patches: int
+    tokens_per_patch: Fraction = Fraction(1)
 
 
-def _base64_bytes(data: str, payload_start: int, start: int, length: int) -> bytes:
-    first_group: Final = start // 3
-    end_group: Final = (start + length + 2) // 3
+_COHERE_IMAGE_MIN_PIXELS: Final = 3136
+_COHERE_IMAGE_MAX_PIXELS: Final = 2_458_624
+_COHERE_EMBED_IMAGE_POLICIES: Final = MappingProxyType(
+    {
+        "cohere/embed-v4.0": _CohereImagePolicy(28, 2),
+        "cohere/embed-v5.0-pro": _CohereImagePolicy(32, 2),
+        "cohere/embed-v5.0-fast": _CohereImagePolicy(32, 4),
+        "bedrock/cohere.embed-v4:0": _CohereImagePolicy(28, 2, Fraction(98, 25)),
+        "azure_ai/embed-v-4-0": _CohereImagePolicy(28, 2, Fraction(98, 25)),
+    }
+)
+
+
+def _base64_bytes(data: str, payload_start: int, offset: int, length: int) -> bytes:
+    first_group: Final = offset // 3
+    end_group: Final = -(-(offset + length) // 3)
     decoded: Final = base64.b64decode(
         data[payload_start + first_group * 4 : payload_start + end_group * 4], validate=True
     )
-    skipped: Final = start - first_group * 3
-    return decoded[skipped : skipped + length]
+    return decoded[offset - first_group * 3 : offset - first_group * 3 + length]
 
 
-def _jpeg_frame_dimensions(
-    data: str, payload_start: int, position: int = 2, segment: int = 0
-) -> tuple[int, int] | None:
-    header: Final = _base64_bytes(data, payload_start, position, 9)
-    if segment == _MAX_JPEG_SEGMENTS or len(header) < 9 or header[0] != 0xFF:
-        return None
-    if header[1] in _JPEG_FRAME_MARKERS:
-        height, width = _unpack_ints(">HH", header[5:9])
-        return width, height
-    return _jpeg_frame_dimensions(data, payload_start, position + 2 + int.from_bytes(header[2:4], "big"), segment + 1)
+def _jpeg_bytes(data: str, payload_start: int, header: bytes, offset: int, length: int) -> bytes:
+    if offset + length <= len(header):
+        return header[offset : offset + length]
+    return _base64_bytes(data, payload_start, offset, length)
 
 
-def _header_dimensions(data: str, payload_start: int, header: bytes, image_type: str) -> tuple[int, int] | None:
-    try:
-        return _image_dimensions_from_bytes(header)
-    except (ValueError, TypeError, struct.error):
-        return _jpeg_frame_dimensions(data, payload_start) if image_type == "jpeg" else None
+def _jpeg_frame_dimensions(data: str, payload_start: int, header: bytes) -> tuple[int, int] | None:
+    offset: int = 2  # rebind-ok: each segment's length says where the next marker starts, recursion is banned
+    markers_past_header: int = 0  # rebind-ok: each marker past the header costs its own base64 decode
+    for _ in range(len(header) + _JPEG_MAX_MARKERS_PAST_HEADER):
+        if offset + 4 > len(header):
+            markers_past_header = markers_past_header + 1
+        if markers_past_header > _JPEG_MAX_MARKERS_PAST_HEADER:
+            return None
+        marker, marker_type, segment_length = _unpack_ints(">BBH", _jpeg_bytes(data, payload_start, header, offset, 4))
+        if marker != 0xFF:
+            return None
+        if 0xC0 <= marker_type <= 0xCF and marker_type not in (0xC4, 0xC8, 0xCC):
+            height, width = _unpack_ints(">HH", _jpeg_bytes(data, payload_start, header, offset + 5, 4))
+            return width, height
+        offset = offset + 1 if marker_type == 0xFF else offset + 2 + segment_length
+    return None
 
 
 def _inline_image_dimensions(data: str) -> tuple[int, int] | None:
@@ -503,7 +525,11 @@ def _inline_image_dimensions(data: str) -> tuple[int, int] | None:
             return None
         if image_type == "webp" and header[12:16] not in (b"VP8X", b"VP8 ", b"VP8L"):
             return None
-        dimensions: Final = _header_dimensions(data, separator + 1, header, image_type)
+        dimensions: Final = (
+            _jpeg_frame_dimensions(data, separator + 1, header)
+            if image_type == "jpeg"
+            else _image_dimensions_from_bytes(header)
+        )
     except (ValueError, TypeError, struct.error):
         return None
     if dimensions is None:
@@ -611,10 +637,55 @@ def _anthropic_image_tokens(dimensions: tuple[int, int] | None, limits: tuple[in
     return tokens_at_edge(max(fitted_edge, 1))
 
 
+def _cohere_embed_family_name(name: str, provider: str) -> str | None:
+    from litellm.llms.bedrock.common_utils import BedrockModelInfo
+
+    if provider != "bedrock":
+        return f"{provider}/{name}"
+    if "." not in name:
+        return None
+    return f"bedrock/{BedrockModelInfo.get_base_model(name)}"
+
+
+def _cohere_embed_image_family(model: str) -> str | None:
+    provider, separator, provider_model = model.partition("/")
+    providers: Final = (provider,) if separator else ("cohere", "bedrock")
+    families: Final = map(partial(_cohere_embed_family_name, provider_model if separator else model), providers)
+    return next((family for family in families if family in _COHERE_EMBED_IMAGE_POLICIES), None)
+
+
+def _round_half_up_to_patch(length: int, patch_px: int) -> int:
+    return (2 * length + patch_px) // (2 * patch_px) * patch_px
+
+
+def _cohere_image_patches(width: int, height: int, patch_px: int) -> int:
+    rounded_width: Final = max(patch_px, _round_half_up_to_patch(width, patch_px))
+    rounded_height: Final = max(patch_px, _round_half_up_to_patch(height, patch_px))
+    if rounded_width * rounded_height >= _COHERE_IMAGE_MAX_PIXELS:
+        shrink: Final = math.sqrt(width * height / _COHERE_IMAGE_MAX_PIXELS)
+        return max(1, math.floor(width / shrink / patch_px)) * max(1, math.floor(height / shrink / patch_px))
+    if rounded_width * rounded_height < _COHERE_IMAGE_MIN_PIXELS:
+        grow: Final = math.sqrt(_COHERE_IMAGE_MIN_PIXELS / (width * height))
+        return math.ceil(width * grow / patch_px) * math.ceil(height * grow / patch_px)
+    return (rounded_width // patch_px) * (rounded_height // patch_px)
+
+
+def _cohere_image_tokens(dimensions: tuple[int, int] | None, policy: _CohereImagePolicy) -> int:
+    max_patches: Final = _COHERE_IMAGE_MAX_PIXELS // policy.patch_px**2
+    patches: Final = (
+        max_patches if dimensions is None else min(max_patches, _cohere_image_patches(*dimensions, policy.patch_px))
+    )
+    return math.ceil((patches + policy.overhead_patches) * policy.tokens_per_patch)
+
+
+def _provider_image_family(model: str) -> str | None:
+    return _anthropic_image_family(model) or _cohere_embed_image_family(model)
+
+
 def _image_model_family(model: str) -> str | None:
     provider_model: Final = _image_policy_model_name(model)
     if provider_model is None:
-        return _anthropic_image_family(model)
+        return _provider_image_family(model)
     family: Final = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", provider_model)
     canonical: Final = litellm.azure_llms.get(f"azure/{family}", family) if model.startswith("azure/") else family
     known_families: Final = (
@@ -624,7 +695,7 @@ def _image_model_family(model: str) -> str | None:
         _PIXEL_IMAGE_TOKEN_COSTS,
         _BOUNDED_PATCH_IMAGE_TOKENS,
     )
-    return canonical if any(canonical in families for families in known_families) else _anthropic_image_family(model)
+    return canonical if any(canonical in families for families in known_families) else _provider_image_family(model)
 
 
 def _grid_image_tokens(grid: tuple[int, int], dimensions: tuple[int, int] | None, data: str) -> int:
@@ -657,6 +728,9 @@ def _bounded_patch_image_tokens(bounds: tuple[int, int], dimensions: tuple[int, 
 def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None, detail: str, data: str) -> int:
     if family is None:
         return DEFAULT_IMAGE_TOKEN_COUNT
+    cohere_policy: Final = _COHERE_EMBED_IMAGE_POLICIES.get(family)
+    if cohere_policy is not None:
+        return _cohere_image_tokens(dimensions, cohere_policy)
     grid: Final = _GRID_IMAGE_TOKEN_COSTS.get(family)
     if grid is not None:
         return _grid_image_tokens(grid, dimensions, data)

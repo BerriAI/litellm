@@ -1261,6 +1261,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "gemini_native_audio": {"type": "boolean"},
             "gemini_audio_only_live": {"type": "boolean"},
             "supports_embedding_image_input": {"type": "boolean"},
+            "supports_embedding_dimensions": {"type": "boolean"},
             "supports_forced_tool_use": {"type": "boolean"},
             "supports_function_calling": {"type": "boolean"},
             "supports_image_input": {"type": "boolean"},
@@ -4995,6 +4996,73 @@ async def test_num_retries_per_request_reads_request_retry_count_async(
             await litellm.acompletion(**kwargs)
     else:
         assert (await litellm.acompletion(**kwargs)).choices[0].message.content == "ok"
+
+
+def _failing_completion(**kwargs: object) -> object:
+    return litellm.completion(model="openai/gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], **kwargs)
+
+
+def _failing_acompletion(**kwargs: object) -> object:
+    return asyncio.run(
+        litellm.acompletion(model="openai/gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], **kwargs)
+    )
+
+
+def _failing_responses(**kwargs: object) -> object:
+    return litellm.responses(model="openai/gpt-4o-mini", input="hi", **kwargs)
+
+
+def _failing_aresponses(**kwargs: object) -> object:
+    return asyncio.run(litellm.aresponses(model="openai/gpt-4o-mini", input="hi", **kwargs))
+
+
+def _failing_completion_sent_to_the_responses_api(**kwargs: object) -> object:
+    return litellm.completion(model="openai/responses/gpt-4o", messages=[{"role": "user", "content": "hi"}], **kwargs)
+
+
+def _failing_acompletion_sent_to_the_responses_api(**kwargs: object) -> object:
+    return asyncio.run(
+        litellm.acompletion(model="openai/responses/gpt-4o", messages=[{"role": "user", "content": "hi"}], **kwargs)
+    )
+
+
+def _failing_text_completion(**kwargs: object) -> object:
+    return litellm.text_completion(model="openai/gpt-4o-mini", prompt="hi", **kwargs)
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "call",
+    [
+        _failing_completion,
+        _failing_acompletion,
+        _failing_responses,
+        _failing_aresponses,
+        _failing_completion_sent_to_the_responses_api,
+        _failing_acompletion_sent_to_the_responses_api,
+        _failing_text_completion,
+    ],
+)
+def test_failed_call_keeps_global_num_retries_for_the_next_call(
+    monkeypatch: pytest.MonkeyPatch, call: Callable[..., object]
+) -> None:
+    monkeypatch.setattr(litellm, "num_retries", 2)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx.post(url__regex=r"https://retries\.test/v1/(chat/completions|responses)").respond(
+        status_code=500, json={"error": {"message": "boom", "type": "server_error"}}
+    )
+
+    def requests_made_by_one_failing_call() -> int:
+        seen_before: Final = upstream.call_count
+        with pytest.raises(litellm.InternalServerError):
+            call(api_base="https://retries.test/v1", api_key="unused", max_retries=0)
+        return upstream.call_count - seen_before
+
+    requests_per_call: Final = (requests_made_by_one_failing_call(), requests_made_by_one_failing_call())
+
+    assert requests_per_call == (3, 3), f"each failing call should make 1 attempt plus 2 retries, got {requests_per_call}"
+    assert litellm.num_retries == 2
 
 
 class TestValidateAndFixThinkingParam:
@@ -11841,7 +11909,7 @@ def test_pick_cheapest_chat_model_from_llm_provider():
 def test_get_num_retries(num_retries):
     from litellm.utils import _get_wrapper_num_retries
 
-    assert _get_wrapper_num_retries(kwargs={"num_retries": num_retries}, exception=Exception("test")) == (
+    assert _get_wrapper_num_retries(kwargs={"num_retries": num_retries}, exception=Exception("test"), reads_global=True) == (
         num_retries,
         {
             "num_retries": num_retries,
