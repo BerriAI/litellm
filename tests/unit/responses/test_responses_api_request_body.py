@@ -466,10 +466,10 @@ async def test_aresponses_sends_a_declared_level_the_model_map_disables(
 @pytest.mark.parametrize(
     "deployment, base_model, reasoning, sampling_reaching_azure",
     [
-        ("responses-deployment", "azure/gpt-5.1-2025-11-13", {"effort": "low"}, {}),
-        ("responses-deployment", "azure/gpt-5.1-2025-11-13", {"effort": "none"}, {"temperature": 0.5, "top_p": 0.9}),
-        ("responses-deployment", "gpt-5.1-2025-11-13", {"effort": "low"}, {}),
-        ("gpt-5.1-2025-11-13", "custom-pricing-key", {"effort": "low"}, {}),
+        ("responses-deployment", "azure/gpt-5.6-terra", {"effort": "low"}, {}),
+        ("responses-deployment", "azure/gpt-5.6-terra", {"effort": "none"}, {"temperature": 0.5, "top_p": 0.9}),
+        ("responses-deployment", "gpt-5.6-terra", {"effort": "low"}, {}),
+        ("gpt-5.6-terra", "custom-pricing-key", {"effort": "low"}, {}),
         ("gpt-5-traffic-split", "azure/gpt-4.1", None, {"temperature": 0.5, "top_p": 0.9}),
         ("gpt-5-traffic-split", "azure/o3", None, {}),
     ],
