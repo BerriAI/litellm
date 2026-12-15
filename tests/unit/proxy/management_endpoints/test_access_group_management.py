@@ -111,6 +111,39 @@ async def test_create_access_group_with_model_ids_tags_only_specific_deployments
 
 
 @pytest.mark.asyncio
+async def test_create_access_group_with_model_ids_announces_the_written_rows_to_other_workers():
+    from litellm.proxy.management_endpoints.model_access_group_management_endpoints import create_model_group
+    from litellm.types.proxy.management_endpoints.model_management_endpoints import NewModelGroupRequest
+
+    journal: list[str] = []
+    prisma = _FakePrismaClient(
+        journal,
+        deployments=[
+            _deployment(model_id="joins", access_groups=()),
+            _deployment(model_id="also-joins", access_groups=()),
+            _deployment(model_id="elsewhere", access_groups=("other-models",)),
+        ],
+    )
+
+    async def record_publish(model_ids):
+        journal.append(f"publish:{','.join(sorted(model_ids))}")
+
+    with (
+        _proxy_with_stubbed_reload(prisma),
+        patch(  # test-quality-ok: the endpoint publishes through its module-level import; Redis is the real seam
+            "litellm.proxy.management_endpoints.model_access_group_management_endpoints.publish_model_rows_written",
+            new=record_publish,
+        ),
+    ):
+        await create_model_group(
+            data=NewModelGroupRequest(access_group="new-models", model_ids=["joins", "also-joins"]),
+            user_api_key_dict=_admin(),
+        )
+
+    assert journal[-3:] == ["model_table.update:joins", "model_table.update:also-joins", "publish:also-joins,joins"]
+
+
+@pytest.mark.asyncio
 async def test_create_access_group_with_model_names_tags_all_deployments():
     """
     Test backward compat: model_names still tags ALL deployments sharing that model_name.

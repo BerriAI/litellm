@@ -706,6 +706,7 @@ async def update_specific_deployments_with_access_group(
                 batch.litellm_proxymodeltable.update(
                     where={"model_id": model_id}, data={"model_info": json.dumps(model_info)}
                 )
+        await publish_model_rows_written(tuple(model_id for model_id, _ in rewrites))
     return rewrites
 
 
