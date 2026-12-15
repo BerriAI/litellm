@@ -51,7 +51,6 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
 from litellm.proxy.mcp_server import operations, rest_endpoints
 from litellm.proxy.mcp_server.auth_profile_selection import (
     MissingProfile,
-    ProfileUnavailable,
     unusable_profile_detail,
 )
 from litellm.proxy.mcp_server.faults.list_outcomes import ServerListFault
@@ -3431,17 +3430,18 @@ async def test_a_profile_token_failure_keeps_the_default_credentials_status_with
         ),
     ],
 )
-async def test_get_prompt_preserves_non_token_profile_refusals(
+async def test_get_prompt_names_unavailable_profiles_as_invalid_requests(
     monkeypatch: pytest.MonkeyPatch, granted: str, refusal: str
 ) -> None:
     upstream: Final = ProfileUpstream()
     install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
     request: Final = GetPromptRequest(params=GetPromptRequestParams(name="tickets-anything"))
 
-    with pytest.raises(ProfileUnavailable) as failure:
+    with pytest.raises(MCPError) as failure:
         await GatewayOperations().execute(request, prepare_context(caller_granted(granted)))
 
-    assert failure.value.detail == refusal
+    assert failure.value.error.code == INVALID_REQUEST
+    assert failure.value.error.message == refusal
     assert upstream.request_count() == 0
 
 
@@ -3496,8 +3496,31 @@ async def test_a_default_client_credentials_failure_keeps_its_own_message(
 
 
 @pytest.mark.asyncio
+async def test_resource_lookup_names_the_failed_profile_when_no_other_server_owns_the_uri(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream()
+    issuer: Final = RecordingTokenEndpoint(TokenEndpointDenied(status_code=401, detail="issuer failure"))
+    manager: Final = profile_manager(tickets_server(), upstream, issuer)
+    manager.config_mcp_servers = {**manager.config_mcp_servers, "plain": plain_server()}
+    install_profile_manager(monkeypatch, manager)
+    request: Final = ReadResourceRequest(params=ReadResourceRequestParams(uri="file:///thing"))
+
+    with pytest.raises(MCPError) as failure:
+        await GatewayOperations().execute(request, prepare_context(caller_granted("ops")))
+
+    assert failure.value.error.code == INVALID_REQUEST
+    assert failure.value.error.message == "the auth profile 'ops' of MCP server 'tickets' could not obtain a token"
+    assert len(upstream.authorizations("resources/list")) == 1
+    assert not upstream.authorizations("resources/read")
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("grants_database")
-async def test_token_refusal_after_preflight_keeps_other_servers_next_page(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("on_preflight", [True, False])
+async def test_token_refusal_keeps_other_servers_next_page(
+    monkeypatch: pytest.MonkeyPatch, on_preflight: bool
+) -> None:
     from mcp.types import PaginatedRequestParams
 
     from litellm.proxy.mcp_server.outbound_credentials.client_credentials import TokenEndpointSuccess
@@ -3515,7 +3538,7 @@ async def test_token_refusal_after_preflight_keeps_other_servers_next_page(monke
     monkeypatch.setenv("LITELLM_SALT_KEY", "shared-test-key")
     uncached: Final = TokenEndpointSuccess(body={"access_token": MINTED_PROFILE_TOKEN, "expires_in": 0})
     denied: Final = TokenEndpointDenied(status_code=401, detail="issuer refusal")
-    issuer: Final = AsyncMock(side_effect=[uncached, uncached, uncached, denied])
+    issuer: Final = AsyncMock(side_effect=[uncached] * (2 if on_preflight else 3) + [denied])
     upstream: Final = PagedUpstream()
     manager: Final = profile_manager(tickets_server(), upstream, issuer)
     manager.config_mcp_servers = {**manager.config_mcp_servers, "plain": plain_server()}
@@ -3530,7 +3553,7 @@ async def test_token_refusal_after_preflight_keeps_other_servers_next_page(monke
         ListPromptsRequest(params=PaginatedRequestParams(cursor=first.next_cursor)), prepare_context(caller)
     )
     assert [p.name for p in second.prompts] == ["plain-prompt_anonymous"]
-    assert issuer.await_count == 4
+    assert issuer.await_count == (3 if on_preflight else 4)
     assert len(upstream.authorizations("prompts/list")) == 3
 
 

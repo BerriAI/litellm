@@ -350,6 +350,8 @@ def _raise_resource_owner_failure(failure: _ResourceOwnerFailure, url: AnyUrl | 
     match failure:
         case _ResourceOwnerRateLimited(error=error):
             raise error
+        case ResourceListingFailed(error=(ProfileUnavailable() | ProfileTokenError()) as error):
+            raise error
         case ResourceListingFailed(server_name=server_name):
             raise HTTPException(
                 status_code=502,
@@ -4265,7 +4267,7 @@ async def _execute_get_prompt(
             request_state=params.request_state,
             allow_input_required=context.wire_compat is WireCompat.MODERN,
         )
-    except ProfileTokenError as error:
+    except (ProfileTokenError, ProfileUnavailable) as error:
         raise MCPError(code=INVALID_REQUEST, message=_http_detail_message(error.detail)) from error
 
 

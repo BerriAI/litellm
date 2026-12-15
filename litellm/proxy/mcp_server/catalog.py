@@ -1320,8 +1320,6 @@ async def list_gateway_catalog(
                     update={"meta": {key: value for key, value in page_meta.items() if key != SERVER_OUTCOMES_META_KEY}}
                 )
             except ProfileUnavailable as profile_error:
-                if cursor is not None:
-                    raise
                 token_failures.append(profile_error)
                 token_outcome: Final = ServerListFault(tag="internal", status_code=profile_error.status_code)
                 return combine_optional_catalog(
