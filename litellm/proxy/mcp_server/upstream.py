@@ -419,6 +419,7 @@ async def prepare_upstream_client(
     elicitation_callback: ElicitationCallback | None = None,
     upstream_transport: httpx2.AsyncBaseTransport | None = None,
     for_tool_listing: bool = False,
+    extensions: Mapping[str, Mapping[str, object]] | None = None,
 ) -> MCPClient:
     if isinstance(server, BuiltinLensServer):
         auth: Final = await lens_upstream_auth(server, user_api_key_auth)
@@ -465,6 +466,7 @@ async def prepare_upstream_client(
             extra_headers=extra_headers,
             sampling_callback=sampling_callback,
             elicitation_callback=elicitation_callback,
+            extensions=extensions,
         )
     if spec is not None:
         inbound_token, forwarded_headers = (
@@ -500,6 +502,7 @@ async def prepare_upstream_client(
                 resolved_auth=resolved_auth,
                 sampling_callback=sampling_callback,
                 elicitation_callback=elicitation_callback,
+                extensions=extensions,
             ),
             for_tool_listing=for_tool_listing,
         )
@@ -543,6 +546,7 @@ async def prepare_upstream_client(
         aws_auth=aws_auth,
         sampling_callback=sampling_callback,
         elicitation_callback=elicitation_callback,
+        extensions=extensions,
     )
     openapi_injected: Final = (
         None

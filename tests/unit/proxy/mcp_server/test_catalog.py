@@ -12,6 +12,7 @@ import pytest
 from mcp.server.context import ServerRequestContext
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
+    ClientCapabilities,
     ListPromptsRequest,
     ListPromptsResult,
     ListResourcesRequest,
@@ -95,7 +96,7 @@ async def test_tool_list_rechecks_revision_after_ingress_and_reuses_dispatch_sna
         ctx: Final = ServerRequestContext(
             request_id=1,
             meta=None,
-            session=SimpleNamespace(client_params=None),
+            session=SimpleNamespace(client_params=None, client_capabilities=None),
             lifespan_context={},
             request=Request(request_scope),
             method="tools/list",
@@ -1158,9 +1159,11 @@ _NOT_REAUTHORIZABLE: Final = [
 ]
 
 
-def _request_context(gate: OAuthScopeResponse, method: str) -> ServerRequestContext:
+def _request_context(
+    gate: OAuthScopeResponse, method: str, client_capabilities: ClientCapabilities | None = None
+) -> ServerRequestContext:
     return ServerRequestContext(
-        session=MagicMock(),
+        session=MagicMock(client_capabilities=client_capabilities),
         lifespan_context={},
         protocol_version="2025-11-25",
         method=method,
@@ -1276,6 +1279,72 @@ async def test_tools_listing_challenges_a_single_server_whose_token_the_upstream
     assert listing.tools == []
     assert outcome.tag == "auth_required"
     assert (not gate.pending) is challenged
+
+
+_UI_EXTENSION: Final = {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}}
+
+
+def _upstream_listing_a_ui_tool_for_ui_clients(
+    advertised_extensions: list[object],
+) -> Callable[[httpx2.Request], httpx2.Response]:
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return httpx2.Response(200)
+        payload: Final = json.loads(request.content)
+        if "id" not in payload:
+            return httpx2.Response(202)
+        if payload["method"] == "initialize":
+            extensions: Final = payload["params"]["capabilities"].get("extensions")
+            advertised_extensions.append(extensions)
+            initialized: Final = {
+                "protocolVersion": payload["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "upstream", "version": "1"},
+            }
+            return httpx2.Response(
+                200,
+                headers={"mcp-session-id": "ui" if extensions else "plain"},
+                json={"jsonrpc": "2.0", "id": payload["id"], "result": initialized},
+            )
+        names: Final = ["report", "dashboard"] if request.headers["mcp-session-id"] == "ui" else ["report"]
+        tools: Final = [{"name": name, "inputSchema": {"type": "object"}} for name in names]
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": {"tools": tools}})
+
+    return respond
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol_version", ["auto", "2025-06-18"])
+async def test_tools_listing_forwards_the_client_ui_extension_upstream_and_caches_it_apart_from_plain_clients(
+    monkeypatch: pytest.MonkeyPatch, protocol_version: str
+) -> None:
+    advertised_extensions: Final[list[object]] = []
+    manager: Final = MCPServerManager(
+        upstream_transport=httpx2.MockTransport(_upstream_listing_a_ui_tool_for_ui_clients(advertised_extensions))
+    )
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    server: Final = _STATIC.model_copy(
+        update={"protocol_version": protocol_version, "mcp_info": {"tools_list_cache_ttl_seconds": 60}}
+    )
+    context: Final = mcp_operations.prepare_context(UserAPIKeyAuth(token="h", user_id="u1"))
+    gate: Final = OAuthScopeResponse(AsyncMock(), _GATEWAY, "/docs/mcp", reauthorize_as="docs")
+    ui_client: Final = ClientCapabilities(extensions={**_UI_EXTENSION, "com.example/other": {}})
+
+    async def listed_by(client_capabilities: ClientCapabilities) -> list[str]:
+        token: Final = active_mcp_request_ctx_var.set(_request_context(gate, "tools/list", client_capabilities))
+        try:
+            listing, _ = await catalog.get_filtered_server_tools(
+                server, context=context, allowed_mcp_servers=[server], prefetched_oauth_creds={}
+            )
+        finally:
+            active_mcp_request_ctx_var.reset(token)
+        return [tool.name.removeprefix("docs-") for tool in listing.tools]
+
+    listed: Final = [await listed_by(client) for client in (ClientCapabilities(), ui_client, ClientCapabilities())]
+
+    assert listed == [["report"], ["report", "dashboard"], ["report"]]
+    assert _UI_EXTENSION in advertised_extensions
+    assert all(extensions in (None, _UI_EXTENSION) for extensions in advertised_extensions)
 
 
 @pytest.mark.asyncio

@@ -1,9 +1,11 @@
 from collections.abc import Mapping
+from copy import deepcopy
 from typing import Final, Protocol
 
 import httpx2
 from mcp.client.session import ClientRequestContext
 from mcp.types import (
+    ClientCapabilities,
     CreateMessageRequestParams,
     CreateMessageResult,
     CreateMessageResultWithTools,
@@ -25,6 +27,8 @@ from litellm.proxy.mcp_server.scope_challenge import (
     scope_response_from_request,
 )
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+MCP_UI_EXTENSION: Final = "io.modelcontextprotocol/ui"
 
 
 class SamplingCallback(Protocol):
@@ -110,6 +114,15 @@ def create_elicitation_callback(timeout: float | None = None) -> ElicitationCall
         )
 
     return callback
+
+
+def get_client_ui_extension() -> Mapping[str, Mapping[str, object]] | None:
+    context: Final = get_active_mcp_request_ctx()
+    capabilities: Final = context.session.client_capabilities if context is not None else None
+    settings: Final[Mapping[str, object] | None] = (
+        (capabilities.extensions or {}).get(MCP_UI_EXTENSION) if isinstance(capabilities, ClientCapabilities) else None
+    )
+    return {MCP_UI_EXTENSION: deepcopy(settings)} if settings is not None else None
 
 
 def get_scope_response() -> OAuthScopeResponse | None:

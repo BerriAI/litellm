@@ -137,6 +137,7 @@ from litellm.proxy.mcp_server.faults.list_outcomes import (
 from litellm.proxy.mcp_server.interactions import bind_target
 from litellm.proxy.mcp_server.legacy_callbacks import (
     get_client_meta_for_upstream,
+    get_client_ui_extension,
     get_scope_response,
     has_active_mcp_request_context,
 )
@@ -4819,6 +4820,7 @@ class MCPServerManager:
             ),
             upstream_transport=self._upstream_transport,
             for_tool_listing=for_tool_listing,
+            extensions=get_client_ui_extension(),
         )
 
     _create_mcp_client = create_mcp_client
@@ -5318,6 +5320,7 @@ class MCPServerManager:
             if user_api_key_auth is not None
             else None
         )
+        client_ui_extension: Final = get_client_ui_extension()
         material: Final = json.dumps(
             (
                 _configuration_identity(server),
@@ -5330,6 +5333,7 @@ class MCPServerManager:
                 credential_fingerprint,
                 page_cursor,
                 *(() if server.auth_profile_id is None else (server.auth_profile_id,)),
+                *(() if client_ui_extension is None else (client_ui_extension,)),
             ),
             sort_keys=True,
             separators=(",", ":"),

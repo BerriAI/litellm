@@ -603,6 +603,7 @@ class MCPClient:
         protocol_version: MCPUpstreamProtocol = "auto",
         skip_tool_output_validation: bool = False,
         upstream_transport: httpx2.AsyncBaseTransport | None = None,
+        extensions: Mapping[str, Mapping[str, object]] | None = None,
     ):
         self.protocol_version: MCPUpstreamProtocol = TypeAdapter[MCPUpstreamProtocol](
             MCPUpstreamProtocol
@@ -632,10 +633,16 @@ class MCPClient:
         self._elicitation_callback: ElicitationCallback | None = elicitation_callback
         self._logging_callback: LoggingFnT | None = logging_callback
         self._upstream_transport: httpx2.AsyncBaseTransport | None = upstream_transport
+        self._extensions: Final[Mapping[str, Mapping[str, object]] | None] = extensions or None
         self._session_callbacks_override: _SessionCallbackMap | None = None
         # handle the basic auth value if provided
         if auth_value:
             self.update_auth_value(auth_value)
+
+    def _sdk_extensions(self) -> dict[str, dict[str, object]] | None:  # mutable-ok: the MCP SDK's own extensions type
+        if self._extensions is None:
+            return None
+        return {identifier: dict(settings) for identifier, settings in self._extensions.items()}
 
     def session_callbacks(self) -> _SessionCallbackMap:
         return {
@@ -827,6 +834,7 @@ class MCPClient:
                         )
                         if self._elicitation_callback is not None
                         else None,
+                        extensions=self._sdk_extensions(),
                     ),
                 )
             ),
@@ -894,6 +902,7 @@ class MCPClient:
                         sampling_callback=session_kwargs["sampling_callback"],
                         elicitation_callback=session_kwargs["elicitation_callback"],
                         logging_callback=session_kwargs["logging_callback"],
+                        extensions=self._sdk_extensions(),
                     )
                     session: Final = await session_ctx.__aenter__()
                     try:

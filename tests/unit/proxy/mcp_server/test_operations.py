@@ -1574,7 +1574,7 @@ async def test_catalog_helpers_preserve_context_results_and_failure_policy(metho
         return_value=payload, side_effect=RuntimeError("upstream unavailable") if state == "upstream_failure" else None
     )
     ctx = ServerRequestContext(
-        session=SimpleNamespace(), lifespan_context={}, protocol_version="2025-06-18", method=method
+        session=SimpleNamespace(client_capabilities=None), lifespan_context={}, protocol_version="2025-06-18", method=method
     )
     auth = (caller, None, ["catalog"], None, None, headers, "192.0.2.41")
     with (

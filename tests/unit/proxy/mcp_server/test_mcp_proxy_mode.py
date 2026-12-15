@@ -70,7 +70,7 @@ async def test_proxy_rejects_non_tool_protocol_operations() -> None:
     from mcp.types import GetPromptRequestParams, PaginatedRequestParams, ReadResourceRequestParams
 
     ctx = ServerRequestContext(
-        session=SimpleNamespace(),
+        session=SimpleNamespace(client_capabilities=None),
         lifespan_context={},
         protocol_version="2025-06-18",
         method="",
