@@ -55,7 +55,7 @@ import litellm
 
 # audio_utils.utils is lazy-loaded - only imported when needed for transcription calls
 import litellm.litellm_core_utils.json_validation_rule
-from litellm._internal_context import is_internal_call, is_resent_failure
+from litellm._internal_context import inside_retrying_call, is_internal_call, is_resent_failure, retrying_call
 from litellm._lazy_imports import (
     _get_modified_max_tokens,
     get_default_encoding,
@@ -363,7 +363,7 @@ from collections.abc import (
     Sized,
 )
 from collections.abc import Set as AbstractSet
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
 
 from typing_extensions import assert_never
 
@@ -2086,14 +2086,42 @@ async def _client_async_logging_helper(
         )
 
 
-def _get_wrapper_num_retries(kwargs: dict[str, object], exception: Exception) -> tuple[object, dict[str, object]]:
+_CALL_TYPES_THE_WRAPPER_RETRIES: Final = frozenset(
+    {
+        CallTypes.completion.value,
+        CallTypes.acompletion.value,
+        CallTypes.responses.value,
+        CallTypes.aresponses.value,
+    }
+)
+_CALL_TYPES_WITH_FALLBACK_ATTEMPTS: Final = frozenset({CallTypes.completion.value, CallTypes.acompletion.value})
+
+
+class _RetryOwnership(NamedTuple):
+    reads_global: bool
+    retries_itself: bool
+
+
+def _retry_ownership(call_type: str, kwargs: Mapping[str, object]) -> _RetryOwnership:
+    leaves_retries_to_fallback_attempts: Final = call_type in _CALL_TYPES_WITH_FALLBACK_ATTEMPTS and uses_fallbacks(
+        kwargs
+    )
+    return _RetryOwnership(
+        reads_global=not inside_retrying_call.get() and not leaves_retries_to_fallback_attempts,
+        retries_itself=call_type in _CALL_TYPES_THE_WRAPPER_RETRIES and not leaves_retries_to_fallback_attempts,
+    )
+
+
+def _get_wrapper_num_retries(
+    kwargs: dict[str, object], exception: Exception, *, reads_global: bool
+) -> tuple[object, dict[str, object]]:
     """
     Get the number of retries from the kwargs and the retry policy.
     Used for the wrapper functions.
     """
 
     num_retries = kwargs.get("num_retries", None)
-    if num_retries is None:
+    if num_retries is None and reads_global:
         num_retries = litellm.num_retries
     if kwargs.get("retry_policy", None):
         get_num_retries_from_retry_policy: Final[Callable[..., int | None]] = (
@@ -2602,6 +2630,7 @@ def client(original_function):
         # DO NOT MOVE THIS. It always needs to run first
         # Check if this is an async function. If so only execute the async function
         call_type: Final = _get_call_type_from_public_name(original_function.__name__)
+        reads_global, retries_itself = _retry_ownership(call_type, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
         if _is_async_request(kwargs):
             # [OPTIONAL] CHECK MAX RETRIES / REQUEST
             if max_retries_per_request_hit(kwargs, litellm.num_retries_per_request):
@@ -2709,7 +2738,8 @@ def client(original_function):
             # MODEL CALL
             try:
                 with upstream_proxy_scope(kwargs.get(UPSTREAM_PROXY_PARAM), lambda: False):  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # kwargs is the untyped request dict
-                    result = original_function(*args, **kwargs)
+                    with retrying_call(retries_itself=retries_itself):
+                        result = original_function(*args, **kwargs)
             except Exception as deployment_error:
                 report_failed_sync_fallback_attempt(kwargs, call_type, deployment_error)
                 raise
@@ -2820,19 +2850,7 @@ def client(original_function):
         except Exception as e:
             _close_unread_speech_sync(result, call_type, "stream" in kwargs and kwargs["stream"] is True)
             if call_type == CallTypes.completion.value:
-                num_retries = kwargs.get("num_retries", None) or litellm.num_retries or None
-                if kwargs.get("retry_policy", None):
-                    get_num_retries_from_retry_policy: Callable[..., int | None] = (
-                        litellm_utils.get_num_retries_from_retry_policy
-                    )
-                    reset_retry_policy = litellm_utils.reset_retry_policy
-                    num_retries = get_num_retries_from_retry_policy(
-                        exception=e,
-                        retry_policy=kwargs.get("retry_policy"),
-                    )
-                    kwargs["retry_policy"] = reset_retry_policy()  # prevent infinite loops
-                if not is_resent_failure(e):
-                    litellm.num_retries = None  # set retries to None to prevent infinite loops
+                num_retries, _ = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
                 context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict", {})
 
                 is_completion_litellm_router_call: Final = _is_litellm_router_call(kwargs)
@@ -2859,17 +2877,7 @@ def client(original_function):
                         kwargs["model"] = context_window_fallback_dict[model]
                     return original_function(*args, **kwargs)
             elif call_type == CallTypes.responses.value:
-                num_retries = kwargs.get("num_retries", None) or litellm.num_retries or None
-                if kwargs.get("retry_policy", None):
-                    get_num_retries_from_retry_policy = litellm_utils.get_num_retries_from_retry_policy
-                    reset_retry_policy = litellm_utils.reset_retry_policy
-                    num_retries = get_num_retries_from_retry_policy(
-                        exception=e,
-                        retry_policy=kwargs.get("retry_policy"),
-                    )
-                    kwargs["retry_policy"] = reset_retry_policy()  # prevent infinite loops
-                if not is_resent_failure(e):
-                    litellm.num_retries = None  # set retries to None to prevent infinite loops
+                num_retries, _ = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
 
                 is_responses_litellm_router_call: Final = _is_litellm_router_call(kwargs)
                 if (
@@ -2903,6 +2911,7 @@ def client(original_function):
         print_args_passed_to_litellm(original_function, args, kwargs)
         start_time: Final = datetime.datetime.now()
         call_type: Final = _get_call_type_from_public_name(original_function.__name__)
+        reads_global, retries_itself = _retry_ownership(call_type, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
         result = None
         _update_response_metadata: Final[_ResponseMetadataUpdater] = litellm_utils.update_response_metadata
         logging_obj: LiteLLMLoggingObject | None = kwargs.get("litellm_logging_obj", None)
@@ -3025,7 +3034,8 @@ def client(original_function):
                     partial(_aiohttp_transport_in_use, call_kwargs.get("client")),  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # kwargs is the untyped request dict
                 ):
                     async with github_copilot_shared_login_api_base(kwargs, model, call_type):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
-                        result = await original_function(*args, **call_kwargs)
+                        with retrying_call(retries_itself=retries_itself):
+                            result = await original_function(*args, **call_kwargs)
             except Exception as deployment_error:
                 _deployment_call_end_time = datetime.datetime.now()  # noqa: DTZ005  # matches the naive datetimes this whole function already times start_time/end_time with
                 try:
@@ -3205,9 +3215,10 @@ def client(original_function):
 
                 retry_model: Final = retry_kwargs.get("model", retry_args[0] if retry_args else None)
                 async with pinned(retry_kwargs, retry_model, retry_call_type):
-                    return await original_function(*retry_args, **retry_kwargs)  # pyright: ignore[reportUnknownVariableType]  # original_function is the untyped wrapped callable
+                    with retrying_call(retries_itself=True):
+                        return await original_function(*retry_args, **retry_kwargs)  # pyright: ignore[reportUnknownVariableType]  # original_function is the untyped wrapped callable
 
-            num_retries, kwargs = _get_wrapper_num_retries(kwargs=kwargs, exception=e)
+            num_retries, kwargs = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)
             if retry_call_type == CallTypes.acompletion.value:
                 context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict")
 
@@ -3221,7 +3232,6 @@ def client(original_function):
                     and not is_resent_failure(e)
                 ):  # only enter this if call is not from litellm router/proxy. router has it's own logic for retrying
                     try:
-                        litellm.num_retries = None  # set retries to None to prevent infinite loops
                         kwargs["num_retries"] = num_retries
                         kwargs["original_function"] = retried_function
                         if isinstance(e, openai.RateLimitError):  # rate limiting specific error
@@ -3258,7 +3268,6 @@ def client(original_function):
                     and not isinstance(e, litellm.exceptions.UnresolvablePreviousResponseError)
                 ):  # only enter this if call is not from litellm router/proxy. router has it's own logic for retrying
                     try:
-                        litellm.num_retries = None  # set retries to None to prevent infinite loops
                         kwargs["num_retries"] = num_retries
                         kwargs["original_function"] = retried_function
                         if isinstance(e, openai.RateLimitError):  # rate limiting specific error
@@ -7491,13 +7500,17 @@ def get_response_string(response_obj: ModelResponse | ModelResponseStream) -> st
     response_parts: Final[list[str]] = []
     for choice in _choices:
         if isinstance(choice, Choices):
-            if choice.message.content is not None:
-                response_parts.append(str(choice.message.content))
+            response_parts.extend(_answer_texts(choice.message))
         elif isinstance(choice, StreamingChoices):
-            if choice.delta.content is not None:
-                response_parts.append(str(choice.delta.content))
+            response_parts.extend(_answer_texts(choice.delta))
 
     return "".join(response_parts)
+
+
+def _answer_texts(payload: Message | Delta) -> tuple[str, ...]:
+    content: Final = () if payload.content is None else (str(payload.content),)
+    refusal: Final = getattr(payload, "refusal", None)
+    return (*content, refusal) if isinstance(refusal, str) else content
 
 
 def get_utc_datetime() -> datetime.datetime:

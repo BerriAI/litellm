@@ -26,6 +26,7 @@ type teamDetail struct {
 	BudgetDuration        string                 `json:"budget_duration"`
 	Blocked               bool                   `json:"blocked"`
 	TeamMemberPermissions []string               `json:"team_member_permissions"`
+	RouterSettings        map[string]interface{} `json:"router_settings"`
 	CreatedAt             string                 `json:"created_at"`
 	UpdatedAt             string                 `json:"updated_at"`
 }
@@ -110,6 +111,24 @@ func dataSourceLiteLLMTeam() *schema.Resource {
 				Computed: true,
 				Elem:     &schema.Schema{Type: schema.TypeString},
 			},
+			"router_settings_fallbacks": {
+				Type:        schema.TypeList,
+				Computed:    true,
+				Description: "Team-scoped model fallback rules configured under router_settings.fallbacks",
+				Elem: &schema.Resource{
+					Schema: map[string]*schema.Schema{
+						"model": {
+							Type:     schema.TypeString,
+							Computed: true,
+						},
+						"fallback_models": {
+							Type:     schema.TypeList,
+							Computed: true,
+							Elem:     &schema.Schema{Type: schema.TypeString},
+						},
+					},
+				},
+			},
 			"created_at": {
 				Type:     schema.TypeString,
 				Computed: true,
@@ -173,6 +192,9 @@ func dataSourceLiteLLMTeamRead(d *schema.ResourceData, m interface{}) error {
 	d.Set("budget_duration", team.BudgetDuration)
 	d.Set("blocked", team.Blocked)
 	d.Set("team_member_permissions", team.TeamMemberPermissions)
+	if err := d.Set("router_settings_fallbacks", parseTeamRouterSettingsFallbacks(team.RouterSettings)); err != nil {
+		return err
+	}
 	d.Set("created_at", team.CreatedAt)
 	d.Set("updated_at", team.UpdatedAt)
 

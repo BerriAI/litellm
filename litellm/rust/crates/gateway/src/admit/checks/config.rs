@@ -267,7 +267,8 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// The database settings are read as the proxy reads them, and what the proxy holds in its
 /// database beyond keys is not checked here. `store_model_in_db` and `supported_db_objects` are
 /// honored, since boot layers the stored config in, and [`find_settings`] checks what it could not
-/// load. `encryption_algorithm` only picks the format Python writes a secret in, and the at-rest
+/// load. `coordination_redis` is the Redis `redis::plan` builds the coordination client from, as
+/// the proxy does. `encryption_algorithm` only picks the format Python writes a secret in, and the at-rest
 /// crate reads either format. The JWT settings shape only a caller whose token is a JWT, and the public routes only one
 /// who sends no key. `allowed_ips`, `use_x_forwarded_for` and `allowed_routes` are
 /// `middleware::request_allowlist`, and `head::forwarded_for` names the address the Rust app
@@ -337,7 +338,7 @@ fn general(
         infer_model_from_keys,
         dangerously_permit_weak_or_unset_master_key,
         plugins,
-        coordination_redis,
+        coordination_redis: _,
         pass_through_endpoints,
         enable_oauth2_auth,
         enable_oauth2_proxy_auth,
@@ -353,6 +354,10 @@ fn general(
         additional_fields,
         database_url: _,
     } = &config.general_settings;
+    // `false` reads as unset: the gateway settles what it serves from deliveries either way.
+    let ledger_written_off = use_spend_logs_ledger
+        .as_ref()
+        .is_some_and(|written| written.valid() == Some(&false));
     let supervised_search_tools = companion == Companion::Python
         && additional_fields
             .get("search_tools")
@@ -369,7 +374,6 @@ fn general(
             max_response_size_mb,
             disable_error_logs,
             plugins,
-            coordination_redis,
             enable_oauth2_auth,
             enable_oauth2_proxy_auth,
             allow_client_side_credentials,
@@ -401,13 +405,13 @@ fn general(
     .chain(
         set!(
             "general_settings.",
-            [
-                disable_spend_logs,
-                use_redis_transaction_buffer,
-                use_spend_logs_ledger
-            ]
+            [disable_spend_logs, use_redis_transaction_buffer]
         )
         .filter(move |_| !buffered),
+    )
+    .chain(
+        set!("general_settings.", [use_spend_logs_ledger])
+            .filter(move |_| !buffered && !ledger_written_off),
     )
     .chain(other(
         "general_settings.",
@@ -692,6 +696,7 @@ mod tests {
     #[case::messages("/v1/messages", "", true)]
     #[case::alias("/messages", "", true)]
     #[case::other_endpoint("/v1/responses", "", false)]
+    #[case::ledger_written_off("/v1/messages", "  use_spend_logs_ledger: false", true)]
     #[case::unsupported_ledger_value("/v1/messages", "  use_spend_logs_ledger: 'false'", false)]
     #[case::unsupported_log_value("/v1/messages", "  disable_spend_logs: null", false)]
     #[case::other_setting("/v1/messages", "  custom_auth: my.auth", false)]
@@ -716,6 +721,27 @@ mod tests {
     }
 
     #[rstest]
+    #[case::unset("{}", true)]
+    #[case::written_off("{use_spend_logs_ledger: false}", true)]
+    #[case::written_on("{use_spend_logs_ledger: true}", false)]
+    fn an_unbuffered_ledger_flag_written_off_reads_as_unset(
+        #[case] asked: &str,
+        #[case] admitted: bool,
+    ) {
+        let config = Config::from_yaml(&format!("general_settings: {asked}")).unwrap();
+        let admit = Admit {
+            spend: config.general_settings.spend().unwrap(),
+            companion: Companion::Python,
+            ..Admit::over(&config, vec![])
+        };
+        let (request, ()) = axum::http::Request::post("/v1/messages")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(settings(&admit, &request).is_none(), admitted);
+    }
+
+    #[rstest]
     #[case::unread_ledger_flag(
         "{use_redis_transaction_buffer: true, use_spend_logs_ledger: 'false'}",
         "{use_redis_transaction_buffer: true}",
@@ -725,16 +751,6 @@ mod tests {
         "{use_redis_transaction_buffer: true}",
         "{}",
         "general_settings.use_redis_transaction_buffer"
-    )]
-    #[case::legacy_with_a_buffer(
-        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: false}",
-        "{use_redis_transaction_buffer: true}",
-        "general_settings.use_spend_logs_ledger"
-    )]
-    #[case::legacy_without_a_buffer(
-        "{use_spend_logs_ledger: false}",
-        "{}",
-        "general_settings.use_spend_logs_ledger"
     )]
     #[case::logs_turned_off_by_a_reload(
         "{use_redis_transaction_buffer: true, disable_spend_logs: true}",
