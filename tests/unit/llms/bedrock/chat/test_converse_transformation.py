@@ -5,14 +5,15 @@ import json
 import logging
 import os
 import re
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import chain
-from typing import Final, Literal, TypeAlias
+from typing import Final, Literal, TypeAlias, cast
 from unittest.mock import MagicMock, Mock, patch
 
 import httpx
 import pytest
 import respx
+from pydantic import TypeAdapter
 
 import litellm
 from litellm import ModelResponse, Router, completion
@@ -33,10 +34,14 @@ from litellm.llms.anthropic.chat.transformation import (
 )
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
-from litellm.llms.bedrock.common_utils import BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES, BedrockError
+from litellm.llms.bedrock.common_utils import (
+    BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES,
+    BedrockError,
+)
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.bedrock import ContentBlock, ConverseTokenUsageBlock, RequestObject
 from litellm.types.llms.openai import AllMessageValues
+from litellm.types.utils import ModelResponseStream
 from tests.unit.conftest import NativeStructuredOutputKey
 
 
@@ -1098,7 +1103,11 @@ def test_application_profile_arn_without_base_model_warns_when_adaptive_thinking
 
     assert fields["thinking"]["type"] == "enabled"
     assert any(
-        _PROFILE_ARN in record.getMessage() and "`base_model`" in record.getMessage() for record in caplog.records
+        _PROFILE_ARN in record.getMessage()
+        and "`model_info.base_model`" in record.getMessage()
+        and "system inference profile or foundation model" in record.getMessage()
+        and "`base_model` argument" in record.getMessage()
+        for record in caplog.records
     )
 
 
@@ -1495,6 +1504,315 @@ def test_openai_gpt5_converse_never_forwards_thinking(model, local_model_cost_ma
         _, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
         assert additional_request_params["reasoning"] == {"effort": "high"}
         assert "thinking" not in additional_request_params
+
+
+_AMAZON_ERGO_ROUTES: Final = (
+    "global.amazon.ergo-1.0",
+    "us.amazon.ergo-1.0",
+    "bedrock/converse/global.amazon.ergo-1.0",
+)
+
+
+@pytest.mark.parametrize("model", _AMAZON_ERGO_ROUTES)
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])
+def test_amazon_ergo_converse_sends_reasoning_effort_block(model: str, effort: str, local_model_cost_map: None) -> None:
+    """Ergo reads its effort only from ``additionalModelRequestFields.reasoning.effort`` and answers 200 to the
+    Anthropic ``thinking`` budget while ignoring it, so its price-map flag routes every level to the block."""
+    config: Final = AmazonConverseConfig()
+
+    assert "reasoning_effort" in config.get_supported_openai_params(model=model)
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": effort},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    _, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
+    assert additional_request_params == {"reasoning": {"effort": effort}}
+
+
+@pytest.mark.parametrize(
+    ("reasoning", "effort"),
+    [
+        pytest.param({"reasoning_effort": "none"}, "none", id="effort none"),
+        pytest.param({"reasoning_effort": "minimal"}, "minimal", id="effort minimal"),
+        pytest.param({"thinking": {"type": "disabled"}}, "none", id="thinking disabled"),
+        pytest.param({"thinking": {"type": "enabled", "budget_tokens": 512}}, "minimal", id="budget under 1024"),
+    ],
+)
+def test_amazon_ergo_converse_refuses_or_drops_effort_levels_it_rejects(
+    reasoning: dict[str, object], effort: str, local_model_cost_map: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Ergo always reasons: ``reasoning.effort`` ``none`` or ``minimal`` is a Bedrock 400, so litellm refuses the
+    level, or drops it under drop_params, instead of sending it, and disabled thinking asks for the same ``none``."""
+    config: Final = AmazonConverseConfig()
+    model: Final = "global.amazon.ergo-1.0"
+
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match=effort):
+        config.map_openai_params(
+            non_default_params=dict(reasoning),
+            optional_params={},
+            model=model,
+            drop_params=False,
+        )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        optional_params: Final = config.map_openai_params(
+            non_default_params=dict(reasoning),
+            optional_params={},
+            model=model,
+            drop_params=True,
+        )
+    _, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
+    assert additional_request_params == {}
+    assert any(f"Dropping reasoning_effort={effort!r}" in record.getMessage() for record in caplog.records)
+
+
+def _build_converse_request(model: str, params: dict[str, object], drop_params: bool) -> None:
+    config: Final = AmazonConverseConfig()
+    optional_params: Final = config.map_openai_params(
+        non_default_params=params, optional_params={}, model=model, drop_params=drop_params
+    )
+    config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    ("reasoning", "effort"),
+    [
+        pytest.param({"reasoning_effort": "ultra"}, "ultra", id="reasoning_effort"),
+        pytest.param({"reasoning_effort": "HIGH"}, "HIGH", id="uppercase"),
+        pytest.param({"output_config": {"effort": "ultra"}}, "ultra", id="output_config"),
+    ],
+)
+def test_amazon_ergo_converse_refuses_an_effort_level_that_does_not_exist(
+    reasoning: dict[str, object], effort: str, drop_params: bool, local_model_cost_map: None
+) -> None:
+    """An unknown level would reach AWS as ``reasoning.effort`` and come back as a bare Bedrock 400, so litellm
+    refuses it before sending and lists the levels the row takes, with or without drop_params."""
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match=f"reasoning_effort={effort!r}") as refused:
+        _build_converse_request("us.amazon.ergo-1.0", {**reasoning, "max_tokens": 2048}, drop_params)
+    assert "high" in str(refused.value)
+    assert "minimal" not in str(refused.value)
+
+
+def test_amazon_ergo_converse_never_forwards_sampling_params_or_stop(local_model_cost_map: None) -> None:
+    """Ergo answers ``temperature``, ``topP`` and ``stopSequences`` with ``This model doesn't support the ... field``
+    (400), so its price-map row turns all three off while tools stay on."""
+    config: Final = AmazonConverseConfig()
+    model: Final = "global.amazon.ergo-1.0"
+
+    supported: Final = config.get_supported_openai_params(model=model)
+    assert "temperature" not in supported
+    assert "top_p" not in supported
+    assert "stop" not in supported
+    assert {"tools", "tool_choice"} <= set(supported)
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="stop"):
+        litellm.utils.get_optional_params(model=model, custom_llm_provider="bedrock", stop=["END"], max_tokens=2048)
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"temperature": 0.2, "top_p": 0.9, "stop": ["END"], "max_tokens": 2048},
+        optional_params={},
+        model=model,
+        drop_params=True,
+    )
+    inference_params, _, _, _ = config._prepare_request_params(optional_params, model)
+    assert inference_params == {"maxTokens": 2048}
+
+
+def test_amazon_ergo_inference_profile_arn_reads_the_profile_row(local_model_cost_map: None) -> None:
+    """A system inference profile ARN names its profile id after the last ``/``, so Ergo called by ARN gets its
+    row's effort block and loses ``stop`` and ``temperature`` like the bare id does."""
+    config: Final = AmazonConverseConfig()
+    model: Final = "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.amazon.ergo-1.0"
+
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="stop"):
+        litellm.utils.get_optional_params(
+            model=model.removeprefix("bedrock/"), custom_llm_provider="bedrock", stop=["END"], max_tokens=2048
+        )
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "high", "temperature": 0.2, "stop": ["END"], "max_tokens": 2048},
+        optional_params={},
+        model=model,
+        drop_params=True,
+    )
+    inference_params, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
+    assert inference_params == {"maxTokens": 2048}
+    assert additional_request_params == {"reasoning": {"effort": "high"}}
+
+
+@pytest.mark.parametrize("param", [{"stop": ["END"]}, {"temperature": 0.2}])
+def test_amazon_ergo_application_profile_refuses_or_drops_what_its_base_model_rejects(
+    param: dict[str, object], local_model_cost_map: None
+) -> None:
+    """An application inference profile ARN names no model, so its ``base_model`` row decides, and a param that row
+    rejects gets the same 400 or drop as on the bare id instead of vanishing silently."""
+    arn: Final = "converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
+    name: Final = next(iter(param))
+
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match=name):
+        litellm.utils.get_optional_params(
+            model=arn, custom_llm_provider="bedrock", base_model="bedrock/us.amazon.ergo-1.0", max_tokens=64, **param
+        )
+    optional_params: Final = litellm.utils.get_optional_params(
+        model=arn,
+        custom_llm_provider="bedrock",
+        base_model="bedrock/us.amazon.ergo-1.0",
+        max_tokens=64,
+        drop_params=True,
+        **param,
+    )
+    assert name not in optional_params
+    assert "stopSequences" not in optional_params
+
+
+@pytest.mark.parametrize(
+    ("anthropic_params", "effort"),
+    [
+        pytest.param({"thinking": {"type": "enabled", "budget_tokens": 1024}}, "low", id="small budget"),
+        pytest.param({"thinking": {"type": "enabled", "budget_tokens": 16000}}, "high", id="large budget"),
+        pytest.param({"output_config": {"effort": "max"}}, "max", id="output_config effort"),
+        pytest.param(
+            {"reasoning_effort": "medium", "output_config": {"effort": "max"}},
+            "medium",
+            id="reasoning_effort beats output_config",
+        ),
+        pytest.param(
+            {"reasoning_effort": "medium", "thinking": {"type": "enabled", "budget_tokens": 16000}},
+            "medium",
+            id="reasoning_effort beats the budget",
+        ),
+    ],
+)
+def test_amazon_ergo_converse_sends_anthropic_reasoning_as_its_effort(
+    anthropic_params: dict[str, object], effort: str, local_model_cost_map: None
+) -> None:
+    """Ergo ignores the Anthropic ``thinking`` field with a 200, so a ``thinking`` budget or ``output_config.effort``
+    has to reach it as ``reasoning.effort`` or the level the caller asked for never applies."""
+    config: Final = AmazonConverseConfig()
+    model: Final = "us.amazon.ergo-1.0"
+    assert {"thinking", "output_config"} <= set(config.get_supported_openai_params(model=model))
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={**anthropic_params, "max_tokens": 2048}, optional_params={}, model=model, drop_params=False
+    )
+    request: Final = config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+    assert request["additionalModelRequestFields"] == {"reasoning": {"effort": effort}}
+
+
+def test_amazon_ergo_converse_leaves_the_effort_to_aws_for_adaptive_thinking(local_model_cost_map: None) -> None:
+    config: Final = AmazonConverseConfig()
+    model: Final = "us.amazon.ergo-1.0"
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"thinking": {"type": "adaptive"}, "max_tokens": 2048},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    request: Final = config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+    assert request.get("additionalModelRequestFields", {}) == {}
+
+
+@pytest.mark.parametrize(
+    "dropped_effort",
+    [
+        pytest.param({"reasoning_effort": "none"}, id="reasoning_effort none"),
+        pytest.param({"thinking": {"type": "disabled"}}, id="thinking disabled"),
+    ],
+)
+def test_amazon_ergo_converse_dropped_effort_leaves_output_config_effort_unsent(
+    dropped_effort: dict[str, object], local_model_cost_map: None
+) -> None:
+    model: Final = "us.amazon.ergo-1.0"
+    optional_params: Final = litellm.utils.get_optional_params(
+        model=model,
+        custom_llm_provider="bedrock",
+        max_tokens=2048,
+        drop_params=True,
+        output_config={"effort": "max"},
+        **dropped_effort,
+    )
+    request: Final = AmazonConverseConfig()._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=dict(optional_params),
+        litellm_params={},
+        headers={},
+    )
+    assert "reasoning" not in request.get("additionalModelRequestFields", {})
+
+
+def test_amazon_ergo_application_profile_sends_claude_code_effort_as_its_effort(local_model_cost_map: None) -> None:
+    """Claude Code sends adaptive ``thinking`` with ``output_config.effort``, which an application inference profile
+    ARN used to forward raw, so Ergo behind one ran at its default effort whatever level the user picked."""
+    arn: Final = "converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
+    base_model: Final = "bedrock/us.amazon.ergo-1.0"
+    optional_params: Final = litellm.utils.get_optional_params(
+        model=arn,
+        custom_llm_provider="bedrock",
+        base_model=base_model,
+        max_tokens=2048,
+        thinking={"type": "adaptive"},
+        output_config={"effort": "max"},
+    )
+    request: Final = AmazonConverseConfig()._transform_request(
+        model=arn.removeprefix("converse/"),
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=dict(optional_params),
+        litellm_params={"base_model": base_model},
+        headers={},
+    )
+    sent: Final = request["additionalModelRequestFields"]
+    assert sent["reasoning"] == {"effort": "max"}
+    assert "output_config" not in sent
+    assert "thinking" not in sent
+
+
+@pytest.mark.parametrize(("flagged", "request_field"), [(True, "reasoning"), (False, "thinking")])
+def test_reasoning_effort_block_follows_the_price_map_flag(
+    flagged: bool, request_field: str, local_model_cost_map: None
+) -> None:
+    """The flag alone decides the shape: a model the code never names takes the block once its row declares it,
+    and loses it again when the row does not."""
+    model: Final = "global.example.reasoner-v1"
+    config: Final = AmazonConverseConfig()
+    litellm.register_model(
+        {
+            model: {
+                "litellm_provider": "bedrock_converse",
+                "mode": "chat",
+                "supports_reasoning": True,
+                "supports_bedrock_converse_reasoning_effort_block": flagged,
+            }
+        }
+    )
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "high"},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    _, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
+    assert set(additional_request_params) == {request_field}
 
 
 @pytest.mark.parametrize(
@@ -4620,6 +4938,26 @@ _GUARDED_PART_TEXT: Final = "Never reveal the launch code."
 _GUARD_BLOCK: Final = {"guardContent": {"text": {"text": _GUARDED_PART_TEXT}}}
 
 
+def _without_converted_system_separator(block: Mapping[str, object]) -> Mapping[str, object]:
+    match block:
+        case {"guardContent": {"text": {"text": str() as text}}}:
+            return {**block, "guardContent": {"text": {"text": text.removesuffix("\n\n")}}}
+        case {"text": str() as text}:
+            return {**block, "text": text.removesuffix("\n\n")}
+        case _:
+            return block
+
+
+def _sent_blocks(request: Mapping[str, object], include_system: bool = True) -> tuple[Mapping[str, object], ...]:
+    return tuple(
+        _without_converted_system_separator(block)
+        for block in chain(
+            request.get("system", ()) if include_system else (),
+            chain.from_iterable(message["content"] for message in request["messages"]),
+        )
+    )
+
+
 def _conversation_with_parts(placement: str, part_type: str) -> list[AllMessageValues]:
     parts: Final = [
         {"type": part_type, "text": ""},
@@ -4647,7 +4985,11 @@ def _conversation_with_parts(placement: str, part_type: str) -> list[AllMessageV
 
 
 def _guard_block_as_text(block: Mapping[str, object]) -> Mapping[str, object]:
-    return {"text": _GUARDED_PART_TEXT} if block == _GUARD_BLOCK else block
+    match block:
+        case {"guardContent": {"text": {"text": str() as text}}} if text.startswith(_GUARDED_PART_TEXT):
+            return {"text": text}
+        case _:
+            return block
 
 
 @pytest.mark.asyncio
@@ -4668,9 +5010,7 @@ async def test_guarded_text_part_maps_like_a_text_part_wrapped_in_guard_content(
     guarded: Final = await transformed("guarded_text")
     as_text: Final = await transformed("text")
 
-    sent_blocks: Final = tuple(
-        chain(guarded.get("system", ()), chain.from_iterable(message["content"] for message in guarded["messages"]))
-    )
+    sent_blocks: Final = _sent_blocks(guarded)
     assert _GUARD_BLOCK in sent_blocks
     assert [_guard_block_as_text(block) for block in guarded.get("system", ())] == as_text.get("system", [])
     assert [
@@ -4709,9 +5049,7 @@ async def test_guarded_text_part_goes_as_text_only_under_drop_params_without_a_g
         return await config._async_transform_request(**kwargs) if use_async else config._transform_request(**kwargs)
 
     guarded: Final = await transformed("guarded_text")
-    sent_blocks: Final = tuple(
-        chain(guarded.get("system", ()), chain.from_iterable(message["content"] for message in guarded["messages"]))
-    )
+    sent_blocks: Final = _sent_blocks(guarded)
     assert (_GUARD_BLOCK in sent_blocks) is sends_guard_content
     if not sends_guard_content:
         assert guarded == await transformed("text")
@@ -4870,10 +5208,8 @@ async def test_guarded_part_outside_user_turns_keeps_the_full_input_check_when_n
     request: Final = (
         await config._async_transform_request(**kwargs) if use_async else config._transform_request(**kwargs)
     )
-    sent_blocks: Final = tuple(
-        chain(request.get("system", ()), chain.from_iterable(message["content"] for message in request["messages"]))
-    )
-    message_blocks: Final = tuple(chain.from_iterable(message["content"] for message in request["messages"]))
+    sent_blocks: Final = _sent_blocks(request)
+    message_blocks: Final = _sent_blocks(request, include_system=False)
     assert (_GUARD_BLOCK in sent_blocks) is keeps_guard_content
     assert ({"text": _GUARDED_PART_TEXT} in sent_blocks) is not keeps_guard_content
     assert keeps_guard_content or not any("guardContent" in block for block in message_blocks)
@@ -4903,7 +5239,7 @@ async def test_guarded_part_outside_user_turns_keeps_the_full_input_check_with_t
     request: Final = (
         await config._async_transform_request(**kwargs) if use_async else config._transform_request(**kwargs)
     )
-    message_blocks: Final = tuple(chain.from_iterable(message["content"] for message in request["messages"]))
+    message_blocks: Final = _sent_blocks(request, include_system=False)
     assert not any("guardContent" in block for block in message_blocks)
     assert {"text": _GUARDED_PART_TEXT} in message_blocks
 
@@ -4977,10 +5313,16 @@ def _conversation_ending_in(shape: str) -> list[AllMessageValues]:
         ("system_after_assistant", ()),
         ("system_after_tool_result", ()),
         ("system_after_guarded_assistant", ()),
-        ("system_after_assistant_after_guarded_question", (_BLOCKED_QUESTION, CONVERTED_SYSTEM_NOTE, _REPLY_RULE)),
-        ("system_after_tool_result_after_guarded_question", (_BLOCKED_QUESTION, CONVERTED_SYSTEM_NOTE, _REPLY_RULE)),
+        (
+            "system_after_assistant_after_guarded_question",
+            (_BLOCKED_QUESTION, f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n", f"{_REPLY_RULE}\n\n"),
+        ),
+        (
+            "system_after_tool_result_after_guarded_question",
+            (_BLOCKED_QUESTION, f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n", f"{_REPLY_RULE}\n\n"),
+        ),
         ("user_turn", (_REPLY_RULE,)),
-        ("system_after_user_turn", ("Be brief.", CONVERTED_SYSTEM_NOTE, _REPLY_RULE)),
+        ("system_after_user_turn", ("Be brief.", f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n", f"{_REPLY_RULE}\n\n")),
     ],
 )
 async def test_trailing_guard_wrap_never_shrinks_the_input_check_to_a_converted_system_turn(
@@ -5114,7 +5456,7 @@ async def test_a_guarded_part_sent_as_text_keeps_its_cache_point(use_async: bool
     request: Final = (
         await config._async_transform_request(**kwargs) if use_async else config._transform_request(**kwargs)
     )
-    sent_blocks: Final = tuple(chain.from_iterable(message["content"] for message in request["messages"]))
+    sent_blocks: Final = _sent_blocks(request, include_system=False)
     text_index: Final = sent_blocks.index({"text": _GUARDED_PART_TEXT})
     assert sent_blocks[text_index + 1] == {"cachePoint": {"type": "default"}}
 
@@ -7183,6 +7525,105 @@ def test_converse_drop_params_keeps_output_config_for_supporting_anthropic():
     assert additional.get("output_config") == {"effort": "high"}
 
 
+_APPLICATION_INFERENCE_PROFILE_ARN: Final = (
+    "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abcdef123456"
+)
+
+
+def _converse_output_config(model: str, output_config: dict[str, object], litellm_params: dict[str, object]) -> object:
+    result: Final = AmazonConverseConfig()._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={"maxTokens": 256, "output_config": output_config},
+        litellm_params=litellm_params,
+        headers={},
+    )
+    return result.get("additionalModelRequestFields", {}).get("output_config")
+
+
+@pytest.mark.parametrize("effort", ["xhigh", "turbo", ["high"]])
+def test_converse_refuses_an_effort_the_model_cannot_take_without_drop_params(local_model_cost_map, effort):
+    with pytest.raises(litellm.BadRequestError, match="effort"):
+        _converse_output_config("us.anthropic.claude-sonnet-4-6", {"effort": effort}, {})
+
+
+@pytest.mark.parametrize("effort", ["xhigh", "turbo", ["high"]])
+def test_converse_drops_an_effort_the_model_cannot_take_under_deployment_drop_params(
+    local_model_cost_map, caplog, effort
+):
+    with caplog.at_level("WARNING"):
+        sent: Final = _converse_output_config(
+            "us.anthropic.claude-sonnet-4-6", {"effort": effort}, {"drop_params": True}
+        )
+
+    assert sent is None
+    assert any("output_config.effort" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize("litellm_params", [{}, {"drop_params": True}])
+def test_converse_forwards_an_unresolved_arn_effort_verbatim(local_model_cost_map, litellm_params):
+    sent: Final = _converse_output_config(_APPLICATION_INFERENCE_PROFILE_ARN, {"effort": "high"}, litellm_params)
+
+    assert sent == {"effort": "high"}
+
+
+@pytest.mark.parametrize(
+    ("base_model", "expected"),
+    [("us.anthropic.claude-opus-4-7", {"effort": "high"}), ("us.anthropic.claude-haiku-4-5-20251001-v1:0", None)],
+)
+def test_converse_gates_an_arn_effort_on_its_base_model_under_drop_params(local_model_cost_map, base_model, expected):
+    litellm_params: Final[dict[str, object]] = {"drop_params": True, "base_model": base_model}
+
+    assert _converse_output_config(_APPLICATION_INFERENCE_PROFILE_ARN, {"effort": "high"}, litellm_params) == expected
+
+
+def test_converse_refuses_a_reasoning_effort_tier_the_model_cannot_take(local_model_cost_map):
+    with pytest.raises(litellm.BadRequestError, match="xhigh"):
+        AmazonConverseConfig().map_openai_params(
+            non_default_params={"reasoning_effort": "xhigh"},
+            optional_params={},
+            model="bedrock/converse/us.anthropic.claude-sonnet-4-6",
+            drop_params=False,
+        )
+
+
+@pytest.mark.parametrize("global_drop_params", [False, True])
+def test_converse_drops_a_reasoning_effort_tier_the_model_cannot_take_under_drop_params(
+    local_model_cost_map, monkeypatch, global_drop_params
+):
+    monkeypatch.setattr(litellm, "drop_params", global_drop_params)
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    config: Final = AmazonConverseConfig()
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "xhigh"},
+        optional_params={},
+        model=model,
+        drop_params=not global_drop_params,
+    )
+
+    sent: Final = config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={} if global_drop_params else {"drop_params": True},
+        headers={},
+    )["additionalModelRequestFields"]
+
+    assert "output_config" not in sent
+    assert sent["thinking"]["type"] == "adaptive"
+
+
+@pytest.mark.parametrize("effort", ["high", "xhigh", "max"])
+@pytest.mark.parametrize("litellm_params", [{}, {"drop_params": True}])
+def test_converse_keeps_the_effort_for_a_claude_id_the_cost_map_does_not_list_yet(
+    local_model_cost_map, effort, litellm_params
+):
+    model: Final = "us.anthropic.claude-opus-9-9-v1:0"
+    assert model not in litellm.model_cost
+
+    assert _converse_output_config(model, {"effort": effort}, litellm_params) == {"effort": effort}
+
+
 def test_transform_response_native_structured_output():
     """Test response handling when model returns JSON as text content (native structured output)."""
     response_json = {
@@ -8435,6 +8876,174 @@ def test_transform_response_finish_reason_stop_when_json_mode_filters_all_tools(
 
     # finish_reason must be "stop", not "tool_calls"
     assert result.choices[0].finish_reason == "stop"
+
+
+def _transform_json_mode_content_blocks(content: list[dict[str, object]]) -> ModelResponse:
+    response_json: Final = {
+        "metrics": {"latencyMs": 100},
+        "output": {"message": {"role": "assistant", "content": content}},
+        "stopReason": "tool_use",
+        "usage": {
+            "inputTokens": 50,
+            "outputTokens": 20,
+            "totalTokens": 70,
+            "cacheReadInputTokenCount": 0,
+            "cacheReadInputTokens": 0,
+            "cacheWriteInputTokenCount": 0,
+            "cacheWriteInputTokens": 0,
+        },
+    }
+
+    class MockResponse:
+        def json(self) -> dict[str, object]:
+            return response_json
+
+        @property
+        def text(self) -> str:
+            return json.dumps(response_json)
+
+    return AmazonConverseConfig()._transform_response(
+        model="bedrock/us.anthropic.claude-haiku-5-5",
+        response=MockResponse(),
+        model_response=ModelResponse(),
+        stream=False,
+        logging_obj=None,
+        optional_params={"json_mode": True},
+        api_key=None,
+        data=None,
+        messages=[],
+        encoding=None,
+    )
+
+
+def test_bedrock_json_mode_preserves_nonblank_text_before_json_tool_call():
+    preamble: Final = "Let me calculate the usable items. "
+    result: Final = _transform_json_mode_content_blocks(
+        [
+            {"text": preamble},
+            {
+                "toolUse": {
+                    "toolUseId": "tooluse_json_001",
+                    "name": "json_tool_call",
+                    "input": {"answer": 42},
+                }
+            },
+        ]
+    )
+
+    message: Final = result.choices[0].message
+    assert message.content == '{"answer": 42}'
+    assert message.provider_specific_fields["json_mode_preamble_text"] == preamble
+
+
+def test_bedrock_json_mode_fake_stream_preserves_preamble_in_chunks() -> None:
+    preamble: Final = "Let me calculate the usable items. "
+    response_json: Final = {
+        "output": {
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"text": preamble},
+                    {
+                        "toolUse": {
+                            "toolUseId": "tooluse_json_001",
+                            "name": "json_tool_call",
+                            "input": {"answer": 42},
+                        }
+                    },
+                ],
+            }
+        },
+        "stopReason": "tool_use",
+        "usage": {"inputTokens": 50, "outputTokens": 20, "totalTokens": 70},
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        request_body: Final = cast(RequestObject, json.loads(request.content))
+        tool_config: Final = request_body.get("toolConfig")
+        assert tool_config is not None
+        assert [tool["toolSpec"]["name"] for tool in tool_config["tools"]] == ["json_tool_call"]
+        return httpx.Response(200, json=response_json, request=request)
+
+    model: Final = "bedrock/us.anthropic.claude-sonnet-4-20250514-v1:0"
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond)))
+    stream: Final = completion(
+        model=model,
+        messages=[{"role": "user", "content": "How many usable items are there?"}],
+        response_format={
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {
+                    "type": "object",
+                    "properties": {"answer": {"type": "integer"}},
+                    "required": ["answer"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        thinking={"type": "enabled", "budget_tokens": 1024},
+        max_tokens=2048,
+        stream=True,
+        aws_access_key_id="fake",
+        aws_secret_access_key="fake",
+        aws_region_name="us-east-1",
+        client=client,
+    )
+    chunks: Final = list(cast(Iterable[ModelResponseStream], stream))
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == '{"answer": 42}'
+    provider_fields_adapter: Final = TypeAdapter(Mapping[str, object])
+    provider_fields: Final = tuple(
+        provider_fields_adapter.validate_python(chunk.choices[0].delta.provider_specific_fields or {})
+        for chunk in chunks
+        if chunk.choices
+    )
+    assert any(fields.get("json_mode_preamble_text") == preamble for fields in provider_fields)
+
+
+def test_bedrock_json_mode_omits_whitespace_only_preamble():
+    result: Final = _transform_json_mode_content_blocks(
+        [
+            {"text": " \n\t"},
+            {
+                "toolUse": {
+                    "toolUseId": "tooluse_json_001",
+                    "name": "json_tool_call",
+                    "input": {"answer": 42},
+                }
+            },
+        ]
+    )
+
+    message: Final = result.choices[0].message
+    assert message.content == '{"answer": 42}'
+    assert "json_mode_preamble_text" not in (message.provider_specific_fields or {})
+
+
+def test_bedrock_json_mode_preamble_preserves_reasoning_content_fields():
+    reasoning_content: Final = {
+        "reasoningText": {"text": "The answer is 42.", "signature": "signature-1"}
+    }
+    preamble: Final = "Here is the result. "
+    result: Final = _transform_json_mode_content_blocks(
+        [
+            {"reasoningContent": reasoning_content},
+            {"text": preamble},
+            {
+                "toolUse": {
+                    "toolUseId": "tooluse_json_001",
+                    "name": "json_tool_call",
+                    "input": {"answer": 42},
+                }
+            },
+        ]
+    )
+
+    message: Final = result.choices[0].message
+    assert message.content == '{"answer": 42}'
+    assert message.provider_specific_fields["json_mode_preamble_text"] == preamble
+    assert message.provider_specific_fields["reasoningContentBlocks"] == [reasoning_content]
 
 
 def test_transform_response_json_mode_truncated_tool_call_keeps_length_finish_reason():
@@ -10340,7 +10949,7 @@ def test_mid_conversation_system_after_multiple_tool_results():
     assert out_messages[2]["content"] == "r1"
     assert out_messages[3]["content"] == "r2"
     # Reminder lands after ALL tool results, not between them.
-    assert out_messages[4]["content"][1]["text"] == "reminder"
+    assert out_messages[4]["content"][1]["text"] == "reminder\n\n"
     assert out_messages[5]["content"] == "done"
 
 
@@ -10362,7 +10971,7 @@ def test_mid_conversation_system_reorders_around_a_pydantic_assistant_tool_call(
     assert system_blocks == []
     assert [m["role"] for m in out_messages] == ["user", "assistant", "tool", "user", "user"]
     assert out_messages[1] is assistant
-    assert out_messages[3]["content"][1]["text"] == "reminder"
+    assert out_messages[3]["content"][1]["text"] == "reminder\n\n"
 
 
 def test_mid_conversation_multi_system_run_after_multiple_tool_results():
@@ -10396,8 +11005,8 @@ def test_mid_conversation_multi_system_run_after_multiple_tool_results():
         "user",
         "user",
     ]
-    assert out_messages[4]["content"][1]["text"] == "reminder 1"
-    assert out_messages[5]["content"][1]["text"] == "reminder 2"
+    assert out_messages[4]["content"][1]["text"] == "reminder 1\n\n"
+    assert out_messages[5]["content"][1]["text"] == "reminder 2\n\n"
 
 
 def test_opens_with_tool_result_rejects_non_dict():
@@ -10419,7 +11028,7 @@ def test_mid_conversation_system_without_tools_stays_in_place():
     out_messages, system_blocks = config._transform_system_message(messages)
     assert [b["text"] for b in system_blocks if "text" in b] == ["You are helpful."]
     assert [m["role"] for m in out_messages] == ["user", "assistant", "user", "user"]
-    assert out_messages[2]["content"][1]["text"] == "reminder"
+    assert out_messages[2]["content"][1]["text"] == "reminder\n\n"
     assert out_messages[3]["content"] == "thanks"
 
 
@@ -10439,7 +11048,7 @@ def test_mid_conversation_system_str_with_cache_control():
     assert out_messages[1]["role"] == "user"
     assert out_messages[1]["content"][1] == {
         "type": "text",
-        "text": "reminder",
+        "text": "reminder\n\n",
         "cache_control": {"type": "ephemeral"},
     }
 
@@ -10463,13 +11072,13 @@ def test_mid_conversation_system_list_content_with_cache_control():
     out_messages, system_blocks = config._transform_system_message(messages)
     assert system_blocks == []
     blocks = out_messages[1]["content"]
-    assert blocks[0]["text"] == CONVERTED_SYSTEM_NOTE
+    assert blocks[0]["text"].strip() == CONVERTED_SYSTEM_NOTE
     assert blocks[1] == {
         "type": "text",
         "text": "keep this",
         "cache_control": {"type": "ephemeral"},
     }
-    assert blocks[2] == {"type": "text", "text": "plain"}
+    assert blocks[2] == {"type": "text", "text": "plain\n\n"}
     assert len(blocks) == 3
 
 
@@ -14035,3 +14644,59 @@ def test_bedrock_converse_still_drops_nulls_outside_tool_schemas() -> None:
     assert "foo" not in request.get("additionalModelRequestFields", {}), (
         f"a null param outside tool schemas must not reach Bedrock, got {request!r}"
     )
+
+
+@pytest.mark.parametrize(
+    "system_content",
+    [
+        "# Context\nThe user is on the confirmation step.",
+        [{"type": "text", "text": "# Context\nThe user is on the confirmation step."}],
+    ],
+    ids=["string_content", "list_content"],
+)
+def test_mid_conversation_system_text_is_separated_from_the_user_text_it_merges_into(
+    system_content: str | list[dict[str, str]],
+):
+    request: Final = AmazonConverseConfig()._transform_request(
+        model="us.openai.gpt-6-luna",
+        messages=[
+            {"role": "system", "content": "Call submit_code with exactly what the user typed."},
+            {"role": "assistant", "content": "Please type your confirmation code."},
+            {"role": "user", "content": "QWERTY"},
+            {"role": "system", "content": system_content},
+        ],
+        optional_params={},
+        litellm_params={},
+    )
+    merged_turn_text: Final = "".join(block["text"] for block in request["messages"][-1]["content"])
+    pieces: Final = ("QWERTY", CONVERTED_SYSTEM_NOTE, "# Context\nThe user is on the confirmation step.")
+    assert re.fullmatch(r"\s+".join(map(re.escape, pieces)), merged_turn_text.strip()), merged_turn_text
+
+
+@pytest.mark.parametrize(
+    "system_content",
+    [
+        "Last failed code: ZX81",
+        [{"type": "text", "text": "Last failed code: ZX81"}],
+        [{"type": "text", "text": "Last failed code: ZX81", "cache_control": {"type": "ephemeral"}}],
+        [{"type": "text", "text": "Last failed code: ZX81"}, {"type": "text", "text": "\n"}],
+    ],
+    ids=["string_content", "list_content", "cached_content", "blank_last_part"],
+)
+def test_mid_conversation_system_text_is_separated_from_the_user_text_that_follows_it(
+    system_content: str | list[dict[str, object]],
+):
+    request: Final = AmazonConverseConfig()._transform_request(
+        model="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        messages=[
+            {"role": "system", "content": "Call submit_code with exactly what the user typed."},
+            {"role": "assistant", "content": "Please type your confirmation code."},
+            {"role": "system", "content": system_content},
+            {"role": "user", "content": "QWERTY"},
+        ],
+        optional_params={},
+        litellm_params={},
+    )
+    merged_turn_text: Final = "".join(block.get("text", "") for block in request["messages"][-1]["content"])
+    pieces: Final = (CONVERTED_SYSTEM_NOTE, "Last failed code: ZX81", "QWERTY")
+    assert re.fullmatch(r"\s+".join(map(re.escape, pieces)), merged_turn_text.strip()), merged_turn_text

@@ -19,6 +19,7 @@ import pytest
 import respx
 import httpx
 import openai
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pytest_mock import MockerFixture
 
@@ -726,6 +727,80 @@ def test_create_file_tells_the_caller_not_to_resend_only_an_upload_the_provider_
     assert response.status_code == status_code
     assert response.headers.get("x-should-retry") == should_retry
     assert response.json()["error"]["message"] == getattr(error, "message", str(error)) + notice
+
+
+@pytest.mark.parametrize(
+    ("method", "route"),
+    [
+        ("GET", "/v1/files/file-abc123"),
+        ("GET", "/v1/files/file-abc123/content"),
+        ("DELETE", "/v1/files/file-abc123"),
+        ("GET", "/v1/files"),
+    ],
+    ids=["lookup", "download", "delete", "list"],
+)
+def test_a_guardrails_retry_after_reaches_the_caller_of_every_file_route(
+    monkeypatch: pytest.MonkeyPatch, llm_router: Router, method: str, route: str
+):
+    import litellm.proxy.proxy_server as ps
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
+    proxy_logging: Final = setup_proxy_logging_object(monkeypatch, llm_router)
+    monkeypatch.setattr(
+        proxy_logging,
+        "pre_call_hook",
+        AsyncMock(
+            side_effect=HTTPException(
+                status_code=429, detail="busy", headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>"}
+            )
+        ),
+    )
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        ps.user_api_key_auth,
+        lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
+    )
+
+    response: Final = client.request(method, route)
+
+    assert response.status_code == 429, response.text
+    assert response.headers.get("retry-after") == "3"
+    assert "authorization" not in response.headers
+
+
+def test_a_guardrails_retry_after_reaches_the_uploader(monkeypatch: pytest.MonkeyPatch, llm_router: Router):
+    import litellm.proxy.proxy_server as ps
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
+    proxy_logging: Final = setup_proxy_logging_object(monkeypatch, llm_router)
+    monkeypatch.setattr(
+        proxy_logging,
+        "pre_call_hook",
+        AsyncMock(
+            side_effect=HTTPException(
+                status_code=429, detail="busy", headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>"}
+            )
+        ),
+    )
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        ps.user_api_key_auth,
+        lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
+    )
+
+    response: Final = client.post(
+        "/v1/files",
+        files={"file": ("notes.txt", b"hello", "text/plain")},
+        data={"purpose": "user_data"},
+    )
+
+    assert response.status_code == 429
+    assert response.headers.get("retry-after") == "3"
+    assert "authorization" not in response.headers
 
 
 @pytest.mark.flaky(retries=3, delay=2)
@@ -8214,3 +8289,36 @@ def test_require_managed_files_pages_an_anthropic_list_at_the_anthropic_default_
 
     assert response.status_code == 200, response.text
     assert (len(response.json()["data"]), response.json()["has_more"]) == (expected_count, has_more)
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "request_kwargs", "call_type"),
+    [
+        (
+            "POST",
+            "/v1/files",
+            {"files": {"file": ("a.jsonl", b"{}", "application/jsonl")}, "data": {"purpose": "not-a-purpose"}},
+            "acreate_file",
+        ),
+        ("GET", "/v1/files/file-raw/content", {}, "afile_content"),
+        ("GET", "/v1/files/file-raw", {}, "afile_retrieve"),
+        ("DELETE", "/v1/files/file-raw", {}, "afile_delete"),
+        ("GET", "/v1/files?limit=0", {}, "afile_list"),
+        ("GET", "/v1/files?target_model_names=tts-1", {}, "afile_list"),
+    ],
+)
+def test_a_rejected_files_request_logs_the_files_call_type(
+    monkeypatch: pytest.MonkeyPatch,
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    method: str,
+    path: str,
+    request_kwargs: dict[str, dict[str, object]],
+    call_type: str,
+) -> None:
+    monkeypatch.setattr(litellm, "require_managed_files", True)
+
+    response: Final = admin_proxy_client.request(method, path, **request_kwargs)
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", call_type)

@@ -44,10 +44,21 @@ pub struct Caller<R: Rows> {
     pub end_user: Option<R::EndUser>,
 }
 
+/// The key, the user and the role [`Caller::database_unavailable`] is served, charged and logged
+/// as, which the proxy's `handle_authentication_error` names its own such caller by. No stored
+/// user holds that id.
+pub const DATABASE_UNAVAILABLE_KEY: &str = "failed-to-connect-to-db";
+pub const DATABASE_UNAVAILABLE_USER_ID: &str = "__db_unavailable_fallback__";
+pub const DATABASE_UNAVAILABLE_ROLE: LitellmRole = LitellmRole::InternalUser;
+
 /// What a caller presented and the core verified.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Credential<R: Rows> {
     MasterKey,
+    /// A key nothing verified, because the database was unavailable the first time a request
+    /// presented it ([`crate::Error::KeyUnread`]). Only a host whose operator allows requests
+    /// then builds one. It holds no row, so it has no model list, limit or budget of its own.
+    DatabaseUnavailable,
     Key {
         key: R::Key,
         via: Via,
@@ -194,6 +205,17 @@ impl<R: Rows> Caller<R> {
             end_user,
         }
     }
+
+    /// The restricted caller every request with an unread key is served as while the operator
+    /// allows requests with the database unavailable. It belongs to nothing and names no end
+    /// user, since no row was read for it.
+    pub fn database_unavailable() -> Self {
+        Self {
+            credential: Credential::DatabaseUnavailable,
+            affiliation: Affiliation::nobody(),
+            end_user: None,
+        }
+    }
 }
 
 impl<R: Rows<Key: StoredKey>> Caller<R> {
@@ -203,7 +225,9 @@ impl<R: Rows<Key: StoredKey>> Caller<R> {
     /// and a JWT acting as itself have none.
     pub fn hash(&self) -> Option<&KeyHash> {
         match &self.credential {
-            Credential::MasterKey | Credential::Jwt { .. } => None,
+            Credential::MasterKey | Credential::DatabaseUnavailable | Credential::Jwt { .. } => {
+                None
+            }
             Credential::Key { key, .. } => key.record().token.as_ref(),
         }
     }
@@ -215,6 +239,7 @@ impl<R: Rows<Key: StoredKey>> Caller<R> {
     pub fn role(&self) -> LitellmRole {
         match &self.credential {
             Credential::MasterKey => LitellmRole::ProxyAdmin,
+            Credential::DatabaseUnavailable => DATABASE_UNAVAILABLE_ROLE,
             Credential::Key { key, .. } if key.record().is_proxy_admin => LitellmRole::ProxyAdmin,
             Credential::Key { .. } => LitellmRole::InternalUser,
             Credential::Jwt { actor, .. } => actor.role(),
@@ -340,6 +365,16 @@ mod tests {
         #[case] expected: NotACaller,
     ) {
         assert_eq!(Caller::try_from(identity), Err(expected));
+    }
+
+    #[rstest]
+    fn a_caller_served_while_the_database_is_unavailable_is_no_admin_and_no_stored_key() {
+        let caller = Caller::<Stored>::database_unavailable();
+
+        assert_eq!(
+            (caller.hash(), caller.role(), &caller.affiliation),
+            (None, LitellmRole::InternalUser, &Affiliation::nobody())
+        );
     }
 
     #[rstest]
