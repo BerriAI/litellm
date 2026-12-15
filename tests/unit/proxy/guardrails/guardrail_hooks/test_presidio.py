@@ -5326,6 +5326,63 @@ async def test_output_parse_pii_streaming_restores_a_tool_call_that_follows_stre
 
 
 @pytest.mark.asyncio
+async def test_output_parse_pii_streaming_keeps_a_tool_call_on_its_own_choice_after_another_choice_finished():
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
+
+    def choice_chunk(index: int, finish_reason: str | None = None, **delta: object) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="chatcmpl-unmask",
+            model="gpt-4",
+            created=1,
+            choices=[StreamingChoices(index=index, delta=Delta(**delta), finish_reason=finish_reason)],
+        )
+
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        yield choice_chunk(0, content="Hi <PERSON_1>")
+        yield choice_chunk(1, content="Saving <PER")
+        yield choice_chunk(0, finish_reason="stop")
+        yield choice_chunk(
+            1,
+            tool_calls=[
+                ChatCompletionDeltaToolCall(
+                    id="call_1",
+                    type="function",
+                    index=0,
+                    function=Function(name="save_contact", arguments='{"name": "<PERSON_1>"}'),
+                )
+            ],
+        )
+        yield choice_chunk(1, finish_reason="tool_calls")
+
+    choices: Final = [
+        choice
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+            response=upstream(),
+            request_data={"metadata": {"pii_tokens": {"<PERSON_1>": "John Smith"}}},
+        )
+        for choice in chunk.choices
+    ]
+
+    assert {
+        index: (
+            "".join(choice.delta.content or "" for choice in choices if choice.index == index),
+            [
+                json.loads(call.function.arguments)
+                for choice in choices
+                if choice.index == index
+                for call in choice.delta.tool_calls or []
+            ],
+            [choice.finish_reason for choice in choices if choice.index == index and choice.finish_reason],
+        )
+        for index in (0, 1)
+    } == {
+        0: ("Hi John Smith", [], ["stop"]),
+        1: ("Saving <PER", [{"name": "John Smith"}], ["tool_calls"]),
+    }
+
+
+@pytest.mark.asyncio
 async def test_anonymize_text_uses_correct_positions_no_parse_pii():
     """
     Regression test for anonymizer offset bug (fixes #24160).

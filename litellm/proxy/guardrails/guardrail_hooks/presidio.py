@@ -2116,10 +2116,22 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             return
 
         self._preserve_usage_from_last_chunk(assembled_model_response, list(buffered_chunks))
+        buffered_indexes: Final = {choice.index for choice in chain.from_iterable(c.choices for c in buffered_chunks)}
+        if len(buffered_indexes) == 1 and len(assembled_model_response.choices) == 1:
+            assembled_model_response.choices[0].index = next(iter(buffered_indexes))
         for choice in assembled_model_response.choices:
             message: Message | None = getattr(choice, "message", None)
             if message is not None and held_text.get(choice.index):
                 message.content = held_text[choice.index] + (message.content or "")
+        for held_chunk in _held_text_chunk(
+            last_text_chunk,
+            {
+                index: self._unmask_pii_text(text, dict(pii_tokens))
+                for index, text in held_text.items()
+                if index not in buffered_indexes
+            },
+        ):
+            yield held_chunk
 
         await self._process_response_for_pii(
             response=assembled_model_response,
