@@ -1725,6 +1725,16 @@ class ResponsesAPIResponse(BaseLiteLLMOpenAIResponseObject):
             return value.model_dump()
         return value
 
+    @field_validator("incomplete_details", mode="before")
+    @classmethod
+    def keep_unlisted_incomplete_reason(cls, value: builtins.object) -> builtins.object:
+        from litellm.litellm_core_utils.core_helpers import as_str_mapping
+
+        details: Final = as_str_mapping(value)
+        if details is None or not isinstance(details.get("reason"), str):
+            return value
+        return IncompleteDetails.model_construct(None, **details)
+
     @field_validator("usage", mode="before")
     @classmethod
     def validate_usage(cls, value: _JsonValue) -> _JsonValue:
