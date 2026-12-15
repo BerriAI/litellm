@@ -2037,6 +2037,9 @@ class TestV1MigrationFailuresLogAtError:
             def fetchone(self) -> tuple[int] | None:
                 return (1,) if member_budget_rename_pending else None
 
+            def fetchall(self) -> tuple[()]:
+                return ()
+
         monkeypatch.setattr(
             "psycopg.connect", lambda conninfo, *, connect_timeout, autocommit, client_encoding: _MemberColumnCheck()
         )

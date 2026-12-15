@@ -76,6 +76,11 @@ REQUEST_LOG_INDEXES: Final = (
         "LiteLLM_EndUserTable_restricted_idx",
         '("user_id") WHERE ' + END_USER_RESTRICTED_PREDICATE,
     ),
+    RequestLogIndex(
+        "LiteLLM_VerificationToken",
+        "LiteLLM_VerificationToken_agent_id_idx",
+        '("agent_id") WHERE (agent_id IS NOT NULL)',
+    ),
     RequestLogIndex("LiteLLM_SpendLogs", "LiteLLM_SpendLogs_session_id_idx", '("session_id")'),
     RequestLogIndex("LiteLLM_SpendLogs", "LiteLLM_SpendLogs_startTime_request_id_idx", '("startTime", "request_id")'),
     RequestLogIndex(
@@ -89,9 +94,7 @@ REQUEST_LOG_INDEXES: Final = (
         "LiteLLM_SpendLogDelivery_retry_due_idx",
         '("next_attempt_at", "delivery_id") WHERE ((state = \'pending\'::"AccountingDeliveryState") AND (attempts > 0))',
     ),
-    RequestLogIndex(
-        "LiteLLM_SpendLogDelivery", "LiteLLM_SpendLogDelivery_batch_idx", '("delivery_id") WHERE is_batch'
-    ),
+    RequestLogIndex("LiteLLM_SpendLogDelivery", "LiteLLM_SpendLogDelivery_batch_idx", '("delivery_id") WHERE is_batch'),
     RequestLogIndex(
         "LiteLLM_SpendLogDelivery",
         "LiteLLM_SpendLogDelivery_fresh_due_idx",
@@ -129,7 +132,8 @@ _EQUIVALENT_INDEXES_SQL: Final = (
     "FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_am am ON am.oid = i.relam "
     "WHERE x.indrelid = to_regclass(%s) AND i.relname <> %s AND am.amname = 'btree' AND NOT x.indisunique "
     "AND x.indexprs IS NULL AND pg_get_expr(x.indpred, x.indrelid) IS NOT DISTINCT FROM %s "
-    "AND x.indnkeyatts = x.indnatts "
+    # indclass counts only key columns and is available on PostgreSQL 10.
+    "AND cardinality(x.indclass) = x.indnatts "
     "AND NOT EXISTS (SELECT 1 FROM unnest(x.indoption::int2[]) o WHERE o <> 0) "
     "AND NOT EXISTS (SELECT 1 FROM unnest(x.indclass::oid[]) c JOIN pg_opclass oc ON oc.oid = c WHERE NOT oc.opcdefault) "
     "AND NOT EXISTS (SELECT 1 FROM unnest(x.indcollation::oid[]) WITH ORDINALITY c(coll, ord) "

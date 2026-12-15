@@ -419,9 +419,12 @@ def test_a_plain_spend_logs_upgrade_builds_both_indexes_and_a_second_job_run_reb
     _assert_every_ledger_row_is_finished(scratch_database)
     _assert_no_pending_migrations(scratch_database)
     oids: Final = _index_oids(scratch_database)
+    agent_index: Final = "LiteLLM_VerificationToken_agent_id_idx"
+    agent_oid: Final = _index_oids(scratch_database, "LiteLLM_VerificationToken")[agent_index]
 
     assert _migration_job(use_v2_resolver) is True
     assert _index_oids(scratch_database) == oids
+    assert _index_oids(scratch_database, "LiteLLM_VerificationToken")[agent_index] == agent_oid
 
 
 @requires_db
@@ -1529,6 +1532,9 @@ def test_an_index_with_another_definition_is_not_taken_for_the_managed_one(scrat
     with psycopg.connect(scratch_database, autocommit=True) as conn:
         conn.execute(sql.SQL("DROP INDEX {}").format(sql.Identifier(API_KEY_INDEX)))
     others: Final = {
+        "key_includes_time": _create_index(
+            scratch_database, "key_includes_time", "LiteLLM_SpendLogs", '("api_key") INCLUDE ("startTime")'
+        ),
         "time_then_key": _create_index(
             scratch_database, "time_then_key", "LiteLLM_SpendLogs", '("startTime", "api_key")'
         ),
@@ -1568,6 +1574,7 @@ def test_a_valid_partitioned_parent_index_under_another_name_is_renamed_with_its
         f"to {CALL_ID_INDEX} instead of building a second one",
         "Building index LiteLLM_DailyUserSpend_api_key_date_idx on LiteLLM_DailyUserSpend concurrently",
         "Building index LiteLLM_EndUserTable_restricted_idx on LiteLLM_EndUserTable concurrently",
+        "Building index LiteLLM_VerificationToken_agent_id_idx on LiteLLM_VerificationToken concurrently",
         *(
             f"Table {index.table} does not exist yet, skipping index {index.name}"
             for index in REQUEST_LOG_INDEXES
