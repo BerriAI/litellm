@@ -1,6 +1,5 @@
 #### Realtime WebRTC Endpoints #####
 
-import asyncio
 import json
 import re
 import time
@@ -644,11 +643,8 @@ async def _start_realtime_billing_sideband(
                     also_named=_same_model_by_another_name(backend_model),
                 ),
             )
-    except asyncio.CancelledError:
-        await sidebands.claims.release(claim)
-        raise
-    if not isinstance(joined, SidebandJoined):
-        await sidebands.claims.release(claim)
+    finally:
+        await sidebands.claims.release_unless_joined(claim)
     return joined
 
 

@@ -3630,6 +3630,82 @@ async def test_an_attach_its_caller_stopped_waiting_for_while_it_claims_the_call
     assert len(calls.opened) == 1
 
 
+async def test_a_renewal_the_shared_store_takes_only_after_the_call_ended_leaves_the_call_free_to_attach(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock: Final = _Clock()
+    store: Final = _SharedStore(clock)
+    renewal_reaches_the_store: Final = asyncio.Event()
+    async with _running_calls() as calls:
+        attached: Final = await _attach(
+            monkeypatch, attach_proxy, _worker(calls, store, sleep=clock.sleep, claim_wait=0.01)
+        )
+        await _settle()
+        store.before_next_hold(renewal_reaches_the_store.wait)
+        await clock.advance(SIDEBAND_CLAIM_RENEW_SECONDS)
+        await asyncio.sleep(0.05)
+        await calls.hang_up()
+        renewal_reaches_the_store.set()
+        await _settle()
+        async with asyncio.timeout(1):
+            later: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store))
+
+    assert (attached.status_code, later.status_code) == (200, 200), later.text
+
+
+async def test_a_claim_the_shared_store_takes_only_after_its_attach_gave_up_leaves_the_call_free_to_attach(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store: Final = _SharedStore(_Clock())
+    hold_reaches_the_store: Final = asyncio.Event()
+    store.before_next_hold(hold_reaches_the_store.wait)
+    async with _running_calls() as calls:
+        refused: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store, claim_wait=0.01))
+        hold_reaches_the_store.set()
+        await _settle()
+        async with asyncio.timeout(1):
+            retried: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store))
+
+    assert (refused.status_code, retried.status_code) == (503, 200), retried.text
+    assert len(calls.opened) == 1
+
+
+def _slow_to_stop_renewing(stopping: asyncio.Event, stops: asyncio.Event) -> Callable[[float], Awaitable[None]]:
+    async def sleep(_seconds: float) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            stopping.set()
+            _ = await stops.wait()
+            raise
+
+    return sleep
+
+
+async def test_an_attach_its_caller_stopped_waiting_for_after_its_sideband_joined_keeps_the_call_metered_once(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store: Final = _SharedStore(_Clock())
+    stopping: Final = asyncio.Event()
+    stops: Final = asyncio.Event()
+    async with _running_calls() as calls:
+        attaching: Final = asyncio.create_task(
+            _attach(monkeypatch, attach_proxy, _worker(calls, store, sleep=_slow_to_stop_renewing(stopping, stops)))
+        )
+        async with asyncio.timeout(1):
+            _ = await stopping.wait()
+        _ = attaching.cancel()
+        _ = await asyncio.wait({attaching})
+        stops.set()
+        await _settle()
+        async with asyncio.timeout(1):
+            again: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store))
+
+    assert attaching.cancelled()
+    assert again.status_code == 409, again.text
+    assert (len(calls.opened), calls.left) == (1, [])
+
+
 async def test_every_claim_call_is_reported_under_the_realtime_call_claims_target(
     attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:

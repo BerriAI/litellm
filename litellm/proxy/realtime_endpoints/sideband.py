@@ -429,7 +429,8 @@ class SidebandClaims:
     stops mid-call frees the call for a new attach. A renewal takes back a claim the store lost, and stops its
     sideband once another sideband holds the claim, so a call that lost its claim is metered once again. A store
     that takes longer than `claim_wait` seconds to answer counts as unreachable, while its step runs on until the
-    store answers, so Redis's circuit breaker judges Redis on that answer. A claim held by a sideband that
+    store answers, so Redis's circuit breaker judges Redis on that answer, and a claim such a late step takes
+    after this worker let it go is released again. A claim held by a sideband that
     is still joining its call is waited on for up to `SIDEBAND_CLAIM_JOINING_WAIT_SECONDS` and taken once that
     sideband gives up, so an attach is refused only for a call another sideband meters.
     """
@@ -487,13 +488,18 @@ class SidebandClaims:
             return SidebandClaimsUnreachable()
         return SidebandAlreadyAttached() if holder.joined else _HolderJoining()
 
-    async def held_while(
+    def held_while(
+        self, claim: SidebandClaim, running: Coroutine[object, object, None], stop: Callable[[], None]
+    ) -> Coroutine[object, object, None]:
+        """Hand the claim to the sideband `running` meters at once: renew it while `running` runs, `stop` it once
+        another sideband holds the claim, and release the claim once it ends."""
+        if self._holds_here(claim):
+            self._here[claim.key] = SidebandClaimHolder(claimant=claim.claimant, joined=True)
+        return self._held_while(claim, running, stop)
+
+    async def _held_while(
         self, claim: SidebandClaim, running: Coroutine[object, object, None], stop: Callable[[], None]
     ) -> None:
-        """Renew the claim while `running` runs, `stop` it once another sideband holds the claim, and release
-        the claim once it ends."""
-        if claim.key in self._here:
-            self._here[claim.key] = SidebandClaimHolder(claimant=claim.claimant, joined=True)
         try:
             async with self.renewed(claim, stop, joined=True):
                 await running
@@ -524,9 +530,17 @@ class SidebandClaims:
         except Exception as e:  # noqa: BLE001  # a claim left behind lapses once nobody renews it
             verbose_proxy_logger.warning("Realtime sideband: releasing a shared call claim failed: %s", e)
 
-    def _forget_here(self, claim: SidebandClaim) -> None:
+    async def release_unless_joined(self, claim: SidebandClaim) -> None:
+        """Release the claim unless a sideband joined its call under it, which releases the claim once it ends."""
+        if self._here.get(claim.key) != SidebandClaimHolder(claimant=claim.claimant, joined=True):
+            await self.release(claim)
+
+    def _holds_here(self, claim: SidebandClaim) -> bool:
         here: Final = self._here.get(claim.key)
-        if here is not None and here.claimant == claim.claimant:
+        return here is not None and here.claimant == claim.claimant
+
+    def _forget_here(self, claim: SidebandClaim) -> None:
+        if self._holds_here(claim):
             del self._here[claim.key]
 
     @with_service_target(_SIDEBAND_CLAIMS_TARGET)
@@ -537,12 +551,16 @@ class SidebandClaims:
         if store is None:
             return SidebandClaimHolder(claimant=claim.claimant, joined=joined)
         try:
-            return await _answered_within(
-                self._claim_wait, store.hold(claim.key, claim.claimant, SIDEBAND_CLAIM_TTL_SECONDS, joined)
-            )
+            return await _answered_within(self._claim_wait, self._hold(store, claim, joined))
         except Exception as e:  # noqa: BLE001  # an unreachable store is an answer the caller decides on
             verbose_proxy_logger.warning("Realtime sideband: the shared call claim store is unreachable: %s", e)
             return None
+
+    async def _hold(self, store: SidebandClaimStore, claim: SidebandClaim, joined: bool) -> SidebandClaimHolder:
+        holder: Final = await store.hold(claim.key, claim.claimant, SIDEBAND_CLAIM_TTL_SECONDS, joined)
+        if not self._holds_here(claim):
+            _ = await store.release(claim.key, claim.claimant)
+        return holder
 
     async def _renewed(self, claim: SidebandClaim, stop: Callable[[], None], joined: bool) -> None:
         if joined and not await self._renew(claim, joined):
