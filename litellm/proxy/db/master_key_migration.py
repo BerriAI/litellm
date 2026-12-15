@@ -38,10 +38,11 @@ class _SecretColumn:
 _AUTH_PROFILE_COLUMN: Final = _SecretColumn(
     "LiteLLM_MCPServerTable", "server_id", "additional_auth", in_lock_order=True
 )
+_CONFIG_COLUMN: Final = _SecretColumn("LiteLLM_Config", "param_name", "param_value")
 _SECRET_COLUMNS: Final = (
     _SecretColumn("LiteLLM_ProxyModelTable", "model_id", "litellm_params"),
     _SecretColumn("LiteLLM_CredentialsTable", "credential_id", "credential_values"),
-    _SecretColumn("LiteLLM_Config", "param_name", "param_value"),
+    _CONFIG_COLUMN,
     _SecretColumn("LiteLLM_GuardrailsTable", "guardrail_id", "litellm_params", only_rows_with_marked_ciphertexts=True),
     _SecretColumn("LiteLLM_SSOConfig", "id", "sso_settings"),
     _SecretColumn("LiteLLM_CacheConfig", "id", "cache_settings"),
@@ -337,11 +338,14 @@ async def migrate_from_salt_key_if_requested(
             to_key=encryption_key,
             variable=MIGRATE_FROM_SALT_KEY_ENV_VAR,
             new_key=_NEW_SALT_KEY if SALT_KEY_ENV_VAR in environ else _CURRENT_MASTER_KEY,
+            refused_when_database_stores_salt_key=True,
         ),
         database=connected_database(),
         log=log,
     )
     if isinstance(outcome, MigrationFailed):
+        if isinstance(outcome.error, SaltKeyStoredInDatabaseError):
+            raise outcome.error
         raise_unless_tolerated(outcome.error)
     return outcome
 
@@ -380,6 +384,28 @@ class _KeyChange:
     to_key: str = field(repr=False)
     variable: str
     new_key: str
+    refused_when_database_stores_salt_key: bool = False
+
+
+class SaltKeyStoredInDatabaseError(Exception):
+    """The stored LITELLM_SALT_KEY is applied to the process after boot, so it would replace the new salt key."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            f"{MIGRATE_FROM_SALT_KEY_ENV_VAR} is set, but the database's stored environment variables hold "
+            f"{SALT_KEY_ENV_VAR}, which would replace the new salt key and leave every migrated value unreadable. "
+            f'Nothing was migrated. Delete {SALT_KEY_ENV_VAR} from the "environment_variables" row of '
+            '"LiteLLM_Config", then start the proxy again.'
+        )
+
+
+async def _database_stores_salt_key(database: SupportsRawQueries) -> bool:
+    return any(
+        row[_CONFIG_COLUMN.primary_key] == "environment_variables"
+        and isinstance(stored := _STORED_VALUE.validate_python(row[_CONFIG_COLUMN.column]), dict)
+        and any(name.upper() == SALT_KEY_ENV_VAR for name in stored)
+        for row in await _rows_of(database, _CONFIG_COLUMN)
+    )
 
 
 async def _migrate_and_log(
@@ -409,6 +435,8 @@ async def _migrate(
     found: Final = await count_values_encrypted_with(database, change.from_key)
     if found == 0:
         return NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY
+    if change.refused_when_database_stores_salt_key and await _database_stores_salt_key(database):
+        raise SaltKeyStoredInDatabaseError
     log(f"Re-encrypting {found} stored value(s) from the {change.variable} key to the {change.new_key}.")
     migrated: Final = Migrated(
         migrated=await reencrypt_stored_values(database, from_key=change.from_key, to_key=change.to_key) or 0,
@@ -448,6 +476,8 @@ def describe_outcome(
                 f"because they changed during the migration. Keep {variable} set and restart "
                 "the proxy to migrate them."
             )
+        case MigrationFailed(error=SaltKeyStoredInDatabaseError() as refusal):
+            return str(refusal)
         case MigrationFailed(error=error):
             cause: Final = f"{type(error).__name__}: {error}"[:300]
             return (

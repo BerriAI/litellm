@@ -1,4 +1,5 @@
 import base64
+import copy
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -28,6 +29,7 @@ from litellm.proxy.db.master_key_migration import (
     Migrated,
     MigrationFailed,
     NothingToMigrate,
+    SaltKeyStoredInDatabaseError,
     count_values_encrypted_with,
     describe_outcome,
     migrate_from_previous_master_key,
@@ -933,6 +935,52 @@ async def test_boot_stops_on_a_failed_salt_key_migration_and_says_to_keep_the_va
         "database server). Values still encrypted with the previous key cannot be read until the migration "
         f"succeeds. Keep {MIGRATE_FROM_SALT_KEY_ENV_VAR} set and restart the proxy once the database is reachable."
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_name", [SALT_KEY_ENV_VAR, SALT_KEY_ENV_VAR.lower()])
+async def test_boot_refuses_the_salt_key_migration_when_the_database_stores_a_salt_key(stored_name: str) -> None:
+    tables: Final = _seeded_tables()
+    tables["LiteLLM_Config"][0]["param_value"] = {stored_name: _encrypted(PREVIOUS_KEY)}
+    before: Final = copy.deepcopy(tables)
+    database: Final = _FakeDatabase(tables)
+    logged: Final[list[str]] = []
+    refusal: Final = (
+        f"{MIGRATE_FROM_SALT_KEY_ENV_VAR} is set, but the database's stored environment variables hold "
+        f"{SALT_KEY_ENV_VAR}, which would replace the new salt key and leave every migrated value unreadable. "
+        f'Nothing was migrated. Delete {SALT_KEY_ENV_VAR} from the "environment_variables" row of '
+        '"LiteLLM_Config", then start the proxy again.'
+    )
+
+    with pytest.raises(SaltKeyStoredInDatabaseError) as raised:
+        await migrate_from_salt_key_if_requested(
+            environ={MIGRATE_FROM_SALT_KEY_ENV_VAR: PREVIOUS_KEY, SALT_KEY_ENV_VAR: NEW_SALT_KEY},
+            master_key=NEW_KEY,
+            connected_database=lambda: database,
+            log=logged.append,
+            raise_unless_tolerated=_tolerate,
+        )
+
+    assert str(raised.value) == refusal
+    assert logged == [refusal]
+    assert tables == before
+    assert database.writes == []
+
+
+@pytest.mark.asyncio
+async def test_master_key_migration_still_runs_when_the_database_stores_a_salt_key() -> None:
+    tables: Final = _seeded_tables()
+    tables["LiteLLM_Config"][0]["param_value"] = {SALT_KEY_ENV_VAR: _encrypted("a-stored-salt-key")}
+
+    outcome: Final = await migrate_if_requested(
+        environ={MIGRATE_FROM_MASTER_KEY_ENV_VAR: PREVIOUS_KEY},
+        master_key=NEW_KEY,
+        connected_database=lambda: _FakeDatabase(tables),
+        log=lambda _: None,
+        raise_unless_tolerated=_raise,
+    )
+
+    assert outcome == Migrated(migrated=_VALUES_UNDER_THE_PREVIOUS_KEY, remaining=0)
 
 
 @pytest.mark.asyncio
