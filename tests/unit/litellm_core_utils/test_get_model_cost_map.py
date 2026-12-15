@@ -33,7 +33,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     refetch_model_cost_map,
     registration_rows,
 )
-from litellm.rust_bridge._native import NativeInstalled, NativeModelCostMap, NativeRegistered
+from litellm.rust_bridge._rust import ModelCostMap, RustInstalled, RustRegistered
 from litellm.utils import catalog_with_runtime_registrations, get_model_cost_key, runtime_model_cost_registrations
 
 FALLBACK_GENERALIZATIONS_KEY: Final = "fallback_generalizations"
@@ -167,7 +167,7 @@ def test_shipped_backup_marks_claude_4_6_plus_adaptive_not_4_0():
 )
 def test_integrity_limits_out_of_range_name_the_limit_and_value(limits: dict[str, float], message: str):
     with pytest.raises(ValueError, match=re.escape(message)):
-        NativeModelCostMap.bundled(**limits)
+        ModelCostMap.from_bundled(**limits)
 
 
 # ---------------------------------------------------------------------------
@@ -554,6 +554,46 @@ def test_register_model_adds_names_to_the_provider_sets_only_when_asked_and_a_re
     assert (chat_model in litellm.models_by_provider["openai"]) is add_to_provider_model_sets
 
 
+@pytest.mark.usefixtures("own_model_cost", "forget_the_models_it_adds")
+def test_registering_a_model_the_installed_map_already_lists_keeps_it_through_a_reload_that_drops_it():
+    listed: Final = {"lit-listed-then-registered": {"litellm_provider": "openai", "mode": "chat"}}
+    install_model_cost_map(_document_with(**listed))
+    litellm.register_model(listed)
+
+    install_model_cost_map(_BUNDLED)
+
+    assert _known_as_openai("lit-listed-then-registered")[:3] == (True, True, True)
+
+
+@pytest.mark.usefixtures("own_model_cost", "forget_the_models_it_adds")
+def test_registering_a_model_added_to_a_provider_set_by_hand_lists_it():
+    litellm.add_known_models({})
+    litellm.open_ai_chat_completion_models.add("lit-added-by-hand")
+    try:
+        litellm.register_model({"lit-added-by-hand": {"litellm_provider": "openai", "mode": "chat"}})
+
+        assert _known_as_openai("lit-added-by-hand")[:3] == (True, True, True)
+    finally:
+        litellm.open_ai_chat_completion_models.discard("lit-added-by-hand")
+        litellm.add_known_models({})
+
+
+@pytest.mark.usefixtures("own_model_cost", "forget_the_models_it_adds")
+@pytest.mark.parametrize("registered", ["gpt-4o", "lit-registered-after-the-swap"])
+def test_a_registration_finds_a_key_swapped_in_by_hand_without_moving_the_last_key(registered: str):
+    install_model_cost_map(_BUNDLED)
+    removed, *_, last = litellm.model_cost
+    assert get_model_cost_key(removed.upper()) == removed
+    del litellm.model_cost[removed]
+    last_row: Final = litellm.model_cost.pop(last)
+    litellm.model_cost["Lit-Swapped-In-By-Hand"] = {"litellm_provider": "openai", "mode": "chat"}
+    litellm.model_cost[last] = last_row
+
+    litellm.register_model({registered: {"litellm_provider": "openai", "mode": "chat"}})
+
+    assert get_model_cost_key("lit-swapped-in-by-hand") == "Lit-Swapped-In-By-Hand"
+
+
 @pytest.mark.usefixtures("own_model_cost")
 def test_install_hands_the_fallback_rules_to_the_generalization_lookup():
     rules: Final = [{"name": "lit-rule", "pattern": "^lit-family-", "model_info": {"litellm_provider": "openai"}}]
@@ -677,10 +717,10 @@ def test_without_registrations_the_registered_catalog_is_the_loaded_catalog():
 # ---------------------------------------------------------------------------
 
 
-def _own_instance(document: Mapping[str, Mapping[str, object]]) -> tuple[NativeModelCostMap, dict]:
-    instance: Final = NativeModelCostMap.bundled(0, 0.0)
+def _own_instance(document: Mapping[str, Mapping[str, object]]) -> tuple[ModelCostMap, dict]:
+    instance: Final = ModelCostMap.from_bundled(0, 0.0)
     installed: Final = instance.install(json.dumps(document).encode())
-    assert isinstance(installed, NativeInstalled)
+    assert isinstance(installed, RustInstalled)
     return instance, installed.rows
 
 
@@ -710,7 +750,7 @@ def test_an_instance_writes_only_the_published_dict_it_is_handed(monkeypatch: py
 
     written: Final = instance.register(rows, {"lit-own-new": {"litellm_provider": "openai"}}, True)
 
-    assert isinstance(written, NativeRegistered)
+    assert isinstance(written, RustRegistered)
     assert "lit-own-new" in rows
     assert "lit-own-new" not in previous
     assert instance.find_key(rows, "LIT-OWN-NEW") == "lit-own-new"
@@ -744,7 +784,7 @@ def test_a_key_written_straight_to_the_dict_is_found_until_the_next_install():
     assert instance.find_key(rows, "lit-direct") == "Lit-Direct"
 
     reinstalled: Final = instance.install(json.dumps({"lit-a": {"litellm_provider": "p"}}).encode())
-    assert isinstance(reinstalled, NativeInstalled)
+    assert isinstance(reinstalled, RustInstalled)
     assert instance.find_key(reinstalled.rows, "lit-direct") is None
 
 

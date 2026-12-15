@@ -521,6 +521,10 @@ def _schema_nodes(schema: Mapping[str, object]) -> Iterator[Mapping[str, object]
     return chain.from_iterable(islice(_schema_levels(schema), _MAX_SCHEMA_NESTING))
 
 
+def schema_has_node_matching(schema: Mapping[str, object], predicate: Callable[[Mapping[str, object]], bool]) -> bool:
+    return any(predicate(node) for node in _schema_nodes(schema))
+
+
 _SCHEMA_LIST: Final = TypeAdapter(tuple[object, ...])
 _JSON_OBJECT: Final = TypeAdapter(dict[object, object])
 

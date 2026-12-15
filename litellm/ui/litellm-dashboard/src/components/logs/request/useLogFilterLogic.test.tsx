@@ -172,6 +172,35 @@ describe("useLogFilterLogic", () => {
       rerender(nextProps);
       await waitFor(() => expect(uiSpendLogsCall).toHaveBeenCalledTimes(2));
     });
+
+    it("aborts the request still in flight when the sort changes", async () => {
+      vi.mocked(uiSpendLogsCall).mockReturnValue(new Promise(() => {}));
+      const { rerender } = renderHook((props: HookOverrides) => useLogFilterLogic({ ...defaultProps, ...props }), {
+        wrapper,
+        initialProps: {},
+      });
+      await waitFor(() => expect(uiSpendLogsCall).toHaveBeenCalledTimes(1));
+      const firstRequest = vi.mocked(uiSpendLogsCall).mock.calls[0][0];
+      expect(firstRequest.signal?.aborted).toBe(false);
+
+      rerender({ sorting: [{ id: "spend", desc: true }] as SortingState });
+
+      await waitFor(() => expect(firstRequest.signal?.aborted).toBe(true));
+    });
+
+    it("aborts the request still in flight when the user leaves the Request Logs tab", async () => {
+      vi.mocked(uiSpendLogsCall).mockReturnValue(new Promise(() => {}));
+      const { rerender } = renderHook((props: HookOverrides) => useLogFilterLogic({ ...defaultProps, ...props }), {
+        wrapper,
+        initialProps: {},
+      });
+      await waitFor(() => expect(uiSpendLogsCall).toHaveBeenCalledTimes(1));
+      const firstRequest = vi.mocked(uiSpendLogsCall).mock.calls[0][0];
+
+      rerender({ activeTab: "audit logs" });
+
+      await waitFor(() => expect(firstRequest.signal?.aborted).toBe(true));
+    });
   });
 
   describe("hide health checks toggle", () => {

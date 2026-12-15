@@ -57,29 +57,32 @@ function LinksMenu({ info }: { info: HubInfo | undefined }) {
   );
 }
 
-function BaseUrlField() {
+export function HubUrlField({ endpoint }: { endpoint?: string }) {
   const { t } = useTranslation();
-  const url = gatewayUrl();
+  const url = endpoint ?? gatewayUrl();
+  const field = endpoint ? "endpointField" : "baseUrlField";
   return (
-    <Field className="w-full gap-1.5 sm:w-[360px]">
+    <Field className={endpoint ? "w-full" : "w-full gap-1.5 sm:w-[360px]"}>
       <InputGroup className="h-8">
         <InputGroupAddon>
-          <InputGroupText className="text-xs font-medium">{t("publicModelHub.baseUrlField.label")}</InputGroupText>
+          <InputGroupText className="text-xs font-medium">{t(`publicModelHub.${field}.label`)}</InputGroupText>
         </InputGroupAddon>
         <InputGroupInput
           readOnly
           value={url}
-          aria-label={t("publicModelHub.baseUrlField.label")}
-          aria-describedby="hub-base-url-hint"
+          aria-label={t(`publicModelHub.${field}.label`)}
+          aria-describedby={endpoint ? undefined : "hub-base-url-hint"}
           className="font-mono text-xs md:text-xs"
         />
         <InputGroupAddon align="inline-end">
-          <CopyIconButton value={url} label={t("publicModelHub.baseUrlField.copy")} className="size-6" />
+          <CopyIconButton value={url} label={t(`publicModelHub.${field}.copy`)} className="size-6" />
         </InputGroupAddon>
       </InputGroup>
-      <FieldDescription id="hub-base-url-hint" className="hidden text-xs text-balance sm:block">
-        {t("publicModelHub.baseUrlField.hint")}
-      </FieldDescription>
+      {!endpoint && (
+        <FieldDescription id="hub-base-url-hint" className="hidden text-xs text-balance sm:block">
+          {t("publicModelHub.baseUrlField.hint")}
+        </FieldDescription>
+      )}
     </Field>
   );
 }
@@ -94,18 +97,13 @@ export function HubHeader({ info, status, tab }: { info: HubInfo | undefined; st
     >
       <div className="min-w-0 max-[640px]:relative max-[640px]:z-raised">
         <h1 className="mt-0 mb-5 font-[family-name:var(--font-catalog-display),sans-serif] text-[96px] leading-[0.9] font-semibold tracking-[-2px] uppercase catalog-narrow:min-[800px]:text-[81px] max-[800px]:text-[68px] max-[640px]:text-[clamp(52px,10.6vw,68px)] max-[640px]:tracking-[-1px]">
-          {t(tab === "skills" ? "publicModelHub.catalog.skillsHub" : "publicModelHub.catalog.modelHub")}
+          {t(`aiHub.publicModelHub.tabs.${tab}`)}
         </h1>
         <p
           data-slot="catalog-description"
           className="m-0 max-w-[520px] text-[17px] tracking-[-0.3px] max-[800px]:text-sm max-[640px]:max-w-80"
         >
-          {info?.custom_docs_description ||
-            t(
-              tab === "skills"
-                ? "publicModelHub.catalog.skillsDescription"
-                : "publicModelHub.catalog.modelsDescription",
-            )}
+          {info?.custom_docs_description || t(`publicModelHub.catalog.${tab}Description`)}
         </p>
         {status !== "unavailable" && (
           <Collapsible className="mt-[22px] text-[13px]">
@@ -118,7 +116,7 @@ export function HubHeader({ info, status, tab }: { info: HubInfo | undefined; st
               {t("publicModelHub.catalog.quickStart")}
             </CollapsibleTrigger>
             <CollapsibleContent className="flex flex-wrap items-start gap-4 py-3">
-              <BaseUrlField />
+              <HubUrlField />
               <LinksMenu info={info} />
             </CollapsibleContent>
           </Collapsible>

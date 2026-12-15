@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from litellm._logging import verbose_proxy_logger
 from litellm.proxy.utils import _SHUTDOWN_RECONNECT_WAIT_SECONDS, PrismaClient
 
 
@@ -179,6 +180,14 @@ def _absent() -> list[dict[str, bool]]:
 
 def _present() -> list[dict[str, bool]]:
     return [{"present": True}]
+
+
+def _proxy_error_messages(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == verbose_proxy_logger.name and record.levelno == logging.ERROR
+    ]
 
 
 def _wire_view_setup(prisma_client: PrismaClient, probe: AsyncMock) -> MagicMock:
@@ -494,7 +503,7 @@ async def test_run_view_setup_logs_an_error_naming_the_table_on_timeout(
     with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
         outcome = await prisma_client._run_view_setup(poll_interval_seconds=0.001, deadline_seconds=0.01)
 
-    errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
+    errors = _proxy_error_messages(caplog)
     actual = {
         "outcome": outcome,
         "error_count": len(errors),
@@ -519,7 +528,7 @@ async def test_run_view_setup_reports_the_last_error_when_views_keep_failing_on_
     with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
         outcome = await prisma_client._run_view_setup(poll_interval_seconds=0.001, deadline_seconds=0.01)
 
-    errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
+    errors = _proxy_error_messages(caplog)
     actual = {
         "outcome": outcome,
         "error_count": len(errors),
@@ -547,7 +556,7 @@ async def test_run_view_setup_stays_quiet_when_views_are_ready(
 
     actual = {
         "outcome": outcome,
-        "errors": [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR],
+        "errors": _proxy_error_messages(caplog),
     }
     assert actual == {"outcome": "ready", "errors": []}
 
