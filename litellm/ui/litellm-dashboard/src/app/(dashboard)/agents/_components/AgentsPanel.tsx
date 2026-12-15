@@ -2,12 +2,15 @@ import { useTerminology } from "@/contexts/TerminologyContext";
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components/shared/PageHeader";
 import React, { useState, useEffect } from "react";
+import { parseAsBoolean, useQueryState } from "nuqs";
 import { Bot, Info, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { getAgentsList, deleteAgentCall } from "@/components/networking";
 import AddAgentForm from "./add_agent_form";
-import { isAdminRole } from "@/utils/roles";
+import { isAdminRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
 import AgentInfoView from "./agent_info";
+import { useUIConfig } from "@/app/(dashboard)/hooks/uiConfig/useUIConfig";
+import { DiscoveredAgents } from "./DiscoveredAgents";
 import AgentsTable from "./AgentsTable";
 import { toast } from "@/lib/toast";
 import { Agent } from "@/components/agents/types";
@@ -27,78 +30,63 @@ import { Button } from "@/components/ui/button";
 interface AgentsPanelProps {
   accessToken: string | null;
   userRole?: string;
+  isViewOnly?: boolean;
   teams?: Team[] | null;
 }
 
-interface AgentsResponse {
-  agents: Agent[];
-}
-
-const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams }) => {
+const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, isViewOnly, teams }) => {
   const term = useTerminology();
   const { t } = useTranslation();
   const [agentsList, setAgentsList] = useState<Agent[]>([]);
   const [isAddModalVisible, setIsAddModalVisible] = useState(false);
-  const [isLoading, setIsLoading] = useState(true);
+  const [isLoading, setIsLoading] = useState(Boolean(accessToken));
   const [isDeleting, setIsDeleting] = useState(false);
   const [isHealthCheckLoading, setIsHealthCheckLoading] = useState(false);
   const [agentToDelete, setAgentToDelete] = useState<{ id: string; name: string } | null>(null);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [healthCheckEnabled, setHealthCheckEnabled] = useState(false);
 
+  const { data: uiConfig } = useUIConfig();
+  const [discovered, setDiscovered] = useQueryState("discovered", parseAsBoolean.withDefault(false));
+  const canViewDiscovery = userRole && isProxyAdminTierRole(userRole);
+  const showDiscovery = uiConfig?.agent_discovery_enabled && canViewDiscovery && accessToken;
+  const viewingDiscovery = Boolean(discovered && showDiscovery);
   const isAdmin = userRole ? isAdminRole(userRole) : false;
+  const [refresh, refetchAgents] = React.useReducer((revision: number) => revision + 1, 0);
+
+  const registeredToken = viewingDiscovery ? null : accessToken;
+  const [previousToken, setPreviousToken] = useState(registeredToken);
+  if (registeredToken !== previousToken) {
+    setPreviousToken(registeredToken);
+    setAgentsList([]);
+    setIsLoading(Boolean(registeredToken));
+    setIsHealthCheckLoading(false);
+  }
 
   useEffect(() => {
-    let cancelled = false;
-    const loadForToken = async () => {
-      if (!accessToken) {
-        setAgentsList([]);
-        setIsLoading(false);
-        return;
-      }
-      setIsLoading(true);
-      try {
-        const response: AgentsResponse = await getAgentsList(accessToken, false);
-        if (!cancelled) {
-          setAgentsList(response.agents || []);
-        }
-      } catch (error) {
+    if (!registeredToken) return;
+    let current = true;
+    getAgentsList(registeredToken, healthCheckEnabled)
+      .then((response) => {
+        if (current) setAgentsList(response.agents || []);
+      })
+      .catch((error) => {
         console.error("Error fetching agents:", error);
-        if (!cancelled) {
-          setAgentsList([]);
-        }
-      } finally {
-        if (!cancelled) {
+      })
+      .finally(() => {
+        if (current) {
           setIsLoading(false);
+          setIsHealthCheckLoading(false);
         }
-      }
-    };
-    loadForToken();
+      });
     return () => {
-      cancelled = true;
+      current = false;
     };
-  }, [accessToken]);
+  }, [registeredToken, healthCheckEnabled, refresh]);
 
-  const refetchAgents = async (healthCheck: boolean) => {
-    if (!accessToken) {
-      return;
-    }
-    try {
-      const response: AgentsResponse = await getAgentsList(accessToken, healthCheck);
-      setAgentsList(response.agents || []);
-    } catch (error) {
-      console.error("Error fetching agents:", error);
-    }
-  };
-
-  const handleHealthCheckToggle = async (checked: boolean) => {
+  const handleHealthCheckToggle = (checked: boolean) => {
     setHealthCheckEnabled(checked);
-    setIsHealthCheckLoading(true);
-    try {
-      await refetchAgents(checked);
-    } finally {
-      setIsHealthCheckLoading(false);
-    }
+    setIsHealthCheckLoading(Boolean(registeredToken));
   };
 
   const handleAddAgent = () => {
@@ -112,10 +100,6 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
     setIsAddModalVisible(false);
   };
 
-  const handleSuccess = () => {
-    refetchAgents(healthCheckEnabled);
-  };
-
   const handleDeleteClick = (agentId: string, agentName: string) => {
     setAgentToDelete({ id: agentId, name: agentName });
   };
@@ -127,7 +111,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
     try {
       await deleteAgentCall(accessToken, agentToDelete.id);
       toast.success(t("agents.panel.toasts.deleted", { name: agentToDelete.name }));
-      await refetchAgents(healthCheckEnabled);
+      refetchAgents();
     } catch (error) {
       console.error("Error deleting agent:", error);
       toast.fromError(t("agents.panel.toasts.deleteFailed"));
@@ -151,46 +135,56 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
         <PageHeaderDescription>{term(t("agents.panel.description"))}</PageHeaderDescription>
       </PageHeader>
 
-      <Alert>
-        <Info />
-        <AlertTitle>{t("agents.panel.authAlert.title")}</AlertTitle>
-        <AlertDescription>{t("agents.panel.authAlert.description")}</AlertDescription>
-      </Alert>
-
-      {isAdmin && (
-        <div>
-          <Button onClick={handleAddAgent} disabled={!accessToken}>
-            <Plus />
-            {t("agents.panel.addAgent")}
-          </Button>
-        </div>
+      {showDiscovery && (
+        <Button variant="outline" aria-pressed={discovered} onClick={() => setDiscovered(!discovered)}>
+          {t(discovered ? "agents.discovery.registered" : "agents.discovery.title")}
+        </Button>
       )}
-
-      {selectedAgentId ? (
-        <AgentInfoView
-          agentId={selectedAgentId}
-          onClose={() => setSelectedAgentId(null)}
-          accessToken={accessToken}
-          isAdmin={isAdmin}
-        />
+      {discovered && showDiscovery ? (
+        <DiscoveredAgents key={accessToken} token={accessToken} canWrite={!isViewOnly && isProxyAdminRole(userRole)} />
       ) : (
-        <AgentsTable
-          agents={agentsList}
-          isLoading={isLoading}
-          isAdmin={isAdmin}
-          healthCheckEnabled={healthCheckEnabled}
-          isHealthCheckLoading={isHealthCheckLoading}
-          onHealthCheckToggle={handleHealthCheckToggle}
-          onAgentClick={(id) => setSelectedAgentId(id)}
-          onDeleteClick={handleDeleteClick}
-        />
-      )}
+        <>
+          <Alert>
+            <Info />
+            <AlertTitle>{t("agents.panel.authAlert.title")}</AlertTitle>
+            <AlertDescription>{t("agents.panel.authAlert.description")}</AlertDescription>
+          </Alert>
 
+          {isAdmin && (
+            <div>
+              <Button onClick={handleAddAgent} disabled={!accessToken}>
+                <Plus />
+                {t("agents.panel.addAgent")}
+              </Button>
+            </div>
+          )}
+
+          {selectedAgentId ? (
+            <AgentInfoView
+              agentId={selectedAgentId}
+              onClose={() => setSelectedAgentId(null)}
+              accessToken={accessToken}
+              isAdmin={isAdmin}
+            />
+          ) : (
+            <AgentsTable
+              agents={agentsList}
+              isLoading={isLoading}
+              isAdmin={isAdmin}
+              healthCheckEnabled={healthCheckEnabled}
+              isHealthCheckLoading={isHealthCheckLoading}
+              onHealthCheckToggle={handleHealthCheckToggle}
+              onAgentClick={(id) => setSelectedAgentId(id)}
+              onDeleteClick={handleDeleteClick}
+            />
+          )}
+        </>
+      )}
       <AddAgentForm
         visible={isAddModalVisible}
         onClose={handleCloseModal}
         accessToken={accessToken}
-        onSuccess={handleSuccess}
+        onSuccess={refetchAgents}
         teams={teams}
       />
 

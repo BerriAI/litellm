@@ -591,6 +591,37 @@
     "numericDateTime": "{{val, numericdatetime}}"
   },
   "agents": {
+    "discovery": {
+      "title": "Discovered",
+      "registered": "Registered",
+      "source": "Source",
+      "all": "All sources",
+      "status": "Status",
+      "listed": "Listed",
+      "missing": "No longer listed",
+      "refresh": "Refresh",
+      "sync": "Sync",
+      "next": "Next",
+      "agent": "Agent",
+      "registration": "LiteLLM registration",
+      "changed": "Inventory changed. Refresh to continue.",
+      "unavailable": "Discovery unavailable. Refresh to retry.",
+      "revoked": "Access unavailable",
+      "loading": "Loading inventory",
+      "empty": "No agents in this view",
+      "wait": "Provider wait unknown",
+      "scanning": "Scanning",
+      "queued": "Eligible at {{time}}",
+      "retry": "Provider retry after {{time}}",
+      "noFreshResults": "No fresh scan results yet.",
+      "unknown": "Unknown. Refresh inventory to check registration.",
+      "staleInventory": "No fresh sources. Showing the last known inventory.",
+      "previous": "Showing previous results for {{source}} ({{state}}).",
+      "missingCoverage": "{{count}} no longer listed in fresh results ({{covered}} of {{total}} sources)",
+      "coverage": "{{count}} agents in fresh results ({{covered}} of {{total}} sources)",
+      "seen": "Observed from {{start}} to {{end}}",
+      "since": "Missing since {{time}}"
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "None",

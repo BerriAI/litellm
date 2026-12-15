@@ -478,6 +478,7 @@ from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.messages.dispatch import messages_target
 from litellm.proxy._lazy_features import attach_lazy_features, reserve_lazy_slot
 from litellm.proxy._types import *
+from litellm.proxy.agent_discovery.api import router as agent_discovery_router
 from litellm.proxy.agent_endpoints.auth.agent_access_groups import CeilingResolver, resolve_agent_access_group_ceiling
 from litellm.proxy.alerting_endpoints.alerts import router as alerts_router
 from litellm.proxy.alerting_endpoints.model_deprecation_alerts import (
@@ -2292,6 +2293,10 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
             async with AsyncExitStack() as admin_mcp_stack:
                 try:
                     await admin_mcp_stack.enter_async_context(admin_mcp_lifespan(app))
+                    if prisma_client is not None and general_settings_view().get("enable_resource_discovery") is True:
+                        from litellm.proxy.agent_discovery.scheduler import lifespan as discovery_lifespan
+
+                        await admin_mcp_stack.enter_async_context(discovery_lifespan(app, general_settings_view()))
                     await setup_proxy_callbacks(app, startup_callbacks)
                     gc.freeze()
                     verbose_proxy_logger.warning("gc.freeze pinned %d startup objects", gc.get_freeze_count())
@@ -23263,6 +23268,7 @@ include_router(app, gateway_request_router, RouteCategory.MANAGEMENT)
 include_router(app, request_error_router, RouteCategory.MANAGEMENT)
 include_router(app, telemetry_router, RouteCategory.MANAGEMENT)
 include_router(app, enterprise_router, RouteCategory.MANAGEMENT)
+include_router(app, agent_discovery_router, RouteCategory.MANAGEMENT)
 include_router(app, ui_discovery_endpoints_router, RouteCategory.PUBLIC)
 include_router(app, agent_skills_discovery_router, RouteCategory.PUBLIC)
 # Eager: /models/{name}:method overlaps with the OpenAI /models endpoint.

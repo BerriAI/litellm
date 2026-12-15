@@ -373,6 +373,37 @@
     "numericDateTime": "{{val, numericdatetime}}"
   },
   "agents": {
+    "discovery": {
+      "title": "已发现",
+      "registered": "已注册",
+      "source": "来源",
+      "all": "所有来源",
+      "status": "状态",
+      "listed": "已列出",
+      "missing": "不再列出",
+      "refresh": "刷新",
+      "sync": "同步",
+      "next": "下一页",
+      "agent": "智能体",
+      "registration": "LiteLLM 注册",
+      "changed": "清单已更改，请刷新。",
+      "unavailable": "发现服务不可用，请刷新重试。",
+      "revoked": "无法访问",
+      "loading": "正在加载清单",
+      "empty": "此视图中没有智能体",
+      "wait": "提供商等待时间未知",
+      "scanning": "正在扫描",
+      "queued": "可用时间 {{time}}",
+      "retry": "提供商允许重试的时间为 {{time}}",
+      "noFreshResults": "暂无最新扫描结果。",
+      "unknown": "未知。请刷新清单以查看注册状态。",
+      "staleInventory": "所有来源的数据均已过期。正在显示上次获取的清单。",
+      "previous": "正在显示{{source}}（{{state}}）的上次查询结果。",
+      "missingCoverage": "最新结果中有 {{count}} 个智能体不再列出（{{total}} 个来源中的 {{covered}} 个）",
+      "coverage": "最新结果中有 {{count}} 个智能体（{{total}} 个来源中的 {{covered}} 个）",
+      "seen": "观察时间 {{start}} 至 {{end}}",
+      "since": "自 {{time}} 起缺失"
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "无",

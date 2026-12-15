@@ -113,9 +113,12 @@ class LazyFeature:
     # Keep the stub injected even after load — for mounted ASGI sub-apps
     # whose routes don't appear in the parent app's openapi spec.
     persistent_swagger_stub: bool = False
+    eager_prefixes: tuple[str, ...] = ()
 
     def matches(self, path: str) -> bool:
-        return any(path.startswith(p) for p in self.path_prefixes) or any(path.endswith(s) for s in self.path_suffixes)
+        return (path.startswith(self.path_prefixes) or path.endswith(self.path_suffixes)) and not path.startswith(
+            self.eager_prefixes
+        )
 
 
 LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
@@ -154,6 +157,12 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.agent_endpoints.endpoints",
         path_prefixes=("/v1/agents", "/agents", "/agent/"),
+        eager_prefixes=(
+            "/v1/agents/discovery/sources",
+            "/v1/agents/discovery/inventory",
+            "/v1/agents/discovery/stop",
+            "/v1/agents/discovery/resume",
+        ),
     ),
     LazyFeature(
         name="gemini_agents",

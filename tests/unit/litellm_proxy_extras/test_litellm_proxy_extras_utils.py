@@ -2031,11 +2031,29 @@ class TestV1MigrationFailuresLogAtError:
             def __exit__(self, *args: object) -> None:
                 return None
 
-            def execute(self, query: str, params: tuple[str]) -> "_MemberColumnCheck":
+            def transaction(self) -> "_MemberColumnCheck":
                 return self
 
-            def fetchone(self) -> tuple[int] | None:
+            def cursor(self, *, row_factory: object) -> "_MemberColumnCheck":
+                return self
+
+            def execute(self, query: object, params: tuple[object, ...] = ()) -> "_MemberColumnCheck":
+                self.lock_query = "pg_try_advisory_lock" in str(query)
+                self.discovery_query = "LiteLLM_ResourceDiscoverySource" in str(query)
+                if "CREATE UNIQUE INDEX IF NOT EXISTS discovery_claim" in str(query):
+                    calls.append(["discovery indexes"])
+                return self
+
+            def fetchone(self) -> object:
+                if self.lock_query:
+                    return _Acquired()
+                if self.discovery_query:
+                    return None if ["discovery indexes"] in calls else (1,)
                 return (1,) if member_budget_rename_pending else None
+
+        @dataclass(frozen=True)
+        class _Acquired:
+            acquired: bool = True
 
         monkeypatch.setattr(
             "psycopg.connect", lambda conninfo, *, connect_timeout, autocommit, client_encoding: _MemberColumnCheck()
@@ -2245,6 +2263,8 @@ class TestV1MigrationFailuresLogAtError:
 
         assert succeeded is True
         assert tuple(calls[0][-2:]) == ("migrate", "deploy")
+        discovery: Final = next(index for index, call in enumerate(calls) if "20261215090000_resource_discovery" in call)
+        assert calls.index(["discovery indexes"]) < discovery
         assert self._error_messages(caplog) == []
 
     def test_a_baseline_refuses_while_the_member_budget_rename_is_pending(
