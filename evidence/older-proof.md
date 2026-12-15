@@ -64,3 +64,57 @@ With the flag on, a POST that sends a `traceparent` now has its body read for a 
 No request failed, and there is no consistent order between the trees: two runs of the same tree and flag differ by as much as the trees do. The flag-unset legs were rerun with Jaeger capped at 20000 traces after the first pair ran out of memory in Jaeger, and only the rerun is shown
 
 </details>
+
+## Relay trace context at a807954a501 and relay baggage at 09c6d1864b4
+
+Moved out of the PR body at fff09c31f6f, unchanged. The `/relay/preserve` baggage rows predate fff09c31f6f, which stops `preserve_trace_context` from sending the caller's `baggage` while the flag is on.
+
+### Relay trace context, before (e5256ac4abb) and after (a807954a501)
+
+With the flag in config, a route whose `headers` set a `traceparent`, `tracestate` and `baggage` equal to the caller's sent all three byte for byte after, on `forward_headers: true` and `false` routes, while relays that copy the caller's headers sent the proxy's own trace. With the flag unset, after matched before in every cell
+
+<details>
+<summary>Every relay trace cell</summary>
+
+Upstream `traceparent` / `tracestate` / `baggage` on the dev VM, with the same six proxies and recorder as below
+
+| Case | Before, and after with the flag unset | After, flag on |
+|---|---|---|
+| route `headers` equal to the caller's, either route kind | configured trace, proxy's span / configured / configured | configured, exact / configured / configured |
+| route `traceparent` from another trace | configured, exact / configured / configured | same |
+| `/relay/forward` and `/anthropic` | caller's trace, proxy's span / caller's / caller's | proxy's trace / none / none |
+| `/relay/preserve` | caller's, exact / caller's / caller's | same |
+| `x-pass-traceparent` from another trace | that one, exact / caller's / caller's | that one, exact / none / none |
+| MCP `extra_headers: ["traceparent", "baggage"]` | caller's trace, proxy's span / caller's / caller's | caller's, exact / none / caller's |
+| 60 concurrent requests on the two equal-value routes and `/relay/forward` | 60 in the caller's trace | 40 configured, 20 proxy's trace |
+
+The env var legs matched the config legs. Raw records are in [a807954a501/qa-cases](https://github.com/BerriAI/litellm/tree/assets-pr58687/evidence/a807954a501/qa-cases)
+
+</details>
+
+### Relay baggage, before (e5256ac4abb) and after (09c6d1864b4)
+
+With the flag in config, a route whose `headers` set a `baggage` equal to the caller's sent it upstream before and after, on `forward_headers: true` and `false` routes, while `/relay/forward` and `/anthropic` stopped sending the caller's own `baggage`. With the flag unset, after matched before in every cell
+
+<details>
+<summary>Every relay cell, the setup and the burst</summary>
+
+On the dev VM, six proxies with 2 workers each (the flag as an env var, only in config, and unset, on each tree), a header recorder in front of real OpenAI and Anthropic, and two real MCP servers. Every request sends a `traceparent`, a `tracestate` and the caller's `baggage`
+
+| Case | Upstream `baggage` with the flag in config, before / after | Flag unset, before / after |
+|---|---|---|
+| `forward_headers: true` route whose `headers` set a `baggage` equal to the caller's | configured / configured | configured / configured |
+| `forward_headers: false` route with the same `headers` | configured / configured | configured / configured |
+| either route with a different configured `baggage` | configured / configured | configured / configured |
+| `/relay/forward`, `forward_headers: true` with nothing configured | caller's / none | caller's / caller's |
+| `/anthropic` | caller's / none | caller's / caller's |
+| `/relay/preserve` | caller's / caller's | caller's / caller's |
+| `x-pass-baggage`, equal to or different from `baggage` | the `x-pass` value / the `x-pass` value | the `x-pass` value / the `x-pass` value |
+| MCP `extra_headers: ["baggage"]` | caller's / caller's | caller's / caller's |
+| MCP `static_headers` baggage, equal or different | configured / configured | configured / configured |
+| 60 concurrent requests on the two equal-value routes and `/relay/forward` | 40 configured, 20 caller's / 40 configured, 20 none | not run |
+
+The env var legs matched the config legs, and a baggage-only `session.id` still set no session with the flag on. At b4b952adc15 the two equal-value routes sent no `baggage` with the flag on. Raw records are in [09c6d1864b4/qa-cases](https://github.com/BerriAI/litellm/tree/assets-pr58687/evidence/09c6d1864b4/qa-cases)
+
+</details>
+
