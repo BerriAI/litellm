@@ -10,7 +10,7 @@ import time
 from collections import OrderedDict, defaultdict
 from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import chain
+from itertools import chain, islice
 from types import CodeType, FrameType, MappingProxyType, TracebackType
 from typing import AsyncIterator, Callable, Final, Iterator, Literal, NoReturn, Optional, Tuple, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -5903,43 +5903,47 @@ async def test_cached_response_without_choices_streams_a_single_stop_chunk(
     assert all(choice.delta.content in (None, "") for chunk in chunks for choice in chunk.choices)
 
 
+@pytest.mark.parametrize("opening_chunk_sizes", [(1, 1), (2,)], ids=["separate-chunks", "one-shared-chunk"])
 @pytest.mark.parametrize(
     ("tool_calling_choices", "expected"),
     [
         pytest.param((0, 1), [(0, "tool_calls"), (1, "tool_calls")], id="both-call-tools"),
         pytest.param((0,), [(0, "tool_calls"), (1, "stop")], id="only-choice-0-calls-tools"),
+        pytest.param((1,), [(0, "stop"), (1, "tool_calls")], id="only-choice-1-calls-tools"),
     ],
 )
 def test_openai_stream_reports_tool_calls_only_for_a_later_choice_that_called_tools(
-    logging_obj: Logging, tool_calling_choices: tuple[int, ...], expected: list[tuple[int, str]]
+    logging_obj: Logging,
+    opening_chunk_sizes: tuple[int, ...],
+    tool_calling_choices: tuple[int, ...],
+    expected: list[tuple[int, str]],
 ) -> None:
+    opening_choices: Final = iter(
+        [
+            {
+                "index": index,
+                "delta": {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": f"call_{index}",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": "{}"},
+                        }
+                    ],
+                }
+                if index in tool_calling_choices
+                else {"role": "assistant", "content": "Hi"},
+                "finish_reason": None,
+            }
+            for index in (0, 1)
+        ]
+    )
     emitted: Final = _openai_chat_stream(
         logging_obj,
         (
-            *(
-                _openai_chat_chunk(
-                    [
-                        {
-                            "index": index,
-                            "delta": {
-                                "role": "assistant",
-                                "tool_calls": [
-                                    {
-                                        "index": 0,
-                                        "id": f"call_{index}",
-                                        "type": "function",
-                                        "function": {"name": "get_weather", "arguments": "{}"},
-                                    }
-                                ],
-                            }
-                            if index in tool_calling_choices
-                            else {"role": "assistant", "content": "Hi"},
-                            "finish_reason": None,
-                        }
-                    ]
-                )
-                for index in (0, 1)
-            ),
+            *(_openai_chat_chunk(list(islice(opening_choices, size))) for size in opening_chunk_sizes),
             *(_openai_chat_chunk([{"index": index, "delta": {}, "finish_reason": "stop"}]) for index in (0, 1)),
         ),
     )

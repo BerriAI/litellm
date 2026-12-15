@@ -463,6 +463,7 @@ class _UpstreamDeltaLike(Protocol):
 
 
 class _UpstreamChoiceLike(Protocol):
+    index: int
     delta: _UpstreamDeltaLike | None
 
 
@@ -2249,6 +2250,11 @@ class CustomStreamWrapper:
                     )
                 upstream_chunk: Final = require_attributes(original_chunk, _UpstreamChunkLike, "choices")
                 if upstream_chunk.choices and len(upstream_chunk.choices) > 0:
+                    self.tool_call_choice_indices |= {
+                        choice.index
+                        for choice in upstream_chunk.choices
+                        if choice.delta is not None and choice.delta.tool_calls
+                    }
                     delta: Final = upstream_chunk.choices[0].delta
                     if delta is not None and (delta.function_call is not None or delta.tool_calls is not None):
                         try:
@@ -2281,7 +2287,6 @@ class CustomStreamWrapper:
                             model_response.choices[0].delta = Delta(**_json_delta)
                             if model_response.choices[0].delta.tool_calls:
                                 self.tool_call = True
-                                self.tool_call_choice_indices |= {_upstream_choice_index(upstream_chunk)}
                         except Exception as e:
                             verbose_logger.exception(
                                 "litellm.CustomStreamWrapper.chunk_creator(): Exception occured - %s", e
@@ -2554,8 +2559,17 @@ class CustomStreamWrapper:
             }
         )
 
+    def _choice_called_tools(self, index: int) -> bool:
+        if self.tool_call_choice_indices:
+            return index in self.tool_call_choice_indices
+        return self.tool_call
+
     def _normalize_tool_call_finish_reason(self, finish_reason: str, index: int) -> str:
-        if finish_reason == "stop" and self.tool_call and index not in self.stored_finish_reason_indices:
+        if (
+            finish_reason == "stop"
+            and self._choice_called_tools(index)
+            and index not in self.stored_finish_reason_indices
+        ):
             return "tool_calls"
         return finish_reason
 
@@ -2566,11 +2580,8 @@ class CustomStreamWrapper:
         _apply_choice_fields(choice, {field: received[field] for field in fields if field in received})
 
     def _finish_sibling_choice(self, choice: StreamingChoices, finish_reason: str) -> None:
-        mapped: Final = map_finish_reason(finish_reason)
-        choice.finish_reason = (  # rebind-ok: chunks are built in place here
-            self._normalize_tool_call_finish_reason(mapped, choice.index)
-            if choice.index in self.tool_call_choice_indices
-            else mapped
+        choice.finish_reason = self._normalize_tool_call_finish_reason(  # rebind-ok: chunks are built in place here
+            map_finish_reason(finish_reason), choice.index
         )
         self._apply_finish_choice_fields(choice)
 
