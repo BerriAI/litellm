@@ -10,7 +10,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils import model_cost_table
-from litellm.litellm_core_utils.audio_utils.utils import resolve_speech_media_type
+from litellm.litellm_core_utils.audio_utils.utils import speech_media_type_for_response_format
 from litellm.types.llms.openai import HttpxBinaryResponseContent
 from litellm.types.utils import CompletionTokensDetailsWrapper, Usage
 
@@ -416,15 +416,15 @@ def _audio_headers(headers: httpx.Headers, response_format: object) -> httpx.Hea
 
 def _labelled_as_sent_audio(raw_response: httpx.Response, response_format: object) -> HttpxBinaryResponseContent:
     unchanged: Final = HttpxBinaryResponseContent(response=raw_response)
-    media_type: Final = resolve_speech_media_type(
-        unchanged.content_type, response_format if isinstance(response_format, str) else None
+    sent_media_type: Final = (
+        speech_media_type_for_response_format(response_format) if isinstance(response_format, str) else None
     )
-    if (unchanged.content_type or "").lower().startswith(media_type):
+    if sent_media_type is None or (unchanged.content_type or "").lower().startswith("audio/"):
         return unchanged
     raw_response.headers = httpx.Headers(  # rebind-ok: the provider response is what streams the audio to the caller
         (
             *((name, value) for name, value in raw_response.headers.multi_items() if name.lower() != "content-type"),
-            ("content-type", media_type),
+            ("content-type", sent_media_type),
         )
     )
     return HttpxBinaryResponseContent(response=raw_response)

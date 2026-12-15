@@ -8914,9 +8914,16 @@ def test_speech_openai_compatible_labels_unlabelled_audio_with_the_format_it_sen
     assert response.content_type == "audio/pcm"
 
 
-def test_speech_openai_compatible_keeps_the_upstream_audio_content_type(respx_mock: respx.MockRouter):
+@pytest.mark.parametrize(
+    ("upstream_content_type", "response_format"),
+    [("audio/L16; rate=24000", "pcm"), ("application/octet-stream", "raw")],
+    ids=["upstream-audio", "format-with-no-media-type"],
+)
+def test_speech_openai_compatible_keeps_the_upstream_content_type(
+    respx_mock: respx.MockRouter, upstream_content_type: str, response_format: str
+):
     respx_mock.post("https://vllm.internal/v1/audio/speech").mock(
-        return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/L16; rate=24000"})
+        return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": upstream_content_type})
     )
 
     response: Final = litellm.speech(
@@ -8925,10 +8932,10 @@ def test_speech_openai_compatible_keeps_the_upstream_audio_content_type(respx_mo
         voice="Vivian",
         api_base="https://vllm.internal/v1",
         api_key="vllm-key",
-        response_format="pcm",
+        response_format=response_format,
     )
 
-    assert response.content_type == "audio/L16; rate=24000"
+    assert response.content_type == upstream_content_type
 
 
 @pytest.mark.parametrize(
