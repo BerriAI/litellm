@@ -600,6 +600,7 @@ class MCPClient:
         sampling_callback: Callable | None = None,
         elicitation_callback: "ElicitationCallback | None" = None,
         logging_callback: LoggingFnT | None = None,
+        client_extensions: Mapping[str, Mapping[str, object]] | None = None,
         protocol_version: MCPUpstreamProtocol = "auto",
         skip_tool_output_validation: bool = False,
         upstream_transport: httpx2.AsyncBaseTransport | None = None,
@@ -631,6 +632,9 @@ class MCPClient:
         self._sampling_callback: Callable | None = sampling_callback
         self._elicitation_callback: ElicitationCallback | None = elicitation_callback
         self._logging_callback: LoggingFnT | None = logging_callback
+        self._client_extensions: Final[dict[str, dict[str, object]]] = {
+            name: dict(value) for name, value in (client_extensions or {}).items()
+        }
         self._upstream_transport: httpx2.AsyncBaseTransport | None = upstream_transport
         self._session_callbacks_override: _SessionCallbackMap | None = None
         # handle the basic auth value if provided
@@ -645,7 +649,7 @@ class MCPClient:
             "response_hooks": _mcp_response_hooks(),
         }
 
-    def session_settings(self) -> tuple[MCPTransport, MCPUpstreamProtocol, float, bool, bool, bool, bool]:
+    def session_settings(self) -> tuple[MCPTransport, MCPUpstreamProtocol, float, bool, bool, bool, bool, str]:
         callbacks: Final = self.session_callbacks()
         return (
             self.transport_type,
@@ -655,13 +659,16 @@ class MCPClient:
             callbacks["elicitation_callback"] is not None,
             callbacks["logging_callback"] is not None,
             self.skip_tool_output_validation,
+            json.dumps(self._client_extensions, sort_keys=True, separators=(",", ":"), default=str),
         )
 
     def route_session_callbacks(self, callbacks: _SessionCallbackMap) -> None:
         self._session_callbacks_override = callbacks
 
     async def discovery_auth_fingerprint(self) -> str:
-        return self._hash_discovery_auth(await self.prepare_request_auth(), self._aws_identity())
+        return self._hash_discovery_auth(
+            await self.prepare_request_auth(), self._aws_identity(), self._client_extensions
+        )
 
     async def subscription_auth_fingerprint(self) -> str:
         from litellm.proxy.mcp_server.outbound_credentials.client_credentials import (
@@ -672,7 +679,7 @@ class MCPClient:
         auth: Final = self._resolved_auth
         if isinstance(auth, ClientCredentialsBearerAuth) and auth.subscription_identity is not None:
             request.headers[auth.header_name] = "managed-grant:" + auth.subscription_identity
-        return self._hash_discovery_auth(request, self._aws_identity())
+        return self._hash_discovery_auth(request, self._aws_identity(), self._client_extensions)
 
     def _aws_identity(self) -> tuple[str, str, str | None, str | None] | None:
         return self._aws_auth.identity if isinstance(self._aws_auth, MCPSigV4Auth) else None
@@ -693,9 +700,18 @@ class MCPClient:
 
     @staticmethod
     def _hash_discovery_auth(
-        request: httpx2.Request, aws_identity: tuple[str, str, str | None, str | None] | None
+        request: httpx2.Request,
+        aws_identity: tuple[str, str, str | None, str | None] | None,
+        client_extensions: Mapping[str, Mapping[str, object]] | None = None,
     ) -> str:
-        material: Final = json.dumps((str(request.url), tuple(sorted(request.headers.multi_items())), aws_identity))
+        material: Final = json.dumps(
+            (
+                str(request.url),
+                tuple(sorted(request.headers.multi_items())),
+                aws_identity,
+                json.dumps(client_extensions or {}, sort_keys=True, separators=(",", ":"), default=str),
+            )
+        )
         return hashlib.sha256(material.encode()).hexdigest()
 
     def _create_transport_context(
@@ -827,6 +843,7 @@ class MCPClient:
                         )
                         if self._elicitation_callback is not None
                         else None,
+                        extensions=self._client_extensions or None,
                     ),
                 )
             ),
@@ -894,6 +911,7 @@ class MCPClient:
                         sampling_callback=session_kwargs["sampling_callback"],
                         elicitation_callback=session_kwargs["elicitation_callback"],
                         logging_callback=session_kwargs["logging_callback"],
+                        extensions=self._client_extensions or None,
                     )
                     session: Final = await session_ctx.__aenter__()
                     try:
