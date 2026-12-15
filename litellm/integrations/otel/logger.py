@@ -83,7 +83,6 @@ from litellm.integrations.otel.plumbing.context import (
 )
 from litellm.integrations.otel.plumbing.events import GenAIEventRecorder
 from litellm.integrations.otel.plumbing.metrics import (
-    METRIC_METADATA_VALUE_MAX_LENGTH,
     GenAIMetricRecorder,
     create_genai_metrics,
 )
@@ -923,13 +922,7 @@ class OpenTelemetryV2(CustomLogger):
         values: Final = {
             key: str(value) for key, value in resolved.items() if isinstance(value, (str, bool, int, float))
         }
-        span.set_attributes(
-            {
-                name: value
-                for name, value in promoted_metadata(values, keys).items()
-                if len(value) <= METRIC_METADATA_VALUE_MAX_LENGTH
-            }
-        )
+        span.set_attributes(promoted_metadata(values, keys))
 
     def set_phase_attributes(self, attributes: Mapping[str, str | int | float | bool]) -> None:
         span: Final = active_phase_span()

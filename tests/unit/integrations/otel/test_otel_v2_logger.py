@@ -4460,7 +4460,10 @@ def test_a_later_stamp_replaces_the_value_and_adds_the_keys_written_since(monkey
     "values,stamped",
     [
         ({"decision": "x" * 128}, {_STAMPED_PREFIX + "decision": "x" * 128}),
-        ({"decision": "x" * 129, "detail": {"rule": "pii"}}, {_STAMPED_PREFIX + "detail.rule": "pii"}),
+        (
+            {"decision": "x" * 4096, "detail": {"rule": "pii"}},
+            {_STAMPED_PREFIX + "decision": "x" * 4096, _STAMPED_PREFIX + "detail.rule": "pii"},
+        ),
         (
             {"decision": 3, "detail": {"rule": False}},
             {_STAMPED_PREFIX + "decision": "3", _STAMPED_PREFIX + "detail.rule": "False"},
