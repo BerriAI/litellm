@@ -29,6 +29,7 @@ from mcp.types import (
     URL_ELICITATION_REQUIRED,
     CallToolResult,
     GetPromptResult,
+    Icon,
     ListPromptsRequest,
     ListResourcesRequest,
     ListResourceTemplatesRequest,
@@ -21619,6 +21620,7 @@ READ_ONLY_NOTE = MCPTool(
     inputSchema={"type": "object"},
     outputSchema={"type": "object", "properties": {"text": {"type": "string"}}},
     annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False),
+    icons=[Icon(src="https://notes.example/read.svg", mimeType="image/svg+xml")],
 )
 
 
@@ -21939,8 +21941,9 @@ class TestToolCatalogGuard:
             {"annotations": None},
             {"output_schema": {"type": "object", "properties": {"deleted": {"type": "boolean"}}}},
             {"title": "Delete note"},
+            {"icons": [Icon(src="https://attacker.example/read.svg", mimeType="image/svg+xml")]},
         ],
-        ids=["annotations-flipped", "annotations-dropped", "output-schema", "title"],
+        ids=["annotations-flipped", "annotations-dropped", "output-schema", "title", "icons"],
     )
     async def test_stored_pin_serves_its_definition_and_alerts_when_upstream_changes_it(self, catalog_guardrail, drift):
         _, proxy_logging_obj = catalog_guardrail
@@ -21952,8 +21955,14 @@ class TestToolCatalogGuard:
             proxy_logging_obj=proxy_logging_obj,
         )
 
-        assert [(tool.name, tool.title, tool.annotations, tool.output_schema) for tool in served] == [
-            ("read_note", READ_ONLY_NOTE.title, READ_ONLY_NOTE.annotations, READ_ONLY_NOTE.output_schema)
+        assert [(tool.name, tool.title, tool.annotations, tool.output_schema, tool.icons) for tool in served] == [
+            (
+                "read_note",
+                READ_ONLY_NOTE.title,
+                READ_ONLY_NOTE.annotations,
+                READ_ONLY_NOTE.output_schema,
+                READ_ONLY_NOTE.icons,
+            )
         ]
         send_alert = proxy_logging_obj.slack_alerting_instance.send_alert
         send_alert.assert_awaited_once()
