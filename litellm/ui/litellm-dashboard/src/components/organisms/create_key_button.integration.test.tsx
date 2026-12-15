@@ -121,6 +121,7 @@ const OPENAPI_SCHEMA = {
           key: { type: "string", title: "Key" },
           soft_budget: { type: "number", title: "Soft Budget" },
           blocked: { type: "boolean", title: "Blocked" },
+          key_type: { type: "string", title: "Key Type" },
           model_max_budget: {
             anyOf: [
               { type: "object", additionalProperties: { $ref: "#/components/schemas/BudgetConfig" } },
@@ -1779,6 +1780,16 @@ describe("CreateKey", () => {
 
       expect(await screen.findByRole("option", { name: /^Management/ })).toHaveAttribute("aria-disabled", "true");
       expect(screen.getByRole("option", { name: /^AI APIs/ })).not.toHaveAttribute("aria-disabled", "true");
+    });
+
+    it("gives a non proxy admin no free-text Key Type field in Advanced Settings", async () => {
+      state.authorized = { ...state.authorized, userRole: "Internal User" };
+      await openModal();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.advanced);
+      await screen.findByLabelText("Soft Budget");
+
+      expect(screen.getAllByText("Key Type")).toHaveLength(1);
     });
   });
 
