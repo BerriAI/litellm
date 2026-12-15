@@ -13,6 +13,7 @@ import os
 import threading
 from collections.abc import AsyncIterator, Mapping
 from datetime import datetime
+from functools import reduce
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Optional, Union
 from unittest.mock import patch
@@ -1902,13 +1903,23 @@ class _RequestNoteRecorder(CustomLogger):
         self.log_success_event(kwargs, response_obj, start_time, end_time)
 
 
+def _body_metadata(kwargs: Mapping[str, object]) -> dict[str, object]:
+    return reduce(_dict_at, ("proxy_server_request", "body", "metadata"), _dict_at(kwargs, "litellm_params"))
+
+
 class _RequestBodyWritingRecorder(_RequestNoteRecorder):
-    def logging_hook(self, kwargs, result, call_type):
-        kwargs["litellm_params"]["proxy_server_request"]["body"]["metadata"]["tags"].append(HOOK_NOTE)
-        kwargs["optional_params"]["hook_note"] = HOOK_NOTE
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        tags: Final = _body_metadata(kwargs)["tags"]
+        assert isinstance(tags, list)
+        tags.append(HOOK_NOTE)
+        _dict_at(kwargs, "optional_params")["hook_note"] = HOOK_NOTE
         return kwargs, result
 
-    async def async_logging_hook(self, kwargs, result, call_type):
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
         return self.logging_hook(kwargs, result, call_type)
 
 
@@ -1959,11 +1970,15 @@ class _BodyMetadataRecorder(CustomLogger):
 
 
 class _BodyMetadataWritingRecorder(_BodyMetadataRecorder):
-    def logging_hook(self, kwargs, result, call_type):
-        kwargs["litellm_params"]["proxy_server_request"]["body"]["metadata"]["hook_note"] = HOOK_NOTE
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        _body_metadata(kwargs)["hook_note"] = HOOK_NOTE
         return kwargs, result
 
-    async def async_logging_hook(self, kwargs, result, call_type):
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
         return self.logging_hook(kwargs, result, call_type)
 
 
@@ -2010,10 +2025,14 @@ class _ParentSpanRecorder(CustomLogger):
         super().__init__(message_logging=False)
         self.seen: tuple[object, ...] = ()
 
-    def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
-        self.seen = (*self.seen, kwargs["litellm_params"]["metadata"]["litellm_parent_otel_span"])
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.seen = (*self.seen, _dict_at(_dict_at(kwargs, "litellm_params"), "metadata")["litellm_parent_otel_span"])
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
         self.log_success_event(kwargs, response_obj, start_time, end_time)
 
 
