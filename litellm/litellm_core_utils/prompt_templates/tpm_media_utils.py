@@ -300,6 +300,19 @@ def split_embedding_media_for_tpm(value: object) -> tuple[object, tuple[Mapping[
     return projection.content, projection.media
 
 
+def _tpm_embedding_object_item(value: object) -> _TPMMediaProjection:
+    return _TPMMediaProjection(value) if isinstance(value, str) else _tpm_embedding_item(value)
+
+
+def split_embedding_object_media_for_tpm(value: object) -> tuple[object, tuple[Mapping[str, object], ...]]:
+    projection: Final = (
+        _tpm_media_list(value, _tpm_embedding_object_item)
+        if _is_json_array(value)
+        else _tpm_embedding_object_item(value)
+    )
+    return projection.content, projection.media
+
+
 def embedding_input_holds_data_uri_text(value: object) -> bool:
     items: Final = cast(Sequence[object], value) if _is_json_array(value) else (value,)  # cast-ok: JSON input array
     return any(isinstance(item, str) and not is_plain_embedding_text(item) for item in items)

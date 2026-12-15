@@ -489,6 +489,11 @@ def _usage_is_present(usage: object) -> bool:
     return any(hasattr(usage, key) for key in fields)
 
 
+def _reported_total_tokens(usage: object) -> int:
+    total_tokens: Final = _usage_field(usage, "total_tokens")
+    return total_tokens if isinstance(total_tokens, int) else 0
+
+
 def _resolve_reconcile_usage_tokens(
     kwargs: Mapping[str, object] | None,
     response_obj: object,
@@ -503,9 +508,12 @@ def _resolve_reconcile_usage_tokens(
     usage: Final = _openai_shaped_usage(_extract_response_usage(response_obj))
     if _usage_is_present(usage):
         prompt_tokens, completion_tokens, cached_tokens = _get_usage_tokens(usage)
-        if isinstance(response_obj, litellm.EmbeddingResponse) and not prompt_tokens:
+        if not isinstance(response_obj, litellm.EmbeddingResponse):
+            return max(0, prompt_tokens - cached_tokens), completion_tokens, True
+        embedded_tokens: Final = max(prompt_tokens, _reported_total_tokens(usage) - completion_tokens)
+        if not embedded_tokens:
             return 0, 0, False
-        return max(0, prompt_tokens - cached_tokens), completion_tokens, True
+        return max(0, embedded_tokens - cached_tokens), completion_tokens, True
 
     if isinstance(kwargs, dict):
         standard_logging_object: Final = kwargs.get("standard_logging_object")
@@ -684,6 +692,12 @@ def _rate_limit_error(limit_label: str, limit: int, current: float) -> litellm.R
     )
 
 
+def _oversized_request_error(limit_label: str, limit: int, value: int) -> litellm.RateLimitError:
+    refusal: Final = _rate_limit_error(limit_label, limit, value)
+    refusal.deployment_has_itpm_room = limit_label == "ITPM"  # pyright: ignore[reportAttributeAccessIssue]  # read by the router's refusal handling
+    return refusal
+
+
 @with_service_target(ROUTER_USAGE_TARGET)
 def _sync_increment_with_rollback(
     usage: RouterUsage,
@@ -696,7 +710,7 @@ def _sync_increment_with_rollback(
     if value <= 0 or limit is None:
         return
     if value > min(limit, MAX_INCREMENT):
-        raise _rate_limit_error(limit_label, limit, value)
+        raise _oversized_request_error(limit_label, limit, value)
     current: Final = usage.increment_sync(counter, value, RoutingArgsTTL)
     if current is not None and current > limit:
         usage.increment_sync(counter, -value, RoutingArgsTTL)
@@ -715,7 +729,7 @@ async def _increment_with_rollback(
     if value <= 0 or limit is None:
         return
     if value > min(limit, MAX_INCREMENT):
-        raise _rate_limit_error(limit_label, limit, value)
+        raise _oversized_request_error(limit_label, limit, value)
     current: Final = await usage.increment(counter, value, RoutingArgsTTL)
     if current is not None and current > limit:
         await usage.increment(counter, -value, RoutingArgsTTL)

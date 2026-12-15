@@ -2122,6 +2122,34 @@ async def test_an_embedding_its_provider_reports_as_0_tokens_keeps_its_itpm_rese
     assert usage.get_local(itpm_key) == counted_tokens
 
 
+@pytest.mark.asyncio
+async def test_an_embedding_counts_the_image_tokens_its_provider_bills_beside_its_text_toward_itpm() -> None:
+    usage: Final = _memory_usage()
+    itpm_key: Final = _io(
+        "io-image-token-embedding",
+        "jina_ai/jina-embeddings-v5-omni-nano",
+        "itpm",
+        get_utc_datetime().strftime("%H-%M"),
+    )
+    usage.increment_local(CounterIncrement(itpm_key, 256, 60))
+    kwargs: Final = {
+        "metadata": {
+            ITPM_RESERVED_KEY: 256,
+            OTPM_RESERVED_KEY: 0,
+            ITPM_COUNTER_KEY: asdict(itpm_key),
+            OTPM_COUNTER_KEY: None,
+        }
+    }
+    response: Final = EmbeddingResponse(
+        data=[{"object": "embedding", "index": 0, "embedding": [0.1]}],
+        usage=Usage(prompt_tokens=18, completion_tokens=0, total_tokens=1_042),
+    )
+
+    await async_io_token_reconcile_success(usage, kwargs, response)
+
+    assert usage.get_local(itpm_key) == 1_042
+
+
 def _media_embedding_model(provider: str, name_part: str = "") -> str:
     return next(
         model if model.startswith(f"{provider}/") else f"{provider}/{model}"
@@ -2231,15 +2259,12 @@ def _jina_omni_deployment(itpm: int) -> dict[str, object]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "image",
-    [_png_data_uri(4000, 3000), "data:image/bmp;base64," + base64.b64encode(random.Random(0).randbytes(60_000)).decode()],
-    ids=["huge_png", "bmp_of_unknown_size"],
-)
-async def test_a_jina_omni_image_of_any_size_is_admitted_under_the_most_image_tokens_jina_bills(image: str) -> None:
+async def test_a_huge_jina_omni_image_is_admitted_under_the_most_image_tokens_jina_bills() -> None:
     metadata: Final[dict[str, object]] = {}
     set_io_token_rate_limit_request_kwargs(
-        {"input": [image], "metadata": metadata}, opens_responses_socket=False, metadata_channel="metadata"
+        {"input": [_png_data_uri(4000, 3000)], "metadata": metadata},
+        opens_responses_socket=False,
+        metadata_channel="metadata",
     )
 
     await async_io_token_pre_call_check(_memory_usage(), _jina_omni_deployment(2_000))
@@ -2277,19 +2302,56 @@ async def test_a_tiny_jina_omni_image_counts_the_fewest_image_tokens_jina_bills_
         await async_io_token_pre_call_check(_memory_usage(), _jina_omni_deployment(200))
 
 
+_BMP_OF_UNKNOWN_SIZE: Final = "data:image/bmp;base64," + base64.b64encode(random.Random(0).randbytes(60_000)).decode()
+
+
+def _itpm_deployment(model: str) -> dict[str, object]:
+    return {
+        "litellm_params": {"model": model, "itpm": 1_000_000},
+        "model_info": {"id": f"itpm-{uuid4().hex}"},
+    }
+
+
 @pytest.mark.asyncio
-async def test_a_jina_image_whose_size_its_header_does_not_give_counts_as_its_text_toward_itpm() -> None:
-    bmp: Final = "data:image/bmp;base64," + base64.b64encode(random.Random(0).randbytes(60_000)).decode()
-    set_io_token_rate_limit_request_kwargs(
-        {"input": [bmp], "metadata": {}}, opens_responses_socket=False, metadata_channel="metadata"
+@pytest.mark.parametrize(
+    ("model", "image_item"),
+    [
+        ("jina_ai/jina-clip-v2", lambda image: image),
+        ("jina_ai/jina-clip-v1", lambda image: image),
+        ("jina_ai/jina-embeddings-v4", lambda image: image),
+        ("jina_ai/jina-embeddings-v5-omni-nano", lambda image: image),
+        ("voyage/voyage-multimodal-3.5", lambda image: {"content": [{"type": "image_base64", "image_base64": image}]}),
+    ],
+    ids=["jina_clip_v2", "jina_clip_v1", "jina_v4", "jina_omni", "voyage"],
+)
+async def test_an_image_whose_size_its_header_does_not_give_counts_as_the_smallest_image_toward_itpm(
+    model: str, image_item: Callable[[str], object]
+) -> None:
+    deployment: Final = _itpm_deployment(model)
+
+    assert await _itpm_reserved([image_item(_BMP_OF_UNKNOWN_SIZE)], deployment) == await _itpm_reserved(
+        [image_item(_png_data_uri(1, 1))], deployment
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "billed_tokens"),
+    [("jina_ai/jina-embeddings-v4", 16_100), ("jina_ai/jina-clip-v1", 30_000)],
+    ids=["jina_v4", "jina_clip_v1"],
+)
+async def test_a_photo_a_jina_model_embeds_as_an_image_counts_its_image_tokens_toward_itpm(
+    model: str, billed_tokens: int
+) -> None:
     deployment: Final = {
-        "litellm_params": {"model": _media_embedding_model("jina_ai", "clip"), "itpm": 10_000},
+        "litellm_params": {"model": model, "itpm": 100_000},
         "model_info": {"id": f"jina-itpm-{uuid4().hex}"},
     }
 
-    with pytest.raises(litellm.RateLimitError, match="ITPM limit=10000"):
-        await async_io_token_pre_call_check(_memory_usage(), deployment)
+    # Jina billed a 1280x960 image 16,100 tokens on jina-embeddings-v4 and 30,000 on jina-clip-v1 (live API, 2026-12-15)
+    assert await _itpm_reserved([_png_data_uri(1280, 960, 300_000)], deployment) in range(
+        billed_tokens, billed_tokens + 100
+    )
 
 
 @pytest.mark.asyncio
@@ -2403,6 +2465,19 @@ async def test_a_data_uri_counts_toward_itpm_as_text_in_a_plain_string_and_as_an
 
 
 @pytest.mark.asyncio
+async def test_a_voyage_image_object_beside_a_data_uri_string_counts_toward_itpm_as_each_would_alone() -> None:
+    deployment: Final = _voyage_deployment(1_000_000)
+    image_item: Final = {"content": [{"type": "image_base64", "image_base64": _VOYAGE_IMAGE}]}
+    data_uri_text: Final = _png_data_uri(64, 64, 3_000)
+
+    batch_reserved: Final = await _itpm_reserved([image_item, data_uri_text], deployment)
+
+    assert batch_reserved == await _itpm_reserved([image_item], deployment) + await _itpm_reserved(
+        [data_uri_text], deployment
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("url_item", "deployment"),
     [
@@ -2455,6 +2530,26 @@ async def test_a_routed_embedding_or_text_completion_past_the_deployment_itpm_is
     call: Callable[[Router, str], Awaitable[object]],
 ) -> None:
     router: Final = _router_with_itpm_100()
+
+    with pytest.raises(litellm.RateLimitError, match="ITPM limit=100"):
+        await call(router, "word " * 400)
+
+    assert await call(router, "hi") is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", [_aembedding, _embedding, _atext_completion], ids=lambda call: call.__name__)
+async def test_a_request_past_the_deployment_itpm_on_its_own_leaves_the_group_serving_smaller_requests(
+    call: Callable[[Router, str], Awaitable[object]],
+) -> None:
+    api_key: Final = f"<API_KEY>-{uuid4().hex}"
+    router: Final = Router(
+        model_list=[
+            {"model_name": "limited", "litellm_params": {"model": UNMAPPED_MODEL, "api_key": api_key, "itpm": 100}}
+            for _ in range(2)
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
 
     with pytest.raises(litellm.RateLimitError, match="ITPM limit=100"):
         await call(router, "word " * 400)
