@@ -14,23 +14,28 @@ from typing import Final, Literal
 from unittest.mock import MagicMock
 
 import pytest
+from prometheus_client import REGISTRY
 
 import litellm
 from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
+from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail import (
     CustomCodeGuardrail,
 )
+from litellm.proxy.policy_engine import policy_endpoints
 from litellm.proxy.policy_engine.pipeline_executor import (
     PipelineExecutor,
     UndeliverableStreamRewrite,
     pipeline_step_is_detect_only,
 )
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.proxy.policy_engine import PipelineTestRequest
 from litellm.types.proxy.policy_engine.pipeline_types import (
     GuardrailPipeline,
     PipelineStep,
@@ -122,7 +127,6 @@ class AlwaysPassGuardrail(CustomGuardrail):
 
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         self.calls += 1
-        return None
 
 
 class StreamScopedPassGuardrail(CustomGuardrail):
@@ -206,7 +210,6 @@ class ContentCheckGuardrail(CustomGuardrail):
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         self.calls += 1
         self.received_messages = data.get("messages", [])
-        return None
 
 
 class RecordingGuardrail(CustomGuardrail):
@@ -1405,6 +1408,217 @@ async def test_streaming_step_discards_tool_call_rewrite_when_translation_lacks_
     assert chunks == [_chunk()]
 
 
+class _ToolCallRefusingTranslation(_WritingTranslation):
+    """Writes the text back and refuses a rewritten tool call, as the handlers do when no event of the stream holds it."""
+
+    async def process_output_streaming_response(
+        self,
+        responses_so_far: list[dict[str, object]],
+        guardrail_to_apply: CustomGuardrail,
+        litellm_logging_obj: object = None,
+        user_api_key_dict: object = None,
+        request_data: dict[str, object] | None = None,
+        deliver_ended_stream_rewrites: bool = False,
+    ) -> list[dict[str, object]]:
+        sent: Final = copy.deepcopy(responses_so_far[0]["tool_call"])
+        await super().process_output_streaming_response(
+            responses_so_far,
+            guardrail_to_apply,
+            litellm_logging_obj,
+            user_api_key_dict,
+            request_data,
+            deliver_ended_stream_rewrites,
+        )
+        if responses_so_far[0]["tool_call"] != sent:
+            raise UndeliverableStreamRewrite(guardrail_to_apply.guardrail_name, "no event holds the tool call")
+        return responses_so_far
+
+
+class _InPlaceToolCallMaskingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="masker", event_hook="post_call", default_on=True)
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        for tool_call in inputs["tool_calls"]:
+            tool_call["function"]["arguments"] = '{"ssn": "[MASKED]"}'
+        inputs["texts"] = ["hello [MASKED]"]
+        return inputs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "guardrail",
+    [_TextAndToolCallRewritingGuardrail(rewrite_tool_call=True), _InPlaceToolCallMaskingGuardrail()],
+    ids=["returned", "in-place"],
+)
+async def test_streaming_step_delivers_the_text_rewrite_when_only_the_tool_call_rewrite_is_refused(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, guardrail: CustomGuardrail
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    chunks: Final = [_chunk()]
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        result: Final = await _run_streaming_step(_ToolCallRefusingTranslation(), chunks)
+
+    assert result.terminal_action == "allow"
+    assert chunks == [{**_chunk(), "text": "hello [MASKED]"}]
+    assert result.modified_data["metadata"]["applied_guardrails"] == ["masker"]
+    warnings: Final = [record.getMessage() for record in caplog.records if "discarded" in record.getMessage()]
+    assert len(warnings) == 1
+    assert "'masker'" in warnings[0] and "no event holds the tool call" in warnings[0]
+    assert "text rewrites, if any, were delivered" in warnings[0]
+
+
+class _AlwaysRefusingTranslation(_WritingTranslation):
+    async def process_output_streaming_response(
+        self,
+        responses_so_far: list[dict[str, object]],
+        guardrail_to_apply: CustomGuardrail,
+        litellm_logging_obj: object = None,
+        user_api_key_dict: object = None,
+        request_data: dict[str, object] | None = None,
+        deliver_ended_stream_rewrites: bool = False,
+    ) -> list[dict[str, object]]:
+        await super().process_output_streaming_response(
+            responses_so_far,
+            guardrail_to_apply,
+            litellm_logging_obj,
+            user_api_key_dict,
+            request_data,
+            deliver_ended_stream_rewrites,
+        )
+        raise UndeliverableStreamRewrite(guardrail_to_apply.guardrail_name, "the text cannot be placed either")
+
+
+@pytest.mark.asyncio
+async def test_streaming_step_discards_the_whole_rewrite_when_its_text_is_refused_without_the_tool_calls(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_TextAndToolCallRewritingGuardrail(rewrite_tool_call=True)])
+    chunks: Final = [_chunk()]
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        result: Final = await _run_streaming_step(_AlwaysRefusingTranslation(), chunks)
+
+    _assert_passed_with_discard_warning(result, caplog, "the text cannot be placed either")
+    assert chunks == [_chunk()]
+
+
+class _CountingTextMaskingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="masker", event_hook="post_call", default_on=True)
+        self.calls = 0
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.calls += 1
+        return {**inputs, "texts": ["hello [MASKED]"]}
+
+
+@pytest.mark.asyncio
+async def test_streaming_step_runs_the_guardrail_once_when_it_rewrote_no_tool_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    guardrail: Final = _CountingTextMaskingGuardrail()
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    chunks: Final = [_chunk()]
+
+    result: Final = await _run_streaming_step(_AlwaysRefusingTranslation(), chunks)
+
+    assert result.terminal_action == "allow"
+    assert chunks == [_chunk()]
+    assert guardrail.calls == 1
+
+
+class _PhoneMaskingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="masker", event_hook="post_call", default_on=True)
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return json.loads(json.dumps(inputs).replace("212-555-0147", "[MASKED]"))
+
+
+@pytest.mark.asyncio
+async def test_streaming_step_masks_responses_text_beside_a_tool_call_its_stream_cannot_match(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_PhoneMaskingGuardrail()])
+    text: Final = "Call 212-555-0147 now"
+    arguments: Final = '{"to": "212-555-0147"}'
+    message: Final = {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    }
+    unmatched_call: Final = {
+        "type": "function_call",
+        "id": "fc_1",
+        "name": "save",
+        "arguments": arguments,
+        "status": "completed",
+    }
+    chunks: Final = [
+        {"type": "response.output_item.added", "output_index": 0, "item": {**message, "content": []}},
+        {
+            "type": "response.output_text.delta",
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": text,
+        },
+        {"type": "response.output_text.done", "item_id": "msg_1", "output_index": 0, "content_index": 0, "text": text},
+        {"type": "response.output_item.done", "output_index": 0, "item": message},
+        {"type": "response.output_item.added", "output_index": 1, "item": {**unmatched_call, "arguments": ""}},
+        {
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_1",
+            "output_index": 1,
+            "delta": arguments,
+        },
+        {"type": "response.output_item.done", "output_index": 1, "item": unmatched_call},
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1",
+                "object": "response",
+                "created_at": 1,
+                "model": "m",
+                "status": "completed",
+                "output": [message, unmatched_call],
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+            },
+        },
+    ]
+
+    result: Final = await _run_streaming_step(OpenAIResponsesHandler(), chunks)
+
+    assert result.terminal_action == "allow"
+    assert chunks[1]["delta"] == chunks[2]["text"] == "Call [MASKED] now"
+    assert chunks[3]["item"]["content"][0]["text"] == "Call [MASKED] now"
+    assert chunks[5]["delta"] == arguments
+
+
 class _BlockingStreamGuardrail(CustomGuardrail):
     def __init__(self):
         super().__init__(guardrail_name="masker", event_hook="post_call", default_on=True)
@@ -1909,6 +2123,192 @@ class _NoHooksGuardrail(CustomGuardrail):
     pass
 
 
+class _PersimmonMaskingLegacyHook(_LegacyHookGuardrail):
+    async def async_post_call_success_hook(
+        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, response: object
+    ) -> object:
+        self.calls.append(response)
+        return json.loads(json.dumps(response).replace("persimmon", "[MASKED]"))
+
+
+class _TextRecorder(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="masker", event_hook="post_call", default_on=True)
+        self.texts_per_call: list[list[str]] = []
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.texts_per_call.append(list(inputs.get("texts", [])))
+        return inputs
+
+
+class _AllTextsInOneCallRecorder(_TextRecorder):
+    def scans_all_response_texts_in_one_call(self) -> bool:
+        return True
+
+
+def _reasoning_stream_event(thought: str) -> dict[str, object]:
+    return {
+        "type": "response.reasoning_summary_text.delta",
+        "item_id": "rs_1",
+        "output_index": 0,
+        "summary_index": 0,
+        "delta": thought,
+    }
+
+
+def _reasoning_output_item(*thoughts: str) -> dict[str, object]:
+    return {
+        "id": "rs_1",
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": thought} for thought in thoughts],
+    }
+
+
+def _answer_stream_event(answer: str) -> dict[str, object]:
+    return {
+        "type": "response.output_text.delta",
+        "item_id": "msg_1",
+        "output_index": 1,
+        "content_index": 0,
+        "delta": answer,
+    }
+
+
+def _answer_output_item(answer: str) -> dict[str, object]:
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": answer}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_streaming_step_runs_a_legacy_hook_once_over_a_response_with_reasoning(monkeypatch):
+    guardrail = _PersimmonMaskingLegacyHook()
+    chunks = [
+        _reasoning_stream_event("I think of a persimmon"),
+        _answer_stream_event("the fruit is a persimmon"),
+        {
+            "type": "response.completed",
+            "response": {
+                "output": [
+                    _reasoning_output_item("I think of a persimmon", "a persimmon is orange"),
+                    _answer_output_item("the fruit is a persimmon"),
+                ]
+            },
+        },
+    ]
+
+    result = await _run_legacy_streaming_step(monkeypatch, guardrail, chunks, translation=OpenAIResponsesHandler())
+
+    output = chunks[-1]["response"]["output"]
+    assert result.terminal_action == "allow"
+    assert len(guardrail.calls) == 1
+    assert chunks[0]["delta"] == "I think of a [MASKED]"
+    assert chunks[1]["delta"] == "the fruit is a [MASKED]"
+    assert [part["text"] for part in output[0]["summary"]] == ["I think of a [MASKED]", "a [MASKED] is orange"]
+    assert output[1]["content"][0]["text"] == "the fruit is a [MASKED]"
+
+
+@pytest.mark.asyncio
+async def test_streaming_step_keeps_a_legacy_hook_reasoning_out_of_an_answer_the_envelope_lacks(monkeypatch):
+    guardrail = _PersimmonMaskingLegacyHook()
+    chunks = [
+        _answer_stream_event("the fruit is a persimmon"),
+        {"type": "response.completed", "response": {"output": [_reasoning_output_item("I think of a persimmon")]}},
+    ]
+
+    result = await _run_legacy_streaming_step(monkeypatch, guardrail, chunks, translation=OpenAIResponsesHandler())
+
+    assert result.terminal_action == "allow"
+    assert chunks[0]["delta"] == "the fruit is a persimmon"
+
+
+@pytest.mark.asyncio
+async def test_streaming_step_keeps_a_legacy_hook_mask_when_reasoning_streamed_past_a_cut_short_envelope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    guardrail: Final = _PersimmonMaskingLegacyHook()
+    chunks: Final = [
+        _reasoning_stream_event("I think of a persimmon"),
+        _answer_stream_event("the fruit is a persimmon"),
+        {**_reasoning_stream_event("later a persimmon"), "item_id": "rs_2", "output_index": 2},
+        {
+            "type": "response.incomplete",
+            "response": {
+                "status": "incomplete",
+                "output": [
+                    _reasoning_output_item("I think of a persimmon"),
+                    _answer_output_item("the fruit is a persimmon"),
+                ],
+            },
+        },
+    ]
+
+    result: Final = await _run_legacy_streaming_step(
+        monkeypatch, guardrail, chunks, translation=OpenAIResponsesHandler()
+    )
+
+    assert result.terminal_action == "allow"
+    assert len(guardrail.calls) == 1
+    assert chunks[0]["delta"] == "I think of a [MASKED]"
+    assert chunks[1]["delta"] == "the fruit is a [MASKED]"
+
+
+@pytest.mark.asyncio
+async def test_streaming_step_sends_all_reasoning_in_one_call_after_the_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    guardrail: Final = _TextRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    chunks: Final = [
+        {
+            "type": "response.completed",
+            "response": {
+                "output": [
+                    _reasoning_output_item("I think of a fig", "a fig is purple"),
+                    _answer_output_item("the fruit is a fig"),
+                ]
+            },
+        },
+    ]
+
+    await _run_streaming_step(OpenAIResponsesHandler(), chunks)
+
+    assert guardrail.texts_per_call == [["the fruit is a fig"], ["I think of a fig", "a fig is purple"]]
+
+
+@pytest.mark.asyncio
+async def test_streaming_step_puts_reasoning_in_the_answer_call_of_a_guardrail_that_takes_all_texts_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    guardrail: Final = _AllTextsInOneCallRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    chunks: Final = [
+        _reasoning_stream_event("I think of a fig"),
+        {**_reasoning_stream_event("later a fig"), "item_id": "rs_2", "output_index": 2},
+        {
+            "type": "response.incomplete",
+            "response": {
+                "status": "incomplete",
+                "output": [_reasoning_output_item("I think of a fig"), _answer_output_item("the fruit is a fig")],
+            },
+        },
+    ]
+
+    await _run_streaming_step(OpenAIResponsesHandler(), chunks)
+
+    assert guardrail.texts_per_call == [["the fruit is a fig", "I think of a fig"]]
+
+
 class _IteratorAndLegacyHookGuardrail(_LegacyHookGuardrail):
     async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
         async for item in response:
@@ -1937,7 +2337,9 @@ async def test_streaming_step_discards_a_legacy_rewrite_the_translation_cannot_r
     guardrail = _LegacyHookGuardrail(replacement=_legacy_replacement("hello [MASKED]"))
     chunks = [_chunk()]
 
-    result = await _run_legacy_streaming_step(monkeypatch, guardrail, chunks, translation=_UnscannableRewriteTranslation())
+    result = await _run_legacy_streaming_step(
+        monkeypatch, guardrail, chunks, translation=_UnscannableRewriteTranslation()
+    )
 
     _assert_passed_with_discard_warning(result, caplog, "the legacy hook's response could not be rescanned")
     assert chunks == [_chunk()]
@@ -2160,7 +2562,9 @@ async def test_later_legacy_step_sees_the_stream_as_the_earlier_step_left_it(mon
     assert [call["response"] for call in auditor.calls] == [_native("[REWRITTEN] hello world")]
 
 
-@pytest.mark.parametrize("clone", [copy.deepcopy, lambda exc: pickle.loads(pickle.dumps(exc))], ids=["deepcopy", "pickle"])
+@pytest.mark.parametrize(
+    "clone", [copy.deepcopy, lambda exc: pickle.loads(pickle.dumps(exc))], ids=["deepcopy", "pickle"]
+)
 def test_undeliverable_stream_rewrite_keeps_its_reason_through_a_copy(clone):
     original = UndeliverableStreamRewrite("masker", "the translation refused it")
 
@@ -2191,3 +2595,101 @@ def test_pipeline_step_is_detect_only_when_no_reachable_action_touches_the_respo
     step = PipelineStep(guardrail="scanner", on_pass=on_pass, on_fail=on_fail, on_error=on_error)
 
     assert pipeline_step_is_detect_only(step) is detect_only
+
+
+@pytest.fixture
+def prometheus_logger() -> Iterable[PrometheusLogger]:
+    registered_before: Final = list(REGISTRY._collector_to_names)
+    for collector in registered_before:
+        REGISTRY.unregister(collector)
+    yield PrometheusLogger()
+    for collector in list(REGISTRY._collector_to_names):
+        REGISTRY.unregister(collector)
+    for collector in registered_before:
+        REGISTRY.register(collector)
+
+
+def _guardrail_samples(metric_name: str) -> dict[tuple[tuple[str, str], ...], float]:
+    samples: Final = chain.from_iterable(metric.samples for metric in REGISTRY.collect())
+    return {tuple(sorted(sample.labels.items())): sample.value for sample in samples if sample.name == metric_name}
+
+
+@pytest.mark.skipif(HTTPException is None, reason="fastapi not installed")
+@pytest.mark.asyncio
+async def test_pipeline_steps_are_counted_in_the_guardrail_prometheus_metrics(
+    monkeypatch: pytest.MonkeyPatch, prometheus_logger: PrometheusLogger
+):
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            prometheus_logger,
+            AlwaysPassGuardrail(guardrail_name="passes"),
+            AlwaysFailGuardrail(guardrail_name="blocks"),
+            HttpStatusGuardrail("outage", status_code=503),
+            StreamScopedPassGuardrail(guardrail_name="stream-only", stream_scope="streaming"),
+        ],
+    )
+
+    await PipelineExecutor.execute_steps(
+        steps=[
+            PipelineStep(guardrail="passes", on_pass="next", on_fail="block"),
+            PipelineStep(guardrail="blocks", on_pass="next", on_fail="next"),
+            PipelineStep(guardrail="outage", on_pass="next", on_fail="block", on_error="next"),
+            PipelineStep(guardrail="stream-only", on_pass="next", on_fail="block"),
+            PipelineStep(guardrail="not-configured", on_pass="next", on_fail="next"),
+        ],
+        mode="pre_call",
+        data={"messages": [{"role": "user", "content": "hi"}]},
+        user_api_key_dict=MagicMock(),
+        call_type="completion",
+        policy_name="content-safety",
+    )
+
+    assert _guardrail_samples("litellm_guardrail_requests_total") == {
+        (("guardrail_name", "passes"), ("hook_type", "pre_call"), ("status", "success")): 1.0,
+        (("guardrail_name", "blocks"), ("hook_type", "pre_call"), ("status", "intervened")): 1.0,
+        (("guardrail_name", "outage"), ("hook_type", "pre_call"), ("status", "error")): 1.0,
+    }
+    assert _guardrail_samples("litellm_guardrail_errors_total") == {
+        (("error_type", "HTTPException"), ("guardrail_name", "outage"), ("hook_type", "pre_call")): 1.0,
+    }
+    assert _guardrail_samples("litellm_guardrail_latency_seconds_count") == {
+        (
+            ("error_type", "none"),
+            ("guardrail_name", "passes"),
+            ("hook_type", "pre_call"),
+            ("status", "success"),
+        ): 1.0,
+        (
+            ("error_type", "none"),
+            ("guardrail_name", "blocks"),
+            ("hook_type", "pre_call"),
+            ("status", "intervened"),
+        ): 1.0,
+        (
+            ("error_type", "HTTPException"),
+            ("guardrail_name", "outage"),
+            ("hook_type", "pre_call"),
+            ("status", "error"),
+        ): 1.0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_pipeline_test_run_is_not_counted_in_the_guardrail_prometheus_metrics(
+    monkeypatch: pytest.MonkeyPatch, prometheus_logger: PrometheusLogger
+):
+    monkeypatch.setattr(litellm, "callbacks", [prometheus_logger, AlwaysFailGuardrail(guardrail_name="blocks")])
+
+    result: Final = await policy_endpoints.test_pipeline(
+        request=PipelineTestRequest(
+            pipeline={"mode": "pre_call", "steps": [{"guardrail": "blocks", "on_pass": "next", "on_fail": "block"}]},
+            test_messages=[{"role": "user", "content": "hi"}],
+        ),
+        user_api_key_dict=UserAPIKeyAuth(),
+    )
+
+    assert result["terminal_action"] == "block"
+    assert _guardrail_samples("litellm_guardrail_requests_total") == {}
+    assert _guardrail_samples("litellm_guardrail_latency_seconds_count") == {}

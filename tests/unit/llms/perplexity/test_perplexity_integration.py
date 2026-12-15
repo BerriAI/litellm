@@ -14,7 +14,7 @@ import pytest
 # Add the project root to Python path
 import litellm
 from litellm import ModelResponse
-from litellm.cost_calculator import cost_per_token
+from litellm.cost.dispatch import cost_per_token
 from litellm.llms.perplexity.chat.transformation import PerplexityChatConfig
 from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 from litellm.utils import get_model_info

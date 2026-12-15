@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -447,13 +447,13 @@ def test_every_pre_call_customlogger_is_deliberately_classified():
         "ENTERPRISE_BlockedUserList",
     }
     counts_or_shapes_the_request = {
-        "_PROXY_MaxParallelRequestsHandler_v3",
         "_PROXY_MaxIterationsHandler",
         "_PROXY_MaxBudgetPerSessionHandler",
         "_PROXY_CacheControlCheck",
         "_PROXY_BatchRedisRequests",
         "_PROXY_SensitiveDataRoutingHandler",
         "ResponsesIDSecurity",
+        "MessageThreadOwnership",
         "SkillsInjectionHook",
         "_PROXY_LiteLLMManagedFiles",
         "_PROXY_LiteLLMManagedVectorStores",
@@ -463,8 +463,8 @@ def test_every_pre_call_customlogger_is_deliberately_classified():
 
     registered = dict(PROXY_HOOKS)
     for name, cls in (
-        ("banned_keywords", _load("enterprise.enterprise_hooks.banned_keywords", "ENTERPRISE_BannedKeywords")),
-        ("blocked_user_check", _load("enterprise.enterprise_hooks.blocked_user_list", "ENTERPRISE_BlockedUserList")),
+        ("banned_keywords", _load("litellm.enterprise.enterprise_hooks.banned_keywords", "ENTERPRISE_BannedKeywords")),
+        ("blocked_user_check", _load("litellm.enterprise.enterprise_hooks.blocked_user_list", "ENTERPRISE_BlockedUserList")),
         ("detect_prompt_injection", _load("litellm.proxy.hooks.prompt_injection_detection", "OPTIONAL_PromptInjectionDetection")),
         ("azure_content_safety", _load("litellm.proxy.hooks.azure_content_safety", "PROXY_AzureContentSafety")),
     ):
@@ -1014,3 +1014,54 @@ def test_request_has_pre_call_guardrails_reads_pipelines_from_both_metadata_buck
     monkeypatch.setattr(litellm, "callbacks", [])
 
     assert proxy_logging.request_has_pre_call_guardrails(request_data) is expected
+
+
+@pytest.mark.asyncio
+async def test_stored_prompt_on_responses_logs_role_less_input_items(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.proxy.prompts.prompt_registry import IN_MEMORY_PROMPT_REGISTRY
+    from litellm.types.prompts.init_prompts import PromptLiteLLMParams, PromptSpec
+
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "IN_MEMORY_PROMPTS", {})
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "prompt_id_to_custom_prompt", {})
+    IN_MEMORY_PROMPT_REGISTRY.initialize_prompt(
+        PromptSpec(
+            prompt_id="weather_prompt",
+            litellm_params=PromptLiteLLMParams(
+                prompt_id="weather_prompt",
+                prompt_integration="dotprompt",
+                dotprompt_content="---\nmodel: gpt-4o\n---\nSystem: Answer in one short sentence",
+            ),
+        )
+    )
+    client_input: Final = [
+        {"role": "user", "content": "What is the weather in Bogota?"},
+        {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city": "Bogota"}'},
+        {"type": "function_call_output", "call_id": "call_1", "output": '{"temp_c": 14}'},
+    ]
+    data: Final = {"model": "gpt-4o", "input": list(client_input)}
+    logging_obj: Final = Logging(
+        model="gpt-4o",
+        messages=list(client_input),
+        stream=False,
+        call_type="aresponses",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-id",
+        function_id="function-id",
+    )
+
+    await proxy_logging._process_prompt_template(
+        data=data,
+        litellm_logging_obj=logging_obj,
+        prompt_id="weather_prompt",
+        prompt_version=None,
+        call_type="aresponses",
+    )
+
+    expected: Final = [{"role": "system", "content": "Answer in one short sentence"}, *client_input]
+    assert data["input"] == expected
+    assert logging_obj.model_call_details["messages"] == expected

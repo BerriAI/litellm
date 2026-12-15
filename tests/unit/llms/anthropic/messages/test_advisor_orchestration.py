@@ -8,13 +8,19 @@ Tests:
 4. strip_advisor_blocks_from_messages with replace_with_text=True
 """
 
+import json
+import logging
 import sys
+from collections.abc import Iterator
 from typing import Dict, Final
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
+import respx
 
 import litellm
+from litellm.router import Router
 
 ADVISOR_TOOL = {
     "type": "advisor_20260301",
@@ -368,6 +374,60 @@ async def test_prior_advisor_blocks_replaced_in_history():
     feedback_blocks = [b for b in text_blocks if "advisor_feedback" in b.get("text", "")]
     assert len(feedback_blocks) >= 1
     assert "trial division" in feedback_blocks[0]["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_params", [False, True], ids=["kept-for-the-provider", "dropped-under-drop-params"])
+async def test_prior_advisor_result_with_a_list_id_is_dropped_only_under_drop_params(
+    caplog: pytest.LogCaptureFixture, drop_params: bool
+) -> None:
+    from litellm.llms.anthropic.common_utils import DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING
+    from litellm.llms.anthropic.messages.native.interceptors.advisor import (
+        AdvisorOrchestrationHandler,
+    )
+
+    history: Final = [
+        *MESSAGES,
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "server_tool_use", "id": "srvtool_01", "name": "advisor", "input": {}},
+                {"type": "advisor_tool_result", "tool_use_id": ["srvtool_01"], "content": "Use trial division."},
+                {"type": "text", "text": "I will now write the function."},
+            ],
+        },
+        {"role": "user", "content": "Actually make it more efficient."},
+    ]
+    forwarded: Final[list[list[dict]]] = []
+
+    async def executor_call(model, messages, tools, stream, max_tokens, **kwargs):
+        forwarded.append(messages)
+        return _make_text_response("Here is the efficient version.")
+
+    with (
+        patch(
+            "litellm.llms.anthropic.messages.native.interceptors.advisor._call_messages_handler",
+            side_effect=executor_call,
+        ),
+        caplog.at_level(logging.WARNING, logger="LiteLLM"),
+    ):
+        await AdvisorOrchestrationHandler().handle(
+            model="openai/gpt-4o-mini",
+            messages=history,
+            tools=[ADVISOR_TOOL],
+            stream=False,
+            max_tokens=512,
+            custom_llm_provider="openai",
+            drop_params=drop_params,
+        )
+
+    assistant: Final = next(message for message in forwarded[0] if message.get("role") == "assistant")
+    warnings: Final = [record.getMessage() for record in caplog.records if "advisor block" in record.getMessage()]
+    assert ([block["type"] for block in assistant["content"]], warnings) == (
+        (["text"], [DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING % (1, "gpt-4o-mini")])
+        if drop_params
+        else (["advisor_tool_result", "text"], [])
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1053,32 +1113,30 @@ async def test_executor_failure_is_not_tagged():
 
 
 def _router_with_advisor_deployment(
-    recorder, advisor_model="claude-opus-4-8", deployment_model=None, model_group_alias=None
+    advisor_model="claude-opus-4-8", deployment_model=None, model_group_alias=None
 ):
     """Build a Router whose only deployment is the advisor model on Foundry.
 
-    The recorder replaces ``litellm.anthropic_messages`` before construction
-    because Router binds it at init time, so the returned Router exercises the
-    real deployment-resolution path and records what it dispatched.
+    The Router resolves ``litellm.anthropic_messages`` per call, so each test
+    patches it with a recorder around the handler call; the Router then
+    exercises the real deployment-resolution path and records what it dispatched.
     """
-    import litellm
     from litellm.router import Router
 
-    with patch("litellm.anthropic_messages", new=recorder):
-        return Router(
-            model_list=[
-                {
-                    "model_name": advisor_model,
-                    "litellm_params": {
-                        "model": deployment_model or f"azure_ai/{advisor_model}",
-                        "api_base": "http://127.0.0.1:1/foundry",
-                        "api_key": "fake-foundry-key",
-                    },
-                }
-            ],
-            model_group_alias=model_group_alias,
-            num_retries=0,
-        )
+    return Router(
+        model_list=[
+            {
+                "model_name": advisor_model,
+                "litellm_params": {
+                    "model": deployment_model or f"azure_ai/{advisor_model}",
+                    "api_base": "http://127.0.0.1:1/foundry",
+                    "api_key": "fake-foundry-key",
+                },
+            }
+        ],
+        model_group_alias=model_group_alias,
+        num_retries=0,
+    )
 
 
 @pytest.mark.asyncio
@@ -1094,7 +1152,7 @@ async def test_advisor_sub_call_routes_through_proxy_router():
         router_calls.append(kwargs)
         return _make_text_response("Use trial division.", model="claude-opus-4-8")
 
-    router = _router_with_advisor_deployment(recorder)
+    router = _router_with_advisor_deployment()
 
     call_count = 0
 
@@ -1111,6 +1169,7 @@ async def test_advisor_sub_call_routes_through_proxy_router():
             side_effect=mock_call,
         ),
         patch.object(proxy_server, "llm_router", router),
+        patch("litellm.anthropic_messages", new=recorder),
     ):
         h = AdvisorOrchestrationHandler()
         result = await h.handle(
@@ -1155,7 +1214,7 @@ async def test_advisor_sub_call_routes_through_router_for_alias_and_wildcard(rou
         router_calls.append(kwargs)
         return _make_text_response("Use trial division.", model="claude-opus-4-8")
 
-    router = _router_with_advisor_deployment(recorder, **router_kwargs)
+    router = _router_with_advisor_deployment(**router_kwargs)
 
     call_count = 0
 
@@ -1172,6 +1231,7 @@ async def test_advisor_sub_call_routes_through_router_for_alias_and_wildcard(rou
             side_effect=mock_call,
         ),
         patch.object(proxy_server, "llm_router", router),
+        patch("litellm.anthropic_messages", new=recorder),
     ):
         h = AdvisorOrchestrationHandler()
         await h.handle(
@@ -1204,7 +1264,7 @@ async def test_advisor_sub_call_bypasses_router_for_unconfigured_model():
         router_calls.append(kwargs)
         return _make_text_response("should not be used")
 
-    router = _router_with_advisor_deployment(recorder, advisor_model="some-other-model")
+    router = _router_with_advisor_deployment(advisor_model="some-other-model")
 
     call_count = 0
 
@@ -1223,6 +1283,7 @@ async def test_advisor_sub_call_bypasses_router_for_unconfigured_model():
             side_effect=mock_call,
         ),
         patch.object(proxy_server, "llm_router", router),
+        patch("litellm.anthropic_messages", new=recorder),
     ):
         h = AdvisorOrchestrationHandler()
         await h.handle(
@@ -1253,7 +1314,7 @@ async def test_advisor_sub_call_client_override_bypasses_router():
         router_calls.append(kwargs)
         return _make_text_response("should not be used")
 
-    router = _router_with_advisor_deployment(recorder)
+    router = _router_with_advisor_deployment()
 
     sub_calls = []
 
@@ -1278,6 +1339,7 @@ async def test_advisor_sub_call_client_override_bypasses_router():
             side_effect=mock_call,
         ),
         patch.object(proxy_server, "llm_router", router),
+        patch("litellm.anthropic_messages", new=recorder),
         patch.dict(proxy_server.general_settings, {"allow_client_side_credentials": True}),
         patch.object(litellm, "user_url_validation", False),
     ):
@@ -1349,3 +1411,220 @@ async def test_advisor_context_excludes_in_sequence_system_rows():
     assert advisor_messages[-1]["role"] == "user"
     executor_roles = [m["role"] for m in sub_calls[0]["messages"]]
     assert "system" in executor_roles
+
+
+def _chat_completion(message: dict[str, object], finish_reason: str) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "kimi-k3",
+            "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        },
+    )
+
+
+def _sent_roles(calls: respx.models.CallList) -> list[list[str]]:
+    return [[message["role"] for message in json.loads(call.request.content)["messages"]] for call in calls]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("through_router", [False, True], ids=["sdk", "router"])
+@pytest.mark.parametrize("drop_params", [True, "true", "yes", 1], ids=["bool", "string", "yes", "int"])
+async def test_advisor_drops_a_made_up_role_on_every_call_under_the_request_drop_params(
+    monkeypatch: pytest.MonkeyPatch, through_router: bool, drop_params: object
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.llms.anthropic.messages.native.interceptors import advisor
+    from litellm.router import Router
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("FIREWORKS_AI_API_KEY", "fireworks-key")
+    model: Final = "fireworks_ai/accounts/fireworks/models/kimi-k3"
+    router: Final = (
+        Router(model_list=[{"model_name": model, "litellm_params": {"model": model}}], num_retries=0)
+        if through_router
+        else None
+    )
+    advisor_call: Final = {"name": "advisor", "arguments": json.dumps({"question": "How should I approach this?"})}
+    replies: Final = iter(
+        (
+            _chat_completion(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "call_1", "type": "function", "function": advisor_call}],
+                },
+                "tool_calls",
+            ),
+            _chat_completion({"role": "assistant", "content": "Use trial division."}, "stop"),
+            _chat_completion({"role": "assistant", "content": "Final answer."}, "stop"),
+        )
+    )
+    with respx.mock() as upstream, patch.object(proxy_server, "llm_router", router):
+        provider: Final = upstream.route().mock(side_effect=replies)
+        result: Final = await advisor.AdvisorOrchestrationHandler().handle(
+            model=model,
+            messages=[{"role": "developer", "content": "Be terse."}, *MESSAGES],
+            tools=[{**ADVISOR_TOOL, "model": model}],
+            stream=False,
+            max_tokens=512,
+            custom_llm_provider="fireworks_ai",
+            drop_params=drop_params,
+        )
+        sent_roles: Final = _sent_roles(provider.calls)
+
+    assert result["content"][0]["text"] == "Final answer."
+    assert len(sent_roles) == 3
+    assert all(roles and "developer" not in roles for roles in sent_roles), sent_roles
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_params", [False, None], ids=["false", "unset"])
+async def test_advisor_rejects_a_made_up_role_before_any_provider_call_when_drop_params_is_off(
+    monkeypatch: pytest.MonkeyPatch, drop_params: object
+) -> None:
+    from litellm.llms.anthropic.messages.native.interceptors import advisor
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("FIREWORKS_AI_API_KEY", "fireworks-key")
+    model: Final = "fireworks_ai/accounts/fireworks/models/kimi-k3"
+    with respx.mock(assert_all_called=False) as upstream:
+        provider: Final = upstream.route().mock(
+            return_value=_chat_completion({"role": "assistant", "content": "Final answer."}, "stop")
+        )
+        with pytest.raises(litellm.MissingMessageRoleError):
+            await advisor.AdvisorOrchestrationHandler().handle(
+                model=model,
+                messages=[{"role": "developer", "content": "Be terse."}, *MESSAGES],
+                tools=[{**ADVISOR_TOOL, "model": model}],
+                stream=False,
+                max_tokens=512,
+                custom_llm_provider="fireworks_ai",
+                drop_params=drop_params,
+            )
+
+    assert provider.call_count == 0
+
+
+def _executor_asks_the_advisor_then_answers() -> Iterator[httpx.Response]:
+    advisor_call: Final = {"name": "advisor", "arguments": json.dumps({"question": "How should I approach this?"})}
+    return iter(
+        (
+            _chat_completion(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "call_1", "type": "function", "function": advisor_call}],
+                },
+                "tool_calls",
+            ),
+            _chat_completion({"role": "assistant", "content": "Final answer."}, "stop"),
+        )
+    )
+
+
+def _responses_api_answer(text: str) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "resp_test",
+            "object": "response",
+            "created_at": 0,
+            "status": "completed",
+            "model": "gpt-5.6",
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_test",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": text, "annotations": []}],
+                }
+            ],
+            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        },
+    )
+
+
+def _router_with_a_top_k_advisor(**advisor_params: object) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "advisor-gpt",
+                "litellm_params": {"model": "openai/gpt-5.6", "api_key": "openai-key", "top_k": 5, **advisor_params},
+            }
+        ],
+        num_retries=0,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_params", [False, None, "false", 0], ids=["false", "unset", "string", "int"])
+async def test_advisor_sub_call_rejects_a_param_its_provider_lacks_when_the_request_turns_drop_params_off(
+    monkeypatch: pytest.MonkeyPatch, drop_params: object
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.llms.anthropic.messages.native.interceptors import advisor
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("FIREWORKS_AI_API_KEY", "fireworks-key")
+    executor_model: Final = "fireworks_ai/accounts/fireworks/models/kimi-k3"
+    with (
+        respx.mock(assert_all_called=False) as upstream,
+        patch.object(proxy_server, "llm_router", _router_with_a_top_k_advisor()),
+    ):
+        executor: Final = upstream.route(host="api.fireworks.ai").mock(
+            side_effect=_executor_asks_the_advisor_then_answers()
+        )
+        advisor_provider: Final = upstream.route(host="api.openai.com").mock(
+            return_value=_responses_api_answer("Use trial division.")
+        )
+        with pytest.raises(litellm.UnsupportedParamsError):
+            await advisor.AdvisorOrchestrationHandler().handle(
+                model=executor_model,
+                messages=MESSAGES,
+                tools=[{**ADVISOR_TOOL, "model": "advisor-gpt"}],
+                stream=False,
+                max_tokens=512,
+                custom_llm_provider="fireworks_ai",
+                drop_params=drop_params,
+            )
+
+    assert (executor.call_count, advisor_provider.call_count) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_advisor_sub_call_keeps_its_deployment_drop_params_when_the_request_turns_it_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.llms.anthropic.messages.native.interceptors import advisor
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("FIREWORKS_AI_API_KEY", "fireworks-key")
+    executor_model: Final = "fireworks_ai/accounts/fireworks/models/kimi-k3"
+    with (
+        respx.mock() as upstream,
+        patch.object(proxy_server, "llm_router", _router_with_a_top_k_advisor(drop_params=True)),
+    ):
+        upstream.route(host="api.fireworks.ai").mock(side_effect=_executor_asks_the_advisor_then_answers())
+        advisor_provider: Final = upstream.route(host="api.openai.com").mock(
+            return_value=_responses_api_answer("Use trial division.")
+        )
+        result: Final = await advisor.AdvisorOrchestrationHandler().handle(
+            model=executor_model,
+            messages=MESSAGES,
+            tools=[{**ADVISOR_TOOL, "model": "advisor-gpt"}],
+            stream=False,
+            max_tokens=512,
+            custom_llm_provider="fireworks_ai",
+            drop_params=False,
+        )
+        sent_to_the_advisor: Final = [json.loads(call.request.content) for call in advisor_provider.calls]
+
+    assert result["content"][0]["text"] == "Final answer."
+    assert [("top_k" in body, body["model"]) for body in sent_to_the_advisor] == [(False, "gpt-5.6")]
