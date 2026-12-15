@@ -131,7 +131,7 @@ class BaseInteractionsAPIStreamingIterator:
                 ):
                     self.completed_response = streaming_response
                     self._handle_logging_completed_response()
-                    self._stamp_usage_cost(streaming_response)
+                    return self._with_usage_cost(streaming_response)
 
                 return streaming_response
 
@@ -141,20 +141,26 @@ class BaseInteractionsAPIStreamingIterator:
             verbose_logger.debug("Failed to parse streaming chunk: %s...", stripped_chunk[:200])
             return None
 
-    def _stamp_usage_cost(self, terminal_event: InteractionsAPIStreamingResponse) -> None:
-        usage: Final = (terminal_event.interaction or {}).get("usage") or terminal_event.usage
+    def _with_usage_cost(self, terminal_event: InteractionsAPIStreamingResponse) -> InteractionsAPIStreamingResponse:
+        interaction: Final = terminal_event.interaction
+        nested_usage: Final = interaction.get("usage") if interaction else None
+        usage: Final = nested_usage or terminal_event.usage
         if not isinstance(usage, dict) or not stream_cost_injection_requested(
             proxy_request_headers(as_str_mapping(self.logging_obj.model_call_details.get("litellm_params")))
         ):
-            return
+            return terminal_event
         billed: Final = LiteLLMLoggingObj.assemble_completed_interaction_response(terminal_event)
         if billed is None:
-            return
+            return terminal_event
         bill: Final = self.logging_obj.response_cost_calculator(result=billed)
         if isinstance(bill, bool) or not isinstance(bill, (int, float)):
-            return
-        if bill > 0 or (bill == 0 and self.logging_obj.is_usage_explicitly_free(billed)):
-            usage["cost"] = float(bill)
+            return terminal_event
+        if not (bill > 0 or (bill == 0 and self.logging_obj.is_usage_explicitly_free(billed))):
+            return terminal_event
+        priced_usage: Final = {**usage, "cost": float(bill)}
+        if interaction and nested_usage:
+            return terminal_event.model_copy(update={"interaction": {**interaction, "usage": priced_usage}})
+        return terminal_event.model_copy(update={"usage": priced_usage})
 
     def _handle_logging_completed_response(self):
         """Base implementation - should be overridden by subclasses."""
