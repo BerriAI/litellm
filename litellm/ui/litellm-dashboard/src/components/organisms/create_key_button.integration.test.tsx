@@ -129,6 +129,7 @@ const OPENAPI_SCHEMA = {
             title: "Model Max Budget",
           },
           max_budget: { type: "number", title: "Max Budget" },
+          send_invite_email: { anyOf: [{ type: "boolean" }, { type: "null" }], title: "Send Invite Email" },
         },
       },
     },
@@ -1104,6 +1105,15 @@ describe("CreateKey", () => {
       await openModal();
 
       expect(screen.queryByRole("switch", { name: /Email the key to this user/ })).not.toBeInTheDocument();
+    });
+
+    it("offers send_invite_email only as the owner switch, never as a free-text advanced field", async () => {
+      await openModal();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.advanced);
+
+      expect(await screen.findByRole("spinbutton", { name: "Soft Budget" })).toBeInTheDocument();
+      expect(screen.queryByRole("textbox", { name: "Send Invite Email" })).not.toBeInTheDocument();
     });
 
     it("hides the Another User option from a non-admin", async () => {

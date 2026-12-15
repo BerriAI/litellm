@@ -134,6 +134,7 @@ const GENERATE_KEY_EXCLUDED_FIELDS = [
   "tpm_limit",
   "rpm_limit",
   "tpd_limit",
+  "send_invite_email",
 ];
 const GENERATE_KEY_EXCLUDED_FIELDS_WITH_KEY = [...GENERATE_KEY_EXCLUDED_FIELDS, "key"];
 
