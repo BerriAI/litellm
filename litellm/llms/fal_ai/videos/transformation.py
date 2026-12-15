@@ -114,6 +114,7 @@ _STATUS_MAP: Final[Mapping[str, str]] = MappingProxyType(
 )
 # https://fal.ai/models/mirelo-ai/sfx2.0/video-to-video/api (2026-12-13)
 _MIRELO_DEFAULT_NUM_SAMPLES: Final[int] = 2
+_MIRELO_DEFAULT_DURATION_SECONDS: Final[float] = 10.0
 _FAL_AI_PROVIDER: Final[str] = LlmProviders.FAL_AI.value
 _SupportedParams: TypeAlias = list[str]
 _VideoParams: TypeAlias = dict[str, object]
@@ -223,6 +224,10 @@ def _numeric_duration(value: object) -> float | None:
 
 def _is_mirelo_sfx(model: str) -> bool:
     return model.removeprefix("fal_ai/").removeprefix("fal-ai/").startswith("mirelo-ai/sfx")
+
+
+def _billed_duration(model: str, duration: float | None) -> float | None:
+    return _MIRELO_DEFAULT_DURATION_SECONDS if duration is None and _is_mirelo_sfx(model) else duration
 
 
 def _billed_video_count(model: str, request_params: Mapping[str, object]) -> int | None:
@@ -496,7 +501,7 @@ class FalAIVideoConfig(BaseVideoConfig):
         usage: Final[_VideoParams] = {
             key: value
             for key, value in (
-                ("duration_seconds", duration),
+                ("duration_seconds", _billed_duration(model, duration)),
                 ("video_resolution", _billed_resolution(resolution, profile)),
                 ("video_count", _billed_video_count(model, request_params)),
             )
