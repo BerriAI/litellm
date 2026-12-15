@@ -1623,6 +1623,30 @@ async def test_delete_cache_access_object():
     assert cached is None
 
 
+@pytest.mark.asyncio
+async def test_delete_cache_access_object_drops_the_group_on_a_peer_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_AccessGroupTable
+    from litellm.proxy.auth.auth_checks import delete_cache_access_object
+    from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
+
+    handling: Final = UserApiKeyCache()
+    peer: Final = UserApiKeyCache()
+    key: Final = AuthObject.access_group("ag-peer")
+    for cache in (handling, peer):
+        await cache.async_set_cache(
+            key=key, value=LiteLLM_AccessGroupTable(access_group_id="ag-peer", access_group_name="peer"), ttl=60
+        )
+    invalidation, fake = channel(Worker(peer))
+    monkeypatch.setattr(proxy_server.proxy_config, "cache_invalidation", invalidation)
+
+    await delete_cache_access_object(access_group_id="ag-peer", user_api_key_cache=handling)
+
+    assert fake.published == [(key.key, None, None)]
+    assert await handling.async_get_cache(key=key) is None
+    assert await peer.async_get_cache(key=key) is None
+
+
 # ---------------------------------------------------------------------------
 # Access group resource fetchers (_get_models_from_access_groups, _get_agent_ids_from_access_groups)
 # ---------------------------------------------------------------------------
