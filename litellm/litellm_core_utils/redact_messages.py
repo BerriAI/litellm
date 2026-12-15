@@ -11,6 +11,7 @@ import asyncio
 import copy
 import inspect
 import json
+import pickle
 from collections.abc import Awaitable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar
@@ -105,7 +106,8 @@ def redacted_model_call_details_for_custom_logger(
     """
     Returns a copy of model_call_details with the request messages, instructions and streaming responses
     redacted when the custom logger has opted out of message logging. The shared model_call_details is left
-    untouched so other callbacks and the spend log still receive the unredacted values.
+    untouched so other callbacks and the spend log still receive the unredacted values, and the metadata dicts are
+    the logger's own so a hook writing into them reaches no other callback.
     """
     if not _opted_out_of_message_logging(custom_logger):
         return model_call_details
@@ -126,11 +128,12 @@ def _redacted_entries_for_opted_out_logger(model_call_details: Mapping[str, obje
         "messages": [{"role": "user", "content": REDACTED_BY_LITELLM}],
         "prompt": "",
         "input": "",
+        **_metadata_copies(model_call_details),
         **_request_field_redactions(model_call_details),
         **({"recovered_provider_errors": recovered_errors} if recovered_errors is not None else {}),
         **({"optional_params": _with_redacted_request_fields(optional_params)} if optional_params is not None else {}),
         **(
-            {"litellm_params": _without_vertex_ai_metadata(redacted_litellm_params(litellm_params))}
+            {"litellm_params": _with_own_metadata(_without_vertex_ai_metadata(redacted_litellm_params(litellm_params)))}
             if litellm_params is not None
             else {}
         ),
@@ -149,6 +152,28 @@ def _redacted_entries_for_opted_out_logger(model_call_details: Mapping[str, obje
             if model_call_details.get(streaming_key) is not None
         },
     }
+
+
+_METADATA_KEYS: Final = ("metadata", "litellm_metadata")
+
+
+def _metadata_copies(details: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        key: {name: _own_copy(value) for name, value in metadata.items()}
+        for key in _METADATA_KEYS
+        if (metadata := _as_mapping(details.get(key))) is not None
+    }
+
+
+def _own_copy(value: object) -> object:
+    try:
+        return copy.deepcopy(value)
+    except (TypeError, copy.Error, pickle.PickleError, AttributeError, RuntimeError):
+        return value
+
+
+def _with_own_metadata(params: Mapping[str, object]) -> Mapping[str, object]:
+    return {**params, **_metadata_copies(params)}
 
 
 def fully_redacted_response_obj_for_custom_logger(response_obj: object, custom_logger: CustomLogger) -> object:
