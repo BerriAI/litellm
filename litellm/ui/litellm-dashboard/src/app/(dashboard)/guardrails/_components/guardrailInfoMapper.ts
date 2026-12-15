@@ -44,6 +44,7 @@ export const guardrailInfoToFormValues = (guardrailData: any): GuardrailFormValu
 
 interface BuildGuardrailUpdateParams {
   values: GuardrailFormValues;
+  editedFields: ReadonlySet<string>;
   guardrailData: any;
   selectedPiiEntities: string[];
   selectedPiiActions: Record<string, string>;
@@ -56,6 +57,7 @@ interface BuildGuardrailUpdateParams {
 
 export const buildGuardrailUpdatePayload = ({
   values,
+  editedFields,
   guardrailData,
   selectedPiiEntities,
   selectedPiiActions,
@@ -196,6 +198,7 @@ export const buildGuardrailUpdatePayload = ({
       if (paramName === "patterns" || paramName === "blocked_words" || paramName === "categories") {
         return;
       }
+      if (!editedFields.has(paramName)) return;
       const directValue = values[paramName];
       const paramValue =
         directValue === undefined || directValue === null || directValue === ""
