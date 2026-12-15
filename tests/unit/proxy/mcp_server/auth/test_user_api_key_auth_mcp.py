@@ -361,7 +361,7 @@ class TestMCPRequestHandler:
                 assert sorted(result) == sorted(expected_result)
 
                 # Verify helper methods were called
-                mock_key_servers.assert_called_once_with(mock_user_auth)
+                mock_key_servers.assert_called_once_with(mock_user_auth, require_readable=False)
                 mock_team_servers.assert_called_once_with(mock_user_auth)
 
     @pytest.mark.parametrize(
@@ -425,7 +425,7 @@ class TestMCPRequestHandler:
                 assert sorted(result) == sorted(expected_servers)
 
                 # Verify the mock functions were called correctly
-                mock_key_servers.assert_called_once_with(user_api_key_auth)
+                mock_key_servers.assert_called_once_with(user_api_key_auth, require_readable=False)
                 mock_team_servers.assert_called_once_with(user_api_key_auth)
 
     @pytest.mark.parametrize(
@@ -636,7 +636,7 @@ class TestMCPRequestHandler:
 
         assert result == ["server-a"]
         mock_manager.resolve_toolset_tool_permissions.assert_awaited_once_with(
-            toolset_ids=["toolset-1"], requires_fresh_policy=False
+            toolset_ids=["toolset-1"], requires_fresh_policy=False, require_all_toolsets=False
         )
 
     async def test_get_allowed_mcp_servers_for_key_skips_toolset_resolution_when_none_granted(self):
@@ -1508,7 +1508,7 @@ class TestMCPRequestHandler:
         ):
             mock_mgr.expand_permission_list.return_value = ["srv-a", "srv-b"]
             result = await MCPRequestHandler._get_key_access_group_mcp_server_extras(auth)
-        assert sorted(result) == ["srv-a", "srv-b"]
+        assert result is not None and sorted(result) == ["srv-a", "srv-b"]
         mock_mgr.expand_permission_list.assert_called_once_with(["alias-a", "srv-b"])
 
     async def test_access_group_extras_swallows_errors(self):
@@ -5285,7 +5285,7 @@ class TestAgentMCPPermissions:
                     mock_agent.return_value = ["server_1"]
                     result = await MCPRequestHandler.get_allowed_mcp_servers(user_api_key_auth=user_api_key_auth)
                     assert sorted(result) == ["server_1"]
-                    mock_agent.assert_called_once_with(user_api_key_auth)
+                    mock_agent.assert_called_once_with(user_api_key_auth, grant_links=None)
 
     async def test_get_allowed_mcp_servers_agent_no_restriction(self):
         """Agent with no object_permission returns []; no intersection applied (inherit key/team)."""
@@ -5302,7 +5302,7 @@ class TestAgentMCPPermissions:
                     mock_agent.return_value = []  # no agent-level restriction
                     result = await MCPRequestHandler.get_allowed_mcp_servers(user_api_key_auth=user_api_key_auth)
                     assert sorted(result) == ["server_1", "server_2"]
-                    mock_agent.assert_called_once_with(user_api_key_auth)
+                    mock_agent.assert_called_once_with(user_api_key_auth, grant_links=None)
 
     async def test_agent_access_group_server_ceiling_expands_group_servers(self):
         from litellm.proxy.agent_endpoints.auth.agent_access_groups import AgentAccessGroupCeiling
@@ -10793,7 +10793,6 @@ class TestGetUserObjectPermission:
         return prisma_client
 
     async def test_resolves_through_the_shared_permission_cache(self, rust_auth_stores: RustAuthStores):
-        from litellm.caching.dual_cache import DualCache
 
         user_row = MagicMock()
         user_row.object_permission_id = "perm-1"
@@ -10865,7 +10864,6 @@ class TestGetUserObjectPermission:
             assert await MCPRequestHandler._get_user_object_permission(auth) is None
 
     async def test_unreadable_user_row_places_no_ceiling(self, rust_auth_stores: RustAuthStores):
-        from litellm.caching.dual_cache import DualCache
 
         prisma_client = MagicMock()
         rust_auth_stores.user.error = Exception("db down")
@@ -11224,7 +11222,6 @@ class TestScopedSessionAdmission:
 async def test_fresh_mcp_user_permission_link_ignores_cached_and_replica_grants(
     monkeypatch, rust_auth_stores: RustAuthStores, failure
 ):
-    from litellm.caching.dual_cache import DualCache
     from litellm.proxy import proxy_server
     from litellm.proxy._types import LiteLLM_UserTable
 
@@ -13420,3 +13417,270 @@ async def test_passthrough_team_header_does_not_override_authenticated_team_or_a
 )
 def test_passthrough_team_header_allowlist_and_length_bounds(raw_value: str, expected: str | None) -> None:
     assert MCPRequestHandler.parse_trusted_passthrough_team_id({"x-litellm-team-id": raw_value}) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("direct", "tools", "expected"),
+    [
+        pytest.param(["alpha"], [], ["alpha"], id="empty-keeps-direct-server"),
+        pytest.param(["other"], [], [], id="team-still-limits-direct-server"),
+        pytest.param(["alpha"], [{"server_id": "beta", "tool_name": "read"}], ["alpha", "beta"], id="union"),
+    ],
+)
+async def test_grant_check_preserves_the_keys_own_servers_beside_a_readable_toolset(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    direct: list[str],
+    tools: list[dict[str, str]],
+    expected: list[str],
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.types.mcp_server.mcp_toolset import MCPToolset
+
+    monkeypatch.setattr(proxy_server, "mcp_state_cache", DualCache())
+    toolset: Final = MCPToolset.model_validate({"toolset_id": "ts", "toolset_name": "selection", "tools": tools})
+    db: Final = SimpleNamespace(litellm_mcptoolsettable=SimpleNamespace(find_many=AsyncMock(return_value=[toolset])))
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=db, writer_db=db))
+    team: Final = LiteLLM_ObjectPermissionTable(object_permission_id="team-policy", mcp_servers=["alpha", "beta"])
+    rust_auth_stores.team.rows["tools-team"] = LiteLLM_TeamTable(team_id="tools-team", object_permission=team)
+    key: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="key-policy", mcp_servers=direct, mcp_toolsets=["ts"]
+    )
+    caller: Final = UserAPIKeyAuth(team_id="tools-team", object_permission=key)
+    runtime: Final = await MCPRequestHandler.get_mcp_server_access(caller)
+    grant: Final = await MCPRequestHandler.get_mcp_server_access(
+        caller.model_copy(update={"requires_fresh_policy": True}),
+        require_readable_team_policy=True,
+        require_readable_ceilings=True,
+    )
+
+    assert sorted(runtime.server_ids) == sorted(grant.server_ids) == expected
+    assert runtime.scope == grant.scope == "scoped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["empty-only", "missing", "partial", "unreadable", "no-database"])
+async def test_grant_check_rejects_an_empty_only_or_unreadable_key_toolset(
+    monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.types.mcp_server.mcp_toolset import MCPToolset
+
+    monkeypatch.setattr(proxy_server, "mcp_state_cache", DualCache())
+    toolset: Final = MCPToolset(toolset_id="ts", toolset_name="selection", tools=[])
+    find_many: Final = AsyncMock(
+        return_value=[] if scenario == "missing" else [toolset],
+        side_effect=RuntimeError("toolset read failed") if scenario == "unreadable" else None,
+    )
+    writer: Final = SimpleNamespace(litellm_mcptoolsettable=SimpleNamespace(find_many=find_many))
+    prisma: Final = SimpleNamespace(writer_db=writer)
+    monkeypatch.setattr(proxy_server, "prisma_client", None if scenario == "no-database" else prisma)
+    key: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="key-policy",
+        mcp_servers=[] if scenario == "empty-only" else ["alpha"],
+        mcp_toolsets=["ts", "absent"] if scenario == "partial" else ["ts"],
+    )
+    caller: Final = UserAPIKeyAuth(object_permission=key).model_copy(update={"requires_fresh_policy": True})
+
+    with pytest.raises(RuntimeError if scenario == "unreadable" else UnloadableEntitlementError):
+        await MCPRequestHandler.get_mcp_server_access(
+            caller, require_readable_team_policy=True, require_readable_ceilings=True
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("group_ids", "runtime", "strict"),
+    [
+        pytest.param(["present"], ["alpha", "beta"], ["alpha", "beta"], id="present"),
+        pytest.param(["absent"], ["alpha"], None, id="missing"),
+        pytest.param(["present", "absent"], ["alpha", "beta"], None, id="partial"),
+        pytest.param(["failed"], ["alpha"], None, id="unreadable"),
+    ],
+)
+async def test_grant_check_requires_every_key_group_even_with_direct_access(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    group_ids: list[str],
+    runtime: list[str],
+    strict: list[str] | None,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    rust_auth_stores.access_group.writer["present"] = LiteLLM_AccessGroupTable(
+        access_group_id="present", access_group_name="present", access_mcp_server_ids=["beta"]
+    )
+    rust_auth_stores.access_group.writer["failed"] = RuntimeError("group unavailable")
+    permission: Final = LiteLLM_ObjectPermissionTable(object_permission_id="policy", mcp_servers=["alpha"])
+    caller: Final = UserAPIKeyAuth(object_permission=permission, access_group_ids=group_ids).model_copy(
+        update={"requires_fresh_policy": True}
+    )
+
+    ordinary: Final = await MCPRequestHandler.get_mcp_server_access(caller)
+    grant: Final = await MCPRequestHandler.get_mcp_server_access(
+        caller, require_readable_team_policy=True, require_readable_ceilings=True
+    )
+
+    assert (ordinary.scope, sorted(ordinary.server_ids)) == ("scoped", runtime)
+    assert (grant.scope, sorted(grant.server_ids)) == (("scoped", strict) if strict is not None else ("unresolved", []))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offline", [False, True])
+async def test_strict_key_group_requires_writer_without_a_fresh_policy_hint(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, offline: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", None if offline else MagicMock())
+    rust_auth_stores.access_group.reader["group"] = LiteLLM_AccessGroupTable(
+        access_group_id="group", access_group_name="group", access_mcp_server_ids=["stale"]
+    )
+    rust_auth_stores.access_group.writer["group"] = LiteLLM_AccessGroupTable(
+        access_group_id="group", access_group_name="group", access_mcp_server_ids=["current"]
+    )
+    caller: Final = UserAPIKeyAuth(access_group_ids=["group"])
+
+    grant: Final = await MCPRequestHandler.get_mcp_server_access(
+        caller, require_readable_team_policy=True, require_readable_ceilings=True
+    )
+
+    assert (grant.scope, grant.server_ids) == (("unresolved", ()) if offline else ("scoped", ("current",)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team_id", [None, "tools-team"])
+async def test_grant_check_only_keeps_the_independent_group_beside_an_empty_toolset(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    team_id: str | None,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.types.mcp_server.mcp_toolset import MCPToolset
+
+    toolset: Final = MCPToolset(toolset_id="empty", toolset_name="selection", tools=[])
+    db: Final = SimpleNamespace(litellm_mcptoolsettable=SimpleNamespace(find_many=AsyncMock(return_value=[toolset])))
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=db, writer_db=db))
+    rust_auth_stores.access_group.writer["group"] = LiteLLM_AccessGroupTable(
+        access_group_id="group", access_group_name="group", access_mcp_server_ids=["beta"]
+    )
+    team: Final = LiteLLM_ObjectPermissionTable(object_permission_id="team-policy", mcp_servers=["alpha"])
+    rust_auth_stores.team.rows["tools-team"] = LiteLLM_TeamTable(team_id="tools-team", object_permission=team)
+    key: Final = LiteLLM_ObjectPermissionTable(object_permission_id="key-policy", mcp_toolsets=["empty"])
+    caller: Final = UserAPIKeyAuth(team_id=team_id, object_permission=key, access_group_ids=["group"]).model_copy(
+        update={"requires_fresh_policy": True}
+    )
+
+    ordinary: Final = await MCPRequestHandler.get_mcp_server_access(caller)
+    grant: Final = await MCPRequestHandler.get_mcp_server_access(
+        caller, require_readable_team_policy=True, require_readable_ceilings=True
+    )
+
+    assert sorted(ordinary.server_ids) == (["alpha", "beta"] if team_id else ["beta"])
+    assert (grant.scope, grant.server_ids) == ("scoped", ("beta",))
+
+
+@pytest.mark.asyncio
+async def test_grant_check_opt_out_precedes_group_reads(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    permission: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="key-policy", mcp_servers=[SpecialMCPServerNames.no_mcp_servers.value]
+    )
+    caller: Final = UserAPIKeyAuth(object_permission=permission, access_group_ids=["missing"]).model_copy(
+        update={"requires_fresh_policy": True}
+    )
+    grant: Final = await MCPRequestHandler.get_mcp_server_access(
+        caller, require_readable_team_policy=True, require_readable_ceilings=True
+    )
+    assert (grant.scope, grant.server_ids) == ("scoped", ())
+    assert rust_auth_stores.access_group.lookups == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["none", "permission", "group"])
+async def test_grant_check_intersects_stable_agent_links_and_rejects_changes(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, change: str
+) -> None:
+    from litellm.proxy import proxy_server
+
+    original: Final = SimpleNamespace(object_permission_id="agent-policy", access_group_ids=["group"])
+    reread: Final = SimpleNamespace(
+        object_permission_id=None if change == "permission" else "agent-policy",
+        access_group_ids=[] if change == "group" else ["group"],
+    )
+    table: Final = SimpleNamespace(find_unique=AsyncMock(side_effect=[original, reread]))
+    writer: Final = SimpleNamespace(litellm_agentstable=table)
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=writer))
+    rust_auth_stores.object_permission.writer["agent-policy"] = LiteLLM_ObjectPermissionTable(
+        object_permission_id="agent-policy", mcp_servers=["alpha", "beta"]
+    )
+    rust_auth_stores.access_group.writer["group"] = LiteLLM_AccessGroupTable(
+        access_group_id="group", access_group_name="group", access_mcp_server_ids=["beta", "gamma"]
+    )
+    key: Final = LiteLLM_ObjectPermissionTable(object_permission_id="key", mcp_servers=["alpha", "beta", "gamma"])
+    caller: Final = UserAPIKeyAuth(object_permission=key, agent_id="agent").model_copy(
+        update={"requires_fresh_policy": True}
+    )
+
+    access: Final = await MCPRequestHandler.get_mcp_server_access(
+        caller, require_readable_team_policy=True, require_readable_ceilings=True
+    )
+
+    assert (access.scope, access.server_ids) == (("scoped", ("beta",)) if change == "none" else ("unresolved", ()))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("require_readable_ceilings", "expected"),
+    [
+        pytest.param(False, ["alpha", "beta"], id="runtime-keeps-the-cached-org"),
+        pytest.param(True, ["alpha"], id="grant-check-reads-the-writer"),
+    ],
+)
+async def test_only_a_grant_check_reads_the_org_ceiling_from_the_writer(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    require_readable_ceilings: bool,
+    expected: Sequence[str],
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_OrganizationTable
+
+    cached_org: Final = LiteLLM_OrganizationTable(
+        organization_id="org-1",
+        organization_alias="org-1",
+        budget_id="b-1",
+        models=[],
+        created_by="u",
+        updated_by="u",
+        object_permission_id=None,
+    )
+    current_org: Final = cached_org.model_copy(update={"object_permission_id": "op-org"})
+    table: Final = SimpleNamespace(find_unique=AsyncMock(return_value=current_org))
+    db: Final = SimpleNamespace(litellm_organizationtable=table)
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=db, writer_db=db))
+    await proxy_server.user_api_key_cache.async_set_cache(
+        key=AuthObject.org("org-1"), value=cached_org, model_type=LiteLLM_OrganizationTable
+    )
+    monkeypatch.setitem(rust_auth_stores.organization.rows, "org-1", cached_org)
+    monkeypatch.setitem(
+        rust_auth_stores.object_permission.writer,
+        "op-org",
+        LiteLLM_ObjectPermissionTable(object_permission_id="op-org", mcp_servers=["alpha"]),
+    )
+    key: Final = LiteLLM_ObjectPermissionTable(object_permission_id="key", mcp_servers=["alpha", "beta"])
+    fresh_caller: Final = UserAPIKeyAuth(org_id="org-1", object_permission=key).model_copy(
+        update={"requires_fresh_policy": True}
+    )
+
+    access: Final = await MCPRequestHandler.get_mcp_server_access(
+        fresh_caller, require_readable_ceilings=require_readable_ceilings
+    )
+
+    assert (access.scope, sorted(access.server_ids)) == ("scoped", expected)

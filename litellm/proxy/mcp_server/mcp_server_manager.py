@@ -113,6 +113,7 @@ from litellm.proxy.mcp_server.artifact_tools import (
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: F401  # legacy module exports
     MCPRequestHandler,
     MCPServerAccess,
+    UnloadableEntitlementError,
     _is_mcp_admitted_user_subject,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     is_mcp_admitted_user_subject,
 )
@@ -4213,6 +4214,7 @@ class MCPServerManager:
         toolset_ids: list[str],
         *,
         requires_fresh_policy: bool = False,
+        require_all_toolsets: bool = False,
     ) -> dict[str, list[str]]:
         """
         Resolve a list of toolset IDs into a mcp_tool_permissions dict.
@@ -4226,6 +4228,9 @@ class MCPServerManager:
         revocation is honoured on the very next request; a read fault then
         propagates instead of resolving to no grants.
 
+        ``require_all_toolsets`` also reads the writer and rejects missing rows.
+        A present toolset with no tools contributes no grants.
+
         A row names a tool on the server identified by ``server_id``, so the
         stored name is the tool's own name and is used as written.  It is never
         reduced by the server's wire prefix: that prefix is added on the way out
@@ -4237,10 +4242,14 @@ class MCPServerManager:
         from litellm.proxy.proxy_server import mcp_state_cache, prisma_client, user_api_key_cache
         from litellm.repositories.strict_cache_refill import strict_cache_refill
 
-        if not toolset_ids or prisma_client is None:
+        if not toolset_ids:
+            return {}
+        if prisma_client is None:
+            if require_all_toolsets:
+                raise UnloadableEntitlementError("Cannot read declared MCP toolsets without a database")
             return {}
 
-        strict_refill: Final = requires_fresh_policy or strict_cache_refill()
+        strict_refill: Final = require_all_toolsets or requires_fresh_policy or strict_cache_refill()
         cache_key: Final = "toolset_perms:" + ",".join(sorted(toolset_ids))
         cached: Final = (
             None
@@ -4252,6 +4261,8 @@ class MCPServerManager:
 
         try:
             toolsets: Final = await list_mcp_toolsets(prisma_client, toolset_ids=toolset_ids, use_writer=strict_refill)
+            if require_all_toolsets and set(toolset_ids) != {row.toolset_id for row in toolsets}:
+                raise UnloadableEntitlementError("Missing declared MCP toolset")
             tool_permissions: Final[dict[str, list[str]]] = {}
             for toolset in toolsets:
                 for tool in toolset.tools:
