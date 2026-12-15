@@ -403,7 +403,7 @@ async def _database_stores_salt_key(database: SupportsRawQueries) -> bool:
     return any(
         row[_CONFIG_COLUMN.primary_key] == "environment_variables"
         and isinstance(stored := _STORED_VALUE.validate_python(row[_CONFIG_COLUMN.column]), dict)
-        and any(name.upper() == SALT_KEY_ENV_VAR for name in stored)
+        and any(name.upper() == SALT_KEY_ENV_VAR and value is not None for name, value in stored.items())
         for row in await _rows_of(database, _CONFIG_COLUMN)
     )
 

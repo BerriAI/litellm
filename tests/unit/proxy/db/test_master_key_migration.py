@@ -968,6 +968,23 @@ async def test_boot_refuses_the_salt_key_migration_when_the_database_stores_a_sa
 
 
 @pytest.mark.asyncio
+async def test_a_null_stored_salt_key_is_never_applied_so_the_salt_key_migration_runs() -> None:
+    tables: Final = _seeded_tables()
+    tables["LiteLLM_Config"][0]["param_value"] = {SALT_KEY_ENV_VAR: None}
+
+    outcome: Final = await migrate_from_salt_key_if_requested(
+        environ={MIGRATE_FROM_SALT_KEY_ENV_VAR: PREVIOUS_KEY, SALT_KEY_ENV_VAR: NEW_SALT_KEY},
+        master_key=NEW_KEY,
+        connected_database=lambda: _FakeDatabase(tables),
+        log=lambda _: None,
+        raise_unless_tolerated=_raise,
+    )
+
+    assert isinstance(outcome, Migrated), outcome
+    assert outcome.remaining == 0
+
+
+@pytest.mark.asyncio
 async def test_master_key_migration_still_runs_when_the_database_stores_a_salt_key() -> None:
     tables: Final = _seeded_tables()
     tables["LiteLLM_Config"][0]["param_value"] = {SALT_KEY_ENV_VAR: _encrypted("a-stored-salt-key")}
