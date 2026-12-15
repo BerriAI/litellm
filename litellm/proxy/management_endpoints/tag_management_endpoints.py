@@ -133,7 +133,9 @@ class _NewTagTx(Protocol):
 
 @runtime_checkable
 class _NewTagTxFactory(Protocol):
-    def __call__(self, *, timeout: timedelta = ...) -> AbstractAsyncContextManager[_NewTagTx]: ...
+    def __call__(
+        self, *, max_wait: timedelta = ..., timeout: timedelta = ...
+    ) -> AbstractAsyncContextManager[_NewTagTx]: ...
 
 
 class _NewTagTxClient(LiteLLMBaseModel):
@@ -356,7 +358,9 @@ async def new_tag(
         # Get model names for model_info
         model_info: Final = await _get_model_names(prisma_client, tag.models or [])
 
-        async with _NewTagTxClient.model_validate(prisma_client).tx(timeout=_NEW_TAG_TX_TIMEOUT) as transaction:
+        async with _NewTagTxClient.model_validate(prisma_client).tx(
+            max_wait=_NEW_TAG_TX_TIMEOUT, timeout=_NEW_TAG_TX_TIMEOUT
+        ) as transaction:
             new_tag_record: Final = await transaction.litellm_tagtable.create(
                 data={
                     "tag_name": tag.name,
