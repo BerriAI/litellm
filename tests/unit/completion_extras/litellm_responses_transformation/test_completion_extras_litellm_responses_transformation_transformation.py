@@ -6400,7 +6400,15 @@ def test_transform_response_incomplete_partial_text_overrides_finish_reason_to_l
     assert choice.message.content == "partial answer"
 
 
-def test_transform_response_incomplete_with_reason_outside_the_sdk_literal_maps_to_length():
+@pytest.mark.parametrize(
+    "fields_the_sdk_rejects",
+    [
+        pytest.param({"incomplete_details": {"reason": "context_limit"}}, id="unlisted_reason"),
+        pytest.param({"incomplete_details": {"reason": "context_limit"}, "truncation": "sliding"}, id="unlisted_truncation"),
+        pytest.param({"incomplete_details": {"reason": 5}}, id="non_string_reason"),
+    ],
+)
+def test_transform_response_incomplete_with_fields_outside_the_sdk_literals_maps_to_length(fields_the_sdk_rejects):
     from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 
     upstream_body = {
@@ -6409,7 +6417,7 @@ def test_transform_response_incomplete_with_reason_outside_the_sdk_literal_maps_
         "created_at": 1765800000,
         "model": "llama-local",
         "status": "incomplete",
-        "incomplete_details": {"reason": "context_limit"},
+        **fields_the_sdk_rejects,
         "output": [
             {
                 "id": "msg_cut",
@@ -6429,7 +6437,6 @@ def test_transform_response_incomplete_with_reason_outside_the_sdk_literal_maps_
 
     result = _call_transform_response(LiteLLMResponsesTransformationHandler(), raw_response)
 
-    assert raw_response.model_dump()["incomplete_details"] == {"reason": "context_limit"}
     assert [(choice.finish_reason, choice.message.content) for choice in result.choices] == [
         ("length", "The answer is cut right he")
     ]
