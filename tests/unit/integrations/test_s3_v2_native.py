@@ -950,7 +950,7 @@ async def test_redact_mode_still_keeps_a_no_log_request_out_of_s3(
     bucket: FakeBucket, monkeypatch: pytest.MonkeyPatch, client_fields: dict[str, object], logged: bool
 ) -> None:
     monkeypatch.setattr(litellm, "no_log_mode", "redact")
-    logger = await _logger(monkeypatch, bucket, {})
+    logger: Final = await _logger(monkeypatch, bucket, {})
     kwargs: Final = {
         "litellm_params": {
             "no-log": False,
