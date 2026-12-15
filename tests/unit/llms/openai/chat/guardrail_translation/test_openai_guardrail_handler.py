@@ -3168,6 +3168,68 @@ class _EmailBlockingGuardrail(CustomGuardrail):
         return inputs
 
 
+class TestStreamedNoteRewrites:
+    _CITATION: Final = {"type": "url_citation", "url": "https://example.test/inbox", "title": "Inbox"}
+
+    def _noted_stream(self, note: str, answer: str) -> list[ModelResponseStream]:
+        return [
+            ModelResponseStream(
+                choices=[StreamingChoices(index=0, delta=Delta(provider_specific_fields={"commentary": note}))]
+            ),
+            ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content=answer))]),
+            ModelResponseStream(
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        delta=Delta(provider_specific_fields={"commentary_annotations": [self._CITATION]}),
+                        finish_reason="stop",
+                    )
+                ]
+            ),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_an_ended_stream_clears_a_note_the_guardrail_empties(self):
+        chunks: Final = self._noted_stream("Mailing alice@example.com", "Sent.")
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_EmailClearingGuardrail(guardrail_name="clear"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert "alice@example.com" not in "".join(chunk.model_dump_json() for chunk in chunks)
+        assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "Sent."
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("note", "answer", "expected_note", "expected_citations"),
+        [
+            ("Mailing alice@example.com", "Sent.", "Mailing <EMAIL>", None),
+            ("Checking the inbox", "Mailed alice@example.com", "Checking the inbox", [_CITATION]),
+        ],
+        ids=["masked-note", "unchanged-note"],
+    )
+    async def test_an_ended_stream_keeps_note_citations_only_while_the_note_is_unchanged(
+        self, note: str, answer: str, expected_note: str, expected_citations: list[dict[str, str]] | None
+    ):
+        chunks: Final = self._noted_stream(note, answer)
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_EmailMaskingGuardrail(guardrail_name="mask"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert message_commentary(chunks[0].choices[0].delta) == expected_note
+        assert (chunks[-1].choices[0].delta.provider_specific_fields or {}).get(
+            "commentary_annotations"
+        ) == expected_citations
+        assert "alice@example.com" not in "".join(chunk.model_dump_json() for chunk in chunks)
+
+
 class TestRefusalText:
     @staticmethod
     def _response(content: str | None) -> ModelResponse:

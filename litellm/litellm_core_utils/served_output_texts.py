@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from itertools import chain
-from typing import Final, Literal, TypeAlias
+from typing import Final, Literal, NamedTuple, TypeAlias, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
@@ -19,9 +19,18 @@ SERVED_OUTPUT_KEYS: Final = (SERVED_OUTPUT_TEXTS_KEY, SERVED_OUTPUT_COMMENTARY_K
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _JSON_LIST: Final = TypeAdapter(list[object])
-_TEXTS: Final = TypeAdapter(tuple[str | None, ...])
 
-ServedTexts = tuple[str | None, ...]
+
+class ServedChoiceText(NamedTuple):
+    content: str | None
+    refusal: str | None = None
+
+
+ServedTexts: TypeAlias = tuple[ServedChoiceText, ...]
+ServedNotes: TypeAlias = tuple[str | None, ...]
+_TEXTS: Final = TypeAdapter(ServedTexts)
+_NOTES: Final = TypeAdapter(ServedNotes)
+_Served = TypeVar("_Served")
 
 
 class _TextBlock(LiteLLMBaseModel):
@@ -74,11 +83,26 @@ def _joined_block_texts(blocks: Sequence[_TextBlock], *, text_type: str) -> str 
     return "".join(texts) if texts else None
 
 
-def _chat_texts(response: ModelResponse) -> ServedTexts | None:
-    texts: Final = tuple(
-        choice.message.content if isinstance(choice.message.content, str) else None for choice in response.choices
+def _text_or_none(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _carries_text(served: ServedChoiceText) -> bool:
+    return served.content is not None or served.refusal is not None
+
+
+def _payload_texts(payload: object) -> ServedChoiceText:
+    return ServedChoiceText(
+        _text_or_none(getattr(payload, "content", None)), _text_or_none(getattr(payload, "refusal", None))
     )
-    return texts if any(text is not None for text in texts) else None
+
+
+def _served_or_none(texts: ServedTexts) -> ServedTexts | None:
+    return texts if any(_carries_text(text) for text in texts) else None
+
+
+def _chat_texts(response: ModelResponse) -> ServedTexts | None:
+    return _served_or_none(tuple(_payload_texts(choice.message) for choice in response.choices))
 
 
 def _anthropic_message_text(response: dict[str, object]) -> str | None:
@@ -120,7 +144,7 @@ def _served_note(message: object) -> str | None:
     return note if isinstance(note, str) else None
 
 
-def _chat_commentary(response: ModelResponse) -> ServedTexts | None:
+def _chat_commentary(response: ModelResponse) -> ServedNotes | None:
     notes: Final = tuple(_served_note(choice.message) for choice in response.choices)
     return notes if any(note is not None for note in notes) else None
 
@@ -136,10 +160,10 @@ def served_output_texts(response: object) -> ServedTexts | None:
         return chat_texts
     anthropic_text: Final = _anthropic_message_text(mapping)
     text: Final = anthropic_text if anthropic_text is not None else _responses_api_text(mapping)
-    return (text,) if text is not None else None
+    return (ServedChoiceText(text),) if text is not None else None
 
 
-def served_output_commentary(response: object) -> ServedTexts | None:
+def served_output_commentary(response: object) -> ServedNotes | None:
     if isinstance(response, ModelResponse):
         return _chat_commentary(response)
     mapping: Final = _as_json_object(response)
@@ -166,42 +190,54 @@ def served_stream_output_texts(chunks: Sequence[object]) -> ServedTexts | None:
     return _chat_texts(assembled) if assembled is not None else None
 
 
-def _chat_chunk_texts(chunk: ModelResponseStream) -> tuple[tuple[int, str | None], ...]:
-    return tuple(
-        (choice.index or 0, content if isinstance(content := choice.delta.content, str) else None)
-        for choice in chunk.choices
-    )
+def _chat_chunk_texts(chunk: ModelResponseStream) -> tuple[tuple[int, ServedChoiceText], ...]:
+    return tuple((choice.index or 0, _payload_texts(choice.delta)) for choice in chunk.choices)
 
 
-def served_stream_output_commentary(chunks: Sequence[object]) -> ServedTexts | None:
+def served_stream_output_commentary(chunks: Sequence[object]) -> ServedNotes | None:
     notes: Final = (_chat_chunk_commentary(chunk) for chunk in chunks if isinstance(chunk, ModelResponseStream))
-    return _indexed_texts_by_choice(tuple(chain.from_iterable(notes)), separator="\n\n")
+    return _indexed_notes_by_choice(tuple(chain.from_iterable(notes)))
 
 
 def _chat_chunk_commentary(chunk: ModelResponseStream) -> tuple[tuple[int, str | None], ...]:
     return tuple((choice.index or 0, _served_note(choice.delta)) for choice in chunk.choices)
 
 
-def _text_completion_chunk_texts(chunk: object) -> tuple[tuple[int, str | None], ...]:
+def _text_completion_chunk_texts(chunk: object) -> tuple[tuple[int, ServedChoiceText], ...]:
     parsed: Final = _TextCompletionChunk.model_validate(_as_json_object(chunk))
-    return tuple((choice.index or 0, choice.text) for choice in parsed.choices)
+    return tuple((choice.index or 0, ServedChoiceText(choice.text)) for choice in parsed.choices)
 
 
-def _joined_choice_text(indexed_texts: Sequence[tuple[int, str | None]], index: int, separator: str) -> str | None:
-    texts: Final = tuple(text for text_index, text in indexed_texts if text_index == index and text is not None)
-    return separator.join(text for text in texts if text) if texts else None
+def _joined_text(parts: Sequence[str | None]) -> str | None:
+    texts: Final = tuple(part for part in parts if part is not None)
+    return "".join(texts) if texts else None
 
 
-def _indexed_texts_by_choice(
-    indexed_texts: Sequence[tuple[int, str | None]], separator: str = ""
-) -> ServedTexts | None:
+def _joined_choice_text(indexed_texts: Sequence[tuple[int, ServedChoiceText]], index: int) -> ServedChoiceText:
+    pieces: Final = tuple(text for text_index, text in indexed_texts if text_index == index)
+    return ServedChoiceText(
+        _joined_text(tuple(piece.content for piece in pieces)), _joined_text(tuple(piece.refusal for piece in pieces))
+    )
+
+
+def _indexed_texts_by_choice(indexed_texts: Sequence[tuple[int, ServedChoiceText]]) -> ServedTexts | None:
     choice_count: Final = max((index + 1 for index, _ in indexed_texts), default=0)
-    texts: Final = tuple(_joined_choice_text(indexed_texts, index, separator) for index in range(choice_count))
-    return texts if any(text is not None for text in texts) else None
+    return _served_or_none(tuple(_joined_choice_text(indexed_texts, index) for index in range(choice_count)))
+
+
+def _joined_choice_note(indexed_notes: Sequence[tuple[int, str | None]], index: int) -> str | None:
+    notes: Final = tuple(note for note_index, note in indexed_notes if note_index == index and note is not None)
+    return "\n\n".join(note for note in notes if note) if notes else None
+
+
+def _indexed_notes_by_choice(indexed_notes: Sequence[tuple[int, str | None]]) -> ServedNotes | None:
+    choice_count: Final = max((index + 1 for index, _ in indexed_notes), default=0)
+    notes: Final = tuple(_joined_choice_note(indexed_notes, index) for index in range(choice_count))
+    return notes if any(note is not None for note in notes) else None
 
 
 def record_served_output_texts(
-    model_call_details: dict[str, object], texts: ServedTexts | None, commentary: ServedTexts | None = None
+    model_call_details: dict[str, object], texts: ServedTexts | None, commentary: ServedNotes | None = None
 ) -> None:
     if texts is not None:
         model_call_details[SERVED_OUTPUT_TEXTS_KEY] = texts  # rebind-ok: model_call_details is the shared kwargs bag
@@ -213,7 +249,10 @@ LoggedResponse: TypeAlias = dict[str, object] | str | list[object] | None
 
 
 def _overlay_choices(
-    response_obj: LoggedResponse, served: object, overlay_choice: Callable[[object, str | None], object]
+    response_obj: LoggedResponse,
+    served: object,
+    adapter: TypeAdapter[tuple[_Served, ...]],
+    overlay_choice: Callable[[object, _Served], object],
 ) -> LoggedResponse:
     if not isinstance(response_obj, dict):
         return response_obj
@@ -221,7 +260,7 @@ def _overlay_choices(
     if logged is None:
         return response_obj
     try:
-        texts: Final = _TEXTS.validate_python(served)
+        texts: Final = adapter.validate_python(served)
         choices: Final = _JSON_LIST.validate_python(logged.get("choices"))
     except ValidationError:
         return response_obj
@@ -235,11 +274,11 @@ def _overlay_choices(
 
 
 def overlay_served_output_texts(response_obj: LoggedResponse, served_texts: object) -> LoggedResponse:
-    return _overlay_choices(response_obj, served_texts, _choice_with_text)
+    return _overlay_choices(response_obj, served_texts, _TEXTS, _choice_with_text)
 
 
 def overlay_served_output_commentary(response_obj: LoggedResponse, served_commentary: object) -> LoggedResponse:
-    return _overlay_choices(response_obj, served_commentary, _choice_with_commentary)
+    return _overlay_choices(response_obj, served_commentary, _NOTES, _choice_with_commentary)
 
 
 def _without_token_data(holder: Mapping[str, object]) -> Mapping[str, object]:
@@ -257,19 +296,36 @@ def keeps_original_output(original: object, served: object) -> bool:
     return original == served or (isinstance(original, str) and isinstance(served, str) and served.startswith(original))
 
 
-def _choice_with_text(choice: object, text: str | None) -> object:
+def _changed_message_texts(message: Mapping[str, object], served: ServedChoiceText) -> Mapping[str, str]:
+    served_refusal: Final = served.refusal if message.get("refusal") is not None else None
+    return {
+        field: text
+        for field, text in (("content", served.content), ("refusal", served_refusal))
+        if text is not None and (message.get(field) or "") != text
+    }
+
+
+def _choice_with_message_texts(
+    choice: object, choice_obj: Mapping[str, object], message: Mapping[str, object], served: ServedChoiceText
+) -> object:
+    changed: Final = _changed_message_texts(message, served)
+    if not changed:
+        return choice
+    served_message: Final = {**message, **changed}
+    if all(keeps_original_output(message.get(field), text) for field, text in changed.items()):
+        return {**choice_obj, "message": served_message}
+    return _without_token_data({**choice_obj, "message": _without_token_data(served_message)})
+
+
+def _choice_with_text(choice: object, served: ServedChoiceText) -> object:
     choice_obj: Final = _as_json_object(choice)
-    if choice_obj is None or text is None:
+    if choice_obj is None:
         return choice
     message: Final = _as_json_object(choice_obj.get("message"))
     if message is not None:
-        if message.get("content") == text:
-            return choice
-        served_message: Final = {**message, "content": text}
-        if keeps_original_output(message.get("content"), text):
-            return {**choice_obj, "message": served_message}
-        return _without_token_data({**choice_obj, "message": _without_token_data(served_message)})
-    if isinstance(choice_obj.get("text"), str):
+        return _choice_with_message_texts(choice, choice_obj, message, served)
+    text: Final = served.content
+    if text is not None and isinstance(choice_obj.get("text"), str):
         if choice_obj.get("text") == text:
             return choice
         served_choice: Final = {**choice_obj, "text": text}

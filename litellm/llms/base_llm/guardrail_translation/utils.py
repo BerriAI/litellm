@@ -293,6 +293,12 @@ def write_message_commentary(message: object, text: str) -> None:
         fields.pop("commentary_annotations", None)
 
 
+def drop_commentary_annotations(message: object) -> None:
+    fields: Final = stream_item_field(message, "provider_specific_fields")
+    if isinstance(fields, dict):
+        fields.pop("commentary_annotations", None)
+
+
 def message_with_commentary(message: Mapping[str, object], text: str) -> Mapping[str, object]:
     if message_commentary(message) == text:
         return message

@@ -52,6 +52,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     blocked_chat_stream_usage,
     choice_payload,
     choice_refusal,
+    drop_commentary_annotations,
     effective_scan_only_tool_results_for_guardrail,
     effective_scan_tool_calls_as_text_for_guardrail,
     effective_skip_system_message_for_guardrail,
@@ -1457,6 +1458,12 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         # choice by its index field: on n>1 streams a chunk usually carries one
         # choice at list position 0 whose index names the logical choice.
         rewritten_choice_indices: Final = frozenset(choice_idx for choice_idx, _ in guardrail_map)
+        original_texts: Final = self._combine_streaming_texts(responses)
+        renoted_choice_indices: Final = frozenset(
+            choice_idx
+            for (choice_idx, position), text in guardrail_map.items()
+            if position == _COMMENTARY_CONTENT_POSITION and text != original_texts.get((choice_idx, position))
+        )
         for response in responses:
             for choice in response.choices:
                 if choice.index in rewritten_choice_indices and getattr(choice, "logprobs", None) is not None:
@@ -1475,6 +1482,8 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                         payload, "" if commentary_key in already_set else guardrail_map[commentary_key]
                     )
                     already_set[commentary_key] = True
+                if choice.index in renoted_choice_indices:
+                    drop_commentary_annotations(payload)
 
                 refusal_key: tuple[int, int | None] = (choice.index, _REFUSAL_CONTENT_POSITION)
                 if refusal_key in guardrail_map and choice_refusal(choice) is not None:
@@ -1752,13 +1761,14 @@ def _choice_rewritable_texts(choice: Choices | StreamingChoices) -> Iterator[tup
     content: Final = stream_item_field(choice_payload(choice), "content")
     if isinstance(content, str):
         yield (choice.index, None), content
-    if (commentary := message_commentary(choice_payload(choice))) is not None:
+    fields: Final = as_str_mapping(stream_item_field(choice_payload(choice), "provider_specific_fields")) or {}
+    commentary: Final = fields.get("commentary")
+    if isinstance(commentary, str):
         yield (choice.index, _COMMENTARY_CONTENT_POSITION), commentary
     refusal: Final = stream_item_field(choice_payload(choice), _REFUSAL_FIELD)
     if isinstance(refusal, str):
         yield (choice.index, _REFUSAL_CONTENT_POSITION), refusal
-    fields: Final = as_str_mapping(stream_item_field(choice_payload(choice), "provider_specific_fields"))
-    preamble: Final = fields.get(JSON_MODE_PREAMBLE_TEXT_KEY) if fields is not None else None
+    preamble: Final = fields.get(JSON_MODE_PREAMBLE_TEXT_KEY)
     if isinstance(preamble, str):
         yield (choice.index, _JSON_MODE_PREAMBLE_TEXT_POSITION), preamble
 
