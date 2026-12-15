@@ -59,7 +59,9 @@ def test_create_file_passthrough_is_rejected_outside_a_vertex_batch(custom_llm_p
     ],
     ids=["create_file", "file_retrieve", "file_delete", "file_list", "file_content"],
 )
-def test_file_endpoints_reject_a_provider_outside_llm_providers_with_a_bad_request(call_file_endpoint):
+def test_file_endpoints_reject_a_provider_outside_llm_providers_with_a_bad_request(
+    call_file_endpoint: Callable[[str], object],
+) -> None:
     with pytest.raises(litellm.BadRequestError) as exc_info:
         call_file_endpoint("unsupported_provider")
 
