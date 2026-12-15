@@ -9,6 +9,7 @@ from litellm import Router
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.types.utils import ModelResponseStream
 from tests.test_litellm_rust.support.recording_server import ResponseSpec, recording_service
 from tests.unit.test_router.core.streaming_helpers import request_logging
 
@@ -29,6 +30,11 @@ class _AttemptLog(CustomLogger):
         )
 
     async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.log_failure_event(kwargs, response_obj, start_time, end_time)
+
+    def log_failure_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
         payload: Final = as_str_mapping(kwargs.get("standard_logging_object")) or {}
@@ -100,4 +106,48 @@ async def test_a_messages_stream_cut_at_its_first_output_deadline_after_message_
     events: Final = tuple(json.loads(line.removeprefix("data: ")) for line in lines if line.startswith("data: "))
     assert "".join(event["delta"]["text"] for event in events if event["type"] == "content_block_delta") == "fallback"
     assert attempt_log.successes == (("ttft-fallback", 50, 7),)
+    assert attempt_log.failures == (("ttft-primary", "Timeout"),)
+
+
+def _held_by_pings(text: str, input_tokens: int, pings: int) -> tuple[tuple[str, Mapping[str, object]], ...]:
+    answer: Final = _messages_answer(text, input_tokens)
+    return (answer[0], *((("ping", {"type": "ping"}),) * pings), *answer[1:])
+
+
+def _chunk_text(chunk: object) -> str:
+    assert isinstance(chunk, ModelResponseStream), chunk
+    return "".join(choice.delta.content or "" for choice in chunk.choices)
+
+
+def test_a_sync_chat_stream_held_by_pings_past_its_first_output_deadline_is_served_by_the_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempt_log: Final = _AttemptLog()
+    monkeypatch.setattr(litellm, "failure_callback", [attempt_log])
+    with recording_service() as server:
+        server.expected_requests = 2
+        server.enqueue(
+            ResponseSpec(body=None, events=_held_by_pings("primary", 500, 11), chunked=True, chunk_delay=0.25)
+        )
+        server.enqueue(ResponseSpec(body=None, events=_messages_answer("fallback", 50), chunked=True))
+        router: Final = Router(
+            model_list=[
+                _deployment("primary", server.base_url, {"stream_ttft_timeout": 1}),
+                _deployment("fallback", server.base_url, {}),
+            ],
+            fallbacks=[{"primary": ["fallback"]}],
+            num_retries=0,
+        )
+        stream: Final = router.completion(
+            model="primary",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=10,
+            stream=True,
+            litellm_logging_obj=request_logging("primary"),
+        )
+        text: Final = "".join(_chunk_text(chunk) for chunk in stream)
+        models: Final = tuple((as_str_mapping(request.body) or {}).get("model") for request in server.requests)
+        assert (text, models) == ("fallback", ("ttft-primary", "ttft-fallback")), (
+            f"the primary's first output comes 3s after its 1s stream_ttft_timeout, got {text!r} from {models}"
+        )
     assert attempt_log.failures == (("ttft-primary", "Timeout"),)
