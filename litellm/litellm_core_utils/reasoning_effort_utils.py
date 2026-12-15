@@ -253,6 +253,13 @@ def _with_reasoning_deadline(request: Mapping[str, object], window: timedelta, n
     return {**request, "input": [*items[:first_output], *timing, *items[first_output:]]}
 
 
+def input_with_reasoning_deadline(items: object, sent: Mapping[str, object], now: datetime | None = None) -> object:
+    window: Final = _persistent_deadline_window(_sent_reasoning(sent))
+    if window is None:
+        return items
+    return _with_reasoning_deadline({"input": items}, window, now or datetime.now(timezone.utc))["input"]
+
+
 def _without_persistent_reasoning_items(request: Mapping[str, object]) -> Mapping[str, object]:
     items: Final = as_object_list(request.get("input")) or ()
     kept: Final = [item for item in items if persistent_reasoning_item(item) is None]

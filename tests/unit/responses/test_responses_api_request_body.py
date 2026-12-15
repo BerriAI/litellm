@@ -327,6 +327,39 @@ _WEB_SEARCH_TOOL: Final = {"type": "web_search"}
 _DOCS_MCP_TOOL: Final = {"type": "mcp", "server_label": "docs", "server_url": "https://mcp.example.com/sse"}
 
 
+def _persistent_reasoning_router(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, deployment_params: Mapping[str, object]
+) -> tuple[litellm.Router, respx.Route]:
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-api-key")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-6.3-persistent",
+        {
+            "litellm_provider": "openai",
+            "mode": "responses",
+            "supports_reasoning": True,
+            "supports_persistent_reasoning": True,
+        },
+    )
+    monkeypatch.setattr(
+        litellm, "open_ai_chat_completion_models", {*litellm.open_ai_chat_completion_models, "gpt-6.3-persistent"}
+    )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_clock", "gpt-6.3-persistent"))
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "astra",
+                "litellm_params": {"model": "openai/gpt-6.3-persistent", **deployment_params},
+            }
+        ]
+    )
+    return router, upstream
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("deployment_params", "request_params", "expected_tools", "expected_tool_choice"),
@@ -371,33 +404,7 @@ async def test_aresponses_adds_the_clock_only_for_persistent_reasoning_litellm_t
     expected_tools: list[dict[str, object]],
     expected_tool_choice: object,
 ) -> None:
-    monkeypatch.setenv("OPENAI_API_KEY", "fake-api-key")
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setitem(
-        litellm.model_cost,
-        "gpt-6.3-persistent",
-        {
-            "litellm_provider": "openai",
-            "mode": "responses",
-            "supports_reasoning": True,
-            "supports_persistent_reasoning": True,
-        },
-    )
-    monkeypatch.setattr(
-        litellm, "open_ai_chat_completion_models", {*litellm.open_ai_chat_completion_models, "gpt-6.3-persistent"}
-    )
-    litellm.in_memory_llm_clients_cache.flush_cache()
-    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
-        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_clock", "gpt-6.3-persistent"))
-    )
-    router: Final = litellm.Router(
-        model_list=[
-            {
-                "model_name": "astra",
-                "litellm_params": {"model": "openai/gpt-6.3-persistent", **deployment_params},
-            }
-        ]
-    )
+    router, upstream = _persistent_reasoning_router(monkeypatch, respx_mock, deployment_params)
 
     await router.aresponses(model="astra", input="hi", **request_params)
 
@@ -405,6 +412,44 @@ async def test_aresponses_adds_the_clock_only_for_persistent_reasoning_litellm_t
     assert request_body["reasoning"] == _PERSISTENT_REASONING
     assert request_body["tools"] == expected_tools
     assert request_body.get("tool_choice") == expected_tool_choice
+
+
+_TOOL_TURN_HISTORY: Final = (
+    {"role": "user", "content": "Run date -u +%F"},
+    {"type": "function_call", "call_id": "call_date", "name": "shell", "arguments": "{}"},
+    {"type": "function_call_output", "call_id": "call_date", "output": "2026-12-15"},
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_params", "request_params", "expected_minted"),
+    [
+        ({"reasoning_effort": _PERSISTENT_REASONING}, {"reasoning": {"effort": "low", "summary": "auto"}}, True),
+        ({}, {"reasoning": _PERSISTENT_REASONING}, False),
+    ],
+    ids=["deployment-over-client-effort", "client-reasoning-as-sent"],
+)
+async def test_aresponses_adds_a_deadline_to_history_sent_back_without_one_only_for_deployment_persistence(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment_params: dict[str, object],
+    request_params: dict[str, object],
+    expected_minted: bool,
+) -> None:
+    router, upstream = _persistent_reasoning_router(monkeypatch, respx_mock, deployment_params)
+
+    await router.aresponses(model="astra", input=list(copy.deepcopy(_TOOL_TURN_HISTORY)), **request_params)
+
+    sent_input: Final = json.loads(upstream.calls[0].request.read())["input"]
+    sent_types: Final = [item.get("type", "message") for item in sent_input]
+    assert sent_types == (
+        ["message", "reasoning_deadline", "current_time_reminder", "function_call", "function_call_output"]
+        if expected_minted
+        else ["message", "function_call", "function_call_output"]
+    )
+    minted: Final = [item for item in sent_input if item.get("type") in ("reasoning_deadline", "current_time_reminder")]
+    assert all(item["id"].startswith(("rd_litellm_", "ctr_litellm_")) for item in minted)
 
 
 @pytest.mark.asyncio

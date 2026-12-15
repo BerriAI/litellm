@@ -76,6 +76,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     resolve_deployment_reasoning_effort,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import (
+    input_with_reasoning_deadline,
     is_hosted_clock_tool,
     persistent_reasoning_over_effort,
     requests_persistent_reasoning,
@@ -2106,6 +2107,9 @@ def responses(
         response_api_optional_params: Final = cast(  # cast-ok: the caller's params, reasoning narrowed
             ResponsesAPIOptionalRequestParams, checked_optional_params
         )
+        deployment_persistent_params: Final[Mapping[str, object]] = (
+            checked_optional_params if reasoning_sent_as == "reasoning_effort" else {}
+        )
 
         _file_search_dispatch: Final = _responses_try_dispatch_emulated_file_search(
             tools=tools,
@@ -2205,14 +2209,20 @@ def responses(
             litellm_logging_obj.custom_cost_per_token = _per_call_cost_per_token(litellm_params)
             litellm_logging_obj.custom_cost_per_second = litellm_params.cost_per_second
         # Decode any litellm-encoded encrypted-content item IDs back to their original IDs
-        input = with_compaction_items_as_summaries(
-            with_compaction_items_as_params(
-                responses_input_without_foreign_thought_signatures(
-                    ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(input),
-                    model,
-                    custom_llm_provider,
-                )
-            )
+        input = cast(  # cast-ok: LiteLLM's deadline items are plain Responses input items
+            str | ResponseInputParam,
+            input_with_reasoning_deadline(
+                with_compaction_items_as_summaries(
+                    with_compaction_items_as_params(
+                        responses_input_without_foreign_thought_signatures(
+                            ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(input),
+                            model,
+                            custom_llm_provider,
+                        )
+                    )
+                ),
+                deployment_persistent_params,
+            ),
         )
 
         # Call the handler with _is_async flag instead of directly calling the async handler
