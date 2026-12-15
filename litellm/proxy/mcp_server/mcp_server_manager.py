@@ -5237,13 +5237,21 @@ class MCPServerManager:
             else self._tool_subject_token(server, caller.oauth2_headers, caller.raw_headers, auth)
         )
         identity: Final = None if auth is None else _admission_identity(auth, caller.raw_headers)
+        client_ui_extension: Final = get_client_ui_extension()
         if not (
-            identity or caller.mcp_auth_header or forwarded or stdio_env or caller_bearer or server.auth_profile_id
+            identity
+            or caller.mcp_auth_header
+            or forwarded
+            or stdio_env
+            or caller_bearer
+            or server.auth_profile_id
+            or client_ui_extension is not None
         ):
             return None
         profile: Final = () if server.auth_profile_id is None else (server.auth_profile_id,)
+        ui_client: Final = () if client_ui_extension is None else (client_ui_extension,)
         material: Final = json.dumps(
-            (identity, caller.mcp_auth_header, forwarded, stdio_env, caller_bearer, *profile),
+            (identity, caller.mcp_auth_header, forwarded, stdio_env, caller_bearer, *profile, *ui_client),
             sort_keys=True,
             separators=(",", ":"),
         )

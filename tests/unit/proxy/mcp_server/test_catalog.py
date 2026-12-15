@@ -47,7 +47,7 @@ from litellm.proxy.mcp_server.faults.list_outcomes import (
     ServerListOk,
 )
 from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var, mcp_gateway_server_name
-from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller, MCPServerManager
 from litellm.proxy.mcp_server.operations import prepare_context
 from litellm.proxy.mcp_server.scope_challenge import SCOPE_RESPONSE_KEY, OAuthScopeResponse
 from litellm.types.mcp import MCPAuth, MCPTransport
@@ -1330,19 +1330,30 @@ async def test_tools_listing_forwards_the_client_ui_extension_upstream_and_cache
     gate: Final = OAuthScopeResponse(AsyncMock(), _GATEWAY, "/docs/mcp", reauthorize_as="docs")
     ui_client: Final = ClientCapabilities(extensions={**_UI_EXTENSION, "com.example/other": {}})
 
+    caller: Final = ListedToolsCaller(user_api_key_auth=context.user_api_key_auth)
+
     async def listed_by(client_capabilities: ClientCapabilities) -> list[str]:
         token: Final = active_mcp_request_ctx_var.set(_request_context(gate, "tools/list", client_capabilities))
         try:
             listing, _ = await catalog.get_filtered_server_tools(
-                server, context=context, allowed_mcp_servers=[server], prefetched_oauth_creds={}
+                server, context=context, allowed_mcp_servers=[server], prefetched_oauth_creds={}, record_listing=True
             )
         finally:
             active_mcp_request_ctx_var.reset(token)
         return [tool.name.removeprefix("docs-") for tool in listing.tools]
 
+    def remembers_dashboard_for(client_capabilities: ClientCapabilities) -> bool:
+        token: Final = active_mcp_request_ctx_var.set(_request_context(gate, "tools/call", client_capabilities))
+        try:
+            return manager.get_listed_tool(server, "dashboard", caller) is not None
+        finally:
+            active_mcp_request_ctx_var.reset(token)
+
     listed: Final = [await listed_by(client) for client in (ClientCapabilities(), ui_client, ClientCapabilities())]
 
     assert listed == [["report"], ["report", "dashboard"], ["report"]]
+    assert remembers_dashboard_for(ui_client)
+    assert not remembers_dashboard_for(ClientCapabilities())
     assert _UI_EXTENSION in advertised_extensions
     assert all(extensions in (None, _UI_EXTENSION) for extensions in advertised_extensions)
 
