@@ -2211,6 +2211,7 @@ async def _gather_before_relaying_url_elicitation(tasks: Sequence[asyncio.Task[_
 class _InstructionProbe:
     task: asyncio.Task[tuple[str, str | None] | None]
     waiters: int = 0
+    initialized: bool = False
 
 
 class MCPServerManager:
@@ -2375,6 +2376,7 @@ class MCPServerManager:
         # not return instructions, and to apply a short cooldown after failures.
         self._upstream_initialize_instructions_probed_at: dict[str, float] = {}
         self._pending_instruction_probes: dict[str, _InstructionProbe] = {}  # mutable-ok: worker-local probes
+        self._draining_instruction_probes: dict[str, _InstructionProbe] = {}  # mutable-ok: pending cleanup
         self._instruction_probe_ids = count()
         self._instruction_watermarks: dict[str, int] = {}  # mutable-ok: per server definition
         self._last_instruction_reply: dict[str, str | None] = {}  # mutable-ok: per server definition
@@ -2809,6 +2811,7 @@ class MCPServerManager:
             return None
 
         server_id: Final = server.server_id
+        self._drain_abandoned_probe(server_id)
         if server_id in self._pending_instruction_probes:
             return await self._wait_for_instruction_probe(server_id)
         last_probed_at: Final = self._upstream_initialize_instructions_probed_at.get(server_id)
@@ -2816,7 +2819,8 @@ class MCPServerManager:
             return None
 
         probe_id: Final = self.begin_instruction_read(server_id)
-        task: Final = asyncio.create_task(self._fetch_instruction_reply(server, probe_id))
+        previous: Final = self._draining_instruction_probes.get(server_id)
+        task: Final = asyncio.create_task(self._fetch_instruction_reply(server, probe_id, previous))
         self._pending_instruction_probes[server_id] = _InstructionProbe(task)
         return await self._wait_for_instruction_probe(server_id)
 
@@ -2829,8 +2833,11 @@ class MCPServerManager:
         finally:
             probe.waiters -= 1
 
-    async def _fetch_instruction_reply(self, server: MCPServer, probe_id: int) -> tuple[str, str | None] | None:
+    async def _fetch_instruction_reply(
+        self, server: MCPServer, probe_id: int, previous: _InstructionProbe | None
+    ) -> tuple[str, str | None] | None:
         server_id: Final = server.server_id
+        used_previous = False  # rebind-ok: the finally block also runs on cancellation before any reply
         try:
             resolved_static_headers: Final = await self._resolve_static_headers_with_env_vars(
                 server=server,
@@ -2845,10 +2852,15 @@ class MCPServerManager:
                 stdio_env=None,
             )
 
-            async def _noop(_session: object) -> str:
+            probe: Final = self._pending_instruction_probes.get(server_id)
+            owner: Final = asyncio.current_task()
+
+            async def _initialized(_session: object) -> str:
+                if probe is not None and probe.task is owner:
+                    probe.initialized = True
                 return "ok"
 
-            await asyncio.wait_for(client.run_with_session(_noop), timeout=MCP_HEALTH_CHECK_TIMEOUT)
+            await asyncio.wait_for(client.run_with_session(_initialized), timeout=MCP_HEALTH_CHECK_TIMEOUT)
             self._remember_upstream_initialize_instructions(server, client, probe_id=probe_id)
         except Exception as e:
             verbose_logger.debug(
@@ -2856,14 +2868,31 @@ class MCPServerManager:
                 server.name,
                 e,
             )
+            # A one-slot peer may refuse the new handshake while the old one is still closing.
+            if previous is not None:
+                reply: Final = await asyncio.shield(previous.task)
+                if self._instruction_watermarks.get(server_id, probe_id + 1) <= probe_id:
+                    used_previous = bool(reply and reply[1])  # rebind-ok: only a nonempty fallback skips cooldown
+                    return reply
         finally:
+            closing: Final = self._draining_instruction_probes.get(server_id)
+            drained: Final = closing is not None and closing.task is asyncio.current_task()
+            if drained:
+                self._draining_instruction_probes.pop(server_id)
             # Transport cleanup can time out via cancellation. Only a current probe owns the cooldown.
             active: Final = self._pending_instruction_probes.get(server_id)
             if active is not None and active.task is asyncio.current_task():
                 self._pending_instruction_probes.pop(server_id)
-                if active.waiters:
+                if active.waiters and not used_previous:
                     self._upstream_initialize_instructions_probed_at[server_id] = time.monotonic()
-        return self.completed_instruction_probe(server_id, probe_id)
+        result: Final = self.completed_instruction_probe(server_id, probe_id)
+        if (
+            drained
+            and self._instruction_watermarks.get(server_id) == probe_id
+            and self._last_instruction_reply.get(server_id)
+        ):
+            self._instruction_fallbacks.add(server_id)
+        return result
 
     _ensure_upstream_initialize_instructions_cached = ensure_upstream_initialize_instructions_cached
 
@@ -5324,10 +5353,21 @@ class MCPServerManager:
 
     def clear_initialize_instructions(self) -> None:
         self._pending_instruction_probes.clear()
+        self._draining_instruction_probes.clear()
         self._upstream_initialize_instructions_probed_at.clear()
         self.refresh_instruction_text()
 
+    def _drain_abandoned_probe(self, server_id: str) -> None:
+        # Keep one abandoned handshake alive for its session DELETE while a reconnect probes the peer.
+        probe: Final = self._pending_instruction_probes.get(server_id)
+        if probe is None or probe.waiters or probe.initialized:
+            return
+        if server_id not in self._draining_instruction_probes:
+            self._draining_instruction_probes[server_id] = self._pending_instruction_probes.pop(server_id)
+
     def refresh_instruction_text(self) -> None:
+        for key in tuple(self._pending_instruction_probes):
+            self._drain_abandoned_probe(key)
         for key in self._upstream_initialize_instructions_by_server_id.keys() - self._instruction_fallbacks:
             self._upstream_initialize_instructions_probed_at.pop(key, None)
         self._instruction_fallbacks.clear()
@@ -5335,6 +5375,7 @@ class MCPServerManager:
 
     def invalidate_discovery_lists(self, server_id: str) -> None:
         self._pending_instruction_probes.pop(server_id, None)
+        self._draining_instruction_probes.pop(server_id, None)
         self._instruction_fallbacks.discard(server_id)
         self._upstream_initialize_instructions_by_server_id.pop(server_id, None)
         self._upstream_initialize_instructions_probed_at.pop(server_id, None)
