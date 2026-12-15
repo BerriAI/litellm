@@ -20,6 +20,7 @@ from collections.abc import Callable, Sequence
 from typing import Final
 
 import pytest
+from detect_secrets.core.plugins.util import get_mapping_from_secret_type_to_class
 from litellm_enterprise.enterprise_callbacks import secret_detection
 from litellm_enterprise.enterprise_callbacks.secret_detection import (
     _default_detect_secrets_config,
@@ -754,6 +755,122 @@ def test_credential_keyword_detector_honours_keyword_exclude():
     content = "fixture_password=aB3dE6gH9jK2mN5p\npassword=Kp7Nq2Wz9Bt4Xr6Vm1Ls"
 
     assert guardrail.redact_text(content) == "fixture_password=aB3dE6gH9jK2mN5p\npassword=[REDACTED]"
+
+
+OPAQUE_ID = "AAMkADkzNjA0Yjg1LWQ5ZjctNGE3Ny1hZmJmLTcxZjM4ZTM5NzM1ZgBGAAAAAADx9Qh6sZkBQ7rYb3k8JpWdBwC2"
+
+
+@pytest.mark.parametrize(
+    "detect_secrets_config,opaque_id_kept",
+    [
+        (None, False),
+        ({"plugins_removed": [{"name": "Base64HighEntropyString"}]}, True),
+        ({"plugin_removed": [{"name": "Base64HighEntropyString"}]}, False),
+        ({"plugins_used": [{"name": "AWSKeyDetector"}]}, True),
+        (
+            {
+                "plugins_used": [{"name": "AWSKeyDetector"}, {"name": "Base64HighEntropyString", "limit": 4.5}],
+                "plugins_removed": [{"name": "Base64HighEntropyString"}],
+            },
+            True,
+        ),
+    ],
+    ids=["defaults", "plugins-removed", "unrecognized-key-keeps-defaults", "plugins-used-replaces", "both"],
+)
+def test_plugins_removed_drops_detectors_from_the_plugin_list(detect_secrets_config, opaque_id_kept):
+    guardrail = _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config=detect_secrets_config,
+    )
+
+    redacted = guardrail.redact_text(f'AWS_ACCESS_KEY_ID={AWS_KEY}\n{{"ref": "{OPAQUE_ID}"}}')
+
+    assert AWS_KEY not in redacted
+    assert (OPAQUE_ID in redacted) is opaque_id_kept
+
+
+def test_plugins_removed_warns_on_a_name_that_matches_no_detector(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(
+        secret_detection.verbose_proxy_logger, "warning", lambda message, *args: warnings.append(message % args)
+    )
+
+    guardrail = _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_removed": [{"name": "Base64HighEntropyStrings"}]},
+    )
+
+    assert warnings == [
+        "hide-secrets detect_secrets_config.plugins_removed names no detector in plugins_used: "
+        "['Base64HighEntropyStrings']"
+    ]
+    assert OPAQUE_ID not in guardrail.redact_text(f'{{"ref": "{OPAQUE_ID}"}}')
+
+
+@pytest.mark.parametrize(
+    "first_config",
+    [
+        {"plugins_removed": [{"name": "CredentialKeywordDetector"}]},
+        {"plugins_used": [{"name": "AWSKeyDetector"}]},
+    ],
+    ids=["plugins-removed", "plugins-used"],
+)
+def test_default_guardrail_scans_after_a_guardrail_without_a_file_plugin(first_config):
+    get_mapping_from_secret_type_to_class.cache_clear()
+    first = _ENTERPRISE_SecretDetection(
+        guardrail_name="trimmed",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config=first_config,
+    )
+
+    assert first.redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}") == "AWS_ACCESS_KEY_ID=[REDACTED]"
+    assert _guardrail().redact_text("password=aB3dE6gH9jK2mN5p") == "password=[REDACTED]"
+    assert first.redact_text("password=aB3dE6gH9jK2mN5p") == "password=aB3dE6gH9jK2mN5p"
+
+
+@pytest.mark.parametrize(
+    "removed",
+    [plugin["name"] for plugin in _default_detect_secrets_config["plugins_used"] if "path" in plugin],
+)
+def test_removing_any_bundled_file_plugin_keeps_every_guardrail_scanning(removed):
+    get_mapping_from_secret_type_to_class.cache_clear()
+    trimmed: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="trimmed",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_removed": [{"name": removed}]},
+    )
+
+    assert trimmed.redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}") == "AWS_ACCESS_KEY_ID=[REDACTED]"
+    assert _guardrail().redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}") == "AWS_ACCESS_KEY_ID=[REDACTED]"
+
+
+def test_guardrails_removing_different_file_plugins_share_one_plugin_lookup():
+    get_mapping_from_secret_type_to_class.cache_clear()
+    without_credential_keyword: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="no-credential-keyword",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_removed": [{"name": "CredentialKeywordDetector"}]},
+    )
+    without_adafruit: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="no-adafruit",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_removed": [{"name": "AdafruitKeyDetector"}]},
+    )
+    lookup: Final = get_mapping_from_secret_type_to_class()
+
+    for password in ("aB3dE6gH9jK2mN5p", "Zq8wX2vB7nM4kL1r", "Tq3yU8iO5pA2sD7f"):
+        assert without_credential_keyword.redact_text(f"password={password}") == f"password={password}"
+        assert without_adafruit.redact_text(f"password={password}") == "password=[REDACTED]"
+
+    assert get_mapping_from_secret_type_to_class() is lookup
 
 
 @pytest.mark.parametrize("minimum_length", ["12", 0, -1, 1.5], ids=["string", "zero", "negative", "float"])

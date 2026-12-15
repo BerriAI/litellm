@@ -25,6 +25,7 @@ from functools import partial
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, Optional
 
 from pydantic import JsonValue, TypeAdapter
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
@@ -115,7 +116,7 @@ _default_detect_secrets_config = {
         },
         {
             "name": "BittrexDetector",
-            "path": _custom_plugins_path + "/beamer_api_token.py",
+            "path": _custom_plugins_path + "/bittrex.py",
         },
         {
             "name": "BitbucketDetector",
@@ -123,7 +124,7 @@ _default_detect_secrets_config = {
         },
         {
             "name": "BeamerApiTokenDetector",
-            "path": _custom_plugins_path + "/bittrex.py",
+            "path": _custom_plugins_path + "/beamer_api_token.py",
         },
         {
             "name": "ClojarsApiTokenDetector",
@@ -459,6 +460,47 @@ _default_detect_secrets_config = {
 }
 
 
+class _RemovedPlugin(TypedDict):
+    name: ReadOnly[str]
+
+
+_PLUGINS: Final = TypeAdapter(list[dict[str, JsonValue]])
+
+_REMOVED_PLUGINS: Final = TypeAdapter(list[_RemovedPlugin])
+
+
+def _resolve_detect_secrets_config(
+    config: Mapping[str, object] | None,
+) -> Mapping[str, object]:
+    """Return ``config`` over the bundled default ``plugins_used``, without the
+    detectors ``plugins_removed`` names."""
+    if not config:
+        return _default_detect_secrets_config
+    resolved: Final = {
+        "plugins_used": _default_detect_secrets_config["plugins_used"],
+        **config,
+    }
+    if "plugins_removed" not in config:
+        return resolved
+    plugins: Final = _PLUGINS.validate_python(resolved["plugins_used"])
+    removed: Final = frozenset(
+        plugin["name"]
+        for plugin in _REMOVED_PLUGINS.validate_python(config["plugins_removed"])
+    )
+    unknown: Final = removed.difference(plugin.get("name") for plugin in plugins)
+    if unknown:
+        verbose_proxy_logger.warning(
+            "hide-secrets detect_secrets_config.plugins_removed names no detector in plugins_used: %s",
+            sorted(unknown),
+        )
+    return {
+        **resolved,
+        "plugins_used": [
+            plugin for plugin in plugins if plugin.get("name") not in removed
+        ],
+    }
+
+
 _CONFIG_SECTION: Final = "litellm-prompt"
 
 _JSON_STRING: Final = TypeAdapter(str)
@@ -499,6 +541,25 @@ def _temp_file(text: str) -> Generator[str, None, None]:
     finally:
         temp_file.close()
         os.remove(temp_file.name)
+
+
+def _register_plugin_classes() -> None:
+    """Add the configured file plugins missing from detect-secrets' process-wide plugin
+    class lookup, which holds only the file plugins of the first scan's settings."""
+    from detect_secrets.core.plugins.initialize import (
+        from_file,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    )
+    from detect_secrets.core.plugins.util import (
+        get_mapping_from_secret_type_to_class,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    )
+    from detect_secrets.settings import (
+        get_settings,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    )
+
+    registered: Final = {plugin.__name__ for plugin in get_mapping_from_secret_type_to_class().values()}  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    for name, plugin in get_settings().plugins.items():  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
+        if name not in registered and "path" in plugin:
+            from_file(plugin["path"].removeprefix("file://"))  # pyright: ignore[reportUnknownMemberType]  # detect-secrets is not installed for type checking
 
 
 def _scan_lines(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
@@ -619,6 +680,9 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
 
     def __init__(self, detect_secrets_config: Optional[Mapping[str, object]] = None, **kwargs):
         self.user_defined_detect_secrets_config = detect_secrets_config
+        self._detect_secrets_config: Final = _resolve_detect_secrets_config(
+            detect_secrets_config
+        )
         self._clean_scans: OrderedDict[bytes, None] = OrderedDict()
         super().__init__(**kwargs)
 
@@ -629,10 +693,8 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         if digest in self._clean_scans:
             self._clean_scans.move_to_end(digest)
             return []
-        detect_secrets_config = (
-            self.user_defined_detect_secrets_config or _default_detect_secrets_config
-        )
-        with transient_settings(detect_secrets_config):
+        with transient_settings(self._detect_secrets_config):
+            _register_plugin_classes()
             found: Final = _scan_lines(
                 (*message_content.splitlines(), *_quoted_assignments(message_content))
             )
