@@ -39,7 +39,7 @@ def cost_per_generated_song(response: object | None, model_info: "ModelInfo") ->
     Lyria bills a flat price per generated song and reports no output tokens to bill, so the
     song is read off the response. The row carries the price in ``output_cost_per_image``.
     """
-    from litellm.types.utils import Choices, ModelResponse
+    from litellm.types.utils import ModelResponse
 
     output_modalities: Final = model_info.get("supported_output_modalities") or ()
     per_song: Final = model_info.get("output_cost_per_image")
@@ -48,9 +48,7 @@ def cost_per_generated_song(response: object | None, model_info: "ModelInfo") ->
     if not isinstance(response, ModelResponse):
         return 0.0
     return per_song * sum(
-        1
-        for choice in response.choices
-        if isinstance(choice, Choices) and getattr(choice.message, "audio", None) is not None
+        1 for choice in response.choices if getattr(getattr(choice, "message", None), "audio", None) is not None
     )
 
 
