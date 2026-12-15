@@ -20,7 +20,7 @@ These are target invariants. Where the code still lags them, the Notion page lis
 
 ## Model access
 
-- `models::authorize` is the one model rule. A host supplies each list it read as a `Layer` named by the row that holds it, with the `ModelAsk` it resolved the name to, and decides nothing itself. A request has to be reached by every layer, and the first that does not names the denial. No layer, as the master key has, reaches every model
+- `models::authorize` is the one model rule. A host supplies each list it read as a `Layer` named by the row that holds it, with the `RequestedModel` it resolved the name to, and decides nothing itself. A request has to be reached by every layer, and the first that does not names the denial. No layer, as the master key has, reaches every model
 - A host that did not read a layer a caller has must have declined that caller at authentication, so no decision is ever made on a layer that is missing
 - An entry is read through `litellm_router_types::ModelEntry`, which the router reads too, and a list once, in `models/list.rs`, into `ModelList`. No layer, host or router compares an entry with a special spelling itself
   - Empty, `*` or `all-proxy-models` reaches every model

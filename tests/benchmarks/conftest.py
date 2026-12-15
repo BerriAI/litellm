@@ -28,10 +28,10 @@ def pytest_configure(config: pytest.Config) -> None:
         return
 
     import litellm
-    import litellm.rust_bridge._native as native
+    import litellm.rust_bridge._rust as native
 
     prefix = Path(sys.prefix).resolve()
-    for name, module_file in (("litellm", litellm.__file__), ("litellm.rust_bridge._native", native.__file__)):
+    for name, module_file in (("litellm", litellm.__file__), ("litellm.rust_bridge._rust", native.__file__)):
         path = Path(module_file).resolve()
         if not path.is_relative_to(prefix):
             raise pytest.UsageError(f"{name} resolved outside the benchmark environment: {path}")

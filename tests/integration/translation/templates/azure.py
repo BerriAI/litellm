@@ -112,16 +112,11 @@ AZURE_RESPONSES_BRIDGE_REQUEST_CAPTURED: Final[Mapping[str, JsonValue]] = {
         {
             "type": "function_call_output",
             "call_id": "toolu_synthetic_search_01",
-            "output": [
-                {
-                    "type": "input_text",
-                    "text": (
-                        '{"matches": [{"path": "shop/validation.py", "line": 18, "text": "def '
-                        'validate_quantity(quantity):"}, {"path": "tests/test_validation.py", "line": 7, '
-                        '"text": "def test_zero_quantity():"}]}'
-                    ),
-                }
-            ],
+            "output": (
+                '{"matches": [{"path": "shop/validation.py", "line": 18, "text": "def '
+                'validate_quantity(quantity):"}, {"path": "tests/test_validation.py", "line": 7, '
+                '"text": "def test_zero_quantity():"}]}'
+            ),
         },
         {
             "type": "message",

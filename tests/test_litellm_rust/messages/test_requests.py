@@ -11,6 +11,7 @@ from tests.test_litellm_rust.support.routing import assert_served_natively
 pytestmark = pytest.mark.requires_rust_extension
 
 CAPABILITY_MODEL: Final = "claude-test-runtime-capabilities"
+CLAMP_MODEL: Final = "claude-test-max-tokens-clamp"
 
 
 def sent(server: RecordingServer) -> tuple[dict[str, object], dict[str, str]]:
@@ -174,6 +175,29 @@ async def test_optional_positional_body_parameters_reach_the_wire(server: Record
 
 
 @pytest.mark.asyncio
+async def test_modify_params_clamps_a_positional_max_tokens_like_its_keyword_twin(
+    server: RecordingServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server.expected_requests = 2
+    monkeypatch.setattr(litellm, "modify_params", True)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        CLAMP_MODEL,
+        {"litellm_provider": "anthropic", "mode": "chat", "max_input_tokens": 200_000, "max_output_tokens": 1_000},
+    )
+    model: Final = f"anthropic/{CLAMP_MODEL}"
+
+    await litellm.anthropic_messages(
+        max_tokens=500_000, messages=list(MESSAGES), model=model, api_key="test-key", api_base=server.base_url
+    )
+    await litellm.anthropic_messages(500_000, list(MESSAGES), model, api_key="test-key", api_base=server.base_url)
+
+    assert_served_natively(server, count=2)
+    bodies: Final = [request.body for request in server.requests]
+    assert [body["max_tokens"] for body in bodies if isinstance(body, dict)] == [1_000, 1_000]
+
+
+@pytest.mark.asyncio
 async def test_the_secret_behind_an_admin_oidc_env_api_key_reaches_the_provider(
     server: RecordingServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -186,3 +210,47 @@ async def test_the_secret_behind_an_admin_oidc_env_api_key_reaches_the_provider(
 
     _, headers = sent(server)
     assert headers["x-api-key"] == "env-token"
+
+
+EFFORT_ONLY_SYSTEM_TURN: Final = {"role": "system", "content": [], "output_config": {"effort": "low"}}
+
+
+@pytest.mark.parametrize(
+    ("in_cost_map", "model_info", "sent_system"),
+    [
+        pytest.param(True, None, [EFFORT_ONLY_SYSTEM_TURN], id="cost_map_decides_without_a_deployment_flag"),
+        pytest.param(True, {"supports_per_turn_effort": False}, [], id="deployment_turns_it_off"),
+        pytest.param(False, {"supports_per_turn_effort": True}, [EFFORT_ONLY_SYSTEM_TURN], id="deployment_turns_it_on"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_deployment_model_info_decides_whether_message_output_config_is_sent(
+    in_cost_map: bool,
+    model_info: dict[str, object] | None,
+    sent_system: list[dict[str, object]],
+    server: RecordingServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        CAPABILITY_MODEL,
+        {
+            "litellm_provider": "anthropic",
+            "mode": "chat",
+            "supports_mid_conversation_system": True,
+            "supports_per_turn_effort": in_cost_map,
+        },
+    )
+    turns: Final = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
+
+    await call(
+        server,
+        model=f"anthropic/{CAPABILITY_MODEL}",
+        messages=[*turns, dict(EFFORT_ONLY_SYSTEM_TURN), {"role": "user", "content": "continue"}],
+        extra_headers={"anthropic-beta": "per-turn-control-2026-07-01"},
+        drop_params=True,
+        model_info=model_info,
+    )
+
+    body, _ = sent(server)
+    assert body["messages"] == [*turns, *sent_system, {"role": "user", "content": "continue"}]
