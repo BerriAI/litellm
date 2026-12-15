@@ -264,6 +264,7 @@ def test_relay_holds_cached_statements_parsed_before_arming(prepared_trigger: bo
 def test_relay_bind_failure_closes_its_loop_and_allows_repeated_cleanup() -> None:
     port: Final = allocate_port()
     with socket.socket() as occupied:
+        occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         occupied.bind(("127.0.0.1", port))
         occupied.listen()
         relay: Final = LoopbackServer(port, _unused_peer)

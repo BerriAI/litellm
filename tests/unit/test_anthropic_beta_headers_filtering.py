@@ -519,13 +519,16 @@ class TestAnthropicBetaHeadersFiltering:
 
         assert filtered == ["dangerous-tool-use-2026-09-03"]
 
-    @pytest.mark.parametrize("provider", ["anthropic", "vertex_ai"])
+    @pytest.mark.parametrize("provider", ["anthropic", "vertex_ai", "bedrock"])
     def test_inline_tools_forwarded(self, provider: str) -> None:
         """inline-tools-2026-09-15 lets a `tool_addition` system message carry a new tool mid-conversation.
         Anthropic documents it for the Claude API
         (https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages, fetched 2026-10-07),
         and a live Vertex rawPredict call on claude-opus-5-5 honored it on 2026-10-07 while answering 400 on the
-        `tool_addition` block without it."""
+        `tool_addition` block without it. AWS documents it for Bedrock InvokeModel and answers 400 to a
+        `tool_definition` block sent without it
+        (https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-anthropic-claude-messages-tool-use.html,
+        fetched 2026-11-29)."""
         filtered: Final = filter_and_transform_beta_headers(
             beta_headers=["inline-tools-2026-09-15"],
             provider=provider,

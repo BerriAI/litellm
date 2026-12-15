@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.llm_judge import (
     judge_acompletion,
     parse_json_verdict,
 )
+from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
 from litellm.llms.base_llm.base_utils import type_to_response_format_param
@@ -100,8 +101,19 @@ def _proxy_wire_body(kwargs: Mapping[str, object]) -> Mapping[str, object]:
 def _chat_request_from_chat(
     kwargs: Mapping[str, object], model_parameters: Mapping[str, object]
 ) -> Mapping[str, object]:
-    """Chat requests are already chat-shaped: the logged model_parameters forward as-is."""
-    return MappingProxyType({**model_parameters, "messages": _chat_messages(kwargs)})
+    """Chat requests are already chat-shaped: the logged model_parameters forward as-is,
+    minus image settings, which a text arm rejects and the text-only judge never sees."""
+    image_only_params: Final = ModelParamHelper.get_image_only_llm_api_params()
+    return MappingProxyType(
+        {
+            **{
+                k: v
+                for k, v in model_parameters.items()
+                if k not in image_only_params and not ModelParamHelper.is_image_config_form_field(k)
+            },
+            "messages": _chat_messages(kwargs),
+        }
+    )
 
 
 # Anthropic params the adapter copies through untranslated; the translatable set comes

@@ -35,7 +35,7 @@ from litellm.proxy.auth import core
 from litellm.proxy.auth import jwt as proxy_jwt
 from litellm.proxy.auth.host.facts import EndUserRow
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.rust_bridge._native import RustAuthSettings, RustIdentity
+from litellm.rust_bridge._rust import RustAuthSettings, RustIdentity
 from litellm.types.proxy.agent_identity import ManagedAgentContext
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 
