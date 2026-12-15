@@ -136,7 +136,7 @@ class VertexAIPartnerModels(VertexBase):
                 CodestralTextCompletion,
             )
             from litellm.llms.openai_like.chat.handler import OpenAILikeChatHandler
-            from litellm.llms.vertex_ai.vertex_ai_partner_models.mistral.transformation import VertexAIMistralConfig
+            from litellm.llms.vertex_ai.vertex_ai_partner_models.mistral.handler import VertexAIMistralChatHandler
         except Exception as e:
             raise VertexAIError(
                 status_code=400,
@@ -150,7 +150,6 @@ class VertexAIPartnerModels(VertexBase):
                 custom_llm_provider="vertex_ai",
             )
 
-            openai_like_chat_completions: Final = OpenAILikeChatHandler()
             codestral_fim_completions: Final = CodestralTextCompletion()
             anthropic_chat_completions: Final = AnthropicChatCompletion()
 
@@ -275,6 +274,9 @@ class VertexAIPartnerModels(VertexBase):
                     logging_obj=logging_obj,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
                     client=client,
                 )
+            openai_like_chat_completions: Final = (
+                VertexAIMistralChatHandler() if partner == VertexPartnerProvider.mistralai else OpenAILikeChatHandler()
+            )
             return openai_like_chat_completions.completion(
                 model=model,
                 messages=messages,
@@ -295,9 +297,6 @@ class VertexAIPartnerModels(VertexBase):
                 custom_endpoint=True,
                 headers={"Content-Type": "application/json", **vertex_labels_headers}
                 if vertex_labels_headers
-                else None,
-                normalize_response=VertexAIMistralConfig.content_chunks_as_text
-                if partner == VertexPartnerProvider.mistralai
                 else None,
             )
 
