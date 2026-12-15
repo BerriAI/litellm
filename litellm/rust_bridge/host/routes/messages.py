@@ -1675,11 +1675,12 @@ def _affinity_extra_headers(
     api_base: Final = optional_str(request.get("api_base"))
     anthropic_header: Final = get_provider_affinity_header(AnthropicModelInfo.get_api_base(api_base))
     other_header: Final = get_provider_affinity_header(api_base)
-    if anthropic_header is None and other_header is None:
+    configured: Final = request.get("provider_affinity_header") is not None
+    if not configured and anthropic_header is None and other_header is None:
         return None
     provider: Final = explicit_provider or inferred_provider(model, api_base)
     default_header: Final = anthropic_header if provider == "anthropic" else other_header
-    if default_header is None:
+    if not configured and default_header is None:
         return None
     headers: Final = as_str_mapping(request.get("headers"))
     extra_headers: Final = as_str_mapping(request.get("extra_headers"))
@@ -1694,7 +1695,12 @@ def _affinity_extra_headers(
             native_anthropic_messages=True,
         ),
     )
-    added: Final = add_provider_affinity_header(merged, _handler_params(request), default_header)
+    try:
+        added: Final = add_provider_affinity_header(merged, _handler_params(request), default_header)
+    except ValueError as affinity_error:
+        raise litellm.BadRequestError(
+            message=str(affinity_error), model=model, llm_provider=provider or ""
+        ) from affinity_error
     affinity: Final = {name: value for name, value in added.items() if name not in merged}
     if not affinity:
         return None

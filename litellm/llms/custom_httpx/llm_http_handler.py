@@ -3237,15 +3237,21 @@ class BaseLLMHTTPHandler:
         if request_params.get("safeguards") is not None and filters_beta_headers:
             await aload_beta_headers_config()
         default_affinity_header: Final = get_provider_affinity_header(api_base)
+        try:
+            affinity_headers: Final = (
+                add_provider_affinity_header(merged_headers, litellm_params, default_affinity_header)
+                if default_affinity_header is not None or litellm_params.provider_affinity_header is not None
+                else dict(merged_headers)
+            )
+        except ValueError as affinity_error:
+            raise litellm.BadRequestError(
+                message=str(affinity_error), model=model, llm_provider=custom_llm_provider
+            ) from affinity_error
         (
             headers,
             api_base,
         ) = await anthropic_messages_provider_config.avalidate_anthropic_messages_environment(
-            headers=(
-                add_provider_affinity_header(merged_headers, litellm_params, default_affinity_header)
-                if default_affinity_header is not None
-                else dict(merged_headers)
-            ),
+            headers=affinity_headers,
             model=model,
             messages=messages,
             optional_params=request_params,
