@@ -897,9 +897,10 @@ def _data_uri_media_scope(
 
 
 def _missing_from_model_map(model: str) -> bool:
-    from litellm.utils import ModelInfoLookupMiss, lookup_catalog_model_info
+    from litellm.utils import ModelInfoLookupMiss, catalog_with_runtime_registrations, lookup_catalog_model_info
 
-    return isinstance(lookup_catalog_model_info(model, None), ModelInfoLookupMiss)
+    info: Final = lookup_catalog_model_info(model, None)
+    return isinstance(info, ModelInfoLookupMiss) or info["key"] not in catalog_with_runtime_registrations()
 
 
 def count_embedding_input_tokens(

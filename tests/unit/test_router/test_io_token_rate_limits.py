@@ -2242,22 +2242,31 @@ async def test_media_in_an_embedding_counts_as_media_only_on_a_deployment_whose_
     assert media_model_metadata[ITPM_RESERVED_KEY] in range(1, 10_000)
 
 
+def _router_serving(model: str, itpm: int) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "unmapped",
+                "litellm_params": {"model": model, "api_key": f"<API_KEY>-{uuid4().hex}", "itpm": itpm},
+            }
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model",
     [UNMAPPED_MODEL, "litellm_proxy/litellm-io-unmapped-model", "hosted_vllm/litellm-io-unmapped-model"],
 )
-async def test_an_image_sent_to_a_model_the_cost_map_lacks_counts_toward_itpm_as_one_image_whatever_its_size(
+async def test_an_image_sent_to_a_routed_model_the_cost_map_lacks_counts_toward_itpm_as_one_image_whatever_its_size(
     model: str,
 ) -> None:
-    deployment: Final = {
-        "litellm_params": {"model": model, "itpm": 10_000},
-        "model_info": {"id": f"unmapped-itpm-{uuid4().hex}"},
-    }
+    photo: Final = [_png_data_uri(1024, 768, 400_000)]
 
-    photo_reserved: Final = await _itpm_reserved([_png_data_uri(1024, 768, 400_000)], deployment)
-
-    assert photo_reserved == await _itpm_reserved([_png_data_uri(1, 1)], deployment)
+    assert await _router_serving(model, 10_000).aembedding(model="unmapped", input=photo, mock_response=[0.1])
+    with pytest.raises(litellm.RateLimitError, match="ITPM limit=100,"):
+        await _router_serving(model, 100).aembedding(model="unmapped", input=photo, mock_response=[0.1])
 
 
 @pytest.mark.asyncio
