@@ -31,7 +31,7 @@ TEST_TOKEN_RE = re.compile(r"tests/[A-Za-z0-9_./*?\[\]-]+")
 IGNORE_ARG_RE: Final = re.compile(r"--(?:ignore(?:-glob)?|deselect)[= ](\S+)")
 IGNORE_ONLY_ARG_RE: Final = re.compile(r"--ignore(?:-glob)?[= ](\S+)")
 DESELECT_ARG_RE: Final = re.compile(r"--deselect[= ](\S+)")
-NODE_ID_FILE_RE: Final = re.compile(r"(tests/[A-Za-z0-9_./-]+\.py)::")
+NODE_ID_ARG_RE: Final = re.compile(r"(?<!\S)tests/\S+\.py::\S+")
 NARROWING_FLAG_RE: Final = re.compile(r"(?:^|\s)-[km](?:[= ]|$)", re.MULTILINE)
 DOCKERFILE_TOKEN_RE = re.compile(r"[A-Za-z0-9_./-]*Dockerfile[A-Za-z0-9_.-]*")
 COMMENT_RE = re.compile(r"^\s*#.*$", re.MULTILINE)
@@ -422,13 +422,14 @@ class Shard:
     name: str
     matrix: str
     included: frozenset[str]
+    included_whole: frozenset[str]
     ignored: frozenset[str]
     deselected: frozenset[str]
-    split: frozenset[str]
+    partly_deselected: frozenset[str]
     narrowed: bool
 
-    def runs(self, relative_path: str) -> bool:
-        """Whether pytest runs any of this file in the shard.
+    def _reaches(self, tokens: frozenset[str], relative_path: str) -> bool:
+        """Whether pytest gets this file from these arguments.
 
         The runner lets the shell expand globs, so a file reached by a glob or by its own
         name is an explicit pytest argument, which `--ignore` does not drop. Only
@@ -436,26 +437,37 @@ class Shard:
         """
         if any(_token_covers(token, relative_path) for token in self.deselected):
             return False
-        return any(_token_names(token, relative_path) for token in self.included) or (
-            any(_token_covers(token, relative_path) for token in self.included)
+        return any(_token_names(token, relative_path) for token in tokens) or (
+            any(_token_covers(token, relative_path) for token in tokens)
             and not any(_token_covers(token, relative_path) for token in self.ignored)
         )
 
+    def runs(self, relative_path: str) -> bool:
+        return self._reaches(self.included, relative_path)
+
     def runs_all_of(self, relative_path: str) -> bool:
-        return self.runs(relative_path) and not self.narrowed and relative_path not in self.split
+        return (
+            not self.narrowed
+            and relative_path not in self.partly_deselected
+            and self._reaches(self.included_whole, relative_path)
+        )
+
+
+def _included(text: str) -> frozenset[str]:
+    return _selection_for_scalar(Scalar(key="test-path", value=text)).included
 
 
 def _shard(name: str, matrix: str, test_path: str) -> Shard:
     text: Final = _uncommented(test_path)
+    deselect_arguments: Final = tuple(DESELECT_ARG_RE.findall(text))
     return Shard(
         name=name,
         matrix=matrix,
-        included=_selection_for_scalar(Scalar(key="test-path", value=text)).included,
+        included=_included(text),
+        included_whole=_included(NODE_ID_ARG_RE.sub("", text)),
         ignored=frozenset(argument.rstrip("/") for argument in IGNORE_ONLY_ARG_RE.findall(text)),
-        deselected=frozenset(
-            argument.rstrip("/") for argument in DESELECT_ARG_RE.findall(text) if "::" not in argument
-        ),
-        split=frozenset(NODE_ID_FILE_RE.findall(text)),
+        deselected=frozenset(argument.rstrip("/") for argument in deselect_arguments if "::" not in argument),
+        partly_deselected=frozenset(argument.split("::")[0] for argument in deselect_arguments if "::" in argument),
         narrowed=NARROWING_FLAG_RE.search(text) is not None,
     )
 

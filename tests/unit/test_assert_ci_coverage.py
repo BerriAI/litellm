@@ -425,6 +425,16 @@ def test_part_of_a_file_repeats_a_shard_that_runs_all_of_it(part: str) -> None:
     assert [finding.detail for finding in findings] == ["runs in whole, part"]
 
 
+@pytest.mark.parametrize("whole", ["tests/unit/proxy", "tests/unit/proxy/test_[a-c]*.py", "tests/unit/proxy/test_a.py"])
+def test_naming_one_test_does_not_hide_a_shard_that_also_runs_the_whole_file(whole: str) -> None:
+    shards: Final = (
+        _shard("first", f"{whole}\ntests/unit/proxy/test_a.py::TestOne"),
+        _shard("second", f"{whole}\ntests/unit/proxy/test_a.py::TestTwo"),
+    )
+    findings: Final = coverage._tests_run_by_several_shards(shards, ("tests/unit/proxy/test_a.py",))
+    assert [finding.detail for finding in findings] == ["runs in first, second"]
+
+
 @pytest.mark.parametrize(
     ("first", "second"),
     [
