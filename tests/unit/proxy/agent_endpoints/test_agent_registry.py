@@ -1697,10 +1697,12 @@ async def test_application_registration_preserves_its_existing_owner(operation: 
         assert "retired_identities" not in data
     else:
         assert data["retired_identities"] == {
-            "create": {
-                **{key: value for key, value in incoming["identity"].items() if key != "service_principal_id"},
-                "issuer": "https://login.microsoftonline.com/11111111-1111-4111-8111-111111111111/v2.0",
-            }
+            "create": (
+                {
+                    **{key: value for key, value in incoming["identity"].items() if key != "service_principal_id"},
+                    "issuer": "https://login.microsoftonline.com/11111111-1111-4111-8111-111111111111/v2.0",
+                },
+            )
         }
 
 
@@ -1718,6 +1720,7 @@ def _bound_row(client_id: str, provider: str = "microsoft_entra") -> LiteLLM_Age
                 tenant_id="tenant",
                 client_id=client_id,
                 service_principal_id="principal",
+                workload_principal_id=f"wlp-{client_id}" if provider == "okta" else None,
                 active=True,
                 required_roles=[],
                 required_scopes=[],
@@ -1729,8 +1732,9 @@ def _bound_row(client_id: str, provider: str = "microsoft_entra") -> LiteLLM_Age
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["create", "patch", "put", "delete"])
+@pytest.mark.parametrize("provider", ["microsoft_entra", "okta"])
 async def test_every_binding_write_forgets_the_cached_old_and_new_bindings_on_each_worker(
-    monkeypatch: pytest.MonkeyPatch, operation: str
+    monkeypatch: pytest.MonkeyPatch, operation: str, provider: str
 ) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -1742,18 +1746,20 @@ async def test_every_binding_write_forgets_the_cached_old_and_new_bindings_on_ea
     invalidation, _ = channel(Worker(peer))
     monkeypatch.setattr(proxy_server.proxy_config, "cache_invalidation", invalidation)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
-    clients: Final = ("old-client", "new-client", "another-agent")
+    clients: Final = ("old-client", "new-client", "another-agent", "wlp-old-client", "wlp-new-client")
+    unrelated: Final = AuthObject.agent_identity("another-provider", "tenant", "new-client")
     for worker in (cache, peer):
         for bound_client in clients:
-            worker.set_cache(AuthObject.agent_identity("microsoft_entra", "tenant", bound_client), "agent-123")
+            worker.set_cache(AuthObject.agent_identity(provider, "tenant", bound_client), "agent-123")
+        worker.set_cache(unrelated, "unrelated-agent")
     registry: Final = AgentRegistry()
     client: Final = MagicMock()
-    client.db.litellm_agentstable.find_unique = AsyncMock(return_value=_bound_row("old-client"))
-    client.db.litellm_agentstable.create = AsyncMock(return_value=_bound_row("new-client"))
-    client.db.litellm_agentstable.update = AsyncMock(return_value=_bound_row("new-client"))
+    client.db.litellm_agentstable.find_unique = AsyncMock(return_value=_bound_row("old-client", provider))
+    client.db.litellm_agentstable.create = AsyncMock(return_value=_bound_row("new-client", provider))
+    client.db.litellm_agentstable.update = AsyncMock(return_value=_bound_row("new-client", provider))
     tx: Final = client.tx.return_value.__aenter__.return_value
-    tx.litellm_agentstable.find_unique = AsyncMock(return_value=_bound_row("old-client"))
-    tx.litellm_agentstable.delete = AsyncMock(return_value=_bound_row("old-client"))
+    tx.litellm_agentstable.find_unique = AsyncMock(return_value=_bound_row("old-client", provider))
+    tx.litellm_agentstable.delete = AsyncMock(return_value=_bound_row("old-client", provider))
     tx.litellm_verificationtoken.delete_many = AsyncMock(return_value=0)
     tx.litellm_retiredagent.upsert = AsyncMock()
     incoming: Final[AgentConfig] = {"agent_name": "Agent", "agent_card_params": AgentCard()}
@@ -1774,12 +1780,18 @@ async def test_every_binding_write_forgets_the_cached_old_and_new_bindings_on_ea
         "put": {"old-client", "new-client"},
         "delete": {"old-client"},
     }[operation]
-    expected: Final = {client_id: None if client_id in forgotten else "agent-123" for client_id in clients}
+    affected: Final = (
+        frozenset((*forgotten, *(f"wlp-{client_id}" for client_id in forgotten)))
+        if provider == "okta"
+        else frozenset(forgotten)
+    )
+    expected: Final = {client_id: None if client_id in affected else "agent-123" for client_id in clients}
     for worker in (cache, peer):
         assert {
-            client_id: worker.get_cache(AuthObject.agent_identity("microsoft_entra", "tenant", client_id))
+            client_id: worker.get_cache(AuthObject.agent_identity(provider, "tenant", client_id))
             for client_id in clients
         } == expected
+        assert worker.get_cache(unrelated) == "unrelated-agent"
 
 
 @pytest.mark.asyncio
@@ -1842,6 +1854,82 @@ async def test_a_duplicate_okta_registration_names_okta_in_the_conflict(monkeypa
         await registry.add_agent_to_db(incoming, client, created_by="admin")
 
     assert failure.value.status_code == 409
+
+
+@pytest.fixture
+def okta_binding_write(monkeypatch: pytest.MonkeyPatch) -> tuple[MagicMock, AgentConfig]:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import JWTIssuerConfig, LiteLLM_JWTAuth
+    from litellm.types.proxy.agent_identity import OktaIdentityConfig
+
+    issuer: Final = JWTIssuerConfig(
+        issuer="https://acme.okta.example/oauth2/aus1", audience="api", agent_identity_provider="okta", okta_org="acme"
+    )
+    monkeypatch.setattr(proxy_server, "litellm_jwtauth", LiteLLM_JWTAuth(issuers=[issuer]))
+    client: Final = MagicMock()
+    row: Final = _bound_row("0oa1", "okta")
+    client.db.litellm_agentstable.find_unique = AsyncMock(return_value=row)
+    client.db.litellm_agentstable.update = AsyncMock(return_value=row)
+    incoming: Final[AgentConfig] = {
+        "agent_name": "Agent",
+        "identity": OktaIdentityConfig(
+            provider="okta", issuer=issuer.issuer, client_id="0oa1", workload_principal_id="wlp-agent"
+        ),
+    }
+    return client, incoming
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias_exists", [False, True])
+async def test_rebinding_records_a_new_workload_alias_when_the_application_is_already_owned(
+    okta_binding_write: tuple[MagicMock, AgentConfig], alias_exists: bool
+) -> None:
+    client: Final = okta_binding_write[0]
+    incoming: Final = okta_binding_write[1]
+    client.writer_db.litellm_retiredagentidentity.find_unique = AsyncMock(
+        side_effect=[
+            SimpleNamespace(agent_id="agent-123"),
+            SimpleNamespace(agent_id="agent-123") if alias_exists else None,
+        ]
+    )
+
+    await AgentRegistry().patch_agent_in_db("agent-123", incoming, client, updated_by="admin")
+
+    expected: Final = (
+        None
+        if alias_exists
+        else {
+            "create": (
+                {
+                    "provider": "okta",
+                    "issuer": "https://acme.okta.example/oauth2/aus1",
+                    "tenant_id": "acme",
+                    "client_id": "wlp-agent",
+                },
+            )
+        }
+    )
+    assert client.db.litellm_agentstable.update.call_args.kwargs["data"].get("retired_identities") == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("previous_owner", ["another-agent", None])
+async def test_rebinding_cannot_take_a_workload_alias_from_another_or_deleted_agent(
+    okta_binding_write: tuple[MagicMock, AgentConfig], previous_owner: str | None
+) -> None:
+    from fastapi import HTTPException
+
+    client: Final = okta_binding_write[0]
+    incoming: Final = okta_binding_write[1]
+    client.writer_db.litellm_retiredagentidentity.find_unique = AsyncMock(
+        side_effect=[SimpleNamespace(agent_id="agent-123"), SimpleNamespace(agent_id=previous_owner)]
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        await AgentRegistry().patch_agent_in_db("agent-123", incoming, client, updated_by="admin")
+
+    assert refused.value.status_code == 409
+    client.db.litellm_agentstable.update.assert_not_awaited()
 
 
 def test_registration_conflict_labels_dict_okta_identity_as_okta() -> None:
