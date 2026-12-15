@@ -569,6 +569,7 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/agents/{agent_id}/make_public",
         "/v1/agents/{agent_id}/kill_switch",
         "/v1/agents/identity/providers/okta",
+        "/v1/agents/identity/providers/spiffe",
     )
 
     # Backwards-compat union — virtual keys may be configured with
@@ -5296,9 +5297,12 @@ class JWTIssuerConfig(LiteLLMBaseModel):
         default=None,
         description="Issuer-specific policy when the virtual key claim has no mapping. Falls back to the global policy.",
     )
-    agent_identity_provider: Literal["okta"] | None = Field(
+    agent_identity_provider: Literal["okta", "spiffe"] | None = Field(
         default=None,
-        description="Set to okta to let this issuer's tokens authenticate Okta-bound agents.",
+        description=(
+            "Set to okta to let this issuer's tokens authenticate Okta-bound agents, or to spiffe to let its "
+            "JWT-SVIDs authenticate agents bound to a SPIFFE ID."
+        ),
     )
     okta_org: str | None = Field(
         default=None,
@@ -5324,6 +5328,12 @@ class JWTIssuerConfig(LiteLLMBaseModel):
             )
         if self.disable_audience_validation:
             raise ValueError("spiffe_trust_domain needs audience validation")
+        return self
+
+    @model_validator(mode="after")
+    def validate_spiffe_agent_issuer(self) -> "JWTIssuerConfig":
+        if self.agent_identity_provider == "spiffe" and self.spiffe_trust_domain is None:
+            raise ValueError("agent_identity_provider: spiffe needs spiffe_trust_domain")
         return self
 
     @model_validator(mode="after")

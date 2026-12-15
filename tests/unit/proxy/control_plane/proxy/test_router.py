@@ -61,6 +61,7 @@ def test_get_with_a_trailing_slash_reaches_the_dataplane_without_it() -> None:
         "/v1/agents/example/identity",
         "/v1/agents/identity/providers",
         "/v1/agents/identity/providers/okta",
+        "/v1/agents/identity/providers/spiffe",
         "/public/agents/fields",
         "/v1/mcp/toolset",
         "/v1/mcp/access_groups",

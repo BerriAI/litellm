@@ -351,3 +351,110 @@ def test_supported_providers_round_trip_through_the_agent_request(provider: str)
     parsed: Final = adapter.validate_python({"identity": binding})
 
     assert adapter.dump_python(parsed, exclude_unset=True) == {"identity": binding}
+
+
+SPIRE_ISSUER: Final = "http://spire.example"
+WORKLOAD: Final = "spiffe://poc.example/agents/research-bot"
+SPIFFE_TRUST_DOMAINS: Final = {SPIRE_ISSUER: "poc.example"}
+SPIFFE_CONFIGURATION: Final = {"provider": "spiffe", "issuer": SPIRE_ISSUER, "spiffe_id": WORKLOAD}
+
+
+def spiffe_agent(binding_overrides: dict[str, object] | None = None) -> AgentResponse:
+    binding: Final = AgentIdentityBinding(
+        agent_id="research-bot",
+        provider="spiffe",
+        issuer=SPIRE_ISSUER,
+        tenant_id="poc.example",
+        client_id=WORKLOAD,
+        required_scopes=(),
+        revision="spiffe-one",
+    ).model_copy(update=binding_overrides or {})
+    return AgentResponse(
+        agent_id="research-bot",
+        agent_name="research-bot",
+        agent_card_params={},
+        identity_managed=True,
+        identity=binding,
+    )
+
+
+def test_a_spiffe_binding_is_stored_under_its_trust_domain_and_spiffe_id() -> None:
+    result: Final = managed_write_fields({"identity": SPIFFE_CONFIGURATION}, None, "admin", {}, SPIFFE_TRUST_DOMAINS)
+
+    assert not isinstance(result, AgentIdentityFailure)
+    binding: Final = result["identity"]["create"]
+    assert (binding["provider"], binding["issuer"], binding["tenant_id"], binding["client_id"]) == (
+        "spiffe",
+        SPIRE_ISSUER,
+        "poc.example",
+        WORKLOAD,
+    )
+    assert binding["required_scopes"] == ()
+    assert result["retired_identities"]["create"] == (
+        {"provider": "spiffe", "issuer": SPIRE_ISSUER, "tenant_id": "poc.example", "client_id": WORKLOAD},
+    )
+
+
+@pytest.mark.parametrize(
+    ("incoming", "trust_domains", "message"),
+    [
+        pytest.param(
+            {"identity": SPIFFE_CONFIGURATION},
+            {},
+            "is not opted in with agent_identity_provider: spiffe",
+            id="issuer_not_opted_in",
+        ),
+        pytest.param(
+            {"identity": {**SPIFFE_CONFIGURATION, "spiffe_id": "spiffe://partner.example/agents/research-bot"}},
+            SPIFFE_TRUST_DOMAINS,
+            "is not in issuer http://spire.example's trust domain poc.example",
+            id="spiffe_id_in_another_trust_domain",
+        ),
+        pytest.param(
+            {"identity": {**SPIFFE_CONFIGURATION, "spiffe_id": "spiffe://poc.example"}},
+            SPIFFE_TRUST_DOMAINS,
+            "spiffe_id must be a SPIFFE ID",
+            id="trust_domain_without_a_workload_path",
+        ),
+        pytest.param(
+            {"identity": SPIFFE_CONFIGURATION, "execution_mode": "delegated"},
+            SPIFFE_TRUST_DOMAINS,
+            "can only run an autonomous agent",
+            id="delegated_mode",
+        ),
+    ],
+)
+def test_a_spiffe_binding_that_could_never_authenticate_is_refused(
+    incoming: dict[str, object], trust_domains: dict[str, str], message: str
+) -> None:
+    result: Final = managed_write_fields(incoming, None, "admin", {}, trust_domains)
+
+    assert isinstance(result, AgentIdentityFailure)
+    assert message in result.message
+
+
+def test_a_bound_spiffe_agent_cannot_switch_to_delegated_mode() -> None:
+    result: Final = managed_write_fields({"execution_mode": "delegated"}, spiffe_agent(), "admin")
+
+    assert isinstance(result, AgentIdentityFailure)
+    assert "can only run an autonomous agent" in result.message
+
+
+def test_rebinding_the_same_spiffe_id_keeps_its_revision() -> None:
+    result: Final = managed_write_fields(
+        {"identity": SPIFFE_CONFIGURATION}, spiffe_agent(), "admin", {}, SPIFFE_TRUST_DOMAINS
+    )
+
+    assert result == {}
+
+
+def test_binding_another_spiffe_id_issues_a_new_revision() -> None:
+    other: Final = "spiffe://poc.example/agents/other-bot"
+
+    result: Final = managed_write_fields(
+        {"identity": {**SPIFFE_CONFIGURATION, "spiffe_id": other}}, spiffe_agent(), "admin", {}, SPIFFE_TRUST_DOMAINS
+    )
+
+    assert not isinstance(result, AgentIdentityFailure)
+    assert result["identity"]["upsert"]["update"]["client_id"] == other
+    assert result["identity"]["upsert"]["update"]["revision"] != "spiffe-one"

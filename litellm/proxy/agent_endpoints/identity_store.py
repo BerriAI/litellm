@@ -1,9 +1,11 @@
 from collections.abc import Iterable, Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from litellm._internal_context import with_service_target
 from litellm.proxy.agent_endpoints.managed_identity import classify_agent_subject
 from litellm.proxy.agent_endpoints.okta_identity import OktaAgents, resolve_okta_claims
+from litellm.proxy.agent_endpoints.spiffe_identity import resolve_spiffe_claims
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, get_management_object_ttl
 from litellm.redis.stores.auth_cache import AuthObject
@@ -156,10 +158,10 @@ class AgentIdentityStore:
             _ = await self.cache.async_set_leased(lease, agent_id, get_management_object_ttl(self.cache))
         return agent_id
 
-    async def okta_agent(
-        self, org: str, client_id: str, /, *, check_retired: bool
+    async def _bound_agent(
+        self, provider: str, tenant_id: str, client_id: str, *, check_retired: bool
     ) -> AgentResponse | AgentIdentityFailure | None:
-        agent_id: Final = await self._bound_agent_id("okta", org, client_id, check_retired=check_retired)
+        agent_id: Final = await self._bound_agent_id(provider, tenant_id, client_id, check_retired=check_retired)
         if agent_id is None or isinstance(agent_id, AgentIdentityFailure):
             return agent_id
         agent: Final = await self.agent(agent_id)
@@ -167,10 +169,23 @@ class AgentIdentityStore:
             return AgentIdentityFailure(message="Agent is disabled or no longer bound to an identity")
         return agent
 
+    async def okta_agent(
+        self, org: str, client_id: str, /, *, check_retired: bool
+    ) -> AgentResponse | AgentIdentityFailure | None:
+        return await self._bound_agent("okta", org, client_id, check_retired=check_retired)
+
+    async def spiffe_agent(self, trust_domain: str, spiffe_id: str, /) -> AgentResponse | AgentIdentityFailure | None:
+        return await self._bound_agent("spiffe", trust_domain, spiffe_id, check_retired=True)
+
     async def resolve_verified_claims(
-        self, claims: Mapping[str, object], okta: OktaAgents | None = None
+        self,
+        claims: Mapping[str, object],
+        okta: OktaAgents | None = None,
+        spiffe: Mapping[str, str] = MappingProxyType({}),
     ) -> ManagedAgentContext | AgentIdentityFailure | None:
         issuer: Final = claims.get("iss")
+        if isinstance(issuer, str) and issuer in spiffe:
+            return await resolve_spiffe_claims(claims, spiffe[issuer], self.spiffe_agent)
         if okta is not None and isinstance(issuer, str) and issuer in okta.issuers:
             return await resolve_okta_claims(claims, okta.issuers[issuer], self.okta_agent, okta.person)
         tenant: Final = claims.get("tid")
@@ -287,12 +302,19 @@ async def resolve_managed_agent(
     *,
     cache: UserApiKeyCache | None = None,
     okta: OktaAgents | None = None,
+    spiffe: Mapping[str, str] = MappingProxyType({}),
 ) -> ManagedAgentContext | None:
     from litellm.proxy.agent_endpoints.managed_identity import raise_identity_failure
 
     if client is None:
+        if claims.get("iss") in spiffe:
+            raise_identity_failure(
+                AgentIdentityFailure(code="policy_unavailable", message="Managed agent policy requires a database")
+            )
         return None
-    result: Final = await AgentIdentityStore.from_client(client, cache=cache).resolve_verified_claims(claims, okta)
+    result: Final = await AgentIdentityStore.from_client(client, cache=cache).resolve_verified_claims(
+        claims, okta, spiffe
+    )
     if isinstance(result, AgentIdentityFailure):
         raise_identity_failure(result)
     return result

@@ -235,6 +235,7 @@ fn trust_domain_name<'de, D: Deserializer<'de>>(
 #[serde(rename_all = "snake_case")]
 pub enum AgentIdentityProvider {
     Okta,
+    Spiffe,
 }
 
 /// `general_settings.litellm_jwtauth`, with `LiteLLM_JWTAuth`'s defaults. `custom_validate` is
