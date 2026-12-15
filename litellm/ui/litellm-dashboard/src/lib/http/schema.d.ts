@@ -18540,7 +18540,7 @@ export interface paths {
          *     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
          *     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
          *     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
+         *     TypeSafe and Eevo models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
          *     body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
          *     the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
@@ -24976,7 +24976,7 @@ export interface paths {
          *     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
          *     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
          *     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
+         *     TypeSafe and Eevo models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
          *     body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
          *     the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
@@ -31358,6 +31358,11 @@ export interface components {
             box: components["schemas"]["DecisionsBox"] | null;
             /** Confidence */
             confidence?: number | null;
+            /**
+             * Found
+             * @description How likely the object is in the image at all
+             */
+            found?: number | null;
             /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
@@ -45159,6 +45164,11 @@ export interface components {
             box: components["schemas"]["DecisionsBox"] | null;
             /** Confidence */
             confidence: number | null;
+            /**
+             * Found
+             * @description How likely the object is in the image at all
+             */
+            found?: number | null;
             /** Name */
             name: string | null;
             /**
@@ -85840,7 +85850,7 @@ export interface operations {
                 "application/json": {
                     /**
                      * Assets
-                     * @description TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
+                     * @description TypeSafe and Eevo only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
                      */
                     assets?: {
                         [key: string]: {
@@ -85975,7 +85985,7 @@ export interface operations {
                         }) | ({
                             /**
                              * Instructions
-                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named image_1, image_2 and so on, in the order they first appear
                              */
                             instructions: string | {
                                 [key: string]: unknown;
@@ -86021,7 +86031,7 @@ export interface operations {
                     request: {
                         /**
                          * Assets
-                         * @description TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         * @description TypeSafe and Eevo only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
                          */
                         assets?: {
                             [key: string]: {
@@ -86169,7 +86179,7 @@ export interface operations {
                             }) | ({
                                 /**
                                  * Instructions
-                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named image_1, image_2 and so on, in the order they first appear
                                  */
                                 instructions: string | {
                                     [key: string]: unknown;
@@ -95453,7 +95463,7 @@ export interface operations {
                 "application/json": {
                     /**
                      * Assets
-                     * @description TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
+                     * @description TypeSafe and Eevo only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
                      */
                     assets?: {
                         [key: string]: {
@@ -95588,7 +95598,7 @@ export interface operations {
                         }) | ({
                             /**
                              * Instructions
-                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named image_1, image_2 and so on, in the order they first appear
                              */
                             instructions: string | {
                                 [key: string]: unknown;
@@ -95634,7 +95644,7 @@ export interface operations {
                     request: {
                         /**
                          * Assets
-                         * @description TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         * @description TypeSafe and Eevo only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
                          */
                         assets?: {
                             [key: string]: {
@@ -95782,7 +95792,7 @@ export interface operations {
                             }) | ({
                                 /**
                                  * Instructions
-                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named image_1, image_2 and so on, in the order they first appear
                                  */
                                 instructions: string | {
                                     [key: string]: unknown;

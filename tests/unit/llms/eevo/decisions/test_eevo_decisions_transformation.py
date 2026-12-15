@@ -14,6 +14,7 @@ _EEVO_URL: Final = "https://eevo.io/api/v1/systemone"
 _EU_EEVO_URL: Final = "https://eu.eevo.io/api/v1/systemone"
 _STATE: Final = "A customer was charged twice for one order and asks for the duplicate back."
 _PHOTO_ASSET: Final[Mapping[str, str]] = MappingProxyType({"type": "image", "format": "jpg", "data_base64": "/9j/AA=="})
+_LABEL_BOX: Final[Mapping[str, float]] = MappingProxyType({"top": 0.1, "bottom": 0.4, "left": 0.2, "right": 0.6})
 _QUESTIONS: Final[Mapping[str, object]] = MappingProxyType(
     {
         "action": {
@@ -142,16 +143,15 @@ async def test_systemone_sends_eevo_the_request_unchanged_and_parses_its_answers
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model", ("eevo/eevo-1", "eevo/eevo-1.4"), ids=("alias", "pinned_version"))
 async def test_systemone_books_eevo_spend_from_input_tokens_at_the_mapped_price(
-    respx_mock: respx.MockRouter,
+    model: str, respx_mock: respx.MockRouter
 ) -> None:
     respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
 
-    response: Final = await litellm.asystemone(
-        model="eevo/eevo-1", state=_STATE, questions=_QUESTIONS, api_key="caller-key"
-    )
+    response: Final = await litellm.asystemone(model=model, state=_STATE, questions=_QUESTIONS, api_key="caller-key")
 
-    price: Final = litellm.model_cost["eevo/eevo-1"]
+    price: Final = litellm.model_cost[model]
     assert response._hidden_params["response_cost"] == pytest.approx(
         412 * float(price["input_cost_per_token"]) + 0 * float(price["output_cost_per_token"])
     )
@@ -170,13 +170,33 @@ async def test_systemone_images_reach_eevo_as_assets_named_in_the_state(respx_mo
     )
 
     body: Final = json.loads(route.calls.last.request.content)
-    png, jpg = body["assets"]
     assert body["assets"] == {
-        png: {"type": "image", "format": "png", "data_base64": "iVBO"},
-        jpg: {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="},
+        "image_1": {"type": "image", "format": "png", "data_base64": "iVBO"},
+        "image_2": {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="},
     }
-    assert body["state"] == f"{_STATE}\n\n{png}\n\n{jpg}"
+    assert body["state"] == f"{_STATE}\n\nimage_1\n\nimage_2"
     assert "images" not in body
+
+
+@pytest.mark.asyncio
+async def test_systemone_images_skip_names_the_caller_already_gave_an_asset(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
+
+    await litellm.asystemone(
+        model="eevo/eevo-1",
+        state="The parcel: image_1",
+        questions=_QUESTIONS,
+        assets={"image_1": dict(_PHOTO_ASSET)},
+        images=("data:image/png;base64,iVBO",),
+        api_key="caller-key",
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["assets"] == {
+        "image_1": dict(_PHOTO_ASSET),
+        "image_2": {"type": "image", "format": "png", "data_base64": "iVBO"},
+    }
+    assert body["state"] == "The parcel: image_1\n\nimage_2"
 
 
 @pytest.mark.asyncio
@@ -202,37 +222,51 @@ async def test_systemone_images_with_a_json_state_are_named_in_a_new_state_value
     )
 
     body: Final = json.loads(route.calls.last.request.content)
-    (reference,) = body["assets"]
-    assert body["state"] == named_state(reference)
+    assert set(body["assets"]) == {"image_1"}
+    assert body["state"] == named_state("image_1")
     assert "images" not in body
 
 
 @pytest.mark.asyncio
-async def test_decisions_message_images_reach_eevo_as_assets_named_in_the_state(respx_mock: respx.MockRouter) -> None:
+async def test_decisions_message_images_reach_eevo_as_assets_a_box_question_can_name(
+    respx_mock: respx.MockRouter,
+) -> None:
     route: Final = respx_mock.post(_EEVO_URL).respond(
-        json={"answers": {"damaged": {"type": "noul", "noul": 0.91}}, "usage": {"input_tokens": 300}}
+        json={
+            "answers": {"dent": {"type": "box", "found": 0.53, "box": dict(_LABEL_BOX), "confidence": 0.3}},
+            "usage": {"input_tokens": 300},
+        }
     )
 
-    await litellm.adecisions(
+    response: Final = await litellm.adecisions(
         model="eevo/eevo-1",
         input=(
             {
                 "role": "user",
                 "content": [
-                    {"type": "input_text", "text": "The parcel arrived like this."},
+                    {"type": "input_text", "text": "Front:"},
+                    {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/AA=="},
+                    {"type": "input_text", "text": "Back:"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,iVBO"},
+                    {"type": "input_text", "text": "Front again:"},
                     {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/AA=="},
                 ],
             },
         ),
-        questions=({"type": "predicate", "name": "damaged", "instructions": "The parcel is damaged."},),
+        questions=({"type": "box", "name": "dent", "instructions": "the dent in image_2"},),
         api_key="caller-key",
     )
 
     body: Final = json.loads(route.calls.last.request.content)
-    (reference,) = body["assets"]
-    assert body["assets"][reference] == {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="}
-    assert body["state"] == f"The parcel arrived like this.\n\n{reference}"
-    assert "images" not in body
+    assert body["assets"] == {
+        "image_1": {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="},
+        "image_2": {"type": "image", "format": "png", "data_base64": "iVBO"},
+    }
+    assert body["state"] == "Front:\n\nimage_1\n\nBack:\n\nimage_2\n\nFront again:\n\nimage_1"
+    assert body["questions"] == {"dent": {"type": "box", "instructions": "the dent in image_2"}}
+    assert response.model_dump(mode="json")["answers"] == [
+        {"type": "box", "name": "dent", "box": dict(_LABEL_BOX), "confidence": 0.3, "found": 0.53}
+    ]
 
 
 @pytest.mark.asyncio
@@ -268,5 +302,34 @@ async def test_a_box_question_eevo_finds_nothing_for_answers_a_null_box_on_both_
         "found": 0.03,
     }
     assert decisions.model_dump(mode="json")["answers"] == [
-        {"type": "box", "name": "customs_form", "box": None, "confidence": None}
+        {"type": "box", "name": "customs_form", "box": None, "confidence": None, "found": 0.03}
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_box_eevo_finds_without_a_confidence_is_rejected(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(_EEVO_URL).respond(
+        json={"answers": {"label": {"type": "box", "found": 0.9, "box": dict(_LABEL_BOX)}}, "usage": {"input_tokens": 9}}
+    )
+
+    with pytest.raises(litellm.InternalServerError, match="needs a confidence"):
+        await litellm.asystemone(
+            model="eevo/eevo-1",
+            state="The parcel: photo_1",
+            questions={"label": {"type": "box", "instructions": "the label in `photo_1`"}},
+            assets={"photo_1": dict(_PHOTO_ASSET)},
+            api_key="test-key",
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_multi_select_choice_question_is_refused_before_eevo_is_called(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
+    multi_select: Final = {**_QUESTIONS["action"], "multiple": True}
+
+    with pytest.raises(litellm.BadRequestError, match="multi-select"):
+        await litellm.asystemone(
+            model="eevo/eevo-1", state=_STATE, questions={"action": multi_select}, api_key="caller-key"
+        )
+
+    assert not route.called

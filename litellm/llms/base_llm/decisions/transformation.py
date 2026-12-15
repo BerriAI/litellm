@@ -478,7 +478,10 @@ def _ir_answer(question: DecisionsIRQuestion, answer: DecisionAnswer | None) -> 
             return _ir_score_answer(question, answer)
         case DecisionsIRBoxQuestion(), BoxAnswer():
             return DecisionsIRBoxAnswer(
-                box=answer.box, confidence=answer.confidence, extra=MappingProxyType(answer.model_extra or {})
+                box=answer.box,
+                confidence=answer.confidence,
+                found=answer.found,
+                extra=MappingProxyType(answer.model_extra or {}),
             )
         case _:
             return DecisionsIRRefusal()
@@ -583,7 +586,13 @@ def _systemone_answer(answer: DecisionsIRAnswer) -> DecisionAnswer | None:
             )
         case DecisionsIRBoxAnswer():
             return BoxAnswer.model_validate(
-                {**answer.extra, "type": "box", "box": answer.box, "confidence": answer.confidence}
+                {
+                    **answer.extra,
+                    "type": "box",
+                    "box": answer.box,
+                    "confidence": answer.confidence,
+                    "found": answer.found,
+                }
             )
         case DecisionsIRRefusal():
             return None

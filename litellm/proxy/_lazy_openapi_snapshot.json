@@ -11350,6 +11350,18 @@
               ],
               "title": "Confidence"
             },
+            "found": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How likely the object is in the image at all",
+              "title": "Found"
+            },
             "type": {
               "const": "box",
               "title": "Type",
@@ -11794,6 +11806,18 @@
                 }
               ],
               "title": "Confidence"
+            },
+            "found": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How likely the object is in the image at all",
+              "title": "Found"
             },
             "name": {
               "anyOf": [
@@ -13289,7 +13313,7 @@
       },
       "/systemone": {
         "post": {
-          "description": "Judge a `state` against one or more named `questions` and get one calibrated answer per question name.\n\nQuestion types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with\n`confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,\n`legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).\nTypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`\nbody works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names\nthe file part holding its image in `part`. Requests that break\nthese rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format\ntoo, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
+          "description": "Judge a `state` against one or more named `questions` and get one calibrated answer per question name.\n\nQuestion types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with\n`confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,\n`legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).\nTypeSafe and Eevo models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`\nbody works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names\nthe file part holding its image in `part`. Requests that break\nthese rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format\ntoo, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
           "operationId": "systemone_systemone_post",
           "requestBody": {
             "content": {
@@ -13374,7 +13398,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs",
+                      "description": "TypeSafe and Eevo only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs",
                       "title": "Assets"
                     },
                     "audio": {
@@ -13676,7 +13700,7 @@
                                     "type": "array"
                                   }
                                 ],
-                                "description": "What to find, and in which image, such as 'the coffee mug in `photo`'",
+                                "description": "What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named image_1, image_2 and so on, in the order they first appear",
                                 "title": "Instructions"
                               },
                               "type": {
@@ -13880,7 +13904,7 @@
                               "type": "null"
                             }
                           ],
-                          "description": "TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs",
+                          "description": "TypeSafe and Eevo only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs",
                           "title": "Assets"
                         },
                         "audio": {
@@ -14182,7 +14206,7 @@
                                         "type": "array"
                                       }
                                     ],
-                                    "description": "What to find, and in which image, such as 'the coffee mug in `photo`'",
+                                    "description": "What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named image_1, image_2 and so on, in the order they first appear",
                                     "title": "Instructions"
                                   },
                                   "type": {
@@ -15357,7 +15381,7 @@
       },
       "/v1/systemone": {
         "post": {
-          "description": "Judge a `state` against one or more named `questions` and get one calibrated answer per question name.\n\nQuestion types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with\n`confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,\n`legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).\nTypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`\nbody works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names\nthe file part holding its image in `part`. Requests that break\nthese rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format\ntoo, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
+          "description": "Judge a `state` against one or more named `questions` and get one calibrated answer per question name.\n\nQuestion types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with\n`confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,\n`legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).\nTypeSafe and Eevo models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`\nbody works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names\nthe file part holding its image in `part`. Requests that break\nthese rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format\ntoo, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
           "operationId": "systemone_v1_systemone_post",
           "requestBody": {
             "content": {
@@ -15442,7 +15466,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs",
+                      "description": "TypeSafe and Eevo only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs",
                       "title": "Assets"
                     },
                     "audio": {
@@ -15744,7 +15768,7 @@
                                     "type": "array"
                                   }
                                 ],
-                                "description": "What to find, and in which image, such as 'the coffee mug in `photo`'",
+                                "description": "What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named image_1, image_2 and so on, in the order they first appear",
                                 "title": "Instructions"
                               },
                               "type": {
@@ -15948,7 +15972,7 @@
                               "type": "null"
                             }
                           ],
-                          "description": "TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs",
+                          "description": "TypeSafe and Eevo only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs",
                           "title": "Assets"
                         },
                         "audio": {
@@ -16250,7 +16274,7 @@
                                         "type": "array"
                                       }
                                     ],
-                                    "description": "What to find, and in which image, such as 'the coffee mug in `photo`'",
+                                    "description": "What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named image_1, image_2 and so on, in the order they first appear",
                                     "title": "Instructions"
                                   },
                                   "type": {

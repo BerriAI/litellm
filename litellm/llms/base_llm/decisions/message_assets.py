@@ -1,7 +1,6 @@
-import hashlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Container, Iterable, Mapping, Sequence
 from dataclasses import replace
-from itertools import chain
+from itertools import chain, count
 from types import MappingProxyType
 from typing import Final, Literal
 
@@ -26,10 +25,6 @@ IMAGE_ASSET_FORMATS: Final[Mapping[str, Literal["png", "jpg"]]] = MappingProxyTy
 _URL_SAFE_TO_STANDARD_BASE64: Final = str.maketrans("-_", "+/")
 
 
-def _image_reference(image_url: str) -> str:
-    return f"image-{hashlib.sha256(image_url.encode()).hexdigest()[:32]}"
-
-
 def _image_asset(image_url: str) -> DecisionsAsset | None:
     asset_format: Final = IMAGE_ASSET_FORMATS.get(image_media_type(image_url) or "")
     if asset_format is None:
@@ -41,38 +36,51 @@ def _image_asset(image_url: str) -> DecisionsAsset | None:
     )
 
 
-def _part_text(part: OpenAIDecisionInputText | OpenAIDecisionInputImage) -> str:
+def _image_assets(image_urls: Iterable[str]) -> Mapping[str, DecisionsAsset]:
+    return {url: asset for url in dict.fromkeys(image_urls) if (asset := _image_asset(url)) is not None}
+
+
+def _image_names(image_assets: Mapping[str, DecisionsAsset], taken: Container[str]) -> Mapping[str, str]:
+    free_names: Final = (name for name in map("image_{}".format, count(1)) if name not in taken)
+    return dict(zip(image_assets, free_names))
+
+
+def _named_assets(
+    request: DecisionsIRRequest, image_assets: Mapping[str, DecisionsAsset], names: Mapping[str, str]
+) -> Mapping[str, DecisionsAsset]:
+    return MappingProxyType({**request.assets, **{names[url]: asset for url, asset in image_assets.items()}})
+
+
+def _part_text(part: OpenAIDecisionInputText | OpenAIDecisionInputImage, names: Mapping[str, str]) -> str:
     if isinstance(part, OpenAIDecisionInputText):
         return part.text
-    return part.image_url if _image_asset(part.image_url) is None else _image_reference(part.image_url)
+    return names.get(part.image_url, part.image_url)
 
 
-def _message_texts(message: OpenAIDecisionInputMessage) -> tuple[str, ...]:
+def _message_texts(message: OpenAIDecisionInputMessage, names: Mapping[str, str]) -> tuple[str, ...]:
     if isinstance(message.content, str):
         return (message.content,)
-    return tuple(_part_text(part) for part in message.content if not isinstance(part, OpenAIDecisionInputJSON))
+    return tuple(_part_text(part, names) for part in message.content if not isinstance(part, OpenAIDecisionInputJSON))
 
 
-def _message_assets(message: OpenAIDecisionInputMessage) -> Mapping[str, DecisionsAsset]:
+def _message_image_urls(message: OpenAIDecisionInputMessage) -> tuple[str, ...]:
     if isinstance(message.content, str):
-        return {}
-    return {
-        _image_reference(part.image_url): asset
-        for part in message.content
-        if isinstance(part, OpenAIDecisionInputImage) and (asset := _image_asset(part.image_url)) is not None
-    }
+        return ()
+    return tuple(part.image_url for part in message.content if isinstance(part, OpenAIDecisionInputImage))
 
 
 def with_message_images_as_assets(request: DecisionsIRRequest) -> DecisionsIRRequest:
     if not isinstance(request.input, DecisionsIRMessages):
         return request
     messages: Final = request.input.messages
+    image_assets: Final = _image_assets(chain.from_iterable(map(_message_image_urls, messages)))
+    names: Final = _image_names(image_assets, request.assets)
     return replace(
         request,
-        input=DecisionsIRState(state="\n\n".join(chain.from_iterable(map(_message_texts, messages)))),
-        assets=MappingProxyType(
-            dict(chain(request.assets.items(), *(_message_assets(message).items() for message in messages)))
+        input=DecisionsIRState(
+            state="\n\n".join(chain.from_iterable(_message_texts(message, names) for message in messages))
         ),
+        assets=_named_assets(request, image_assets, names),
     )
 
 
@@ -98,15 +106,15 @@ def _state_naming(state: DecisionsJSON, references: Sequence[str]) -> DecisionsJ
 def with_state_images_as_assets(request: DecisionsIRRequest) -> DecisionsIRRequest:
     if not isinstance(request.input, DecisionsIRState):
         return request
-    data_urls: Final = tuple(dict.fromkeys(map(_image_data_url, request.input.images)))
-    assets: Final = {_image_reference(url): asset for url in data_urls if (asset := _image_asset(url)) is not None}
-    if not assets:
+    image_assets: Final = _image_assets(map(_image_data_url, request.input.images))
+    if not image_assets:
         return request
+    names: Final = _image_names(image_assets, request.assets)
     return replace(
         request,
         input=DecisionsIRState(
-            state=_state_naming(request.input.state, tuple(assets)),
-            images=tuple(image for image in request.input.images if _image_asset(_image_data_url(image)) is None),
+            state=_state_naming(request.input.state, tuple(names.values())),
+            images=tuple(image for image in request.input.images if _image_data_url(image) not in image_assets),
         ),
-        assets=MappingProxyType({**request.assets, **assets}),
+        assets=_named_assets(request, image_assets, names),
     )

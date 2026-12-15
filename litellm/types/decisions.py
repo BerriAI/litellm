@@ -14,6 +14,10 @@ MAX_DECISION_QUESTIONS: Final = 128
 MAX_ASSET_REFERENCE_BYTES: Final = 1024
 
 
+def _is_none(value: object) -> bool:
+    return value is None
+
+
 class NoulQuestion(LiteLLMPydanticObjectBase):
     type: Literal["noul"]
     instructions: Annotated[DecisionsJSON | None, Field(description="The yes/no question to ask about the state")] = (
@@ -60,7 +64,13 @@ class ScoreQuestion(LiteLLMPydanticObjectBase):
 class BoxQuestion(LiteLLMPydanticObjectBase):
     type: Literal["box"]
     instructions: Annotated[
-        DecisionsJSON, Field(description="What to find, and in which image, such as 'the coffee mug in `photo`'")
+        DecisionsJSON,
+        Field(
+            description=(
+                "What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` "
+                "are named image_1, image_2 and so on, in the order they first appear"
+            )
+        ),
     ]
 
     model_config = ConfigDict(extra="allow", frozen=True)
@@ -187,7 +197,7 @@ class DecisionsRequestBody(_DecisionsRequestFields):
         DecisionsAssets | None,
         Field(
             description=(
-                "TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions "
+                "TypeSafe and Eevo only. Images keyed by a reference string. Write the reference in state, instructions "
                 "or criteria where the image belongs"
             )
         ),
@@ -204,8 +214,8 @@ class DecisionsFormRequest(_DecisionsRequestFields):
         Mapping[DecisionsAssetReference, DecisionsUploadedAsset | DecisionsAsset] | None,
         Field(
             description=(
-                "TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names "
-                "or inline. Write the reference in state, instructions or criteria where the image belongs"
+                "TypeSafe and Eevo only. Images keyed by a reference string, each sent as the multipart part its "
+                "`part` names or inline. Write the reference in state, instructions or criteria where the image belongs"
             )
         ),
     ] = None
@@ -266,8 +276,18 @@ class BoxAnswer(LiteLLMPydanticObjectBase):
     type: Literal["box"]
     box: Annotated[DecisionsBox | None, Field(description="Null when the model finds no such object in the image")]
     confidence: float | None = None
+    found: Annotated[
+        float | None,
+        Field(default=None, exclude_if=_is_none, description="How likely the object is in the image at all"),
+    ]
 
     model_config = ConfigDict(extra="allow", frozen=True)
+
+    @model_validator(mode="after")
+    def require_confidence_for_a_found_box(self) -> "BoxAnswer":
+        if self.box is not None and "confidence" not in self.model_fields_set:
+            raise ValueError("a box answer with a box needs a confidence")
+        return self
 
 
 DecisionAnswer: TypeAlias = Annotated[
@@ -537,6 +557,10 @@ class OpenAIBoxAnswer(LiteLLMPydanticObjectBase):
     name: str | None
     box: Annotated[DecisionsBox | None, Field(description="Null when the model finds no such object in the image")]
     confidence: float | None
+    found: Annotated[
+        float | None,
+        Field(default=None, exclude_if=_is_none, description="How likely the object is in the image at all"),
+    ]
 
     model_config = ConfigDict(frozen=True)
 
@@ -545,10 +569,6 @@ OpenAIDecisionAnswer: TypeAlias = Annotated[
     OpenAIPredicateAnswer | OpenAIChoiceAnswer | OpenAIScoreAnswer | OpenAIBoxAnswer | OpenAIRefusalAnswer,
     Field(discriminator="type"),
 ]
-
-
-def _is_none(value: object) -> bool:
-    return value is None
 
 
 class OpenAIDecisionCacheWriteTokensDetails(LiteLLMPydanticObjectBase):
@@ -705,6 +725,7 @@ class DecisionsIRScoreAnswer:
 class DecisionsIRBoxAnswer:
     box: DecisionsBox | None
     confidence: float | None
+    found: float | None = None
     extra: Mapping[str, object] = field(default_factory=lambda: _NO_EXTRA)
 
 

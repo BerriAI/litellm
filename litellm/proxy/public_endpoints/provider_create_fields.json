@@ -1657,15 +1657,15 @@
       {
         "key": "api_base",
         "label": "API Base",
-        "placeholder": null,
-        "tooltip": "Eevo endpoint. Use eu.eevo.io to run requests in the EU region.",
-        "required": true,
+        "placeholder": "EEVO_API_BASE, else https://eevo.io/api",
+        "tooltip": "Eevo endpoint. Use eu.eevo.io to run requests in the EU region. Leave empty to use the proxy's EEVO_API_BASE, else the global region.",
+        "required": false,
         "field_type": "select",
         "options": [
           "https://eevo.io/api",
           "https://eu.eevo.io/api"
         ],
-        "default_value": "https://eevo.io/api"
+        "default_value": null
       },
       {
         "key": "api_key",
