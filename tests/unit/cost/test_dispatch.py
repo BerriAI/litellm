@@ -2909,6 +2909,35 @@ def _transcription_lasting(seconds: float | None, response_ms: float = 2000) -> 
             id="rerank-per-query",
         ),
         pytest.param(
+            "cohere/rerank-v5.0-pro",
+            {"input_cost_per_token": 3e-6},
+            "rerank",
+            lambda: RerankResponse(id="rerank", results=[], meta={"billed_units": {"input_tokens": 42}}),
+            "",
+            42 * 3e-6,
+            id="rerank-per-token-cohere",
+        ),
+        pytest.param(
+            "azure_ai/cohere-rerank-v5-pro",
+            {"input_cost_per_token": 3e-6},
+            "rerank",
+            lambda: RerankResponse(id="rerank", results=[], meta={"billed_units": {"input_tokens": 42}}),
+            "",
+            42 * 3e-6,
+            id="rerank-per-token-azure-ai",
+        ),
+        pytest.param(
+            "cohere/rerank-v4.0-pro",
+            {"input_cost_per_query": 0.0125, "input_cost_per_token": 3e-6},
+            "rerank",
+            lambda: RerankResponse(
+                id="rerank", results=[], meta={"billed_units": {"search_units": 2, "input_tokens": 42}}
+            ),
+            "",
+            2 * 0.0125,
+            id="rerank-per-query-wins-over-per-token",
+        ),
+        pytest.param(
             "mistral/mistral-ocr-latest",
             {"ocr_cost_per_page": 0.01, "input_cost_per_token": 1e-6},
             "ocr",
