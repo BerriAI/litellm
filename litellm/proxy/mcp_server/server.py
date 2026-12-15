@@ -751,7 +751,7 @@ if MCP_AVAILABLE:
         """The SDK's own middleware, its OpenTelemetry span, kept off the ``_meta`` trace context of a proxy that
         ignores context propagation, so its spans parent the way they do for a message that carries none."""
 
-        async def middleware(ctx: ServerRequestContext, call_next: CallNext) -> HandlerResult:
+        async def middleware(ctx: ServerRequestContext[object], call_next: CallNext) -> HandlerResult:
             if not _otel_ignores_context_propagation():
                 return await sdk(ctx, call_next)
             return await sdk(replace(ctx, meta=None), lambda _without_meta: call_next(ctx))
