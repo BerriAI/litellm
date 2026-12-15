@@ -232,7 +232,7 @@ def _error_label(error: Exception) -> str:
 
     if _is_lock_timeout(error):
         return _LOCK_TIMEOUT
-    if "due to statement timeout" in str(error):
+    if PrismaDBExceptionHandler.is_statement_timeout_error(error):
         return _STATEMENT_TIMEOUT
     sqlstate: Final = PrismaDBExceptionHandler.postgres_sqlstate(error)
     name: Final = type(error).__name__
