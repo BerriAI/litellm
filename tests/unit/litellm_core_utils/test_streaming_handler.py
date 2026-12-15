@@ -5903,6 +5903,43 @@ async def test_cached_response_without_choices_streams_a_single_stop_chunk(
     assert all(choice.delta.content in (None, "") for chunk in chunks for choice in chunk.choices)
 
 
+def test_openai_stream_with_two_tool_calling_choices_finishes_both_as_tool_calls(logging_obj: Logging) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [
+                        {
+                            "index": index,
+                            "delta": {
+                                "role": "assistant",
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": f"call_{index}",
+                                        "type": "function",
+                                        "function": {"name": "get_weather", "arguments": "{}"},
+                                    }
+                                ],
+                            },
+                            "finish_reason": None,
+                        }
+                    ]
+                )
+                for index in (0, 1)
+            ),
+            *(_openai_chat_chunk([{"index": index, "delta": {}, "finish_reason": "stop"}]) for index in (0, 1)),
+        ),
+    )
+
+    assert sorted(
+        (choice.index, choice.finish_reason)
+        for choice in chain.from_iterable(chunk.choices for chunk in emitted)
+        if choice.finish_reason
+    ) == [(0, "tool_calls"), (1, "tool_calls")], emitted
+
+
 @pytest.mark.parametrize("replay_order", [(0, 1), (1, 0)], ids=["zero-then-one", "one-then-zero"])
 def test_cached_stream_with_two_choices_finishes_each_choice_once_with_its_own_reason(
     logging_obj: Logging, replay_order: tuple[int, int]

@@ -2563,21 +2563,29 @@ class CustomStreamWrapper:
         _apply_choice_fields(choice, {field: received[field] for field in fields if field in received})
 
     def _finish_sibling_choice(self, choice: StreamingChoices, finish_reason: str) -> None:
-        choice.finish_reason = map_finish_reason(finish_reason)  # rebind-ok: chunks are built in place here
+        choice.finish_reason = self._normalize_tool_call_finish_reason(  # rebind-ok: chunks are built in place here
+            map_finish_reason(finish_reason), choice.index
+        )
         self._apply_finish_choice_fields(choice)
 
     def _finish_batched_sibling_choices(
         self, model_response: ModelResponseStream, response_obj: Mapping[str, object]
     ) -> None:
-        emitted: Final = {choice.index: choice for choice in model_response.choices}
-        for index, finish_reason in _finish_reasons_by_index(response_obj.get("original_chunk")).items():
-            if index in (_CLOSING_CHOICE_INDEX, model_response.choices[0].index):
-                continue
-            choice = emitted.get(index)
-            if choice is None:
-                choice = StreamingChoices(index=index, delta=Delta(content=None))
-                model_response.choices.append(choice)
-            self._finish_sibling_choice(choice, finish_reason)
+        handled_indices: Final = (_CLOSING_CHOICE_INDEX, model_response.choices[0].index)
+        sibling_finish_reasons: Final = {
+            index: finish_reason
+            for index, finish_reason in _finish_reasons_by_index(response_obj.get("original_chunk")).items()
+            if index not in handled_indices
+        }
+        emitted_indices: Final = frozenset(choice.index for choice in model_response.choices)
+        model_response.choices.extend(
+            StreamingChoices(index=index, delta=Delta(content=None))
+            for index in sibling_finish_reasons
+            if index not in emitted_indices
+        )
+        for choice in model_response.choices:
+            if choice.index in sibling_finish_reasons:
+                self._finish_sibling_choice(choice, sibling_finish_reasons[choice.index])
 
     def _streams_past_the_pending_finish(
         self, model_response: ModelResponseStream, response_obj: Mapping[str, object], upstream_index: int
