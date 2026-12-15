@@ -87,7 +87,7 @@ def rig(
             "LITELLM_OTEL_V2": "true",
             "OTEL_IGNORE_CONTEXT_PROPAGATION": request.param,
             "ANTHROPIC_API_BASE": upstream.url,
-            "ANTHROPIC_API_KEY": "sk-ant-synthetic",
+            "ANTHROPIC_API_KEY": "synthetic-provider-key",
         }
         with owned_proxy(
             base, directory, environment, config=_with_relays(otel_audit_config(directory, {}), upstream.url)

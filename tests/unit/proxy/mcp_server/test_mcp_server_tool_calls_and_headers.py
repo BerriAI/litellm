@@ -9729,7 +9729,6 @@ async def test_mcp_sdk_spans_leave_the_meta_trace_and_baggage_when_the_proxy_ign
     monkeypatch.setenv("LITELLM_OTEL_V2", "true")
     monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
     is_otel_v2_enabled.cache_clear()
-    handled_meta: Final[list[object]] = []
     headers: Final = {"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-11-25"}
     meta: Final = {
         "traceparent": f"00-{caller_trace}-2222222222222222-01",
@@ -9738,9 +9737,8 @@ async def test_mcp_sdk_spans_leave_the_meta_trace_and_baggage_when_the_proxy_ign
     }
 
     async def call_tool(ctx: ServerRequestContext[object, object], params: CallToolRequestParams) -> CallToolResult:
-        handled_meta.append(ctx.meta)
         with tracer.start_as_current_span("tool-handler"):
-            return CallToolResult(content=[TextContent(type="text", text="done")])
+            return CallToolResult(content=[TextContent(type="text", text="done" if ctx.meta == meta else "no meta")])
 
     async def initialized_session(client: httpx2.AsyncClient) -> dict[str, str]:
         initialized: Final = await client.post(
@@ -9801,7 +9799,6 @@ async def test_mcp_sdk_spans_leave_the_meta_trace_and_baggage_when_the_proxy_ign
     assert handler.parent is not None
     assert (handler.context.trace_id, handler.parent.span_id) == (sdk.context.trace_id, sdk.context.span_id)
     assert sdk.attributes.get("litellm.team.id") == (None if ignored else "team-from-meta"), dict(sdk.attributes)
-    assert handled_meta == [meta], handled_meta
 
 
 @pytest.mark.asyncio
