@@ -883,23 +883,46 @@ def test_guardrails_removing_different_file_plugins_share_one_plugin_lookup() ->
     assert get_mapping_from_secret_type_to_class() is lookup
 
 
-def test_default_guardrail_keeps_scanning_after_a_custom_plugin_reuses_its_detection_type(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "base_import,text,redacted",
+    [
+        (
+            "from detect_secrets.plugins.aws import AWSKeyDetector as Base",
+            f"AWS_ACCESS_KEY_ID={AWS_KEY}",
+            "AWS_ACCESS_KEY_ID=[REDACTED]",
+        ),
+        (
+            "from litellm_enterprise.enterprise_callbacks.secrets_plugins.credential_keyword"
+            " import CredentialKeywordDetector as Base",
+            f"password={PASSWORDS[0]}",
+            "password=[REDACTED]",
+        ),
+    ],
+    ids=["builtin-detection-type", "bundled-file-detection-type"],
+)
+def test_guardrails_whose_plugins_share_a_detection_type_keep_scanning(
+    tmp_path: Path, base_import: str, text: str, redacted: str
+) -> None:
     get_mapping_from_secret_type_to_class.cache_clear()
-    plugin_file: Final = tmp_path / "subclassed_aws.py"
-    plugin_file.write_text(
-        "from detect_secrets.plugins.aws import AWSKeyDetector\n\n\nclass SubclassedAWSKeyDetector(AWSKeyDetector):\n    pass\n"
+    plugin_file: Final = tmp_path / "custom_plugin.py"
+    plugin_file.write_text(f"{base_import}\n\n\nclass CustomDetector(Base):\n    pass\n")
+    trimmed: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="trimmed",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": "AWSKeyDetector"}]},
     )
     custom: Final = _ENTERPRISE_SecretDetection(
         guardrail_name="custom",
         event_hook="pre_call",
         default_on=True,
-        detect_secrets_config={"plugins_used": [{"name": "SubclassedAWSKeyDetector", "path": f"file://{plugin_file}"}]},
+        detect_secrets_config={"plugins_used": [{"name": "CustomDetector", "path": f"file://{plugin_file}"}]},
     )
 
-    assert _guardrail().redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}") == "AWS_ACCESS_KEY_ID=[REDACTED]"
-    with pytest.raises(TypeError):
-        custom.redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}")
-    assert _guardrail().redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}") == "AWS_ACCESS_KEY_ID=[REDACTED]"
+    assert trimmed.redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}") == "AWS_ACCESS_KEY_ID=[REDACTED]"
+    for _ in range(2):
+        assert custom.redact_text(text) == redacted
+        assert _guardrail().redact_text(text) == redacted
 
 
 @pytest.mark.parametrize("minimum_length", ["12", 0, -1, 1.5], ids=["string", "zero", "negative", "float"])

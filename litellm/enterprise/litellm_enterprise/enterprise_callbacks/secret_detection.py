@@ -544,12 +544,10 @@ def _temp_file(text: str) -> Generator[str, None, None]:
 
 
 def _register_plugin_classes() -> None:
-    """Add the configured file plugins missing from detect-secrets' process-wide plugin
-    class lookup, which holds only the file plugins of the first scan's settings. A
-    detection type already in the lookup keeps its class."""
+    """Merge the plugin classes the current settings use into detect-secrets' process-wide
+    plugin class lookup, which another guardrail's settings may have built or changed."""
     from detect_secrets.core.plugins.util import (
         get_mapping_from_secret_type_to_class,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
-        get_plugins_from_file,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
     )
     from detect_secrets.settings import (
         get_settings,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
@@ -557,10 +555,8 @@ def _register_plugin_classes() -> None:
 
     lookup: Final = get_mapping_from_secret_type_to_class()  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
     registered: Final = {plugin.__name__ for plugin in lookup.values()}  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
-    for name, plugin in get_settings().plugins.items():  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
-        if name not in registered and "path" in plugin:
-            for plugin_class in get_plugins_from_file(plugin["path"].removeprefix("file://")):  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # detect-secrets is not installed for type checking
-                lookup.setdefault(plugin_class.secret_type, plugin_class)  # pyright: ignore[reportUnknownMemberType]  # detect-secrets is not installed for type checking
+    if not registered.issuperset(get_settings().plugins):  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
+        lookup.update(get_mapping_from_secret_type_to_class.__wrapped__())  # pyright: ignore[reportUnknownMemberType]  # detect-secrets is not installed for type checking
 
 
 def _scan_lines(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
