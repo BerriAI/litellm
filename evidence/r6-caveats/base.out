@@ -1,0 +1,34 @@
+sync exit=0
+Uninstalled 1 package in 3ms
+Installed 1 package in 20ms
+ ~ litellm==1.115.0 (from file:///home/yucheng_berri_ai/w/lit11195-base3-85194dda)
+imports ok /home/yucheng_berri_ai/w/lit11195-base3-85194dda/litellm/__init__.py
+prisma exit=0
+tree /home/yucheng_berri_ai/w/lit11195-base3-85194dda/litellm/__init__.py ABSENT
+readiness 200
+claude cached plain -> {"error":{"message":"litellm.BadRequestError: AnthropicException - {\"type\":\"error\",\"e  call_id=585b2591-a540-4369-acc2-b1490adb31b1
+claude cached no-log -> {"error":{"message":"litellm.BadRequestError: AnthropicException - {\"type\":\"error\",\"e  call_id=98f7d904-2614-4164-9f81-814f07a819d3
+claude cached redaction header -> {"error":{"message":"litellm.BadRequestError: AnthropicException - {\"type\":\"error\",\"e  call_id=494d1c53-cc5f-4dd6-b0f0-1dcc2d8684b0
+openai chat no-log -> {"id":"chatcmpl-EvFZKVFiDbb8erAhreeo1Ur3ThBzp","created":1797313250,"model":"gpt-mini","ob  call_id=2fade101-c9d9-4700-b7fa-9172ca40318e
+--- what each hook received (prompt = the request's marker)
+claude cached plain: events=5
+    post_api_call  messages_prompt=True raw_request_prompt=False additional_args_prompt=False raw_request_typed_dict_prompt=False raw_response='<coroutine object AnthropicChatCompletion.completion.<locals'
+    pre_api_call   messages_prompt=True raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response='<coroutine object AnthropicChatCompletion.completion.<locals'
+    post_api_call  messages_prompt=True raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response="Client error '400 Bad Request' for url 'https://api.anthropi"
+    failure        messages_prompt=True raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response="Client error '400 Bad Request' for url 'https://api.anthropi"
+    prompt_cache_alert update=DeploymentReset event=None prefix=CacheablePrefix body_keys=['max_tokens', 'messages', 'model', 'system'] original_response_redacted=False
+claude cached no-log: events=3
+    post_api_call  messages_prompt=True raw_request_prompt=False additional_args_prompt=False raw_request_typed_dict_prompt=False raw_response='<coroutine object AnthropicChatCompletion.completion.<locals'
+    pre_api_call   messages_prompt=True raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response='<coroutine object AnthropicChatCompletion.completion.<locals'
+    post_api_call  messages_prompt=True raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response="Client error '400 Bad Request' for url 'https://api.anthropi"
+claude cached redaction header: events=5
+    post_api_call  messages_prompt=False raw_request_prompt=False additional_args_prompt=False raw_request_typed_dict_prompt=False raw_response='<coroutine object AnthropicChatCompletion.completion.<locals'
+    pre_api_call   messages_prompt=False raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response='<coroutine object AnthropicChatCompletion.completion.<locals'
+    post_api_call  messages_prompt=False raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response="Client error '400 Bad Request' for url 'https://api.anthropi"
+    failure        messages_prompt=False raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response="Client error '400 Bad Request' for url 'https://api.anthropi"
+    prompt_cache_alert update=DeploymentReset event=None prefix=CacheablePrefix body_keys=['max_tokens', 'messages', 'model', 'system'] original_response_redacted=False
+openai chat no-log: events=2
+    pre_api_call   messages_prompt=True raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response='None'
+    post_api_call  messages_prompt=True raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response='{"id": "chatcmpl-EvFZKVFiDbb8erAhreeo1Ur3ThBzp", "choices": '
+leftover proxy processes: 0
+cvm exit=0
