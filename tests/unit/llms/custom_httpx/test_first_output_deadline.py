@@ -1,19 +1,39 @@
+import gc
 import queue
+import select
+import socket
+import threading
 import time
+import weakref
 from collections.abc import Callable, Iterator
-from typing import Final
+from typing import Final, TypeAlias
 
+import httpcore
 import httpx
 import pytest
 from pydantic import TypeAdapter
 
-from litellm.llms.custom_httpx.first_output_deadline import call_due_by, first_output_deadline_hooks
+from litellm.llms.custom_httpx.first_output_deadline import (
+    FirstOutputDue,
+    call_due_by,
+    first_output_deadline_hooks,
+    first_output_miss_or,
+    outside_first_output_deadline,
+)
 
 _CALLERS_TIMEOUTS: Final = httpx.Timeout(connect=5, read=None, write=2000, pool=None)
 _FAR_OFF: Final = 1000.0
 _TIMEOUTS: Final = TypeAdapter(dict[str, float | None])
 
-type _Timeouts = dict[str, float | None]
+_Timeouts: TypeAlias = dict[str, float | None]
+
+
+class _Missed(Exception):
+    pass
+
+
+def _due(at: float) -> FirstOutputDue:
+    return FirstOutputDue(at=at, missed=_Missed)
 
 
 def _timeouts_of(request: httpx.Request) -> _Timeouts:
@@ -47,7 +67,7 @@ def _timeouts_in_effect(due_at: float | None) -> tuple[_Timeouts, _Timeouts]:
     if due_at is None:
         send_and_read()
     else:
-        call_due_by(due_at, send_and_read)
+        call_due_by(_due(due_at), send_and_read)
     return seen.get_nowait(), seen.get_nowait()
 
 
@@ -70,10 +90,162 @@ def test_a_request_outside_any_first_output_deadline_keeps_the_callers_own_timeo
 def test_a_request_made_after_its_first_output_deadline_times_out_without_being_sent() -> None:
     seen: Final = queue.SimpleQueue[_Timeouts]()
     with pytest.raises(httpx.TimeoutException):
-        call_due_by(time.monotonic() - 1, _send_and_read(seen))
+        call_due_by(_due(time.monotonic() - 1), _send_and_read(seen))
     assert seen.empty()
 
 
 def test_a_first_output_deadline_stops_applying_once_the_call_it_bounds_returns() -> None:
-    assert call_due_by(time.monotonic() - 1, lambda: "answered") == "answered"
+    assert call_due_by(_due(time.monotonic() - 1), lambda: "answered") == "answered"
     assert _timeouts_in_effect(None) == (_CALLERS_TIMEOUTS.as_dict(), _CALLERS_TIMEOUTS.as_dict())
+
+
+def test_a_failure_callback_sending_a_request_after_its_calls_first_output_deadline_sends_it_with_its_own_timeouts() -> (
+    None
+):
+    seen: Final = queue.SimpleQueue[_Timeouts]()
+    send_and_read: Final = _send_and_read(seen)
+
+    def logged_by_a_callback() -> None:
+        with outside_first_output_deadline():
+            send_and_read()
+
+    call_due_by(_due(time.monotonic() - 1), logged_by_a_callback)
+    assert (seen.get_nowait(), seen.get_nowait()) == (_CALLERS_TIMEOUTS.as_dict(), _CALLERS_TIMEOUTS.as_dict())
+
+
+@pytest.mark.parametrize(
+    "due_at, missed",
+    ((time.monotonic() - 1, True), (time.monotonic() + _FAR_OFF, False), (None, False)),
+    ids=("after-the-deadline", "before-the-deadline", "outside-any-deadline"),
+)
+def test_a_call_failing_after_its_first_output_deadline_fails_with_the_deadlines_miss(
+    due_at: float | None, missed: bool
+) -> None:
+    error: Final = RuntimeError("read timed out")
+
+    def fail() -> Exception:
+        return first_output_miss_or(error)
+
+    reported: Final = fail() if due_at is None else call_due_by(_due(due_at), fail)
+    assert isinstance(reported, _Missed) is missed
+    assert (reported is error) is not missed
+
+
+class _SocketBody(httpx.SyncByteStream):
+    def __init__(self, connection: socket.socket) -> None:
+        self._connection: Final = connection
+
+    def __iter__(self) -> Iterator[bytes]:
+        while chunk := self._connection.recv(65536):
+            yield chunk
+
+
+class _SocketStream(httpcore.NetworkStream):
+    def __init__(self, connection: socket.socket) -> None:
+        self._connection: Final = connection
+
+    def get_extra_info(self, info: str) -> object:
+        return self._connection if info == "socket" else None
+
+
+def _client_over(connection: socket.socket) -> httpx.Client:
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, stream=_SocketBody(connection), extensions={"network_stream": _SocketStream(connection)}
+        )
+
+    return httpx.Client(transport=httpx.MockTransport(answer), event_hooks=first_output_deadline_hooks())
+
+
+def _peer_saw_the_connection_end(upstream: socket.socket) -> bool:
+    readable, _, _ = select.select([upstream], [], [], 0)
+    return bool(readable) and upstream.recv(1) == b""
+
+
+@pytest.mark.parametrize("first_output_arrived", (False, True), ids=("cut-before-first-output", "first-output-arrived"))
+def test_a_cut_shuts_down_the_connections_its_call_opened_until_its_first_output_arrives(
+    first_output_arrived: bool,
+) -> None:
+    upstream, connection = socket.socketpair()
+    due: Final = _due(time.monotonic() + _FAR_OFF)
+    with upstream, connection, _client_over(connection) as client:
+        response: Final = call_due_by(
+            due, lambda: client.send(client.build_request("POST", "http://provider.test/stream"), stream=True)
+        )
+        if first_output_arrived:
+            due.settle()
+        due.cut()
+
+        assert _peer_saw_the_connection_end(upstream) is not first_output_arrived
+        response.close()
+
+
+def _send_over(client: httpx.Client) -> httpx.Response:
+    return client.send(client.build_request("POST", "http://provider.test/stream"), stream=True)
+
+
+def test_a_cut_shuts_down_every_connection_its_call_left_open() -> None:
+    first_upstream, first_connection = socket.socketpair()
+    second_upstream, second_connection = socket.socketpair()
+    due: Final = _due(time.monotonic() + _FAR_OFF)
+    with (
+        first_upstream,
+        first_connection,
+        second_upstream,
+        second_connection,
+        _client_over(first_connection) as first_client,
+        _client_over(second_connection) as second_client,
+    ):
+        responses: Final = call_due_by(due, lambda: (_send_over(first_client), _send_over(second_client)))
+        due.cut()
+
+        assert (_peer_saw_the_connection_end(first_upstream), _peer_saw_the_connection_end(second_upstream)) == (
+            True,
+            True,
+        )
+        for response in responses:
+            response.close()
+
+
+def test_a_cut_wakes_a_read_left_waiting_on_a_silent_connection() -> None:
+    upstream, connection = socket.socketpair()
+    due: Final = _due(time.monotonic() + _FAR_OFF)
+    with upstream, connection, _client_over(connection) as client:
+        response: Final = call_due_by(due, lambda: _send_over(client))
+        waiting_read: Final = threading.Thread(target=response.read, daemon=True)
+        waiting_read.start()
+        due.cut()
+        waiting_read.join(timeout=5)
+
+        assert not waiting_read.is_alive()
+
+
+@pytest.mark.parametrize("released_by", ("settle", "cut", "close", "settled-before-it-opened"))
+def test_a_first_output_deadline_holds_no_response_once_its_call_settles_or_the_response_closes(
+    released_by: str,
+) -> None:
+    upstream, connection = socket.socketpair()
+    due: Final = _due(time.monotonic() + _FAR_OFF)
+    with upstream, connection, _client_over(connection) as client:
+
+        def opened() -> "weakref.ref[httpx.Response]":
+            response: Final = client.send(client.build_request("POST", "http://provider.test/stream"), stream=True)
+            if released_by == "close":
+                response.close()
+            return weakref.ref(response)
+
+        if released_by == "settled-before-it-opened":
+            due.settle()
+        held: Final = call_due_by(due, opened)
+        match released_by:
+            case "settle":
+                due.settle()
+            case "cut":
+                due.cut()
+            case "close":
+                _ = call_due_by(due, opened)
+            case _:
+                pass
+        _ = gc.collect()
+
+        assert held() is None

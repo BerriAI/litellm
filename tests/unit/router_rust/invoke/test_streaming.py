@@ -1,9 +1,12 @@
 import asyncio
+import gc
+import itertools
 import queue
 import select
 import socket
 import threading
 import time
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import replace
 from datetime import datetime
@@ -17,8 +20,8 @@ import pytest
 import pytest_asyncio
 from openai import AsyncOpenAI, AsyncStream, OpenAI, Stream
 from openai.types import ImageGenCompletedEvent
-from openai.types.chat import ChatCompletionChunk
 from openai.types.audio import TranscriptionStreamEvent
+from openai.types.chat import ChatCompletionChunk
 
 import litellm
 from litellm.caching.redis_cache import RedisCache
@@ -41,6 +44,7 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicStreamIterator
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
+from litellm.llms.custom_httpx.first_output_deadline import first_output_deadline_hooks
 from litellm.llms.custom_httpx.sse_lines import iter_sse_lines
 from litellm.llms.custom_httpx.stream_close import (
     AsyncStreamThatClosesItsResponse,
@@ -61,14 +65,17 @@ from litellm.router_rust.core import RustCore
 from litellm.router_rust.invoke.streaming import (
     FirstOutputDeadline,
     StreamAttempt,
+    SyncFirstOutputDeadline,
     _chat_cache_read_tokens,
     _chat_total_tokens,
     _FirstChunk,
     _logged_cache_read_tokens,
     _responses_usage,
+    _sync_first_output_deadline_in,
     _until_first_output,
     _usage_cache_read_tokens,
     _usage_total_tokens,
+    answered_before_sync,
     close_unclaimed_attempt_stream,
     close_unclaimed_attempt_stream_sync,
     first_output_deadline,
@@ -1199,8 +1206,8 @@ def _cached_chat_stream(
     )
 
 
-def _deadline_in(seconds: float) -> FirstOutputDeadline:
-    return FirstOutputDeadline(seconds=seconds, at=time.monotonic() + seconds)
+def _deadline_in(stream_attempt: StreamAttempt, seconds: float) -> SyncFirstOutputDeadline:
+    return _sync_first_output_deadline_in(_chat_attempt(stream_attempt), seconds)
 
 
 @pytest.mark.parametrize(
@@ -1230,7 +1237,7 @@ def test_a_sync_chat_stream_missing_its_first_output_deadline_raises_a_marked_ti
         return held
 
     stream: Final = _cached_chat_stream(None, fetch) if phase == "fetching" else _cached_chat_stream(held)
-    deadline: Final = _deadline_in(-1 if phase == "already_expired" else 0.5)
+    deadline: Final = _deadline_in(stream_attempt, -1 if phase == "already_expired" else 0.5)
 
     with pytest.raises(litellm.Timeout, match="stream_ttft_timeout") as raised:
         open_attempt_stream_sync(_chat_attempt(stream_attempt, caller), stream, deadline)
@@ -1319,7 +1326,7 @@ def test_a_sync_chat_stream_cut_at_its_first_output_deadline_shuts_down_its_sile
             open_attempt_stream_sync(
                 _chat_attempt(stream_attempt),
                 _cached_chat_stream(source_over(_response_over(body, connection))),
-                _deadline_in(0.3),
+                _deadline_in(stream_attempt, 0.3),
             )
         readable, _, _ = select.select([upstream], [], [], 2)
 
@@ -1327,6 +1334,74 @@ def test_a_sync_chat_stream_cut_at_its_first_output_deadline_shuts_down_its_sile
         assert upstream.recv(1) == b""
         assert time.monotonic() - started < 1.5
         assert body.closed.wait(timeout=2)
+
+
+def _provider_client_over(connection: socket.socket) -> httpx.Client:
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, stream=_ConnectionBody(connection), extensions={"network_stream": _ConnectionStream(connection)}
+        )
+
+    return httpx.Client(transport=httpx.MockTransport(answer), event_hooks=first_output_deadline_hooks())
+
+
+def _provider_lines(provider_client: httpx.Client, reads_first_line: bool) -> Iterator[ModelResponseStream]:
+    response: Final = provider_client.send(provider_client.build_request("POST", "http://upstream/stream"), stream=True)
+    lines: Final = response.iter_lines()
+    first: Final = (next(lines),) if reads_first_line else ()
+    return (_chat_chunk(content=line) for line in itertools.chain(first, lines))
+
+
+@pytest.mark.parametrize(
+    "opened_by, reads_first_line",
+    (("call", False), ("fetch", False), ("call", True), ("fetch", True)),
+    ids=("opened-by-the-call", "fetched-after-the-call", "read-by-the-call", "read-by-the-fetch"),
+)
+def test_a_sync_chat_stream_cut_at_its_first_output_deadline_shuts_down_a_connection_its_provider_iterator_hides(
+    stream_attempt: StreamAttempt, opened_by: str, reads_first_line: bool
+) -> None:
+    upstream, connection = socket.socketpair()
+    with upstream, connection, _provider_client_over(connection) as provider_client:
+        attempt: Final = _chat_attempt(stream_attempt)
+        deadline: Final = _deadline_in(stream_attempt, 1)
+
+        def call() -> CustomStreamWrapper:
+            if opened_by == "fetch":
+                return _cached_chat_stream(None, lambda *, client: _provider_lines(provider_client, reads_first_line))
+            return _cached_chat_stream(_provider_lines(provider_client, reads_first_line))
+
+        answered: Final = answered_before_sync(call, deadline, attempt)
+        if isinstance(answered, CustomStreamWrapper):
+            with pytest.raises(litellm.Timeout, match="stream_ttft_timeout"):
+                open_attempt_stream_sync(attempt, answered, deadline)
+        else:
+            assert opened_by == "call" and reads_first_line, answered
+        readable, _, _ = select.select([upstream], [], [], 2)
+
+        assert readable, "the connection stays open 2s past the 1s deadline while its upstream is silent"
+        assert upstream.recv(1) == b""
+
+
+def test_a_sync_chat_stream_first_read_after_its_first_output_deadline_shuts_down_a_connection_its_call_opened(
+    stream_attempt: StreamAttempt,
+) -> None:
+    upstream, connection = socket.socketpair()
+    with upstream, connection, _provider_client_over(connection) as provider_client:
+        attempt: Final = _chat_attempt(stream_attempt)
+        deadline: Final = _deadline_in(stream_attempt, 1)
+        passed_at: Final = time.monotonic() + 1
+        answered: Final = answered_before_sync(
+            lambda: _cached_chat_stream(_provider_lines(provider_client, reads_first_line=False)), deadline, attempt
+        )
+        assert isinstance(answered, CustomStreamWrapper), answered
+        time.sleep(max(0.0, passed_at - time.monotonic()))
+
+        with pytest.raises(litellm.Timeout, match="stream_ttft_timeout"):
+            open_attempt_stream_sync(attempt, answered, deadline)
+        readable, _, _ = select.select([upstream], [], [], 2)
+
+        assert readable, "the connection stays open 2s past the deadline while its upstream is silent"
+        assert upstream.recv(1) == b""
 
 
 def test_a_sync_chat_stream_cut_at_its_first_output_deadline_without_a_reachable_connection_closes_on_its_next_read(
@@ -1340,7 +1415,7 @@ def test_a_sync_chat_stream_cut_at_its_first_output_deadline_without_a_reachable
             open_attempt_stream_sync(
                 _chat_attempt(stream_attempt),
                 _cached_chat_stream(_openai_sdk_stream(_response_over(body, None))),
-                _deadline_in(0.3),
+                _deadline_in(stream_attempt, 0.3),
             )
         upstream.settimeout(0.3)
 
@@ -1353,12 +1428,44 @@ def test_a_sync_chat_stream_cut_at_its_first_output_deadline_without_a_reachable
         assert body.closed.wait(timeout=2)
 
 
+def test_a_sync_chat_stream_whose_first_output_arrived_leaves_no_response_held_by_its_first_output_deadline(
+    stream_attempt: StreamAttempt,
+) -> None:
+    upstream, connection = socket.socketpair()
+    with upstream, connection, _provider_client_over(connection) as provider_client:
+        attempt: Final = _chat_attempt(stream_attempt)
+        deadline: Final = _deadline_in(stream_attempt, 60)
+        opened: Final = queue.SimpleQueue["weakref.ref[httpx.Response]"]()
+
+        def call() -> CustomStreamWrapper:
+            response: Final = provider_client.send(
+                provider_client.build_request("POST", "http://upstream/stream"), stream=True
+            )
+            opened.put(weakref.ref(response))
+            return _cached_chat_stream(
+                SyncStreamThatClosesItsResponse((_chat_chunk(content=line) for line in response.iter_lines()), response)
+            )
+
+        upstream.sendall(b"hi\n")
+        upstream.shutdown(socket.SHUT_WR)
+        stream: Final = open_attempt_stream_sync(attempt, answered_before_sync(call, deadline, attempt), deadline)
+        assert isinstance(stream, Iterator)
+        streamed: Final = tuple(chunk.choices[0].delta.content for chunk in cast(Iterator[ModelResponseStream], stream))
+        del stream
+        _ = gc.collect()
+
+        assert "hi" in streamed
+        assert opened.get_nowait()() is None
+
+
 def _upstream_broke() -> Iterator[ModelResponseStream]:
     raise RuntimeError("upstream broke")
     yield _chat_chunk(content="never")
 
 
-def _streamed(stream_attempt: StreamAttempt, source: CustomStreamWrapper, deadline: FirstOutputDeadline | None) -> object:
+def _streamed(
+    stream_attempt: StreamAttempt, source: CustomStreamWrapper, deadline: SyncFirstOutputDeadline | None
+) -> object:
     try:
         stream: Final = open_attempt_stream_sync(_chat_attempt(stream_attempt), source, deadline)
         assert isinstance(stream, Iterator)
@@ -1388,7 +1495,7 @@ def test_a_sync_chat_stream_under_a_first_output_deadline_streams_what_it_stream
 ) -> None:
     unbounded: Final = _streamed(stream_attempt, make_source(), None)
     assert unbounded
-    assert _streamed(stream_attempt, make_source(), _deadline_in(60)) == unbounded
+    assert _streamed(stream_attempt, make_source(), _deadline_in(stream_attempt, 60)) == unbounded
 
 
 def test_a_sync_chat_stream_without_a_first_output_deadline_opens_on_its_first_chunk(
@@ -1452,11 +1559,14 @@ class _OutcomeLog(CustomLogger):
         super().__init__()
         self.failures: tuple[tuple[object, object], ...] = ()
         self.successes: tuple[object, ...] = ()
+        self.success_exceptions: tuple[object, ...] = ()
         self._logged: Final = threading.Condition()
 
     def log_success_event(self, kwargs: object, response_obj: object, start_time: object, end_time: object) -> None:
+        exception: Final = cast(dict[str, object], kwargs).get("exception")  # cast-ok: litellm's model_call_details
         with self._logged:
             self.successes = (*self.successes, _logged_model_id(kwargs))
+            self.success_exceptions = (*self.success_exceptions, exception)
             self._logged.notify_all()
 
     def log_failure_event(self, kwargs: object, response_obj: object, start_time: object, end_time: object) -> None:
@@ -1541,13 +1651,14 @@ def test_a_sync_router_stream_past_its_first_output_deadline_is_logged_and_count
         model="primary", messages=[{"role": "user", "content": "hi"}], stream=True, **_request_logging(shared_logging)
     )
     text: Final = _streamed_text(stream)
-    outcome_log.wait_for(failures=1)
+    outcome_log.wait_for(failures=1, successes=1)
 
     assert text == "fallback"
     assert tuple((model_id, type(error)) for model_id, error in outcome_log.failures) == (
         ("ttft-primary", litellm.Timeout),
     )
     assert is_stream_ttft_expiry(cast(BaseException, outcome_log.failures[0][1]))  # cast-ok: checked above
+    assert outcome_log.success_exceptions == (None,)
     assert router.health().failures_this_minute("ttft-primary") == 1
     release.set()
     assert closed.wait(timeout=_WAIT_AT_MOST)
@@ -1594,7 +1705,6 @@ def test_a_sync_router_call_answering_after_its_first_output_deadline_logs_one_p
     held_call: Final = held.callers.get(timeout=_WAIT_AT_MOST)
     held_call.join(timeout=_WAIT_AT_MOST)
     outcome_log.wait_for(failures=1, successes=1)
-    logged_miss: Final = shared_logging or not fails_late
 
     assert text == "fallback"
     assert not answered_by_then, "the fallback was served only after the held primary answered"
@@ -1603,9 +1713,44 @@ def test_a_sync_router_call_answering_after_its_first_output_deadline_logs_one_p
     assert not held_call.is_alive()
     assert held.closed.is_set() is not fails_late
     assert tuple(model_id for model_id, _ in outcome_log.failures) == ("ttft-primary",)
-    assert is_stream_ttft_expiry(cast(BaseException, outcome_log.failures[0][1])) is logged_miss  # cast-ok: see above
+    assert is_stream_ttft_expiry(cast(BaseException, outcome_log.failures[0][1]))  # cast-ok: see above
     assert outcome_log.successes == ("ttft-fallback",)
+    assert outcome_log.success_exceptions == (None,)
     assert tuple(logging.completion_start_time for logging in request_logging.values()) == fallback_first_output_at
+
+
+class _CallbackSendingARequest(CustomLogger):
+    def __init__(self, callback_client: httpx.Client) -> None:
+        super().__init__()
+        self._callback_client: Final = callback_client
+        self.sent: Final = queue.SimpleQueue[str]()
+
+    def log_failure_event(self, kwargs: object, response_obj: object, start_time: object, end_time: object) -> None:
+        try:
+            response: Final = self._callback_client.post("http://callback.test/log", json={})
+        except httpx.HTTPError as error:
+            self.sent.put(type(error).__name__)
+            return
+        self.sent.put(str(response.status_code))
+
+
+def test_a_failure_callback_sending_a_request_after_a_sync_router_calls_first_output_deadline_gets_its_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release: Final = threading.Event()
+    callback_client: Final = httpx.Client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200)), event_hooks=first_output_deadline_hooks()
+    )
+    callback: Final = _CallbackSendingARequest(callback_client)
+    router: Final = _router_falling_back_from(monkeypatch, _ProviderHoldingItsAnswer(release, True), callback, 0.2)
+
+    text: Final = _streamed_text(
+        router.completion(model="primary", messages=[{"role": "user", "content": "hi"}], stream=True)
+    )
+    release.set()
+
+    assert text == "fallback"
+    assert callback.sent.get(timeout=_WAIT_AT_MOST) == "200"
 
 
 class _AsyncFailureLog(CustomLogger):

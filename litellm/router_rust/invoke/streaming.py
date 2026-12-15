@@ -33,7 +33,6 @@ import dataclasses
 import itertools
 import json
 import math
-import socket
 import threading
 import time
 import traceback
@@ -66,15 +65,15 @@ from typing import (
 )
 
 import anyio
-import httpcore
 import httpx
 from anyio.to_thread import run_sync
 from openai import Stream as OpenAIStream
 
 import litellm
 import litellm.exceptions as litellm_exceptions
+from litellm._internal_context import resent_on
 from litellm._logging import verbose_router_logger
-from litellm.exceptions import MidStreamFallbackError
+from litellm.exceptions import MidStreamFallbackError, is_stream_ttft_expiry
 from litellm.files.types import FileContentStreamingResult
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_retry_headers_to_response,
@@ -99,7 +98,7 @@ from litellm.llms.anthropic.chat.handler import ModelResponseIterator as Anthrop
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, is_signed_or_visible_thinking_block
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
-from litellm.llms.custom_httpx.first_output_deadline import call_due_by
+from litellm.llms.custom_httpx.first_output_deadline import FirstOutputDue, call_due_by, shut_down_connection
 from litellm.llms.custom_httpx.stream_close import (
     AsyncStreamCleanup,
     AsyncStreamCloser,
@@ -695,6 +694,7 @@ def _call_before(
     close_late: Callable[[_ItemT | None], None],
 ) -> _ItemT:
     if deadline - time.monotonic() <= 0:
+        cut()
         close_late(None)
         raise _FirstOutputReadAbandoned
     answer: Final[concurrent.futures.Future[_ItemT]] = concurrent.futures.Future()
@@ -721,10 +721,6 @@ def _call_before(
     return answer.result()
 
 
-def _nothing_to_cut() -> None:
-    return None
-
-
 def _source_response(source: object) -> httpx.Response | None:
     match source:
         case OpenAIStream():
@@ -739,47 +735,35 @@ def _source_response(source: object) -> httpx.Response | None:
             return None
 
 
-def _shut_down_connection(source: object) -> None:
-    response: Final = _source_response(source)
-    if response is None:
-        return
-    network_stream: Final[object] = response.extensions.get("network_stream")
-    if not isinstance(network_stream, httpcore.NetworkStream):
-        return
-    connection: Final = cast("object", network_stream.get_extra_info("socket"))  # cast-ok: httpcore returns Any
-    if isinstance(connection, socket.socket):
-        with contextlib.suppress(OSError):
-            socket.socket.shutdown(connection, socket.SHUT_RDWR)
-
-
 @dataclasses.dataclass(frozen=True, slots=True)
 class _FirstOutputGate:
     source: Iterator[object]
-    deadline: float
+    due: FirstOutputDue
     stream: CustomStreamWrapper
 
     def __next__(self) -> object:
-        return _call_before(
-            lambda: next(self.source),
-            self.deadline,
-            lambda: _shut_down_connection(self.source),
-            lambda _late: self.stream.close(),
-        )
+        return _call_before(lambda: next(self.source), self.due.at, self._cut, lambda _late: self.stream.close())
+
+    def _cut(self) -> None:
+        self.due.cut()
+        response: Final = _source_response(self.source)
+        if response is not None:
+            shut_down_connection(response)
 
     def close(self) -> None:
         close_if_supported(self.source)
 
 
-def _read_through_gate(stream: CustomStreamWrapper, deadline: float) -> _FirstChunk[Iterator[object]]:
+def _read_through_gate(stream: CustomStreamWrapper, due: FirstOutputDue) -> _FirstChunk[Iterator[object]]:
     def fetch() -> None:
-        call_due_by(deadline, stream.fetch_sync_stream)
+        call_due_by(due, stream.fetch_sync_stream)
 
     if stream.completion_stream is None and stream.make_call is not None:  # pyright: ignore[reportUnknownMemberType]  # untyped attributes
-        _call_before(fetch, deadline, _nothing_to_cut, lambda _late: stream.close())
+        _call_before(fetch, due.at, due.cut, lambda _late: stream.close())
     source: Final = cast("object", stream.completion_stream)  # cast-ok: an untyped attribute
     if not isinstance(source, Iterator):
         return _read_until(iter(stream), _chat_chunk_is_output)
-    gate: Final = _FirstOutputGate(cast("Iterator[object]", source), deadline, stream)  # cast-ok: a provider's chunks
+    gate: Final = _FirstOutputGate(cast("Iterator[object]", source), due, stream)  # cast-ok: a provider's chunks
     stream.completion_stream = gate  # rebind-ok: the stream reads its provider through the deadline
     taken: Final = _read_until(iter(stream), _chat_chunk_is_output)
     if stream.completion_stream is gate:
@@ -788,16 +772,18 @@ def _read_through_gate(stream: CustomStreamWrapper, deadline: float) -> _FirstCh
 
 
 def _read_first_output_sync(
-    attempt: StreamAttempt, stream: CustomStreamWrapper, first_output: "FirstOutputDeadline"
+    attempt: StreamAttempt, stream: CustomStreamWrapper, first_output: "SyncFirstOutputDeadline"
 ) -> _FirstChunk[Iterator[object]]:
     try:
-        return _read_through_gate(stream, first_output.at)
+        return _read_through_gate(stream, first_output.due)
     except _FirstOutputReadAbandoned:
         raise _mid_stream_retry_trigger(
             _first_output_expiry_logged(
                 attempt,
                 first_output.seconds,
-                lambda timeout: _log_first_output_miss_sync(stream.logging_obj, stream.partial_response(), timeout),
+                lambda timeout: _log_first_output_miss_sync(
+                    attempt, stream.logging_obj, stream.partial_response(), timeout
+                ),
             )
         ) from None
     except MidStreamFallbackError as e:
@@ -3084,8 +3070,14 @@ class FirstOutputDeadline:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class SyncFirstOutputDeadline:
+    seconds: float
+    due: FirstOutputDue
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class FirstOutputMissed:
-    deadline: FirstOutputDeadline
+    deadline: FirstOutputDeadline | SyncFirstOutputDeadline
 
 
 def _streams_model_output(op: str, request: Mapping[str, object], kwargs: Mapping[str, object]) -> bool:
@@ -3111,34 +3103,52 @@ def first_output_deadline(
     return None if seconds is None else FirstOutputDeadline(seconds=seconds, at=anyio.current_time() + seconds)
 
 
+def _sync_first_output_deadline_in(attempt: StreamAttempt, seconds: float) -> SyncFirstOutputDeadline:
+    return SyncFirstOutputDeadline(
+        seconds=seconds,
+        due=FirstOutputDue(at=time.monotonic() + seconds, missed=lambda: _first_output_timeout(attempt, seconds)),
+    )
+
+
 def first_output_deadline_sync(
-    op: str, request: Mapping[str, object], kwargs: Mapping[str, object]
-) -> FirstOutputDeadline | None:
-    seconds: Final = _first_output_seconds(op, request, kwargs)
-    return None if seconds is None else FirstOutputDeadline(seconds=seconds, at=time.monotonic() + seconds)
+    op: str, request: Mapping[str, object], attempt: StreamAttempt
+) -> SyncFirstOutputDeadline | None:
+    seconds: Final = _first_output_seconds(op, request, attempt.kwargs)
+    return None if seconds is None else _sync_first_output_deadline_in(attempt, seconds)
+
+
+def _shared_logging(attempt: StreamAttempt) -> "LiteLLMLogging | None":
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+
+    shared: Final = attempt.kwargs.get("litellm_logging_obj")
+    return shared if isinstance(shared, LiteLLMLogging) else None
+
+
+def _call_logging_its_miss_once(attempt: StreamAttempt, due: FirstOutputDue, call: Callable[[], _ItemT]) -> _ItemT:
+    with resent_on(is_stream_ttft_expiry) if _shared_logging(attempt) is not None else contextlib.nullcontext():
+        return call_due_by(due, call)
 
 
 def answered_before_sync(
-    call: Callable[[], _ItemT], deadline: FirstOutputDeadline | None, attempt: StreamAttempt
+    call: Callable[[], _ItemT], deadline: SyncFirstOutputDeadline | None, attempt: StreamAttempt
 ) -> "_ItemT | FirstOutputMissed":
     if deadline is None:
         return call()
+    due: Final = deadline.due
     try:
         return _call_before(
-            lambda: call_due_by(deadline.at, call),
-            deadline.at,
-            _nothing_to_cut,
-            lambda late: _log_late_answer_miss_then_close(attempt, deadline.seconds, late),
+            lambda: _call_logging_its_miss_once(attempt, due, call),
+            due.at,
+            due.cut,
+            lambda late: _log_late_answer_miss_then_close(attempt, due, late),
         )
     except _FirstOutputReadAbandoned:
         return FirstOutputMissed(deadline)
 
 
-def _log_late_answer_miss_then_close(attempt: StreamAttempt, seconds: float, late: object) -> None:
-    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
-
-    if not isinstance(attempt.kwargs.get("litellm_logging_obj"), LiteLLMLogging):
-        _log_first_output_miss_sync(_stream_logging(late), None, _first_output_timeout(attempt, seconds))
+def _log_late_answer_miss_then_close(attempt: StreamAttempt, due: FirstOutputDue, late: object) -> None:
+    if _shared_logging(attempt) is None:
+        _log_first_output_miss_sync(attempt, _stream_logging(late), None, due.missed())
     close_if_supported(late)
 
 
@@ -3221,15 +3231,20 @@ def _log_first_output_miss(attempt: StreamAttempt, timeout: Exception, cut_strea
     )
 
 
-def _log_first_output_miss_sync(logging_obj: object, partial: object, timeout: Exception) -> None:
+def _log_first_output_miss_sync(
+    attempt: StreamAttempt, stream_logging: object, partial: object, timeout: Exception
+) -> None:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 
+    shared: Final = _shared_logging(attempt)
+    logging_obj: Final = shared or stream_logging
     if not isinstance(logging_obj, LiteLLMLogging):
         return
     if isinstance(partial, ModelResponse):
         logging_obj.record_assembled_response_for_failure(partial)
     logging_obj.clear_completion_start_time()
-    logging_obj.failure_handler(timeout, "".join(traceback.format_exception_only(timeout)))
+    logged_by: Final = logging_obj if shared is None else shared.attempt_scoped_copy()
+    logged_by.failure_handler(timeout, "".join(traceback.format_exception_only(timeout)))
 
 
 def first_output_expiry(attempt: StreamAttempt, missed: FirstOutputMissed) -> Exception:
@@ -3241,7 +3256,7 @@ def first_output_expiry_sync(attempt: StreamAttempt, missed: FirstOutputMissed) 
         _first_output_expiry_logged(
             attempt,
             missed.deadline.seconds,
-            lambda timeout: _log_first_output_miss_sync(attempt.kwargs.get("litellm_logging_obj"), None, timeout),
+            lambda timeout: _log_first_output_miss_sync(attempt, None, None, timeout),
         )
     )
 
@@ -3535,7 +3550,17 @@ class _LeasedSyncStream:
 
 
 def open_attempt_stream_sync(
-    attempt: StreamAttempt, response: object, first_output: FirstOutputDeadline | None
+    attempt: StreamAttempt, response: object, first_output: SyncFirstOutputDeadline | None
+) -> object:
+    try:
+        return _open_attempt_stream_sync(attempt, response, first_output)
+    finally:
+        if first_output is not None:
+            first_output.due.settle()
+
+
+def _open_attempt_stream_sync(
+    attempt: StreamAttempt, response: object, first_output: SyncFirstOutputDeadline | None
 ) -> object:
     if attempt.op == "completion" and isinstance(response, CustomStreamWrapper):
         if first_output is not None:
@@ -3605,6 +3630,7 @@ __all__ = [
     "FirstOutputDeadline",
     "FirstOutputMissed",
     "StreamAttempt",
+    "SyncFirstOutputDeadline",
     "answered_before",
     "close_unclaimed_attempt_stream",
     "close_unclaimed_attempt_stream_sync",

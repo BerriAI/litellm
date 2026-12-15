@@ -1,13 +1,17 @@
+import contextlib
+import dataclasses
+import socket
+import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextvars import ContextVar
-from typing import Final, TypeVar
+from typing import Final, TypeVar, cast  # noqa: TID251  # httpcore's get_extra_info returns Any
 
+import httpcore
 import httpx
 from pydantic import TypeAdapter
 
 _T = TypeVar("_T")
-_DUE_AT: Final[ContextVar[float | None]] = ContextVar("litellm_first_output_due_at", default=None)
 _UNCAPPED_TIMEOUT: Final = "litellm_timeout_before_first_output_cap"
 _TIMEOUT_KINDS: Final = ("connect", "read", "write", "pool")
 _TIMEOUTS: Final = TypeAdapter(dict[str, float | None])
@@ -17,12 +21,77 @@ class FirstOutputDeadlinePassed(httpx.TimeoutException):
     pass
 
 
-def call_due_by(at: float, call: Callable[[], _T]) -> _T:
-    token: Final = _DUE_AT.set(at)
+def shut_down_connection(response: httpx.Response) -> None:
+    network_stream: Final[object] = response.extensions.get("network_stream")
+    if not isinstance(network_stream, httpcore.NetworkStream):
+        return
+    connection: Final = cast("object", network_stream.get_extra_info("socket"))  # cast-ok: httpcore returns Any
+    if isinstance(connection, socket.socket):
+        with contextlib.suppress(OSError):
+            socket.socket.shutdown(connection, socket.SHUT_RDWR)
+
+
+class _OpenedResponses:
+    __slots__ = ("_guard", "_open", "_settled")
+
+    def __init__(self) -> None:
+        self._guard: Final = threading.Lock()
+        self._open: tuple[httpx.Response, ...] = ()
+        self._settled: bool = False
+
+    def record(self, response: httpx.Response) -> None:
+        with self._guard:
+            if not self._settled:
+                self._open = (*(opened for opened in self._open if not opened.is_closed), response)
+
+    def settle(self) -> tuple[httpx.Response, ...]:
+        with self._guard:
+            opened: Final = self._open
+            self._open = ()
+            self._settled = True
+            return opened
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class FirstOutputDue:
+    at: float
+    missed: Callable[[], Exception]
+    _opened: _OpenedResponses = dataclasses.field(default_factory=_OpenedResponses, init=False, repr=False)
+
+    def record(self, response: httpx.Response) -> None:
+        self._opened.record(response)
+
+    def settle(self) -> None:
+        _ = self._opened.settle()
+
+    def cut(self) -> None:
+        for response in self._opened.settle():
+            shut_down_connection(response)
+
+
+_DUE: Final[ContextVar[FirstOutputDue | None]] = ContextVar("litellm_first_output_due", default=None)
+
+
+def call_due_by(due: FirstOutputDue, call: Callable[[], _T]) -> _T:
+    token: Final = _DUE.set(due)
     try:
         return call()
     finally:
-        _DUE_AT.reset(token)
+        _DUE.reset(token)
+
+
+@contextlib.contextmanager
+def outside_first_output_deadline() -> Generator[None]:
+    token: Final = _DUE.set(None)
+    try:
+        yield
+    finally:
+        _DUE.reset(token)
+
+
+def first_output_miss_or(error: Exception) -> Exception:
+    due: Final = _DUE.get()
+    return error if due is None or time.monotonic() < due.at else due.missed()
 
 
 def _capped(timeout: float | None, remaining: float) -> float:
@@ -30,10 +99,10 @@ def _capped(timeout: float | None, remaining: float) -> float:
 
 
 def _cap_at_first_output_deadline(request: httpx.Request) -> None:
-    due_at: Final = _DUE_AT.get()
-    if due_at is None:
+    due: Final = _DUE.get()
+    if due is None:
         return
-    remaining: Final = due_at - time.monotonic()
+    remaining: Final = due.at - time.monotonic()
     if remaining <= 0:
         raise FirstOutputDeadlinePassed("The first output deadline passed before the request was sent", request=request)
     timeouts: Final = _TIMEOUTS.validate_python(request.extensions.get("timeout", {}))
@@ -42,11 +111,14 @@ def _cap_at_first_output_deadline(request: httpx.Request) -> None:
     request.extensions["timeout"] = capped  # rebind-ok: an httpx request hook works by editing its request
 
 
-def _uncap_after_headers(response: httpx.Response) -> None:
+def _uncap_and_record_after_headers(response: httpx.Response) -> None:
     extensions: Final = response.request.extensions
     if _UNCAPPED_TIMEOUT in extensions:
         extensions["timeout"] = extensions.pop(_UNCAPPED_TIMEOUT)
+    due: Final = _DUE.get()
+    if due is not None:
+        due.record(response)
 
 
 def first_output_deadline_hooks() -> Mapping[str, list[Callable[..., object]]]:  # mutable-ok: httpx takes hook lists
-    return {"request": [_cap_at_first_output_deadline], "response": [_uncap_after_headers]}
+    return {"request": [_cap_at_first_output_deadline], "response": [_uncap_and_record_after_headers]}

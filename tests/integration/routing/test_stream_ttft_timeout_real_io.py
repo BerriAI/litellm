@@ -18,6 +18,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm import Router
+from litellm.exceptions import is_stream_ttft_expiry
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -50,11 +51,20 @@ class _AttemptLog(CustomLogger):
         self.failures = (*self.failures, (payload.get("model_id"), type(kwargs.get("exception")).__name__))
 
 
+def _router_miss(exception: object) -> bool:
+    return (
+        isinstance(exception, BaseException)
+        and is_stream_ttft_expiry(exception)
+        and f"No model output within stream_ttft_timeout={_DEADLINE}s" in str(exception)
+    )
+
+
 class _SyncAttemptLog(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.successes: tuple[object, ...] = ()
-        self.failures: tuple[tuple[object, str], ...] = ()
+        self.success_exceptions: tuple[object, ...] = ()
+        self.failures: tuple[tuple[object, str, bool], ...] = ()
         self.failed_at: tuple[float, ...] = ()
         self.served: Final = threading.Event()
         self._failed: Final = threading.Condition()
@@ -64,14 +74,19 @@ class _SyncAttemptLog(CustomLogger):
     ) -> None:
         payload: Final = as_str_mapping(kwargs.get("standard_logging_object")) or {}
         self.successes = (*self.successes, payload.get("model_id"))
+        self.success_exceptions = (*self.success_exceptions, kwargs.get("exception"))
         self.served.set()
 
     def log_failure_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
         payload: Final = as_str_mapping(kwargs.get("standard_logging_object")) or {}
+        exception: Final = kwargs.get("exception")
         with self._failed:
-            self.failures = (*self.failures, (payload.get("model_id"), type(kwargs.get("exception")).__name__))
+            self.failures = (
+                *self.failures,
+                (payload.get("model_id"), type(exception).__name__, _router_miss(exception)),
+            )
             self.failed_at = (*self.failed_at, time.monotonic())
             self._failed.notify_all()
 
@@ -249,7 +264,7 @@ def test_a_sync_chat_stream_cut_at_its_first_output_deadline_logs_one_primary_ti
         assert attempt_log.served.wait(timeout=10)
     assert text == "fallback"
     assert attempt_log.successes == ("ttft-fallback",)
-    assert attempt_log.failures == (("ttft-primary", "Timeout"),)
+    assert attempt_log.failures == (("ttft-primary", "Timeout", True),)
 
 
 def test_a_sync_chat_stream_whose_headers_come_after_its_first_output_deadline_is_cut_at_the_deadline() -> None:
@@ -429,6 +444,13 @@ def _silent_primary(provider: str, api_base: str) -> Mapping[str, object]:
             "aws_region_name": "us-east-1",
         },
         "gemini": {"model": "gemini/gemini-3.8-flash", "api_key": "fake"},
+        "bedrock-converse": {
+            "model": "bedrock/converse/anthropic.claude-3-5-haiku-20241022-v1:0",
+            "aws_access_key_id": "fake",
+            "aws_secret_access_key": "fake",
+            "aws_region_name": "us-east-1",
+        },
+        "cohere": {"model": "cohere_chat/command-r", "api_key": "fake"},
         "openai-text": {"model": "text-completion-openai/ttft-primary", "api_key": "fake"},
     }
     return {
@@ -517,7 +539,7 @@ def test_sync_chat_streams_queued_behind_held_headers_send_nothing_once_their_fi
         held: Final = upstream.silent_requests(len(arrivals))
     assert served == ("ttft-fallback",) * callers
     assert len(ended) == callers, f"{len(ended)} of the {callers} abandoned primary calls ended within {_SILENCE}s"
-    assert attempt_log.failures == (("ttft-primary", "Timeout"),) * callers
+    assert attempt_log.failures == (("ttft-primary", "Timeout", True),) * callers
     assert_enforced_within(max(ended) - started, configured=_DEADLINE, slack=1.5)
     assert_enforced_within(max(arrivals, default=started) - started, configured=_DEADLINE, slack=0.25)
     for request in held:
@@ -544,7 +566,38 @@ def test_a_sync_chat_stream_whose_headers_are_held_past_its_first_output_deadlin
         _ = attempt_log.failure_times(2, within=_SETTLE)
     assert text == "ttft-fallback"
     assert attempt_log.successes == ("ttft-fallback",)
-    assert attempt_log.failures == (("ttft-primary", "Timeout"),)
+    assert attempt_log.success_exceptions == (None,)
+    assert attempt_log.failures == (("ttft-primary", "Timeout", True),)
+
+
+class _CallbackSendingARequest(CustomLogger):
+    def __init__(self, url: str) -> None:
+        super().__init__()
+        self._url: Final = url
+        self.sent: Final = queue.SimpleQueue[str]()
+
+    def log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        try:
+            response: Final = litellm.module_level_client.post(self._url, json={})
+        except httpx.HTTPError as error:
+            self.sent.put(type(error).__name__)
+            return
+        self.sent.put(str(response.status_code))
+
+
+def test_a_failure_callback_sending_a_request_after_a_sync_chat_streams_first_output_deadline_gets_its_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _upstream_silent(silent_requests=1, before_headers=True) as upstream:
+        callback: Final = _CallbackSendingARequest(f"{upstream.api_base}/answer/callback")
+        monkeypatch.setattr(litellm, "failure_callback", [callback])
+        router: Final = _router_over_silent_primary("openai", upstream)
+        served: Final = _served(router)
+        sent: Final = callback.sent.get(timeout=_SILENCE)
+    assert served == "ttft-fallback"
+    assert sent == "200"
 
 
 @pytest.mark.asyncio
@@ -576,7 +629,7 @@ def test_a_sync_chat_stream_that_pauses_past_its_first_output_deadline_after_its
     assert served == "ttft-primary"
 
 
-@pytest.mark.parametrize("provider", ("openai", "anthropic", "bedrock"))
+@pytest.mark.parametrize("provider", ("openai", "anthropic", "bedrock", "gemini", "bedrock-converse", "cohere"))
 def test_a_sync_chat_stream_whose_upstream_goes_silent_after_its_headers_closes_its_connection_at_the_deadline(
     provider: str,
 ) -> None:
