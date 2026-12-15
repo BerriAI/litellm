@@ -321,6 +321,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         self._response_output_count: int = 0
         self._unbilled_input_audio_seconds: float = 0.0
         self._input_audio_sample_rate_hz: int = DEFAULT_INPUT_AUDIO_SAMPLE_RATE_HZ
+        self._input_audio_sample_rate_fixed: bool = False
         self._manual_activity_open: bool = False
 
     def is_setup_message(self, msg_obj: Mapping[str, object]) -> bool:
@@ -908,7 +909,31 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 )
         return setup
 
+    def unchanged_setup_session_update_rejection(
+        self, session: Mapping[str, object]
+    ) -> RealtimeSessionUpdateRejection | None:
+        declared_rate: Final = _declared_input_audio_sample_rate(session)
+        if (
+            self.drop_params
+            or not self._input_audio_sample_rate_fixed
+            or declared_rate in (None, self._input_audio_sample_rate_hz)
+        ):
+            return None
+        return RealtimeSessionUpdateRejection(
+            code="session_update_not_applied",
+            message=(
+                f"Gemini Live fixes the input sample rate at the first audio input, and this session already sent "
+                f"audio at {self._input_audio_sample_rate_hz} Hz, so this session.update was not applied. Declare "
+                "session.audio.input.format.rate before the first input_audio_buffer.append, or set drop_params "
+                "to drop it instead"
+            ),
+            param="session.audio.input.format.rate",
+        )
+
     def record_accepted_session_update(self, session: Mapping[str, object]) -> None:
+        # Gemini Live closes the socket (1007) when the rate changes after the first audio input.
+        if self._input_audio_sample_rate_fixed:
+            return
         self._input_audio_sample_rate_hz = (
             _declared_input_audio_sample_rate(session) or self._input_audio_sample_rate_hz
         )
@@ -1071,6 +1096,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
         if msg_type == "input_audio_buffer.append":
             audio_b64: Final = json_message["audio"]
+            self._input_audio_sample_rate_fixed = True
             if isinstance(audio_b64, str):
                 self._unbilled_input_audio_seconds += _base64_decoded_byte_count(audio_b64) / (
                     self._input_audio_sample_rate_hz * PCM16_BYTES_PER_SAMPLE

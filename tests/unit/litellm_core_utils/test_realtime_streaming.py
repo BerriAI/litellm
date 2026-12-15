@@ -3210,16 +3210,43 @@ def _audio_mime_types_sent_to_backend(backend_ws: MagicMock) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_default_mode_labels_audio_with_the_input_rate_of_each_accepted_session_update(monkeypatch):
+async def test_default_mode_applies_an_input_rate_declared_after_the_setup_but_before_the_first_audio(monkeypatch):
     streaming, backend_ws = _gemini_default_mode_streaming(
         monkeypatch,
-        [_input_rate_update(16000), _AUDIO_APPEND, _AUDIO_COMMIT, _input_rate_update(8000), _AUDIO_APPEND],
+        [_input_rate_update(16000), _TEXT_ITEM_CREATE, _RESPONSE_CREATE, _input_rate_update(8000), _AUDIO_APPEND, _AUDIO_COMMIT],
         model="gemini-live-2.5-flash",
     )
 
     await streaming.client_ack_messages()
 
-    assert _audio_mime_types_sent_to_backend(backend_ws) == ["audio/pcm;rate=16000", "audio/pcm;rate=8000"]
+    assert [event["type"] for event in _events_sent_to_client(streaming) if event["type"] == "error"] == []
+    assert _audio_mime_types_sent_to_backend(backend_ws) == ["audio/pcm;rate=8000"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("late_rate", "drop_params", "expected_errors"),
+    [
+        (8000, False, [("session_update_not_applied", "session.audio.input.format.rate")]),
+        (8000, True, []),
+        (16000, False, []),
+    ],
+)
+async def test_default_mode_keeps_the_input_rate_once_audio_was_sent(
+    monkeypatch, late_rate, drop_params, expected_errors
+):
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [_input_rate_update(16000), _AUDIO_APPEND, _AUDIO_COMMIT, _input_rate_update(late_rate), _AUDIO_APPEND],
+        model="gemini-live-2.5-flash",
+        drop_params=drop_params,
+    )
+
+    await streaming.client_ack_messages()
+
+    errors: Final = [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
+    assert [(error["code"], error["param"]) for error in errors] == expected_errors
+    assert _audio_mime_types_sent_to_backend(backend_ws) == ["audio/pcm;rate=16000", "audio/pcm;rate=16000"]
 
 
 @pytest.mark.asyncio
