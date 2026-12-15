@@ -20,6 +20,7 @@ longer signal it.
 
 ### Added
 
+- Configure `model_tpm_limit` and `model_rpm_limit` on `litellm_budget` and read them through the `litellm_budget` and `litellm_budgets` data sources, and clear `model_max_budget`, `model_tpm_limit`, and `model_rpm_limit` on `/budget/update` when removed from configuration.
 - Configure MCP client metadata forwarding and OAuth identity binding on servers. Read both settings through the MCP server data sources, and configure MCP tool-search ranking and embedding models on keys and teams.
 - Bind agents to an Okta or Microsoft Entra identity and read the binding through the agent data sources.
 - Attach an existing budget to an organization, configure its per-model budgets, and set `max_budget_alert_emails` for spend threshold alerts on `litellm_organization` and its data source.

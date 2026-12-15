@@ -32,7 +32,9 @@ resource "litellm_budget" "engineering" {
 - `tpm_limit` (Optional) - Maximum tokens per minute allowed for this budget
 - `rpm_limit` (Optional) - Maximum requests per minute allowed for this budget
 - `budget_duration` (Optional) - Budget reset period, e.g. `1hr`, `1d`, `28d`
-- `model_max_budget` (Optional) - JSON string of per-model budget config, e.g. `jsonencode({"gpt-4o" = {max_budget = 10.0}})`
+- `model_max_budget` (Optional) - JSON string of per-model budget config, e.g. `jsonencode({"gpt-4o" = {max_budget = 10.0}})`. Removing this attribute clears it on update
+- `model_tpm_limit` (Optional) - Map of per-model tokens per minute limits, e.g. `{"gpt-4o" = 400000}`. Removing this attribute clears it on update
+- `model_rpm_limit` (Optional) - Map of per-model requests per minute limits, e.g. `{"gpt-4o" = 200}`. Removing this attribute clears it on update
 
 ## Attribute Reference
 

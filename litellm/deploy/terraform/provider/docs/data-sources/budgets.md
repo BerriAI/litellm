@@ -27,5 +27,7 @@ This data source takes no arguments
   - `rpm_limit` - Maximum requests per minute allowed for this budget
   - `budget_duration` - Budget reset period
   - `model_max_budget` - JSON string of per-model budget config
+  - `model_tpm_limit` - Map of per-model tokens per minute limits
+  - `model_rpm_limit` - Map of per-model requests per minute limits
   - `budget_reset_at` - Datetime when the budget is reset
 - `ids` - IDs of all budgets configured on the proxy
