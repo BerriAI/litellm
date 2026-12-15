@@ -2305,6 +2305,11 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         )
         if telemetry_start is not None:
             telemetry_start.add_done_callback(_log_telemetry_start_failure)
+        from litellm.proxy.common_utils.malloc_trim import (
+            install_gen2_malloc_trim_hook,
+            uninstall_gen2_malloc_trim_hook,
+        )
+
         startup_callbacks: Final = tuple(litellm.logging_callback_manager.get_all_callbacks())
         try:
             async with AsyncExitStack() as admin_mcp_stack:
@@ -2313,11 +2318,6 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                     await setup_proxy_callbacks(app, startup_callbacks)
                     gc.freeze()
                     verbose_proxy_logger.warning("gc.freeze pinned %d startup objects", gc.get_freeze_count())
-                    from litellm.proxy.common_utils.malloc_trim import (
-                        install_gen2_malloc_trim_hook,
-                        uninstall_gen2_malloc_trim_hook,
-                    )
-
                     install_gen2_malloc_trim_hook()
                     yield state
                 finally:

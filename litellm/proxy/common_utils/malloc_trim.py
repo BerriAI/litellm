@@ -50,8 +50,8 @@ def _load_glibc_malloc_trim() -> _TrimFn | None:
     if sys.platform != "linux":
         return None
     try:
-        libc = ctypes.CDLL("libc.so.6")
-        fn = libc.malloc_trim
+        libc: Final = ctypes.CDLL("libc.so.6")
+        fn: Final = libc.malloc_trim
         fn.argtypes = [ctypes.c_size_t]
         fn.restype = ctypes.c_int
     except (OSError, AttributeError):
@@ -90,7 +90,7 @@ def install_gen2_malloc_trim_hook(
         return False
 
     interval: Final = _min_interval_seconds() if min_interval_seconds is None else max(0.0, min_interval_seconds)
-    last_trim: list[float] = [float("-inf")]
+    last_trim: Final[list[float]] = [float("-inf")]  # mutable-ok: single-slot timestamp for gc callback throttle
 
     def _on_gc(phase: str, info: Mapping[str, int]) -> None:
         if phase != "stop" or info.get("generation") != 2:
@@ -102,7 +102,7 @@ def install_gen2_malloc_trim_hook(
         _ = trim_glibc_heap(fn)
 
     gc.callbacks.append(_on_gc)
-    _active_callback = _on_gc
+    _active_callback = _on_gc  # rebind-ok: tracks the single process-wide gc.callbacks entry
     return True
 
 
@@ -110,6 +110,6 @@ def uninstall_gen2_malloc_trim_hook() -> None:
     """Remove the post-gen-2 GC ``malloc_trim`` callback if installed."""
     global _active_callback
     callback: Final = _active_callback
-    _active_callback = None
+    _active_callback = None  # rebind-ok: clears the single process-wide gc.callbacks entry
     if callback is not None and callback in gc.callbacks:
         gc.callbacks.remove(callback)
