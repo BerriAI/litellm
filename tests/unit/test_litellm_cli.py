@@ -1,3 +1,5 @@
+import os
+import subprocess
 import sys
 import threading
 from collections.abc import Callable
@@ -16,6 +18,35 @@ else:
     import tomli as tomllib
 
 _PYPROJECT: Final = Path(__file__).resolve().parents[2] / "pyproject.toml"
+UPGRADE_REPLACING_THE_UPDATE_MODULE: Final = """
+import importlib.abc
+import os
+import sys
+import threading
+from pathlib import Path
+
+from filelock import FileLock
+
+
+class UpgradeReplacingTheUpdateModule(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname != "litellm.proxy.client.cli.commands.update":
+            return None
+        held = threading.Event()
+
+        def upgrade():
+            with FileLock(str(Path.home() / ".litellm" / "upgrade.lock")):
+                held.set()
+                threading.Event().wait(2)
+
+        threading.Thread(target=upgrade).start()
+        held.wait()
+        raise ModuleNotFoundError(fullname)
+
+
+if "LITE_RERUN_AFTER_UPGRADE" not in os.environ:
+    sys.meta_path.insert(0, UpgradeReplacingTheUpdateModule())
+"""
 
 
 def _lite_missing_a_module() -> Callable[[], None]:
@@ -139,3 +170,23 @@ def test_lite_keeps_an_sdk_that_was_already_imported(
     assert "LiteLLM Proxy CLI - Manage your LiteLLM proxy server" in capsys.readouterr().out
     assert sys.modules["litellm"] is litellm
     assert litellm.success_callback == ["kept"]
+
+
+def test_the_deprecated_litellm_proxy_command_started_mid_upgrade_waits_for_the_upgrade_and_runs_once_more(
+    tmp_path: Path,
+):
+    site: Final = tmp_path / "site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(UPGRADE_REPLACING_THE_UPDATE_MODULE)
+    (tmp_path / ".litellm").mkdir()
+    environ: Final = {name: value for name, value in os.environ.items() if name != "LITE_RERUN_AFTER_UPGRADE"}
+    result: Final = subprocess.run(
+        (sys.executable, "-P", "-c", "from litellm.cli.main import litellm_proxy_cli; litellm_proxy_cli()", "--help"),
+        env={**environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path), "PYTHONPATH": str(site), "CI": "true"},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "LiteLLM Proxy CLI - Manage your LiteLLM proxy server" in result.stdout

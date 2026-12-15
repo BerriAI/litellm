@@ -9,7 +9,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Final
+from typing import Final, TextIO
 
 import click
 import requests
@@ -359,10 +359,14 @@ def update() -> None:
     sys.exit(returncode)
 
 
+def _is_terminal(stream: TextIO | None) -> bool:
+    return stream is not None and stream.isatty()
+
+
 def launch_hook(invoked_subcommand: str | None) -> None:
     notify_and_schedule_update(
         invoked_subcommand,
-        interactive=sys.stdin.isatty() and sys.stderr.isatty(),
+        interactive=_is_terminal(sys.stdin) and _is_terminal(sys.stderr),
         environ=os.environ,
         now=time.time(),
         state_path=update_state_path(Path(sys.prefix)),

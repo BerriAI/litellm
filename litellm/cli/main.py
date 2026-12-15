@@ -286,17 +286,20 @@ def run_lite(
     lite()
 
 
-def cli() -> None:
+def _run_after_any_upgrade(load: Callable[[], Callable[[], None]]) -> None:
     run_lite(
-        lambda: _entry_points()[0],
+        load,
         lock_path=Path.home() / UPGRADE_LOCK,
         may_rerun=os.environ.pop(RERUN_AFTER_UPGRADE, None) is None,
     )
 
 
+def cli() -> None:
+    _run_after_any_upgrade(lambda: _entry_points()[0])
+
+
 def litellm_proxy_cli() -> None:
-    _, deprecated_litellm_proxy = _entry_points()
-    deprecated_litellm_proxy()
+    _run_after_any_upgrade(lambda: _entry_points()[1])
 
 
 def proxy_server() -> None:

@@ -2,6 +2,7 @@ import datetime
 import os
 import socketserver
 import ssl
+import subprocess
 import sys
 import threading
 from collections.abc import Iterator, Mapping
@@ -45,6 +46,7 @@ EDITABLE: Final = '[tool]\nrequirements = [{ name = "litellm", editable = "/src/
 PROXY: Final = '[tool]\nrequirements = [{ name = "litellm", extras = ["proxy"] }]\n'
 UV: Final = "/opt/uv/bin/uv"
 UPGRADE: Final = (UV, "tool", "upgrade", "litellm")
+LITE: Final = "from litellm.cli.main import cli; cli()"
 
 
 def _receipt_linking_lite_into(executable_dir: Path) -> str:
@@ -512,6 +514,24 @@ def test_claude_codes_key_helper_starts_the_daily_check_and_prints_no_notice(
     result: Final = CliRunner().invoke(cli, ["auth", "print-token"])
     assert "available" not in result.output
     assert read_state(state_path).checked_at > 0
+
+
+@pytest.mark.parametrize("closed_stream", ["0<&-", "2>&-"])
+def test_lite_runs_when_started_with_its_stdin_or_stderr_closed(closed_stream: str):
+    terminal_parent, terminal = os.openpty()
+    try:
+        result: Final = subprocess.run(
+            ("/bin/sh", "-c", f'exec "$0" -P -c "$1" config get {closed_stream}', sys.executable, LITE),
+            stdin=terminal,
+            stdout=subprocess.PIPE,
+            check=False,
+            timeout=120,
+        )
+    finally:
+        os.close(terminal)
+        os.close(terminal_parent)
+    assert result.returncode == 0
+    assert result.stdout == b"(no config set)\n"
 
 
 @pytest.mark.parametrize(
