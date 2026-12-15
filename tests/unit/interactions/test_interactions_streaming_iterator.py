@@ -433,3 +433,56 @@ async def test_opted_in_stream_still_delivers_a_final_event_it_cannot_price(monk
     )
 
     assert usage == _COMPLETED_USAGE
+
+
+class _HandOffExecutor:
+    def __init__(self) -> None:
+        self.handed_off = False
+
+    def submit(self, *_args: object, **_kwargs: object) -> None:
+        self.handed_off = True
+
+
+def test_sync_stream_prices_its_final_event_before_the_spend_handler_gets_the_logging_object(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "include_cost_in_streaming_usage", True)
+    hand_off: Final = _HandOffExecutor()
+    monkeypatch.setattr(interactions_streaming_iterator_module, "executor", hand_off)
+    logging_obj: Final = LitellmLogging(
+        model="gemini/gemini-3.1-pro-preview",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="create_interaction",
+        start_time=datetime(2026, 10, 9, 12, 0, 0),
+        litellm_call_id="interactions-stream-cost-order",
+        function_id="interactions-stream-cost-order",
+    )
+    logging_obj.update_environment_variables(
+        model="gemini/gemini-3.1-pro-preview", optional_params={}, litellm_params={}, custom_llm_provider="gemini"
+    )
+    price: Final = logging_obj.response_cost_calculator
+    priced_after_hand_off: list[bool] = []
+
+    def recording_price(*args: object, **kwargs: object) -> float | None:
+        priced_after_hand_off.append(hand_off.handed_off)
+        return price(*args, **kwargs)
+
+    monkeypatch.setattr(logging_obj, "response_cost_calculator", recording_price)
+    terminal_event: Final = {
+        "event_type": "interaction.completed",
+        "interaction": {"status": "completed", "usage": _COMPLETED_USAGE},
+    }
+
+    terminal: Final = next(
+        SyncInteractionsAPIStreamingIterator(
+            response=httpx.Response(200, stream=httpx.ByteStream(f"data: {json.dumps(terminal_event)}\n\n".encode())),
+            model="gemini/gemini-3.1-pro-preview",
+            interactions_api_config=GoogleAIStudioInteractionsConfig(),
+            logging_obj=logging_obj,
+        )
+    )
+
+    assert terminal.interaction is not None and terminal.interaction["usage"]["cost"] > 0
+    assert hand_off.handed_off is True
+    assert priced_after_hand_off and not any(priced_after_hand_off)

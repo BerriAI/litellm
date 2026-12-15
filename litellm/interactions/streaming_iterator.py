@@ -37,6 +37,7 @@ from litellm.llms.custom_httpx.stream_close import (
 )
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.interactions import (
+    InteractionsAPIResponse,
     InteractionsAPIStreamingResponse,
 )
 from litellm.utils import CustomStreamWrapper
@@ -133,8 +134,9 @@ class BaseInteractionsAPIStreamingIterator:
                     or getattr(streaming_response, "event_type", None) == "interaction.completed"
                 ):
                     self.completed_response = streaming_response
+                    priced_event: Final = self._with_usage_cost(streaming_response)
                     self._handle_logging_completed_response()
-                    return self._with_usage_cost(streaming_response)
+                    return priced_event
 
                 return streaming_response
 
@@ -142,6 +144,15 @@ class BaseInteractionsAPIStreamingIterator:
         except json.JSONDecodeError:
             # If we can't parse the chunk, continue
             verbose_logger.debug("Failed to parse streaming chunk: %s...", stripped_chunk[:200])
+            return None
+
+    def _reportable_cost(self, billed: InteractionsAPIResponse) -> float | None:
+        with self.logging_obj.pricing_left_unrecorded():
+            bill: Final = self.logging_obj.response_cost_calculator(result=billed)
+            if isinstance(bill, bool) or not isinstance(bill, (int, float)):
+                return None
+            if bill > 0 or (bill == 0 and self.logging_obj.is_usage_explicitly_free(billed)):
+                return float(bill)
             return None
 
     def _with_usage_cost(self, terminal_event: InteractionsAPIStreamingResponse) -> InteractionsAPIStreamingResponse:
@@ -160,12 +171,10 @@ class BaseInteractionsAPIStreamingIterator:
             return terminal_event
         if billed is None:
             return terminal_event
-        bill: Final = self.logging_obj.response_cost_calculator(result=billed)
-        if isinstance(bill, bool) or not isinstance(bill, (int, float)):
+        cost: Final = self._reportable_cost(billed)
+        if cost is None:
             return terminal_event
-        if not (bill > 0 or (bill == 0 and self.logging_obj.is_usage_explicitly_free(billed))):
-            return terminal_event
-        priced_usage: Final = {**usage, "cost": float(bill)}
+        priced_usage: Final = {**usage, "cost": cost}
         if interaction and nested_usage:
             return terminal_event.model_copy(update={"interaction": {**interaction, "usage": priced_usage}})
         return terminal_event.model_copy(update={"usage": priced_usage})
