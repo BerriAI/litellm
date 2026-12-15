@@ -82,6 +82,12 @@ export const parseDynamicAgentForForm = (agent: Agent, agentTypeInfo: AgentCreat
   values.input_cost_per_token = agent.litellm_params?.input_cost_per_token;
   values.output_cost_per_token = agent.litellm_params?.output_cost_per_token;
   values.kill_switch = parseKillSwitchForForm(agent.kill_switch);
+  if (agentTypeInfo.agent_type === "bedrock_claude_managed_agents") {
+    values.tpm_limit = agent.tpm_limit;
+    values.rpm_limit = agent.rpm_limit;
+    values.session_tpm_limit = agent.session_tpm_limit;
+    values.session_rpm_limit = agent.session_rpm_limit;
+  }
 
   return {
     ...values,
