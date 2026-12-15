@@ -3,6 +3,7 @@ import json
 import re
 import uuid
 from collections.abc import Iterator, Mapping
+from itertools import chain, product
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -406,6 +407,10 @@ def test_audit_logs_stay_under_audit_logs_with_the_folder_settings_on(folders_ri
     assert re.fullmatch(r"audit_logs/\d{4}-\d{2}-\d{2}/\d{2}-\d{2}-\d{2}_[^/]+\.json", paths[0]), paths
 
 
+def _paths_naming(stored: tuple[tuple[str, str], ...], identity: str) -> tuple[str, ...]:
+    return tuple(path for path, text in stored if identity in text)
+
+
 def test_a_burst_on_every_endpoint_lands_each_request_once_under_its_folders(folders_rig: Rig) -> None:
     """Concurrent requests on every endpoint, spread over both workers, each leave exactly one file, all in the
     key's team and key folders."""
@@ -413,18 +418,17 @@ def test_a_burst_on_every_endpoint_lands_each_request_once_under_its_folders(fol
     key: Final = _key(folders_rig, team_alias=f"analytics-{suffix}", key_alias=f"svc-{suffix}")
     marker: Final = f"azure-burst-{uuid.uuid4().hex[:12]}"
     mixed_burst(folders_rig.gateway, folders_rig.model, folders_rig.anthropic_model, key, marker, per_surface=3)
-    identities: Final = tuple(f"{marker}-{surface}-{index}" for surface in SURFACES for index in range(3))
+    identities: Final = tuple(f"{marker}-{surface}-{index}" for surface, index in product(SURFACES, range(3)))
 
     def landed() -> dict[str, tuple[str, ...]]:
         stored: Final = tuple((path, json.dumps(payload)) for path, payload in folders_rig.sink.payloads().items())
-        return {identity: tuple(path for path, text in stored if identity in text) for identity in identities}
+        return {identity: _paths_naming(stored, identity) for identity in identities}
 
     files: Final = eventually(landed, lambda found: all(len(paths) >= 1 for paths in found.values()), seconds=90)
     assert {identity: len(paths) for identity, paths in files.items() if len(paths) != 1} == {}, files
     outside: Final = [
         path
-        for paths in files.values()
-        for path in paths
+        for path in chain.from_iterable(files.values())
         if not path.startswith(f"/litellm-logs/analytics-{suffix}/svc-{suffix}/")
     ]
     assert outside == [], outside
