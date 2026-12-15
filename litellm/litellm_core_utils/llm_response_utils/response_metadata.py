@@ -160,13 +160,11 @@ def _called_url(logging_obj: LiteLLMLoggingObject) -> str | None:
 
 def _reported_api_base(configured: str | None, logging_obj: LiteLLMLoggingObject) -> str | None:
     called: Final = _called_url(logging_obj)
-    if configured is None or called is None or _origin(called) == _origin(configured):
-        return configured
     match getattr(logging_obj, "custom_llm_provider", None):
-        case "bedrock":
-            return _origin(called)
         case "vertex_ai" | "vertex_ai_beta":
             return called
+        case "bedrock" if configured is not None and called is not None and _origin(called) != _origin(configured):
+            return _origin(called)
         case _:
             return configured
 
