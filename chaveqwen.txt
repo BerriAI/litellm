@@ -1,0 +1,3 @@
+url:10.1.4.150
+nome:QwenCode
+chave:sk-ZFGW0ZJjCCXXsmIGd4sc3Q
