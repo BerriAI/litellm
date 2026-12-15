@@ -463,10 +463,10 @@ async def test_one_client_limit_does_not_cool_down_other_subscriptions(
             id="reset-within-a-retry-sleep-keeps-router-cooldown",
         ),
         pytest.param(
-            {},
+            {"x-codex-primary-used-percent": "100", "x-codex-primary-reset-after-seconds": "4886"},
             {"resets_at": 1700004885000},
-            604800,
-            id="reset-is-capped-at-a-week",
+            4886,
+            id="reset-over-a-week-away-is-ignored",
         ),
         pytest.param(
             {},

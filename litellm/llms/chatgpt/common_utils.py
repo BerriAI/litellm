@@ -156,7 +156,7 @@ def _number(value: object) -> float | None:
 
 def _whole_seconds_ahead(value: object) -> int | None:
     seconds: Final = _number(value)
-    return min(math.ceil(seconds), _LONGEST_RESET_SECONDS) if seconds is not None and seconds > 0 else None
+    return math.ceil(seconds) if seconds is not None and 0 < seconds <= _LONGEST_RESET_SECONDS else None
 
 
 def _exhausted_window_reset_seconds(headers: Mapping[str, object], window: str) -> int | None:
