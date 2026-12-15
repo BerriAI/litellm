@@ -1,0 +1,18 @@
+# Admin's own Python callback (qa-custom_cb.py) on a redact-mode proxy, booted by qa-boot.sh with custom_cb.handler added to callbacks. Driver qa-cb_cases.py
+# Before = 02108437a48, After = 049030c409232b9724d528948c6cb9ce21c68144
+################ base-cb
+case | status | answer_ok | callback events | fields holding the prompt | fields holding the answer
+chat_nolog | 200 | True | 0 | [] | []
+chat_nolog_stream | 200 | True | 0 | [] | []
+responses_nolog | 200 | True | 0 | [] | []
+chat_header_redaction | 200 | True | 1 | ['complete_input_dict'] | ['original_response']
+chat_plain | 200 | True | 1 | ['complete_input_dict', 'kwargs_input', 'kwargs_messages', 'slo_messages'] | ['original_response', 'response_obj', 'slo_response']
+exit=0
+################ head-cb
+case | status | answer_ok | callback events | fields holding the prompt | fields holding the answer
+chat_nolog | 200 | True | 1 | ['complete_input_dict'] | ['original_response']
+chat_nolog_stream | 200 | True | 1 | ['complete_input_dict'] | []
+responses_nolog | 200 | True | 1 | [] | ['original_response']
+chat_header_redaction | 200 | True | 1 | ['complete_input_dict'] | ['original_response']
+chat_plain | 200 | True | 1 | ['complete_input_dict', 'kwargs_input', 'kwargs_messages', 'slo_messages'] | ['original_response', 'response_obj', 'slo_response']
+exit=0
