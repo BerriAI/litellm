@@ -202,6 +202,7 @@ _ATTACHMENT_PART_TYPES: Final = frozenset(
         "file",
         "input_file",
         "document",
+        "container_upload",
         "input_audio",
         "audio",
         "audio_url",
@@ -242,8 +243,8 @@ def strip_file_parts_from_messages(
     messages: _LoggedValue,
 ) -> _LoggedValue | list[object]:  # mutable-ok: truncate_base64_in_messages and the payload take a list
     """
-    Return a copy of *messages* without the file, image, audio and video parts of each ``content`` or
-    ``output`` list, including the list of a kept part such as a tool result.
+    Return a copy of *messages* without the file, image, audio, and video parts under each ``content`` or
+    ``output`` key, including those nested inside a kept part such as a tool result.
     """
     entries: Final = as_object_list(messages)
     if entries is None:
@@ -258,6 +259,11 @@ def strip_file_parts_from_messages(
             value = holder.get(key)
             if _is_attachment_part(value):
                 del holder[key]
+                continue
+            copy, nested = _copy_of(value)
+            if nested is not None:
+                holder[key] = copy
+                stack.append(nested)
                 continue
             parts = as_object_list(value)
             if parts is None:

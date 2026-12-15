@@ -470,6 +470,7 @@ class TestStripFilePartsFromMessages:
             {"type": "image_file", "image_file": {"file_id": "file-123"}},
             {"type": "document_url", "document_url": "data:application/pdf;base64,QUJD"},
             {"type": "computer_screenshot", "image_url": "data:image/png;base64,QUJD"},
+            {"type": "container_upload", "file_id": "file-123"},
         ],
     )
     def test_drops_the_attachment_wherever_it_sits_among_the_text_parts(self, part: dict[str, object]) -> None:
@@ -499,6 +500,36 @@ class TestStripFilePartsFromMessages:
 
     def test_drops_a_content_value_that_is_a_single_attachment(self) -> None:
         assert strip_file_parts_from_messages([{"role": "user", "content": _IMAGE_PART}]) == [{"role": "user"}]
+
+    def test_drops_a_document_nested_in_a_replayed_web_fetch_result(self) -> None:
+        fetched: Final = {
+            "type": "web_fetch_result",
+            "url": "https://example.com/paper.pdf",
+            "content": _ANTHROPIC_DOCUMENT,
+            "retrieved_at": "2026-01-01T00:00:00Z",
+        }
+        fetch_result: Final = {"type": "web_fetch_tool_result", "tool_use_id": "srvtoolu_1", "content": fetched}
+        question: Final = {"type": "text", "text": "Summarize it"}
+        messages: Final = [{"role": "user", "content": [fetch_result, question]}]
+
+        assert strip_file_parts_from_messages(messages) == [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "web_fetch_tool_result",
+                        "tool_use_id": "srvtoolu_1",
+                        "content": {
+                            "type": "web_fetch_result",
+                            "url": "https://example.com/paper.pdf",
+                            "retrieved_at": "2026-01-01T00:00:00Z",
+                        },
+                    },
+                    question,
+                ],
+            }
+        ]
+        assert fetched["content"] == _ANTHROPIC_DOCUMENT
 
     def test_keeps_a_typed_text_part_that_carries_a_file_key(self) -> None:
         text: Final = {"type": "text", "text": "keep me", "file": None}
