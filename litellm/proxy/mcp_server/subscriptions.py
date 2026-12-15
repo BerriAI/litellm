@@ -479,14 +479,15 @@ class GatewaySubscriptions:
         try:
             yield True
         finally:
-            if params is not None:
-                async with self._legacy_changed:
-                    self._legacy_ended[key] = params
-                    self._legacy_changed.notify_all()
-            ready.set()
-            self._initializing = {
-                registered: event for registered, event in self._initializing.items() if registered != key
-            }
+            with anyio.CancelScope(shield=True):
+                if params is not None:
+                    async with self._legacy_changed:
+                        self._legacy_ended[key] = params
+                        self._legacy_changed.notify_all()
+                ready.set()
+                self._initializing = {
+                    registered: event for registered, event in self._initializing.items() if registered != key
+                }
 
     async def wait_initialized(self, ctx: ServerRequestContext) -> None:
         ready: Final = self._initializing.get(id(ctx.session.client_params))
