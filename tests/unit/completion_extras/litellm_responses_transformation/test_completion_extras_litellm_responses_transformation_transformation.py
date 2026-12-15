@@ -6400,6 +6400,49 @@ def test_transform_response_incomplete_partial_text_overrides_finish_reason_to_l
     assert choice.message.content == "partial answer"
 
 
+@pytest.mark.parametrize(
+    "fields_the_sdk_rejects",
+    [
+        pytest.param({"incomplete_details": {"reason": "context_limit"}}, id="unlisted_reason"),
+        pytest.param({"incomplete_details": {"reason": "context_limit"}, "truncation": "sliding"}, id="unlisted_truncation"),
+        pytest.param({"incomplete_details": {"reason": 5}}, id="non_string_reason"),
+    ],
+)
+def test_transform_response_incomplete_with_fields_outside_the_sdk_literals_maps_to_length(fields_the_sdk_rejects):
+    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+
+    upstream_body = {
+        "id": "resp_context_limit",
+        "object": "response",
+        "created_at": 1765800000,
+        "model": "llama-local",
+        "status": "incomplete",
+        **fields_the_sdk_rejects,
+        "output": [
+            {
+                "id": "msg_cut",
+                "type": "message",
+                "role": "assistant",
+                "status": "incomplete",
+                "content": [{"type": "output_text", "text": "The answer is cut right he", "annotations": []}],
+            }
+        ],
+        "usage": {"input_tokens": 1200, "output_tokens": 360, "total_tokens": 1560},
+    }
+    raw_response = OpenAIResponsesAPIConfig().transform_response_api_response(
+        model="llama-local",
+        raw_response=httpx.Response(status_code=200, content=json.dumps(upstream_body).encode()),
+        logging_obj=MagicMock(),
+    )
+
+    result = _call_transform_response(LiteLLMResponsesTransformationHandler(), raw_response)
+
+    assert [(choice.finish_reason, choice.message.content) for choice in result.choices] == [
+        ("length", "The answer is cut right he")
+    ]
+    assert (result.usage.prompt_tokens, result.usage.completion_tokens) == (1200, 360)
+
+
 def test_response_incomplete_stream_event_emits_length_and_usage():
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         OpenAiResponsesToChatCompletionStreamIterator,
