@@ -217,7 +217,7 @@ _ATTACHMENT_PART_TYPES: Final = frozenset(
 )
 
 
-_PART_LIST_KEYS: Final = ("content", "output")
+_PART_LIST_KEYS: Final = ("content", "output", "images")
 
 
 _LoggedValue = TypeVar("_LoggedValue")
@@ -243,8 +243,8 @@ def strip_file_parts_from_messages(
     messages: _LoggedValue,
 ) -> _LoggedValue | list[object]:  # mutable-ok: truncate_base64_in_messages and the payload take a list
     """
-    Return a copy of *messages* without the file, image, audio, and video parts under each ``content`` or
-    ``output`` key, including those nested inside a kept part such as a tool result.
+    Return a copy of *messages* without the file, image, audio, and video parts under each ``content``,
+    ``output``, or ``images`` key, including those nested inside a kept part such as a tool result.
     """
     entries: Final = as_object_list(messages)
     if entries is None:

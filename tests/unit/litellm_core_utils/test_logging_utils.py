@@ -531,6 +531,13 @@ class TestStripFilePartsFromMessages:
         ]
         assert fetched["content"] == _ANTHROPIC_DOCUMENT
 
+    def test_drops_images_replayed_on_an_assistant_message(self) -> None:
+        assistant: Final = {"role": "assistant", "content": "Here is the edit", "images": [_IMAGE_PART]}
+
+        assert strip_file_parts_from_messages([assistant]) == [
+            {"role": "assistant", "content": "Here is the edit", "images": []}
+        ]
+
     def test_keeps_a_typed_text_part_that_carries_a_file_key(self) -> None:
         text: Final = {"type": "text", "text": "keep me", "file": None}
 
