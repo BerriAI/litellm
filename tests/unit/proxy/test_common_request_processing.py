@@ -6405,7 +6405,7 @@ class TestHandleLLMApiExceptionFramingHeaders:
             "set-by-hook"
         ]
 
-    async def test_a_raised_proxy_error_keeps_its_differently_cased_call_id_beside_the_logged_one(self) -> None:
+    async def test_a_raised_proxy_errors_differently_cased_call_id_gives_way_to_the_logged_one(self) -> None:
         from litellm.proxy._types import ProxyException
 
         raised: Final = ProxyException(
@@ -6415,7 +6415,6 @@ class TestHandleLLMApiExceptionFramingHeaders:
         proxy_exc: Final = await self._invoke(raised, data={"litellm_call_id": "logged-call-id"})
 
         assert {name: value for name, value in proxy_exc.headers.items() if name.lower() == "x-litellm-call-id"} == {
-            "X-Litellm-Call-Id": "hook-call-id",
             "x-litellm-call-id": "logged-call-id",
         }
 

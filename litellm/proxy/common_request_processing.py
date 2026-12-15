@@ -115,6 +115,7 @@ from litellm.litellm_core_utils.core_helpers import (
     finite_cost,
     get_or_create_metadata_bucket,
     has_attributes,
+    http_error_status,
     independent_snapshot,
     is_expected_client_error,
     map_finish_reason,
@@ -3460,12 +3461,12 @@ def _metadata_logged_on(logged_on: LiteLLMLoggingObj) -> Mapping[str, object]:
 
 
 class ProxyBaseLLMRequestProcessing:
-    def __init__(self, data: dict, served_model: str | None = None):
+    def __init__(self, data: dict, served_model: str | None = None, route_type: str | None = None):
         self.data = data
         self.served_model = served_model
         self.dashboard_fallback_model: str | None = None
         self._tags_before_guardrails: frozenset[str] | None = None
-        self.route_type: str | None = None
+        self.route_type: str | None = route_type
 
     @property
     def litellm_call_id(self) -> str | None:
@@ -6007,15 +6008,11 @@ class ProxyBaseLLMRequestProcessing:
         callback_headers: Final = await self._failure_response_headers_from_hook(user_api_key_dict, proxy_logging_obj)
         relayed_headers: Final = _relayed_failure_headers(failure)
         proxy_set_headers: Final = _safe_proxy_set_headers({**custom_headers, **callback_headers})
-        safe_headers: Final = (
-            {**relayed_headers, **proxy_set_headers}
-            if isinstance(failure, ProxyException)
-            else under_caller_headers(relayed_headers, proxy_set_headers)
-        )
+        safe_headers: Final = under_caller_headers(relayed_headers, proxy_set_headers)
 
         self._apply_router_cooldown_retry_after(safe_headers, failure)
 
-        if isinstance(failure, ProxyException):
+        if isinstance(failure, ProxyException) and http_error_status(failure.code) is not None:
             failure.headers = safe_headers
             raise failure
 

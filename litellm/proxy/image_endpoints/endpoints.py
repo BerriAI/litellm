@@ -23,7 +23,6 @@ from litellm.images.streaming import (
     image_stream_requested,
     is_completed_image_event,
 )
-from litellm.litellm_core_utils.core_helpers import http_error_status
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
 )
@@ -33,8 +32,6 @@ from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
     create_response,
     hierarchical_router_settings_updates,
-    log_llm_api_exception,
-    proxy_exception_from_http_exception,
     resolve_litellm_call_id,
     response_cost_with_failed_attempts,
     stream_response_cost_header_value,
@@ -45,16 +42,6 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_inference_model,
 )
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
-from litellm.proxy.common_utils.openai_error_payload import (
-    error_status_code,
-    failed_call_headers,
-    openai_error_param,
-    openai_error_type,
-    relayable_headers,
-    relayed_provider_specific_fields,
-    under_caller_headers,
-)
-from litellm.proxy.hooks.proxy_track_cost_callback import failure_row_response_cost
 from litellm.proxy.route_llm_request import route_request
 from litellm.types.images.main import ImageEditRequestParams
 from litellm.types.llms.openai import ChatCompletionUserMessage
@@ -345,31 +332,13 @@ async def image_generation(
 
         return response
     except Exception as e:
-        replacement: Final = await proxy_logging_obj.post_call_failure_hook(
+        raise await ProxyBaseLLMRequestProcessing(
+            data=data, route_type=CallTypes.aimage_generation.value
+        ).handle_llm_api_exception(
+            e=e,
             user_api_key_dict=user_api_key_dict,
-            original_exception=e,
-            request_data=data,
-            dispatched_call_type=CallTypes.aimage_generation.value,
-        )
-        log_llm_api_exception(e, litellm_call_id)
-        failure: Final = replacement if replacement is not None else e
-        failure_headers: Final = failed_call_headers(
-            litellm_call_id, failure_row_response_cost(_REQUEST_FIELDS.validate_python(data))
-        )
-        if isinstance(failure, ProxyException) and http_error_status(failure.code) is not None:
-            failure.headers = under_caller_headers(relayable_headers(failure.headers or {}), failure_headers)
-            raise failure
-        if isinstance(failure, HTTPException):
-            raise proxy_exception_from_http_exception(failure, failure_headers)
-        error_msg: Final = f"{failure}"
-        raise ProxyException(
-            message=getattr(failure, "message", error_msg),
-            type=openai_error_type(failure, error_status_code(failure, 500)),
-            param=openai_error_param(failure),
-            headers=failure_headers,
-            openai_code=getattr(failure, "code", None),
-            code=error_status_code(failure, 500),
-            provider_specific_fields=relayed_provider_specific_fields(failure),
+            proxy_logging_obj=proxy_logging_obj,
+            version=version,
         )
 
 

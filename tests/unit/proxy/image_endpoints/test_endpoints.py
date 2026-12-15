@@ -373,7 +373,8 @@ async def test_a_guardrails_retry_after_reaches_the_client_under_the_proxys_head
         )
 
     assert raised.value.code == "429"
-    assert raised.value.headers == {"Retry-After": "3", "x-litellm-call-id": "call-1"}
+    headers: Final = raised.value.headers
+    assert (headers["Retry-After"], headers["x-litellm-call-id"]) == ("3", "call-1")
 
 
 @pytest.fixture
@@ -943,18 +944,24 @@ def test_refused_image_request_returns_the_refusal_details_to_the_client(
     assert response.json()["error"]["provider_specific_fields"] == details
 
 
-def test_failed_image_generation_that_billed_nothing_sends_no_cost_header(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "send",
+    (pytest.param(_send_generation, id="generations"), pytest.param(_send_edit, id="edits")),
+)
+def test_failed_image_request_that_billed_nothing_reports_no_cost(
+    monkeypatch: pytest.MonkeyPatch, send: Callable[[TestClient], httpx.Response]
+) -> None:
     monkeypatch.setattr(litellm, "callbacks", [])
     client, _ = _image_generation_client(monkeypatch, UserAPIKeyAuth(api_key="sk-test"))
     try:
         with client:
-            response: Final = _send_generation(client)
+            response: Final = send(client)
     finally:
         ProxyLogging._callback_capabilities_cache.clear()
 
     assert response.status_code == 429, response.text
     assert "x-litellm-call-id" in response.headers
-    assert "x-litellm-response-cost" not in response.headers
+    assert float(response.headers.get("x-litellm-response-cost", "0")) == 0
 
 
 @pytest.mark.parametrize(
@@ -1391,7 +1398,11 @@ def test_image_request_honours_post_call_failure_hook_http_exception(
     assert response.status_code == 418, response.text
     assert response.headers.get("x-hook-rewritten") == "1"
     assert "x-litellm-call-id" in response.headers
-    assert "rewritten by failure hook" in response.text
+    error: Final = response.json()["error"]
+    assert error["message"] == "rewritten by failure hook"
+    assert error["provider_specific_fields"] == {
+        "error": {"message": "rewritten by failure hook", "type": "policy_error", "code": "custom_blocked"}
+    }
     logged: Final = next(r.getMessage() for r in caplog.records if "Exception occured" in r.getMessage())
     assert "primary failed" in logged
     assert "rewritten by failure hook" not in logged
@@ -1412,7 +1423,13 @@ class _PreCallProxyException(CustomLogger):
         raise self._error
 
 
-def test_image_generation_preserves_raised_proxy_exception_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "send",
+    (pytest.param(_send_generation, id="generations"), pytest.param(_send_edit, id="edits")),
+)
+def test_image_request_preserves_raised_proxy_exception_fields(
+    monkeypatch: pytest.MonkeyPatch, send: Callable[[TestClient], httpx.Response]
+) -> None:
     raised_error: Final = ProxyException(
         message="proxy rewritten",
         type="policy_error",
@@ -1423,13 +1440,10 @@ def test_image_generation_preserves_raised_proxy_exception_fields(monkeypatch: p
     )
     monkeypatch.setattr(litellm, "callbacks", [_PreCallProxyException(raised_error)])
     client, _ = _image_generation_client(monkeypatch, UserAPIKeyAuth(api_key="test-key"))
+    client.headers["x-litellm-call-id"] = "current-call"
     try:
         with client:
-            response: Final = client.post(
-                "/v1/images/generations",
-                json={"model": "A", "prompt": "a dog"},
-                headers={"x-litellm-call-id": "current-call"},
-            )
+            response: Final = send(client)
     finally:
         ProxyLogging._callback_capabilities_cache.clear()
 
@@ -1441,15 +1455,19 @@ def test_image_generation_preserves_raised_proxy_exception_fields(monkeypatch: p
     assert error["provider_specific_fields"] == {"moderation_stage": "input"}
 
 
-def test_image_generation_answers_a_raised_proxy_exception_without_a_status_as_openai_json(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "send",
+    (pytest.param(_send_generation, id="generations"), pytest.param(_send_edit, id="edits")),
+)
+def test_image_request_answers_a_raised_proxy_exception_without_a_status_as_openai_json(
+    monkeypatch: pytest.MonkeyPatch, send: Callable[[TestClient], httpx.Response]
 ) -> None:
     raised_error: Final = ProxyException(message="hook failed", type="internal_error", param=None)
     monkeypatch.setattr(litellm, "callbacks", [_PreCallProxyException(raised_error)])
     client, _ = _image_generation_client(monkeypatch, UserAPIKeyAuth(api_key="test-key"))
     try:
         with client:
-            response: Final = _send_generation(client)
+            response: Final = send(client)
     finally:
         ProxyLogging._callback_capabilities_cache.clear()
 
@@ -1457,6 +1475,33 @@ def test_image_generation_answers_a_raised_proxy_exception_without_a_status_as_o
     error: Final = response.json()["error"]
     assert (error["message"], error["code"]) == ("hook failed", "500")
     assert "x-litellm-call-id" in response.headers
+
+
+@pytest.mark.parametrize(
+    "send",
+    (pytest.param(_send_generation, id="generations"), pytest.param(_send_edit, id="edits")),
+)
+def test_image_request_error_hides_internal_addresses_and_carries_proxy_headers(
+    monkeypatch: pytest.MonkeyPatch, send: Callable[[TestClient], httpx.Response]
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    client, handler = _image_generation_client(monkeypatch, UserAPIKeyAuth(api_key="test-key"))
+    handler.refusal = litellm.ContentPolicyViolationError(
+        message="upstream failed at http://10.12.0.7:8443/v1 reading /srv/app/litellm/secrets/config.py",
+        model="image-regression/failing",
+        llm_provider="openai",
+    )
+    try:
+        with client:
+            response: Final = send(client)
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == 400, response.text
+    message: Final = response.json()["error"]["message"]
+    assert "10.12.0.7" not in message
+    assert "/srv/app" not in message
+    assert response.headers.get("x-litellm-version") == "test-version"
 
 
 @pytest.mark.parametrize(
