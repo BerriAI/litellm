@@ -10,7 +10,11 @@ from pydantic import JsonValue, TypeAdapter
 
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.proxy import proxy_server
-from litellm.proxy.auth.master_key_boot_check import MIGRATE_FROM_MASTER_KEY_ENV_VAR, SALT_KEY_ENV_VAR
+from litellm.proxy.auth.master_key_boot_check import (
+    MIGRATE_FROM_MASTER_KEY_ENV_VAR,
+    MIGRATE_FROM_SALT_KEY_ENV_VAR,
+    SALT_KEY_ENV_VAR,
+)
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     ALGO_AES_GCM,
     ENCRYPTION_ALGORITHM_SETTING,
@@ -27,6 +31,7 @@ from litellm.proxy.db.master_key_migration import (
     count_values_encrypted_with,
     describe_outcome,
     migrate_from_previous_master_key,
+    migrate_from_salt_key_if_requested,
     migrate_if_requested,
     ProfileRotation,
     reencrypt_auth_profile_secrets,
@@ -741,6 +746,193 @@ async def test_boot_leaves_the_database_alone_unless_a_migration_was_requested_a
     assert result is outcome
     assert len(database_handles_taken) == (0 if outcome is None else 1)
     assert len(logged) == (0 if outcome is None else 1)
+
+
+NEW_SALT_KEY = "rotated-salt-key-for-tests"
+_IN_A_COLUMN_THAT_HOLDS_NO_SECRETS = "unmarked, so never selected"
+
+
+def _plaintexts_readable_with(tables: Tables, key: str) -> list[str]:
+    found: list[str] = []
+
+    def keep(value: str) -> None:
+        plaintext = decrypt_if_encrypted_with(value.removeprefix("litellm_enc::"), key)
+        if plaintext is not None and plaintext != _IN_A_COLUMN_THAT_HOLDS_NO_SECRETS:
+            found.append(plaintext)
+
+    for rows in tables.values():
+        for row in rows:
+            for stored in row.values():
+                replace_ciphertexts(TypeAdapter(JsonValue).validate_python(stored), keep)
+    return sorted(found)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("algorithm", [None, ALGO_AES_GCM], ids=["xsalsa20", "aes-256-gcm"])
+async def test_boot_moves_every_value_from_the_previous_salt_key_to_the_new_salt_key(
+    monkeypatch: pytest.MonkeyPatch, algorithm: str | None
+):
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {} if algorithm is None else {ENCRYPTION_ALGORITHM_SETTING: algorithm}
+    )
+    tables = _seeded_tables()
+    readable_before = _plaintexts_readable_with(tables, PREVIOUS_KEY)
+    under_another_key_before = _plaintexts_readable_with(tables, UNRELATED_KEY)
+    logged: list[str] = []
+
+    outcome = await migrate_from_salt_key_if_requested(
+        environ={MIGRATE_FROM_SALT_KEY_ENV_VAR: PREVIOUS_KEY, SALT_KEY_ENV_VAR: NEW_SALT_KEY},
+        master_key=NEW_KEY,
+        connected_database=lambda: _FakeDatabase(tables),
+        log=logged.append,
+        raise_unless_tolerated=_raise,
+    )
+
+    assert outcome == Migrated(migrated=_VALUES_UNDER_THE_PREVIOUS_KEY, remaining=0)
+    assert len(readable_before) == _VALUES_UNDER_THE_PREVIOUS_KEY
+    assert _plaintexts_readable_with(tables, NEW_SALT_KEY) == readable_before
+    assert _plaintexts_readable_with(tables, PREVIOUS_KEY) == []
+    assert _plaintexts_readable_with(tables, NEW_KEY) == []
+    assert _plaintexts_readable_with(tables, UNRELATED_KEY) == under_another_key_before
+    assert logged == [
+        f"Re-encrypting {_VALUES_UNDER_THE_PREVIOUS_KEY} stored value(s) from the {MIGRATE_FROM_SALT_KEY_ENV_VAR} "
+        "key to the new salt key.",
+        f"Done re-encrypting {_VALUES_UNDER_THE_PREVIOUS_KEY} stored value(s) with the new salt key. You may now "
+        f"delete the {MIGRATE_FROM_SALT_KEY_ENV_VAR} environment variable.",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_boot_moves_values_to_the_master_key_when_the_salt_key_was_removed():
+    tables = _seeded_tables()
+    readable_before = _plaintexts_readable_with(tables, PREVIOUS_KEY)
+    logged: list[str] = []
+
+    outcome = await migrate_from_salt_key_if_requested(
+        environ={MIGRATE_FROM_SALT_KEY_ENV_VAR: PREVIOUS_KEY},
+        master_key=NEW_KEY,
+        connected_database=lambda: _FakeDatabase(tables),
+        log=logged.append,
+        raise_unless_tolerated=_raise,
+    )
+
+    assert outcome == Migrated(migrated=_VALUES_UNDER_THE_PREVIOUS_KEY, remaining=0)
+    assert _plaintexts_readable_with(tables, NEW_KEY) == readable_before
+    assert _plaintexts_readable_with(tables, PREVIOUS_KEY) == []
+    assert logged[-1].startswith(
+        f"Done re-encrypting {_VALUES_UNDER_THE_PREVIOUS_KEY} stored value(s) with the master key."
+    )
+
+
+@pytest.mark.asyncio
+async def test_previous_salt_key_left_set_after_the_migration_writes_nothing_and_says_it_can_go():
+    database = _FakeDatabase(_seeded_tables())
+    environ = {MIGRATE_FROM_SALT_KEY_ENV_VAR: PREVIOUS_KEY, SALT_KEY_ENV_VAR: NEW_SALT_KEY}
+    await migrate_from_salt_key_if_requested(
+        environ=environ,
+        master_key=NEW_KEY,
+        connected_database=lambda: database,
+        log=lambda line: None,
+        raise_unless_tolerated=_raise,
+    )
+    writes_after_the_migration = list(database.writes)
+    stored_after_the_migration = json.dumps(database.tables)
+    logged: list[str] = []
+
+    outcome = await migrate_from_salt_key_if_requested(
+        environ=environ,
+        master_key=NEW_KEY,
+        connected_database=lambda: database,
+        log=logged.append,
+        raise_unless_tolerated=_raise,
+    )
+
+    assert outcome is NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY
+    assert logged == [
+        f"{MIGRATE_FROM_SALT_KEY_ENV_VAR} is still set, but nothing in the database is left to migrate from that "
+        f"key. You may now delete {MIGRATE_FROM_SALT_KEY_ENV_VAR}."
+    ]
+    assert database.writes == writes_after_the_migration
+    assert json.dumps(database.tables) == stored_after_the_migration
+
+
+@pytest.mark.asyncio
+async def test_values_edited_during_the_salt_key_migration_are_reported_as_still_on_the_previous_key():
+    tables: Tables = {"LiteLLM_MCPUserCredentials": [{"id": "cred-row-1", "credential_b64": _encrypted("byok-secret")}]}
+    stored_before = json.dumps(tables)
+
+    class _EveryWriteLosesToAConcurrentEdit(_FakeDatabase):
+        async def execute_raw(self, query: str, *args: object) -> int:
+            return 0
+
+    logged: list[str] = []
+
+    outcome = await migrate_from_salt_key_if_requested(
+        environ={MIGRATE_FROM_SALT_KEY_ENV_VAR: PREVIOUS_KEY, SALT_KEY_ENV_VAR: NEW_SALT_KEY},
+        master_key=NEW_KEY,
+        connected_database=lambda: _EveryWriteLosesToAConcurrentEdit(tables),
+        log=logged.append,
+        raise_unless_tolerated=_raise,
+    )
+
+    assert outcome == Migrated(migrated=0, remaining=1)
+    assert json.dumps(tables) == stored_before
+    assert logged[-1] == (
+        "Re-encrypted 0 stored value(s), but 1 are still encrypted with the previous key because they changed "
+        f"during the migration. Keep {MIGRATE_FROM_SALT_KEY_ENV_VAR} set and restart the proxy to migrate them."
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "environ, master_key, outcome",
+    [
+        ({SALT_KEY_ENV_VAR: NEW_SALT_KEY}, NEW_KEY, None),
+        ({MIGRATE_FROM_MASTER_KEY_ENV_VAR: PREVIOUS_KEY, SALT_KEY_ENV_VAR: NEW_SALT_KEY}, NEW_KEY, None),
+        ({MIGRATE_FROM_SALT_KEY_ENV_VAR: PREVIOUS_KEY}, None, None),
+        (
+            {MIGRATE_FROM_SALT_KEY_ENV_VAR: PREVIOUS_KEY, SALT_KEY_ENV_VAR: PREVIOUS_KEY},
+            NEW_KEY,
+            NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY,
+        ),
+    ],
+    ids=["variable-not-set", "only-the-master-key-variable-set", "no-key-to-migrate-to", "salt-key-unchanged"],
+)
+async def test_boot_leaves_the_database_alone_unless_a_salt_key_migration_was_requested_and_can_apply(
+    environ: dict[str, str], master_key: str | None, outcome: NothingToMigrate | None
+):
+    logged: list[str] = []
+
+    result = await migrate_from_salt_key_if_requested(
+        environ=environ,
+        master_key=master_key,
+        connected_database=_DatabaseThatMustNotBeTouched,
+        log=logged.append,
+        raise_unless_tolerated=_raise,
+    )
+
+    assert result is outcome
+    assert len(logged) == (0 if outcome is None else 1)
+
+
+@pytest.mark.asyncio
+async def test_boot_stops_on_a_failed_salt_key_migration_and_says_to_keep_the_variable():
+    logged: list[str] = []
+
+    with pytest.raises(ConnectionError, match="Can't reach database server"):
+        await migrate_from_salt_key_if_requested(
+            environ={MIGRATE_FROM_SALT_KEY_ENV_VAR: PREVIOUS_KEY, SALT_KEY_ENV_VAR: NEW_SALT_KEY},
+            master_key=NEW_KEY,
+            connected_database=lambda: _DatabaseIsDown(_seeded_tables()),
+            log=logged.append,
+            raise_unless_tolerated=_raise,
+        )
+
+    assert logged == [
+        f"Could not migrate stored values from the {MIGRATE_FROM_SALT_KEY_ENV_VAR} key (ConnectionError: Can't reach "
+        "database server). Values still encrypted with the previous key cannot be read until the migration "
+        f"succeeds. Keep {MIGRATE_FROM_SALT_KEY_ENV_VAR} set and restart the proxy once the database is reachable."
+    ]
 
 
 @pytest.mark.asyncio
