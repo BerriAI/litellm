@@ -30,6 +30,7 @@ from litellm.proxy.client.cli.commands.agents import (
     build_agent_env,
     codex_model_sync_args,
     opencode_model_sync_env,
+    opencode_server_id,
     run_agent,
     verify_proxy_key,
     verify_subscription_key,
@@ -2662,13 +2663,16 @@ class TestRunAgent:
 _RUNNING = "http://127.0.0.1:4096\n"
 _STATUS = ("/usr/local/bin/opencode", "service", "status")
 _RESTART = ("/usr/local/bin/opencode", "service", "restart")
+_START = ("/usr/local/bin/opencode", "service", "start")
 _MODELS = ("/usr/local/bin/opencode", "models")
 
 
 class _OpencodeService:
-    def __init__(self, status=(0, _RUNNING), restart=0, models=0):
-        self.outcomes = {"status": status, "restart": restart, "models": models}
+    def __init__(self, status=(0, _RUNNING), restart=0, start=0, models=0, readable_state=True):
+        self.outcomes = {"status": status, "restart": restart, "start": start, "models": models}
         self.calls = []
+        self.readable_state = readable_state
+        self.started = 0
 
     def __call__(self, args, **kwargs):
         self.calls.append(tuple(args))
@@ -2676,7 +2680,15 @@ class _OpencodeService:
         if isinstance(outcome, BaseException):
             raise outcome
         returncode, stdout = outcome if isinstance(outcome, tuple) else (outcome, None)
+        if args[-1] in ("start", "restart") and returncode == 0:
+            self.started += 1
         return subprocess.CompletedProcess(args, returncode, stdout, None)
+
+    def restart_outside_lite(self):
+        self.started += 1
+
+    def server_id(self, env):
+        return f"server-{self.started}" if self.readable_state else None
 
 
 _SYNCED_CONFIG = MappingProxyType({"OPENCODE_CONFIG_CONTENT": '{"provider":{}}'})
@@ -2705,6 +2717,7 @@ def _launch_recording_order(
         preparers={},
         run=recording_run,
         opencode_fingerprint_path=fingerprint_path,
+        opencode_service_id=run.server_id,
     )
     return events
 
@@ -2825,13 +2838,29 @@ class TestOpencodeServiceRestart:
         _launch_recording_order(["opencode", "run", "x"], run, fingerprint[1])
         assert run.calls == [_STATUS, _RESTART]
 
-    def test_a_stopped_background_server_is_not_started_or_checked_again_for_the_same_env(self, fingerprint):
+    def test_a_stopped_background_server_is_started_with_the_launch_env_and_not_checked_again(self, fingerprint):
         run = _OpencodeService(status=(0, "stopped\n"))
-        events = _launch_recording_order(["opencode", "run", "x"], run, fingerprint[1])
-        assert run.calls == [_STATUS]
-        assert _kinds(events) == ["run", "launch"]
+        status, start, launch = _launch_recording_order(["opencode", "run", "x"], run, fingerprint[1])
+        assert run.calls == [_STATUS, _START]
+        assert start[2] == launch[2] and launch[2]["OPENAI_API_KEY"] == "sk-current"
         assert _kinds(_launch_recording_order(["opencode"], run, fingerprint[1])) == ["launch"]
-        assert run.calls == [_STATUS]
+        assert run.calls == [_STATUS, _START]
+
+    def test_a_server_restarted_outside_lite_is_restarted_on_the_next_launch_with_the_same_env(self, fingerprint):
+        run = _OpencodeService()
+        _launch_recording_order(["opencode"], run, fingerprint[1])
+        run.restart_outside_lite()
+        events = _launch_recording_order(["opencode"], run, fingerprint[1])
+        assert run.calls == [_STATUS, _RESTART, _STATUS, _RESTART]
+        assert _kinds(_launch_recording_order(["opencode"], run, fingerprint[1])) == ["launch"]
+        assert events[1][2]["OPENAI_API_KEY"] == "sk-current"
+
+    def test_a_server_whose_state_cannot_be_read_is_restarted_once_for_the_same_env(self, fingerprint):
+        run = _OpencodeService(readable_state=False)
+        _launch_recording_order(["opencode"], run, fingerprint[1])
+        run.restart_outside_lite()
+        assert _kinds(_launch_recording_order(["opencode"], run, fingerprint[1])) == ["launch"]
+        assert run.calls == [_STATUS, _RESTART]
 
     def test_opencode_without_a_background_server_is_not_asked_again_for_the_same_env(self, fingerprint):
         run = _OpencodeService(status=(1, ""))
@@ -2936,6 +2965,26 @@ class TestOpencodeServiceRestart:
         _launch_recording_order(["opencode", "run", "x"], retry, fingerprint[1])
         assert retry.calls == [_STATUS, _RESTART]
 
+    @pytest.mark.parametrize(
+        "outcome, reason",
+        [
+            (1, "`opencode service start` exited with 1"),
+            (subprocess.TimeoutExpired("opencode", 30), "`opencode service start` did not finish within 30 s"),
+        ],
+        ids=["fails", "times_out"],
+    )
+    def test_a_failed_start_warns_still_launches_and_is_retried_next_time(self, outcome, reason, fingerprint):
+        stopped = (0, "stopped\n")
+        events = _launch_recording_order(
+            ["opencode", "run", "x"], _OpencodeService(status=stopped, start=outcome), fingerprint[1]
+        )
+        (warn_kind, message, _), launch = events[-2:]
+        assert (warn_kind, message) == ("warn", f"litellm: could not start OpenCode's background server: {reason}")
+        assert launch[:2] == ("launch", ("opencode", "run", "x"))
+        retry = _OpencodeService(status=stopped)
+        _launch_recording_order(["opencode", "run", "x"], retry, fingerprint[1])
+        assert retry.calls == [_STATUS, _START]
+
     def test_an_unusable_fingerprint_file_still_launches(self, tmp_path):
         (tmp_path / "not-a-dir").write_text("")
         unusable = (
@@ -2956,6 +3005,33 @@ class TestOpencodeServiceRestart:
         assert run.calls == []
         assert _kinds(events) == ["launch"]
         assert not fingerprint[0].exists()
+
+
+class TestOpencodeServerId:
+    @staticmethod
+    def _write_state(state_home, text):
+        (state_home / "opencode").mkdir(parents=True)
+        (state_home / "opencode" / "service.json").write_text(text)
+
+    def test_reads_the_id_opencode_writes_for_its_running_server(self, tmp_path):
+        self._write_state(
+            tmp_path,
+            '{"id":"4a3c44f3-0000","version":"2.5.1","url":"http://127.0.0.1:49374","pid":1607018,"password":"p"}',
+        )
+        assert opencode_server_id({"XDG_STATE_HOME": str(tmp_path)}) == "4a3c44f3-0000"
+
+    @pytest.mark.parametrize("env", [{}, {"XDG_STATE_HOME": ""}], ids=["unset", "empty"])
+    def test_falls_back_to_the_home_state_dir_like_opencode(self, env, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        self._write_state(tmp_path / ".local" / "state", '{"id":"home-server"}')
+        assert opencode_server_id(env) == "home-server"
+
+    @pytest.mark.parametrize("text", [None, "not json", '{"pid":1}'], ids=["missing", "malformed", "no_id"])
+    def test_an_unreadable_state_file_has_no_id(self, text, tmp_path):
+        if text is not None:
+            self._write_state(tmp_path, text)
+        assert opencode_server_id({"XDG_STATE_HOME": str(tmp_path)}) is None
 
 
 _WINDOWS_CLAUDE_EXE = "C:\\Program Files\\Claude\\claude.exe"

@@ -1184,6 +1184,26 @@ def _no_service_record(fingerprint: str) -> str:
     return f"{fingerprint} no-service"
 
 
+def _served_record(fingerprint: str, server_id: str | None) -> str:
+    return f"{fingerprint} {server_id or 'unknown'}"
+
+
+class _OpenCodeServiceState(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+
+
+def opencode_server_id(env: Mapping[str, str]) -> str | None:
+    """Read the id OpenCode 2.x gives its background server each time it starts, from the file the server writes."""
+    try:
+        state_home: Final = env.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
+        state: Final = Path(state_home, "opencode", "service.json").read_bytes()
+        return _OpenCodeServiceState.model_validate_json(state).id
+    except (OSError, RuntimeError, ValidationError):
+        return None
+
+
 def _run_opencode(
     binary: str,
     subcommand: Sequence[str],
@@ -1223,13 +1243,17 @@ def restart_opencode_service(
     *,
     run: Callable[..., subprocess.CompletedProcess[str]],
     fingerprint_path: Callable[[], Path],
+    server_id: Callable[[Mapping[str, str]], str | None],
     warn: Callable[[str], None],
 ) -> None:
     config: Final = _served_config(env, args)
     if config is None:
         return
     fingerprint: Final = _opencode_server_fingerprint(env, config)
-    if _read_fingerprint(fingerprint_path) in (fingerprint, _no_service_record(fingerprint)):
+    if _read_fingerprint(fingerprint_path) in (
+        _served_record(fingerprint, server_id(env)),
+        _no_service_record(fingerprint),
+    ):
         return
     status: Final = _run_opencode(
         binary, ("service", "status"), env, run=run, stdout=subprocess.PIPE, timeout=_OPENCODE_STATUS_TIMEOUT_SECONDS
@@ -1240,24 +1264,23 @@ def restart_opencode_service(
     if status.returncode != 0:
         _write_fingerprint(fingerprint_path, _no_service_record(fingerprint))
         return
-    if status.stdout.strip() == "stopped":
-        _write_fingerprint(fingerprint_path, fingerprint)
-        return
-    restarted: Final = _run_opencode(
+    stopped: Final = status.stdout.strip() == "stopped"
+    action: Final = "start" if stopped else "restart"
+    replaced: Final = _run_opencode(
         binary,
-        ("service", "restart"),
+        ("service", action),
         env,
         run=run,
         stdout=subprocess.DEVNULL,
         timeout=_OPENCODE_RESTART_TIMEOUT_SECONDS,
     )
-    if isinstance(restarted, str):
-        warn(_restart_failed(restarted))
+    if isinstance(replaced, str) or replaced.returncode != 0:
+        reason: Final = (
+            replaced if isinstance(replaced, str) else f"`opencode service {action}` exited with {replaced.returncode}"
+        )
+        warn(f"litellm: could not start OpenCode's background server: {reason}" if stopped else _restart_failed(reason))
         return
-    if restarted.returncode != 0:
-        warn(_restart_failed(f"`opencode service restart` exited with {restarted.returncode}"))
-        return
-    _write_fingerprint(fingerprint_path, fingerprint)
+    _write_fingerprint(fingerprint_path, _served_record(fingerprint, server_id(env)))
 
 
 def load_opencode_config_before_prompt(
@@ -1468,6 +1491,7 @@ def run_agent(
     key_from_stored_login: bool = False,
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     opencode_fingerprint_path: Callable[[], Path] = opencode_service_fingerprint_path,
+    opencode_service_id: Callable[[Mapping[str, str]], str | None] = opencode_server_id,
 ) -> None:
     """Validate, wire the environment, and hand off to the agent.
 
@@ -1550,7 +1574,15 @@ def run_agent(
     )
     args: Final = (*extra_args, *settings_args, *forwarded)
     if os.path.basename(command[0]) == "opencode":
-        restart_opencode_service(binary, env, args, run=run, fingerprint_path=opencode_fingerprint_path, warn=warn)
+        restart_opencode_service(
+            binary,
+            env,
+            args,
+            run=run,
+            fingerprint_path=opencode_fingerprint_path,
+            server_id=opencode_service_id,
+            warn=warn,
+        )
         load_opencode_config_before_prompt(binary, env, args, run=run, fingerprint_path=opencode_fingerprint_path)
     if reattach_terminal is not None:
         reattach_terminal()
