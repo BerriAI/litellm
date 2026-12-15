@@ -33,6 +33,7 @@ from litellm.integrations.custom_logger_v2.patches import LiveFields, apply_patc
 from litellm.litellm_core_utils.classifier_logging import without_classifier_audit
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
+    as_str_mapping,
     attribute_or_none,
     get_metadata_variable_name_from_kwargs,
     has_attributes,
@@ -1216,6 +1217,26 @@ def perform_redaction(
         else:
             return {"text": REDACTED_BY_LITELLM}
         return _result
+
+
+def redacts_no_log_request(request: Mapping[str, object] | None) -> bool:
+    """Whether ``no_log_mode: redact`` turns this ``"no-log": true`` client request into message redaction."""
+    return (
+        litellm.no_log_mode == "redact"
+        and not litellm.global_disable_no_log_param
+        and request is not None
+        and request.get("no-log") is True
+    )
+
+
+def is_redacted_no_log_call(fields: object) -> bool:
+    """Whether this proxy call is a ``"no-log": true`` request that ``no_log_mode: redact`` logs redacted.
+
+    ``fields`` is the proxy's request data or a call's ``litellm_params``. Both keep the client's request body,
+    with its own ``no-log`` value, under ``proxy_server_request``.
+    """
+    proxy_server_request: Final = as_str_mapping((as_str_mapping(fields) or {}).get("proxy_server_request"))
+    return redacts_no_log_request(as_str_mapping((proxy_server_request or {}).get("body")))
 
 
 def should_redact_message_logging(model_call_details: dict) -> bool:

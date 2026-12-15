@@ -39,7 +39,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     StandardLoggingPayloadSetup,
     UsageObservation,
 )
-from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS
+from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS, is_redacted_no_log_call
 from litellm.litellm_core_utils.service_tier_utils import normalize_requested_service_tier
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
@@ -100,7 +100,6 @@ from litellm.proxy.utils import (
     BilledFailedAttempt,
     ProxyUpdateSpend,
 )
-from litellm.secret_managers.main import str_to_bool
 from litellm.types.proxy.auth.customer_hierarchy import (
     customer_budget_scopes_from_request,
     customer_hierarchy_ids_from_request,
@@ -345,11 +344,8 @@ def _redaction_opt_in_lifted_from_litellm_metadata(
     return {"headers": opt_in_headers} if opt_in_headers else {}
 
 
-def _redaction_the_request_turned_on(request_fields: ObjectMapping) -> ObjectMapping:
-    if litellm.no_log_mode != "redact":
-        return {}
-    flag: Final = request_fields.get("turn_off_message_logging")
-    if flag is True or (isinstance(flag, str) and str_to_bool(flag) is True):
+def _no_log_redaction(request_fields: ObjectMapping) -> ObjectMapping:
+    if is_redacted_no_log_call(request_fields):
         return {"standard_callback_dynamic_params": {"turn_off_message_logging": True}}
     return {}
 
@@ -416,7 +412,7 @@ def _failure_spend_rows(
     """One ``(response_cost, kwargs)`` per spend row a failure writes: the final attempt under the
     request id, then every earlier attempt the provider also billed under its own row.
     """
-    request: Final[Mapping[str, object]] = {**request_data, **_redaction_the_request_turned_on(request_data)}
+    request: Final[Mapping[str, object]] = {**request_data, **_no_log_redaction(request_data)}
     final_row: Final[Mapping[str, object]] = (
         request
         if late_guardrails_snapshot is None

@@ -1,7 +1,7 @@
 import json
 import re
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import chain
@@ -15,6 +15,8 @@ import yaml
 from integration._support.client import Gateway, Scenario, eventually, gateway_from_environment
 from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, Wire, wire_server
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+from opentelemetry.proto.common.v1.common_pb2 import AnyValue
 from prometheus_client.parser import text_string_to_metric_families
 from pydantic import JsonValue
 
@@ -30,9 +32,14 @@ _REJECTED_PREFIX: Final = "rejected-"
 _MARKER: Final = re.compile(r"(?:rejected-)?prompt-marker-[0-9a-f]{32}")
 _OPT_OUT_HEADER: Final = {"litellm-disable-message-redaction": "true"}
 _STORED: Final = (
-    'SELECT s.spend AS spend, row_to_json(s)::text AS stored FROM "LiteLLM_SpendLogs" s '
+    "SELECT s.spend AS spend, row_to_json(s)::text AS stored, s.proxy_server_request::jsonb ->> 'no-log' AS client_no_log "
+    'FROM "LiteLLM_SpendLogs" s '
     'JOIN "LiteLLM_VerificationToken" k ON k.token = s.api_key WHERE k.key_alias=%s'
 )
+_V2_OTEL: Final = MappingProxyType(
+    {"LITELLM_OTEL_V2": "true", "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "span_only"}
+)
+_LEGACY_OTEL: Final = MappingProxyType({"LITELLM_OTEL_V2": "false"})
 _KEEPS_MESSAGES: Final[JsonValue] = {
     "logging": [
         {
@@ -104,6 +111,19 @@ def _upstream(request: Request) -> Reply:
     )
 
 
+def _attribute_text(value: AnyValue) -> str:
+    kind: Final = value.WhichOneof("value")
+    return str(getattr(value, kind)) if kind else ""
+
+
+def _otlp_spans(requests: Iterable[Request]) -> tuple[Mapping[str, str], ...]:
+    batches: Final = (ExportTraceServiceRequest.FromString(request.body) for request in requests)
+    resources: Final = chain.from_iterable(batch.resource_spans for batch in batches)
+    scopes: Final = chain.from_iterable(resource.scope_spans for resource in resources)
+    spans: Final = chain.from_iterable(scope.spans for scope in scopes)
+    return tuple({attribute.key: _attribute_text(attribute.value) for attribute in span.attributes} for span in spans)
+
+
 def _body(endpoint: str, model: str, marker: str) -> Mapping[str, JsonValue]:
     match endpoint:
         case "/v1/responses":
@@ -127,9 +147,11 @@ class _Rig:
     scenario: Scenario
     sink: Wire
     collector: Wire
+    bucket: Wire
     model: str
     batches: list[Request]  # mutable-ok: drain() consumes the sink queue, later polls must keep earlier batches
     exported: list[Request]  # mutable-ok: drain() consumes the collector queue, later polls must keep earlier spans
+    uploads: list[Request]  # mutable-ok: drain() consumes the bucket queue, later polls must keep earlier objects
 
     def call(
         self,
@@ -165,6 +187,15 @@ class _Rig:
         self.exported.extend(self.collector.drain())
         return "\n".join(request.body.decode(errors="replace") for request in self.exported)
 
+    def llm_spans(self, call: _Call) -> tuple[Mapping[str, str], ...]:
+        self.exported.extend(self.collector.drain())
+        response_id: Final = call.response.json()["id"]
+        return tuple(span for span in _otlp_spans(self.exported) if span.get("gen_ai.response.id") == response_id)
+
+    def uploaded(self) -> str:
+        self.uploads.extend(self.bucket.drain())
+        return "\n".join(request.body.decode(errors="replace") for request in self.uploads)
+
     def counted_requests(self, call: _Call) -> float:
         scrape: Final = self.proxy.request("GET", "/metrics/")
         assert scrape.status_code == 200, scrape.text
@@ -191,6 +222,7 @@ class _Rig:
         row: Final = self.spend_row(call)
         assert float(str(row["spend"])) == pytest.approx(_COST), row
         assert call.marker not in str(row["stored"]), row
+        assert row["client_no_log"] == "true", "the stored request must still show the no-log the client sent"
 
     def assert_logged_with_content(self, call: _Call) -> None:
         assert call.marker in json.dumps(self.only_event(call)), "an ordinary request must keep its content"
@@ -198,29 +230,36 @@ class _Rig:
 
 
 @contextmanager
-def _rig(directory: Path, litellm_settings: Mapping[str, object], *, legacy_otel: bool = False) -> Iterator[_Rig]:
+def _rig(
+    directory: Path, litellm_settings: Mapping[str, object], *, otel: Mapping[str, str] = _V2_OTEL
+) -> Iterator[_Rig]:
     with (
         wire_server(_upstream) as provider,
         wire_server(lambda _: Reply()) as sink,
         wire_server(lambda _: Reply()) as collector,
+        wire_server(lambda _: Reply()) as bucket,
         gateway_from_environment() as gateway,
     ):
         config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
         config["litellm_settings"].update(
             {
-                "callbacks": ["generic_api", "prometheus", *(["otel"] if legacy_otel else [])],
+                "callbacks": ["generic_api", "prometheus", "s3_v2", "otel"],
                 "DEFAULT_FLUSH_INTERVAL_SECONDS": 1,
+                "s3_callback_params": {
+                    "s3_bucket_name": "no-log-mode",
+                    "s3_region_name": "us-east-1",
+                    "s3_endpoint_url": bucket.url,
+                    "s3_aws_access_key_id": "integration-access-key-id",
+                    "s3_aws_secret_access_key": "integration-secret-access-key",
+                    "s3_flush_interval": 1,
+                },
                 **litellm_settings,
             }
         )
         config["general_settings"]["store_prompts_in_spend_logs"] = True
         path: Final = directory / "no-log-mode.yaml"
         path.write_text(yaml.safe_dump(config))
-        otel_environment: Final = (
-            {"LITELLM_OTEL_V2": "false", "OTEL_EXPORTER": "otlp_http", "OTEL_ENDPOINT": collector.url}
-            if legacy_otel
-            else {}
-        )
+        otel_environment: Final = {"OTEL_EXPORTER": "otlp_http", "OTEL_ENDPOINT": collector.url, **otel}
         with (
             owned_proxy(
                 gateway, directory, {"GENERIC_LOGGER_ENDPOINT": sink.url, **otel_environment}, config=path
@@ -231,7 +270,15 @@ def _rig(directory: Path, litellm_settings: Mapping[str, object], *, legacy_otel
                 api_base=provider.url + "/v1", input_cost_per_token=_INPUT_COST, output_cost_per_token=_OUTPUT_COST
             )
             yield _Rig(
-                proxy=proxy, scenario=scenario, sink=sink, collector=collector, model=model, batches=[], exported=[]
+                proxy=proxy,
+                scenario=scenario,
+                sink=sink,
+                collector=collector,
+                bucket=bucket,
+                model=model,
+                batches=[],
+                exported=[],
+                uploads=[],
             )
 
 
@@ -249,7 +296,7 @@ def default_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
 
 @pytest.fixture(scope="module")
 def legacy_otel_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
-    with _rig(tmp_path_factory.mktemp("no-log-mode-legacy-otel"), {"no_log_mode": "redact"}, legacy_otel=True) as rig:
+    with _rig(tmp_path_factory.mktemp("no-log-mode-legacy-otel"), {"no_log_mode": "redact"}, otel=_LEGACY_OTEL) as rig:
         yield rig
 
 
@@ -306,6 +353,19 @@ def test_redact_mode_redacts_a_no_log_request_from_a_team_that_keeps_message_log
 
 
 @pytest.mark.timeout(300)
+def test_redact_mode_traces_a_no_log_request_in_otel_v2_without_its_prompt(redact_rig: _Rig) -> None:
+    rig: Final = redact_rig
+    plain: Final = rig.call(no_log=False)
+    no_log: Final = rig.call(no_log=True)
+
+    plain_span: Final = eventually(lambda: rig.llm_spans(plain), lambda found: len(found) == 1, seconds=60)[0]
+    no_log_span: Final = eventually(lambda: rig.llm_spans(no_log), lambda found: len(found) == 1, seconds=60)[0]
+    assert plain.marker in json.dumps(plain_span), "an ordinary request must keep its prompt in its span"
+    assert no_log_span.get("gen_ai.usage.input_tokens") == str(_PROMPT_TOKENS), no_log_span
+    assert no_log.marker not in json.dumps(_otlp_spans(rig.exported))
+
+
+@pytest.mark.timeout(300)
 def test_redact_mode_keeps_a_no_log_prompt_out_of_legacy_otel_spans(legacy_otel_rig: _Rig) -> None:
     rig: Final = legacy_otel_rig
     no_log: Final = rig.call(no_log=True)
@@ -316,6 +376,19 @@ def test_redact_mode_keeps_a_no_log_prompt_out_of_legacy_otel_spans(legacy_otel_
     )
     rig.assert_redacted_everywhere(no_log)
     assert no_log.marker not in exported + rig.spans()
+
+
+@pytest.mark.timeout(300)
+def test_redact_mode_still_keeps_a_no_log_request_out_of_s3_which_honors_no_log(redact_rig: _Rig) -> None:
+    rig: Final = redact_rig
+    no_log: Final = rig.call(no_log=True)
+    plain: Final = rig.call(no_log=False)
+
+    uploaded: Final = eventually(
+        rig.uploaded, lambda objects: plain.response.headers["x-litellm-call-id"] in objects, seconds=60
+    )
+    rig.assert_redacted_everywhere(no_log)
+    assert no_log.response.headers["x-litellm-call-id"] not in uploaded + rig.uploaded()
 
 
 @pytest.mark.timeout(300)

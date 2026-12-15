@@ -2374,32 +2374,37 @@ async def test_async_post_call_failure_hook_propagates_trace_id_from_logging_obj
         assert call_kwargs.get("litellm_trace_id") == "trace-id-from-logging-obj"
 
 
+_REWRITTEN_NO_LOG: Final = {"no-log": False, "turn_off_message_logging": True}
+
+
 @pytest.mark.parametrize(
-    ("no_log_mode", "request_fields", "code_word_is_stored"),
+    ("no_log_mode", "global_disable", "client_fields", "request_fields", "code_word_is_stored"),
     [
-        pytest.param("redact", {"turn_off_message_logging": True}, False, id="request-redacts"),
-        pytest.param("redact", {"turn_off_message_logging": "true"}, False, id="request-redacts-as-text"),
+        pytest.param("redact", False, {"no-log": True}, _REWRITTEN_NO_LOG, False, id="redacted-no-log-request"),
         pytest.param(
             "redact",
-            {
-                "turn_off_message_logging": True,
-                "standard_callback_dynamic_params": {"turn_off_message_logging": False},
-            },
             False,
-            id="request-redacts-over-a-caller-sent-choice",
+            {"no-log": True},
+            {**_REWRITTEN_NO_LOG, "standard_callback_dynamic_params": {"turn_off_message_logging": False}},
+            False,
+            id="redacts-over-a-caller-sent-choice",
         ),
-        pytest.param("redact", {"turn_off_message_logging": False}, True, id="request-keeps-messages"),
-        pytest.param("redact", {"turn_off_message_logging": "False"}, True, id="request-keeps-messages-as-text"),
-        pytest.param("redact", {}, True, id="request-says-nothing"),
-        pytest.param("skip", {"turn_off_message_logging": True}, True, id="skip-mode-keeps-the-row-as-before"),
+        pytest.param(
+            "redact", False, {}, {"turn_off_message_logging": True}, True, id="request-without-no-log-keeps-its-row"
+        ),
+        pytest.param("redact", False, {"no-log": "true"}, {}, True, id="non-boolean-no-log-keeps-its-row"),
+        pytest.param("redact", True, {"no-log": True}, {"no-log": True}, True, id="global-disable-keeps-the-row"),
+        pytest.param("skip", False, {"no-log": True}, {"no-log": True}, True, id="skip-mode-keeps-the-row-as-before"),
     ],
 )
 @pytest.mark.parametrize("uses_ledger", [True, False], ids=["ledger-row", "legacy-row"])
 @pytest.mark.asyncio
-async def test_failure_spend_row_drops_the_prompt_when_the_request_turned_redaction_on(
+async def test_failure_spend_row_drops_the_prompt_of_a_no_log_request_that_redact_mode_logs(
     monkeypatch: pytest.MonkeyPatch,
     uses_ledger: bool,
     no_log_mode: str,
+    global_disable: bool,
+    client_fields: dict[str, object],
     request_fields: dict[str, object],
     code_word_is_stored: bool,
 ) -> None:
@@ -2408,6 +2413,7 @@ async def test_failure_spend_row_drops_the_prompt_when_the_request_turned_redact
     monkeypatch.setitem(proxy_server.general_settings, "use_spend_logs_ledger", uses_ledger)
     monkeypatch.setenv("STORE_PROMPTS_IN_SPEND_LOGS", "true")
     monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    monkeypatch.setattr(litellm, "global_disable_no_log_param", global_disable)
     writer: Final = MagicMock(spec=DBSpendUpdateWriter)
     writer.update_database = AsyncMock()
     prompt: Final = "The code word is VERMILION-42. Reply OK."
@@ -2420,7 +2426,7 @@ async def test_failure_spend_row_drops_the_prompt_when_the_request_turned_redact
             "metadata": {},
             "proxy_server_request": {
                 "url": "http://localhost/v1/chat/completions",
-                "body": {"model": "gpt-5.6", "messages": messages, "temperature": 7},
+                "body": {"model": "gpt-5.6", "messages": messages, "temperature": 7, **client_fields},
             },
             **request_fields,
         },

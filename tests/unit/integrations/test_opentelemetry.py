@@ -2276,15 +2276,26 @@ class TestOpenTelemetry(unittest.TestCase):
 
 
 @pytest.mark.parametrize(
-    ("no_log_mode", "dynamic_params", "prompt_is_exported"),
+    ("no_log_mode", "client_fields", "dynamic_params", "prompt_is_exported"),
     [
-        pytest.param("redact", {"turn_off_message_logging": True}, False, id="request-redacts"),
-        pytest.param("redact", {}, True, id="request-keeps-messages"),
-        pytest.param("skip", {"turn_off_message_logging": True}, True, id="skip-mode-keeps-the-span-as-before"),
+        pytest.param(
+            "redact", {"no-log": True}, {"turn_off_message_logging": True}, False, id="redacted-no-log-request"
+        ),
+        pytest.param(
+            "redact", {}, {"turn_off_message_logging": True}, True, id="request-without-no-log-keeps-the-span"
+        ),
+        pytest.param("redact", {}, {}, True, id="plain-request-keeps-the-span"),
+        pytest.param(
+            "skip", {"no-log": True}, {"turn_off_message_logging": True}, True, id="skip-mode-keeps-the-span-as-before"
+        ),
     ],
 )
-def test_raw_provider_span_is_left_out_for_a_request_that_redacts_its_messages(
-    monkeypatch: pytest.MonkeyPatch, no_log_mode: str, dynamic_params: dict[str, object], prompt_is_exported: bool
+def test_raw_provider_span_is_left_out_for_a_no_log_request_that_redact_mode_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    no_log_mode: str,
+    client_fields: dict[str, object],
+    dynamic_params: dict[str, object],
+    prompt_is_exported: bool,
 ) -> None:
     monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
     monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
@@ -2295,12 +2306,17 @@ def test_raw_provider_span_is_left_out_for_a_request_that_redacts_its_messages(
     otel: Final = OpenTelemetry()
     otel.message_logging = True
     otel.tracer = provider.get_tracer(__name__)
+    messages: Final = [{"role": "user", "content": "VERMILION-42"}]
 
     otel._maybe_log_raw_request(
         {
-            "litellm_params": {"metadata": {}, "custom_llm_provider": "openai"},
+            "litellm_params": {
+                "metadata": {},
+                "custom_llm_provider": "openai",
+                "proxy_server_request": {"body": {"model": "gpt-5.6", "messages": messages, **client_fields}},
+            },
             "standard_callback_dynamic_params": dynamic_params,
-            "additional_args": {"complete_input_dict": {"messages": [{"role": "user", "content": "VERMILION-42"}]}},
+            "additional_args": {"complete_input_dict": {"messages": messages}},
         },
         {},
         datetime.now(),

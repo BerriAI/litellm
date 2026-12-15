@@ -2203,6 +2203,44 @@ async def test_add_litellm_data_to_request_no_log_mode(
 
 
 @pytest.mark.parametrize(
+    ("no_log_mode", "body", "logged_no_log"),
+    [
+        pytest.param("redact", {"no-log": True}, True, id="redact-keeps-what-the-client-sent"),
+        pytest.param("redact", {}, None, id="redact-adds-nothing-to-an-ordinary-request"),
+        pytest.param("skip", {"no-log": True}, True, id="skip-keeps-it-as-before"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_logged_request_body_keeps_the_client_no_log_after_guardrails_run(
+    monkeypatch: pytest.MonkeyPatch, no_log_mode: str, body: dict[str, object], logged_no_log: bool | None
+) -> None:
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    request_mock: Final = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.path = "/v1/chat/completions"
+    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hello"}], **body},
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    refresh_proxy_server_request_body_snapshot(updated, guardrails_applied=True)
+
+    assert updated["proxy_server_request"]["body"].get("no-log") is logged_no_log
+
+
+@pytest.mark.parametrize(
     ("no_log_mode", "header_survives"),
     [pytest.param("redact", False, id="redact-drops-it"), pytest.param("skip", True, id="skip-keeps-it")],
 )
