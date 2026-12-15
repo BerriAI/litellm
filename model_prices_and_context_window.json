@@ -136533,6 +136533,40 @@
         "supports_xhigh_reasoning_effort": true,
         "use_openai_responses_path": true
     },
+    "runwayml/kling_4_5": {
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"24.6 credits per second at 1080p (direct generation and draft enhancement), 6.6 at 480p (draft previews) @ $0.01 per credit = $0.246 and $0.066 per second. Rounding up to the next credit, the 74 and 20 credit minimums, and draft: true with a 1080p ratio billing at the 480p rate are not modeled"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.246,
+        "output_cost_per_second_1080p": 0.246,
+        "output_cost_per_second_480p": 0.066,
+        "source": "https://docs.dev.runwayml.com/guides/pricing/",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "runwayml/pixverse_v7": {
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"3.552/7.104/14.208/26.64 credits per second of output at 480p/720p/1080p/2k @ $0.01 per credit = $0.03552, $0.07104, $0.14208 and $0.2664 per second; 720p is the default. Reference video seconds (including promptVideo on video to video) billed at the same per-second rate, rounding up to a whole credit and the 11/22/43/80 credit minimums at 3 s are not modeled"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.07104,
+        "output_cost_per_second_1080p": 0.14208,
+        "output_cost_per_second_2k": 0.2664,
+        "output_cost_per_second_480p": 0.03552,
+        "source": "https://docs.dev.runwayml.com/guides/pricing/",
+        "supported_modalities": [
+            "text",
+            "image",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
     "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-spot": {
         "cache_read_input_token_cost": 1.5e-09,
         "input_cost_per_token": 7.5e-08,
