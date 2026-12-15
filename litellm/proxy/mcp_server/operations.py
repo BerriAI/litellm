@@ -4430,10 +4430,17 @@ GatewayResult: TypeAlias = (
 )
 
 
+CONTINUATION_ACCESS_DENIED: Final = "MCP continuation target is no longer authorized"
+
+
 async def validate_continuation(operation: InteractionOperation, context: OperationContext) -> ContinuationState | None:
     state: Final = open_continuation(operation, context, now=int(time.time()))
     if state is not None:
         target: Final = global_mcp_server_manager.get_mcp_server_by_id(state.target_id)
+        if target is not None and not _admits(
+            await _get_allowed_mcp_servers(context.user_api_key_auth, (state.target_id,), context.client_ip), target
+        ):
+            raise HTTPException(status_code=403, detail=CONTINUATION_ACCESS_DENIED)
         effective: Final = (
             await resolve_usable_server(target, context.user_api_key_auth, preflight_token=False)
             if target is not None

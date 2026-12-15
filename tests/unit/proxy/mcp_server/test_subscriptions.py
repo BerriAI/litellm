@@ -326,6 +326,22 @@ async def test_legacy_initialization_waiters_are_session_local_and_released_on_f
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("subscribe", [True, False])
+async def test_legacy_resources_refuse_when_initialization_ends_without_a_listener(subscribe: bool) -> None:
+    service: Final = subscriptions.GatewaySubscriptions()
+    ctx: Final = context(Mock(spec=ServerSession), "2025-11-25")
+    async with service.initializing(ctx):
+        waiting: Final = asyncio.create_task(service.legacy_resource(ctx, "test://value", subscribe=subscribe))
+        await asyncio.sleep(0)
+        assert not waiting.done()
+    with pytest.raises(MCPError, match="Resource subscriptions are unavailable") as refused:
+        await waiting
+    assert refused.value.code == -32602
+    with pytest.raises(MCPError, match="Resource subscriptions are unavailable"):
+        await service.legacy_resource(ctx, "test://value", subscribe=subscribe)
+
+
+@pytest.mark.asyncio
 async def test_sessionless_legacy_resource_subscription_is_rejected() -> None:
     session = Mock(spec=ServerSession)
     session.client_params = None
@@ -555,11 +571,13 @@ async def test_a_subscription_target_connects_with_the_callers_selected_credenti
 
 
 @pytest.mark.asyncio
-async def test_an_unusable_profile_on_one_of_two_servers_refuses_subscription_targets(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("last_profile_removed", [True, False])
+async def test_a_missing_profile_only_excludes_its_server_from_notification_targets(
+    monkeypatch: pytest.MonkeyPatch, last_profile_removed: bool
 ) -> None:
     upstream: Final = ProfileUpstream()
-    manager: Final = profile_manager(tickets_server(), upstream)
+    tickets: Final = tickets_server(profiles=()) if last_profile_removed else tickets_server()
+    manager: Final = profile_manager(tickets, upstream)
     wiki: Final = tickets_server(
         profiles=(),
         overrides={"server_id": "wiki", "name": "wiki", "alias": "wiki", "url": "https://wiki.example.com/mcp"},
@@ -567,7 +585,18 @@ async def test_an_unusable_profile_on_one_of_two_servers_refuses_subscription_ta
     manager.config_mcp_servers = {**manager.config_mcp_servers, "wiki": wiki}
     install_profile_manager(monkeypatch, manager)
 
-    with pytest.raises(HTTPException) as refused:
-        await subscriptions._targets(prepare_context(caller_granted("ghost")))
+    context: Final = prepare_context(caller_granted("ghost"))
+    targets: Final = await subscriptions._targets(context)
+    assert [target.server.server_id for target in targets] == ["wiki"]
 
-    assert refused.value.status_code == 500
+    with pytest.raises(MCPError, match="Resource subscriptions require exactly one allowed server") as refused:
+        await subscriptions._resource_targets(context)
+    assert refused.value.error.code == -32602
+
+    manager.config_mcp_servers = {"tickets": manager.config_mcp_servers["tickets"]}
+    with pytest.raises(HTTPException) as all_refused:
+        await subscriptions._targets(context)
+    assert all_refused.value.status_code == 500
+    with pytest.raises(HTTPException) as resource_refused:
+        await subscriptions._resource_targets(context)
+    assert resource_refused.value.status_code == 500

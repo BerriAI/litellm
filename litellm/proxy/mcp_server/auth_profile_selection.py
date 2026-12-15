@@ -3,6 +3,7 @@ from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, NamedTuple, NoReturn, Protocol, TypeAlias
 
@@ -343,9 +344,15 @@ async def resolve_effective_server(
     *,
     preflight_token: bool = True,
 ) -> MCPServer | UnusableProfile:
-    if server.uses_auth_profile or not has_auth_profiles(server):
+    if server.uses_auth_profile:
         return server
     carriers: Final = await _read_grants(caller, source)
+    return await _resolve_with_grants(server, caller, carriers, preflight_token=preflight_token)
+
+
+async def _resolve_with_grants(
+    server: MCPServer, caller: UserAPIKeyAuth | None, carriers: GrantOutcome, *, preflight_token: bool
+) -> MCPServer | UnusableProfile:
     if isinstance(carriers, UnreadableGrants):
         return carriers
     selection: Final = select_auth_profile(server, carriers)
@@ -381,6 +388,9 @@ async def resolve_usable_server(
     return resolved
 
 
+_MAX_CONCURRENT_PREFLIGHTS: Final = 16
+
+
 async def resolve_effective_servers(
     servers: Sequence[MCPServer],
     caller: UserAPIKeyAuth | None,
@@ -388,12 +398,37 @@ async def resolve_effective_servers(
     *,
     preflight_token: bool = True,
 ) -> ServerResolutions:
-    with shared_grant_memo():
-        outcomes: Final = await asyncio.gather(
-            *(resolve_effective_server(server, caller, source, preflight_token=preflight_token) for server in servers)
-        )
+    pending: Final = tuple(i for i, server in enumerate(servers) if not server.uses_auth_profile)
+    carriers: Final = await _read_grants(caller, source) if pending else ()
+    if not isinstance(carriers, UnreadableGrants) and not any(carriers):
+        return ServerResolutions(tuple(Resolution(server, server) for server in servers))
+
+    indices: Final = iter(pending)
+
+    async def resolve_pending() -> Mapping[int, Resolution]:
+        return {
+            index: Resolution(
+                servers[index],
+                await _resolve_with_grants(servers[index], caller, carriers, preflight_token=preflight_token),
+            )
+            for index in indices
+        }
+
+    workers: Final = (
+        min(len(pending), _MAX_CONCURRENT_PREFLIGHTS)
+        if preflight_token and not isinstance(carriers, UnreadableGrants)
+        else 1
+    )
+    batches: Final = (
+        await asyncio.gather(*(resolve_pending() for _ in range(workers)))
+        if workers > 1
+        else (await resolve_pending(),)
+    )
+    outcomes: Final = dict(chain.from_iterable(batch.items() for batch in batches))
     resolutions: Final = ServerResolutions(
-        tuple(Resolution(server, outcome) for server, outcome in zip(servers, outcomes, strict=True))
+        tuple(
+            Resolution(server, server) if server.uses_auth_profile else outcomes[i] for i, server in enumerate(servers)
+        )
     )
     left_out: Final = resolutions.left_out
     if left_out:

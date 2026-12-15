@@ -248,6 +248,7 @@ async def test_gateway_rejects_invalid_interaction_boundaries(
     dispatch: Final = AsyncMock(return_value=InputRequiredResult(request_state="unbound-upstream-state"))
     with (
         patch.object(operations, "_execute_mcp_server_tool_call", dispatch),
+        patch.object(operations, "_get_allowed_mcp_servers", AsyncMock(return_value=[server])),
         patch.object(operations.global_mcp_server_manager, "get_mcp_server_by_id", return_value=server),
         patch.object(operations.time, "time", return_value=101),
     ):
