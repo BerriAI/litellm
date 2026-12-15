@@ -6,7 +6,7 @@ Handles the context caching for Gemini API.
 
 from typing import TYPE_CHECKING, Final
 
-from litellm.cost.shared.utils import google_maps_grounding_requests
+from litellm.cost.shared.web_search_requests import google_maps_grounding_requests
 
 if TYPE_CHECKING:
     from litellm.types.utils import ModelInfo, Usage
@@ -18,7 +18,7 @@ def cost_per_token(model: str, usage: "Usage", service_tier: str | None = None) 
 
     Follows the same logic as Anthropic's cost per token calculation.
     """
-    from litellm.cost.shared.utils import generic_cost_per_token
+    from litellm.cost.shared.token_cost import generic_cost_per_token
 
     return generic_cost_per_token(
         model=model,
@@ -41,9 +41,7 @@ def cost_per_web_search_request(usage: "Usage", model_info: "ModelInfo") -> floa
     ``model_info`` when available, falling back to $0.035 for models not
     yet updated in the pricing JSON.
     """
-    from litellm.cost.shared.utils import (
-        get_web_search_requests_from_usage,
-    )
+    from litellm.cost.shared.web_search_requests import get_web_search_requests_from_usage
     from litellm.types.utils import PromptTokensDetailsWrapper
 
     _DEFAULT_COST: Final = 35e-3

@@ -91,7 +91,8 @@ impl EnforceModelRateLimits {
             Settled::LoggedUsage {
                 deployment,
                 total_tokens,
-            } => count_tokens(cache, deployment, *total_tokens, now).await,
+                tpm_tokens,
+            } => count_tokens(cache, deployment, *total_tokens, *tpm_tokens, now).await,
         }
     }
 }
@@ -261,18 +262,21 @@ impl Window {
 }
 
 /// `ModelRateLimitingCheck.async_log_success_event`: a success's tokens count against the
-/// deployment's minute and day, whether or not it declares a limit.
+/// deployment's minute and day, whether or not it declares a limit. The minute takes
+/// `tpm_tokens`, which leaves out what the deployment's `tpm_counts_cached_tokens` does.
 async fn count_tokens(
     cache: &impl RouterCache,
     deployment: &Deployment,
     total_tokens: u64,
+    tpm_tokens: u64,
     now: SystemTime,
 ) {
     if total_tokens == 0 || deployment.params.model.is_empty() {
         return;
     }
-    let tokens = i64::try_from(total_tokens).unwrap_or(i64::MAX);
-    for window in &Limits::of(deployment).windows(now).tokens {
+    let [minute, day] = Limits::of(deployment).windows(now).tokens;
+    for (window, tokens) in [(minute, tpm_tokens), (day, total_tokens)] {
+        let tokens = i64::try_from(tokens).unwrap_or(i64::MAX);
         if let Err(error) = cache
             .add_limit_usage(&window.counter(deployment), tokens, window.ttl)
             .await

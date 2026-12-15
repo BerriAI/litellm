@@ -49,7 +49,7 @@ const navigationFields = {
   agents: z.array(option),
   agentLabel: z.string(),
   bookCallLabel: z.string(),
-  docsUrl: z.string().url().startsWith("https://docs.litellm.ai/").optional(),
+  docsUrl: z.string().url().startsWith("https://docs.litellm.ai/").optional().catch(undefined),
 };
 const model = z.object(navigationFields);
 
