@@ -15,13 +15,15 @@ import itertools
 import os
 import re
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Final, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, TypeVar, cast
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
+from litellm.constants import ANTHROPIC_BILLING_METADATA_PREFIX
 from litellm.exceptions import UnsupportedParamsError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_prompt_management import CustomPromptManagement
@@ -30,7 +32,11 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     tool_call_ids_answered_by_client,
     tool_call_ids_answered_in,
 )
-from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import string_field
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
+    anthropic_cache_message_order,
+    split_leading_system_run,
+    string_field,
+)
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     PROMPT_CACHE_BREAKPOINT_DROP_PARAMS_HINT,
     cache_control_as_prompt_cache_breakpoint,
@@ -41,6 +47,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
 from litellm.llms.anthropic.common_utils import (
     is_claude_code_one_shot_subagent_request,
     supports_anthropic_cache_control,
+    system_without_claude_code_billing_header,
     tool_call_is_rebuilt_as_server_tool_use,
 )
 from litellm.types.integrations.anthropic_cache_control_hook import (
@@ -782,6 +789,67 @@ def _message_dropping_created_cache_controls_between(
 # Tells this hook to hand role-targeted points to the pass holding the final messages
 # rather than spending them on a list that is still missing some of their targets.
 CARRY_UNMATCHED_MESSAGE_POINTS: Final = "_litellm_carry_unmatched_cache_control_points"
+PROVISIONAL_CACHE_ORDER: Final = "_litellm_provisional_cache_order"
+
+
+class ProvisionalCacheControl(dict[str, object]):
+    pass
+
+
+def provisional_cache_control(control: ChatCompletionCachedContent) -> ChatCompletionCachedContent:
+    return cast(  # cast-ok: the marker keeps the cache-control dictionary's shape
+        ChatCompletionCachedContent, ProvisionalCacheControl(control)
+    )
+
+
+def _promote_provisional_control(control: object) -> ChatCompletionCachedContent:
+    return cast(  # cast-ok: only cache-control values previously placed by the hook are rewritten
+        ChatCompletionCachedContent,
+        {**control, "ttl": "1h"} if isinstance(control, ProvisionalCacheControl) else control,
+    )
+
+
+def _message_has_provisional_cache_control(message: AllMessageValues) -> bool:
+    return isinstance(_attribute_or_key(message, "cache_control"), ProvisionalCacheControl) or any(
+        isinstance(_attribute_or_key(block, "cache_control"), ProvisionalCacheControl)
+        for block in _mark_carrying_blocks(message)
+    )
+
+
+def _promote_carried_marks(
+    messages: Sequence[AllMessageValues], earlier_message_ids: frozenset[int]
+) -> tuple[AllMessageValues, ...]:
+    return tuple(
+        with_cache_control(message, _promote_provisional_control)
+        if id(message) in earlier_message_ids and _message_has_provisional_cache_control(message)
+        else message
+        for message in messages
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ProvisionalCacheOrder:
+    visible_count: int
+    omitted_messages: tuple[tuple[int, AllMessageValues], ...]
+    normalize_content: Callable[[object], object]
+
+    def with_omitted_messages(self, messages: Sequence[AllMessageValues]) -> Sequence[AllMessageValues]:
+        if len(messages) != self.visible_count:
+            return messages
+        omitted: Final = dict(self.omitted_messages)
+        provisional: Final = iter(messages)
+        return tuple(
+            omitted[index] if index in omitted else next(provisional) for index in range(len(messages) + len(omitted))
+        )
+
+    def normalized_for_placement(self, message: AllMessageValues) -> AllMessageValues:
+        content: Final = _attribute_or_key(message, "content")
+        if not isinstance(content, list):
+            return message
+        return cast(  # cast-ok: the bridge translates the same message's content to chat parts
+            AllMessageValues, {**message, "content": self.normalize_content(content)}
+        )
+
 
 EXTERNAL_BREAKPOINTS_STAMP: Final = "_litellm_external_breakpoints"
 CUSTOM_LLM_PROVIDER_STAMP: Final = "_litellm_custom_llm_provider"
@@ -799,6 +867,414 @@ def _accepts_cache_control(part: object) -> bool:
 
 def _last_index_accepting_cache_control(parts: Sequence[object]) -> int | None:
     return next((index for index in reversed(range(len(parts))) if _accepts_cache_control(parts[index])), None)
+
+
+def _block_has_one_hour_control(control: object) -> bool:
+    return _attribute_or_key(control, "ttl") == "1h"
+
+
+def _block_has_one_hour_cache_control(block: object) -> bool:
+    if _block_has_one_hour_control(_attribute_or_key(block, "cache_control")):
+        return True
+    if _attribute_or_key(block, "type") != "tool_result":
+        return False
+    return any(map(_block_has_one_hour_cache_control, _as_object_list(_attribute_or_key(block, "content")) or ()))
+
+
+def _blank_text_mark_reaches_provider(message: AllMessageValues, text: str, in_block: bool, converse: bool) -> bool:
+    """Whether the provider request keeps a client mark on empty or whitespace-only text.
+
+    Every chat transformation drops one from an assistant turn that carries a tool call or
+    another kept block, and from an empty system text. Bedrock Converse also drops one from any other assistant turn, keeps a
+    whitespace system text only for certain under ``modify_params``, and for a user turn keeps
+    a whitespace string without ``modify_params``; a blank user block is kept under
+    ``modify_params`` on chat completions but dropped on ``/v1/messages``, so it never counts.
+    """
+    import litellm
+    from litellm.litellm_core_utils.prompt_templates.factory import carries_non_text_content
+
+    role: Final = string_field(message, "role")
+    if role == "tool":
+        return True
+    if role == "assistant":
+        return not converse and not carries_non_text_content(message)
+    if role in ("system", "developer"):
+        return text != "" and (not converse or bool(litellm.modify_params))
+    if role != "user" or not converse:
+        return role in ("user", "function")
+    return not in_block and text != "" and not litellm.modify_params
+
+
+def _text_mark_reaches_provider(message: AllMessageValues, text: object, in_block: bool, converse: bool) -> bool:
+    if not isinstance(text, str):
+        return not in_block and string_field(message, "role") == "tool"
+    return bool(text.strip()) or _blank_text_mark_reaches_provider(message, text, in_block, converse)
+
+
+def _own_mark_reaches_provider(message: AllMessageValues, content: object, converse: bool) -> bool:
+    if string_field(message, "role") == "developer" or not _message_mark_reaches_provider(message):
+        return False
+    return isinstance(content, list) or _text_mark_reaches_provider(message, content, False, converse)
+
+
+MarkRoute = Literal[
+    "messages",
+    "messages_stripped",
+    "messages_converse",
+    "chat",
+    "chat_stripped",
+    "responses",
+    "responses_stripped",
+    "converse",
+]
+_CONVERSE_ROUTES: Final = frozenset({"converse", "messages_converse"})
+_ADAPTED_MESSAGES_ROLES: Final = frozenset({"system", "user", "assistant"})
+_RESPONSES_ROUTES: Final = frozenset({"responses", "responses_stripped"})
+_BILLING_STRIPPED_ROUTES: Final = frozenset({"messages_stripped", "chat_stripped", "responses_stripped"})
+_MESSAGES_ROUTES: Final = frozenset({"messages", "messages_stripped"})
+_TEXT_BLOCK_TYPES: Final = frozenset({"text", "input_text", "output_text"})
+_CONVERSE_MARKED_BLOCK_TYPES: Final = frozenset(
+    {"image", "image_url", "file", "guarded_text", "grounding_source", "query"}
+)
+
+
+def _converse_blocks(block: object, system: bool) -> tuple[object, ...]:
+    """The part of a non-text block whose mark Bedrock Converse is known to send.
+
+    A tool result sends its own mark, never one nested in its content. A document sends one
+    only as base64, and a search result, tool use or thinking block sends none. A system
+    message sends only its guarded text.
+    """
+    block_type: Final = _attribute_or_key(block, "type")
+    if system:
+        return (block,) if block_type == "guarded_text" else ()
+    if block_type == "tool_result":
+        return ({"cache_control": _attribute_or_key(block, "cache_control")},)
+    if block_type == "document":
+        return (block,) if _attribute_or_key(_attribute_or_key(block, "source"), "type") == "base64" else ()
+    return (block,) if block_type in _CONVERSE_MARKED_BLOCK_TYPES else ()
+
+
+_CHAT_RESULT_MEDIA_BLOCK_TYPES: Final = frozenset({"image_url", "file"})
+_RESPONSES_MEDIA_BLOCK_TYPES: Final = frozenset({"input_image", "input_file"})
+_CHAT_MARKED_BLOCK_TYPES_BY_ROLE: Final[Mapping[str, frozenset[str]]] = {
+    "user": _CHAT_RESULT_MEDIA_BLOCK_TYPES | {"document"},
+    "tool": _CHAT_RESULT_MEDIA_BLOCK_TYPES,
+    "function": _CHAT_RESULT_MEDIA_BLOCK_TYPES,
+    "assistant": frozenset({"server_tool_use"}),
+}
+
+
+def _chat_blocks(block: object, role: str | None, responses: bool, leading: bool) -> tuple[object, ...]:
+    """The non-text block whose mark the Anthropic chat transformation is known to send.
+
+    A system message in the leading run sends every block and a later one none. A user turn sends an image, file or document, a tool
+    result an image or file, and an assistant turn a server tool use or its result. A Responses
+    input image or file is sent only when the Responses bridge rebuilds it as a chat one.
+    """
+    if role in ("system", "developer"):
+        return (block,) if leading else ()
+    block_type: Final = _attribute_or_key(block, "type")
+    if not isinstance(block_type, str):
+        return ()
+    if role == "assistant" and block_type.endswith("_tool_result"):
+        return (block,)
+    if responses and role == "user" and block_type in _RESPONSES_MEDIA_BLOCK_TYPES:
+        return (block,)
+    return (block,) if block_type in _CHAT_MARKED_BLOCK_TYPES_BY_ROLE.get(role or "", ()) else ()
+
+
+def _non_text_blocks(block: object, role: str | None, route: MarkRoute, leading: bool) -> tuple[object, ...]:
+    if route in _CONVERSE_ROUTES:
+        return _converse_blocks(block, role in ("system", "developer"))
+    return (block,) if route in _MESSAGES_ROUTES else _chat_blocks(block, role, route in _RESPONSES_ROUTES, leading)
+
+
+def _leading_system_count(messages: Sequence[AllMessageValues]) -> int:
+    """How many messages open the request as system or developer ones."""
+    return next(
+        (
+            index
+            for index, message in enumerate(messages)
+            if string_field(message, "role") not in ("system", "developer")
+        ),
+        len(messages),
+    )
+
+
+def _is_billing_metadata_text(text: object) -> bool:
+    return isinstance(text, str) and text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
+
+
+def _client_marked_blocks(message: AllMessageValues, route: MarkRoute, leading: bool = True) -> Iterator[object]:
+    """The message and its content blocks whose client mark is known to reach the provider.
+
+    Only these order an injected point's TTL. Counting a mark the provider never receives
+    changes what a request that already worked is billed, so a mark is left out unless the
+    provider transformation is known to send it; a developer message's own mark never is,
+    Bedrock Converse sends nothing of a function message, a ``/v1/messages`` body adapted
+    for Converse keeps only its system, user and assistant entries, and a ``*_stripped``
+    route sends no leading system text that opens with the billing header.
+    """
+    converse: Final = route in _CONVERSE_ROUTES
+    role: Final = string_field(message, "role")
+    if converse and role == "function":
+        return
+    if route == "messages_converse" and role not in _ADAPTED_MESSAGES_ROLES:
+        return
+    strips_billing: Final = leading and route in _BILLING_STRIPPED_ROUTES and role in ("system", "developer")
+    content: Final = _attribute_or_key(message, "content")
+    if _own_mark_reaches_provider(message, content, converse) and not (
+        strips_billing and _is_billing_metadata_text(content)
+    ):
+        yield message
+    for block in _as_object_list(content) or ():
+        text: object = _attribute_or_key(block, "text")
+        if _attribute_or_key(block, "type") not in _TEXT_BLOCK_TYPES:
+            yield from _non_text_blocks(block, role, route, leading)
+        elif _text_mark_reaches_provider(message, text, True, converse) and not (
+            strips_billing and _is_billing_metadata_text(text)
+        ):
+            yield block
+
+
+def _message_has_one_hour_cache_control(
+    message: AllMessageValues,
+    answered_tool_ids: Container[str],
+    route: MarkRoute = "messages",
+    leading: bool = True,
+) -> bool:
+    if any(map(_block_has_one_hour_cache_control, _client_marked_blocks(message, route, leading))):
+        return True
+    return any(
+        _block_has_one_hour_cache_control(call) and _tool_call_carries_cache_breakpoint(call, answered_tool_ids)
+        for call in _as_object_list(_attribute_or_key(message, "tool_calls")) or ()
+    )
+
+
+def _block_has_short_cache_control(block: object) -> bool:
+    control: Final = _attribute_or_key(block, "cache_control")
+    if (
+        control is not None
+        and not isinstance(control, ProvisionalCacheControl)
+        and not _block_has_one_hour_control(control)
+    ):
+        return True
+    if _attribute_or_key(block, "type") != "tool_result":
+        return False
+    return any(map(_block_has_short_cache_control, _as_object_list(_attribute_or_key(block, "content")) or ()))
+
+
+def _message_has_short_cache_control(
+    message: AllMessageValues,
+    answered_tool_ids: Container[str],
+    route: MarkRoute = "messages",
+    leading: bool = True,
+) -> bool:
+    if any(map(_block_has_short_cache_control, _client_marked_blocks(message, route, leading))):
+        return True
+    return any(
+        _block_has_short_cache_control(call) and _tool_call_carries_cache_breakpoint(call, answered_tool_ids)
+        for call in _as_object_list(_attribute_or_key(message, "tool_calls")) or ()
+    )
+
+
+def _ids_after_first_short_cache_control(
+    ordered: Sequence[AllMessageValues], answered_tool_ids: Container[str], leading_short: bool, route: MarkRoute
+) -> frozenset[int]:
+    leading_count: Final = _leading_system_count(ordered)
+    first_short: Final = (
+        -1
+        if leading_short
+        else next(
+            (
+                index
+                for index, message in enumerate(ordered)
+                if _message_has_short_cache_control(message, answered_tool_ids, route, index < leading_count)
+            ),
+            len(ordered),
+        )
+    )
+    return frozenset(map(id, ordered[first_short + 1 :]))
+
+
+def _control_without_ttl(control: ChatCompletionCachedContent) -> ChatCompletionCachedContent:
+    return cast(  # cast-ok: the same cache-control dictionary minus its ttl
+        ChatCompletionCachedContent, {key: value for key, value in control.items() if key != "ttl"}
+    )
+
+
+def _last_one_hour_cache_control_index(
+    messages: Sequence[AllMessageValues], answered_tool_ids: Container[str] = frozenset(), route: MarkRoute = "messages"
+) -> int:
+    leading_count: Final = _leading_system_count(messages)
+    return next(
+        (
+            index
+            for index in reversed(range(len(messages)))
+            if _message_has_one_hour_cache_control(messages[index], answered_tool_ids, route, index < leading_count)
+        ),
+        -1,
+    )
+
+
+def _developer_as_system(message: AllMessageValues) -> AllMessageValues:
+    if string_field(message, "role") != "developer":
+        return message
+    return cast(  # cast-ok: the system message the provider transform maps a developer message to
+        AllMessageValues, {**message, "role": "system"}
+    )
+
+
+def _messages_in_cache_order(
+    messages: Sequence[AllMessageValues],
+    model: str | None,
+    provider: str | None,
+    provisional_order: ProvisionalCacheOrder | None,
+) -> Sequence[AllMessageValues]:
+    complete: Final = messages if provisional_order is None else provisional_order.with_omitted_messages(messages)
+    if model is None:
+        return complete
+    converse: Final = _uses_bedrock_converse(model, provider)
+    if not converse and not _builds_anthropic_messages(model, provider):
+        return complete
+    translated: Final = tuple(map(_developer_as_system, complete))
+    _, conversation = split_leading_system_run(translated)
+    if not any(string_field(turn, "role") == "system" for turn in conversation):
+        return complete
+    if any(string_field(turn, "role") is None for turn in conversation):
+        return complete
+
+    normalized: Final = (
+        translated if provisional_order is None else tuple(map(provisional_order.normalized_for_placement, translated))
+    )
+    originals_by_id: Final = {id(message): original for message, original in zip(normalized, complete, strict=True)}
+    return tuple(
+        originals_by_id[id(message)] for message in _adapter_cache_message_order(normalized, model, provider, converse)
+    )
+
+
+def _messages_route_forwards_top_level_cache_control(model: str | None, provider: str | None) -> bool:
+    """Bedrock Invoke strips the top-level ``cache_control``, so it marks nothing there."""
+    from litellm.types.utils import LlmProviders
+    from litellm.utils import ProviderConfigManager
+
+    served: Final = provider or (_served_provider_for_model(model) if model is not None else None)
+    if model is None or served not in LlmProviders._value2member_map_:
+        return True
+    config: Final = ProviderConfigManager.get_provider_anthropic_messages_config(model, LlmProviders(served))
+    allowed: Final[object] = getattr(config, "BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS", None)
+    return not isinstance(allowed, frozenset) or "cache_control" in allowed
+
+
+def _mark_route(
+    model: str | None, provider: str | None, converse_marks: bool = False, responses_items: bool = False
+) -> MarkRoute:
+    """Which transformation decides the client marks a request keeps.
+
+    A request with no model is a ``/v1/messages`` body, sent as the client wrote it, and
+    ``responses_items`` says the messages are Responses input items the bridge has yet to rebuild.
+    """
+    if converse_marks or (model is not None and _uses_bedrock_converse(model, provider)):
+        return "converse"
+    if model is None or not _builds_anthropic_messages(model, provider):
+        return "messages"
+    if _chat_route_strips_billing_metadata(model, provider):
+        return "responses_stripped" if responses_items else "chat_stripped"
+    return "responses" if responses_items else "chat"
+
+
+def _chat_route_strips_billing_metadata(model: str, provider: str | None) -> bool:
+    from litellm.exceptions import BadRequestError
+    from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+    from litellm.types.utils import LlmProviders
+    from litellm.utils import ProviderConfigManager
+
+    try:
+        served_model, served, _, _ = get_llm_provider(model=model, custom_llm_provider=provider)
+        config: Final = ProviderConfigManager.get_provider_chat_config(
+            model=served_model, provider=LlmProviders(served)
+        )
+    except (BadRequestError, ValueError):
+        return False
+    return isinstance(config, AnthropicConfig) and config.should_strip_billing_metadata()
+
+
+def _system_blocks_sent_on_messages_route(
+    blocks: Sequence[object], model: str | None, provider: str | None
+) -> Sequence[object]:
+    """The ``system`` blocks of a ``/v1/messages`` body the provider request keeps.
+
+    A provider that rejects the billing header has it stripped, and one reached through the
+    chat adapter loses a leading Claude Code billing header.
+    """
+    from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+    from litellm.types.utils import LlmProviders
+    from litellm.utils import ProviderConfigManager
+
+    served: Final = provider or (_served_provider_for_model(model) if model is not None else None)
+    if model is None or served not in LlmProviders._value2member_map_:
+        return blocks
+    config: Final = ProviderConfigManager.get_provider_anthropic_messages_config(model, LlmProviders(served))
+    if config is None:
+        return _as_object_list(system_without_claude_code_billing_header(list(blocks))) or ()
+    if not isinstance(config, AnthropicMessagesConfig) or not config.should_strip_billing_metadata():
+        return blocks
+    return tuple(block for block in blocks if not _is_billing_metadata_text(_attribute_or_key(block, "text")))
+
+
+def _messages_mark_route(model: str | None, provider: str | None) -> MarkRoute:
+    """Which marks of a ``/v1/messages`` body's ``messages`` the provider request keeps.
+
+    A provider that rejects the billing header hoists the leading system entries into
+    ``system`` and strips the header there.
+    """
+    from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+    from litellm.types.utils import LlmProviders
+    from litellm.utils import ProviderConfigManager
+
+    if model is None:
+        return "messages"
+    if _uses_bedrock_converse(model, provider):
+        return "messages_converse"
+    served: Final = provider or _served_provider_for_model(model)
+    if served not in LlmProviders._value2member_map_:
+        return "messages"
+    config: Final = ProviderConfigManager.get_provider_anthropic_messages_config(model, LlmProviders(served))
+    strips: Final = isinstance(config, AnthropicMessagesConfig) and config.should_strip_billing_metadata()
+    return "messages_stripped" if strips else "messages"
+
+
+def _uses_bedrock_converse(model: str, provider: str | None) -> bool:
+    if (provider or _served_provider_for_model(model)) != "bedrock":
+        return False
+    from litellm.llms.bedrock.common_utils import BedrockModelInfo
+
+    return BedrockModelInfo.get_bedrock_route(model) in ("converse", "converse_like")
+
+
+def _adapter_cache_message_order(
+    messages: Sequence[AllMessageValues], model: str, provider: str | None, converse: bool
+) -> Sequence[AllMessageValues]:
+    if converse:
+        from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+
+        return AmazonConverseConfig().cache_message_order(messages)
+    from litellm.utils import supports_mid_conversation_system
+
+    return anthropic_cache_message_order(
+        messages, supports_mid_conversation_system=supports_mid_conversation_system(model, provider)
+    )
+
+
+def _control_with_minimum_ttl(
+    control: ChatCompletionCachedContent | None, later_one_hour: bool
+) -> ChatCompletionCachedContent:
+    defaulted: Final = control or ChatCompletionCachedContent(type="ephemeral")
+    if later_one_hour and defaulted.get("ttl") != "1h":
+        return {**defaulted, "ttl": "1h"}
+    return defaulted
 
 
 class AnthropicCacheControlHook(CustomPromptManagement):
@@ -856,6 +1332,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         """
         # Extract cache control injection points
         carry_unmatched: Final = bool(non_default_params.pop(CARRY_UNMATCHED_MESSAGE_POINTS, False))
+        provisional: Final = non_default_params.pop(PROVISIONAL_CACHE_ORDER, None)
         injection_points: Final = configured_injection_points(
             non_default_params.pop("cache_control_injection_points", None)
         )
@@ -908,6 +1385,10 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         reserved_blocks: Final = AnthropicCacheControlHook._blocks_reserved_outside_messages(
             remaining_points, external_breakpoints, openai_dialect
         )
+        extra_body: Final = _validated_object_mapping(request_params.get("extra_body")) or {}
+        trailing_one_hour: Final = (
+            _attribute_or_key(extra_body.get("cache_control", request_params.get("cache_control")), "ttl") == "1h"
+        )
         answered_tool_ids: Final = _client_tool_call_ids_when_a_server_tool_call_is_marked(
             processed_messages, model, custom_llm_provider
         )
@@ -920,6 +1401,14 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             max_blocks=MAX_CACHE_CONTROL_BLOCKS - reserved_blocks,
             openai_dialect=openai_dialect,
             answered_tool_ids=answered_tool_ids,
+            trailing_one_hour=trailing_one_hour,
+            model=model,
+            provider=custom_llm_provider,
+            provisional_order=provisional if isinstance(provisional, ProvisionalCacheOrder) else None,
+            carry_short_injections=any(
+                _block_has_one_hour_control(point.get("control")) for point in carried_message_points
+            ),
+            responses_items=carry_unmatched,
         )
         if (
             openai_dialect
@@ -944,6 +1433,16 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                 )
                 + external_breakpoints,
                 openai_dialect,
+                trailing_one_hour
+                or (
+                    bool(remaining_points)
+                    and _last_one_hour_cache_control_index(
+                        processed_messages,
+                        answered_tool_ids,
+                        _mark_route(model, custom_llm_provider, responses_items=carry_unmatched),
+                    )
+                    >= 0
+                ),
             ),
             *carried_message_points,
         )
@@ -1079,13 +1578,25 @@ class AnthropicCacheControlHook(CustomPromptManagement):
 
     @staticmethod
     def _points_with_a_slot_left(
-        remaining_points: Sequence[CacheControlInjectionPoint], breakpoints_on_wire: int, openai_dialect: bool
+        remaining_points: Sequence[CacheControlInjectionPoint],
+        breakpoints_on_wire: int,
+        openai_dialect: bool,
+        later_one_hour: bool,
     ) -> tuple[CacheControlInjectionPoint, ...]:
         """A ``tool_config`` point becomes a cachePoint the Bedrock converse transform never
         counts against the cap, so it is forwarded only while the wire still has a slot."""
-        if openai_dialect or breakpoints_on_wire < MAX_CACHE_CONTROL_BLOCKS:
+        if openai_dialect:
             return tuple(remaining_points)
-        return tuple(point for point in remaining_points if point.get("location") != "tool_config")
+        if breakpoints_on_wire >= MAX_CACHE_CONTROL_BLOCKS:
+            return tuple(point for point in remaining_points if point["location"] != "tool_config")
+        if not later_one_hour:
+            return tuple(remaining_points)
+        return tuple(
+            {**point, "control": _control_with_minimum_ttl(point.get("control"), True)}
+            if point["location"] == "tool_config"
+            else point
+            for point in remaining_points
+        )
 
     @staticmethod
     def _apply_message_injections(
@@ -1094,6 +1605,15 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         max_blocks: int,
         openai_dialect: bool = False,
         answered_tool_ids: frozenset[str] | None = None,
+        trailing_one_hour: bool = False,
+        model: str | None = None,
+        provider: str | None = None,
+        provisional_order: ProvisionalCacheOrder | None = None,
+        carry_short_injections: bool = False,
+        leading_short_mark: bool = False,
+        converse_marks: bool = False,
+        responses_items: bool = False,
+        messages_route: MarkRoute | None = None,
     ) -> list[AllMessageValues]:
         """Apply message-level cache control injection points in order.
 
@@ -1112,6 +1632,23 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         used_blocks = AnthropicCacheControlHook.count_request_cache_breakpoints(
             messages, answered_tool_ids=client_answers
         )
+        route: Final = messages_route or _mark_route(model, provider, converse_marks, responses_items)
+        # A client's shorter mark is never rewritten, so a one-hour point landing after it
+        # is placed at the default TTL instead of drawing the provider's ordering error.
+        injects_one_hour: Final = not openai_dialect and any(
+            _block_has_one_hour_control(point.get("control")) for point in points
+        )
+        after_client_short_ids: Final = (
+            _ids_after_first_short_cache_control(
+                _messages_in_cache_order(messages, model, provider, provisional_order),
+                client_answers,
+                leading_short_mark,
+                route,
+            )
+            if injects_one_hour
+            else frozenset[int]()
+        )
+        short_injections: tuple[tuple[int, ChatCompletionCachedContent], ...] = ()  # rebind-ok: at most four placements
 
         limit_reached = False
         for point in points:
@@ -1122,6 +1659,8 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             control: ChatCompletionCachedContent = point.get("control", None) or ChatCompletionCachedContent(
                 type="ephemeral"
             )
+            short = not openai_dialect and control.get("ttl") != "1h"
+            placed_control = provisional_cache_control(control) if short and carry_short_injections else control
 
             for target_index in AnthropicCacheControlHook._resolve_target_indices(point=point, messages=messages):
                 if used_blocks >= max_blocks:
@@ -1133,10 +1672,16 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                     continue
 
                 messages[target_index] = AnthropicCacheControlHook._safe_insert_cache_control_in_message(
-                    messages[target_index], control, openai_dialect
+                    messages[target_index],
+                    _control_without_ttl(control)
+                    if id(messages[target_index]) in after_client_short_ids
+                    else placed_control,
+                    openai_dialect,
                 )
                 if AnthropicCacheControlHook._message_has_cache_control(messages[target_index], client_answers):
                     used_blocks += 1
+                    if short:
+                        short_injections = (*short_injections, (target_index, control))
 
             if limit_reached:
                 break
@@ -1146,6 +1691,24 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                 "AnthropicCacheControlHook: Reached the provider limit of %s cache breakpoints. Skipping further injection.",
                 MAX_CACHE_CONTROL_BLOCKS,
             )
+
+        may_promote_carried: Final = not openai_dialect and any(
+            _block_has_one_hour_control(point.get("control")) for point in points
+        )
+        if short_injections or may_promote_carried:
+            ordered: Final = _messages_in_cache_order(messages, model, provider, provisional_order)
+            last_one_hour: Final = (
+                len(ordered)
+                if trailing_one_hour
+                else _last_one_hour_cache_control_index(ordered, client_answers, route)
+            )
+            earlier_message_ids: Final = frozenset(map(id, ordered[: max(0, last_one_hour)]))
+            for target_index, injected_control in short_injections:
+                if id(messages[target_index]) in earlier_message_ids:
+                    AnthropicCacheControlHook._safe_insert_cache_control_in_message(
+                        messages[target_index], _control_with_minimum_ttl(injected_control, True)
+                    )
+            return list(_promote_carried_marks(messages, earlier_message_ids)) if may_promote_carried else messages
 
         return messages
 
@@ -1401,6 +1964,9 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         injection_points: Sequence[CacheControlInjectionPoint],
         openai_dialect: bool = False,
         external_breakpoints: int = 0,
+        trailing_one_hour: bool = False,
+        model: str | None = None,
+        provider: str | None = None,
     ) -> tuple[list[dict[str, object]], str | list | None, list[CacheControlInjectionPoint]]:
         """Apply cache control injection for the Anthropic-native v1/messages endpoint.
 
@@ -1431,43 +1997,75 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         max_blocks: Final = MAX_CACHE_CONTROL_BLOCKS - reserved_blocks
 
         message_blocks: Final = AnthropicCacheControlHook.count_request_cache_breakpoints(processed_messages)
-        system_blocks = AnthropicCacheControlHook.count_request_cache_breakpoints((), processed_system)
-
-        if system_points and processed_system is not None and message_blocks + system_blocks < max_blocks:
-            system_already_has_cc: Final = isinstance(processed_system, list) and any(
-                _carries_cache_breakpoint(b) for b in processed_system
+        client_system_blocks: Final = _as_object_list(processed_system) or ()
+        system_blocks: Final = sum(1 for block in client_system_blocks if _carries_cache_breakpoint(block))
+        client_system_is_short: Final = any(
+            map(
+                _block_has_short_cache_control,
+                _system_blocks_sent_on_messages_route(client_system_blocks, model, provider),
             )
-            if not system_already_has_cc:
-                control: Final = system_points[0].get("control") or ChatCompletionCachedContent(type="ephemeral")
-                if isinstance(processed_system, str):
-                    processed_system = [
-                        AnthropicCacheControlHook._system_block_with_breakpoint(
-                            AnthropicSystemMessageContent(type="text", text=processed_system), control, openai_dialect
-                        )
-                    ]
-                    system_blocks += 1
-                elif len(processed_system) > 0 and isinstance(processed_system[-1], dict):
-                    processed_system[-1] = AnthropicCacheControlHook._system_block_with_breakpoint(
-                        processed_system[-1], control, openai_dialect
-                    )
-                    system_blocks += 1
+        )
+        system_target: Final = isinstance(processed_system, str) or (
+            isinstance(processed_system, list) and bool(processed_system) and isinstance(processed_system[-1], dict)
+        )
+        inject_system: Final = (
+            bool(system_points) and system_target and not system_blocks and message_blocks < max_blocks
+        )
 
         for i, msg in enumerate(processed_messages):
             content = msg.get("content")
             if isinstance(content, str):
                 processed_messages[i] = {**msg, "content": [{"type": "text", "text": content}]}
 
-        processed_messages = AnthropicCacheControlHook._apply_message_injections(
+        messages_route: Final = _messages_mark_route(model, provider)
+        converse: Final = messages_route == "messages_converse"
+        injected_messages: Final = AnthropicCacheControlHook._apply_message_injections(
             points=message_points,
             messages=cast(list[AllMessageValues], processed_messages),
-            max_blocks=max_blocks - system_blocks,
+            max_blocks=max_blocks - system_blocks - int(inject_system),
             openai_dialect=openai_dialect,
+            trailing_one_hour=trailing_one_hour,
+            leading_short_mark=client_system_is_short,
+            converse_marks=converse,
+            messages_route=messages_route,
         )
+        later_one_hour: Final = not openai_dialect and (
+            trailing_one_hour
+            or (
+                bool(system_points or remaining_points)
+                and _last_one_hour_cache_control_index(injected_messages, route=messages_route) >= 0
+            )
+        )
+        if inject_system:
+            control: Final = _control_with_minimum_ttl(
+                system_points[0].get("control"),
+                later_one_hour,
+            )
+            if isinstance(processed_system, str):
+                processed_system = [
+                    AnthropicCacheControlHook._system_block_with_breakpoint(
+                        AnthropicSystemMessageContent(type="text", text=processed_system), control, openai_dialect
+                    )
+                ]
+            elif isinstance(processed_system, list):
+                processed_system[-1] = AnthropicCacheControlHook._system_block_with_breakpoint(
+                    processed_system[-1], control, openai_dialect
+                )
+        system_blocks_for_ttl: Final[object] = processed_system
         forwarded_points: Final = AnthropicCacheControlHook._points_with_a_slot_left(
             remaining_points,
-            AnthropicCacheControlHook.count_request_cache_breakpoints(processed_messages, processed_system)
+            AnthropicCacheControlHook.count_request_cache_breakpoints(injected_messages, processed_system)
             + external_breakpoints,
             openai_dialect,
+            later_one_hour
+            or any(
+                map(
+                    _block_has_one_hour_cache_control,
+                    _system_blocks_sent_on_messages_route(
+                        _as_object_list(system_blocks_for_ttl) or (), model, provider
+                    ),
+                )
+            ),
         )
 
         return processed_messages, processed_system, list(forwarded_points)
@@ -1870,6 +2468,10 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             external_breakpoints=AnthropicCacheControlHook.count_external_cache_breakpoints_on_messages_route(
                 tools, cache_control, kwargs
             ),
+            trailing_one_hour=_attribute_or_key(cache_control, "ttl") == "1h"
+            and _messages_route_forwards_top_level_cache_control(model, custom_llm_provider),
+            model=model,
+            provider=custom_llm_provider,
         )
         breakpoints_added: Final = (
             AnthropicCacheControlHook.count_request_cache_breakpoints(messages, system) - breakpoints_before
