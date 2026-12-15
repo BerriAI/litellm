@@ -65,15 +65,16 @@ def _capability_model(model: str) -> str:
     return qualified if routed.get("key") == qualified else model
 
 
-def _accepts_tools(model: str, provider: str | None, is_unmapped_agent_api_model: bool) -> bool:
-    """Every Agent API (`mode: responses`) model takes function tools, so an Agent API id with no row, or a row
-    that leaves the flag unset, defaults to yes. An explicit `supports_function_calling: false` still wins, and
-    Sonar chat rows stay off."""
+def _accepts_tools(model: str, provider: str | None, is_agent_api_model: bool) -> bool:
+    """Every Agent API model takes function tools, so a `mode: responses` row that leaves the flag unset, or an
+    Agent API id with no declared mode, defaults to yes. An explicit `supports_function_calling: false` still
+    wins, and Sonar chat rows stay off."""
     if litellm.supports_function_calling(model, provider):
         return True
-    return (
-        is_unmapped_agent_api_model or declared_value_factory(model, provider, "mode") == "responses"
-    ) and not is_explicitly_disabled_factory(model, provider, "supports_function_calling")
+    mode: Final = declared_value_factory(model, provider, "mode")
+    return (mode == "responses" or (is_agent_api_model and mode is None)) and not is_explicitly_disabled_factory(
+        model, provider, "supports_function_calling"
+    )
 
 
 def _with_empty_content_as_text_part(message: AllMessageValues) -> AllMessageValues:
@@ -141,14 +142,11 @@ class PerplexityChatConfig(OpenAIGPTConfig):
         """Ref: https://docs.perplexity.ai/api-reference/chat-completions"""
         provider: Final = self.custom_llm_provider
         capability_model: Final = _capability_model(model)
-        is_unmapped_agent_api_model: Final = is_perplexity_agent_api_model(model) and isinstance(
-            lookup_catalog_model_info(model, "perplexity"), ModelInfoLookupMiss
-        )
         return [
             *_BASE_PARAMS,
             *(("reasoning_effort",) if litellm.supports_reasoning(capability_model, provider) else ()),
             *(("web_search_options",) if litellm.supports_web_search(capability_model, provider) else ()),
-            *(_TOOL_PARAMS if _accepts_tools(capability_model, provider, is_unmapped_agent_api_model) else ()),
+            *(_TOOL_PARAMS if _accepts_tools(capability_model, provider, is_perplexity_agent_api_model(model)) else ()),
         ]
 
     def transform_response(
