@@ -106,6 +106,8 @@ mod tests {
     #[case::chat_post("/v1/chat/completions", Some(Method::POST), true)]
     #[case::chat_get("/chat/completions", Some(Method::GET), false)]
     #[case::deployment_path("/openai/deployments/gpt/x/chat/completions", Some(Method::POST), true)]
+    #[case::embedding("/v1beta/models/documents:embedContent", Some(Method::POST), true)]
+    #[case::batch_embedding("/models/region/documents:batchEmbedContents", Some(Method::POST), true)]
     #[case::google_verb("/v1beta/models/gemini:generateContent", None, true)]
     #[case::google_model_in_body("/v1beta/models/:generateContent", Some(Method::POST), true)]
     #[case::path_model_with_newline("/engines/a\nb/chat/completions", Some(Method::POST), true)]

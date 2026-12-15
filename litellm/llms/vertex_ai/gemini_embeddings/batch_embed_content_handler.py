@@ -2,8 +2,9 @@
 Google AI Studio /batchEmbedContents Embeddings Endpoint
 """
 
+import asyncio
 import json
-from collections.abc import Generator, Mapping
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -12,7 +13,8 @@ from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
-from litellm.litellm_core_utils.core_helpers import keyword_arguments
+from litellm.litellm_core_utils.core_helpers import attribute_items, keyword_arguments
+from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.secret_redaction import redact_string
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -26,7 +28,7 @@ from litellm.types.llms.vertex_ai import (
     VertexAIBatchEmbeddingsRequestBody,
     VertexAIBatchEmbeddingsResponseObject,
 )
-from litellm.types.utils import EmbeddingResponse
+from litellm.types.utils import Embedding, EmbeddingResponse
 
 from ..common_utils import VertexAIError
 from ..gemini.vertex_and_google_ai_studio_gemini import VertexLLM
@@ -39,6 +41,7 @@ from .batch_embed_content_transformation import (
     process_response,
     transform_openai_input_gemini_content,
     transform_openai_input_gemini_embed_content,
+    vertex_content_requests,
 )
 
 if TYPE_CHECKING:
@@ -71,6 +74,81 @@ def _raise_status_errors_as_vertex_errors() -> Generator[None, None, None]:
         raise
     except httpx.HTTPStatusError as err:
         raise _vertex_error(err.response) from err
+
+
+async def _post_embedding(
+    async_handler: AsyncHTTPHandler,
+    url: str,
+    headers: Mapping[str, str] | None,
+    data: Mapping[str, object],
+    input: GeminiEmbeddingInput,
+    logging_obj: "LiteLLMLoggingObj | None",
+) -> httpx.Response:
+    if logging_obj is not None:
+        logging_obj.pre_call(
+            input=input,
+            api_key="",
+            additional_args={
+                "complete_input_dict": data,
+                "api_base": url,
+                "headers": headers,
+            },
+        )
+
+    with _raise_status_errors_as_vertex_errors():
+        response: Final[httpx.Response] = await async_handler.post(
+            url=url,
+            headers=dict(headers) if headers is not None else None,
+            data=json.dumps(data),
+        )
+
+    if response.status_code != 200:
+        raise _vertex_error(response)
+    return response
+
+
+async def _embed_vertex_contents(
+    requests: Sequence[tuple[GeminiEmbeddingInput, Mapping[str, object]]],
+    handler: AsyncHTTPHandler,
+    model: str,
+    url: str,
+    headers: Mapping[str, str],
+    logging_obj: "LiteLLMLoggingObj | None",
+    model_response: EmbeddingResponse,
+) -> EmbeddingResponse:
+    from litellm.cost_calculator import BaseTokenUsageProcessor
+
+    limit: Final = asyncio.Semaphore(8)
+
+    async def embed(content: GeminiEmbeddingInput, body: Mapping[str, object]) -> EmbeddingResponse:
+        async with limit:
+            response: Final = await _post_embedding(handler, url, headers, body, content, logging_obj)
+            return process_embed_content_response(
+                input=content,
+                model_response=EmbeddingResponse(),
+                model=model,
+                response_json=_DECODED_JSON.validate_python(response.json()),
+            )
+
+    tasks: Final = tuple(asyncio.create_task(embed(content, body)) for content, body in requests)
+    try:
+        results: Final = await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    usages: Final = tuple(result.usage for result in results if result.usage is not None)
+    return EmbeddingResponse(
+        model=model,
+        data=[
+            Embedding.model_validate(next(iter(attribute_items(result, "data")))).model_copy(update={"index": index})
+            for index, result in enumerate(results)
+        ],
+        usage=BaseTokenUsageProcessor.combine_usage_objects(list(usages)),
+        item_usage=usages,
+        hidden_params=dict(get_hidden_params(model_response) or {}),
+    )
 
 
 class GoogleBatchEmbeddings(VertexLLM):
@@ -361,6 +439,14 @@ class GoogleBatchEmbeddings(VertexLLM):
         else:
             async_handler = client
 
+        requests: Final = (
+            vertex_content_requests(input, model, optional_params or {}, drop_params) if use_embed_content else None
+        )
+        if requests is not None:
+            return await _embed_vertex_contents(
+                requests, async_handler, model, url, headers or {}, logging_obj, model_response
+            )
+
         ### TRANSFORMATION (async path) ###
         audio_track_extraction: Final = not use_embed_content and audio_track_extraction_enabled(
             _OPTIONAL_PARAMS.validate_python(optional_params or {})
@@ -398,27 +484,7 @@ class GoogleBatchEmbeddings(VertexLLM):
                 drop_params=drop_params,
             )
 
-        ## LOGGING
-        if logging_obj is not None:
-            logging_obj.pre_call(
-                input=input,
-                api_key="",
-                additional_args={
-                    "complete_input_dict": data,
-                    "api_base": url,
-                    "headers": headers,
-                },
-            )
-
-        with _raise_status_errors_as_vertex_errors():
-            response: Final[httpx.Response] = await async_handler.post(
-                url=url,
-                headers=headers,
-                data=json.dumps(data),
-            )
-
-        if response.status_code != 200:
-            raise _vertex_error(response)
+        response: Final = await _post_embedding(async_handler, url, headers, data, input, logging_obj)
 
         if use_embed_content:
             return process_embed_content_response(

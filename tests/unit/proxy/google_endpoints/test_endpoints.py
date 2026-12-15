@@ -341,6 +341,11 @@ def interactions_proxy(
 
     router: Final = litellm.Router(
         model_list=[
+            _vertex_deployment("vertex-vectors", "vertex_ai/gemini-embedding-2"),
+            {
+                "model_name": "gemini-vectors",
+                "litellm_params": {"model": "gemini/gemini-embedding-2", "api_key": "<API_KEY>"},
+            },
             _vertex_deployment(_VERTEX_GROUP, "vertex_ai/gemini-4-argon"),
             _vertex_deployment(_VERTEX_DEEP_RESEARCH_GROUP, f"vertex_ai/{_DEEP_RESEARCH_AGENT}"),
             _vertex_deployment(
@@ -410,6 +415,131 @@ def _cached_key(key: UserAPIKeyAuth, *teams: LiteLLM_TeamTableCachedObj) -> Iter
         key_auth.setattr(proxy_server, "master_key", MASTER_KEY)
         key_auth.setattr(proxy_server, "prisma_client", prisma_with_empty_config())
         yield f"Bearer {user_key}"
+
+
+@pytest.mark.parametrize("prefix", ["/v1beta/models", "/models"])
+@pytest.mark.parametrize("provider", ["vertex", "gemini"])
+@pytest.mark.parametrize("batch", [False, True])
+def test_native_embeddings_preserve_contents_and_dimensions(
+    interactions_proxy: TestClient, respx_mock: respx.MockRouter, provider: str, prefix: str, batch: bool
+) -> None:
+    alias: Final = f"{provider}-vectors"
+    first: Final = {"parts": [{"text": "alpha"}, {"text": "beta"}]}
+    second: Final = {"parts": [{"text": "gs://literal-text"}]}
+    contents: Final = [first, second, first] if batch else [first]
+    rows: Final = [{"content": content, "outputDimensionality": size} for content, size in zip(contents, (2, 3, 2))]
+    items: Final = [{"model": f"models/{alias}", **row} for row in rows]
+    body: Final = {"requests": items} if batch else items[0]
+    method: Final = "batchEmbedContents" if batch else "embedContent"
+    vectors: Final = [{"values": [1.0, 0.0]}, {"values": [0.0, 1.0, 0.0]}, {"values": [1.0, 0.0]}][: len(items)]
+
+    def vertex(request: httpx.Request) -> httpx.Response:
+        item: Final = json.loads(request.content)
+        vector: Final = vectors[rows.index(item)]
+        return httpx.Response(
+            200, json={"embedding": vector, "usageMetadata": {"promptTokenCount": 5, "totalTokenCount": 5}}
+        )
+
+    route: Final = (
+        respx_mock.post(url__regex=r"https://[^/]+/.*/gemini-embedding-2:embedContent$").mock(side_effect=vertex)
+        if provider == "vertex"
+        else respx_mock.post(url__regex=r"https://[^/]+/.*/gemini-embedding-2:batchEmbedContents").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "embeddings": vectors,
+                    "usageMetadata": {"promptTokenCount": 5 * len(items), "totalTokenCount": 5 * len(items)},
+                },
+            )
+        )
+    )
+    response: Final = interactions_proxy.post(f"{prefix}/{alias}:{method}", json=body)
+    assert response.status_code == 200, response.text
+    data: Final = response.json()
+    assert data["usageMetadata"]["promptTokenCount"] == len(items) * 5
+    if batch:
+        assert data["embeddings"] == vectors
+    else:
+        assert data["embedding"] == vectors[0]
+    if provider == "vertex":
+        assert route.call_count == len(items)
+    else:
+        assert route.call_count == 1
+        assert json.loads(route.calls[0].request.content)["requests"] == [
+            {"model": "models/gemini-embedding-2", **row} for row in rows
+        ]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"content": {"parts": []}},
+        {"model": "models/different", "content": {"parts": [{"text": "two"}]}},
+        {"content": {"parts": [{"text": "two"}]}, "outputDimensionality": 0},
+    ],
+)
+def test_native_embedding_batch_rejects_invalid_items_before_dispatch(
+    interactions_proxy: TestClient, respx_mock: respx.MockRouter, invalid: Mapping[str, object]
+) -> None:
+    response: Final = interactions_proxy.post(
+        "/v1beta/models/vertex-vectors:batchEmbedContents",
+        json={"requests": [{"content": {"parts": [{"text": "one"}]}}, invalid]},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["status"] == "INVALID_ARGUMENT"
+    assert not respx_mock.calls
+
+
+def test_native_embedding_enforces_access_to_the_url_model(
+    interactions_proxy: TestClient, respx_mock: respx.MockRouter
+) -> None:
+    with _cached_key(UserAPIKeyAuth(models=["another-group"])) as authorization:
+        response: Final = interactions_proxy.post(
+            "/v1beta/models/vertex-vectors:embedContent",
+            headers={"authorization": authorization},
+            json={"content": {"parts": [{"text": "example"}]}},
+        )
+    assert response.status_code == 403
+    assert not respx_mock.calls
+
+
+def test_native_embedding_keeps_a_caption_with_media_and_passes_item_options(
+    interactions_proxy: TestClient, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"https://[^/]+/.*/gemini-embedding-2:embedContent$").mock(
+        return_value=httpx.Response(200, json={"embedding": {"values": [0.5, 0.5]}})
+    )
+    body: Final = {
+        "content": {"parts": [{"text": "caption"}, {"inlineData": {"mimeType": "image/png", "data": "YQ=="}}]},
+        "output_dimensionality": 2,
+        "embedContentConfig": {"autoTruncate": False},
+    }
+    with _cached_key(UserAPIKeyAuth(models=["vertex-vectors"])) as authorization:
+        response: Final = interactions_proxy.post(
+            "/v1beta/models/vertex-vectors:embedContent", headers={"authorization": authorization}, json=body
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["embedding"]["values"] == [0.5, 0.5]
+    assert route.call_count == 1
+    assert json.loads(route.calls[0].request.content) == {
+        "content": {"parts": [{"text": "caption"}, {"inline_data": {"mime_type": "image/png", "data": "YQ=="}}]},
+        "outputDimensionality": 2,
+        "embedContentConfig": {"autoTruncate": False},
+    }
+
+
+def test_native_batch_rejects_a_short_response_instead_of_returning_partial_vectors(
+    interactions_proxy: TestClient, respx_mock: respx.MockRouter
+) -> None:
+    respx_mock.post(url__regex=r"https://[^/]+/.*/gemini-embedding-2:batchEmbedContents").mock(
+        return_value=httpx.Response(200, json={"embeddings": [{"values": [1.0]}]})
+    )
+    response: Final = interactions_proxy.post(
+        "/v1beta/models/gemini-vectors:batchEmbedContents",
+        json={"requests": [{"content": {"parts": [{"text": text}]}} for text in ("one", "two")]},
+    )
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == 502
 
 
 def _selected(selector: str) -> tuple[Mapping[str, str], Mapping[str, str]]:

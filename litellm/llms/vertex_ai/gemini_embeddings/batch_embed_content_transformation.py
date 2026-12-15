@@ -766,6 +766,33 @@ def transform_openai_input_gemini_embed_content(
     return request_body
 
 
+def vertex_content_requests(
+    input: GeminiEmbeddingInput,
+    model: str,
+    optional_params: Mapping[str, object],
+    drop_params: bool,
+) -> tuple[tuple[GeminiEmbeddingInput, Mapping[str, object]], ...] | None:
+    items, shared = split_request_extra_body(extra_body_fields(optional_params), "requests")
+    if not items or isinstance(input, str):
+        return None
+    groups: Final = _top_level_elements(input)
+    if not all(isinstance(group, list) for group in groups):
+        return None
+    if len(groups) != len(items):
+        raise _invalid_input("Expected one set of request options per content.")
+
+    def prepare(group: GeminiEmbeddingInput, item: object) -> tuple[GeminiEmbeddingInput, Mapping[str, object]]:
+        if not group:
+            raise _invalid_input("An embedding content must have at least one part.")
+        options: Final = _STRING_KEYED_FIELDS.validate_python(item)
+        generated: Final = transform_openai_input_gemini_embed_content(
+            input=group, model=model, optional_params={**optional_params, "extra_body": shared}, drop_params=drop_params
+        )
+        return group, over_extra_body_items([options], [generated])[0]
+
+    return tuple(prepare(group if isinstance(group, list) else [group], item) for group, item in zip(groups, items))
+
+
 _Modality: TypeAlias = Literal["text", "image", "audio", "video", "other"]
 _SOUND_MODALITIES: Final[frozenset[_Modality]] = frozenset(("audio", "video"))
 _usage_metadata_adapter: Final = TypeAdapter(UsageMetadata)
