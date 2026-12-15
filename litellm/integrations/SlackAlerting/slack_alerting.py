@@ -1229,7 +1229,7 @@ Model Info:
         await self.internal_usage_cache.async_set_cache(
             key=SlackAlertingCacheKeys.deprecation_alert_sent_key.value,
             value=time.time(),
-            ttl=DEFAULT_DEPRECATION_CHECK_INTERVAL_SECONDS,
+            ttl=self.alerting_args.model_deprecation_alert_ttl,
         )
         return True
 
@@ -1240,7 +1240,7 @@ Model Info:
         return (
             await pod_lock_manager.acquire_lock(
                 cronjob_id=SLACK_MODEL_DEPRECATION_LOCK_ID,
-                ttl=DEFAULT_DEPRECATION_CHECK_INTERVAL_SECONDS,
+                ttl=self.alerting_args.model_deprecation_alert_ttl,
                 allow_reentrant=False,
             )
         ) is not False

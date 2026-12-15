@@ -405,3 +405,34 @@ async def test_should_back_off_a_full_day_after_a_pass_raises(monkeypatch):
 
     assert slept == [DEFAULT_DEPRECATION_CHECK_INTERVAL_SECONDS] * 2
     assert mock_send_alert.await_count == 2
+
+
+@pytest.mark.parametrize(
+    "alerting_args, expected_ttl",
+    [({}, DEFAULT_DEPRECATION_CHECK_INTERVAL_SECONDS), ({"model_deprecation_alert_ttl": 604800}, 604800)],
+    ids=["default one day", "configured one week"],
+)
+@pytest.mark.asyncio
+async def test_should_repeat_the_alert_on_the_configured_ttl(monkeypatch, alerting_args, expected_ttl):
+    """The pod lock and the sent stamp share one window, so a fleet repeats the alert once per configured ttl"""
+    monkeypatch.setattr(litellm, "model_cost", DEAD_MODEL_COST)
+    alerting = SlackAlerting(
+        alerting=["slack"],
+        alert_types=[AlertType.model_deprecation_warnings],
+        alerting_args=alerting_args,
+    )
+    pod_lock_manager = MagicMock()
+    pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
+
+    with (
+        patch.object(alerting, "send_alert", new_callable=AsyncMock),
+        patch.object(alerting.internal_usage_cache, "async_set_cache", new_callable=AsyncMock) as mock_set_cache,
+    ):
+        sent = await alerting.send_model_deprecation_alert(
+            llm_router=_make_router([DEAD_ALIAS_DEPLOYMENT]), pod_lock_manager=pod_lock_manager
+        )
+
+    assert sent is True
+    assert pod_lock_manager.acquire_lock.await_args.kwargs["ttl"] == expected_ttl
+    assert mock_set_cache.await_args.kwargs["key"] == SlackAlertingCacheKeys.deprecation_alert_sent_key.value
+    assert mock_set_cache.await_args.kwargs["ttl"] == expected_ttl
