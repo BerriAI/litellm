@@ -20554,3 +20554,91 @@ def test_team_logging_shape_rejects_non_object_lists(value: object) -> None:
 @pytest.mark.parametrize("value", [None, "", {}, [], "[]", [{"callback_name": "newrelic", "callback_vars": {}}]])
 def test_team_logging_shape_preserves_empty_and_previously_accepted_object_configs(value: object) -> None:
     assert raise_on_invalid_team_logging_shape({"logging": value}) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_type", [NewTeamRequest, UpdateTeamRequest])
+@pytest.mark.parametrize(
+    ("org_models", "team_models", "should_allow"),
+    [
+        (["group-X"], ["model-A"], True),
+        (["group-X"], ["group-X"], True),
+        (["group-X"], ["model-B"], False),
+        (["group-X"], ["group-Y"], False),
+        (["group-X"], ["all-proxy-models"], False),
+        (["model-A"], ["group-X"], False),
+        (["openai/*"], ["openai/gpt-4o-mini"], True),
+        (["openai/*"], ["openai/*"], True),
+        (["openai/*"], ["openai/|*"], False),
+        (["openai/*"], ["openai/gpt-*"], False),
+        (["foo[bar*"], ["foo[bar*"], True),
+        (["foo[bar*"], ["model-A"], False),
+    ],
+    ids=[
+        "concrete-model-in-org-access-group",
+        "org-access-group-itself",
+        "concrete-model-outside-org-access-group",
+        "other-access-group-rejected",
+        "all-proxy-models-rejected-under-restricted-org",
+        "group-rejected-when-org-only-lists-concrete-model",
+        "wildcard-org-model-allows-matching-model",
+        "exact-wildcard-org-model-allowed",
+        "crafted-regex-wildcard-rejected",
+        "sub-wildcard-not-exact-in-org-rejected",
+        "exact-match-with-unbalanced-regex-bracket-allowed",
+        "non-matching-model-under-unbalanced-regex-bracket-rejected",
+    ],
+)
+async def test_check_org_team_limits_expands_org_access_groups(
+    request_type: type[NewTeamRequest] | type[UpdateTeamRequest],
+    org_models: list[str],
+    team_models: list[str],
+    should_allow: bool,
+) -> None:
+    from litellm.proxy.management_endpoints.team_endpoints import _check_org_team_limits
+    from litellm.router import Router
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "model-A",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>"},
+                "model_info": {"access_groups": ["group-X"]},
+            },
+            {
+                "model_name": "model-B",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>"},
+                "model_info": {"access_groups": ["group-Y"]},
+            },
+        ]
+    )
+    org_table: Final = LiteLLM_OrganizationTable(
+        organization_id="org-access-group-test",
+        budget_id="budget-access-group-test",
+        models=org_models,
+        created_by="admin",
+        updated_by="admin",
+    )
+    request_data: Final = (
+        NewTeamRequest(team_alias="team-1", organization_id=org_table.organization_id, models=team_models)
+        if request_type is NewTeamRequest
+        else UpdateTeamRequest(team_id="team-1", models=team_models)
+    )
+    if should_allow:
+        await _check_org_team_limits(
+            org_table=org_table,
+            data=request_data,
+            prisma_client=MagicMock(),
+            llm_router=router,
+        )
+    else:
+        with pytest.raises(HTTPException) as exc_info:
+            await _check_org_team_limits(
+                org_table=org_table,
+                data=request_data,
+                prisma_client=MagicMock(),
+                llm_router=router,
+            )
+        assert exc_info.value.status_code == 400
+        assert team_models[0] in str(exc_info.value.detail)
+

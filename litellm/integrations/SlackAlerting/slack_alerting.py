@@ -176,7 +176,7 @@ class SlackAlerting(CustomBatchLogger):
         )
         self.alert_to_webhook_url = process_slack_alerting_variables(alert_to_webhook_url=alert_to_webhook_url)
         self.is_running = False
-        self.alerting_args = SlackAlertingArgs(**alerting_args)
+        self.alerting_args = SlackAlertingArgs.model_validate(alerting_args)
         self.default_webhook_url = default_webhook_url
         self.model_deprecations_enabled: Final = model_deprecations_enabled
         self.flush_lock = asyncio.Lock()
@@ -233,7 +233,7 @@ class SlackAlerting(CustomBatchLogger):
         if alert_types is not None:
             self.alert_types = alert_types
         if alerting_args is not None:
-            self.alerting_args = SlackAlertingArgs(**alerting_args)
+            self.alerting_args = SlackAlertingArgs.model_validate(alerting_args)
             self._ensure_periodic_flush_task()
         if alert_type_config is not None:
             for key, val in alert_type_config.items():
@@ -569,6 +569,7 @@ class SlackAlerting(CustomBatchLogger):
     async def response_taking_too_long(
         self,
         request_data: dict[str, object] | None = None,
+        user_api_key_dict: UserAPIKeyAuth | None = None,
     ):
         if self.alerting is None or self.alert_types is None:
             return
@@ -576,7 +577,9 @@ class SlackAlerting(CustomBatchLogger):
         if AlertType.llm_requests_hanging not in self.alert_types:
             return
 
-        await self.hanging_request_check.add_request_to_hanging_request_check(request_data=request_data)
+        await self.hanging_request_check.add_request_to_hanging_request_check(
+            request_data=request_data, user_api_key_dict=user_api_key_dict
+        )
 
     async def failed_tracking_alert(self, error_message: str, failing_model: str):
         """
@@ -1226,7 +1229,7 @@ Model Info:
         await self.internal_usage_cache.async_set_cache(
             key=SlackAlertingCacheKeys.deprecation_alert_sent_key.value,
             value=time.time(),
-            ttl=DEFAULT_DEPRECATION_CHECK_INTERVAL_SECONDS,
+            ttl=self.alerting_args.model_deprecation_alert_ttl,
         )
         return True
 
@@ -1237,7 +1240,7 @@ Model Info:
         return (
             await pod_lock_manager.acquire_lock(
                 cronjob_id=SLACK_MODEL_DEPRECATION_LOCK_ID,
-                ttl=DEFAULT_DEPRECATION_CHECK_INTERVAL_SECONDS,
+                ttl=self.alerting_args.model_deprecation_alert_ttl,
                 allow_reentrant=False,
             )
         ) is not False

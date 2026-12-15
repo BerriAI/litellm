@@ -314,11 +314,18 @@ class InMemoryCache(BaseCache):
     def delete_cache(self, key: object) -> None:
         self._remove_key(key)
 
-    async def async_get_ttl(self, key: str) -> int | None:
+    async def async_get_ttl(self, key: str) -> float | None:
         """
-        Get the remaining TTL of a key in in-memory cache
+        Get the remaining TTL of a key in in-memory cache, in seconds
         """
-        return self.ttl_dict.get(key, None)
+        try:
+            expires_at: Final = float(
+                self.ttl_dict[key]  # pyright: ignore[reportUnknownArgumentType]  # ttl_dict is untyped legacy state
+            )
+        except KeyError:
+            return None
+        remaining: Final = expires_at - self._clock()
+        return remaining if remaining > 0 else None
 
     async def async_get_oldest_n_keys(self, n: int) -> list[str]:
         """
