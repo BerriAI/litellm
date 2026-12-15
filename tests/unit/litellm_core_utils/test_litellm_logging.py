@@ -1530,30 +1530,31 @@ def test_use_custom_pricing_not_detected_litellm_metadata_no_pricing():
 
 
 class _ReadCountingDict(dict[str, object]):
-    reads: ClassVar[int] = 0
+    def __init__(self, reads: list[str], **fields: object) -> None:
+        super().__init__(**fields)
+        self.reads: Final = reads
 
     def get(self, key: str, default: object = None) -> object:
-        type(self).reads += 1
+        self.reads.append(key)
         return super().get(key, default)
 
     def __getitem__(self, key: str) -> object:
-        type(self).reads += 1
+        self.reads.append(key)
         return super().__getitem__(key)
 
 
-def test_use_custom_pricing_check_reads_only_the_fields_the_request_carries(monkeypatch: pytest.MonkeyPatch):
+def test_use_custom_pricing_check_reads_only_the_fields_the_request_carries():
     from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
 
-    monkeypatch.setattr(_ReadCountingDict, "reads", 0)
-    model_info = _ReadCountingDict(id="some-id", db_model=False)
-    litellm_params = _ReadCountingDict(
-        custom_llm_provider="openai", api_base=None, metadata=_ReadCountingDict(model_info=model_info)
-    )
+    reads: Final[list[str]] = []
+    model_info: Final = _ReadCountingDict(reads, id="some-id", db_model=False)
+    metadata: Final = _ReadCountingDict(reads, model_info=model_info)
+    litellm_params: Final = _ReadCountingDict(reads, custom_llm_provider="openai", api_base=None, metadata=metadata)
 
     assert use_custom_pricing_for_model(litellm_params) is False
-    carried_fields = len(litellm_params) + len(litellm_params["metadata"]) + len(model_info)
-    assert _ReadCountingDict.reads <= carried_fields, (
-        f"{_ReadCountingDict.reads} reads for a request carrying {carried_fields - 1} fields and no pricing"
+    carried_fields: Final = len(litellm_params) + len(metadata) + len(model_info)
+    assert len(reads) <= carried_fields, (
+        f"{len(reads)} reads for a request carrying {carried_fields} fields and no pricing"
     )
 
 
