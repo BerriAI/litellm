@@ -46,6 +46,29 @@ def test_create_file_passthrough_is_rejected_outside_a_vertex_batch(custom_llm_p
     assert "batch" in str(exc_info.value)
 
 
+@pytest.mark.parametrize(
+    "call_file_endpoint",
+    [
+        lambda provider: litellm.create_file(
+            file=("batch.jsonl", b"{}\n", "application/jsonl"), purpose="batch", custom_llm_provider=provider
+        ),
+        lambda provider: litellm.file_retrieve(file_id="file-1", custom_llm_provider=provider),
+        lambda provider: litellm.file_delete(file_id="file-1", custom_llm_provider=provider),
+        lambda provider: litellm.file_list(custom_llm_provider=provider),
+        lambda provider: litellm.file_content(file_id="file-1", custom_llm_provider=provider),
+    ],
+    ids=["create_file", "file_retrieve", "file_delete", "file_list", "file_content"],
+)
+def test_file_endpoints_reject_a_provider_outside_llm_providers_with_a_bad_request(
+    call_file_endpoint: Callable[[str], object],
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        call_file_endpoint("unsupported_provider")
+
+    assert exc_info.value.status_code == 400
+    assert "unsupported_provider" in str(exc_info.value)
+
+
 def _gcs_upload_transport(uploads: list[httpx.Request]) -> httpx.MockTransport:
     def respond(request: httpx.Request) -> httpx.Response:
         uploads.append(request)
@@ -519,8 +542,15 @@ _AZURE_AUTH_CASES: Final = (
         _CLIENT_SECRET_CREDENTIALS,
         "entra-token-files-tenant-files-client-files-secret",
         _ENV_API_KEY,
-        (False, "env-api-key"),
-        id="env-key-over-client-secret",
+        (True, None),
+        id="client-secret-over-env-key",
+    ),
+    pytest.param(
+        MappingProxyType({**_CLIENT_SECRET_CREDENTIALS, "api_key": "explicit-deployment-key"}),
+        "entra-token-files-tenant-files-client-files-secret",
+        _ENV_API_KEY,
+        (False, "explicit-deployment-key"),
+        id="explicit-api-key-over-client-secret",
     ),
 )
 
@@ -599,7 +629,7 @@ async def _call_azure_files(operation: str, sync_mode: bool, call_kwargs: Mappin
 @pytest.mark.parametrize("credentials, bearer_token, env, expected_auth", _AZURE_AUTH_CASES)
 @pytest.mark.parametrize("operation, method, path, answer", _AZURE_FILE_CALLS)
 @pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
-async def test_azure_file_calls_use_entra_credentials_and_keep_an_env_key_over_a_client_secret(
+async def test_azure_file_calls_prefer_deployment_entra_credentials_over_env_key(
     sync_mode: bool,
     operation: str,
     method: str,
@@ -736,3 +766,68 @@ async def test_azure_file_reads_ignore_an_http_handler_passed_as_the_client(
 
     assert file_ids == ("file-abc123",)
     assert [call.request.headers["api-key"] for call in azure_route.calls] == ["litellm-built-client-key"]
+
+
+_PROVIDERS_WITH_A_FILES_ROUTE: Final = (
+    "anthropic, azure, bedrock, gemini, hosted_vllm, litellm_proxy, manus, mistral, openai, vertex_ai, xai"
+)
+_PROVIDERS_THAT_LIST_FILES: Final = "anthropic, azure, bedrock, hosted_vllm, litellm_proxy, manus, mistral, openai, xai"
+
+
+@pytest.mark.parametrize(
+    "operation, call, supported",
+    [
+        pytest.param(
+            "create_file",
+            lambda: litellm.create_file(
+                file=("batch.jsonl", b"{}\n", "application/jsonl"), purpose="batch", custom_llm_provider="cohere"
+            ),
+            _PROVIDERS_WITH_A_FILES_ROUTE,
+            id="create_file",
+        ),
+        pytest.param(
+            "file_retrieve",
+            lambda: litellm.file_retrieve(file_id="file-abc123", custom_llm_provider="cohere"),
+            _PROVIDERS_WITH_A_FILES_ROUTE,
+            id="file_retrieve",
+        ),
+        pytest.param(
+            "file_delete",
+            lambda: litellm.file_delete(file_id="file-abc123", custom_llm_provider="cohere"),
+            _PROVIDERS_WITH_A_FILES_ROUTE,
+            id="file_delete",
+        ),
+        pytest.param(
+            "file_list",
+            lambda: litellm.file_list(custom_llm_provider="cohere"),
+            _PROVIDERS_THAT_LIST_FILES,
+            id="file_list",
+        ),
+        pytest.param(
+            "file_content",
+            lambda: litellm.file_content(file_id="file-abc123", custom_llm_provider="cohere"),
+            _PROVIDERS_WITH_A_FILES_ROUTE,
+            id="file_content",
+        ),
+    ],
+)
+def test_unsupported_provider_error_names_every_provider_the_file_operation_routes(
+    operation: str, call: Callable[[], object], supported: str
+):
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        call()
+
+    assert exc_info.value.message == (
+        f"litellm.BadRequestError: LiteLLM doesn't support cohere for '{operation}'. Supported providers: {supported}."
+    )
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
+def test_file_list_error_leaves_out_providers_whose_files_config_cannot_list(custom_llm_provider: str):
+    with pytest.raises(NotImplementedError, match="does not support file listing"):
+        litellm.file_list(custom_llm_provider=custom_llm_provider, api_key="unused", api_base="http://127.0.0.1:9")
+
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        litellm.file_list(custom_llm_provider="cohere")
+
+    assert custom_llm_provider not in exc_info.value.message

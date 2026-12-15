@@ -230,6 +230,28 @@ def _provider_mapped_params(
     return config.map_openai_params(response_api_optional_params=params, model=model, drop_params=drop_params)
 
 
+def _param_mapping_model(config: BaseResponsesAPIConfig, model: str, base_model: str | None) -> str:
+    """The catalogued base model of a deployment whose name says nothing about its model, else the name itself.
+
+    A GPT-5 name keeps its own rules, and so does an o-series base model, because Azure picks its o-series config
+    from the deployment name. A regional row such as azure/eu/gpt-5.2 reads as its global row, which is the one that
+    carries the reasoning flags.
+    """
+    from litellm.utils import has_catalog_entry
+
+    if not base_model or not config.deployment_names_wrap_openai_models():
+        return model
+    if litellm.AzureOpenAIGPT5Config.is_model_gpt_5_model(model):
+        return model
+    if litellm.openaiOSeriesConfig.is_model_o_series_model(model=base_model):
+        return model
+    provider: Final = config.custom_llm_provider.value
+    if not has_catalog_entry(base_model, provider):
+        return model
+    global_row: Final = base_model.rsplit("/", 1)[-1]
+    return global_row if has_catalog_entry(global_row, provider) else base_model
+
+
 class ResponsesAPIRequestUtils:
     """Helper utils for constructing ResponseAPI requests"""
 
@@ -372,6 +394,7 @@ class ResponsesAPIRequestUtils:
         allowed_openai_params: Sequence[str] | None = None,
         drop_params: bool | None = None,
         declared_reasoning_efforts: Collection[str] | None = None,
+        base_model: str | None = None,
     ) -> dict[str, object]:
         """
         Get optional parameters for the responses API.
@@ -407,7 +430,7 @@ class ResponsesAPIRequestUtils:
             _provider_mapped_params(
                 responses_api_provider_config,
                 response_api_optional_params,
-                model,
+                _param_mapping_model(responses_api_provider_config, model, base_model),
                 should_drop_params,
                 declared_reasoning_efforts,
                 allowed_openai_param_names(allowed_openai_params),
@@ -843,6 +866,8 @@ class ResponsesAPIRequestUtils:
 
     @staticmethod
     def _encrypted_reasoning_item(item: object) -> Mapping[str, object] | None:
+        if isinstance(item, BaseModel):
+            return ResponsesAPIRequestUtils._encrypted_reasoning_item(item.model_dump(exclude_none=True, mode="json"))
         if not isinstance(item, dict):
             return None
         reasoning: Final = cast(Mapping[str, object], item)  # cast-ok: untyped client json
@@ -1714,7 +1739,7 @@ def _openai_catalog_model(model: str, base_model: str | None, names_wrap_models:
     return next((family for family in families if family is not None), None)
 
 
-def _default_reasoning_field_values(
+def _known_reasoning_field_values(
     model: str, base_model: str | None, responses_config: BaseResponsesAPIConfig | None
 ) -> ReasoningFieldValues | None:
     declared: Final = None if responses_config is None else responses_config.reasoning_field_values()
@@ -1722,20 +1747,16 @@ def _default_reasoning_field_values(
         return declared
     names_wrap_models: Final = responses_config is not None and responses_config.deployment_names_wrap_openai_models()
     catalog_model: Final = _openai_catalog_model(model, base_model, names_wrap_models)
-    if catalog_model is not None:
-        return _openai_reasoning_field_values(catalog_model)
-    return None if responses_config is None else responses_config.unresolved_model_reasoning_field_values(model)
+    return None if catalog_model is None else _openai_reasoning_field_values(catalog_model)
 
 
-def _reasoning_field_values(
-    model: str,
-    base_model: str | None,
-    custom_llm_provider: str,
-    responses_config: BaseResponsesAPIConfig | None,
-    deployment_model_info: Mapping[str, object] | None,
+def _guessed_reasoning_field_values(
+    model: str, base_model: str | None, responses_config: BaseResponsesAPIConfig | None
 ) -> ReasoningFieldValues | None:
-    defaults: Final = _default_reasoning_field_values(model, base_model, responses_config)
-    return _with_declared_reasoning_values(defaults, model, custom_llm_provider, deployment_model_info)
+    known: Final = _known_reasoning_field_values(model, base_model, responses_config)
+    if known is not None or responses_config is None:
+        return known
+    return responses_config.unresolved_model_reasoning_field_values(model)
 
 
 def _accepts_reasoning_field(key: str, value: object, values_by_field: ReasoningFieldValues) -> bool:
@@ -1762,16 +1783,92 @@ class RefusedReasoningFields:
     refused: tuple[str, ...]
 
 
-def raise_refused_reasoning_fields(refusal: RefusedReasoningFields, model: str, custom_llm_provider: str) -> NoReturn:
+def raise_refused_reasoning_fields(
+    refusal: RefusedReasoningFields, model: str, custom_llm_provider: str, param: str = "reasoning_effort"
+) -> NoReturn:
     raise litellm.UnsupportedParamsError(
         message=(
             f"{custom_llm_provider} does not support parameters: "
-            f"{[f'reasoning_effort.{key}' for key in refusal.refused]}, for model={model}. "
+            f"{[f'{param}.{key}' for key in refusal.refused]}, for model={model}. "
             "To drop these, set `litellm.drop_params=True` or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
         ),
         llm_provider=custom_llm_provider,
         model=model,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _ReasoningVerdict:
+    accepted: Mapping[str, object]
+    refused: tuple[str, ...]
+    backend_stays_silent: bool
+
+
+def _judge_reasoning(
+    sent: Mapping[str, object],
+    *,
+    defaults: ReasoningFieldValues | None,
+    model: str,
+    custom_llm_provider: str,
+    responses_config: BaseResponsesAPIConfig | None,
+    deployment_model_info: Mapping[str, object] | None,
+) -> _ReasoningVerdict:
+    values_by_field: Final = _with_declared_reasoning_values(
+        defaults, model, custom_llm_provider, deployment_model_info
+    )
+    accepted: Final = sent if values_by_field is None else _accepted_reasoning(sent, values_by_field)
+    return _ReasoningVerdict(
+        accepted=accepted,
+        refused=tuple(
+            key
+            for key, value in sent.items()
+            if key in _REFUSABLE_REASONING_FIELDS and key not in accepted and value is not None
+        ),
+        backend_stays_silent=responses_config is not None and responses_config.ignores_unsupported_reasoning_fields(),
+    )
+
+
+def without_dropped_reasoning_fields(
+    fields: Mapping[str, object], dropped: frozenset[str], *, key: str = "reasoning", sent_as: str = "reasoning"
+) -> Mapping[str, object]:
+    requested: Final = as_str_mapping(fields.get(key))
+    if requested is None:
+        return fields
+    names: Final = frozenset({"reasoning", key, sent_as})
+    rest: Final = {name: value for name, value in fields.items() if name != key}
+    if not names.isdisjoint(dropped):
+        return rest
+    kept: Final = {
+        field: value for field, value in requested.items() if dropped.isdisjoint(f"{name}.{field}" for name in names)
+    }
+    if len(kept) == len(requested):
+        return fields
+    return {**rest, key: kept} if kept else rest
+
+
+def native_reasoning(
+    requested: Mapping[str, object],
+    *,
+    model: str,
+    base_model: str | None,
+    custom_llm_provider: str,
+    responses_config: BaseResponsesAPIConfig | None,
+    deployment_model_info: Mapping[str, object] | None,
+    drop_params: bool,
+) -> Mapping[str, object] | RefusedReasoningFields:
+    verdict: Final = _judge_reasoning(
+        requested,
+        defaults=_known_reasoning_field_values(model, base_model, responses_config),
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        responses_config=responses_config,
+        deployment_model_info=deployment_model_info,
+    )
+    if not verdict.refused:
+        return requested
+    if drop_params:
+        return {key: value for key, value in requested.items() if key not in verdict.refused}
+    return RefusedReasoningFields(verdict.refused) if verdict.backend_stays_silent else requested
 
 
 def bridge_reasoning(
@@ -1788,8 +1885,6 @@ def bridge_reasoning(
     additional_drop_params: object,
     collapses_to_effort: bool = False,
 ) -> Mapping[str, object] | RefusedReasoningFields | None:
-    from litellm.utils import ProviderConfigManager
-
     drop_paths: Final = _additional_drop_paths(additional_drop_params)
     if "reasoning_effort" in drop_paths:
         return None
@@ -1801,24 +1896,27 @@ def bridge_reasoning(
         )
         or {}
     )
+    from litellm.utils import ProviderConfigManager
+
     responses_config: Final = ProviderConfigManager.get_provider_responses_api_config(
         custom_llm_provider, model, api_base
     )
-    values_by_field: Final = _reasoning_field_values(
-        model, base_model, custom_llm_provider, responses_config, deployment_model_info
+    verdict: Final = _judge_reasoning(
+        sent,
+        defaults=(
+            _known_reasoning_field_values(model, base_model, responses_config)
+            if collapses_to_effort
+            else _guessed_reasoning_field_values(model, base_model, responses_config)
+        ),
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        responses_config=responses_config,
+        deployment_model_info=deployment_model_info,
     )
-    accepted: Final = sent if values_by_field is None else _accepted_reasoning(sent, values_by_field)
-    refused: Final = tuple(
-        key
-        for key, value in sent.items()
-        if key in _REFUSABLE_REASONING_FIELDS and key not in accepted and value is not None
-    )
-    backend_stays_silent: Final = collapses_to_effort or (
-        responses_config is not None and responses_config.ignores_unsupported_reasoning_fields()
-    )
-    if refused and not drop_params and backend_stays_silent:
-        return RefusedReasoningFields(refused)
-    return (accepted if drop_params else sent) or None
+    backend_stays_silent: Final = collapses_to_effort or verdict.backend_stays_silent
+    if verdict.refused and not drop_params and backend_stays_silent:
+        return RefusedReasoningFields(verdict.refused)
+    return (verdict.accepted if drop_params else sent) or None
 
 
 def chat_reasoning_effort(

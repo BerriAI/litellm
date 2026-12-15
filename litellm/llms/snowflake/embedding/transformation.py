@@ -4,7 +4,9 @@ from typing import Final, Protocol, runtime_checkable
 import httpx
 from pydantic import ConfigDict, TypeAdapter
 
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.core_helpers import iter_items
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -85,6 +87,7 @@ class SnowflakeEmbeddingConfig(SnowflakeBaseConfig, BaseEmbeddingConfig):
         returned_response: Final = EmbeddingResponse.model_validate(_JSON_OBJECT.validate_python(response_json))
 
         returned_response.model = "snowflake/" + (returned_response.model or "")
+        set_hidden_param(returned_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "snowflake/")
 
         if model is not None:
             returned_response.hidden_params["model"] = model

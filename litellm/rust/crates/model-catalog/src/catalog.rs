@@ -16,6 +16,7 @@ use crate::view::CatalogView;
 use crate::wire::{EntryWire, Fields};
 
 const SAMPLE_SPEC: &str = "sample_spec";
+const WEB_SEARCH_TOOL_PRICE: &str = "web_search_tool_cost_per_query";
 /// The top-level key of the rules block, which is never a model row
 pub const FALLBACK_GENERALIZATIONS: &str = "fallback_generalizations";
 
@@ -313,6 +314,11 @@ impl Catalog {
                     )
                 })
         });
+        let unbilled = catalog
+            .rows()
+            .entries
+            .iter()
+            .flat_map(|(model, entry)| unbilled_web_search_tool_prices(model, entry.fields()));
         let no_fallback_rules = catalog
             .fallback_rules()
             .is_none_or(<[_]>::is_empty)
@@ -320,6 +326,7 @@ impl Catalog {
         errors
             .into_iter()
             .chain(unread)
+            .chain(unbilled)
             .chain(no_fallback_rules)
             .collect()
     }
@@ -573,6 +580,56 @@ fn read_trusted_row(fields: &Fields) -> RowRead {
     }
 }
 
+fn billed_in_rust(provider: &str, model: &str) -> bool {
+    match provider {
+        "anthropic" | "azure_ai" | "bedrock" | "bedrock_converse" => true,
+        "bedrock_mantle" => model.to_ascii_lowercase().contains("claude"),
+        _ => provider.starts_with("vertex_ai"),
+    }
+}
+
+fn unbilled_web_search_tool_prices(model: &str, fields: &Fields) -> Vec<Error> {
+    let Some(provider) = fields
+        .get("litellm_provider")
+        .and_then(Value::as_str)
+        .filter(|provider| billed_in_rust(provider, model))
+    else {
+        return Vec::new();
+    };
+    let row = pointer_for_key(model);
+    let is_set = |price: Option<&Value>| price.is_some_and(|price| !price.is_null());
+    let on_row = is_set(fields.get(WEB_SEARCH_TOOL_PRICE))
+        .then(|| pointer_child(&row, WEB_SEARCH_TOOL_PRICE));
+    let scheduled = fields
+        .get("scheduled_pricing")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, change)| is_set(change.get(WEB_SEARCH_TOOL_PRICE)))
+        .map(|(index, _)| {
+            pointer_child(
+                &pointer_child(
+                    &pointer_child(&row, "scheduled_pricing"),
+                    &index.to_string(),
+                ),
+                WEB_SEARCH_TOOL_PRICE,
+            )
+        });
+    on_row
+        .into_iter()
+        .chain(scheduled)
+        .map(|path| {
+            Error::new(
+                path,
+                Repr::UnbilledPrice {
+                    provider: provider.to_owned(),
+                },
+            )
+        })
+        .collect()
+}
+
 fn text_after_byte_order_mark(body: &[u8]) -> Option<Cow<'_, str>> {
     let (encoding, mark) = Encoding::for_bom(body)?;
     encoding.decode_without_bom_handling_and_without_replacement(&body[mark..])
@@ -629,6 +686,46 @@ mod tests {
     #[case::escaped_unread_key_on_invalid_row(
         format!(r#"{{{RULES},"open/router~v1":{{"typo/cost~":1}}}}"#),
         vec![("/open~1router~0v1/litellm_provider", "missing_provider"), ("/open~1router~0v1/typo~1cost~0", "unread_field")]
+    )]
+    #[case::web_search_tool_price_on_an_anthropic_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"anthropic","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![("/m/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_on_an_azure_ai_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"azure_ai","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![("/m/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_on_a_bedrock_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"bedrock","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![("/m/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_on_a_bedrock_converse_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"bedrock_converse","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![("/m/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_on_a_vertex_partner_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"vertex_ai-anthropic_models","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![("/m/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_scheduled_on_an_anthropic_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"anthropic","scheduled_pricing":[{{"effective_at":"2026-12-01T00:00:00Z","input_cost_per_token":1e-6}},{{"effective_at":"2027-01-01T00:00:00Z","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}]}}}}"#),
+        vec![("/m/scheduled_pricing/1/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_removed_on_an_anthropic_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"anthropic","web_search_tool_cost_per_query":null,"scheduled_pricing":[{{"effective_at":"2027-01-01T00:00:00Z","web_search_tool_cost_per_query":null}}]}}}}"#),
+        vec![]
+    )]
+    #[case::web_search_tool_price_on_an_openai_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"openai","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![]
+    )]
+    #[case::web_search_tool_price_on_a_bedrock_mantle_claude_row(
+        format!(r#"{{{RULES},"anthropic.Claude-m":{{"litellm_provider":"bedrock_mantle","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![("/anthropic.Claude-m/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_on_a_bedrock_mantle_row_without_claude(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"bedrock_mantle","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![]
     )]
     #[case::no_rules(
         r#"{"m":{"litellm_provider":"test"}}"#.to_owned(),

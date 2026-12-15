@@ -2,7 +2,6 @@
 
 import type { ColumnDef } from "@tanstack/react-table";
 import { ArrowDownWideNarrow, ArrowUpNarrowWide, Boxes } from "lucide-react";
-import type { MouseEvent } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { ModelGroupInfo } from "@/components/PublicModelHubTableColumns";
@@ -23,7 +22,7 @@ import { featureFacetLabel, formatPerMillion, formatTokens, modeLabel, providerN
 import { LoadFailed, NoResults, NotListed } from "./HubEmpty";
 import { ProviderAvatar, SearchInput } from "./HubParts";
 import { type HubData, useOpenedModel } from "./useHubData";
-import { useOpenHref } from "./useHubUrlState";
+import { useOpenLink } from "./useHubUrlState";
 import { ModelInspector } from "./ModelInspector";
 import { catalogTypography } from "./fonts";
 
@@ -101,15 +100,18 @@ function SortControl({ models }: { models: Models }) {
 interface FilterOption {
   value: string;
   label: string;
+  count?: number;
 }
 
-function CatalogFilter({
+export function CatalogFilter({
+  children,
   label,
   options,
   values,
   onChange,
 }: {
   label: string;
+  children?: React.ReactNode;
   options: FilterOption[];
   values: string[];
   onChange: (values: string[]) => void;
@@ -118,6 +120,7 @@ function CatalogFilter({
     <fieldset data-slot="catalog-filter-section" className={filterSection}>
       <legend className={filterLegend}>{label}</legend>
       <div className="flex flex-col gap-[11px]">
+        {children}
         {options.map((option) => (
           <label
             key={option.value}
@@ -134,6 +137,11 @@ function CatalogFilter({
               }
             />
             <span className="min-w-0 break-words">{option.label}</span>
+            {option.count !== undefined && (
+              <span aria-hidden="true" className="ml-auto text-muted-foreground tabular-nums">
+                {option.count}
+              </span>
+            )}
           </label>
         ))}
       </div>
@@ -244,21 +252,13 @@ function ModelLink({
   selected: string | null;
   onSelect: (key: string | null) => void;
 }) {
-  const hrefFor = useOpenHref();
-  const follow = (event: MouseEvent<HTMLAnchorElement>) => {
-    if (event.button !== 0 || event.defaultPrevented) return;
-    if (event.metaKey || event.ctrlKey) return;
-    if (event.shiftKey || event.altKey) return;
-    event.preventDefault();
-    onSelect(model.model_group);
-  };
+  const link = useOpenLink(model.model_group, onSelect);
   return (
     <a
-      href={hrefFor(model.model_group)}
+      {...link}
       aria-current={selected === model.model_group ? "true" : undefined}
       data-slot="catalog-model-link"
       className="flex min-h-0 min-w-0 items-center gap-3 rounded-sm text-sm leading-[1.6] outline-none hover:text-primary focus-visible:ring-2 focus-visible:ring-ring"
-      onClick={follow}
     >
       <svg className="size-3.5 shrink-0 text-muted-foreground" viewBox="0 0 16 16" fill="none" aria-hidden="true">
         <path d="m6 4 4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />

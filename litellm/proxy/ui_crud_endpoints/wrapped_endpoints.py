@@ -5,7 +5,9 @@ from collections.abc import Sequence
 from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 from heapq import nsmallest
+from itertools import groupby
 from os import getenv
+from statistics import median
 from typing import Annotated, Final, Literal, Protocol, TypeAlias
 from urllib.parse import parse_qs, urlsplit
 from weakref import ReferenceType, ref
@@ -141,6 +143,75 @@ class WrappedRank(LiteLLMBaseModel):
     requests: int
 
 
+class WrappedGrowth(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    first_month: int
+    last_month: int
+    multiple: float
+
+
+class WrappedInsights(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    growth: WrappedGrowth | None
+    breakout_multiple: float | None
+    longest_streak_days: int
+    top_model_share: float | None
+    top_ai_tool: WrappedRank | None
+
+
+_AI_TOOLS: Final = (
+    ("Claude Code", ("claude code", "claude cli")),
+    ("Codex", ("codex", "codex cli", "codex cli rs", "codex tui", "codex desktop", "codex vscode", "codex exec")),
+    ("Cursor", ("cursor", "cursor agent", "cursor cli")),
+    ("GitHub Copilot", ("github copilot", "copilot chat", "copilot cli")),
+    ("Gemini CLI", ("gemini cli",)),
+    ("OpenCode", ("opencode",)),
+)
+
+
+def _top_ai_tool(rows: Sequence[_UsageRow]) -> WrappedRank | None:
+    clients: Final = tuple(
+        (row.label.casefold().replace("-", " ").replace("_", " "), row.requests)
+        for row in rows
+        if row.kind == "client" and row.label is not None and row.requests > 0
+    )
+    ranked: Final = (
+        WrappedRank(name=name, requests=sum(requests for label, requests in clients if label in aliases))
+        for name, aliases in _AI_TOOLS
+    )
+    return max((tool for tool in ranked if tool.requests > 0), key=lambda tool: tool.requests, default=None)
+
+
+def _growth(monthly_requests: tuple[int, ...]) -> WrappedGrowth | None:
+    active: Final = tuple((month, requests) for month, requests in enumerate(monthly_requests, 1) if requests > 0)
+    if len(active) < 2:
+        return None
+    first, last = active[0], active[-1]
+    multiple: Final = last[1] / first[1]
+    return WrappedGrowth(first_month=first[0], last_month=last[0], multiple=multiple) if multiple >= 2 else None
+
+
+def _insights(
+    days: tuple[WrappedDay, ...],
+    peak: WrappedDay,
+    monthly_requests: tuple[int, ...],
+    model_share: float | None,
+    top_ai_tool: WrappedRank | None,
+) -> WrappedInsights:
+    baseline: Final = tuple(day.requests for day in days if day.date != peak.date)
+    multiple: Final = peak.requests / median(baseline) if len(baseline) >= 5 else 0
+    streaks: Final = groupby(enumerate(days), key=lambda entry: entry[1].date.toordinal() - entry[0])
+    return WrappedInsights(
+        growth=_growth(monthly_requests),
+        breakout_multiple=multiple if multiple >= 2 else None,
+        longest_streak_days=max((sum(1 for _ in group) for _, group in streaks), default=0),
+        top_model_share=model_share,
+        top_ai_tool=top_ai_tool,
+    )
+
+
 class WrappedSummary(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -151,6 +222,7 @@ class WrappedSummary(LiteLLMBaseModel):
     total_spend: float
     cache_savings: float
     top_model: str | None
+    top_models: tuple[WrappedRank, ...] = ()
     models_used: int
     providers: tuple[WrappedProvider, ...]
     top_agents: tuple[WrappedRank, ...]
@@ -160,6 +232,7 @@ class WrappedSummary(LiteLLMBaseModel):
     monthly_requests: tuple[int, ...]
     daily_requests: tuple[WrappedDay, ...]
     gateway_level: Literal["active", "single_model", "multi_model", "multi_provider"]
+    insights: WrappedInsights | None = None
 
     @classmethod
     def from_usage(cls, year: int, rows: Sequence[_UsageRow], partial: bool) -> "WrappedSummary | None":
@@ -177,12 +250,17 @@ class WrappedSummary(LiteLLMBaseModel):
                 key=lambda day: day.date,
             )
         )
-        model: Final = next(iter(_ranked_usage(rows, "model", limit=1)), None)
+        models: Final = _ranked_usage(rows, "model", limit=5)
+        model: Final = next(iter(models), None)
         model_count: Final = sum(row.kind == "model" for row in rows)
         providers: Final = _ranked_usage(rows, "provider")
         provider_count: Final = sum(row.label is not None for row in providers)
         weekdays: Final = tuple(
             sum(day.requests for day in days if day.date.weekday() == weekday) for weekday in range(7)
+        )
+        peak: Final = max(days, key=lambda day: day.requests)
+        monthly_requests: Final = tuple(
+            sum(day.requests for day in days if day.date.month == month) for month in range(1, 13)
         )
         return cls(
             year=year,
@@ -192,17 +270,18 @@ class WrappedSummary(LiteLLMBaseModel):
             total_spend=sum(row.spend for row in date_rows),
             cache_savings=sum(row.cache_savings for row in date_rows),
             top_model=model.label if model else None,
+            top_models=tuple(
+                WrappedRank(name=row.label, requests=row.requests) for row in models if row.label is not None
+            ),
             models_used=model_count,
             providers=tuple(
                 WrappedProvider(name=row.label, percent=100 * row.requests / total_requests) for row in providers
             ),
             top_agents=_top_entries(rows, "agent"),
             top_clients=_top_entries(rows, "client"),
-            peak_day=max(days, key=lambda day: day.requests),
+            peak_day=peak,
             busiest_weekday=_WEEKDAYS[max(range(7), key=weekdays.__getitem__)],
-            monthly_requests=tuple(
-                sum(day.requests for day in days if day.date.month == month) for month in range(1, 13)
-            ),
+            monthly_requests=monthly_requests,
             daily_requests=days,
             gateway_level=(
                 "multi_provider"
@@ -212,6 +291,15 @@ class WrappedSummary(LiteLLMBaseModel):
                 else "single_model"
                 if model_count
                 else "active"
+            ),
+            insights=None
+            if partial
+            else _insights(
+                days,
+                peak,
+                monthly_requests,
+                model.requests / total_requests if model else None,
+                _top_ai_tool(rows),
             ),
         )
 
@@ -402,7 +490,7 @@ class _WrappedRefresh:
     cache_failures = 0
 
     async def get_summary(self, database: PrismaClient, year: int, redis: RedisCache | None) -> str:
-        scope: Final = f"litellm:wrapped:v2:{_cache_scope()}"
+        scope: Final = f"litellm:wrapped:v4:{_cache_scope()}"
         key: Final = f"{scope}:{year}"
         try:
             cached: Final = await _cached_summary(database, key, redis)
