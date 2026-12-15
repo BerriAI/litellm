@@ -46,7 +46,6 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
     subscript,
 )
-from litellm.litellm_core_utils.hidden_params import get_or_create_hidden_params
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     defs_unpacked,
     invalid_type_message,
@@ -3624,7 +3623,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         tool_name_reverse_map: dict[str, str] | None = None,
         response_format_schema: ResponseFormatSchema | None = None,
     ):
-        _hidden_params: Final[dict[str, object]] = dict(get_or_create_hidden_params(model_response))
+        _hidden_params: Final[dict[str, object]] = {}
         _hidden_params["additional_headers"] = process_anthropic_headers(dict(raw_response.headers))
         if "error" in completion_response:
             response_headers: Final = getattr(raw_response, "headers", None)
