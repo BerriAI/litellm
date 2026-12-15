@@ -36,7 +36,6 @@ IMAGE_EDIT_HEALTH_CHECK_PROMPT: Final = (
 ANTHROPIC_MESSAGES_HEALTH_CHECK_MAX_TOKENS: Final = 16
 RESPONSES_HEALTH_CHECK_MIN_OUTPUT_TOKENS: Final = 16
 INTERACTIONS_ENDPOINT: Final = "/v1beta/interactions"
-CHAT_COMPLETIONS_ENDPOINT: Final = "/v1/chat/completions"
 INTERACTIONS_VIDEO_HEALTH_CHECK_RESPONSE_FORMAT: Final[Mapping[str, str]] = MappingProxyType(
     {"type": "video", "duration": "3s", "resolution": "360p"}
 )
@@ -81,7 +80,7 @@ def interactions_health_check_mode(model: str, custom_llm_provider: str) -> Lite
     if get_provider_interactions_api_config(provider=custom_llm_provider) is None:
         return None
     endpoints: Final = _cost_map_list(model, custom_llm_provider, "supported_endpoints")
-    if INTERACTIONS_ENDPOINT in endpoints and CHAT_COMPLETIONS_ENDPOINT not in endpoints:
+    if tuple(endpoints) == (INTERACTIONS_ENDPOINT,):
         return "interactions"
     return None
 

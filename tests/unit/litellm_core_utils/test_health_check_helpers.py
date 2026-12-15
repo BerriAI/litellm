@@ -1000,6 +1000,15 @@ _OMNI_COST_MAP_ROW: Final = MappingProxyType(
             "chat",
         ),
         (
+            "vertex_ai/lyria-3-clip-preview",
+            {
+                "litellm_provider": "vertex_ai",
+                "mode": "audio_speech",
+                "supported_endpoints": ["/v1beta/interactions", "/v1/audio/speech"],
+            },
+            "audio_speech",
+        ),
+        (
             "openai/omni-lookalike",
             {**_OMNI_COST_MAP_ROW, "litellm_provider": "openai"},
             "chat",
@@ -1074,6 +1083,29 @@ async def test_ahealth_check_sends_interactions_only_models_a_cheap_interaction(
     assert sent["store"] is False
     assert sent.get("response_format") == expected_response_format
     assert "generation_config" not in sent
+
+
+@pytest.mark.asyncio
+async def test_ahealth_check_interactions_mode_works_for_a_model_the_cost_map_does_not_list(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", {})
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://generativelanguage.googleapis.com/v1beta/interactions").respond(
+        json=_interactions_reply("gemini-omni-next")
+    )
+
+    result: Final = await ahealth_check(
+        {"model": "gemini/gemini-omni-next", "api_key": "test-key"}, mode="interactions", prompt="ping"
+    )
+
+    assert "error" not in result, result
+    assert upstream.call_count == 1
+    sent: Final = json.loads(upstream.calls[0].request.content)
+    assert sent["input"] == "ping"
+    assert sent["store"] is False
+    assert "response_format" not in sent
 
 
 _MANTLE_CLAUDE_REPLY: Final = MappingProxyType(
