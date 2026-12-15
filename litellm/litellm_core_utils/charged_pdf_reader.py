@@ -2,10 +2,10 @@ import inspect
 import logging
 import pkgutil
 import sys
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sized
 from io import BytesIO
 from types import MappingProxyType
-from typing import IO, Final, Protocol
+from typing import IO, Final, Protocol, runtime_checkable
 
 import pypdf
 from pypdf import (
@@ -23,6 +23,7 @@ _PDF_WHITESPACE: Final = b"\x00\t\n\x0c\r "
 _PDF_SPACES: Final = bytes.maketrans(_PDF_WHITESPACE, b" " * len(_PDF_WHITESPACE))
 _NO_ENTRIES: Final[Mapping[str, object]] = MappingProxyType({})
 _XREF_STREAM_BYTES_PER_WORK: Final = 64
+_PAGE_TREE_KID_WORK: Final = 2
 _XREF_LIMITS: Final = ("xref_stream_maximum_entries", "xref_rebuild_maximum_entries")
 _CAPS_XREF_ENTRIES: Final = all(map(inspect.signature(PdfReader.__init__).parameters.__contains__, _XREF_LIMITS))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # pypdf is an optional extra the type-check env lacks
 _PYPDF_LOGGERS: Final = (
@@ -37,6 +38,7 @@ def filter_pypdf_logs(log_filter: logging.Filter) -> None:
         logging.getLogger(name).addFilter(log_filter)
 
 
+@runtime_checkable
 class _Reference(Protocol):
     @property
     def idnum(self) -> int: ...
@@ -105,7 +107,8 @@ class ChargedPdfReader(PdfReader):  # pyright: ignore[reportUntypedBaseClass]  #
     decodes it, a rebuild past the cap charges past any work limit, as does one still going once the work is spent,
     and each object stream a rebuild finds is decoded and charged first, as is the copy pypdf decodes. A pypdf too old
     to take the cap charges past any work limit. Each page the page tree reaches charges a unit per entry pypdf copies
-    into it, before the copy, since a page the tree reaches many times is copied each time."""
+    into it, before the copy, since a page the tree reaches many times is copied each time, and each node of pages
+    the tree reaches charges two units per kid it lists, before pypdf walks them."""
 
     xref: Mapping[int, Mapping[int, int]]
     xref_objStm: Mapping[int, tuple[int, int]]
@@ -155,6 +158,12 @@ class ChargedPdfReader(PdfReader):  # pyright: ignore[reportUntypedBaseClass]  #
             self._charge((sys.maxsize,))
             raise PdfReadError(f"An object in object stream {number} runs past the start of the next one")
         self._sound_streams = self._sound_streams | {number}
+
+    def _enter_page_tree_node(self, item: _PageTreeItem) -> object:
+        kids: Final = _dictionary(item.node).get("/Kids")
+        entries: Final = self.get_object(kids) if isinstance(kids, _Reference) else kids
+        self._charge((_PAGE_TREE_KID_WORK * len(entries) if isinstance(entries, Sized) else 0,))
+        return super()._enter_page_tree_node(item)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # pypdf is an optional extra the type-check env lacks
 
     def _flatten_leaf_page(self, *, item: _PageTreeItem, list_only: bool, remaining_page_entries: object) -> object:
         self._charge((len(_dictionary(item.node)) + len(item.inherit),))

@@ -3890,7 +3890,9 @@ def test_pypdf_warnings_while_counting_with_no_pdf_work_limit_are_still_logged(c
 
 def _pdf_reaching_a_page(times: int, entries: int) -> str:
     page_entries: Final = "".join(f" /E{entry} 0" for entry in range(entries))
-    return _pdf_base64((_REVENUE_LINE,), page_resources=f"<< /Font << /F1 3 0 R >> >>{page_entries}", kids=(0,) * times)
+    return _pdf_base64(
+        (_REVENUE_LINE,), page_resources=f"<< /Font << /F1 3 0 R >> >>{page_entries}", kids=("5 0 R",) * times
+    )
 
 
 def test_each_entry_of_a_page_adds_to_the_pdf_work_each_time_the_page_tree_reaches_it():
@@ -3901,6 +3903,26 @@ def test_each_entry_of_a_page_adds_to_the_pdf_work_each_time_the_page_tree_reach
 
     assert work_of_20_more_reaches(500) >= work_of_20_more_reaches(0) + 20 * 500
     assert _pdf_cost("", _pdf_reaching_a_page(20, 500)) == _pdf_cost("", _pdf_reaching_a_page(20, 0))
+
+
+def _pdf_reaching_a_node_of_pages(times: int, kids: int) -> str:
+    node: Final = f"<< /Type /Pages /Count 0 /Kids [{' null' * kids} ] >>".encode()
+    return _pdf_base64(
+        (_REVENUE_LINE,),
+        page_resources="<< /Font << /F1 3 0 R >> >>",
+        xobjects=(node,),
+        kids=("5 0 R", *("6 0 R",) * times),
+    )
+
+
+def test_each_kid_of_a_node_of_pages_adds_to_the_pdf_work_each_time_the_page_tree_reaches_it():
+    def work_of_20_more_reaches(kids: int) -> int:
+        return _least_pdf_work_that_counts(_pdf_reaching_a_node_of_pages(40, kids)) - _least_pdf_work_that_counts(
+            _pdf_reaching_a_node_of_pages(20, kids)
+        )
+
+    assert work_of_20_more_reaches(500) >= work_of_20_more_reaches(0) + 20 * 500
+    assert _pdf_cost("", _pdf_reaching_a_node_of_pages(20, 500)) == _pdf_cost("", _pdf_reaching_a_node_of_pages(20, 0))
 
 
 def _pdf_with_object_stream(

@@ -11,12 +11,12 @@ def pdf_base64(
     drawing: bytes = b"",
     page_resources: str | None = None,
     contents: str | None = None,
-    kids: tuple[int, ...] | None = None,
+    kids: tuple[str, ...] | None = None,
 ) -> str:
     """`xobjects` are numbered from 4 + 2 * len(pages), every page lists the first one as its /X0 XObject, and every
     page's content stream ends with `drawing`. `page_resources` replaces every page's /Resources dictionary and
-    `contents` every page's /Contents. `kids` lists the index of each page the page tree reaches, in order, where
-    every page is reached once by default."""
+    `contents` every page's /Contents. `kids` replaces the entries of the page tree's /Kids, which list page `i`,
+    object 5 + 2 * i, once each by default."""
     first_xobject: Final = 4 + 2 * len(pages)
     page_xobjects: Final = f" /XObject << /X0 {first_xobject} 0 R >>" if xobjects else ""
     resources: Final = page_resources if page_resources is not None else f"<< /Font << /F1 3 0 R >>{page_xobjects} >>"
@@ -31,8 +31,8 @@ def pdf_base64(
         ).encode()
         return content, page
 
-    reached: Final = kids if kids is not None else tuple(range(len(pages)))
-    kid_refs: Final = " ".join(f"{5 + 2 * index} 0 R" for index in reached)
+    reached: Final = kids if kids is not None else tuple(f"{5 + 2 * index} 0 R" for index in range(len(pages)))
+    kid_refs: Final = " ".join(reached)
     bodies: Final = (
         b"<< /Type /Catalog /Pages 2 0 R >>",
         f"<< /Type /Pages /Count {len(reached)} /Kids [ {kid_refs} ] >>".encode(),
