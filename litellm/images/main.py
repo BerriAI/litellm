@@ -129,11 +129,19 @@ def _get_ImageEditRequestUtils() -> type["ImageEditRequestUtils"]:
     return _ImageEditRequestUtils_cache
 
 
-def _without_extra_headers_in_extra_body(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+def _with_only_caller_extra_headers_in_extra_body(
+    optional_params: Mapping[str, object], caller_extra_body: object
+) -> Mapping[str, object]:
     extra_body: Final = _OPTIONAL_OBJECT_DICT_ADAPTER.validate_python(optional_params.get("extra_body"))
     if extra_body is None or "extra_headers" not in extra_body:
         return optional_params
-    body_fields: Final = {key: value for key, value in extra_body.items() if key != "extra_headers"}
+    caller_fields: Final = (
+        _OBJECT_DICT_ADAPTER.validate_python(caller_extra_body) if isinstance(caller_extra_body, dict) else {}
+    )
+    body_fields: Final = {
+        **{key: value for key, value in extra_body.items() if key != "extra_headers"},
+        **({"extra_headers": caller_fields["extra_headers"]} if "extra_headers" in caller_fields else {}),
+    }
     return {
         **{key: value for key, value in optional_params.items() if key != "extra_body"},
         **({"extra_body": body_fields} if body_fields else {}),
@@ -527,7 +535,9 @@ def image_generation(
                 azure_ad_token=azure_ad_token,
                 azure_ad_token_provider=_token_provider_of(azure_ad_token_provider),
                 logging_obj=litellm_logging_obj,
-                optional_params=dict(_without_extra_headers_in_extra_body(optional_params)),
+                optional_params=dict(
+                    _with_only_caller_extra_headers_in_extra_body(optional_params, kwargs.get("extra_body"))
+                ),
                 model_response=model_response,
                 api_version=api_version,
                 aimg_generation=aimg_generation,
@@ -646,7 +656,9 @@ def image_generation(
                 azure_ad_token=None,
                 azure_ad_token_provider=_token_provider_of(azure_ad_token_provider),
                 logging_obj=litellm_logging_obj,
-                optional_params=dict(_without_extra_headers_in_extra_body(optional_params)),
+                optional_params=dict(
+                    _with_only_caller_extra_headers_in_extra_body(optional_params, kwargs.get("extra_body"))
+                ),
                 model_response=model_response,
                 api_version=api_version,
                 aimg_generation=aimg_generation,
@@ -676,7 +688,9 @@ def image_generation(
             # Forward OpenAI organization if present (set by proxy pre-call utils)
             organization: Final = str_param(kwargs, "organization")
             sdk_max_retries: Final = 0 if is_router_call else max_retries
-            sdk_optional_params: Final = _without_extra_headers_in_extra_body(optional_params)
+            sdk_optional_params: Final = _with_only_caller_extra_headers_in_extra_body(
+                optional_params, kwargs.get("extra_body")
+            )
             return openai_chat_completions.image_generation(
                 model=model,
                 prompt=prompt,

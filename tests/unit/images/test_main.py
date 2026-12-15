@@ -334,6 +334,30 @@ async def test_image_generation_sends_extra_headers_as_headers_and_never_in_the_
     assert sent.headers["x-gateway-marker"] == "from-extra-headers"
 
 
+@pytest.mark.parametrize("model", ["openai/gpt-image-1", "azure/my-dalle", "azure_ai/flux"])
+def test_image_generation_keeps_an_extra_headers_field_the_caller_put_in_extra_body(
+    respx_mock: respx.MockRouter, model: str
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"http://localhost:12347/.*images/generations.*").mock(
+        return_value=httpx.Response(status_code=200, json={"created": 1712697600, "data": [{"b64_json": "aW1n"}]})
+    )
+
+    litellm.image_generation(
+        model=model,
+        prompt="a red circle",
+        api_base="http://localhost:12347/v1",
+        api_key="fake_api_key",
+        api_version="2024-02-01",
+        extra_headers={"x-gateway-marker": "from-extra-headers"},
+        extra_body={"extra_headers": {"x-upstream-marker": "from-extra-body"}},
+    )
+
+    sent: Final = route.calls[0].request
+    assert json.loads(sent.content)["extra_headers"] == {"x-upstream-marker": "from-extra-body"}
+    assert sent.headers["x-gateway-marker"] == "from-extra-headers"
+    assert "x-upstream-marker" not in sent.headers
+
+
 @pytest.mark.parametrize(
     ("model", "answer"),
     [
@@ -554,9 +578,7 @@ class TestAimlImageGeneration:
                 custom_logger = TestCustomLogger()
                 litellm.logging_callback_manager._reset_all_callbacks()
                 litellm.callbacks = [custom_logger]
-                base_image_generation_call_args = (
-                    self.get_base_image_generation_call_args()
-                )
+                base_image_generation_call_args = self.get_base_image_generation_call_args()
                 litellm.set_verbose = True
                 # Pass dummy api_key so validate_environment passes; HTTP is mocked
                 response = await litellm.aimage_generation(
@@ -573,9 +595,7 @@ class TestAimlImageGeneration:
                 # print("response_cost", response._hidden_params["response_cost"])
 
                 logged_standard_logging_payload = custom_logger.standard_logging_payload
-                print(
-                    "logged_standard_logging_payload", logged_standard_logging_payload
-                )
+                print("logged_standard_logging_payload", logged_standard_logging_payload)
                 assert logged_standard_logging_payload is not None
                 assert logged_standard_logging_payload["response_cost"] is not None
                 assert logged_standard_logging_payload["response_cost"] > 0
@@ -590,9 +610,7 @@ class TestAimlImageGeneration:
                     response_dict["usage"] = dict(response_dict["usage"])
                 print("response usage=", response_dict.get("usage"))
 
-                assert (
-                    response.data is not None
-                )  # type guard for iteration (base fails here if None)
+                assert response.data is not None  # type guard for iteration (base fails here if None)
                 for d in response.data:
                     assert isinstance(d, Image)
                     print("data in response.data", d)
