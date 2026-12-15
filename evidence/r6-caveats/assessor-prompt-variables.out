@@ -1,0 +1,39 @@
+tree /home/yucheng_berri_ai/w/lit11195-cav-6ab859e8/litellm/__init__.py skip
+model_list:
+  - model_name: gpt-mini
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY}
+  - model_name: gpt-bad
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY, temperature: 99}
+prompts:
+  - prompt_id: probe
+    litellm_params:
+      prompt_id: probe
+      prompt_integration: dotprompt
+      dotprompt_content: |
+        ---
+        model: gpt-mini
+        ---
+        User: Reply with only the word ok. Note {{name}}
+litellm_settings:
+  callbacks: capture.handler
+  no_log_mode: redact
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+proxy pid 1387677
+readiness 200
+prompt-vars plain -> tail=e_tier":"default","system_fingerprint":null} 200 68.929817s  code=HTTP/1.1 200 OK answer_marker_in_client_reply=0 call_id=8880e38f-c03d-40f0-93dc-709181414b39
+  took 69s
+prompt-vars nolog -> tail=ce_tier":"default","system_fingerprint":null} 200 0.701267s  code=HTTP/1.1 200 OK answer_marker_in_client_reply=0 call_id=a92eddef-6441-45eb-bf8d-a982025eeabc
+  took 1s
+prompt-vars nolog2 -> tail=ce_tier":"default","system_fingerprint":null} 200 0.523793s  code=HTTP/1.1 200 OK answer_marker_in_client_reply=0 call_id=b797eb44-29c7-4de6-8479-acfddb8c84e2
+  took 0s
+chat nolog -> tail=ce_tier":"default","system_fingerprint":null} 200 0.691280s  code=HTTP/1.1 200 OK answer_marker_in_client_reply=1 call_id=7a05be01-230c-44a3-9ae7-a6667879738a
+  took 1s
+--- fields of the callback kwargs holding the prompt marker (P) or the answer marker (A)
+prompt-vars plain      success hits=['input[P]', 'litellm_params.proxy_server_request.body.messages[P]', 'messages[P]', 'additional_args.complete_input_dict.messages[P]', 'standard_logging_object.messages[P]']
+prompt-vars nolog      success hits=[]
+prompt-vars nolog2     success hits=[]
+chat nolog             success hits=[]
+leftover: 0
+cvm exit=0
