@@ -308,7 +308,10 @@ impl ModelCostMap {
     }
 
     /// Writes each entry into `rows`, or into the published table when `rows` is `None`
-    #[pyo3(signature = (rows, entries, persist, custom_llm_provider = None))]
+    ///
+    /// The pass drops the name index first, which heals what the dict's stamp missed, unless `trust_index` says
+    /// nothing but registrations wrote `rows` since they were published, as when a reload replays them
+    #[pyo3(signature = (rows, entries, persist, custom_llm_provider = None, trust_index = false))]
     fn register(
         &self,
         py: Python<'_>,
@@ -316,6 +319,7 @@ impl ModelCostMap {
         entries: &Bound<'_, PyDict>,
         persist: bool,
         custom_llm_provider: Option<&str>,
+        trust_index: bool,
     ) -> PyResult<Py<PyAny>> {
         let entries: Vec<(String, Bound<'_, PyAny>)> = entries
             .iter()
@@ -325,7 +329,7 @@ impl ModelCostMap {
             true => self.merged_with_kept(&entries)?,
             false => Vec::new(),
         };
-        let pass = self.write_pass(rows, &entries, custom_llm_provider)?;
+        let pass = self.write_pass(rows, &entries, custom_llm_provider, trust_index)?;
         if persist {
             self.keep(kept, pass.landed_registrations());
         }
@@ -341,7 +345,7 @@ impl ModelCostMap {
             .entries()
             .map(|(key, kept)| (key.to_owned(), kept.bind(py).clone().into_any()))
             .collect();
-        let pass = self.write_pass(Some(rows), &entries, None)?;
+        let pass = self.write_pass(Some(rows), &entries, None, true)?;
         self.write_inputs()
             .registrations
             .record(pass.landed_registrations());
@@ -541,11 +545,13 @@ impl ModelCostMap {
         rows: Option<&Bound<'py, PyDict>>,
         entries: &'a [(String, Bound<'py, PyAny>)],
         custom_llm_provider: Option<&str>,
+        trust_index: bool,
     ) -> PyResult<Pass<'a, Bound<'py, PyAny>>> {
         let mut table = PublishedTable {
             map: self,
             rows,
             custom_llm_provider,
+            trust_index,
         };
         write_pass(&mut table, entries)
     }
@@ -571,6 +577,7 @@ struct PublishedTable<'a, 'py> {
     map: &'a ModelCostMap,
     rows: Option<&'a Bound<'py, PyDict>>,
     custom_llm_provider: Option<&'a str>,
+    trust_index: bool,
 }
 
 impl<'py> RegistrationTable for PublishedTable<'_, 'py> {
@@ -586,8 +593,12 @@ impl<'py> RegistrationTable for PublishedTable<'_, 'py> {
             Some(rows) => rows.clone(),
             None => host::find_published_table(registration.py())?,
         };
-        table::write(&rows, &landing, registration)?;
-        self.map.invalidate();
+        let index = self.map.index_over(&rows);
+        if !std::mem::replace(&mut self.trust_index, true) {
+            index.invalidate();
+        }
+        index.write(|| table::write(&rows, &landing, registration))?;
+        self.map.snapshots.forget();
         Ok(Some(Placed {
             key: landing.key,
             matched_builtin: landing.matched_builtin,
@@ -742,6 +753,62 @@ def write(rows, written):
             .unwrap();
         assert_eq!(found, [Some("Lit-Reentry".to_owned())]);
         assert!((price - 1.5).abs() < f64::EPSILON);
+    }
+
+    fn names_after_registrations(
+        py: Python<'_>,
+    ) -> PyResult<(Vec<String>, Vec<String>, Option<String>)> {
+        let cost_map = Py::new(py, ModelCostMap::from_bundled(Some(0), Some(0.0))?)?;
+        let module_name = std::ffi::CString::new(host::MODULE).unwrap();
+        let host = PyModule::from_code(py, HOST, c_str!("host_model_cost.py"), &module_name)?;
+        host.setattr("cost_map", &cost_map)?;
+        let modules = py.import("sys")?.getattr("modules")?;
+        let packages = ["litellm", "litellm.rust_bridge", "litellm.rust_bridge.host"];
+        for package in packages {
+            modules.set_item(package, PyModule::new(py, package)?)?;
+        }
+        modules.set_item(host::MODULE, &host)?;
+        let row = |provider: &str| -> PyResult<Bound<'_, PyDict>> {
+            let row = PyDict::new(py);
+            row.set_item("litellm_provider", provider)?;
+            Ok(row)
+        };
+        let rows = PyDict::new(py);
+        rows.set_item("Lit-Listed", row("openai")?)?;
+        let map = cost_map.borrow(py);
+        let indexed = map.keys_in(&rows, "openai");
+        let registered = [("Lit-New", "openai"), ("Lit-Listed", "azure")]
+            .into_iter()
+            .try_for_each(|(key, provider)| {
+                let entries = PyDict::new(py);
+                entries.set_item(key, row(provider)?)?;
+                cost_map
+                    .bind(py)
+                    .call_method1("register", (&rows, &entries, false))
+                    .map(drop)
+            });
+        for name in [host::MODULE].into_iter().chain(packages) {
+            modules.del_item(name)?;
+        }
+        registered?;
+        assert_eq!(indexed, ["Lit-Listed"]);
+        Ok((
+            map.keys_in(&rows, "openai"),
+            map.keys_in(&rows, "azure"),
+            map.find_key(&rows, "lit-new"),
+        ))
+    }
+
+    #[rstest]
+    fn a_registration_that_adds_a_row_or_moves_one_to_another_provider_reaches_the_built_index() {
+        let _host = HOST_MODULE.lock().unwrap_or_else(PoisonError::into_inner);
+        Python::initialize();
+
+        let (openai, azure, found) = Python::attach(names_after_registrations).unwrap();
+
+        assert_eq!(openai, ["Lit-New"]);
+        assert_eq!(azure, ["Lit-Listed"]);
+        assert_eq!(found.as_deref(), Some("Lit-New"));
     }
 
     const PRICING_HOST: &std::ffi::CStr = c_str!(

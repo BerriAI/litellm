@@ -689,6 +689,67 @@ async def test_merged_reasoning_stream_cut_mid_reasoning_fails_instead_of_closin
     assert excinfo.value.generated_content == "<think>Still thinking"
 
 
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        (_stream_chunk({"content": ""}, "stop"),),
+        (_stream_chunk({"content": "Hi"}), _stream_chunk({"content": ""}, "stop")),
+    ],
+    ids=["no_content_before_finish", "content_before_finish"],
+)
+def test_stream_sends_the_assistant_role_exactly_once(
+    logging_obj: Logging, chunks: tuple[ModelResponseStream, ...]
+) -> None:
+    response: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(model_responses=[chunk.model_copy(deep=True) for chunk in chunks]),
+        model="grok-4.20-non-reasoning",
+        logging_obj=logging_obj,
+    )
+
+    emitted: Final = tuple(response)
+
+    assert [chunk.choices[0].delta.role for chunk in emitted if chunk.choices] == ["assistant"] + [None] * (
+        len(chunks) - 1
+    ), emitted
+    assert emitted[-1].choices[0].finish_reason == "stop", emitted
+
+
+def test_finish_chunk_of_another_choice_leaves_the_role_for_the_first_content_chunk(logging_obj: Logging) -> None:
+    response: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(
+            model_responses=[
+                ModelResponseStream(choices=[{"index": 1, "delta": {"content": "A"}, "finish_reason": None}]),
+                ModelResponseStream(choices=[{"index": 1, "delta": {"content": ""}, "finish_reason": "stop"}]),
+                ModelResponseStream(choices=[{"index": 0, "delta": {"content": "B"}, "finish_reason": None}]),
+            ]
+        ),
+        model="gpt-4.1-mini",
+        logging_obj=logging_obj,
+    )
+
+    emitted: Final = tuple(response)
+
+    assert [
+        (chunk.choices[0].delta.content, chunk.choices[0].delta.role) for chunk in emitted if chunk.choices
+    ] == [("A", "assistant"), (None, None), ("B", "assistant")], emitted
+
+
+def test_finish_only_stream_keeps_mcp_list_tools_next_to_the_assistant_role(logging_obj: Logging) -> None:
+    mcp_list_tools: Final = [{"name": "get_weather"}]
+    response: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(model_responses=[_stream_chunk({"content": ""}, "stop")]),
+        model="grok-4.20-non-reasoning",
+        logging_obj=logging_obj,
+    )
+    response._hidden_params = {"mcp_metadata": {"mcp_list_tools": mcp_list_tools}}
+
+    emitted: Final = tuple(response)
+
+    assert [chunk.choices[0].delta.model_dump(exclude_none=True) for chunk in emitted if chunk.choices] == [
+        {"role": "assistant", "provider_specific_fields": {"mcp_list_tools": mcp_list_tools}}
+    ], emitted
+
+
 def test_strip_sse_data_from_chunk():
     """Test the static method that strips 'data: ' prefix from SSE chunks"""
     # Test with string inputs
@@ -1308,7 +1369,12 @@ async def test_bridged_stream_mid_stream_fallback_error_is_rebuilt_around_the_pr
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("merge_reasoning", [True, False], ids=["merged_into_content", "kept_as_reasoning"])
-async def test_mid_stream_break_after_reasoning_disqualifies_continuation(logging_obj: Logging, merge_reasoning: bool):
+@pytest.mark.parametrize(
+    "leading_delta", [{"reasoning_content": "Let me think"}, {"refusal": "I can't"}], ids=["reasoning", "refusal"]
+)
+async def test_mid_stream_break_after_reasoning_or_refusal_disqualifies_continuation(
+    logging_obj: Logging, merge_reasoning: bool, leading_delta: dict[str, str]
+):
     import httpx
 
     from litellm.exceptions import MidStreamFallbackError
@@ -1317,7 +1383,7 @@ async def test_mid_stream_break_after_reasoning_disqualifies_continuation(loggin
         def __init__(self) -> None:
             self.chunks = iter(
                 (
-                    ModelResponseStream(choices=[{"index": 0, "delta": {"reasoning_content": "Let me think"}}]),
+                    ModelResponseStream(choices=[{"index": 0, "delta": leading_delta}]),
                     ModelResponseStream(choices=[{"index": 0, "delta": {"content": "The answer"}}]),
                 )
             )
@@ -2128,6 +2194,101 @@ async def test_stopped_text_completion_stream_finishes_normally(async_stream: bo
     streamed_choices: Final = tuple(itertools.chain.from_iterable(chunk.choices for chunk in chunks))
     assert "".join(choice.delta.content or "" for choice in streamed_choices) == "Partial answer"
     assert [choice.finish_reason for choice in streamed_choices if choice.finish_reason] == ["stop"]
+
+
+_REFUSAL_PIECES: Final = ("I'm", " sorry", ", but", " I can't", " help", " with", " that", ".")
+_REFUSAL_STREAMS: Final = MappingProxyType(
+    {
+        "refusal_only": (
+            ({"role": "assistant", "content": None, "refusal": ""}, None),
+            *(({"refusal": piece}, None) for piece in _REFUSAL_PIECES),
+            ({}, "stop"),
+        ),
+        "empty_refusal_beside_text": (
+            ({"role": "assistant", "content": "", "refusal": ""}, None),
+            ({"content": "", "refusal": ""}, None),
+            ({"content": "Hi", "refusal": ""}, None),
+            ({"content": "", "refusal": ""}, None),
+            ({}, "stop"),
+        ),
+    }
+)
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+@pytest.mark.parametrize("transport", ["sdk", "http_handler"])
+@pytest.mark.parametrize(
+    "stream_name,expected_refusal,expected_content",
+    [("refusal_only", "".join(_REFUSAL_PIECES), ""), ("empty_refusal_beside_text", "", "Hi")],
+)
+async def test_stream_forwards_refusal_text_without_empty_chunks(
+    async_stream: bool,
+    transport: str,
+    stream_name: str,
+    expected_refusal: str,
+    expected_content: str,
+    logging_obj: Logging,
+) -> None:
+    deltas: Final = _REFUSAL_STREAMS[stream_name]
+    body: Final = (
+        "".join(
+            "data: "
+            + json.dumps(
+                {
+                    "id": "chatcmpl-refusal",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "test-model",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+                }
+            )
+            + "\n\n"
+            for delta, finish_reason in deltas
+        )
+        + "data: [DONE]\n\n"
+    )
+    raw_response: Final = httpx.Response(
+        200,
+        content=body,
+        headers={"content-type": "text/event-stream"},
+        request=httpx.Request("POST", "https://provider.example/v1/chat/completions"),
+    )
+    client: Final = AsyncOpenAI(api_key="unused") if async_stream else OpenAI(api_key="unused")
+    stream: Final = (
+        (
+            AsyncStream(cast_to=ChatCompletionChunk, response=raw_response, client=client)
+            if isinstance(client, AsyncOpenAI)
+            else Stream(cast_to=ChatCompletionChunk, response=raw_response, client=client)
+        )
+        if transport == "sdk"
+        else OpenAIChatCompletionStreamingHandler(
+            streaming_response=raw_response.aiter_lines() if async_stream else raw_response.iter_lines(),
+            sync_stream=not async_stream,
+        )
+    )
+    response: Final = CustomStreamWrapper(
+        completion_stream=stream,
+        model="test-model",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai" if transport == "sdk" else "hosted_vllm",
+    )
+
+    try:
+        chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+    finally:
+        if isinstance(client, AsyncOpenAI):
+            await client.close()
+        else:
+            client.close()
+
+    streamed_choices: Final = tuple(itertools.chain.from_iterable(chunk.choices for chunk in chunks))
+    assert "".join(getattr(choice.delta, "refusal", None) or "" for choice in streamed_choices) == expected_refusal
+    assert "".join(choice.delta.content or "" for choice in streamed_choices) == expected_content
+    assert [choice.finish_reason for choice in streamed_choices if choice.finish_reason] == ["stop"]
+    assert all(
+        choice.delta.role or choice.delta.content or getattr(choice.delta, "refusal", None) or choice.finish_reason
+        for choice in streamed_choices
+    )
 
 
 def _token_logprobs(token: str) -> dict[str, object]:

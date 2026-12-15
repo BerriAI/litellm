@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import partial
 from typing import Final
 
+from litellm.cost.chat.providers.anthropic import advisor_cost as anthropic_advisor_cost
 from litellm.cost.chat.providers.azure import azure_routing_fees
 from litellm.cost.chat.providers.replicate import get_replicate_completion_pricing, is_unmapped_replicate_model
 from litellm.cost.chat.providers.together_ai import (
@@ -89,10 +91,9 @@ def token_cost(
     is_vertex: Final = custom_llm_provider == "vertex_ai"
     api_base: Final = request_api_base(request.litellm_logging_obj, request.response_api_base)
     api_key: Final = request_api_key(request.litellm_logging_obj)
-    prompt_cost, completion_cost = cost_per_token(
+    request_rates: Final = partial(
+        cost_per_token,
         model=pricing_model,
-        prompt_tokens=prompt_tokens,
-        completion_tokens=billed_completion_tokens,
         custom_llm_provider=candidate_provider,
         response_time_ms=response_time_ms,
         region_name=None if request.explicit_pricing else region_name,
@@ -103,15 +104,6 @@ def token_cost(
             vertex_prompt_characters(request.messages, prompt_characters) if is_vertex else prompt_characters
         ),
         completion_characters=vertex_completion_characters(request.completion_response) if is_vertex else None,
-        cache_creation_input_tokens=resolved.token_counts.cache_creation_input_tokens,
-        cache_read_input_tokens=resolved.token_counts.cache_read_input_tokens,
-        usage_object=(
-            request.usage
-            if request.completion_response is not None
-            else _estimated_prompt_usage(
-                resolved.candidate.model, request.messages, prompt_tokens, billed_completion_tokens
-            )
-        ),
         call_type=request.call_type,
         audio_transcription_file_duration=audio_transcription_file_duration,
         rerank_billed_units=rerank_billed_units,
@@ -124,6 +116,35 @@ def token_cost(
         api_base=api_base,
         api_key=api_key,
     )
+    prompt_cost, completion_cost = request_rates(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=billed_completion_tokens,
+        cache_creation_input_tokens=resolved.token_counts.cache_creation_input_tokens,
+        cache_read_input_tokens=resolved.token_counts.cache_read_input_tokens,
+        usage_object=(
+            request.usage
+            if request.completion_response is not None
+            else _estimated_prompt_usage(
+                resolved.candidate.model, request.messages, prompt_tokens, billed_completion_tokens
+            )
+        ),
+    )
+
+    def advisor_tokens_cost(advisor_usage: Usage, advisor: str | None) -> float:
+        priced: Final = (
+            request_rates
+            if advisor is None
+            else partial(request_rates, model=advisor, requested_model_info_override=None, bedrock_model_info=None)
+        )
+        return sum(
+            priced(
+                prompt_tokens=advisor_usage.prompt_tokens,
+                completion_tokens=advisor_usage.completion_tokens,
+                usage_object=advisor_usage,
+                response_time_ms=0.0,
+            )
+        )
+
     additional_costs: Final = azure_routing_fees(
         model=pricing_model,
         custom_llm_provider=custom_llm_provider,
@@ -138,6 +159,15 @@ def token_cost(
         usage=request.usage,
         standard_built_in_tools_params=request.standard_built_in_tools_params,
         custom_llm_provider=custom_llm_provider,
+    ) + anthropic_advisor_cost(
+        request.usage,
+        candidate_provider,
+        advisor_tokens_cost,
+        custom_pricing=(
+            request.custom_pricing is True
+            or request.custom_cost_per_token is not None
+            or request.custom_cost_per_second is not None
+        ),
     )
     return adjusted_stored_cost(
         original_cost=prompt_cost
