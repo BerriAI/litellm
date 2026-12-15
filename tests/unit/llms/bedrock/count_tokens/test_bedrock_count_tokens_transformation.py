@@ -398,6 +398,33 @@ def test_count_tokens_counts_the_thinking_history_bedrock_invoke_sends():
     assert counted["messages"] != messages
 
 
+def test_count_tokens_counts_the_eager_streaming_tool_bedrock_invoke_sends():
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    messages: Final = [{"role": "user", "content": [{"type": "text", "text": "What is the weather in Paris?"}]}]
+    tools: Final = [
+        {
+            "name": "get_weather",
+            "description": "Get weather",
+            "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+            "eager_input_streaming": True,
+        }
+    ]
+    sent: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=messages,
+        anthropic_messages_optional_request_params={"max_tokens": 1024, "tools": tools},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    transformed: Final = BedrockCountTokensConfig().transform_anthropic_to_bedrock_count_tokens(
+        {"model": model, "messages": messages, "tools": tools}, model
+    )
+    counted: Final = json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
+
+    assert counted["tools"] == sent["tools"]
+
+
 def test_count_tokens_judges_the_deployment_model_and_not_the_alias_the_caller_named():
     counted: Final = _counted_invoke_body(
         "team-sonnet", _GEMINI_THOUGHT_HISTORY, "bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0"

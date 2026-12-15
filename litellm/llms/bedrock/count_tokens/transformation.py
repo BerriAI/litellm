@@ -24,6 +24,7 @@ from litellm.llms.bedrock.common_utils import (
     get_bedrock_base_model,
     get_bedrock_cross_region_inference_regions,
     strip_bedrock_routing_prefix,
+    tools_without_eager_input_streaming,
 )
 
 # Placeholder satisfying the Anthropic InvokeModel schema's required
@@ -77,6 +78,11 @@ def _sanitized_bedrock_tool_name(raw_name: JsonValue) -> str:
     name: Final = re.sub(r"[^a-zA-Z0-9_]", "_", raw_name if isinstance(raw_name, str) else "")
     prefixed: Final = name if not name or name[0].isalpha() else f"t_{name}"
     return prefixed[:64]
+
+
+def _invoke_model_tools(tools: Sequence[object]) -> Sequence[object]:
+    without_custom: Final = tools_without_custom_field(tools, hoist_defer_loading=True, drop_custom=True)
+    return tools_without_eager_input_streaming({"tools": without_custom}) or without_custom
 
 
 def _to_bedrock_tool_spec(tool: JsonValue) -> dict[str, JsonValue]:
@@ -234,11 +240,7 @@ class BedrockCountTokensConfig(BaseAWSLLM):
         )
         body_data: Final = {
             **{k: v for k, v in request_data.items() if k != "model"},
-            **(
-                {"tools": tools_without_custom_field(tools, hoist_defer_loading=True, drop_custom=True)}
-                if isinstance(tools, list)
-                else {}
-            ),
+            **({"tools": _invoke_model_tools(tools)} if isinstance(tools, list) else {}),
             **(
                 {}
                 if claude_messages is None
