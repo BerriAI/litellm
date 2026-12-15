@@ -3,6 +3,7 @@
 import asyncio
 import datetime
 import hashlib
+import html
 import json
 import os
 import random
@@ -1428,7 +1429,7 @@ Model Info:
                     email_logo_url=email_logo_url,
                     recipient_email=recipient_email,
                     key_budget=key_budget,
-                    key_token=virtual_key or key_token,
+                    key_token=html.escape(virtual_key or key_token or ""),
                     base_url=base_url,
                     email_support_contact=email_support_contact,
                 )
