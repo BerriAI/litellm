@@ -20,7 +20,17 @@ import random
 import sys
 import time
 import traceback
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Coroutine,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from concurrent import futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import suppress
@@ -222,6 +232,7 @@ from litellm.types.utils import (
     RawRequestTypedDict,
     StreamingChoices,
     is_decisions_model_mode,
+    provider_oauth_litellm_params,
 )
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
 from litellm.utils import (
@@ -6226,7 +6237,7 @@ def _routes_to_ovhcloud(model: str, custom_llm_provider: str | None, text_comple
 
 
 def _routes_to_custom_llm(model: str, custom_llm_provider: str | None, text_completion: bool) -> bool:
-    return custom_llm_provider in litellm._custom_providers
+    return custom_llm_provider in litellm._custom_providers  # pyright: ignore[reportPrivateUsage]  # litellm's own registry of custom handlers
 
 
 def _exact_routes(routes: Mapping[str, _CompletionRoute]) -> _CompletionRouteStage:
@@ -6478,26 +6489,32 @@ def completion(
         - If 'mock_response' is provided, a mock completion response is returned for testing or debugging.
     """
     ### VALIDATE Request ###
-    if model is None:
+    if model is None:  # pyright: ignore[reportUnnecessaryComparison]  # untyped callers can pass None
         raise ValueError("model param not passed in.")
     # validate messages
     messages = validate_and_fix_openai_messages(
-        messages=messages, model=model, request_kwargs=_REQUEST_KWARGS_ADAPTER.validate_python(kwargs)
+        messages=cast(list[object], messages),  # cast-ok: the validator rebuilds the caller's sequence as a list
+        model=model,
+        request_kwargs=_REQUEST_KWARGS_ADAPTER.validate_python(kwargs),
     )
-    tools = validate_and_fix_openai_tools(tools=tools)
+    tools = validate_and_fix_openai_tools(
+        tools=cast(list[object] | None, tools)  # cast-ok: the validator rebuilds the caller's sequence as a list
+    )
     # validate tool_choice
     requested_tool_choice: Final = cast(  # cast-ok: widening an untyped dict to object is always sound
         object, tool_choice
     )
     tool_choice = validate_chat_completion_tool_choice(
-        tool_choice=tool_choice,
+        tool_choice=cast(dict[str, object] | str | None, tool_choice),  # cast-ok: the validator only reads it
         model=model,
         drop_params=drops_unsupported_params(
             cast("Mapping[str, object]", kwargs).get("drop_params")  # cast-ok: kwargs is the untyped request dict
         ),
     )
     # validate optional params
-    stop = validate_openai_optional_params(stop=stop)
+    stop = validate_openai_optional_params(
+        stop=cast(str | list[str] | None, stop)  # cast-ok: the validator checks the caller's untyped stop
+    )
     thinking = validate_and_fix_thinking_param(thinking=thinking)
 
     ######### unpacking kwargs #####################
@@ -6521,7 +6538,9 @@ def completion(
     dispatch_stream: Final = False if replays_stream else stream
     skip_mcp_handler: Final = kwargs.pop("_skip_mcp_handler", False)
     if not skip_mcp_handler and tools and may_name_litellm_mcp_gateway(tools):  # pyright: ignore[reportUnknownArgumentType]  # untyped tools list
-        from litellm.responses.mcp.chat_completions_handler import acompletion_with_mcp
+        from litellm.responses.mcp.chat_completions_handler import (
+            acompletion_with_mcp,  # pyright: ignore[reportUnknownVariableType]  # the handler takes bare lists
+        )
 
         return acompletion_with_mcp(  # pyright: ignore[reportReturnType]  # MCP path returns a coroutine that acompletion() awaits; completion()'s sync return type omits it
             model=model,
@@ -6570,24 +6589,33 @@ def completion(
             enable_json_schema_validation=enable_json_schema_validation,
             **kwargs,
         )
-    api_base = kwargs.get("api_base", None)
-    mock_response: Final[MOCK_RESPONSE_TYPE | None] = kwargs.get("mock_response", None)
-    mock_tool_calls: Final = kwargs.get("mock_tool_calls", None)
+    api_base = cast(str | None, kwargs.get("api_base", None))  # cast-ok: read from untyped kwargs
+    mock_response: Final = cast(  # cast-ok: untyped kwargs  # pyright: ignore[reportUnknownVariableType]  # bare dict
+        "MOCK_RESPONSE_TYPE | None", kwargs.get("mock_response", None)
+    )
+    mock_tool_calls: Final = cast(  # cast-ok: read from untyped kwargs
+        list[object] | None, kwargs.get("mock_tool_calls", None)
+    )
     mock_timeout: Final = cast(bool | None, kwargs.get("mock_timeout", None))
     force_timeout: Final = kwargs.get("force_timeout", 600)  ## deprecated
-    logger_fn: Final = kwargs.get("logger_fn", None)
+    logger_fn: Final = cast(  # cast-ok: read from untyped kwargs
+        "Callable[..., object] | None", kwargs.get("logger_fn", None)
+    )
     verbose: Final = kwargs.get("verbose", False)
-    custom_llm_provider = kwargs.get("custom_llm_provider", None)
+    custom_llm_provider = cast(str | None, kwargs.get("custom_llm_provider", None))  # cast-ok: read from untyped kwargs
     litellm_logging_obj: Final = kwargs.get("litellm_logging_obj", None)
     id: Final = kwargs.get("id", None)
-    metadata: Final = kwargs.get("metadata", None)
+    metadata: Final = cast(dict[str, object] | None, kwargs.get("metadata", None))  # cast-ok: read from untyped kwargs
     model_info: Final = kwargs.get("model_info", None)
     proxy_server_request: Final = kwargs.get("proxy_server_request", None)
     provider_specific_header: Final = cast(
         ProviderSpecificHeader | Sequence[ProviderSpecificHeader] | None,
         kwargs.get("provider_specific_header", None),
     )
-    headers = kwargs.get("headers", None) or extra_headers
+    headers = (
+        cast(Mapping[str, object] | None, kwargs.get("headers", None))  # cast-ok: read from untyped kwargs
+        or extra_headers
+    )
 
     ensure_alternating_roles: Final = cast(  # cast-ok: read from untyped kwargs
         bool | None, kwargs.get("ensure_alternating_roles", None)
@@ -6608,13 +6636,13 @@ def completion(
             headers.update(proxy_headers)
         except Exception as e:
             verbose_logger.warning("Failed to get proxy auth headers: %s", e)
-    num_retries: Final = kwargs.get(
-        "num_retries", None
+    num_retries: Final = cast(  # cast-ok: read from untyped kwargs
+        int | None, kwargs.get("num_retries", None)
     )  ## alt. param for 'max_retries'. Use this to pass retries w/ instructor.
-    max_retries = kwargs.get("max_retries", None)
+    max_retries = cast(int | None, kwargs.get("max_retries", None))  # cast-ok: read from untyped kwargs
     cooldown_time: Final = kwargs.get("cooldown_time", None)
     context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict", None)
-    organization: Final = kwargs.get("organization", None)
+    organization: Final = cast(str | None, kwargs.get("organization", None))  # cast-ok: read from untyped kwargs
     ### VERIFY SSL ###
     ssl_verify: Final = kwargs.get("ssl_verify", None)
     ### CUSTOM MODEL COST ###
@@ -6630,25 +6658,35 @@ def completion(
     bos_token: Final = kwargs.get("bos_token", None)
     eos_token: Final = kwargs.get("eos_token", None)
     preset_cache_key: Final = kwargs.get("preset_cache_key", None)
-    hf_model_name: Final = kwargs.get("hf_model_name", None)
+    hf_model_name: Final = cast(str | None, kwargs.get("hf_model_name", None))  # cast-ok: read from untyped kwargs
     supports_system_message: Final = kwargs.get("supports_system_message", None)
-    base_model: Final = kwargs.get("base_model", None) or (
-        model_info.get("base_model") if isinstance(model_info, dict) else None
+    base_model: Final = cast(  # cast-ok: read from untyped kwargs
+        str | None,
+        kwargs.get("base_model", None)
+        or (
+            cast(dict[str, object], model_info).get("base_model")  # cast-ok: isinstance leaves the dict untyped
+            if isinstance(model_info, dict)
+            else None
+        ),
     )
     ### DISABLE FLAGS ###
     disable_add_transform_inline_image_block: Final = kwargs.get("disable_add_transform_inline_image_block", None)
     ### TEXT COMPLETION CALLS ###
-    text_completion: Final = kwargs.get("text_completion", False)
+    text_completion: Final = cast(bool, kwargs.get("text_completion", False))  # cast-ok: read from untyped kwargs
     atext_completion: Final = kwargs.get("atext_completion", False)
     ### ASYNC CALLS ###
-    acompletion: Final = kwargs.get("acompletion", False)
+    acompletion: Final = cast(bool, kwargs.get("acompletion", False))  # cast-ok: read from untyped kwargs
     client: Final = kwargs.get("client", None)
     ### Admin Controls ###
     no_log: Final = kwargs.get("no-log", False)
     ### PROMPT MANAGEMENT ###
     prompt_id: Final = cast(str | None, kwargs.get("prompt_id", None))
-    prompt_variables: Final = cast(dict | None, kwargs.get("prompt_variables", None))
-    litellm_system_prompt: Final = kwargs.get("litellm_system_prompt", None)
+    prompt_variables: Final = cast(  # cast-ok: read from untyped kwargs
+        dict[str, object] | None, kwargs.get("prompt_variables", None)
+    )
+    litellm_system_prompt: Final = cast(  # cast-ok: read from untyped kwargs
+        str | None, kwargs.get("litellm_system_prompt", None)
+    )
     ### COPY MESSAGES ### - related issue https://github.com/BerriAI/litellm/discussions/4489
     messages = get_completion_messages(
         messages=messages,
@@ -6670,7 +6708,7 @@ def completion(
 
     AnthropicCacheControlHook.maybe_seed_default_injection_points(
         non_default_params=non_default_params,
-        messages=cast(list[AllMessageValues], messages),  # cast-ok: completion types messages as a bare List
+        messages=messages,
         model=model,
         custom_llm_provider=cast(str | None, kwargs.get("custom_llm_provider")),  # cast-ok: untyped kwargs
         tools=tools,
@@ -6698,8 +6736,8 @@ def completion(
             non_default_params=non_default_params,
             prompt_id=prompt_id,
             prompt_variables=prompt_variables,
-            prompt_label=kwargs.get("prompt_label", None),
-            prompt_version=kwargs.get("prompt_version", None),
+            prompt_label=cast(str | None, kwargs.get("prompt_label", None)),  # cast-ok: read from untyped kwargs
+            prompt_version=cast(int | None, kwargs.get("prompt_version", None)),  # cast-ok: read from untyped kwargs
             request_kwargs=kwargs,
             template_applied=prompt_template_applied(routing_kwargs),
         )
@@ -6716,7 +6754,10 @@ def completion(
     try:
         if base_url is not None:
             api_base = base_url
-        is_router_call: Final = any("model_group" in (kwargs.get(k) or ()) for k in ("metadata", "litellm_metadata"))
+        is_router_call: Final = any(
+            "model_group" in cast("Collection[object]", kwargs.get(k) or ())  # cast-ok: read from untyped kwargs
+            for k in ("metadata", "litellm_metadata")
+        )
         if is_router_call:
             max_retries = 0
         elif num_retries is not None:
@@ -6730,7 +6771,7 @@ def completion(
                 **{**args, "kwargs": {**kwargs, "fallbacks": fallbacks}}
             )
         if model_list is not None:
-            return litellm.batch_completion_models(  # pyright: ignore[reportReturnType]  # batch path returns a list of responses, outside completion()'s single-response return type
+            return litellm.batch_completion_models(  # pyright: ignore[reportReturnType, reportUnknownVariableType]  # batch path returns a list of responses, outside completion()'s single-response return type
                 deployments=deployments_for(model_list, model), **args
             )
         if litellm.model_alias_map and model in litellm.model_alias_map:
@@ -6837,7 +6878,7 @@ def completion(
                 )
             )
 
-        if model_response is not None and hasattr(model_response, HIDDEN_PARAMS_ATTR):
+        if hasattr(model_response, HIDDEN_PARAMS_ATTR):
             model_response_hidden_params: Final = cast(  # cast-ok: preserve dynamic mapping behavior
                 dict[str, object], getattr(model_response, HIDDEN_PARAMS_ATTR)
             )
@@ -6848,7 +6889,7 @@ def completion(
 
         logging.set_per_call_pricing(per_call_model_info(model, custom_llm_provider, kwargs, "chat"))
         ### BUILD CUSTOM PROMPT TEMPLATE -- IF GIVEN ###
-        custom_prompt_dict = {}
+        custom_prompt_dict: dict[str, dict[str, object]] = {}  # mutable-ok: filled in per template field below
         if initial_prompt_value or roles or final_prompt_value or bos_token or eos_token:
             custom_prompt_dict = {model: {}}
             if initial_prompt_value:
@@ -6864,7 +6905,9 @@ def completion(
 
         messages = update_messages_with_model_file_ids(
             messages=messages,
-            model_id=(kwargs.get("model_info") or {}).get("id", None),
+            model_id=cast(  # cast-ok: read from untyped kwargs
+                "Mapping[str, str | None]", kwargs.get("model_info") or {}
+            ).get("id", None),
             model_file_id_mapping=cast(
                 dict[str, dict[str, str]],
                 kwargs.get("model_file_id_mapping") or {},
@@ -6872,7 +6915,7 @@ def completion(
         )
 
         provider_config: BaseConfig | None = None
-        if custom_llm_provider is not None and custom_llm_provider in [provider.value for provider in LlmProviders]:
+        if custom_llm_provider in [provider.value for provider in LlmProviders]:
             provider_config = ProviderConfigManager.get_provider_chat_config(
                 model=model,
                 provider=LlmProviders(custom_llm_provider),
@@ -6911,7 +6954,9 @@ def completion(
             and isinstance(supports_system_message, bool)
             and supports_system_message is False
         ):
-            messages = map_system_message_pt(messages=messages)
+            messages = cast(  # cast-ok: the untyped helper returns the same message dicts
+                list[AllMessageValues], map_system_message_pt(messages=messages)
+            )
 
         if dynamic_api_key is not None:
             api_key = dynamic_api_key
@@ -6931,9 +6976,9 @@ def completion(
                 custom_llm_provider=custom_llm_provider,
                 base_model=base_model if isinstance(base_model, str) else None,
             )
-            else kwargs.get("allowed_openai_params")
+            else cast(list[str] | None, kwargs.get("allowed_openai_params"))  # cast-ok: read from untyped kwargs
         )
-        optional_param_args: Final = {
+        optional_param_args: Final[Mapping[str, object]] = {
             "functions": functions,
             "function_call": function_call,
             "temperature": temperature,
@@ -6996,7 +7041,7 @@ def completion(
             reasoning_drop_logger: WarningLogger = verbose_logger,
         ) -> dict[str, object]:
             return get_optional_params(
-                **mapping_args,
+                **mapping_args,  # pyright: ignore[reportArgumentType]  # request params are spread from an untyped mapping
                 model_info=deployment_info,
                 _litellm_reasoning_drop_logger=reasoning_drop_logger,
                 **mapping_special_params,
@@ -7043,7 +7088,9 @@ def completion(
             passed_params=optional_param_args,
             special_params=provider_params,
             custom_llm_provider=custom_llm_provider,
-            additional_drop_params=kwargs.get("additional_drop_params"),
+            additional_drop_params=cast(  # cast-ok: read from untyped kwargs
+                list[str] | None, kwargs.get("additional_drop_params")
+            ),
             remove_sensitive_keys=True,
             add_provider_specific_params=True,
             provider_config=provider_config,
@@ -7056,7 +7103,7 @@ def completion(
                 optional_params.pop("functions_unsupported_model")
             )
             messages = function_call_prompt(
-                messages=messages,
+                messages=cast(list[dict[str, object]], messages),  # cast-ok: message TypedDicts are plain dicts
                 functions=functions_unsupported_model,
                 model=model,
                 llm_provider=custom_llm_provider,
@@ -7075,92 +7122,95 @@ def completion(
             user_continue_message=user_continue_message,
             assistant_continue_message=assistant_continue_message,
         )
-        messages = (  # rebind-ok: completion() rewrites messages step by step
-            messages if readable_messages is None else list(readable_messages)
+        messages = cast(  # rebind-ok: completion() rewrites messages step by step  # cast-ok: every rewrite keeps message dicts
+            list[AllMessageValues], messages if readable_messages is None else list(readable_messages)
         )
 
         # For logging - save the values of the litellm-specific params passed in
-        requested_litellm_params: Final = get_litellm_params(
-            acompletion=acompletion,
-            api_key=api_key,
-            force_timeout=force_timeout,
-            logger_fn=logger_fn,
-            verbose=verbose,
-            custom_llm_provider=custom_llm_provider,
-            api_base=reached_api_base,
-            litellm_call_id=kwargs.get("litellm_call_id", None),
-            model_alias_map=litellm.model_alias_map,
-            completion_call_id=id,
-            metadata=metadata,
-            model_info=model_info,
-            proxy_server_request=proxy_server_request,
-            preset_cache_key=preset_cache_key,
-            no_log=no_log,
-            cost_per_second=cost_per_second,
-            input_cost_per_second=input_cost_per_second,
-            input_cost_per_token=input_cost_per_token,
-            output_cost_per_second=output_cost_per_second,
-            output_cost_per_token=output_cost_per_token,
-            cooldown_time=cooldown_time,
-            text_completion=kwargs.get("text_completion"),
-            azure_ad_token_provider=kwargs.get("azure_ad_token_provider"),
-            user_continue_message=kwargs.get("user_continue_message"),
-            base_model=base_model,
-            litellm_trace_id=kwargs.get("litellm_trace_id"),
-            litellm_session_id=kwargs.get("litellm_session_id"),
-            hf_model_name=hf_model_name,
-            custom_prompt_dict=custom_prompt_dict,
-            litellm_metadata=kwargs.get("litellm_metadata"),
-            disable_add_transform_inline_image_block=disable_add_transform_inline_image_block,
-            drop_params=kwargs.get("drop_params"),
-            prompt_id=prompt_id,
-            prompt_variables=prompt_variables,
-            ssl_verify=ssl_verify,
-            merge_reasoning_content_in_choices=kwargs.get("merge_reasoning_content_in_choices", None),
-            use_litellm_proxy=kwargs.get("use_litellm_proxy", False),
-            api_version=api_version,
-            azure_ad_token=kwargs.get("azure_ad_token"),
-            tenant_id=kwargs.get("tenant_id"),
-            client_id=kwargs.get("client_id"),
-            client_secret=kwargs.get("client_secret"),
-            azure_username=kwargs.get("azure_username"),
-            azure_password=kwargs.get("azure_password"),
-            azure_scope=kwargs.get("azure_scope"),
-            max_retries=max_retries,
-            timeout=timeout,
-            keepalive_timeout=kwargs.get("keepalive_timeout"),
-            litellm_request_debug=kwargs.get("litellm_request_debug", False),
-            tpm=kwargs.get("tpm"),
-            rpm=kwargs.get("rpm"),
-            use_xai_oauth=kwargs.get("use_xai_oauth", False),
-            chatgpt_auth_file=routing_kwargs.get("chatgpt_auth_file"),
-            gigachat_scope=kwargs.get("gigachat_scope"),
-            gigachat_auth_url=kwargs.get("gigachat_auth_url"),
-            gigachat_access_token=kwargs.get("gigachat_access_token"),
-            **{
-                key: kwargs[key]
-                for key in (
-                    *AWS_CREDENTIAL_KWARGS_KEYS,
-                    *ANTHROPIC_WIF_KWARGS_KEYS,
-                    *OPENAI_WIF_KWARGS_KEYS,
-                    *OAUTH_TOKEN_EXCHANGE_KWARGS_KEYS,
-                    *litellm.types.utils.provider_oauth_litellm_params,
-                    *AGENTIC_LOOP_CONTROL_KWARGS_KEYS,
-                    "github_copilot_auth_type",
-                    "litellm_credential_name",
-                    "github_copilot_host",
-                    "github_copilot_app_id",
-                    "github_copilot_app_installation_id",
-                    "github_copilot_app_private_key_ref",
-                    "github_copilot_user_session",
-                    PROVIDER_AFFINITY_HEADER_KWARG_KEY,
-                    "fireworks_forward_user_id",
-                    "thought_signature_in_tool_call_id",
-                    "responses_api_version",
-                    "allowed_openai_params",
-                )
-                if key in kwargs
-            },
+        requested_litellm_params: Final = cast(  # cast-ok: get_litellm_params returns a bare dict
+            "Mapping[str, object]",
+            get_litellm_params(
+                acompletion=acompletion,
+                api_key=api_key,
+                force_timeout=force_timeout,
+                logger_fn=logger_fn,
+                verbose=verbose,
+                custom_llm_provider=custom_llm_provider,
+                api_base=reached_api_base,
+                litellm_call_id=kwargs.get("litellm_call_id", None),
+                model_alias_map=litellm.model_alias_map,
+                completion_call_id=id,
+                metadata=metadata,
+                model_info=cast(object, model_info),  # cast-ok: untyped kwargs
+                proxy_server_request=proxy_server_request,
+                preset_cache_key=preset_cache_key,
+                no_log=no_log,
+                cost_per_second=cost_per_second,
+                input_cost_per_second=input_cost_per_second,
+                input_cost_per_token=input_cost_per_token,
+                output_cost_per_second=output_cost_per_second,
+                output_cost_per_token=output_cost_per_token,
+                cooldown_time=cooldown_time,
+                text_completion=kwargs.get("text_completion"),
+                azure_ad_token_provider=kwargs.get("azure_ad_token_provider"),
+                user_continue_message=kwargs.get("user_continue_message"),
+                base_model=base_model,
+                litellm_trace_id=kwargs.get("litellm_trace_id"),
+                litellm_session_id=kwargs.get("litellm_session_id"),
+                hf_model_name=hf_model_name,
+                custom_prompt_dict=custom_prompt_dict,
+                litellm_metadata=kwargs.get("litellm_metadata"),
+                disable_add_transform_inline_image_block=disable_add_transform_inline_image_block,
+                drop_params=kwargs.get("drop_params"),
+                prompt_id=prompt_id,
+                prompt_variables=prompt_variables,
+                ssl_verify=ssl_verify,
+                merge_reasoning_content_in_choices=kwargs.get("merge_reasoning_content_in_choices", None),
+                use_litellm_proxy=kwargs.get("use_litellm_proxy", False),
+                api_version=api_version,
+                azure_ad_token=kwargs.get("azure_ad_token"),
+                tenant_id=kwargs.get("tenant_id"),
+                client_id=kwargs.get("client_id"),
+                client_secret=kwargs.get("client_secret"),
+                azure_username=kwargs.get("azure_username"),
+                azure_password=kwargs.get("azure_password"),
+                azure_scope=kwargs.get("azure_scope"),
+                max_retries=max_retries,
+                timeout=timeout,
+                keepalive_timeout=kwargs.get("keepalive_timeout"),
+                litellm_request_debug=kwargs.get("litellm_request_debug", False),
+                tpm=kwargs.get("tpm"),
+                rpm=kwargs.get("rpm"),
+                use_xai_oauth=kwargs.get("use_xai_oauth", False),
+                chatgpt_auth_file=routing_kwargs.get("chatgpt_auth_file"),
+                gigachat_scope=kwargs.get("gigachat_scope"),
+                gigachat_auth_url=kwargs.get("gigachat_auth_url"),
+                gigachat_access_token=kwargs.get("gigachat_access_token"),
+                **{
+                    key: kwargs[key]
+                    for key in (
+                        *AWS_CREDENTIAL_KWARGS_KEYS,
+                        *ANTHROPIC_WIF_KWARGS_KEYS,
+                        *OPENAI_WIF_KWARGS_KEYS,
+                        *OAUTH_TOKEN_EXCHANGE_KWARGS_KEYS,
+                        *provider_oauth_litellm_params,
+                        *AGENTIC_LOOP_CONTROL_KWARGS_KEYS,
+                        "github_copilot_auth_type",
+                        "litellm_credential_name",
+                        "github_copilot_host",
+                        "github_copilot_app_id",
+                        "github_copilot_app_installation_id",
+                        "github_copilot_app_private_key_ref",
+                        "github_copilot_user_session",
+                        PROVIDER_AFFINITY_HEADER_KWARG_KEY,
+                        "fireworks_forward_user_id",
+                        "thought_signature_in_tool_call_id",
+                        "responses_api_version",
+                        "allowed_openai_params",
+                    )
+                    if key in kwargs
+                },
+            ),
         )
         litellm_params: Final = with_control_options(
             {
@@ -7201,7 +7251,7 @@ def completion(
                 raise litellm.BadRequestError(
                     message=str(affinity_error), model=model, llm_provider=custom_llm_provider
                 ) from affinity_error
-        logging.update_environment_variables(
+        logging.update_environment_variables(  # pyright: ignore[reportUnknownMemberType]  # the logging object takes bare dicts
             model=model,
             user=user,
             optional_params=processed_non_default_params,  # [IMPORTANT] - using processed_non_default_params ensures consistent params logged to langfuse for finetuning / eval datasets.
@@ -7298,23 +7348,26 @@ def completion(
             reasoning_drop_warnings.log_unless_effort_sent(
                 responses_api_bridge.transformation_handler.sent_reasoning_effort(bridge_optional_params)
             )
-            bridged: Final = responses_api_bridge.completion(
-                model=model,
-                messages=messages,
-                headers=headers,
-                model_response=model_response,
-                api_key=api_key,
-                api_base=api_base,
-                acompletion=acompletion,
-                logging_obj=logging,
-                optional_params=bridge_optional_params,
-                litellm_params=litellm_params,
-                timeout=timeout,
-                client=client,  # pass AsyncOpenAI, OpenAI client
-                custom_llm_provider=custom_llm_provider,
-                encoding=_get_encoding(),
-                stream=dispatch_stream,
-                cache=kwargs.get("cache"),
+            bridged: Final = cast(  # cast-ok: the bridge answers with a response, a stream, or a coroutine of either
+                "Awaitable[_DispatchedAnswer] | _DispatchedAnswer",
+                responses_api_bridge.completion(
+                    model=model,
+                    messages=messages,
+                    headers=headers,
+                    model_response=model_response,
+                    api_key=api_key,
+                    api_base=api_base,
+                    acompletion=acompletion,
+                    logging_obj=logging,
+                    optional_params=bridge_optional_params,
+                    litellm_params=litellm_params,
+                    timeout=timeout,
+                    client=client,  # pass AsyncOpenAI, OpenAI client
+                    custom_llm_provider=custom_llm_provider,
+                    encoding=_get_encoding(),
+                    stream=dispatch_stream,
+                    cache=kwargs.get("cache"),
+                ),
             )
             return _replayed_as_stream(  # pyright: ignore[reportReturnType]  # bridge returns a coroutine on the acompletion path; awaited by the async caller
                 bridged, replay_as_stream
@@ -7348,7 +7401,7 @@ def completion(
             client=client,
             custom_llm_provider=custom_llm_provider,
             custom_prompt_dict=custom_prompt_dict,
-            extra_headers=extra_headers,
+            extra_headers=cast(dict[str, object] | None, extra_headers),  # cast-ok: handlers only read the headers
             headers=headers,
             hf_model_name=hf_model_name,
             kwargs=kwargs,
@@ -7380,7 +7433,9 @@ def completion(
         route: Final = _completion_route(model, custom_llm_provider, kwargs.get("text_completion") is True)
         if route is None:
             raise LiteLLMUnknownProvider(model=model, custom_llm_provider=custom_llm_provider)
-        response: Final = route(_dispatch_ctx)
+        response: Final = cast(  # cast-ok: every route answers with a response, a stream, or a coroutine of either
+            "Awaitable[_DispatchedAnswer] | _DispatchedAnswer", route(_dispatch_ctx)
+        )
         return _replayed_as_stream(  # pyright: ignore[reportReturnType]  # a dispatch returns a coroutine on the acompletion path; awaited by the async caller
             response, replay_as_stream
         )
