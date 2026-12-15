@@ -467,3 +467,40 @@ async def test_mistral_chat_returns_the_joined_text_of_a_cited_answer_on_async_r
         )
 
     assert response.choices[0].message.content == CITED_ANSWER_TEXT
+
+
+@pytest.mark.parametrize(
+    ("chunks", "content", "reasoning"),
+    [
+        ([], "", None),
+        (["Paris", {"type": "text", "text": "."}], "Paris.", None),
+        ([{"type": "text", "text": None}, {"type": "text", "text": "Paris."}], "Paris.", None),
+        (
+            [{"type": "thinking", "thinking": "Recall capitals."}, {"type": "text", "text": "Paris."}],
+            "Paris.",
+            "Recall capitals.",
+        ),
+    ],
+    ids=["empty-list", "plain-string-chunk", "null-text-chunk", "string-thinking-chunk"],
+)
+def test_mistral_chat_returns_an_answer_for_a_chunk_list_with_an_unusual_shape(
+    chunks: list[object], content: str, reasoning: str | None
+):
+    def reply(_: httpx.Request) -> httpx.Response:
+        message: Final = {"role": "assistant", "content": chunks}
+        return httpx.Response(
+            200, json={**CHAT_REPLY, "choices": [{"index": 0, "message": message, "finish_reason": "stop"}]}
+        )
+
+    with patch.object(
+        litellm.main.vertex_partner_models_chat_completion, "_ensure_access_token", return_value=("token", "proj")
+    ):
+        response: Final = litellm.completion(
+            model="vertex_ai/mistral-medium-3",
+            messages=[{"role": "user", "content": "What is the capital of France?"}],
+            vertex_location="us-central1",
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(reply))),
+        )
+
+    message: Final = response.choices[0].message
+    assert (message.content, getattr(message, "reasoning_content", None)) == (content, reasoning)

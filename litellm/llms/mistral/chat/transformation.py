@@ -993,6 +993,18 @@ class MistralConfig(OpenAIGPTConfig):
         return "\n".join([block.get("text", "") for block in thinking_blocks["thinking"]])
 
     @staticmethod
+    def _thinking_chunk_text(thinking: object) -> str:
+        if isinstance(thinking, str):
+            return thinking
+        if not isinstance(thinking, list):
+            return ""
+        return "\n".join(
+            part["text"]
+            for part in thinking
+            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+        )
+
+    @staticmethod
     def _handle_content_list_to_str_conversion(response_data: dict) -> dict[str, object]:
         """
         Handle Mistral's content list format and extract thinking content.
@@ -1002,32 +1014,25 @@ class MistralConfig(OpenAIGPTConfig):
         - Text block -> content field
         """
 
-        if response_data.get("choices") and len(response_data["choices"]) > 0:
-            for choice in response_data["choices"]:
-                if choice.get("message") and choice["message"].get("content"):
-                    content = choice["message"]["content"]
+        for choice in response_data.get("choices") or []:
+            message = choice.get("message")
+            if not message or not isinstance(message.get("content"), list):
+                continue
+            thinking_content = ""
+            text_content = ""
+            for block in message["content"]:
+                if isinstance(block, str):
+                    text_content += block
+                elif not isinstance(block, dict):
+                    continue
+                elif block.get("type") == "thinking":
+                    thinking_content = MistralConfig._thinking_chunk_text(block.get("thinking"))
+                elif block.get("type") == "text" and isinstance(block.get("text"), str):
+                    text_content += block["text"]
 
-                    # Only process if content is a list
-                    if isinstance(content, list):
-                        thinking_content = ""
-                        text_content = ""
-
-                        # Process each content block
-                        for block in content:
-                            if block.get("type") == "thinking":
-                                thinking_blocks = block.get("thinking", [])
-                                thinking_texts: list[str] = []
-                                for thinking_block in thinking_blocks:
-                                    if thinking_block.get("type") == "text":
-                                        thinking_texts.append(thinking_block.get("text", ""))
-                                thinking_content = "\n".join(thinking_texts)
-                            elif block.get("type") == "text":
-                                text_content += block.get("text", "")
-
-                        # Set the extracted content
-                        choice["message"]["content"] = text_content
-                        if thinking_content:
-                            choice["message"]["reasoning_content"] = thinking_content
+            message["content"] = text_content
+            if thinking_content:
+                message["reasoning_content"] = thinking_content
 
         return response_data
 
