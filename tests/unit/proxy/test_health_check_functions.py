@@ -781,27 +781,79 @@ async def test_latest_health_breaks_timestamp_ties_by_creation_time_then_id(monk
 
 
 @pytest.mark.asyncio
-async def test_targeted_health_persists_configured_alias_and_status_for_each_deployment(mock_prisma):
+async def test_targeted_health_persists_configured_alias_and_status_for_each_deployment(
+    mock_prisma,
+):
     provider_model = "openai/gpt-4o-mini"
-    good_base = "https://healthy.invalid"
-    bad_base = "https://unhealthy.invalid"
+    good_base = "https://healthy.invalid/v1"
+    bad_base = "https://unhealthy.invalid/v1"
+
     model_list = [
         {
             "model_name": "configured-alias",
             "model_info": {"id": deployment_id},
-            "litellm_params": {"model": provider_model, "api_base": api_base},
+            "litellm_params": {
+                "model": provider_model,
+                "api_base": api_base,
+                "api_key": "sk-test-only",
+                "max_retries": 0,
+            },
         }
-        for deployment_id, api_base in (("deployment-a", good_base), ("deployment-b", bad_base))
+        for deployment_id, api_base in (
+            ("deployment-a", good_base),
+            ("deployment-b", bad_base),
+        )
     ]
 
-    async def provider_probe(params, **_):
-        return {"error": "Failed health probe"} if params["api_base"] == bad_base else {}
-
     with (
-        patch.object(litellm, "ahealth_check", side_effect=provider_probe),
-        patch("litellm.proxy.health_endpoints._health_endpoints.asyncio", wraps=asyncio) as event_loop,
+        respx.mock(assert_all_called=True) as upstream,
+        patch(
+            "litellm.proxy.health_endpoints._health_endpoints.asyncio",
+            wraps=asyncio,
+        ) as event_loop,
     ):
+        good_route = upstream.post(
+            f"{good_base}/chat/completions"
+        ).respond(
+            200,
+            json={
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "gpt-4o-mini",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "OK",
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+            },
+        )
+
+        bad_route = upstream.post(
+            f"{bad_base}/chat/completions"
+        ).respond(
+            503,
+            json={
+                "error": {
+                    "message": "Provider unavailable",
+                    "type": "server_error",
+                    "code": "service_unavailable",
+                }
+            },
+        )
+
         event_loop.create_task.return_value = None
+
         response = await _perform_health_check_and_save(
             model_list=model_list,
             target_model=provider_model,
@@ -812,12 +864,28 @@ async def test_targeted_health_persists_configured_alias_and_status_for_each_dep
             start_time=time.time(),
             user_id="test-user",
         )
-        await asyncio.gather(*(call.args[0] for call in event_loop.create_task.call_args_list))
 
-    assert response["healthy_count"] == response["unhealthy_count"] == 1
+        await asyncio.gather(
+            *(
+                call.args[0]
+                for call in event_loop.create_task.call_args_list
+            )
+        )
+
+        assert good_route.called
+        assert bad_route.called
+
+    assert response["healthy_count"] == 1
+    assert response["unhealthy_count"] == 1
+
     assert {
-        (call.kwargs["data"].get("model_id"), call.kwargs["data"]["model_name"], call.kwargs["data"]["status"])
-        for call in mock_prisma.db.litellm_healthchecktable.create.await_args_list
+        (
+            call.kwargs["data"].get("model_id"),
+            call.kwargs["data"]["model_name"],
+            call.kwargs["data"]["status"],
+        )
+        for call in
+        mock_prisma.db.litellm_healthchecktable.create.await_args_list
     } == {
         ("deployment-a", "configured-alias", "healthy"),
         ("deployment-b", "configured-alias", "unhealthy"),
@@ -1555,3 +1623,35 @@ def test_split_by_model_ids_passes_anything_without_a_listed_model_id_to_the_rou
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+def test_health_aggregation_preserves_names_sharing_deployment_id():
+    model_list = [
+        {
+            "model_name": name,
+            "model_info": {"id": "shared-deployment"},
+            "litellm_params": {"model": "openai/gpt-4o-mini"},
+        }
+        for name in ("openai/*", "configured-alias")
+    ]
+
+    mapping = _build_model_param_to_info_mapping(model_list)
+
+    results = _aggregate_health_check_results(
+        mapping,
+        [
+            {
+                "model_id": "shared-deployment",
+                "model": "openai/gpt-4o-mini",
+            }
+        ],
+        [],
+    )
+
+    assert {
+        (result["model_id"], result["model_name"])
+        for result in results.values()
+    } == {
+        ("shared-deployment", "openai/*"),
+        ("shared-deployment", "configured-alias"),
+    }
+

@@ -878,7 +878,7 @@ def _model_infos_for_endpoint(
     """
     endpoint_model_id: Final = endpoint.get("model_id")
     if endpoint_model_id:
-        return model_infos_by_id.get(str(endpoint_model_id), ())[:1]
+        return model_infos_by_id.get(str(endpoint_model_id), ())
     model_param: Final = endpoint.get("model")
     return model_infos_by_param.get(model_param, ()) if isinstance(model_param, str) else ()
 
@@ -1069,7 +1069,7 @@ async def save_background_health_checks_to_db(
         latest_checks_map: Final = MappingProxyType(
             {
                 _latest_check_key(check.model_id, check.model_name): check
-                for check in latest_by_deployment(latest_checks).values()
+                for check in latest_checks
             }
         )
 
