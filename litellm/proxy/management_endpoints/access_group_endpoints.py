@@ -41,7 +41,7 @@ from litellm.proxy.management_helpers.resource_display_names import (
     vector_store_display_names,
 )
 from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
-from litellm.proxy.utils import PrismaClient, ProxyLogging, get_prisma_client_or_throw
+from litellm.proxy.utils import PrismaClient, ProxyLogging, get_prisma_client_or_throw, hash_token_if_needed
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.table_repositories import TeamRepository
@@ -222,11 +222,17 @@ ORDER BY t.team_id COLLATE "C" FOR UPDATE OF t
 
 
 async def _pin_assignment(
-    tx: _AccessGroupTx, group_id: str, requested: Sequence[str] | None, new_name: str | None
+    tx: _AccessGroupTx,
+    group_id: str,
+    requested: Sequence[str] | None,
+    requested_keys: Sequence[str] | None,
+    new_name: str | None,
 ) -> tuple[_PinnedAssignments, frozenset[str]] | None:
     if requested:
         await _require_teams_exist(tx, requested, group_id=group_id)
-    if requested is not None and new_name is not None:
+    if requested_keys:
+        await _require_keys_exist(tx, requested_keys, group_id=group_id)
+    if (requested is not None or requested_keys is not None) and new_name is not None:
         conflict: Final = await tx.query_raw(
             'SELECT 1 FROM "LiteLLM_AccessGroupTable" target '
             'JOIN "LiteLLM_AccessGroupTable" owner ON owner.access_group_id <> target.access_group_id '
@@ -237,6 +243,8 @@ async def _pin_assignment(
         if conflict:
             raise HTTPException(status_code=409, detail=f"Access group '{new_name}' already exists")
     rows: Final = await tx.query_raw(_CHANGED_TEAMS, requested, group_id) if requested is not None else ()
+    if requested_keys:
+        await _require_keys_exist(tx, requested_keys, lock=True, group_id=group_id)
     pinned: Final = await tx.query_raw(
         "SELECT array_remove(assigned_team_ids, NULL) AS assigned_team_ids, "
         'array_remove(assigned_key_ids, NULL) AS assigned_key_ids FROM "LiteLLM_AccessGroupTable" '
@@ -255,12 +263,17 @@ async def _pin_assignment(
 
 @asynccontextmanager
 async def _locked_assignment(
-    client: PrismaClient, group_id: str, requested: Sequence[str] | None, *, new_name: str | None = None
+    client: PrismaClient,
+    group_id: str,
+    requested: Sequence[str] | None,
+    *,
+    requested_keys: Sequence[str] | None = None,
+    new_name: str | None = None,
 ) -> AsyncGenerator[tuple[_AccessGroupTx, _PinnedAssignments, frozenset[str]], None]:
-    """Lock changed teams before the group. Retry if the pinned group requires another team lock."""
+    """Lock changed teams and requested keys before the group. Retry if the pinned group requires another team lock."""
     for _ in range(3):
         async with _access_group_transaction(client) as tx:
-            if (assignment := await _pin_assignment(tx, group_id, requested, new_name)) is not None:
+            if (assignment := await _pin_assignment(tx, group_id, requested, requested_keys, new_name)) is not None:
                 yield tx, *assignment
                 return
     raise HTTPException(status_code=409, detail="Team assignments changed concurrently. Retry the request.")
@@ -431,6 +444,32 @@ async def _require_teams_exist(
     ):
         raise HTTPException(status_code=404, detail=f"Access group '{group_id}' not found")
     _reject_missing_teams(missing)
+
+
+def _normalize_key_ids(key_ids: Sequence[str] | None) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(hash_token_if_needed(key_id) for key_id in (key_ids or ())))
+
+
+def _reject_missing_keys(missing: frozenset[str]) -> None:
+    if missing:
+        raise HTTPException(status_code=400, detail=f"Unknown key ids: {', '.join(sorted(missing))}")
+
+
+async def _require_keys_exist(
+    tx: _AccessGroupTx, key_ids: Sequence[str], *, lock: bool = False, group_id: str | None = None
+) -> None:
+    if not key_ids:
+        return
+    query: Final = 'SELECT token FROM "LiteLLM_VerificationToken" WHERE token = ANY($1::text[])'
+    rows: Final = await tx.query_raw(query + (' ORDER BY token COLLATE "C" FOR UPDATE' if lock else ""), key_ids)
+    missing: Final = frozenset(key_ids).difference(row["token"] for row in rows)
+    if (
+        missing
+        and group_id is not None
+        and not await tx.litellm_accessgrouptable.find_unique(where={"access_group_id": group_id})
+    ):
+        raise HTTPException(status_code=404, detail=f"Access group '{group_id}' not found")
+    _reject_missing_keys(missing)
 
 
 def _record_to_access_group_table(record: _AccessGroupRecord) -> LiteLLM_AccessGroupTable:
@@ -664,6 +703,8 @@ async def create_access_group(
     _require_proxy_admin(user_api_key_dict)
     prisma_client: Final = get_prisma_client_or_throw(CommonProxyErrors.db_not_connected_error.value)
 
+    normalized_key_ids: Final = _normalize_key_ids(data.assigned_key_ids)
+
     try:
         tx: _AccessGroupTx
         async with _access_group_transaction(prisma_client) as tx:
@@ -675,9 +716,11 @@ async def create_access_group(
                     status_code=status.HTTP_409_CONFLICT,
                     detail=f"Access group '{data.access_group_name}' already exists",
                 )
-            # Report unknown teams before waiting on busy team rows
+            # Report unknown teams and keys before waiting on busy rows
             await _require_teams_exist(tx, data.assigned_team_ids or ())
+            await _require_keys_exist(tx, normalized_key_ids)
             await _require_teams_exist(tx, data.assigned_team_ids or (), lock=True)
+            await _require_keys_exist(tx, normalized_key_ids, lock=True)
 
             record: Final = await tx.litellm_accessgrouptable.create(
                 data={
@@ -690,7 +733,7 @@ async def create_access_group(
                     "access_skill_names": list(data.access_skill_names or ()),
                     "access_vector_store_ids": list(data.access_vector_store_ids or ()),
                     "assigned_team_ids": data.assigned_team_ids or [],
-                    "assigned_key_ids": data.assigned_key_ids or [],
+                    "assigned_key_ids": list(normalized_key_ids),
                     "created_by": user_api_key_dict.user_id,
                     "updated_by": user_api_key_dict.user_id,
                 }
@@ -698,7 +741,7 @@ async def create_access_group(
 
             # Sync team and key tables to reference the new access group
             await _sync_access_group_on_teams(tx, data.assigned_team_ids or [], (), record.access_group_id)
-            await _sync_access_group_on_keys(tx, data.assigned_key_ids or [], (), record.access_group_id)
+            await _sync_access_group_on_keys(tx, normalized_key_ids, (), record.access_group_id)
     except HTTPException:
         raise
     except Exception as e:
@@ -720,7 +763,7 @@ async def create_access_group(
         proxy_logging_obj,
     )
     await _patch_key_caches_add_access_group(
-        data.assigned_key_ids or [],
+        list(normalized_key_ids),
         record.access_group_id,
         user_api_key_cache,
         proxy_logging_obj,
@@ -794,6 +837,10 @@ async def update_access_group(
             _tool_permissions_json(data.mcp_tool_permissions) if field == "mcp_tool_permissions" else value
         )
 
+    requested_keys: Final = _normalize_key_ids(data.assigned_key_ids) if "assigned_key_ids" in update_fields else None
+    if requested_keys is not None:
+        update_data["assigned_key_ids"] = list(requested_keys)
+
     # Initialize delta lists before the try block so they remain accessible
     # for cache updates after the transaction, even if an error path is added later.
     teams_to_add: list[str] = []
@@ -804,13 +851,17 @@ async def update_access_group(
     try:
         tx: _AccessGroupTx
         requested: Final = (data.assigned_team_ids or ()) if "assigned_team_ids" in update_fields else None
-        locked: Final = _locked_assignment(prisma_client, access_group_id, requested, new_name=data.access_group_name)
+        locked: Final = _locked_assignment(
+            prisma_client,
+            access_group_id,
+            requested,
+            requested_keys=requested_keys,
+            new_name=data.access_group_name,
+        )
         async with locked as (tx, existing, old_team_ids):
             old_key_ids: Final[set[str]] = set(existing.assigned_key_ids or [])
             new_team_ids: Final = frozenset(requested or ())
-            new_key_ids: Final[set[str]] = (
-                set(data.assigned_key_ids or []) if "assigned_key_ids" in update_fields else old_key_ids
-            )
+            new_key_ids: Final[set[str]] = set(requested_keys) if requested_keys is not None else old_key_ids
 
             teams_to_add = list(new_team_ids - old_team_ids)
             teams_to_remove = list(old_team_ids - new_team_ids)

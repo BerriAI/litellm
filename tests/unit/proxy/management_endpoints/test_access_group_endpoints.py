@@ -6,6 +6,7 @@ import types
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
+from hashlib import sha256
 from typing import Final, TypeAlias
 from unittest.mock import AsyncMock, MagicMock
 
@@ -155,6 +156,9 @@ def client_and_mocks(monkeypatch: pytest.MonkeyPatch) -> Iterator[_ClientAndMock
             return [record.dict()] if record else []
         if "owner.access_group_name" in query:
             return []
+        if "LiteLLM_VerificationToken" in query:
+            keys: Final = mock_key_table.find_many.return_value
+            return [{"token": key.token} for key in keys]
         teams: Final = mock_team_table.find_many.return_value
         if "AS attached" in query:
             return [
@@ -540,10 +544,11 @@ def test_get_access_group_forbidden_non_admin(client_and_mocks, user_role):
 )
 def test_update_access_group_success(client_and_mocks, base_path, update_payload):
     """Update access group with various payloads returns 200."""
-    client, _, mock_table, *_ = client_and_mocks
+    client, mock_prisma, mock_table, *_ = client_and_mocks
 
     existing = _make_access_group_record(access_group_id="ag-update")
     mock_table.find_unique = AsyncMock(return_value=existing)
+    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[_make_key_record("key-1")])
 
     resp = client.put(f"{base_path}/ag-update", json=update_payload)
     assert resp.status_code == 200
@@ -1171,7 +1176,9 @@ def test_create_access_group_syncs_assigned_keys(client_and_mocks):
 
     key_record = MagicMock()
     key_record.token = "hashed-token-1"
+    key_record.key_alias = None
     key_record.access_group_ids = []
+    mock_key_table.find_many = AsyncMock(return_value=[key_record])
     mock_key_table.find_unique = AsyncMock(return_value=key_record)
 
     resp = client.post(
@@ -1185,6 +1192,70 @@ def test_create_access_group_syncs_assigned_keys(client_and_mocks):
     call_kwargs = mock_key_table.update.call_args.kwargs
     assert call_kwargs["where"] == {"token": "hashed-token-1"}
     assert "ag-new" in call_kwargs["data"]["access_group_ids"]
+
+
+def test_create_access_group_rejects_nonexistent_key(client_and_mocks: _ClientAndMocks) -> None:
+    """Create refuses to store a key id that does not resolve to a key row."""
+    client, mock_prisma, mock_access_group_table, *_ = client_and_mocks
+    mock_key_table = mock_prisma.db.litellm_verificationtoken
+    mock_key_table.find_many = AsyncMock(return_value=[_make_key_record("key-real")])
+
+    resp = client.post(
+        "/v1/access_group",
+        json={
+            "access_group_name": "new-group",
+            "assigned_key_ids": ["key-real", "nonexistent-key", "also-missing"],
+        },
+    )
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == "Unknown key ids: also-missing, nonexistent-key"
+    mock_access_group_table.create.assert_not_awaited()
+    mock_key_table.update.assert_not_awaited()
+
+
+def test_create_access_group_hashes_raw_assigned_key_ids(client_and_mocks: _ClientAndMocks) -> None:
+    """Create hashes raw sk- key values, deduplicates them against their hash, and syncs the hashed token."""
+    client, mock_prisma, mock_access_group_table, *_ = client_and_mocks
+    mock_key_table = mock_prisma.db.litellm_verificationtoken
+
+    raw_key = "-".join(("sk", "live", "raw", "123"))
+    hashed_key = sha256(raw_key.encode()).hexdigest()
+    key_record = types.SimpleNamespace(token=hashed_key, access_group_ids=[], key_alias="raw-alias")
+    mock_key_table.find_many = AsyncMock(return_value=[key_record])
+    mock_key_table.find_unique = AsyncMock(return_value=key_record)
+
+    resp = client.post(
+        "/v1/access_group",
+        json={"access_group_name": "new-group", "assigned_key_ids": [raw_key, hashed_key]},
+    )
+    assert resp.status_code == 201
+    assert resp.json()["assigned_key_ids"] == [hashed_key]
+    assert mock_access_group_table.create.call_args.kwargs["data"]["assigned_key_ids"] == [hashed_key]
+    mock_key_table.find_unique.assert_awaited_once_with(where={"token": hashed_key})
+    mock_key_table.update.assert_awaited_once()
+    assert mock_key_table.update.call_args.kwargs["where"] == {"token": hashed_key}
+
+
+def test_create_access_group_rejects_nonexistent_raw_key_without_echoing_raw_value(
+    client_and_mocks: _ClientAndMocks,
+) -> None:
+    """Create rejects an unknown raw sk- key with HTTP 400 using its hash so the raw key is not echoed."""
+    client, mock_prisma, mock_access_group_table, *_ = client_and_mocks
+    mock_key_table = mock_prisma.db.litellm_verificationtoken
+    mock_key_table.find_many = AsyncMock(return_value=[])
+
+    raw_key = "-".join(("sk", "missing", "secret", "456"))
+    hashed_key = sha256(raw_key.encode()).hexdigest()
+
+    resp = client.post(
+        "/v1/access_group",
+        json={"access_group_name": "new-group", "assigned_key_ids": [raw_key]},
+    )
+    assert resp.status_code == 400
+    assert raw_key not in resp.text
+    assert resp.json()["detail"] == f"Unknown key ids: {hashed_key}"
+    mock_access_group_table.create.assert_not_awaited()
+    mock_key_table.update.assert_not_awaited()
 
 
 def test_create_access_group_rejects_nonexistent_team(client_and_mocks):
@@ -1344,7 +1415,9 @@ def test_update_access_group_syncs_added_keys(client_and_mocks):
 
     key_record = MagicMock()
     key_record.token = "new-token"
+    key_record.key_alias = None
     key_record.access_group_ids = []
+    mock_key_table.find_many = AsyncMock(return_value=[_make_key_record("old-token"), key_record])
     mock_key_table.find_unique = AsyncMock(return_value=key_record)
 
     resp = client.put(
@@ -1360,6 +1433,67 @@ def test_update_access_group_syncs_added_keys(client_and_mocks):
     assert "ag-update" in call_kwargs["data"]["access_group_ids"]
 
 
+def test_update_access_group_rejects_nonexistent_key(client_and_mocks: _ClientAndMocks) -> None:
+    """Update refuses to store a key id that does not resolve to a key row and leaves the group untouched."""
+    client, mock_prisma, mock_access_group_table, *_ = client_and_mocks
+    mock_key_table = mock_prisma.db.litellm_verificationtoken
+
+    existing = _make_access_group_record(access_group_id="ag-update", assigned_key_ids=["old-token"])
+    mock_access_group_table.find_unique = AsyncMock(return_value=existing)
+    mock_key_table.find_many = AsyncMock(return_value=[_make_key_record("old-token")])
+
+    resp = client.put(
+        "/v1/access_group/ag-update",
+        json={"assigned_key_ids": ["old-token", "key-ghost"]},
+    )
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == "Unknown key ids: key-ghost"
+    mock_access_group_table.update.assert_not_awaited()
+    mock_key_table.update.assert_not_awaited()
+
+
+def test_update_access_group_returns_404_when_group_missing_even_with_nonexistent_key(
+    client_and_mocks: _ClientAndMocks,
+) -> None:
+    """Update reports 404 for a missing group before rejecting unknown key ids."""
+    client, mock_prisma, mock_access_group_table, *_ = client_and_mocks
+    mock_access_group_table.find_unique = AsyncMock(return_value=None)
+    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
+
+    resp = client.put(
+        "/v1/access_group/missing-ag",
+        json={"assigned_key_ids": ["key-ghost"]},
+    )
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == "Access group 'missing-ag' not found"
+    mock_access_group_table.update.assert_not_awaited()
+
+
+def test_update_access_group_hashes_raw_assigned_key_ids(client_and_mocks: _ClientAndMocks) -> None:
+    """Update hashes raw sk- keys before storing and syncing key membership."""
+    client, mock_prisma, mock_access_group_table, *_ = client_and_mocks
+    mock_key_table = mock_prisma.db.litellm_verificationtoken
+
+    raw_key = "-".join(("sk", "update", "raw", "789"))
+    hashed_key = sha256(raw_key.encode()).hexdigest()
+    existing = _make_access_group_record(access_group_id="ag-update", assigned_key_ids=[])
+    mock_access_group_table.find_unique = AsyncMock(return_value=existing)
+    key_record = types.SimpleNamespace(token=hashed_key, access_group_ids=[], key_alias=None)
+    mock_key_table.find_many = AsyncMock(return_value=[key_record])
+    mock_key_table.find_unique = AsyncMock(return_value=key_record)
+
+    resp = client.put(
+        "/v1/access_group/ag-update",
+        json={"assigned_key_ids": [raw_key]},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["assigned_key_ids"] == [hashed_key]
+    assert mock_access_group_table.update.call_args.kwargs["data"]["assigned_key_ids"] == [hashed_key]
+    mock_key_table.find_unique.assert_awaited_once_with(where={"token": hashed_key})
+    mock_key_table.update.assert_awaited_once()
+    assert mock_key_table.update.call_args.kwargs["where"] == {"token": hashed_key}
+
+
 def test_update_access_group_syncs_removed_keys(client_and_mocks):
     """Update removes access_group_id from de-assigned keys."""
     client, mock_prisma, mock_access_group_table, mock_cache, mock_proxy_logging = client_and_mocks
@@ -1371,6 +1505,7 @@ def test_update_access_group_syncs_removed_keys(client_and_mocks):
     key_to_remove = MagicMock()
     key_to_remove.token = "remove-token"
     key_to_remove.access_group_ids = ["ag-update"]
+    mock_key_table.find_many = AsyncMock(return_value=[_make_key_record("keep-token"), key_to_remove])
     mock_key_table.find_unique = AsyncMock(return_value=key_to_remove)
 
     resp = client.put(
