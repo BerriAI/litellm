@@ -98,17 +98,17 @@ def _object_stream_overruns(stream: object, data: bytes) -> bool:
 
 
 class ChargedPdfReader(PdfReader):  # pyright: ignore[reportUntypedBaseClass]  # pypdf is an optional extra the type-check env lacks
-    """A PdfReader that reads the file `open_file` opens, handing it the count of cross-reference entries pypdf holds,
-    and hands `charge` each object stream's decoded length before every read from it pypdf has not cached, since pypdf
-    re-reads the stream's whole index for each such read, objects the stream does not hold included, and that hands
-    `charge_parsing` a stream's decoded bytes before the first, when it and pypdf parse every object in it, and refuses
-    a stream whose objects run into each other. Where `xref_entries` is given, it caps the entries pypdf parses, every
-    cross-reference stream is decoded through `decode` before pypdf does and charged a unit per 64 bytes, as zlib
-    decodes it, a rebuild past the cap charges past any work limit, as does one still going once the work is spent,
-    and each object stream a rebuild finds is decoded and charged first, as is the copy pypdf decodes. A pypdf too old
-    to take the cap charges past any work limit. Each page the page tree reaches charges a unit per entry pypdf copies
-    into it, before the copy, since a page the tree reaches many times is copied each time, and each node of pages
-    the tree reaches charges two units per kid it lists, before pypdf walks them."""
+    """A PdfReader that reads the file `open_file` opens, handing it the count of cross-reference entries pypdf holds.
+    Where `xref_entries` is given, it hands `charge` each object stream's decoded length before every read from it pypdf
+    has not cached, since pypdf re-reads the stream's whole index for each such read, objects the stream does not hold
+    included, hands `charge_parsing` a stream's decoded bytes before the first, when it and pypdf parse every object in
+    it, refuses a stream whose objects run into each other, and caps the entries pypdf parses, every cross-reference
+    stream is decoded through `decode` before pypdf does and charged a unit per 64 bytes, as zlib decodes it, a rebuild
+    past the cap charges past any work limit, as does one still going once the work is spent, and each object stream a
+    rebuild finds is decoded and charged first, as is the copy pypdf decodes. A pypdf too old to take the cap charges
+    past any work limit. Each page the page tree reaches charges a unit per entry pypdf copies into it, before the copy,
+    since a page the tree reaches many times is copied each time, and each node of pages the tree reaches charges two
+    units per kid it lists, before pypdf walks them."""
 
     xref: Mapping[int, Mapping[int, int]]
     xref_objStm: Mapping[int, tuple[int, int]]
@@ -138,6 +138,8 @@ class ChargedPdfReader(PdfReader):  # pyright: ignore[reportUntypedBaseClass]  #
         super().__init__(open_file(self._xref_entry_count), **limits)  # pyright: ignore[reportUnknownMemberType]  # pypdf is an optional extra the type-check env lacks
 
     def get_object(self, indirect_reference: int | _Reference) -> object:
+        if not self._charges:
+            return self._read_object(indirect_reference)
         idnum, generation = (
             (indirect_reference, 0)
             if isinstance(indirect_reference, int)

@@ -4002,6 +4002,13 @@ def test_a_pdf_whose_object_stream_entries_run_into_the_next_entry_has_no_count_
     assert _counts_within_pdf_work(_pdf_with_object_stream(b"9 0 8 4 ", b"(x) (y)"), 10**6)
 
 
+@pytest.mark.parametrize("index", [b"9 0 8 1 ", b"9 0 8 +1 "], ids=["offsets", "signed_offset"])
+def test_a_pdf_whose_stored_objects_overlap_keeps_its_page_count_outside_a_hold(index: bytes):
+    assert _pdf_cost("", _pdf_with_object_stream(index, b"((x))")) == _pdf_cost(
+        "", _pdf_with_object_stream(b"9 0 8 4 ", b"(x) (y)")
+    )
+
+
 def _without_a_usable_startxref(pdf_base64: str, trailing: bytes = b"") -> str:
     before, _, _ = base64.b64decode(pdf_base64).rpartition(b"startxref\n")
     return base64.b64encode(before + trailing + b"startxref\n1\n%%EOF\n").decode()
