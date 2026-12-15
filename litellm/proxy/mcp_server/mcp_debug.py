@@ -34,7 +34,7 @@ Response headers returned (all values are masked for safety):
         is true when additional servers were omitted. No credentials are included.
 
     x-mcp-debug-outbound-url
-        The upstream MCP server URL that will receive the request.
+        Origin (scheme, host, port) of the upstream MCP server URL.
 
     x-mcp-debug-server-auth-type
         The ``auth_type`` configured on the MCP server (e.g. ``oauth2``,
@@ -324,7 +324,7 @@ class MCPDebug:
         debug[f"{_RESPONSE_HEADER_PREFIX}-auth-resolution"] = auth_resolution
 
         # --- Server info ---
-        debug[f"{_RESPONSE_HEADER_PREFIX}-outbound-url"] = server_url or "(unknown)"
+        debug[f"{_RESPONSE_HEADER_PREFIX}-outbound-url"] = _outbound_url_label(server_url)
         debug[f"{_RESPONSE_HEADER_PREFIX}-server-auth-type"] = server_auth_type or "(none)"
 
         return debug
@@ -422,6 +422,16 @@ def _safe_text(value: str, limit: int = _BODY_PREVIEW_CHARS) -> str:
 
 def safe_upstream_url(url: httpx.URL | httpx2.URL) -> str:
     return _safe_text(str(url.copy_with(username="", password="", path="/", query=None, fragment=None)))
+
+
+def _outbound_url_label(server_url: str | None) -> str:
+    if not server_url:
+        return "(unknown)"
+    try:
+        url: Final = httpx.URL(server_url)
+    except httpx.InvalidURL:
+        return "(unknown)"
+    return safe_upstream_url(url).removesuffix("/") or "(unknown)"
 
 
 def _sensitive_field(key: str) -> bool:

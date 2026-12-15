@@ -55,7 +55,7 @@ const isRoutable = async (
 
 const test = base.extend<{ decisionsModel: string }>({
   decisionsModel: async ({ request }, use) => {
-    const name = `e2e-decisions-header-${uniqueSuffix()}`;
+    const name = `e2e-dec-${uniqueSuffix().slice(-6)}`;
     const created = await request.post("/model/new", {
       headers: adminHeaders(),
       data: {
