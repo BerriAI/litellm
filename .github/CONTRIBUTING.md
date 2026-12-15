@@ -200,7 +200,7 @@ make help                       # Show all available commands
 make install-dev               # Install development dependencies
 make install-proxy-dev         # Install proxy development dependencies
 make install-test-deps         # Install the full local test environment
-make run-proxy                 # Start the local proxy with ./config.yaml and .env if present
+make run-proxy                 # Install proxy dependencies and start the local proxy with ./config.yaml and .env if present
 make format                    # Apply ruff format code formatting
 make format-check              # Check ruff format formatting (matches CI)
 make lint                      # Run all linting checks
@@ -292,10 +292,7 @@ Provider work (a new provider, a new parameter, a new usage or cost field) is th
 To run the proxy server locally:
 
 ```bash
-# Install proxy dependencies, skip this when make bootstrap already set up the tree
-make install-proxy-dev
-
-# Start the proxy server with ./config.yaml (when it exists) and .env, generating the Prisma client first if it is out of date
+# Install the proxy dependencies, then start the proxy server with ./config.yaml (when it exists) and .env
 make run-proxy
 
 # Pass any other proxy flags through ARGS, a later --config wins over ./config.yaml

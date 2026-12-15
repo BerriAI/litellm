@@ -16,7 +16,7 @@
 help:
 	@echo "Available commands:"
 	@echo "  make bootstrap          - Provision a fresh clone/worktree"
-	@echo "  make run-proxy          - Start the local LiteLLM proxy with config.yaml and .env if present, once make bootstrap or make install-proxy-dev has run (more flags: ARGS=\"--reload\")"
+	@echo "  make run-proxy          - Install the proxy dependencies and start the local LiteLLM proxy with config.yaml and .env if present (more flags: ARGS=\"--reload\")"
 	@echo "  make install-dev        - Install development dependencies"
 	@echo "  make install-proxy-dev  - Install proxy development dependencies"
 	@echo "  make install-dev-ci     - Install dev dependencies (CI-compatible, pins OpenAI)"
@@ -370,7 +370,10 @@ test-llm-translation-single: install-test-deps
 test-llm-translation-flush-vcr-cache:
 	$(UV_RUN) python tests/_flush_vcr_cache.py
 
+ARGS :=
+
 run-proxy:
 	$(if $(wildcard config.yaml),,$(info No config.yaml in the repo root so run-proxy passes no --config of its own))
+	$(UV) sync --inexact --frozen --extra proxy --group proxy-dev
 	-$(UV_RUN) python litellm/scripts/prisma_generate_if_needed.py
 	$(UV_RUN) python litellm/proxy/proxy_cli.py $(if $(wildcard config.yaml),--config config.yaml,) $(ARGS)
