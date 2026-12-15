@@ -135446,5 +135446,46 @@
         "supported_output_modalities": [
             "video"
         ]
+    },
+    "fal_ai/pixverse/v7/text-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution, audio generation included at no extra charge; output_cost_per_second is the default resolution 720p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.07104,
+        "output_cost_per_second_1080p": 0.14208,
+        "output_cost_per_second_2k": 0.2664,
+        "output_cost_per_second_480p": 0.03552,
+        "output_cost_per_second_720p": 0.07104,
+        "source": "https://fal.ai/models/pixverse/v7/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/pixverse/v7/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution, audio generation included at no extra charge; output_cost_per_second is the default resolution 720p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.07104,
+        "output_cost_per_second_1080p": 0.14208,
+        "output_cost_per_second_2k": 0.2664,
+        "output_cost_per_second_480p": 0.03552,
+        "output_cost_per_second_720p": 0.07104,
+        "source": "https://fal.ai/models/pixverse/v7/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
     }
 }
