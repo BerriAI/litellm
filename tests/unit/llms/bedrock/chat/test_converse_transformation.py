@@ -2141,6 +2141,7 @@ _APPLICATION_PROFILE_ARN: Final = "arn:aws:bedrock:us-west-2:123456789012:applic
     "model, optional_params, litellm_params, replays_redacted",
     [
         ("us.anthropic.claude-sonnet-4-6", {}, {}, True),
+        ("in.anthropic.claude-sonnet-5", {}, {}, True),
         ("arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-sonnet-4-6", {}, {}, True),
         ("anthropic.claude-sonnet-4-6", {"model_id": _APPLICATION_PROFILE_ARN}, {}, True),
         (_APPLICATION_PROFILE_ARN, {}, {"base_model": "anthropic.claude-sonnet-4-6"}, True),
@@ -12159,6 +12160,29 @@ def test_converse_carries_prompt_cache_breakpoint_to_cache_point():
     assert request["messages"] == [
         {"role": "user", "content": [{"text": "Hello"}, {"cachePoint": {"type": "default"}}]}
     ]
+
+
+def test_india_inference_profile_takes_prompt_cache_breakpoints_like_the_global_profile():
+    def transform(model: str) -> dict:
+        return litellm.AmazonConverseConfig()._transform_request(
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "text", "text": "You are terse.", "prompt_cache_breakpoint": {"mode": "explicit"}}
+                    ],
+                },
+                {"role": "user", "content": "Hello"},
+            ],
+            optional_params={},
+            litellm_params={},
+        )
+
+    india: Final = transform("in.anthropic.claude-haiku-4-5-20251001-v1:0")
+
+    assert india == transform("global.anthropic.claude-haiku-4-5-20251001-v1:0")
+    assert india["system"] == [{"text": "You are terse."}, {"cachePoint": {"type": "default"}}]
 
 
 def test_converse_keeps_the_first_and_last_prompt_cache_breakpoints_within_the_cap():
