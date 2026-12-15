@@ -43,22 +43,21 @@ export const filterTeamModelsByOrganization = (
 ): string[] => {
   const directOrganizationModels = new Set(organizationModels);
   const allowedConcrete = new Set<string>();
-  const wildcardPatterns: string[] = [];
+  const directWildcardPatterns: string[] = [];
 
-  const addAllowedEntry = (entry: string) => {
+  for (const entry of organizationModels) {
     if (entry.includes("*")) {
-      wildcardPatterns.push(entry);
+      directWildcardPatterns.push(entry);
     } else {
       allowedConcrete.add(entry);
     }
-  };
 
-  for (const entry of organizationModels) {
-    addAllowedEntry(entry);
     const members = accessGroupMembers?.get(entry);
     if (members) {
       for (const member of members) {
-        addAllowedEntry(member);
+        if (!member.includes("*")) {
+          allowedConcrete.add(member);
+        }
       }
     }
   }
@@ -67,6 +66,8 @@ export const filterTeamModelsByOrganization = (
     if (model.includes("*")) {
       return directOrganizationModels.has(model);
     }
-    return allowedConcrete.has(model) || wildcardPatterns.some((pattern) => matchesWildcardPattern(model, pattern));
+    return (
+      allowedConcrete.has(model) || directWildcardPatterns.some((pattern) => matchesWildcardPattern(model, pattern))
+    );
   });
 };
