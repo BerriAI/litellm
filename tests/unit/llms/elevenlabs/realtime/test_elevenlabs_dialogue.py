@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import datetime, timezone
 from typing import Final
@@ -183,6 +184,63 @@ async def test_a_failed_write_does_not_count_as_synthesized_text() -> None:
             await _send(config, backend, _append("This did not reach the server"))
     assert config.unbilled_response_on_session_close(MODEL) is None
     assert upstream.closed
+
+
+@pytest.mark.parametrize("completion_during_flush", (False, True))
+async def test_a_turn_completed_during_flush_starts_the_next_turn_and_bills_each_once(
+    completion_during_flush: bool, logger: Logging
+) -> None:
+    flush_sent: Final = asyncio.Event()
+    resume_send: Final = asyncio.Event()
+
+    class BackpressuredUpstream(FakeUpstream):
+        async def send(self, message: str | bytes) -> None:
+            await super().send(message)
+            if json.loads(message).get("flush"):
+                flush_sent.set()
+                await resume_send.wait()
+
+    upstream: Final = BackpressuredUpstream()
+    config: Final = ElevenLabsDialogueConfig(
+        ElevenLabsDialogueOptions(voice="speaker"), connect=RecordingConnect(upstream)
+    )
+    backend: Final = await config.open_backend("wss://example.test", {})
+    async with backend:
+        await _send(config, backend, _append("First"))
+        await backend.recv()
+        sending: Final = asyncio.create_task(_send(config, backend, '{"type":"response.create"}'))
+        try:
+            await asyncio.wait_for(flush_sent.wait(), 2)
+            if not completion_during_flush:
+                resume_send.set()
+                await sending
+            upstream.incoming.put_nowait('{"audio":"AQI=","is_final_audio_for_turn":true}')
+            first: Final = _events(config, logger, await backend.recv())
+            resume_send.set()
+            await sending
+            await _send(config, backend, _append("Second", " segment"))
+            await _send(config, backend, '{"type":"session.close"}')
+            upstream.incoming.put_nowait('{"audio":"AwQ=","is_final":true}')
+            second: Final = _events(config, logger, await backend.recv())
+        finally:
+            sending.cancel()
+            await asyncio.gather(sending, return_exceptions=True)
+
+    assert json.loads(upstream.sent[3]) == {
+        "inputs": [
+            {"text": "Second", "voice_id": "speaker", "new_turn": True},
+            {"text": " segment", "voice_id": "speaker"},
+        ]
+    }
+    assert first[-1]["response"]["id"] != second[-1]["response"]["id"]
+    assert [
+        first[-1]["response"]["usage"]["input_characters"],
+        second[-1]["response"]["usage"]["input_characters"],
+    ] == [
+        len("First"),
+        len("Second segment"),
+    ]
+    assert config.unbilled_response_on_session_close(MODEL) is None
 
 
 async def test_provider_refusal_is_redacted_and_does_not_create_spend(logger: Logging) -> None:

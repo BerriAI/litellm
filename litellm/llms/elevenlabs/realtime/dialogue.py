@@ -255,9 +255,9 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         if message == DIALOGUE_KEEP_ALIVE:
             return
         if message in (DIALOGUE_FLUSH, DIALOGUE_CLOSE):
+            self._new_turn = True
             if self._characters:
                 self._flushed.append(self._characters)
-                self._new_turn = True
                 self._characters = 0
             return
         inputs: Final = json_object(message).get("inputs")
