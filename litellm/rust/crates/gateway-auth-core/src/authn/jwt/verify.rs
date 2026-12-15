@@ -508,7 +508,7 @@ async fn cached_with_stale_fallback(
         host.cache_document(&refreshing_key, &Value::Bool(false), refresh_window)
             .await?;
         if !matches!(refreshed, Ok(Err(KeyFailure::Unreachable { .. }))) {
-            host.cache_document(
+            host.replace_document(
                 &refused_key,
                 &json!(epoch_seconds(now)),
                 self::ttl(ttl + stale_ttl),
@@ -1174,10 +1174,10 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
     }
 
     fn writes(host: &ScriptedHost, key: &str) -> Vec<String> {
-        let set = format!("set {key} ");
+        let (set, replace) = (format!("set {key} "), format!("replace {key} "));
         host.calls()
             .into_iter()
-            .filter(|call| call.starts_with(&set))
+            .filter(|call| call.starts_with(&set) || call.starts_with(&replace))
             .collect()
     }
 
@@ -1844,6 +1844,26 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
                 Err(Error::HostFailed),
                 Err(Error::HostFailed),
                 vec![format!("fetch {JWKS}"), format!("fetch {JWKS}")]
+            )
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_refusal_replaces_the_refusal_marker_for_the_whole_stale_window(
+        settings: JwtSettings,
+    ) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let refused_key = format!("litellm_jwks_refused_{keys_key}");
+        let host = with_cache(host(&[]), &usable_copy(&keys_key));
+
+        let refused = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
+
+        assert_eq!(
+            (refused.map(|_| ()), writes(&host, &refused_key)),
+            (
+                Err(Error::HostFailed),
+                vec![format!("replace {refused_key} 4200")]
             )
         );
     }

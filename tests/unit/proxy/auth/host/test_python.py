@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 import httpx
 import jwt
 import pytest
+import time_machine
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import Request
 
@@ -19,6 +20,7 @@ from litellm import Router
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm_enterprise.enterprise_callbacks.send_emails.smtp_email import SMTPEmailLogger
 from litellm.caching.dual_cache import DualCache
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler
 from litellm.models.team import LiteLLM_TeamTableCachedObj, Member
@@ -350,6 +352,18 @@ async def test_a_cached_jwks_is_not_fetched_again() -> None:
     _ = await _authorize(token, "/key/generate", cache, jwks, jwks_cache=jwks_cache)
 
     assert jwks.fetches == 1
+
+
+@pytest.mark.asyncio
+async def test_a_document_rewritten_to_replace_its_ttl_outlives_the_first_writes_expiry() -> None:
+    host: Final = _host(jwks_cache=DualCache(in_memory_cache=InMemoryCache()))
+    with time_machine.travel(0, tick=False) as traveller:
+        await host.cache_document("marker", 0, 16, replace_ttl=False)
+        traveller.shift(10)
+        await host.cache_document("marker", 10, 16, replace_ttl=True)
+        traveller.shift(10)
+
+        assert await host.cached_document("marker") == 10
 
 
 @pytest.mark.asyncio

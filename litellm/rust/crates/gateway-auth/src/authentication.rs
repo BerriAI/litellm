@@ -336,6 +336,14 @@ mod tests {
         ) -> Result<(), auth_core::Error> {
             Ok(())
         }
+        async fn replace_document(
+            &self,
+            _: &str,
+            _: &Value,
+            _: Duration,
+        ) -> Result<(), auth_core::Error> {
+            Ok(())
+        }
         async fn cached_key_mapping(
             &self,
             _: MappedClaim<'_>,

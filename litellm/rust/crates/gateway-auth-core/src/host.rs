@@ -169,6 +169,15 @@ pub trait AuthHost: Send + Sync {
         ttl: Duration,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 
+    /// `cache_document` whose `ttl` also replaces the expiry of a copy that is still cached,
+    /// which a `cache_document` write may keep.
+    fn replace_document(
+        &self,
+        key: &str,
+        value: &Value,
+        ttl: Duration,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+
     /// What the auth cache holds for `claim`: the hash of the key it maps to, or a sentinel.
     /// Management endpoints evict it under the key the host caches the claim by.
     fn cached_key_mapping(

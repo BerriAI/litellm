@@ -422,6 +422,13 @@ impl AuthHost for RustAuthHost {
         Ok(())
     }
 
+    async fn replace_document(&self, key: &str, value: &Value, ttl: Duration) -> Result<(), Error> {
+        self.jwt_io("replace_document")?
+            .cache_document(key, value, ttl)
+            .await;
+        Ok(())
+    }
+
     async fn cached_key_mapping(&self, claim: MappedClaim<'_>) -> Result<Option<Value>, Error> {
         Ok(self
             .store("cached_key_mapping")?

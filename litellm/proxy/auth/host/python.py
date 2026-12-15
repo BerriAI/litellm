@@ -578,8 +578,8 @@ class PythonAuthHost:
         return _DECODED_JSON.validate_python(await self.jwks_cache.async_get_cache(key))
 
     @with_service_target(AUTH_OBJECTS_TARGET)
-    async def cache_document(self, key: str, value: object, ttl_seconds: float) -> None:
-        await self.jwks_cache.async_set_cache(key=key, value=value, ttl=ttl_seconds)
+    async def cache_document(self, key: str, value: object, ttl_seconds: float, replace_ttl: bool) -> None:
+        await self.jwks_cache.async_set_cache(key=key, value=value, ttl=ttl_seconds, replace_ttl=replace_ttl)
 
     @with_service_target(AUTH_OBJECTS_TARGET)
     async def cached_key_mapping(self, claim_field: str, claim_value: str, issuer: str | None) -> object:

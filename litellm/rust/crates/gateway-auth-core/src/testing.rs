@@ -137,8 +137,8 @@ impl ScriptedHost {
         Ok(self.json_cache.lock().unwrap().get(key).cloned())
     }
 
-    fn cache(&self, key: &str, value: &Value, ttl: Duration) -> Result<(), Error> {
-        self.record(format!("set {key} {}", ttl.as_secs_f64()));
+    fn cache(&self, write: &str, key: &str, value: &Value, ttl: Duration) -> Result<(), Error> {
+        self.record(format!("{write} {key} {}", ttl.as_secs_f64()));
         self.json_cache
             .lock()
             .unwrap()
@@ -330,7 +330,10 @@ impl AuthHost for ScriptedHost {
         self.get_cached(key)
     }
     async fn cache_document(&self, key: &str, value: &Value, ttl: Duration) -> Result<(), Error> {
-        self.cache(key, value, ttl)
+        self.cache("set", key, value, ttl)
+    }
+    async fn replace_document(&self, key: &str, value: &Value, ttl: Duration) -> Result<(), Error> {
+        self.cache("replace", key, value, ttl)
     }
     async fn cached_key_mapping(&self, claim: MappedClaim<'_>) -> Result<Option<Value>, Error> {
         self.get_cached(&mapping_key(claim))
@@ -341,7 +344,7 @@ impl AuthHost for ScriptedHost {
         value: &Value,
         ttl: Duration,
     ) -> Result<(), Error> {
-        self.cache(&mapping_key(claim), value, ttl)
+        self.cache("set", &mapping_key(claim), value, ttl)
     }
     async fn forget_key_mapping(&self, claim: MappedClaim<'_>) -> Result<(), Error> {
         let key = mapping_key(claim);
