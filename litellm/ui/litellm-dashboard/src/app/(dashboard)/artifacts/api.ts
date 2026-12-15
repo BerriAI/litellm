@@ -52,3 +52,10 @@ export const searchInvitableUsers = async (search: string): Promise<ArtifactReci
 export const deleteArtifact = async (artifactId: string): Promise<void> => {
   await fetchClient.DELETE("/artifact/{artifact_id}", { params: { path: { artifact_id: artifactId } } });
 };
+
+export type ArtifactDomains = components["schemas"]["ArtifactDomains"];
+
+export async function saveArtifactDomains(changes: Partial<ArtifactDomains>) {
+  const body = Object.fromEntries(Object.entries(changes).map(([field, domains]) => [`artifact_${field}`, domains]));
+  await fetchClient.PATCH("/update/ui_settings", { body });
+}
