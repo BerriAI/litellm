@@ -505,6 +505,7 @@ async def new_organization(
             status_code=400,
             detail={"error": f"soft_budget must be a non-negative finite number. Received: {data.soft_budget}"},
         )
+    validate_budget_duration(data.budget_duration)
 
     user_object_correct_type: LiteLLM_UserTable | None = None
 
