@@ -27,7 +27,7 @@ from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues, ResponsesAPIOptionalRequestParams
 from litellm.types.utils import ProviderSpecificModelInfo
 
-from .json_loader import AcceptedValue, SimpleProviderConfig
+from .json_loader import AcceptedValue, JSONProviderRegistry, SimpleProviderConfig
 
 if TYPE_CHECKING:
     from litellm.llms.openai_like.responses.transformation import OpenAILikeResponsesConfig
@@ -55,21 +55,31 @@ def web_search_requests_from_tool_usage(payload: object) -> int | None:
     return calls if calls > 0 else None
 
 
+_CHAT_MODES: Final = frozenset({None, "chat", "responses"})
+
+
 @VersionCached
-def _may_have_shipped_row(model: str, provider_slug: str) -> bool | FailedLookup[bool]:
+def _listed_or_not_chat(model: str, provider_slug: str) -> bool | FailedLookup[bool]:
     from litellm.utils import ModelInfoLookupMiss, lookup_catalog_model_info
 
     row: Final = lookup_catalog_model_info(model, provider_slug)
     if isinstance(row, ModelInfoLookupMiss):
         return FailedLookup(True) if row.tripped else False
-    return row["key"] in GetModelCostMap.loaded_model_cost_map()
+    return row["key"] in GetModelCostMap.loaded_model_cost_map() or row.get("mode") not in _CHAT_MODES
 
 
 def provider_info_for_model(model: str, provider: SimpleProviderConfig) -> ProviderSpecificModelInfo:
     declared: Final = provider.provider_info.get("supports_function_calling")
-    if declared is not None or _may_have_shipped_row(model, provider.slug):
+    if declared is not None or _listed_or_not_chat(model, provider.slug):
         return provider.provider_info
     return {**provider.provider_info, "supports_function_calling": True}
+
+
+def unlisted_chat_model_provider(model: str, provider: str | None) -> str | None:
+    json_provider: Final = JSONProviderRegistry.get(provider) if provider else None
+    if json_provider is None or _listed_or_not_chat(model, json_provider.slug):
+        return None
+    return json_provider.slug
 
 
 def _flattened_messages(

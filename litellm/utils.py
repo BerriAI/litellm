@@ -7978,12 +7978,6 @@ def get_provider_info(model: str, custom_llm_provider: str | None) -> ProviderSp
     return provider_info_for_model(model, json_provider) or None
 
 
-def _json_provider_slug(provider: str | None) -> str | None:
-    from litellm.llms.openai_like.json_loader import JSONProviderRegistry
-
-    return provider if provider and JSONProviderRegistry.get(provider) else None
-
-
 _ABOVE_THRESHOLD_COST_KEY: Final = ABOVE_THRESHOLD_COST_KEY_PATTERN
 # TODO: project supports_sampling_params once a deployment's override of it stops leaking onto the shared model row
 _PUBLIC_MODEL_INFO_KEYS: Final = frozenset(ModelInfo.__required_keys__ | ModelInfo.__optional_keys__) - {
@@ -8549,8 +8543,12 @@ def _build_model_info(
     )
     _model_info: Final = looked_up.value if isinstance(looked_up, FailedLookup) else looked_up
 
+    from litellm.llms.openai_like.dynamic_config import unlisted_chat_model_provider
+
     provider_info: Final = get_provider_info(
-        model=model, custom_llm_provider=custom_llm_provider or _json_provider_slug(_model_info.get("litellm_provider"))
+        model=model,
+        custom_llm_provider=custom_llm_provider
+        or unlisted_chat_model_provider(model, _model_info.get("litellm_provider")),
     )
     if provider_info:
         for key, value in provider_info.items():

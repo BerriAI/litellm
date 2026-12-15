@@ -20,59 +20,25 @@ sys.path.insert(0, workspace_path)
 
 _SHIPPED_ROWS_THAT_DROP_TOOLS_WITHOUT_SAYING_SO: Final = frozenset(
     """
-    aihubmix/agnes-2.5-flash aihubmix/agnes-2.5-pro aihubmix/ernie-5.1 aihubmix/gemma-4-26b-a4b-it
-    aihubmix/gemma-4-31b-it aihubmix/glm-5v-turbo aihubmix/mai-thinking-1 aihubmix/mimo-v2-omni
-    aihubmix/mimo-v2-pro aihubmix/step-3.7-flash empiriolabs/aplomb-1 empiriolabs/perplexity-advanced-deep-research
-    empiriolabs/perplexity-deep-research empiriolabs/perplexity-pro-search empiriolabs/perplexity-sonar
-    empiriolabs/perplexity-sonar-pro empiriolabs/perplexity-sonar-reasoning-pro gmi/MiniMaxAI/MiniMax-M2
-    gmi/MiniMaxAI/MiniMax-M2.1 gmi/MiniMaxAI/MiniMax-M2.5 gmi/MiniMaxAI/MiniMax-M2.7 gmi/MiniMaxAI/MiniMax-M3
-    gmi/MiniMaxAI/MiniMax-M3.1-Flash gmi/Qwen/Qwen3-235B-A22B-FP8 gmi/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8
-    gmi/Qwen/Qwen3-235B-A22B-Thinking-2507-FP8 gmi/Qwen/Qwen3-30B-A3B gmi/Qwen/Qwen3-32B-FP8
-    gmi/Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8 gmi/Qwen/Qwen3-Next-80B-A3B-Instruct
-    gmi/Qwen/Qwen3-Next-80B-A3B-Thinking gmi/Qwen/Qwen3-VL-235B-A22B-Instruct-FP8 gmi/Qwen/Qwen3.5-122B-A10B
-    gmi/Qwen/Qwen3.5-27B gmi/Qwen/Qwen3.5-35B-A3B gmi/Qwen/Qwen3.5-397B-A17B gmi/Qwen/Qwen3.6-35B-A3B
-    gmi/Qwen/Qwen3.6-Plus gmi/Qwen/Qwen3.6-Plus-2026-04-02 gmi/Qwen/Qwen3.7-Max gmi/Qwen/Qwen3.8-27B
-    gmi/Qwen/Qwen3.8-Flash gmi/Qwen/Qwen3.8-Max gmi/Qwen/Qwen3.8-Max-0902 gmi/XiaomiMiMo/MiMo-V2.5
-    gmi/XiaomiMiMo/MiMo-V2.5-Pro gmi/XiaomiMiMo/MiMo-V2.6-Flash gmi/XiaomiMiMo/MiMo-V2.6-Pro
-    gmi/deepseek-ai/DeepSeek-Prover-V2-671B gmi/deepseek-ai/DeepSeek-R1 gmi/deepseek-ai/DeepSeek-R1-0528
-    gmi/deepseek-ai/DeepSeek-R1-Distill-Llama-70B gmi/deepseek-ai/DeepSeek-R1-Distill-Llama-8B
-    gmi/deepseek-ai/DeepSeek-R1-Distill-Qwen-14B gmi/deepseek-ai/DeepSeek-R1-Distill-Qwen-32B
-    gmi/deepseek-ai/DeepSeek-R1-Distill-Qwen-7B gmi/deepseek-ai/DeepSeek-V3.1
-    gmi/deepseek-ai/DeepSeek-V3.1-Terminus gmi/deepseek-ai/DeepSeek-V3.2-Exp gmi/deepseek-ai/DeepSeek-V3.2-Speciale
-    gmi/deepseek-ai/DeepSeek-V4-Flash gmi/deepseek-ai/DeepSeek-V4-Flash-0731 gmi/deepseek-ai/DeepSeek-V4-Pro-0813
-    gmi/deepseek-ai/DeepSeek-V4.1-Flash gmi/deepseek-ai/deepseek-v4-flash-vision-exp
-    gmi/deepseek-ai/deepseek-v4.1-flash-1017 gmi/gmicloud/Ripple-65B-Preview
-    gmi/google/gemini-3.1-flash-lite-preview gmi/google/gemini-3.1-pro-preview gmi/google/gemini-3.5-flash
-    gmi/google/gemini-3.5-flash-lite gmi/google/gemini-3.6-flash gmi/google/gemini-3.7-flash
-    gmi/google/gemini-3.8-flash gmi/google/gemini-4-argon gmi/google/gemini-4-carbon gmi/google/gemini-4-hydrogen
-    gmi/google/gemma-4-26b-a4b-it gmi/google/gemma-4-31b-it gmi/meta-llama/Llama-3.3-70B-Instruct
-    gmi/meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8 gmi/meta-llama/Llama-4-Scout-17B-16E-Instruct
-    gmi/moonshotai/Kimi-K2-Instruct-0905 gmi/moonshotai/Kimi-K2-Thinking gmi/moonshotai/Kimi-K2.5
-    gmi/moonshotai/Kimi-K2.6 gmi/moonshotai/kimi-k2.7-code gmi/moonshotai/kimi-k2.7-code-highspeed
-    gmi/moonshotai/kimi-k3 gmi/moonshotai/kimi-k3.1-pro gmi/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
-    gmi/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16 gmi/nvidia/nemotron-3-ultra-550b-a55b gmi/openai/gpt-5.4
-    gmi/openai/gpt-5.4-mini gmi/openai/gpt-5.4-nano gmi/openai/gpt-5.4-pro gmi/openai/gpt-5.5
-    gmi/openai/gpt-5.6-luna gmi/openai/gpt-5.6-sol gmi/openai/gpt-5.6-terra gmi/openai/gpt-6-astra
-    gmi/openai/gpt-6-luna gmi/openai/gpt-6-sol gmi/openai/gpt-6.1-sol gmi/openai/gpt-oss-120b
-    gmi/openai/gpt-oss-20b gmi/stepfun-ai/Step-3.7-Flash gmi/stepfun-ai/Step-5-Preview gmi/tencent/HunyuanOCR
-    gmi/tencent/hy3-preview gmi/x-ai/grok-4.5 gmi/xai/grok4.6 gmi/xai/grok4.7 gmi/zai-org/GLM-4.5-Air-FP8
-    gmi/zai-org/GLM-4.5-FP8 gmi/zai-org/GLM-4.6 gmi/zai-org/GLM-4.7-FP8 gmi/zai-org/GLM-4.7-Flash
-    gmi/zai-org/GLM-5-FP8 gmi/zai-org/GLM-5.1-FP8 gmi/zai-org/GLM-5.2-FP8 gmi/zai-org/GLM-5.3
-    gmi/zai-org/GLM-5.3-Flash llamagate/llava-7b sarvam/sarvam-m zerogpu/LFM2.5-1.2B-Instruct
+    empiriolabs/aplomb-1 empiriolabs/perplexity-advanced-deep-research empiriolabs/perplexity-deep-research
+    empiriolabs/perplexity-pro-search empiriolabs/perplexity-sonar empiriolabs/perplexity-sonar-pro
+    empiriolabs/perplexity-sonar-reasoning-pro sarvam/sarvam-m zerogpu/LFM2.5-1.2B-Instruct
     zerogpu/LFM2.5-1.2B-Thinking zerogpu/llama-3.2-3b-instruct-fast
     """.split()
 )
 
 
 def _drops_tools_without_saying_so(key: str, row: "Mapping[str, object]") -> bool:
-    from litellm.llms.openai_like.dynamic_config import create_config_class
+    from litellm import get_supported_openai_params
     from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 
     provider: Final = JSONProviderRegistry.get(str(row.get("litellm_provider")))
     if provider is None or row.get("mode") != "chat" or row.get("supports_function_calling") is not None:
         return False
-    model: Final = key.removeprefix(f"{provider.slug}/")
-    return "tools" not in create_config_class(provider)().get_supported_openai_params(model)
+    supported: Final = get_supported_openai_params(
+        model=key.removeprefix(f"{provider.slug}/"), custom_llm_provider=provider.slug
+    )
+    return supported is not None and "tools" not in supported
 
 
 class TestJSONProviderLoader:

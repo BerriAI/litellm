@@ -238,6 +238,23 @@ class TestToolParamsFollowTheModelMap:
         self._assert_tools_forwarded(config, "row-model", "tools_map", tools_forwarded)
         assert self._model_group_supports_function_calling("row-model", "tools_map") is tools_forwarded
 
+    @pytest.mark.parametrize("provider_supports_fc", [None, True], ids=["provider_silent", "provider_supported"])
+    @pytest.mark.parametrize("shipped", [True, False], ids=["shipped", "registered"])
+    def test_an_embedding_model_group_never_claims_tool_calling(
+        self, shipped: bool, provider_supports_fc: bool | None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        row: Final = {"litellm_provider": "tools_map", "mode": "embedding"}
+        if shipped:
+            monkeypatch.setattr(litellm, "model_cost", litellm.model_cost)
+            install_model_cost_map(
+                json.dumps({**GetModelCostMap.load_local_model_cost_map(), "tools_map/embed-model": row}).encode()
+            )
+        else:
+            monkeypatch.setitem(litellm.model_cost, "tools_map/embed-model", row)
+        self._registered_config("tools_map", monkeypatch, provider_supports_fc)
+
+        assert not self._model_group_supports_function_calling("embed-model", "tools_map")
+
     def test_a_row_the_map_cannot_read_drops_tools(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setitem(litellm.model_cost, "tools_map/unreadable-model", "not a model row")
         config: Final = self._registered_config("tools_map", monkeypatch)
