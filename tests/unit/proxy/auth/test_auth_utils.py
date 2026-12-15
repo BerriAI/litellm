@@ -6,6 +6,7 @@ import base64
 import logging
 import traceback
 from collections.abc import Callable, Mapping
+from types import MappingProxyType
 from typing import Final, Optional
 from unittest.mock import MagicMock, patch
 
@@ -34,9 +35,11 @@ from litellm.proxy.auth.auth_utils import (
     is_authentication_failure,
     is_request_body_safe,
     log_once_if_budget_reservation_disabled,
+    pre_db_read_auth_checks,
     refusals_fail_authentication,
     warn_once_if_custom_auth_skips_common_checks,
 )
+from litellm.proxy.common_utils.http_parsing_utils import populate_request_with_path_params, read_request_body
 from litellm.router import Router
 from litellm.types.utils import oauth_token_exchange_litellm_params, server_owned_wif_litellm_params
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
@@ -1032,6 +1035,91 @@ def _pass_through_endpoint():
 
     setattr(endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
     return endpoint
+
+
+_OAUTH_AUTHORIZE_PATH: Final = "/upstream/authorize"
+
+
+def _oauth_request(
+    query: bytes,
+    body: bytes = b"",
+    *,
+    path: str = _OAUTH_AUTHORIZE_PATH,
+    extra_scope: Mapping[str, object] = MappingProxyType({}),
+) -> Request:
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    return Request(
+        {
+            "type": "http",
+            "method": "POST" if body else "GET",
+            "path": path,
+            "headers": [(b"content-type", b"application/json")] if body else [],
+            "query_string": query,
+            **extra_scope,
+        },
+        receive,
+    )
+
+
+async def _check_oauth_request(
+    request: Request, monkeypatch: pytest.MonkeyPatch, *, parse_body: bool = True
+) -> Mapping[str, object]:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"allow_client_side_credentials": False})
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    body: Final = await read_request_body(request) if parse_body else {}
+    data: Final = populate_request_with_path_params(request_data=body, request=request)
+    await pre_db_read_auth_checks(request=request, request_data=data, route=request.url.path)
+    return data
+
+
+@pytest.mark.asyncio
+async def test_pass_through_keeps_oauth_query_for_upstream(monkeypatch: pytest.MonkeyPatch) -> None:
+    query: Final = b"response_type=code&client_id=test-client"
+    request: Final = _oauth_request(query, extra_scope={"endpoint": _pass_through_endpoint()})
+    data: Final = await _check_oauth_request(request, monkeypatch)
+    assert request.url.query == query.decode()
+    assert data == {"response_type": "code", "client_id": "test-client"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query,body,extra_scope",
+    [
+        pytest.param(b"", b'{"client_id": "body-client"}', {}, id="body"),
+        pytest.param(b"client_id=query-client", b'{"client_id": "body-client"}', {}, id="body-and-query"),
+        pytest.param(b"", b"", {"path_params": {"client_id": "path-client"}}, id="path-param"),
+    ],
+)
+async def test_pass_through_rejects_non_query_client_id(
+    monkeypatch: pytest.MonkeyPatch, query: bytes, body: bytes, extra_scope: Mapping[str, object]
+) -> None:
+    request: Final = _oauth_request(query, body, extra_scope={**extra_scope, "endpoint": _pass_through_endpoint()})
+    with pytest.raises(ValueError, match="client_id is not allowed"):
+        await _check_oauth_request(request, monkeypatch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path,query,field",
+    [
+        ("/v1/chat/completions", b"client_id=test-client", "client_id"),
+        ("/v1/vector_stores/vs_test/files", b"api_base=http://example.invalid/v1", "api_base"),
+    ],
+)
+async def test_native_routes_reject_query_overrides(
+    monkeypatch: pytest.MonkeyPatch, path: str, query: bytes, field: str
+) -> None:
+    with pytest.raises(ValueError, match=f"{field} is not allowed"):
+        await _check_oauth_request(_oauth_request(query, path=path), monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_pass_through_rejects_query_client_id_without_parsed_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    request: Final = _oauth_request(b"client_id=test-client", extra_scope={"endpoint": _pass_through_endpoint()})
+    with pytest.raises(ValueError, match="client_id is not allowed"):
+        await _check_oauth_request(request, monkeypatch, parse_body=False)
 
 
 def test_get_model_from_request_skips_pass_through_dispatched_request():
