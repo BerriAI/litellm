@@ -2,6 +2,7 @@ import asyncio
 import logging
 import threading
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from typing import Final
 
 import pytest
@@ -126,22 +127,37 @@ async def test_an_increment_counted_after_retire_still_reaches_redis():
         server.server_close()
 
 
-class _SlowToAnswerHandle(FakeUsageHandle):
-    def increment_remote(self, increments: Sequence[CounterIncrement]) -> asyncio.Future[list[float] | None]:
-        _ = super().increment_remote(increments)
-        return asyncio.get_running_loop().create_future()
+@dataclass
+class _SlowHandle(FakeUsageHandle):
+    counts_before_waiting: bool = False
+    released: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def increment_remote(self, increments: Sequence[CounterIncrement]) -> list[float] | None:  # pyright: ignore[reportIncompatibleMethodOverride]  # awaited either way
+        if self.counts_before_waiting:
+            return await self._count_then_wait(increments)
+        _ = await self.released.wait()
+        return await super().increment_remote(increments)
+
+    async def _count_then_wait(self, increments: Sequence[CounterIncrement]) -> list[float] | None:
+        counted: Final = await super().increment_remote(increments)
+        _ = await self.released.wait()
+        return counted
 
 
+@pytest.mark.parametrize("redis_counted_it_before_the_cancel", [True, False])
 @pytest.mark.asyncio
-async def test_a_push_cancelled_after_redis_counted_it_is_not_sent_again():
-    handle: Final = _SlowToAnswerHandle(redis={})
+async def test_a_push_cancelled_while_waiting_on_redis_is_counted_there_once(redis_counted_it_before_the_cancel: bool):
+    handle: Final = _SlowHandle(redis={}, counts_before_waiting=redis_counted_it_before_the_cancel)
     strategy: Final = _strategy(handle)
     await strategy._increment_value_in_current_window(_A, 1, 60)  # pyright: ignore[reportPrivateUsage]  # a step of the sync loop the strategy runs on a timer
     waiting_on_redis: Final = asyncio.ensure_future(strategy._push_in_memory_increments_to_redis())  # pyright: ignore[reportPrivateUsage]  # a step of the sync loop the strategy runs on a timer
     await asyncio.sleep(0)
+    await asyncio.sleep(0)
 
     _ = waiting_on_redis.cancel()
     _ = await asyncio.gather(waiting_on_redis, return_exceptions=True)
-    _ = await asyncio.wait_for(strategy._push_in_memory_increments_to_redis(), timeout=1)  # pyright: ignore[reportPrivateUsage]  # a step of the sync loop the strategy runs on a timer
+    handle.released.set()
+    _ = await strategy._push_in_memory_increments_to_redis()  # pyright: ignore[reportPrivateUsage]  # a step of the sync loop the strategy runs on a timer
+    await asyncio.sleep(0)
 
     assert handle.redis == {_A: 1}

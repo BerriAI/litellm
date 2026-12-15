@@ -1119,7 +1119,7 @@ async def test_update_settings_changed_routing_strategy_args_flushes_replaced_se
                 t
                 for t in asyncio.all_tasks()
                 if t.get_coro() is not None
-                and t.get_coro().__qualname__ == "BaseRoutingStrategy._push_in_memory_increments_to_redis"
+                and t.get_coro().__qualname__ == "BaseRoutingStrategy._drain_increments_after_retire"
             )
         )
 

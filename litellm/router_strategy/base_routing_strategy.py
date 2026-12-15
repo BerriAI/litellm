@@ -5,6 +5,7 @@ Base class across routing strategies to abstract commmon functions like batch in
 import asyncio
 import logging
 from abc import ABC
+from collections.abc import Sequence
 from typing import Final
 
 from litellm._internal_context import with_service_target
@@ -26,6 +27,7 @@ class BaseRoutingStrategy(ABC):
         self._sync_task: asyncio.Task[None] | None = None
         self._retired = False
         self._flush_after_retire: asyncio.Task[None] | None = None
+        self._pushes_in_flight: frozenset[asyncio.Future[Sequence[float] | None]] = frozenset()
         if should_batch_redis_writes:
             self.setup_sync_task(default_sync_interval)
 
@@ -46,6 +48,9 @@ class BaseRoutingStrategy(ABC):
     def cancel_sync_task(self) -> None:
         if self._sync_task is not None:
             self._sync_task.cancel()
+
+    def _forget_push(self, push: asyncio.Future[Sequence[float] | None]) -> None:
+        self._pushes_in_flight -= {push}
 
     def retire(self) -> None:
         self.cancel_sync_task()
@@ -142,7 +147,10 @@ class BaseRoutingStrategy(ABC):
                     for counter in dict.fromkeys(op.counter for op in queued)
                 )
 
-                increment_result: Final = await self.usage.increment_remote(compressed_queue)
+                push: Final = asyncio.ensure_future(self.usage.increment_remote(compressed_queue))
+                self._pushes_in_flight |= {push}
+                push.add_done_callback(self._forget_push)
+                increment_result: Final = await asyncio.shield(push)
 
                 if increment_result is not None:
                     return_result = {op.counter: total for op, total in zip(compressed_queue, increment_result)}
