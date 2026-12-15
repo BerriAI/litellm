@@ -39,20 +39,24 @@ use crate::{
         anthropic_request_errors_on_thinking_binding_mismatch, complete_anthropic_url,
         drop_unpaired_advisor_blocks, existing_betas, get_api_key, get_auth_header,
         has_advisor_tool, has_anthropic_credential, is_anthropic_invalid_thinking_block_error,
-        is_anthropic_thinking_binding_mismatch_error, is_anthropic_tool_use_id_pattern_error,
-        is_claude_strict_tools_rejection, is_tool_search_used, map_messages, merge_beta_headers,
-        messages_with_renamed_tool_use_ids, minted_oauth_environment,
-        optionally_handle_anthropic_oauth, requires_native_compaction_beta, strip_advisor_blocks,
+        is_anthropic_missing_leading_thinking_error, is_anthropic_thinking_binding_mismatch_error,
+        is_anthropic_tool_use_id_pattern_error, is_claude_strict_tools_rejection,
+        is_tool_search_used, map_messages, merge_beta_headers, messages_with_renamed_tool_use_ids,
+        minted_oauth_environment, optionally_handle_anthropic_oauth,
+        requires_native_compaction_beta, strip_advisor_blocks,
         strip_encrypted_reasoning_blocks_restoring_redacted_data, strip_raw_advisor_blocks,
         strip_raw_encrypted_reasoning_blocks, strip_raw_unsigned_thinking_blocks,
         strip_thinking_blocks_from_anthropic_messages_request, strip_unsigned_thinking_blocks,
-        tools_without_strict,
+        tools_without_strict, without_clear_thinking_edits,
     },
     base_llm::{
         auth::AuthScheme,
-        messages::transformation::{
-            FederatedEnvironment, Headers, MessagesAuth, MessagesDialect, MessagesEndpoint,
-            MessagesReply, ValidatedEnvironment,
+        messages::{
+            final_turn::raw_final_turn_opens_with_unsigned_thinking,
+            transformation::{
+                FederatedEnvironment, Headers, MessagesAuth, MessagesDialect, MessagesEndpoint,
+                MessagesReply, ValidatedEnvironment,
+            },
         },
     },
 };
@@ -306,10 +310,16 @@ pub fn should_retry_anthropic_messages_on_http_error(
     let caller_requested_this_error =
         anthropic_request_errors_on_thinking_binding_mismatch(request_body)
             && is_anthropic_thinking_binding_mismatch_error(error_text);
-    !caller_requested_this_error
-        && is_anthropic_invalid_thinking_block_error(error_text)
+    let lost_leading_thinking_to_the_strip =
+        is_anthropic_missing_leading_thinking_error(error_text)
+            && request_body.get("thinking").is_some()
+            && context.caller_final_turn_opens_with_unsigned_thinking
+            && !raw_final_turn_opens_with_unsigned_thinking(request_body.get("messages"));
+    let strips_an_invalid_thinking_block = is_anthropic_invalid_thinking_block_error(error_text)
         && strip_thinking_blocks_from_anthropic_messages_request(request_body.clone())
-            != *request_body
+            != *request_body;
+    !caller_requested_this_error
+        && (strips_an_invalid_thinking_block || lost_leading_thinking_to_the_strip)
 }
 
 pub fn transform_anthropic_messages_request_on_http_error(
@@ -318,7 +328,12 @@ pub fn transform_anthropic_messages_request_on_http_error(
     request_body: Value,
 ) -> RetriedRequest {
     let mut reasons = Vec::new();
-    let mut body = if status == 400 && is_anthropic_invalid_thinking_block_error(error_text) {
+    let mut body = if status == 400 && is_anthropic_missing_leading_thinking_error(error_text) {
+        reasons.push(RetryReason::ThinkingSignature);
+        strip_thinking_blocks_from_anthropic_messages_request(without_clear_thinking_edits(
+            request_body,
+        ))
+    } else if status == 400 && is_anthropic_invalid_thinking_block_error(error_text) {
         reasons.push(RetryReason::ThinkingSignature);
         strip_thinking_blocks_from_anthropic_messages_request(request_body)
     } else {
@@ -890,6 +905,7 @@ mod tests {
     use super::*;
     use crate::anthropic::common_utils::ENCRYPTED_REASONING_SIGNATURE_PREFIX;
     use crate::base_llm::messages::context::SupportedEffortTiers;
+    use crate::base_llm::messages::final_turn::final_turn_opens_with_unsigned_thinking;
     use litellm_http::request::header_values;
 
     type Env = &'static [(&'static str, &'static str)];
@@ -1888,6 +1904,7 @@ mod tests {
                     global_drop_params: false,
                     claude_base_model: false,
                     keeps_unsigned_thinking: false,
+                    caller_final_turn_opens_with_unsigned_thinking: false,
                 }
             );
             return;
@@ -2603,6 +2620,56 @@ mod tests {
                     }
                 };
                 retried != case["retried"].as_bool().unwrap() || transformed != expected
+            })
+            .map(|case| case["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(mismatched, Vec::<&str>::new());
+    }
+
+    #[rstest]
+    fn the_leading_thinking_retry_matches_the_cases_shared_with_python() {
+        let fixture: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/anthropic_messages_http_error_retry.json"
+        )))
+        .unwrap();
+        let table = &fixture["leading_thinking_retry"];
+        let status = u16::try_from(table["status"].as_u64().unwrap()).unwrap();
+        let cases = table["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        let mismatched: Vec<&str> = cases
+            .iter()
+            .filter(|case| {
+                let mut sent = table["request"].clone();
+                sent["messages"] = case["messages"].clone();
+                let mut body = sent.clone();
+                body["thinking"] = table["thinking"].clone();
+                if let Some(context_management) = case.get("context_management") {
+                    body["context_management"] = context_management.clone();
+                }
+                let mut retried_body = sent;
+                if let Some(kept) = case.get("retried_context_management") {
+                    retried_body["context_management"] = kept.clone();
+                }
+                let caller_messages = serde_json::from_value::<Vec<Recognized<Message>>>(
+                    case["caller_messages"].clone(),
+                )
+                .unwrap();
+                let context = MessagesTransformContext {
+                    caller_final_turn_opens_with_unsigned_thinking:
+                        final_turn_opens_with_unsigned_thinking(&caller_messages),
+                    ..MessagesTransformContext::default()
+                };
+                retry_anthropic_messages_after_http_error(
+                    status,
+                    case["error_text"].as_str().unwrap(),
+                    &body,
+                    &context,
+                ) != case["retried"].as_bool().unwrap().then(|| RetriedRequest {
+                    reasons: vec![RetryReason::ThinkingSignature],
+                    body: retried_body,
+                    recovered_error: None,
+                })
             })
             .map(|case| case["name"].as_str().unwrap())
             .collect();

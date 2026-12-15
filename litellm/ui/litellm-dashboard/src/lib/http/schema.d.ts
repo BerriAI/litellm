@@ -1424,56 +1424,6 @@ export interface paths {
         patch: operations["assemblyai_proxy_route_assemblyai__endpoint__patch"];
         trace?: never;
     };
-    "/assistants": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Assistants
-         * @description Returns a list of assistants.
-         *
-         *     API Reference docs - https://platform.openai.com/docs/api-reference/assistants/listAssistants
-         */
-        get: operations["get_assistants_assistants_get"];
-        put?: never;
-        /**
-         * Create Assistant
-         * @description Create assistant
-         *
-         *     API Reference docs - https://platform.openai.com/docs/api-reference/assistants/createAssistant
-         */
-        post: operations["create_assistant_assistants_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/assistants/{assistant_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        /**
-         * Delete Assistant
-         * @description Delete assistant
-         *
-         *     API Reference docs - https://platform.openai.com/docs/api-reference/assistants/createAssistant
-         */
-        delete: operations["delete_assistant_assistants__assistant_id__delete"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/audio/speech": {
         parameters: {
             query?: never;
@@ -2518,9 +2468,9 @@ export interface paths {
          *     - tpm_limit: Optional[int] - The tokens per minute limit for the budget.
          *     - rpm_limit: Optional[int] - The requests per minute limit for the budget.
          *     - tpd_limit: Optional[int] - The tokens per day limit for the budget. Charged by batch submissions instead of tpm_limit/rpm_limit.
-         *     - model_max_budget: Optional[dict] - Specify max budget for a given model. Example: {"openai/gpt-4o-mini": {"max_budget": 100.0, "budget_duration": "1d", "tpm_limit": 100000, "rpm_limit": 100000}}
-         *     - model_tpm_limit: Optional[dict] - Max tokens per minute per model, shared by everything on this budget. Example: {"gpt-4o": 400000}
-         *     - model_rpm_limit: Optional[dict] - Max requests per minute per model, shared by everything on this budget. Example: {"gpt-4o": 200}
+         *     - model_max_budget: Optional[dict] - Specify max budget for a given model. Null or {} clears it (stored as {}). Example: {"openai/gpt-4o-mini": {"max_budget": 100.0, "budget_duration": "1d", "tpm_limit": 100000, "rpm_limit": 100000}}
+         *     - model_tpm_limit: Optional[dict] - Max tokens per minute per model, shared by everything on this budget. Null or {} clears it. Example: {"gpt-4o": 400000}
+         *     - model_rpm_limit: Optional[dict] - Max requests per minute per model, shared by everything on this budget. Null or {} clears it. Example: {"gpt-4o": 200}
          *     - budget_reset_at: Optional[datetime] - Update the Datetime when the budget was last reset.
          */
         post: operations["update_budget_budget_update_post"];
@@ -8907,7 +8857,7 @@ export interface paths {
          *      Example:
          *     ```bash
          *     curl --location 'http://0.0.0.0:4000/key/block'     --header "Authorization: Bearer $LITELLM_MASTER_KEY"     --header 'Content-Type: application/json'     --data '{
-         *         "key": "sk-Fn8Ej39NxjAXrvpUGKghGw"
+         *         "key": "sk-your-key"
          *     }'
          *     ```
          *
@@ -8995,16 +8945,16 @@ export interface paths {
          * @description Delete a key from the key management system.
          *
          *     Parameters::
-         *     - keys (List[str]): A list of keys or hashed keys to delete. Example {"keys": ["sk-QWrxEynunsNpV1zT48HIrw", "837e17519f44683334df5291321d97b8bf1098cd490e49e215f6fea935aa28be"]}
+         *     - keys (List[str]): A list of keys or hashed keys to delete. Example {"keys": ["sk-your-key", "837e17519f44683334df5291321d97b8bf1098cd490e49e215f6fea935aa28be"]}
          *     - key_aliases (List[str]): A list of key aliases to delete. Can be passed instead of `keys`.Example {"key_aliases": ["alias1", "alias2"]}
          *
          *     Returns:
-         *     - deleted_keys (List[str]): A list of deleted keys. Example {"deleted_keys": ["sk-QWrxEynunsNpV1zT48HIrw", "837e17519f44683334df5291321d97b8bf1098cd490e49e215f6fea935aa28be"]}
+         *     - deleted_keys (List[str]): A list of deleted keys. Example {"deleted_keys": ["sk-your-key", "837e17519f44683334df5291321d97b8bf1098cd490e49e215f6fea935aa28be"]}
          *
          *     Example:
          *     ```bash
          *     curl --location 'http://0.0.0.0:4000/key/delete'     --header "Authorization: Bearer $LITELLM_MASTER_KEY"     --header 'Content-Type: application/json'     --data '{
-         *         "keys": ["sk-QWrxEynunsNpV1zT48HIrw"]
+         *         "keys": ["sk-your-key"]
          *     }'
          *     ```
          *
@@ -9012,6 +8962,60 @@ export interface paths {
          *         HTTPException: If an error occurs during key deletion.
          */
         post: operations["delete_key_fn_key_delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/key/fleet/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Fleet Key Delete
+         * @description Delete the key with this stable ID, succeeding when it is already gone.
+         */
+        post: operations["fleet_key_delete_key_fleet_delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/key/fleet/info": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fleet Key Info */
+        get: operations["fleet_key_info_key_fleet_info_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/key/fleet/list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fleet Key List */
+        get: operations["fleet_key_list_key_fleet_list_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -9052,7 +9056,7 @@ export interface paths {
          *     - max_budget: Optional[float] - Specify max budget for a given key.
          *     - budget_duration: Optional[str] - Budget is reset at the end of specified duration. If not set, budget is never reset. You can set duration as seconds ("30s"), minutes ("30m"), hours ("30h"), days ("30d").
          *     - max_parallel_requests: Optional[int] - Rate limit a user based on the number of parallel requests. Raises 429 error, if user's parallel requests > x.
-         *     - metadata: Optional[dict] - Metadata for key, store information for key. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }
+         *     - metadata: Optional[dict] - Metadata for key, store information for key. Example metadata = {"team": "core-infra", "app": "app2", "email": "bob@example.com" }
          *     - guardrails: Optional[List[str]] - List of active guardrails for the key
          *     - policies: Optional[List[str]] - List of policy names to apply to the key. Policies define guardrails, conditions, and inheritance rules.
          *     - disable_global_guardrails: Optional[bool] - Whether to disable global guardrails for the key. Proxy admin only.
@@ -9383,7 +9387,7 @@ export interface paths {
          *     - max_budget: Optional[float] - Specify max budget for a given key.
          *     - budget_duration: Optional[str] - Budget is reset at the end of specified duration. If not set, budget is never reset. You can set duration as seconds ("30s"), minutes ("30m"), hours ("30h"), days ("30d").
          *     - max_parallel_requests: Optional[int] - Rate limit a user based on the number of parallel requests. Raises 429 error, if user's parallel requests > x.
-         *     - metadata: Optional[dict] - Metadata for key, store information for key. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }
+         *     - metadata: Optional[dict] - Metadata for key, store information for key. Example metadata = {"team": "core-infra", "app": "app2", "email": "bob@example.com" }
          *     - guardrails: Optional[List[str]] - List of active guardrails for the key
          *     - permissions: Optional[dict] - key-specific permissions. Currently just used for turning off pii masking (if connected). Example - {"pii": false}
          *     - model_max_budget: Optional[Dict[str, BudgetConfig]] - Model-specific budgets keyed by model name, `*` pattern like "claude-opus*", or model access group, e.g. {"gpt-4": {"budget_limit": 0.0005, "time_period": "30d"}}}. IF null or {} then no model specific budget.
@@ -9474,7 +9478,7 @@ export interface paths {
          *     Example:
          *     ```bash
          *     curl --location 'http://0.0.0.0:4000/key/unblock'     --header "Authorization: Bearer $LITELLM_MASTER_KEY"     --header 'Content-Type: application/json'     --data '{
-         *         "key": "sk-Fn8Ej39NxjAXrvpUGKghGw"
+         *         "key": "sk-your-key"
          *     }'
          *     ```
          *
@@ -9508,6 +9512,8 @@ export interface paths {
          *     Parameters:
          *     - key: Optional[str] - The key to update. Either key or key_alias must be provided.
          *     - key_alias: Optional[str] - User-friendly key alias. If key is omitted, also identifies the key to update (must match exactly one key, same as /key/delete's key_aliases)
+         *     - fleet_key_id: str | None - Proxy-admin-only regional ID selector for fleet limit updates.
+         *       Do not combine it with key or key_alias.
          *     - user_id: Optional[str] - User ID associated with key
          *     - team_id: Optional[str] - Team ID associated with key
          *     - agent_id: Optional[str] - The agent id associated with the key.
@@ -11924,6 +11930,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/model/{model_id}/fleet/compare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Compare Fleet Model */
+        post: operations["compare_fleet_model_model__model_id__fleet_compare_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/model/{model_id}/kubernetes_pods": {
         parameters: {
             query?: never;
@@ -13001,8 +13024,6 @@ export interface paths {
          *     Examples:
          *         Standard route:
          *         - /openai/v1/chat/completions
-         *         - /openai/v1/assistants
-         *         - /openai/v1/threads
          *
          *         Dedicated passthrough (for Responses API):
          *         - /openai_passthrough/v1/responses
@@ -13026,8 +13047,6 @@ export interface paths {
          *     Examples:
          *         Standard route:
          *         - /openai/v1/chat/completions
-         *         - /openai/v1/assistants
-         *         - /openai/v1/threads
          *
          *         Dedicated passthrough (for Responses API):
          *         - /openai_passthrough/v1/responses
@@ -13051,8 +13070,6 @@ export interface paths {
          *     Examples:
          *         Standard route:
          *         - /openai/v1/chat/completions
-         *         - /openai/v1/assistants
-         *         - /openai/v1/threads
          *
          *         Dedicated passthrough (for Responses API):
          *         - /openai_passthrough/v1/responses
@@ -13076,8 +13093,6 @@ export interface paths {
          *     Examples:
          *         Standard route:
          *         - /openai/v1/chat/completions
-         *         - /openai/v1/assistants
-         *         - /openai/v1/threads
          *
          *         Dedicated passthrough (for Responses API):
          *         - /openai_passthrough/v1/responses
@@ -13103,8 +13118,6 @@ export interface paths {
          *     Examples:
          *         Standard route:
          *         - /openai/v1/chat/completions
-         *         - /openai/v1/assistants
-         *         - /openai/v1/threads
          *
          *         Dedicated passthrough (for Responses API):
          *         - /openai_passthrough/v1/responses
@@ -13495,7 +13508,7 @@ export interface paths {
          *         "organization_id": "45e3e396-ee08-4a61-a88e-16b3ce7e0849",
          *         "member": {
          *             "role": "internal_user",
-         *             "user_id": "krrish247652@berri.ai"
+         *             "user_id": "alice@example.com"
          *         },
          *         "max_budget_in_organization": 100.0
          *     }'
@@ -13588,7 +13601,13 @@ export interface paths {
          *     - soft_budget: *Optional[float]* - [Not Implemented Yet] Get a slack alert when this soft budget is reached. Don't block requests.
          *     - model_max_budget: *Optional[dict]* - Max budget for a specific model
          *     - budget_duration: *Optional[str]* - Frequency of reseting org budget
-         *     - metadata: *Optional[dict]* - Metadata for organization, store information for organization. Example metadata - {"extra_info": "some info"}
+         *     - metadata: *Optional[dict]* - Set `max_budget_alert_emails` to a map such as
+         *       `{"50": ["finance@example.com"], "100": ["ops@example.com"]}` to email these recipients
+         *       when combined organization spend reaches each percentage of a positive max_budget.
+         *       Enable `email` in `general_settings.alerting` and configure an email provider.
+         *       LiteLLM queues one alert per recipient and threshold in each organization budget period.
+         *       Removing an address from a threshold cancels pending retries for that address.
+         *       New recipients only receive alerts for future crossings.
          *     - blocked: *bool* - Flag indicating if the org is blocked or not - will stop all calls from keys with this org_id.
          *     - tags: *Optional[List[str]]* - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
          *     - organization_id: *Optional[str]* - The organization id of the team. Default is None. Create via `/organization/new`.
@@ -15314,6 +15333,29 @@ export interface paths {
         get: operations["open_public_artifact_public_artifact_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/public/artifact/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upload Artifact Files
+         * @description Upload the exact files reserved by litellm_publish_files within five minutes.
+         *
+         *     Send one files field per file in the declared order. Do not send gateway credentials.
+         *     To publish, pass the returned upload_id back to the same MCP tool as the original caller.
+         */
+        post: operations["upload_artifact_files_public_artifact_upload_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -17305,7 +17347,7 @@ export interface paths {
         put?: never;
         /**
          * Import Skill
-         * @description Register a source reference, or import a public skills.sh/GitHub URL as a portable snapshot.
+         * @description Register a source reference, or import a GitHub, GitLab, skills.sh, or self-hosted Git URL as a cached copy.
          */
         post: operations["import_skill_skill_hub_skills_import_post"];
         delete?: never;
@@ -17456,6 +17498,26 @@ export interface paths {
          * @description Make a skill public using the existing Hub publication policy.
          */
         post: operations["publish_skill_skill_hub_skills__name__publish_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/skill-hub/skills/{name}/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Refresh Skill
+         * @description Re-fetch a cached skill from its stored remote Git source and publish a new version when changed.
+         */
+        post: operations["refresh_skill_skill_hub_skills__name__refresh_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -17850,7 +17912,7 @@ export interface paths {
          * @description Compare the spend LiteLLM captured for a provider against that provider's own bill, per UTC day.
          *
          *     Admin only. Reads the provider's billing API with the billing credential set on the proxy
-         *     (OpenAI: `OPENAI_ADMIN_KEY`; Bedrock: the proxy's AWS credentials with `ce:GetCostAndUsage`) and sums `LiteLLM_DailyUserSpend` for the same days.
+         *     (OpenAI: `OPENAI_ADMIN_KEY`; Anthropic: `ANTHROPIC_ADMIN_KEY`; Bedrock: the proxy's AWS credentials with `ce:GetCostAndUsage`) and sums `LiteLLM_DailyUserSpend` for the same days.
          *
          *     Example:
          *     ```
@@ -17935,7 +17997,7 @@ export interface paths {
          *
          *     Example Request for specific user_id
          *     ```
-         *     curl -X GET "http://0.0.0.0:8000/spend/logs?user_id=ishaan@berri.ai" -H "Authorization: Bearer $LITELLM_MASTER_KEY"
+         *     curl -X GET "http://0.0.0.0:8000/spend/logs?user_id=bob@example.com" -H "Authorization: Bearer $LITELLM_MASTER_KEY"
          *     ```
          *
          *     Example Request for date range with individual logs (unsummarized)
@@ -19374,7 +19436,7 @@ export interface paths {
          *     Only proxy_admin or admin of team, allowed to access this endpoint.
          *     ```
          *
-         *     curl -X POST 'http://0.0.0.0:4000/team/member_add'     -H "Authorization: Bearer $LITELLM_MASTER_KEY"     -H 'Content-Type: application/json'     -d '{"team_id": "45e3e396-ee08-4a61-a88e-16b3ce7e0849", "member": {"role": "user", "user_id": "krrish247652@berri.ai"}}'
+         *     curl -X POST 'http://0.0.0.0:4000/team/member_add'     -H "Authorization: Bearer $LITELLM_MASTER_KEY"     -H 'Content-Type: application/json'     -d '{"team_id": "45e3e396-ee08-4a61-a88e-16b3ce7e0849", "member": {"role": "user", "user_id": "alice@example.com"}}'
          *
          *     ```
          */
@@ -19407,7 +19469,7 @@ export interface paths {
          *     -H 'Content-Type: application/json'
          *     -d '{
          *         "team_id": "45e3e396-ee08-4a61-a88e-16b3ce7e0849",
-         *         "user_id": "krrish247652@berri.ai"
+         *         "user_id": "alice@example.com"
          *     }'
          *     ```
          */
@@ -19790,7 +19852,7 @@ export interface paths {
          *     - team_id: str - The team id of the user. Required param.
          *     - team_alias: Optional[str] - User defined team alias
          *     - team_member_permissions: Optional[List[str]] - A list of routes that non-admin team members can access. example: ["/key/generate", "/key/update", "/key/delete"]
-         *     - metadata: Optional[dict] - Metadata for team, store information for team. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }
+         *     - metadata: Optional[dict] - Metadata for team, store information for team. Example metadata = {"team": "core-infra", "app": "app2", "email": "bob@example.com" }
          *     - tpm_limit: Optional[int] - The TPM (Tokens Per Minute) limit for this team - all keys with this team_id will have at max this TPM limit
          *     - rpm_limit: Optional[int] - The RPM (Requests Per Minute) limit for this team - all keys associated with this team_id will have at max this RPM limit
          *     - tpd_limit: Optional[int] - The TPD (Tokens Per Day) limit for this team. Batch submissions are charged against it instead of tpm_limit/rpm_limit
@@ -20249,100 +20311,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/threads": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Create Threads
-         * @description Create a thread.
-         *
-         *     API Reference - https://platform.openai.com/docs/api-reference/threads/createThread
-         */
-        post: operations["create_threads_threads_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/threads/{thread_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Thread
-         * @description Retrieves a thread.
-         *
-         *     API Reference - https://platform.openai.com/docs/api-reference/threads/getThread
-         */
-        get: operations["get_thread_threads__thread_id__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/threads/{thread_id}/messages": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Messages
-         * @description Returns a list of messages for a given thread.
-         *
-         *     API Reference - https://platform.openai.com/docs/api-reference/messages/listMessages
-         */
-        get: operations["get_messages_threads__thread_id__messages_get"];
-        put?: never;
-        /**
-         * Add Messages
-         * @description Create a message.
-         *
-         *     API Reference - https://platform.openai.com/docs/api-reference/messages/createMessage
-         */
-        post: operations["add_messages_threads__thread_id__messages_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/threads/{thread_id}/runs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Run Thread
-         * @description Create a run.
-         *
-         *     API Reference: https://platform.openai.com/docs/api-reference/runs/createRun
-         */
-        post: operations["run_thread_threads__thread_id__runs_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/tinyfish/{endpoint}": {
         parameters: {
             query?: never;
@@ -20792,6 +20760,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/upload/ui_theme_asset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upload Ui Theme Asset
+         * @description Upload a logo or favicon image for the admin UI into the S3 bucket configured for logging.
+         *
+         *     Returns a reference to save as logo_url, logo_url_dark or favicon_url through /update/ui_theme_settings.
+         *     Requires the enable_ui_theme_image_uploads UI setting and the s3_v2 logging callback.
+         */
+        post: operations["upload_ui_theme_asset_upload_ui_theme_asset_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/user/available_roles": {
         parameters: {
             query?: never;
@@ -21147,7 +21138,7 @@ export interface paths {
          *
          *     Example request
          *     ```
-         *     curl -X GET 'http://localhost:4000/user/info?user_id=krrish7%40berri.ai'     --header "Authorization: Bearer $LITELLM_MASTER_KEY"
+         *     curl -X GET 'http://localhost:4000/user/info?user_id=alice%40example.com'     --header "Authorization: Bearer $LITELLM_MASTER_KEY"
          *     ```
          */
         get: operations["user_info_user_info_get"];
@@ -21243,7 +21234,7 @@ export interface paths {
          *     - guardrails: Optional[List[str]] - [Not Implemented Yet] List of active guardrails for the user
          *     - policies: Optional[List[str]] - List of policy names to apply to the user. Policies define guardrails, conditions, and inheritance rules.
          *     - permissions: Optional[dict] - [Not Implemented Yet] User-specific permissions, eg. turning off pii masking.
-         *     - metadata: Optional[dict] - Metadata for user, store information for user. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }
+         *     - metadata: Optional[dict] - Metadata for user, store information for user. Example metadata = {"team": "core-infra", "app": "app2", "email": "bob@example.com" }
          *     - max_parallel_requests: Optional[int] - Rate limit a user based on the number of parallel requests. Raises 429 error, if user's parallel requests > x.
          *     - model_max_budget: Optional[dict] - Model-specific max budget for user, keyed by model name, `*` pattern, or model access group. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-budgets-to-keys)
          *     - budget_fallbacks: Optional[Dict[str, List[str]]] - Per-model fallback chain tried in order when that model's own `model_max_budget` is exceeded, e.g. {"gpt-4o": ["gpt-4o-mini"]}.
@@ -21383,7 +21374,7 @@ export interface paths {
          *         - guardrails: Optional[List[str]] - [Not Implemented Yet] List of active guardrails for the user
          *         - policies: Optional[List[str]] - List of policy names to apply to the user. Policies define guardrails, conditions, and inheritance rules.
          *         - permissions: Optional[dict] - [Not Implemented Yet] User-specific permissions, eg. turning off pii masking.
-         *         - metadata: Optional[dict] - Metadata for user, store information for user. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }
+         *         - metadata: Optional[dict] - Metadata for user, store information for user. Example metadata = {"team": "core-infra", "app": "app2", "email": "bob@example.com" }
          *         - max_parallel_requests: Optional[int] - Rate limit a user based on the number of parallel requests. Raises 429 error, if user's parallel requests > x.
          *         - model_max_budget: Optional[dict] - Model-specific max budget for user, keyed by model name, `*` pattern, or model access group. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-budgets-to-keys)
          *         - budget_fallbacks: Optional[Dict[str, List[str]]] - Per-model fallback chain tried in order when that model's own `model_max_budget` is exceeded, e.g. {"gpt-4o": ["gpt-4o-mini"]}.
@@ -22011,56 +22002,6 @@ export interface paths {
          */
         post: operations["make_agent_public_v1_agents__agent_id__make_public_post"];
         delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/assistants": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Assistants
-         * @description Returns a list of assistants.
-         *
-         *     API Reference docs - https://platform.openai.com/docs/api-reference/assistants/listAssistants
-         */
-        get: operations["get_assistants_v1_assistants_get"];
-        put?: never;
-        /**
-         * Create Assistant
-         * @description Create assistant
-         *
-         *     API Reference docs - https://platform.openai.com/docs/api-reference/assistants/createAssistant
-         */
-        post: operations["create_assistant_v1_assistants_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/assistants/{assistant_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        /**
-         * Delete Assistant
-         * @description Delete assistant
-         *
-         *     API Reference docs - https://platform.openai.com/docs/api-reference/assistants/createAssistant
-         */
-        delete: operations["delete_assistant_v1_assistants__assistant_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -25044,100 +24985,6 @@ export interface paths {
          *     [Docs](https://docs.litellm.ai/docs/decisions)
          */
         post: operations["systemone_v1_systemone_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/threads": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Create Threads
-         * @description Create a thread.
-         *
-         *     API Reference - https://platform.openai.com/docs/api-reference/threads/createThread
-         */
-        post: operations["create_threads_v1_threads_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/threads/{thread_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Thread
-         * @description Retrieves a thread.
-         *
-         *     API Reference - https://platform.openai.com/docs/api-reference/threads/getThread
-         */
-        get: operations["get_thread_v1_threads__thread_id__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/threads/{thread_id}/messages": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Messages
-         * @description Returns a list of messages for a given thread.
-         *
-         *     API Reference - https://platform.openai.com/docs/api-reference/messages/listMessages
-         */
-        get: operations["get_messages_v1_threads__thread_id__messages_get"];
-        put?: never;
-        /**
-         * Add Messages
-         * @description Create a message.
-         *
-         *     API Reference - https://platform.openai.com/docs/api-reference/messages/createMessage
-         */
-        post: operations["add_messages_v1_threads__thread_id__messages_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/threads/{thread_id}/runs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Run Thread
-         * @description Create a run.
-         *
-         *     API Reference: https://platform.openai.com/docs/api-reference/runs/createRun
-         */
-        post: operations["run_thread_v1_threads__thread_id__runs_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -29956,6 +29803,11 @@ export interface components {
             artifact_id: string;
             /** Can Edit */
             can_edit: boolean;
+            /**
+             * In Explore
+             * @default false
+             */
+            in_explore: boolean;
             /** Max Audience */
             max_audience?: ("none" | "users" | "team" | "org" | "everyone" | "public") | null;
             /** Organization Id */
@@ -29964,6 +29816,8 @@ export interface components {
             owner_user_email?: string | null;
             /** Owner User Id */
             owner_user_id: string;
+            /** Shared Via */
+            shared_via?: (components["schemas"]["DirectShare"] | components["schemas"]["TeamShare"]) | null;
             /** Shared With */
             shared_with: components["schemas"]["ArtifactRecipient"][];
             /** Team Id */
@@ -29973,6 +29827,24 @@ export interface components {
             /** Updated At */
             updated_at: string | null;
             visibility: components["schemas"]["ArtifactVisibility"];
+        };
+        /** ArtifactDomains */
+        ArtifactDomains: {
+            /**
+             * Allowed Data Origins
+             * @default []
+             */
+            allowed_data_origins: string[];
+            /**
+             * Allowed Image Domains
+             * @default []
+             */
+            allowed_image_domains: string[];
+            /**
+             * Allowed Link Domains
+             * @default []
+             */
+            allowed_link_domains: string[];
         };
         /** ArtifactListResponse */
         ArtifactListResponse: {
@@ -29984,8 +29856,19 @@ export interface components {
             artifacts: components["schemas"]["Artifact"][];
             /** Has More */
             has_more: boolean;
+            /**
+             * Managed Viewer Fields
+             * @default []
+             */
+            managed_viewer_fields: string[];
             /** Next Offset */
             next_offset?: number | null;
+            /**
+             * Recommend Object Storage
+             * @default false
+             */
+            recommend_object_storage: boolean;
+            viewer_policy?: components["schemas"]["ArtifactDomains"] | null;
         };
         /** ArtifactRecipient */
         ArtifactRecipient: {
@@ -30001,6 +29884,19 @@ export interface components {
             /** Share With */
             share_with?: string[] | null;
             visibility?: components["schemas"]["ArtifactVisibility"] | null;
+        };
+        /**
+         * ArtifactSource
+         * @description What was published, as written. ``format`` names the viewer that renders it.
+         */
+        ArtifactSource: {
+            /** Content */
+            content: string;
+            /**
+             * Format
+             * @enum {string}
+             */
+            format: "html" | "markdown";
         };
         /**
          * ArtifactVisibility
@@ -30054,10 +29950,7 @@ export interface components {
         AuditLogResponse: {
             /** Action */
             action: string;
-            /** Before Value */
-            before_value?: {
-                [key: string]: unknown;
-            } | null;
+            before_value?: components["schemas"]["JsonValue"];
             /** Changed By */
             changed_by: string;
             /** Changed By Api Key */
@@ -30073,10 +29966,7 @@ export interface components {
              * Format: date-time
              */
             updated_at: string;
-            /** Updated Values */
-            updated_values?: {
-                [key: string]: unknown;
-            } | null;
+            updated_values?: components["schemas"]["JsonValue"];
         };
         /** AutoRouterAllowance */
         AutoRouterAllowance: {
@@ -31433,6 +31323,11 @@ export interface components {
             /** Version */
             version?: string | null;
         };
+        /** Body_upload_ui_theme_asset_upload_ui_theme_asset_post */
+        Body_upload_ui_theme_asset_upload_ui_theme_asset_post: {
+            /** File */
+            file: string;
+        };
         /** Body_video_create_character_v1_videos_characters_post */
         Body_video_create_character_v1_videos_characters_post: {
             /** Name */
@@ -32566,7 +32461,7 @@ export interface components {
          * CallTypes
          * @enum {string}
          */
-        CallTypes: "embedding" | "aembedding" | "completion" | "acompletion" | "atext_completion" | "text_completion" | "image_generation" | "aimage_generation" | "image_edit" | "aimage_edit" | "moderation" | "amoderation" | "atranscription" | "transcription" | "aspeech" | "speech" | "rerank" | "arerank" | "search" | "asearch" | "decisions" | "adecisions" | "systemone" | "asystemone" | "extraction" | "aextraction" | "_arealtime" | "_aresponses_websocket" | "acreate_realtime_client_secret" | "arealtime_calls" | "acreate_realtime_transcription_session" | "acreate_realtime_translation_client_secret" | "arealtime_translation_calls" | "create_batch" | "acreate_batch" | "aretrieve_batch" | "retrieve_batch" | "acancel_batch" | "cancel_batch" | "pass_through_endpoint" | "anthropic_messages" | "aanthropic_messages" | "get_assistants" | "aget_assistants" | "create_assistants" | "acreate_assistants" | "delete_assistant" | "adelete_assistant" | "acreate_thread" | "create_thread" | "aget_thread" | "get_thread" | "a_add_message" | "add_message" | "aget_messages" | "get_messages" | "arun_thread" | "run_thread" | "arun_thread_stream" | "run_thread_stream" | "afile_retrieve" | "file_retrieve" | "afile_delete" | "file_delete" | "afile_list" | "file_list" | "acreate_file" | "create_file" | "afile_content" | "file_content" | "create_fine_tuning_job" | "acreate_fine_tuning_job" | "create_video" | "acreate_video" | "video_generation" | "avideo_generation" | "avideo_retrieve" | "video_retrieve" | "avideo_content" | "video_content" | "video_remix" | "avideo_remix" | "video_list" | "avideo_list" | "video_retrieve_job" | "avideo_retrieve_job" | "video_delete" | "avideo_delete" | "video_create_character" | "avideo_create_character" | "video_get_character" | "avideo_get_character" | "video_edit" | "avideo_edit" | "video_extension" | "avideo_extension" | "vector_store_file_create" | "avector_store_file_create" | "vector_store_file_list" | "avector_store_file_list" | "vector_store_file_retrieve" | "avector_store_file_retrieve" | "vector_store_file_content" | "avector_store_file_content" | "vector_store_file_update" | "avector_store_file_update" | "vector_store_file_delete" | "avector_store_file_delete" | "vector_store_create" | "avector_store_create" | "vector_store_search" | "avector_store_search" | "ingest" | "aingest" | "query" | "aquery" | "create_interaction" | "acreate_interaction" | "create_container" | "acreate_container" | "list_containers" | "alist_containers" | "retrieve_container" | "aretrieve_container" | "delete_container" | "adelete_container" | "list_container_files" | "alist_container_files" | "upload_container_file" | "aupload_container_file" | "create_sandbox" | "acreate_sandbox" | "delete_sandbox" | "adelete_sandbox" | "run_code" | "arun_code" | "code_interpreter_tool" | "acode_interpreter_tool" | "acancel_fine_tuning_job" | "cancel_fine_tuning_job" | "alist_fine_tuning_jobs" | "list_fine_tuning_jobs" | "aretrieve_fine_tuning_job" | "retrieve_fine_tuning_job" | "responses" | "aresponses" | "get_responses" | "aget_responses" | "delete_responses" | "adelete_responses" | "cancel_responses" | "acancel_responses" | "compact_responses" | "acompact_responses" | "alist_input_items" | "llm_passthrough_route" | "allm_passthrough_route" | "generate_content" | "agenerate_content" | "generate_content_stream" | "agenerate_content_stream" | "ocr" | "aocr" | "call_mcp_tool" | "list_mcp_tools" | "asend_message" | "send_message" | "acreate_skill";
+        CallTypes: "embedding" | "aembedding" | "completion" | "acompletion" | "atext_completion" | "text_completion" | "image_generation" | "aimage_generation" | "image_edit" | "aimage_edit" | "moderation" | "amoderation" | "atranscription" | "transcription" | "aspeech" | "speech" | "rerank" | "arerank" | "search" | "asearch" | "decisions" | "adecisions" | "systemone" | "asystemone" | "extraction" | "aextraction" | "_arealtime" | "_aresponses_websocket" | "acreate_realtime_client_secret" | "arealtime_calls" | "acreate_realtime_transcription_session" | "acreate_realtime_translation_client_secret" | "arealtime_translation_calls" | "create_batch" | "acreate_batch" | "aretrieve_batch" | "retrieve_batch" | "acancel_batch" | "cancel_batch" | "pass_through_endpoint" | "anthropic_messages" | "aanthropic_messages" | "afile_retrieve" | "file_retrieve" | "afile_delete" | "file_delete" | "afile_list" | "file_list" | "acreate_file" | "create_file" | "afile_content" | "file_content" | "create_fine_tuning_job" | "acreate_fine_tuning_job" | "create_video" | "acreate_video" | "video_generation" | "avideo_generation" | "avideo_retrieve" | "video_retrieve" | "avideo_content" | "video_content" | "video_remix" | "avideo_remix" | "video_list" | "avideo_list" | "video_retrieve_job" | "avideo_retrieve_job" | "video_delete" | "avideo_delete" | "video_create_character" | "avideo_create_character" | "video_get_character" | "avideo_get_character" | "video_edit" | "avideo_edit" | "video_extension" | "avideo_extension" | "vector_store_file_create" | "avector_store_file_create" | "vector_store_file_list" | "avector_store_file_list" | "vector_store_file_retrieve" | "avector_store_file_retrieve" | "vector_store_file_content" | "avector_store_file_content" | "vector_store_file_update" | "avector_store_file_update" | "vector_store_file_delete" | "avector_store_file_delete" | "vector_store_create" | "avector_store_create" | "vector_store_search" | "avector_store_search" | "ingest" | "aingest" | "query" | "aquery" | "create_interaction" | "acreate_interaction" | "create_container" | "acreate_container" | "list_containers" | "alist_containers" | "retrieve_container" | "aretrieve_container" | "delete_container" | "adelete_container" | "list_container_files" | "alist_container_files" | "upload_container_file" | "aupload_container_file" | "create_sandbox" | "acreate_sandbox" | "delete_sandbox" | "adelete_sandbox" | "run_code" | "arun_code" | "code_interpreter_tool" | "acode_interpreter_tool" | "acancel_fine_tuning_job" | "cancel_fine_tuning_job" | "alist_fine_tuning_jobs" | "list_fine_tuning_jobs" | "aretrieve_fine_tuning_job" | "retrieve_fine_tuning_job" | "responses" | "aresponses" | "get_responses" | "aget_responses" | "delete_responses" | "adelete_responses" | "cancel_responses" | "acancel_responses" | "compact_responses" | "acompact_responses" | "alist_input_items" | "llm_passthrough_route" | "allm_passthrough_route" | "generate_content" | "agenerate_content" | "generate_content_stream" | "agenerate_content_stream" | "ocr" | "aocr" | "call_mcp_tool" | "list_mcp_tools" | "asend_message" | "send_message" | "acreate_skill";
         /** CallbackDelete */
         CallbackDelete: {
             /** Callback Name */
@@ -32745,7 +32640,7 @@ export interface components {
              * Provider
              * @enum {string}
              */
-            provider: "openai" | "bedrock" | "azure" | "vertex_ai";
+            provider: "openai" | "bedrock" | "azure" | "vertex_ai" | "anthropic";
             /** Provider Spend */
             provider_spend: number;
             /** Start Date */
@@ -33661,6 +33556,11 @@ export interface components {
             value: string | number | boolean | (string | number)[];
         } & {
             [key: string]: unknown;
+        };
+        /** Completion */
+        Completion: {
+            /** Upload Id */
+            upload_id: string;
         };
         /**
          * ComplexityRouterConfigValidationRequest
@@ -34596,7 +34496,7 @@ export interface components {
             self_serve_budget_policy?: ("disabled" | "lower_only" | "ceiling") | null;
             /** @description Opt-in external scanner for manual admin review of skill submissions */
             skill_scanner?: components["schemas"]["SkillScannerConfig"] | null;
-            /** @description Daily check of the spend LiteLLM captured against the provider's own bill (OpenAI via OPENAI_ADMIN_KEY). Publishes litellm_spend_capture_rate per provider and alerts when the ratio over the lookback window falls under the threshold (default 0.9). Off unless set. */
+            /** @description Daily check of the spend LiteLLM captured against the provider's own bill (OpenAI via OPENAI_ADMIN_KEY, Anthropic via ANTHROPIC_ADMIN_KEY). Publishes litellm_spend_capture_rate per provider and alerts when the ratio over the lookback window falls under the threshold (default 0.9). Off unless set. */
             spend_capture_rate_check?: components["schemas"]["SpendCaptureRateCheckSettings"] | null;
             /** @description Which keys of LiteLLM_SpendLogs.metadata are written to the database. Set exactly one of 'include' (write only these keys) or 'exclude' (drop these keys). 'status' and 'cold_storage_object_key' are always written. Daily spend tables, budgets and logging callbacks still see every key. Unset writes every key */
             spend_logs_metadata_fields?: components["schemas"]["SpendLogsMetadataFields"] | null;
@@ -34648,10 +34548,9 @@ export interface components {
             use_google_kms?: boolean | null;
             /**
              * Use Spend Logs Ledger
-             * @description Apply request accounting from stored SpendLogs deliveries. Set to false to roll back to the previous in-memory and Redis spend queues.
-             * @default true
+             * @description Apply request accounting from stored SpendLogs deliveries for every request. Unset or false, only the Rust gateway and customer usage requests do, and every other request uses the in-memory and Redis spend queues.
              */
-            use_spend_logs_ledger: boolean;
+            use_spend_logs_ledger?: boolean | null;
             /**
              * Use Spend Logs Partitioning
              * @description If True and LiteLLM_SpendLogs has been converted to a range-partitioned table (litellm/scripts/db/partition_spend_logs.sql), retention cleanup drops expired partitions instead of deleting rows, and pre-creates upcoming partitions. Default is False.
@@ -36407,6 +36306,14 @@ export interface components {
             /** Tag */
             tag: string;
         };
+        /** DirectShare */
+        DirectShare: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "direct";
+        };
         /** DiscoverAgentRequest */
         DiscoverAgentRequest: {
             /**
@@ -37161,6 +37068,19 @@ export interface components {
             allowed_domains?: string[] | null;
         } & {
             [key: string]: unknown;
+        };
+        /** FleetModelConfig */
+        FleetModelConfig: {
+            /** Litellm Params */
+            litellm_params: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /** Model Name */
+            model_name: string;
+            /** Rpm */
+            rpm?: number | null;
+            /** Tpm */
+            tpm?: number | null;
         };
         /** FunctionCall */
         FunctionCall: {
@@ -38244,6 +38164,17 @@ export interface components {
         };
         /** ImportSkillRequest */
         ImportSkillRequest: {
+            /**
+             * Access Token
+             * Format: password
+             * @description Optional read-only access token used only for this import download. Sent as Bearer for GitHub or PRIVATE-TOKEN for GitLab, and never stored, logged, or returned.
+             */
+            access_token?: string | null;
+            /**
+             * Git Host
+             * @description Archive API for a host other than github.com or gitlab.com. Use 'github' for GitHub Enterprise or 'gitlab' for GitLab (default for custom hosts).
+             */
+            git_host?: ("github" | "gitlab") | null;
             /** @description Optional registry name and metadata overrides */
             metadata?: components["schemas"]["SkillHubUpload"] | null;
             /**
@@ -38264,7 +38195,7 @@ export interface components {
             skill?: string | null;
             /**
              * Url
-             * @description Public skills.sh skill URL or GitHub repository URL
+             * @description HTTPS skills.sh skill URL, github.com or gitlab.com repository URL, or a self-hosted Git URL
              */
             url: string;
             /**
@@ -43676,6 +43607,35 @@ export interface components {
             /** Timezone */
             timezone: string;
         };
+        /** ModelComparison */
+        ModelComparison: {
+            /**
+             * Differing Params
+             * @default []
+             */
+            differing_params: string[];
+            /** Exists */
+            exists: boolean;
+            /**
+             * Name Differs
+             * @default false
+             */
+            name_differs: boolean;
+            /**
+             * Ownership Matches
+             * @default false
+             */
+            ownership_matches: boolean;
+            /** Team Id */
+            team_id?: string | null;
+            team_model_info?: components["schemas"]["TeamModelRenameInfo"] | null;
+        };
+        /** ModelComparisonRequest */
+        ModelComparisonRequest: {
+            desired?: components["schemas"]["FleetModelConfig"] | null;
+            /** Ownership Marker */
+            ownership_marker?: string | null;
+        };
         /** ModelDeprecationInfo */
         ModelDeprecationInfo: {
             /**
@@ -45431,8 +45391,13 @@ export interface components {
             artifact_id: string;
             /** Can Edit */
             can_edit: boolean;
-            /** Html */
-            html: string;
+            /** Content Hash */
+            content_hash: string;
+            /**
+             * In Explore
+             * @default false
+             */
+            in_explore: boolean;
             /** Max Audience */
             max_audience?: ("none" | "users" | "team" | "org" | "everyone" | "public") | null;
             /** Organization Id */
@@ -45441,14 +45406,18 @@ export interface components {
             owner_user_email?: string | null;
             /** Owner User Id */
             owner_user_id: string;
+            /** Shared Via */
+            shared_via?: (components["schemas"]["DirectShare"] | components["schemas"]["TeamShare"]) | null;
             /** Shared With */
             shared_with: components["schemas"]["ArtifactRecipient"][];
+            source: components["schemas"]["ArtifactSource"];
             /** Team Id */
             team_id: string | null;
             /** Title */
             title: string;
             /** Updated At */
             updated_at: string | null;
+            viewer_policy?: components["schemas"]["ArtifactDomains"] | null;
             visibility: components["schemas"]["ArtifactVisibility"];
         };
         /**
@@ -46204,6 +46173,12 @@ export interface components {
              * @default false
              */
             show_in_model_hub: boolean;
+            /**
+             * Strip Litellm Params
+             * @description Remove top-level request body keys that share a name with a LiteLLM parameter (litellm.types.utils.all_litellm_params, e.g. metadata, tags, order, id) before forwarding. Set to False to send the target those keys as the client sent them. LiteLLM reads them for its own use either way.
+             * @default true
+             */
+            strip_litellm_params: boolean;
             /**
              * Target
              * @description The URL to which requests for this path should be forwarded.
@@ -47999,6 +47974,35 @@ export interface components {
                 [key: string]: number;
             };
         };
+        /** RefreshSkillRequest */
+        RefreshSkillRequest: {
+            /**
+             * Access Token
+             * Format: password
+             * @description Optional read-only access token used only for this refresh download. Sent as Bearer for GitHub or PRIVATE-TOKEN for GitLab, and never stored, logged, or returned.
+             */
+            access_token?: string | null;
+            /**
+             * Expected Updated At
+             * @description Published updated_at read by the caller. A stale value returns 409
+             */
+            expected_updated_at?: string | null;
+            /**
+             * Git Host
+             * @description Optional archive API override ('github' or 'gitlab') for self-hosted Git hosts, useful for legacy GitHub Enterprise imports that did not store git_host
+             */
+            git_host?: ("github" | "gitlab") | null;
+            /**
+             * Ref
+             * @description Optional git commit, tag, or branch override for this refresh
+             */
+            ref?: string | null;
+            /**
+             * Version
+             * @description Explicit higher SemVer, or omit/null for an automatic patch bump
+             */
+            version?: string | null;
+        };
         /** RegenerateKeyRequest */
         RegenerateKeyRequest: {
             /** Access Group Ids */
@@ -48173,6 +48177,41 @@ export interface components {
             tpm_limit_type?: ("guaranteed_throughput" | "best_effort_throughput" | "dynamic") | null;
             /** User Id */
             user_id?: string | null;
+        };
+        /** RegionalFleetKey */
+        RegionalFleetKey: {
+            /** Key Id */
+            key_id: string;
+            /** Max Budget */
+            max_budget?: number | null;
+            /**
+             * Models
+             * @default []
+             */
+            models: string[];
+            /** Rpm Limit */
+            rpm_limit?: number | null;
+            /** Tpm Limit */
+            tpm_limit?: number | null;
+        };
+        /** RegionalFleetKeyPage */
+        RegionalFleetKeyPage: {
+            /** Keys */
+            keys: components["schemas"]["RegionalFleetKeyRef"][];
+            /** Next After */
+            next_after: string | null;
+        };
+        /** RegionalFleetKeyRef */
+        RegionalFleetKeyRef: {
+            /** Key Alias */
+            key_alias: string | null;
+            /** Key Id */
+            key_id: string;
+        };
+        /** RegionalFleetKeySelector */
+        RegionalFleetKeySelector: {
+            /** Key Id */
+            key_id: string;
         };
         /**
          * RegisterGuardrailRequest
@@ -51778,6 +51817,7 @@ export interface components {
             description: string;
             /** Digest */
             digest: string;
+            import_source?: components["schemas"]["SkillImportSource"] | null;
             /** Name */
             name: string;
             /** Origin */
@@ -51945,6 +51985,7 @@ export interface components {
             homepage?: string | null;
             /** Id */
             id: string;
+            import_source?: components["schemas"]["SkillImportSource"] | null;
             /** Keywords */
             keywords?: string[] | null;
             /** Name */
@@ -52203,6 +52244,35 @@ export interface components {
             /** Versions */
             versions: components["schemas"]["SkillHubVersion"][];
         };
+        /** SkillImportSource */
+        SkillImportSource: {
+            /**
+             * Git Host
+             * @description Archive API for a self-hosted Git host ('github' or 'gitlab'), if specified
+             */
+            git_host?: ("github" | "gitlab") | null;
+            /**
+             * Path
+             * @description Repository-relative skill directory, if specified
+             */
+            path?: string | null;
+            /**
+             * Ref
+             * @description Git commit, tag, or branch used to import this skill
+             * @default HEAD
+             */
+            ref: string;
+            /**
+             * Skill
+             * @description Selected skill name in a multi-skill repository, if specified
+             */
+            skill?: string | null;
+            /**
+             * Url
+             * @description Original HTTPS repository or skills.sh URL used to import this skill
+             */
+            url: string;
+        };
         /** SkillReference */
         SkillReference: {
             /** Skill Id */
@@ -52435,6 +52505,12 @@ export interface components {
          */
         SpendCaptureRateCheckSettings: {
             /**
+             * Anthropic Workspace Ids
+             * @description Scope the Anthropic bill to these workspace ids; empty compares against the whole organization. Captured spend is never scoped, so list every workspace LiteLLM's Anthropic keys belong to
+             * @default []
+             */
+            anthropic_workspace_ids: string[];
+            /**
              * Azure Cost Management Scopes
              * @description Azure Cost Management scopes summed as the Azure bill, such as /subscriptions/<id> or /subscriptions/<id>/resourceGroups/<name>. Required for the azure provider
              * @default []
@@ -52496,7 +52572,7 @@ export interface components {
              *       "openai"
              *     ]
              */
-            providers: ("openai" | "bedrock" | "azure" | "vertex_ai")[];
+            providers: ("openai" | "bedrock" | "azure" | "vertex_ai" | "anthropic")[];
             /**
              * Settle Days
              * @description Most recent UTC days left out of the window, today included, so a bill that lags is not read early
@@ -53925,6 +54001,15 @@ export interface components {
             /** Team Id */
             team_id: string;
         };
+        /** TeamModelRenameInfo */
+        TeamModelRenameInfo: {
+            /** Db Model */
+            db_model: boolean;
+            /** Id */
+            id: string | null;
+            /** Member Auto Router */
+            member_auto_router: boolean;
+        };
         /** TeamPatch */
         TeamPatch: {
             /** Alias */
@@ -53933,6 +54018,18 @@ export interface components {
             budget_override?: components["schemas"]["Budget"] | null;
             /** Budget Override Expires At */
             budget_override_expires_at?: string | null;
+        };
+        /** TeamShare */
+        TeamShare: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "team";
+            /** Team Alias */
+            team_alias: string | null;
+            /** Team Id */
+            team_id: string;
         };
         /** TeamUserSpendResponse */
         TeamUserSpendResponse: {
@@ -55256,6 +55353,12 @@ export interface components {
              * @default false
              */
             supports_similarity_threshold: boolean;
+            /**
+             * Ui Theme Image Uploads Available
+             * @description Whether UI Theme image uploads are enabled and S3 logging is configured to store them
+             * @default false
+             */
+            ui_theme_image_uploads_available: boolean;
             /** Values */
             values: {
                 [key: string]: unknown;
@@ -55270,6 +55373,18 @@ export interface components {
             kind: "text";
             /** Text */
             text: string;
+        };
+        /** UIThemeAssetUploadResponse */
+        UIThemeAssetUploadResponse: {
+            /** Media Type */
+            media_type: string;
+            /**
+             * Reference
+             * @description Value to save as logo_url, logo_url_dark or favicon_url through /update/ui_theme_settings.
+             */
+            reference: string;
+            /** Size Bytes */
+            size_bytes: number;
         };
         /**
          * UIThemeConfig
@@ -55297,6 +55412,11 @@ export interface components {
          * @description Response model for UI theme settings
          */
         UIThemeSettingsResponse: {
+            /**
+             * Favicon Url Via Proxy
+             * @default false
+             */
+            favicon_url_via_proxy: boolean;
             /** Field Schema */
             field_schema: {
                 [key: string]: unknown;
@@ -55511,6 +55631,8 @@ export interface components {
             end_user_budget_id?: string | null;
             /** Enforced Params */
             enforced_params?: string[] | null;
+            /** Fleet Key Id */
+            fleet_key_id?: string | null;
             /** Guardrails */
             guardrails?: string[] | null;
             /** Key */
@@ -60534,6 +60656,7 @@ export interface operations {
             query?: {
                 offset?: number;
                 search?: string;
+                scope?: "accessible" | "library" | "shared" | "explore" | "manage";
             };
             header?: never;
             path?: never;
@@ -60979,77 +61102,6 @@ export interface operations {
             header?: never;
             path: {
                 endpoint: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_assistants_assistants_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    create_assistant_assistants_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    delete_assistant_assistants__assistant_id__delete: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                assistant_id: string;
             };
             cookie?: never;
         };
@@ -67567,7 +67619,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["UnblockUsersResponse"];
                 };
             };
             /** @description Validation Error */
@@ -72031,6 +72083,102 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    fleet_key_delete_key_fleet_delete_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "litellm-changed-by"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RegionalFleetKeySelector"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    fleet_key_info_key_fleet_info_get: {
+        parameters: {
+            query?: {
+                key_alias?: string | null;
+                key_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegionalFleetKey"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    fleet_key_list_key_fleet_list_get: {
+        parameters: {
+            query?: {
+                after?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegionalFleetKeyPage"];
                 };
             };
             /** @description Validation Error */
@@ -77028,6 +77176,41 @@ export interface operations {
             };
         };
     };
+    compare_fleet_model_model__model_id__fleet_compare_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelComparisonRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelComparison"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_kubernetes_pods_model__model_id__kubernetes_pods_get: {
         parameters: {
             query?: never;
@@ -81465,6 +81648,44 @@ export interface operations {
             };
         };
     };
+    upload_artifact_files_public_artifact_upload_post: {
+        parameters: {
+            query: {
+                upload_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": {
+                    /** Files */
+                    files: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Completion"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_public_autorouter_presets_public_autorouter_presets_get: {
         parameters: {
             query?: never;
@@ -84074,6 +84295,41 @@ export interface operations {
             };
         };
     };
+    refresh_skill_skill_hub_skills__name__refresh_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RefreshSkillRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillHubSkill"] | components["schemas"]["SkillHubPendingSkill"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     unpublish_skill_skill_hub_skills__name__unpublish_post: {
         parameters: {
             query?: never;
@@ -84696,8 +84952,8 @@ export interface operations {
                 start_date: string;
                 /** @description Last UTC day of the range, YYYY-MM-DD, inclusive */
                 end_date: string;
-                /** @description Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY set on the proxy; bedrock reads AWS Cost Explorer with the proxy's AWS credentials and azure reads Azure Cost Management with the proxy's Azure identity and vertex_ai reads the Cloud Billing BigQuery export with the proxy's Google credentials, all three scoped by general_settings.spend_capture_rate_check */
-                provider?: "openai" | "bedrock" | "azure" | "vertex_ai";
+                /** @description Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY and anthropic needs ANTHROPIC_ADMIN_KEY set on the proxy, anthropic scoped by spend_capture_rate_check.anthropic_workspace_ids; bedrock reads AWS Cost Explorer with the proxy's AWS credentials and azure reads Azure Cost Management with the proxy's Azure identity and vertex_ai reads the Cloud Billing BigQuery export with the proxy's Google credentials, all three scoped by general_settings.spend_capture_rate_check */
+                provider?: "openai" | "bedrock" | "azure" | "vertex_ai" | "anthropic";
                 /** @description Ratio under which the report flags below_threshold */
                 threshold?: number;
                 /** @description Ratio over which the report flags above_threshold */
@@ -88018,150 +88274,6 @@ export interface operations {
             };
         };
     };
-    create_threads_threads_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    get_thread_threads__thread_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                thread_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_messages_threads__thread_id__messages_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                thread_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    add_messages_threads__thread_id__messages_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                thread_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    run_thread_threads__thread_id__runs_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                thread_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     tinyfish_proxy_route_tinyfish__endpoint__get: {
         parameters: {
             query?: never;
@@ -88881,6 +88993,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_ui_theme_asset_upload_ui_theme_asset_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_upload_ui_theme_asset_upload_ui_theme_asset_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UIThemeAssetUploadResponse"];
                 };
             };
             /** @description Validation Error */
@@ -90491,77 +90636,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentMakePublicResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_assistants_v1_assistants_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    create_assistant_v1_assistants_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    delete_assistant_v1_assistants__assistant_id__delete: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                assistant_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */
@@ -95760,150 +95834,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DecisionsResponse"];
-                };
-            };
-        };
-    };
-    create_threads_v1_threads_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    get_thread_v1_threads__thread_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                thread_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_messages_v1_threads__thread_id__messages_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                thread_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    add_messages_v1_threads__thread_id__messages_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                thread_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    run_thread_v1_threads__thread_id__runs_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                thread_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

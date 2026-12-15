@@ -15,6 +15,7 @@ from litellm.rust_bridge._rust import (
     RustRouterUsage,
     SensitiveRoutePins,
     SpendCounters,
+    TransactionBuffer,
 )
 
 if TYPE_CHECKING:
@@ -55,7 +56,12 @@ class RedisStores:
     def active_teams(self, clock: Callable[[], float] | None = None) -> ActiveTeams:
         return ActiveTeams(self.client, clock)
 
+    def transaction_buffer(self) -> TransactionBuffer:
+        return TransactionBuffer(self.client)
+
 
 def connect(redis_cache: RedisCache | None) -> RedisStores:
     settings: Final = None if redis_cache is None else redis_cache.store_settings
-    return RedisStores(None if settings is None else RedisClient.connect(settings))
+    if settings is None:
+        return RedisStores(None)
+    return RedisStores(RedisClient.connect(settings))
