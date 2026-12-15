@@ -162,6 +162,7 @@ BACKEND_EXACT_PATHS: frozenset[str] = frozenset(
         "/docs",
         "/docs/oauth2-redirect",
         "/fallback/login",
+        "/metrics",
         "/mcp",  # bare spelling of the aggregate MCP endpoint; /mcp/ prefix covers the rest
     }
 )

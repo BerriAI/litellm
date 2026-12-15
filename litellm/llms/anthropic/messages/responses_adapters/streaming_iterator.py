@@ -792,7 +792,9 @@ class AnthropicResponsesStreamWrapper:
 
     async def aclose_upstream(self) -> None:
         upstream: Final = self.responses_stream
-        if isinstance(upstream, SupportsAclose):
+        if self._sync_responses_iterator is not None and isinstance(upstream, _Closeable):
+            self._close_sync_upstream(upstream)
+        elif isinstance(upstream, SupportsAclose):
             await upstream.aclose()
         elif isinstance(upstream, _Closeable):
             self._close_sync_upstream(upstream)

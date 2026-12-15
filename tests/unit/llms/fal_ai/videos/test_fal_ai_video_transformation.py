@@ -68,6 +68,49 @@ async def test_router_video_uses_configured_deployment_price(
     assert upstream.call_count == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_params", "billed_seconds"),
+    [
+        ({"duration": 3, "num_samples": 1}, 3),
+        ({"duration": 3, "num_samples": 2}, 6),
+        ({"seconds": "4", "num_samples": 4}, 16),
+        (
+            {"duration": 3},
+            3 * fal_video_module._MIRELO_DEFAULT_NUM_SAMPLES,
+        ),
+    ],
+)
+async def test_mirelo_spend_covers_every_sample(
+    monkeypatch: pytest.MonkeyPatch, request_params: dict[str, object], billed_seconds: float
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
+    router: Final = litellm.Router(
+        num_retries=0,
+        model_list=[
+            {
+                "model_name": "sound-effects",
+                "litellm_params": {
+                    "model": "fal_ai/mirelo-ai/sfx2.0/video-to-video",
+                    "api_key": "synthetic-fal-key",
+                    "output_cost_per_second": 0.5,
+                },
+            }
+        ],
+    )
+    with respx.mock:
+        upstream: Final = respx.post("https://queue.fal.run/mirelo-ai/sfx2.0/video-to-video").mock(
+            return_value=httpx.Response(200, json={"request_id": "sampled-clip"})
+        )
+        video: Final = await router.avideo_generation(model="sound-effects", prompt="clip", **request_params)
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert {"duration", "num_samples"} & sent.keys() == {
+        "duration" if key == "seconds" else key for key in request_params
+    }, sent
+    assert video._hidden_params["response_cost"] == pytest.approx(0.5 * billed_seconds)
+
+
 @pytest.mark.parametrize("drop_params", [False, True])
 @pytest.mark.parametrize(
     "model",
@@ -246,6 +289,20 @@ class TestFalAIVideoTransformation:
         assert mapped["image_url"] == url
         assert "reference_image_urls" not in mapped
         assert mapped["duration"] == "5"
+
+    def test_map_openai_params_sends_h3_max_turbo_reference_as_image_list(self) -> None:
+        url: Final = "https://example.com/image.png"
+
+        mapped: Final = self.config.map_openai_params(
+            {"seconds": 2, "input_reference": url, "size": "832x480"},
+            "minimax/h3-max-turbo/reference-to-video",
+            False,
+        )
+
+        # https://fal.ai/models/minimax/h3-max-turbo/reference-to-video/api (2026-12-10)
+        assert mapped["reference_image_urls"] == [url]
+        assert "image_url" not in mapped
+        assert mapped["resolution"] == "480P"
 
     @pytest.mark.parametrize(
         ("model", "expected"),
