@@ -4246,6 +4246,24 @@ class _ControlledTimerLoop(asyncio.AbstractEventLoop):
 
 
 @pytest.mark.asyncio
+async def test_listing_shutdown_drains_a_retry_scheduled_by_an_inflight_cleanup() -> None:
+    from litellm.mcp_client.client import _ToolListingSessionTracker
+
+    tracker: Final = _ToolListingSessionTracker(asyncio.get_running_loop())
+    completed: Final = asyncio.Event()
+
+    async def retry() -> None:
+        completed.set()
+
+    async def first_attempt() -> None:
+        tracker.defer_if_absent(("server", "session"), ("caller", "server"), 0, retry)
+
+    tracker.spawn_cleanup(first_attempt)
+    await tracker.drain_cleanups(30)
+    assert completed.is_set()
+
+
+@pytest.mark.asyncio
 async def test_listing_session_tracker_enforces_owner_and_total_caps() -> None:
     from functools import partial
 
@@ -5679,6 +5697,143 @@ async def test_in_flight_continuation_pauses_expiry_timer_until_page_completes(
 
 
 @pytest.mark.asyncio
+async def test_cross_worker_final_page_retry_defers_cleanup_and_releases_slot_after_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    protocol_version: Final = "2025-06-18"
+    deleted_ids: Final[list[str]] = []
+    loop: Final = asyncio.get_running_loop()
+    tracker_a: Final = mcp_client_module._ToolListingSessionTracker(loop, max_per_owner=8, max_total=16)
+    tracker_b: Final = mcp_client_module._ToolListingSessionTracker(loop, max_per_owner=8, max_total=16)
+    active_tracker: Final[list[mcp_client_module._ToolListingSessionTracker]] = [tracker_a]
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: active_tracker[0])
+    session_key: Final = ("https://example.com/mcp-cross-worker", "cross-worker-session")
+    now: Final[list[float]] = [1000.0]
+
+    class _ControlledSharedLease:
+        def __init__(self) -> None:
+            self.record: tuple[str, float] | None = None
+            self.completed_until = 0.0
+
+        async def mark_completed(self, key: tuple[str, str], ttl: float) -> None:
+            assert key == session_key
+            self.completed_until = now[0] + ttl
+
+        async def filter_completed(self, sessions: Sequence[tuple[str, str]]) -> frozenset[tuple[str, str]]:
+            if session_key in sessions and now[0] < self.completed_until:
+                return frozenset({session_key})
+            return frozenset()
+
+        async def hold_active(self, _server_url: str, _session_id: str, token: str, hold_seconds: float) -> None:
+            self.record = (token, now[0] + hold_seconds)
+
+        async def release_active(self, _server_url: str, _session_id: str, token: str, idle_seconds: float) -> None:
+            if self.record is None or self.record[0] != token:
+                return
+            self.record = (token, now[0] + idle_seconds if idle_seconds > 0 else 0.0)
+
+        async def shorten_idle(self, server_url: str, session_id: str, token: str, idle_seconds: float) -> None:
+            if self.record is not None and self.record[0] == token:
+                self.record = (token, min(self.record[1], now[0] + idle_seconds))
+
+        async def remaining_hold_seconds(self, _server_url: str, _session_id: str) -> float:
+            if self.record is None:
+                return 0.0
+            return max(0.0, self.record[1] - now[0])
+
+        async def mark_closed(self, _server_url: str, _session_id: str, _ttl_seconds: float) -> None:
+            return None
+
+        async def filter_closed(self, _sessions: Sequence[tuple[str, str]]) -> frozenset[tuple[str, str]]:
+            return frozenset()
+
+    shared_lease: Final = _ControlledSharedLease()
+    final_page_calls: Final[list[int]] = []
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            session_id = request.headers.get("mcp-session-id")
+            if session_id is not None:
+                deleted_ids.append(session_id)
+            return httpx2.Response(204)
+        message: Final = _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
+        if isinstance(message, JSONRPCNotification):
+            return httpx2.Response(202)
+        assert isinstance(message, JSONRPCRequest)
+        final_page_calls.append(1)
+        if len(final_page_calls) == 2:
+            now[0] += 20.0
+            active_tracker[0] = tracker_a
+            try:
+                tracker_a._on_expired(session_key)
+                await asyncio.gather(*list(tracker_a._pending_cleanups))
+            finally:
+                active_tracker[0] = tracker_b
+            assert deleted_ids == [], "worker A must not DELETE while worker B retry holds the shared lease"
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": message.id,
+                "result": {"tools": [{"name": "final-tool", "inputSchema": {"type": "object"}}]},
+            },
+        )
+
+    client_a: Final = MCPClient(
+        server_url="https://example.com/mcp-cross-worker",
+        protocol_version=protocol_version,
+        timeout=60.0,
+        upstream_transport=httpx2.MockTransport(respond),
+    )
+    client_b: Final = MCPClient(
+        server_url="https://example.com/mcp-cross-worker",
+        protocol_version=protocol_version,
+        timeout=60.0,
+        upstream_transport=httpx2.MockTransport(respond),
+    )
+
+    session_a: Final = ToolListingSession(
+        "cross-worker-session",
+        protocol_version,
+        owner_scope="caller-a",
+        ttl_seconds=600.0,
+        final_page_retry_window_seconds=15.0,
+        lease_coordinator=shared_lease,
+    )
+    first_final: Final = await client_a.list_tools_page(
+        PaginatedRequestParams(cursor="page-last"),
+        listing_session=session_a,
+    )
+    assert [tool.name for tool in first_final.tools] == ["final-tool"]
+
+    active_tracker[0] = tracker_b
+    session_b: Final = ToolListingSession(
+        "cross-worker-session",
+        protocol_version,
+        owner_scope="caller-a",
+        ttl_seconds=600.0,
+        final_page_retry_window_seconds=15.0,
+        lease_coordinator=shared_lease,
+    )
+    retry_final: Final = await client_b.list_tools_page(
+        PaginatedRequestParams(cursor="page-last"),
+        listing_session=session_b,
+    )
+    assert [tool.name for tool in retry_final.tools] == ["final-tool"]
+    assert deleted_ids == []
+
+    now[0] += 16.0
+    # The issuing worker must still recognize completion if the first DELETE needs a retry.
+    assert await shared_lease.filter_completed([session_key]) == frozenset({session_key})
+    tracker_b._on_expired(session_key)
+    await asyncio.gather(*list(tracker_b._pending_cleanups))
+    assert deleted_ids == ["cross-worker-session"]
+    assert session_key not in tracker_b._entries
+    tracker_a.discard(session_key)
+    tracker_b.discard(session_key)
+
+
+@pytest.mark.asyncio
 async def test_failed_fresh_handshake_deletes_session_immediately_even_when_tracker_is_full(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6072,6 +6227,59 @@ async def test_finalize_cancellation_during_lease_release_rearms_retained_timer(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", (204, 503))
+async def test_finalize_cancellation_during_delete_preserves_retry_decision(
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+) -> None:
+    from litellm.mcp_client.client import _ToolListingSessionTracker
+
+    isolated_tracker: Final = _ToolListingSessionTracker(asyncio.get_running_loop(), max_per_owner=1, max_total=1)
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: isolated_tracker)
+    server_url: Final = "https://example.com/mcp-cancel-delete"
+    session_key: Final = (server_url, "sess-delete-cancelled")
+    delete_started: Final = asyncio.Event()
+    allow_delete: Final = asyncio.Event()
+    deleted_ids: Final[list[str | None]] = []
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            delete_started.set()
+            await allow_delete.wait()
+            deleted_ids.append(request.headers.get("mcp-session-id"))
+            return httpx2.Response(status)
+        return httpx2.Response(200)
+
+    client: Final = MCPClient(server_url=server_url)
+    session: Final = ToolListingSession(
+        "sess-delete-cancelled",
+        "2025-11-25",
+        owner_scope="owner-a",
+        final_page_retry_window_seconds=0.0,
+    )
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
+        task: Final = asyncio.create_task(client._finalize_listing_session(http_client, session))
+        await delete_started.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        allow_delete.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert deleted_ids == ["sess-delete-cancelled"]
+    if status == 503:
+        retry: Final = isolated_tracker._deferred[session_key].timer
+        assert retry is not None and not retry.cancelled()
+        assert session_key not in isolated_tracker._entries
+        isolated_tracker.discard(session_key)
+    assert session_key not in isolated_tracker._entries
+    assert isolated_tracker.try_retain(
+        (server_url, "sess-next"), ("owner-a", server_url), 60.0, lambda: asyncio.sleep(0)
+    )
+    isolated_tracker.discard((server_url, "sess-next"))
+
+
+@pytest.mark.asyncio
 async def test_cancelled_continuation_keeps_the_other_continuation_active(monkeypatch: pytest.MonkeyPatch) -> None:
     server_url: Final = "https://example.com/mcp-cancel-overlap"
     session_key: Final = (server_url, "sid-shared")
@@ -6116,6 +6324,31 @@ async def test_cancelled_continuation_keeps_the_other_continuation_active(monkey
     assert tracker.is_active(session_key), "cancelling one continuation must not release another's active count"
     tracker.release_active(session_key)
     tracker.discard(session_key)
+
+
+@pytest.mark.asyncio
+async def test_completed_listing_retry_frees_capacity_during_delete_failure() -> None:
+    clock: Final = _ControlledTimerLoop(asyncio.get_running_loop())
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(clock, max_per_owner=1, max_total=2)
+    owner: Final = ("caller", "server")
+    key: Final = ("server", "completed")
+    closed: Final[list[str]] = []  # mutable-ok: records successful retries
+
+    async def retry() -> None:
+        closed.append("completed")
+
+    async def failed_delete() -> None:
+        assert tracker.defer_if_absent(key, owner, 30, retry)
+
+    assert tracker.defer_if_absent(("server", "pending"), owner, 60, retry)
+    assert tracker.try_retain(key, owner, 30, failed_delete)
+    tracker.release_callback(key, completed=True)(30)
+    await clock.advance(30)
+    assert tracker.try_retain(("server", "new"), owner, 60, retry)
+    tracker.discard(("server", "new"))
+    tracker.discard(("server", "pending"))
+    await clock.advance(30)
+    assert closed == ["completed"]
 
 
 @pytest.mark.asyncio
@@ -6252,6 +6485,78 @@ async def test_failed_immediate_delete_is_retried(
     assert outcomes == [first_failure, "204"], "a transient failure of the immediate DELETE must be retried"
     tracker.discard((server_url, "sid-pending"))
     tracker.discard((server_url, "sid-retained"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", (307, 308))
+async def test_reclaim_expired_listing_after_redirect(status_code: int) -> None:
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        assert request.method == "POST"
+        assert request.headers["mcp-session-id"] == "expired"
+        if request.url.path == "/mcp":
+            return httpx2.Response(status_code, headers={"Location": "/mcp/"})
+        return httpx2.Response(404)
+
+    client: Final = MCPClient(server_url="https://example.com/mcp", upstream_transport=httpx2.MockTransport(respond))
+    assert await client._listing_session_gone({"mcp-session-id": "expired"})
+
+
+@pytest.mark.asyncio
+async def test_completed_retries_leave_room_for_an_unfinished_continuation() -> None:
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(
+        asyncio.get_running_loop(), max_per_owner=1, max_total=3
+    )
+    url: Final = "https://example.com/mcp"
+    owner: Final = ("caller", url)
+
+    async def terminate() -> None:
+        return None
+
+    assert tracker.try_retain((url, "done"), owner, 30, terminate)
+    tracker.release_callback((url, "done"), completed=True)
+    tracker.release_callback((url, "done"), completed=False)
+    assert tracker.defer_completed(tracker.eviction_candidates(owner))
+    assert tracker.try_retain((url, "active"), owner, 60, terminate)
+    assert tracker.defer_overflow((url, "transferred"), owner, 60, terminate, True)
+    assert not tracker.defer_overflow((url, "another"), owner, 60, terminate, True)
+    for name in ("done", "active", "transferred"):
+        tracker.discard((url, name))
+
+
+@pytest.mark.asyncio
+async def test_resumed_final_page_owns_cleanup_with_both_owner_slots_full(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock: Final = _ControlledTimerLoop(asyncio.get_running_loop())
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(clock, max_per_owner=1, max_total=2)
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: tracker)
+    url: Final = "https://example.com/mcp"
+    owner: Final = ("caller", url)
+    deleted: Final[list[str]] = []  # mutable-ok: observe upstream DELETEs
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        assert request.method == "DELETE"
+        deleted.append(request.headers["mcp-session-id"])
+        return httpx2.Response(204)
+
+    async def keep_open() -> None:
+        return None
+
+    assert tracker.try_retain((url, "active"), owner, 60, keep_open)
+    assert tracker.defer_if_absent((url, "pending"), owner, 60, keep_open)
+    session: Final = ToolListingSession(
+        "resumed", "2025-11-25", owner_scope="caller", ttl_seconds=60, final_page_retry_window_seconds=3
+    )
+    tracker.pause_expiration((url, "resumed"))
+    session.retain_for_page(had_cursor=True, has_next_cursor=False)
+    transport: Final = httpx2.MockTransport(respond)
+    client: Final = MCPClient(server_url=url, upstream_transport=transport)
+    async with httpx2.AsyncClient(transport=transport) as http:
+        assert await client._finalize_listing_session(http, session) is None
+    await clock.advance(2)
+    assert deleted == []
+    await clock.advance(1)
+    assert deleted == ["resumed"]
+    tracker.discard((url, "active"))
+    tracker.discard((url, "pending"))
 
 
 @pytest.mark.asyncio
@@ -6646,6 +6951,112 @@ async def test_overflow_reattach_releases_lease_but_not_other_owners_session(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("retry_renews_during_shorten", "expected_deleted", "expected_remaining_hold"),
+    [(False, ["sid-abandoned"], 0.0), (True, [], 569.0)],
+    ids=["abandoned", "renewed_by_retry"],
+)
+async def test_abandoned_continuation_closes_after_retry_window_unless_a_retry_renewed_it(
+    monkeypatch: pytest.MonkeyPatch,
+    retry_renews_during_shorten: bool,
+    expected_deleted: list[str],
+    expected_remaining_hold: float,
+) -> None:
+    server_url: Final = "https://example.com/mcp-abandoned"
+    clock: Final = _ControlledTimerLoop(asyncio.get_running_loop())
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(clock, max_per_owner=8, max_total=16)
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: tracker)
+    holds: Final[dict[str, float]] = {}  # mutable-ok: models the shared Redis lease members and deadlines
+    deleted: Final[list[str]] = []  # mutable-ok: records upstream DELETEs
+    list_calls: Final[list[str]] = []  # mutable-ok: counts upstream tools/list calls
+    shorten_started: Final = asyncio.Event()
+    shorten_resume: Final = asyncio.Event()
+
+    class _SharedLease:
+        async def hold_active(self, server_url: str, session_id: str, token: str, hold_seconds: float) -> None:
+            holds[f"active:{token}"] = clock.time() + hold_seconds
+
+        async def release_active(self, server_url: str, session_id: str, token: str, idle_seconds: float) -> None:
+            for member in tuple(member for member in holds if member.startswith("idle:")):
+                del holds[member]
+            if idle_seconds > 0:
+                holds[f"idle:{token}"] = clock.time() + idle_seconds
+            holds.pop(f"active:{token}", None)
+
+        async def shorten_idle(self, server_url: str, session_id: str, token: str, idle_seconds: float) -> None:
+            shorten_started.set()
+            await shorten_resume.wait()
+            if f"idle:{token}" in holds:
+                holds[f"idle:{token}"] = clock.time() + idle_seconds
+
+        async def remaining_hold_seconds(self, server_url: str, session_id: str) -> float:
+            return max((0.0, *(deadline - clock.time() for deadline in holds.values())))
+
+        async def mark_closed(self, server_url: str, session_id: str, ttl_seconds: float) -> None:
+            return None
+
+        async def filter_closed(self, sessions: Sequence[tuple[str, str]]) -> frozenset[tuple[str, str]]:
+            return frozenset()
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            deleted.append(request.headers.get("mcp-session-id") or "")
+            return httpx2.Response(204)
+        message: Final = _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
+        assert isinstance(message, JSONRPCRequest)
+        list_calls.append(message.method)
+        if len(list_calls) == 1:
+            return httpx2.Response(503, json={"error": "transient"})
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": message.id,
+                "result": {"tools": [{"name": "renewed", "inputSchema": {"type": "object"}}], "nextCursor": "page-3"},
+            },
+        )
+
+    lease: Final = _SharedLease()
+    client: Final = MCPClient(
+        server_url=server_url,
+        protocol_version="2025-06-18",
+        timeout=60.0,
+        upstream_transport=httpx2.MockTransport(respond),
+    )
+
+    def continuation() -> ToolListingSession:
+        return ToolListingSession(
+            "sid-abandoned",
+            "2025-06-18",
+            owner_scope="caller-a",
+            ttl_seconds=600.0,
+            final_page_retry_window_seconds=30.0,
+            lease_coordinator=lease,
+        )
+
+    abandoned: Final = continuation()
+    with pytest.raises(httpx2.HTTPStatusError):
+        await client.list_tools_page(PaginatedRequestParams(cursor="page-2"), listing_session=abandoned)
+    abandoned.release_retained(30.0)
+    await asyncio.wait_for(shorten_started.wait(), timeout=1.0)
+    if retry_renews_during_shorten:
+        renewed: Final = await client.list_tools_page(
+            PaginatedRequestParams(cursor="page-2"), listing_session=continuation()
+        )
+        assert renewed.next_cursor == "page-3"
+    shorten_resume.set()
+    await clock.advance(0.0)
+    timer: Final = tracker._entries[(server_url, "sid-abandoned")].timer
+    assert timer is not None
+    assert timer.when() == pytest.approx(600.0 if retry_renews_during_shorten else 30.0)
+    await clock.advance(31.0)
+
+    assert deleted == expected_deleted
+    assert await lease.remaining_hold_seconds(server_url, "sid-abandoned") == pytest.approx(expected_remaining_hold)
+    tracker.discard((server_url, "sid-abandoned"))
+
+
+@pytest.mark.asyncio
 async def test_overflow_reattach_explicit_release_fires_cleanup_immediately(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6709,6 +7120,62 @@ async def test_overflow_reattach_explicit_release_fires_cleanup_immediately(
 
 
 @pytest.mark.asyncio
+async def test_listing_cleanup_rechecks_activity_at_delete_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    url: Final = "https://example.com/mcp"
+    session: Final = ToolListingSession("sid", "2025-11-25")
+    key: Final = (url, "sid")
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(asyncio.get_running_loop())
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: tracker)
+    deletes: Final[list[bool]] = []  # mutable-ok: observe activity at DELETE
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        deletes.append(tracker.is_active(key))
+        return httpx2.Response(204)
+
+    client: Final = MCPClient(server_url=url, upstream_transport=httpx2.MockTransport(respond))
+    async with httpx2.AsyncClient() as http_client:
+        await asyncio.gather(
+            client._terminate_listing_session({}, session.headers, None, "sid"),
+            client._pause_listing_session_expiration(http_client, session),
+        )
+    assert tracker.is_active(key)
+    assert deletes == []
+    tracker.release_active(key)
+    await tracker.drain_cleanups(1)
+    assert deletes == [False]
+
+
+@pytest.mark.asyncio
+async def test_listing_closing_session_rejects_new_page_until_delete_returns(monkeypatch: pytest.MonkeyPatch) -> None:
+    url: Final = "https://example.com/mcp"
+    session: Final = ToolListingSession("sid", "2025-11-25")
+    key: Final = (url, "sid")
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(asyncio.get_running_loop())
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: tracker)
+    started: Final = asyncio.Event()
+    finish: Final = asyncio.Event()
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        started.set()
+        await finish.wait()
+        return httpx2.Response(204)
+
+    client: Final = MCPClient(server_url=url, upstream_transport=httpx2.MockTransport(respond))
+    cleanup: Final = asyncio.create_task(client._terminate_listing_session({}, session.headers, None, "sid"))
+    try:
+        await asyncio.wait_for(started.wait(), 2.0)
+        with pytest.raises(mcp_client_module.MCPToolListingSessionError, match="closing"):
+            tracker.pause_expiration(key)
+        assert not tracker.is_active(key)
+    finally:
+        finish.set()
+        await cleanup
+    tracker.pause_expiration(key)
+    assert tracker.is_active(key)
+    tracker.release_active(key)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("recovers", [False, True])
 async def test_listing_requires_a_shared_hold_before_dispatching_a_continuation(recovers: bool) -> None:
     url: Final = "https://example.com/mcp"
@@ -6746,6 +7213,141 @@ async def test_listing_requires_a_shared_hold_before_dispatching_a_continuation(
         assert not tracker.is_active(key)
     finally:
         tracker.discard(key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("local", [False, True])
+async def test_disconnected_listing_releases_active_hold_for_retry(
+    monkeypatch: pytest.MonkeyPatch, local: bool
+) -> None:
+    url: Final = "https://example.com/mcp"
+    clock: Final = _ControlledTimerLoop(asyncio.get_running_loop())
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(clock)
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: tracker)
+    key: Final = (url, "test-disconnect")
+    if local:
+        assert tracker.try_retain(key, ("caller", url), 600, AsyncMock())
+        tracker.release_callback(key, page=0)
+    lease: Final = AsyncMock()
+    lease.hold_active.return_value = True
+    released: Final[list[float]] = []
+    started: Final = asyncio.Event()
+    releasing: Final = asyncio.Event()
+    finish: Final = asyncio.Event()
+
+    async def record_release(server_url: str, sid: str, token: str, idle: float) -> None:
+        releasing.set()
+        await finish.wait()
+        released.append(idle)
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("The listing should have been cancelled")
+
+    lease.release_active.side_effect = record_release
+    client: Final = MCPClient(server_url=url, upstream_transport=httpx2.MockTransport(respond))
+    session: Final = ToolListingSession(
+        key[1], "2025-11-25", owner_scope="caller", lease_coordinator=lease, page=1, final_page_retry_window_seconds=5
+    )
+    request: Final = asyncio.create_task(
+        client.list_tools_page(PaginatedRequestParams(cursor="page-two"), listing_session=session)
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        request.cancel()
+        await asyncio.wait_for(releasing.wait(), 2)
+        request.cancel()
+        finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        assert released == [5.0]
+        assert not tracker.is_active(key)
+        timer: Final = tracker._entries[key].timer
+        assert timer is not None and timer.when() == 5.0
+    finally:
+        finish.set()
+        tracker.discard(key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("successful_retry", [False, True])
+async def test_only_disconnected_attempts_shorten_the_previous_page(
+    monkeypatch: pytest.MonkeyPatch, successful_retry: bool
+) -> None:
+    clock: Final = _ControlledTimerLoop(asyncio.get_running_loop())
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(clock)
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: tracker)
+    url: Final = "https://example.com/mcp"
+    key: Final = (url, "sid")
+    client: Final = MCPClient(server_url=url)
+    first: Final = ToolListingSession("sid", page=1, owner_scope="caller")
+    second: Final = ToolListingSession("sid", page=1, owner_scope="caller")
+    assert tracker.try_retain(key, ("caller", url), 600, AsyncMock())
+    tracker.release_callback(key, page=0)
+    async with httpx2.AsyncClient() as http_client:
+        await client._pause_listing_session_expiration(http_client, first)
+        await client._pause_listing_session_expiration(http_client, second)
+        if successful_retry:
+            first.retain_for_page(had_cursor=True, has_next_cursor=True)
+        else:
+            first.stop_retaining_on_error(asyncio.CancelledError())
+        await client._finalize_listing_session(http_client, first)
+        second.stop_retaining_on_error(asyncio.CancelledError())
+        await client._finalize_listing_session(http_client, second)
+    timer: Final = tracker._entries[key].timer
+    assert timer is not None and timer.when() == (600.0 if successful_retry else 30.0)
+    tracker.discard(key)
+
+
+@pytest.mark.asyncio
+async def test_listing_cancelled_hold_releases_token_and_covers_listing_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mcp_client_module, "MCP_TOOL_LISTING_TIMEOUT", 60.0)
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(asyncio.get_running_loop())
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: tracker)
+    url: Final = "https://example.com/mcp"
+    lease: Final = AsyncMock()
+    lease.hold_active.side_effect = asyncio.CancelledError
+    client: Final = MCPClient(server_url=url, timeout=10.0)
+    session: Final = ToolListingSession("sid", lease_coordinator=lease)
+    async with httpx2.AsyncClient() as http_client:
+        with pytest.raises(asyncio.CancelledError):
+            await client._pause_listing_session_expiration(http_client, session)
+        token: Final = lease.hold_active.await_args.args[2]
+        lease.hold_active.assert_awaited_once_with(url, "sid", token, 65.0)
+        session.stop_retaining(preserve_reattaching=True)
+        await client._finalize_listing_session(http_client, session)
+    lease.release_active.assert_awaited_once_with(url, "sid", token, session.ttl_seconds)
+    assert not tracker.is_active((url, "sid"))
+    tracker.discard((url, "sid"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("page", "remaining"), [(1, 600.0), (2, 30.0)])
+async def test_late_failed_duplicate_preserves_the_returned_cursor(
+    monkeypatch: pytest.MonkeyPatch, page: int, remaining: float
+) -> None:
+    clock: Final = _ControlledTimerLoop(asyncio.get_running_loop())
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(clock)
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: tracker)
+    url: Final = "https://example.com/mcp"
+    client: Final = MCPClient(server_url=url)
+    success: Final = ToolListingSession("sid", ttl_seconds=600.0, page=1)
+    failed: Final = ToolListingSession("sid", ttl_seconds=600.0, page=page)
+    async with httpx2.AsyncClient() as http_client:
+        await client._pause_listing_session_expiration(http_client, success)
+        success.retain_for_page(had_cursor=True, has_next_cursor=True)
+        await client._finalize_listing_session(http_client, success)
+        await client._pause_listing_session_expiration(http_client, failed)
+        failed.stop_retaining_on_error(TimeoutError())
+        await client._finalize_listing_session(http_client, failed)
+        failed.release_retained(30.0)
+    timer: Final = tracker._entries[(url, "sid")].timer
+    assert timer is not None
+    assert timer.when() == pytest.approx(remaining)
+    tracker.discard((url, "sid"))
 
 
 @pytest.mark.asyncio
@@ -6863,3 +7465,146 @@ async def test_closed_shared_listing_requests_a_restart_before_dispatch() -> Non
         await client.list_tools_page(PaginatedRequestParams(cursor="second"), listing_session=session)
     assert rejected.value.code == INVALID_PARAMS
     lease.release_active.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("max_total", "accepted"), [(4, True), (1, False)])
+@pytest.mark.parametrize("cleanup_stage", ["queued", "in-flight", "retried", "resumed"])
+async def test_completed_cleanup_does_not_consume_unfinished_overflow_capacity(
+    max_total: int, accepted: bool, cleanup_stage: str
+) -> None:
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(
+        asyncio.get_running_loop(), max_per_owner=1, max_total=max_total
+    )
+    owner: Final = ("caller", "server")
+    cleanup_started: Final = asyncio.Event()
+    finish_cleanup: Final = asyncio.Event()
+
+    async def close() -> None:
+        cleanup_started.set()
+        if cleanup_stage == "in-flight":
+            await finish_cleanup.wait()
+        elif cleanup_stage == "retried":
+            assert tracker.defer_if_absent(completed, owner, 30, close)
+
+    completed: Final = ("server", "completed")
+    if cleanup_stage == "resumed":
+        assert tracker.defer_if_absent(completed, owner, 30, close, completed=True)
+    else:
+        assert tracker.try_retain(completed, owner, 30, close)
+        tracker.release_callback(completed, completed=True)(30)
+        if cleanup_stage == "queued":
+            assert tracker.defer_completed((completed,))
+        else:
+            tracker.expire_in(completed, 0)
+            await asyncio.wait_for(cleanup_started.wait(), 1)
+            if cleanup_stage == "retried":
+                for _ in range(10):
+                    if not tracker._retrying:
+                        break
+                    await asyncio.sleep(0)
+                assert not tracker._retrying
+    assert tracker.try_retain(("server", "current"), owner, 60, close)
+
+    continuation: Final = ("server", "continuation")
+    assert tracker.defer_overflow(continuation, owner, 60, close, True) is accepted
+    assert len(tracker._deferred) + len(tracker._retrying) <= max_total
+    finish_cleanup.set()
+    await tracker.drain_cleanups(1)
+    tracker.discard(completed)
+    tracker.discard(("server", "current"))
+    tracker.discard(continuation)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", (307, 308))
+async def test_listing_expiry_probe_follows_only_same_origin_redirects(status_code: int) -> None:
+    visited: Final[list[str]] = []
+
+    def same_origin(request: httpx2.Request) -> httpx2.Response:
+        visited.append(str(request.url))
+        if request.url.path == "/mcp":
+            return httpx2.Response(status_code, headers={"Location": "/mcp/"})
+        return httpx2.Response(404)
+
+    client: Final = MCPClient(
+        server_url="https://example.com/mcp", upstream_transport=httpx2.MockTransport(same_origin)
+    )
+    assert await client._listing_session_gone({"mcp-session-id": "expired"})
+    assert visited == ["https://example.com/mcp", "https://example.com/mcp/"]
+
+    visited.clear()
+
+    def cross_origin(request: httpx2.Request) -> httpx2.Response:
+        visited.append(str(request.url))
+        return httpx2.Response(status_code, headers={"Location": "https://other.example/mcp/"})
+
+    cross_origin_client: Final = MCPClient(
+        server_url="https://example.com/mcp", upstream_transport=httpx2.MockTransport(cross_origin)
+    )
+    assert not await cross_origin_client._listing_session_gone({"mcp-session-id": "expired"})
+    assert visited == ["https://example.com/mcp"]
+
+
+@pytest.mark.asyncio
+async def test_failed_final_page_retry_preserves_completed_cleanup_state() -> None:
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(asyncio.get_running_loop())
+    key: Final = ("server", "sid")
+
+    async def close() -> None:
+        return None
+
+    assert tracker.try_retain(key, ("caller", "server"), 30, close)
+    tracker.release_callback(key, page=2, completed=True)(30)
+    tracker.release_callback(key, page=2, completed=False)(30)
+    assert tracker._releases[key].completed
+    assert tracker.defer_completed((key,))
+
+    tracker.release_callback(key, page=3, completed=False)(30)
+    tracker.release_callback(key, page=2, completed=True)(30)
+    assert not tracker._releases[key].completed
+    tracker.discard(key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expired", [False, True])
+async def test_global_capacity_reclaims_only_confirmed_expired_listings(expired: bool) -> None:
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(
+        asyncio.get_running_loop(), max_per_owner=1, max_total=1
+    )
+    key: Final = ("server", "previous")
+    new_key: Final = ("server", "new")
+    owner: Final = ("other", "server")
+    probe: Final = AsyncMock(return_value=expired)
+    assert tracker.try_retain(key, ("first", "server"), 600, AsyncMock())
+    tracker.release_callback(key, check_closed=probe)
+    client: Final = MCPClient(server_url="https://example.com/mcp")
+    try:
+        assert await client._prune_closed_retained_sessions(tracker, None, owner) is expired
+        probe.assert_awaited_once_with()
+        assert tracker.try_retain(new_key, owner, 600, AsyncMock()) is expired
+        assert tracker.is_retained_or_active(key) is not expired
+    finally:
+        tracker.discard(key)
+        tracker.discard(new_key)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_bounds_stalled_final_hold_release() -> None:
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(asyncio.get_running_loop())
+    key: Final = ("server", "completed")
+    cancelled: Final = asyncio.Event()
+
+    async def stall() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    assert tracker.try_retain(key, ("caller", "server"), 600, AsyncMock())
+    tracker.release_callback(key, completed=True, release_final_hold=stall)
+    try:
+        await tracker.drain_cleanups(1.5)
+        assert cancelled.is_set()
+    finally:
+        tracker.discard(key)

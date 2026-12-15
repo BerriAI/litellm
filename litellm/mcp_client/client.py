@@ -12,7 +12,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Generator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, AsyncExitStack, nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from importlib.metadata import version
 from types import MappingProxyType
@@ -30,7 +30,7 @@ from mcp.client.session import ClientRequestContext, ElicitationFnT, LoggingFnT,
 from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
-from mcp.shared._httpx_utils import request_within_origin
+from mcp.shared._httpx_utils import request_within_origin, stream_within_origin
 from mcp.shared._stream_protocols import ReadStream, WriteStream
 from mcp.shared.dispatcher import CallOptions
 from mcp.shared.jsonrpc_dispatcher import JSONRPCDispatcher
@@ -369,6 +369,7 @@ class _RetainedListingSession:
     terminate: _SessionTerminator
     timer: asyncio.TimerHandle | None
     pending_delay: float | None = None
+    completed: bool = False
 
 
 class _ListingReleases:
@@ -394,8 +395,12 @@ class _ToolListingSessionTracker:
         self._max_per_owner, self._max_total = max_per_owner, max_total
         self._entries: Final[dict[_SessionKey, _RetainedListingSession]] = {}  # mutable-ok: bounded LRU registry
         self._deferred: Final[dict[_SessionKey, _RetainedListingSession]] = {}  # mutable-ok: deferred timers
-        self._retrying: Final[dict[_SessionKey, _SessionKey]] = {}  # mutable-ok: reserve capacity during DELETE
-        self._expiring: Final[dict[_SessionKey, _SessionKey]] = {}  # mutable-ok: retained slots during cleanup
+        self._retrying: Final[
+            dict[_SessionKey, _RetainedListingSession]
+        ] = {}  # mutable-ok: reserve capacity during DELETE
+        self._expiring: Final[
+            dict[_SessionKey, _RetainedListingSession]
+        ] = {}  # mutable-ok: retained slots during cleanup
         self._releases: Final[dict[_SessionKey, _ListingReleases]] = {}  # mutable-ok: one group per retained session
         self.closing: Final[set[_SessionKey]] = set()  # mutable-ok: in-flight upstream DELETEs
         self._active_counts: Final[dict[_SessionKey, int]] = {}  # mutable-ok: tracks in-flight local continuations
@@ -407,7 +412,7 @@ class _ToolListingSessionTracker:
 
     def _has_capacity(self, owner_key: _SessionKey, *, replacing: bool = False) -> bool:
         owner_count: Final = sum(1 for entry in self._entries.values() if entry.owner_key == owner_key)
-        reserved: Final = sum(owner == owner_key for owner in self._expiring.values())
+        reserved: Final = sum(entry.owner_key == owner_key for entry in self._expiring.values())
         return owner_count + reserved < self._max_per_owner and (
             replacing or len(self._entries) + len(self._expiring) < self._max_total
         )
@@ -419,8 +424,8 @@ class _ToolListingSessionTracker:
 
     def _arm(self, key: _SessionKey, entry: _RetainedListingSession, delay: float, *, deferred: bool = False) -> None:
         if (loop := self._active_loop()) is not None:
-            (self._deferred if deferred else self._entries)[key] = _RetainedListingSession(
-                entry.owner_key, entry.terminate, loop.call_later(delay, self._on_expired, key, deferred)
+            (self._deferred if deferred else self._entries)[key] = replace(
+                entry, timer=loop.call_later(delay, self._on_expired, key, deferred), pending_delay=None
             )
 
     def _remaining_delay(self, entry: _RetainedListingSession, loop: asyncio.AbstractEventLoop | None) -> float | None:
@@ -485,7 +490,7 @@ class _ToolListingSessionTracker:
             if (existing := store.get(session_key)) is not None and existing.timer is not None:
                 delay = self._remaining_delay(existing, loop)
                 existing.timer.cancel()
-                store[session_key] = _RetainedListingSession(existing.owner_key, existing.terminate, None, delay)
+                store[session_key] = replace(existing, timer=None, pending_delay=delay)
 
     def release_active(self, session_key: _SessionKey) -> None:
         if (remaining := self._active_counts.get(session_key, 0) - 1) > 0:
@@ -515,7 +520,7 @@ class _ToolListingSessionTracker:
         delay_seconds: float,
         terminate: _SessionTerminator,
         *,
-        completed: bool = False,
+        completed: bool | None = None,
     ) -> bool:
         if self._active_loop() is None:
             return False
@@ -523,14 +528,18 @@ class _ToolListingSessionTracker:
         for is_deferred, store in ((False, self._entries), (True, self._deferred)):
             if (existing := store.get(session_key)) is not None:
                 if active and existing.pending_delay is None:
-                    store[session_key] = _RetainedListingSession(existing.owner_key, existing.terminate, None, delay)
+                    store[session_key] = replace(existing, timer=None, pending_delay=delay)
                 elif not active and (existing.timer is None or existing.timer.cancelled()):
                     self._arm(session_key, existing, delay, deferred=is_deferred)
                 return True
-        deferred: Final = self._can_defer(session_key, owner_key, completed)
-        if not deferred and self._expiring.get(session_key) != owner_key:
+        expiring: Final = self._expiring.get(session_key)
+        reservation: Final = expiring or self._retrying.get(session_key)
+        # DELETE retries inherit their reservation. A new continuation has its own page status.
+        finished: Final = bool(reservation and reservation.completed) if completed is None else completed
+        deferred: Final = self._can_defer(session_key, owner_key, finished)
+        if not deferred and (expiring is None or expiring.owner_key != owner_key):
             return False
-        entry: Final = _RetainedListingSession(owner_key, terminate, None, delay if active else None)
+        entry: Final = _RetainedListingSession(owner_key, terminate, None, delay if active else None, finished)
         if active:
             pending: Final = self._deferred if deferred else self._entries
             pending[session_key] = entry
@@ -539,15 +548,19 @@ class _ToolListingSessionTracker:
         return True
 
     def _can_defer(self, key: _SessionKey, owner: _SessionKey, completed: bool) -> bool:
-        if key in self._retrying:
-            return self._retrying[key] == owner
-        if len(self._deferred) + len(self._retrying) >= self._max_total:
+        current: Final = self._retrying.get(key)
+        if current is not None and current.owner_key != owner:
             return False
-        # A final page resumed here uses the same global queue as a locally completed walk.
+        if current is None and len(self._deferred) + len(self._retrying) >= self._max_total:
+            return False
         if completed:
             return True
-        queued: Final = sum(entry.owner_key == owner for entry in self._deferred.values())
-        return queued + sum(value == owner for value in self._retrying.values()) < self._max_per_owner
+        queued: Final = sum(entry.owner_key == owner and not entry.completed for entry in self._deferred.values())
+        retrying: Final = sum(
+            session != key and entry.owner_key == owner and not entry.completed
+            for session, entry in self._retrying.items()
+        )
+        return queued + retrying < self._max_per_owner
 
     def defer_overflow(
         self,
@@ -582,6 +595,40 @@ class _ToolListingSessionTracker:
             return ()
         return tuple(k for k in pool if self._active_counts.get(k, 0) == 0)
 
+    def defer_completed(self, candidates: Sequence[_SessionKey], remote: frozenset[_SessionKey] = frozenset()) -> bool:
+        for key in candidates:
+            group: Final = self._releases.get(key)
+            if group is None or not (group.completed or key in remote) or self.is_active(key):
+                continue
+            # The worker publishing completion owns the retry timer.
+            if key in remote and not group.completed:
+                self.discard(key)
+                return True
+            entry: Final = self._entries.get(key)
+            # Completed pages share the bounded cleanup queue, without consuming
+            # the per-owner allowance for unfinished listings.
+            if entry is None or len(self._deferred) + len(self._retrying) >= self._max_total:
+                continue
+            delay: Final = self._remaining_delay(entry, self._active_loop())
+            self._pop_cancel(key)
+            self._arm(key, replace(entry, completed=True), delay or 0.0, deferred=True)
+            return True
+        return False
+
+    async def reclaim_closed(self, candidates: Sequence[_SessionKey]) -> bool:
+        # Upstream idle expiry can precede the proxy's cursor TTL.
+        with anyio.move_on_after(1.0):
+            for key in candidates:
+                entry, group = self._entries.get(key), self._releases.get(key)
+                if entry is None or self.is_active(key):
+                    continue
+                if group is None or group.check_closed is None:
+                    continue
+                if await group.check_closed() and self._entries.get(key) is entry and not self.is_active(key):
+                    self.discard(key)
+                    return True
+        return False
+
     def release_callback(
         self,
         key: _SessionKey,
@@ -598,7 +645,7 @@ class _ToolListingSessionTracker:
         group: Final = self._releases[key]
         group.check_closed = check_closed
         group.page = max(group.page, page)
-        group.completed = completed
+        group.completed = group.completed or (completed and page == group.page)
         if completed and release_final_hold is not None:
             group.final_hold = release_final_hold
         group.outstanding += 1
@@ -640,7 +687,7 @@ class _ToolListingSessionTracker:
         if self._active_counts.get(session_key, 0) > 0:
             clamped: Final = max(0.0, delay_seconds)
             delay: Final = clamped if existing.pending_delay is None else min(existing.pending_delay, clamped)
-            store[session_key] = _RetainedListingSession(existing.owner_key, existing.terminate, None, delay)
+            store[session_key] = replace(existing, timer=None, pending_delay=delay)
         elif delay_seconds <= 0:
             self._pop_cancel(session_key, deferred=is_deferred)
             self._terminate_expired(session_key, existing, is_deferred)
@@ -660,7 +707,7 @@ class _ToolListingSessionTracker:
         group: Final = self._releases.pop(key, None)
         # Completed walks can use the global cleanup queue. Keep the original
         # slot if the queue is full until DELETE or a retry takes ownership.
-        completed: Final = group is not None and group.completed
+        completed: Final = entry.completed or (group is not None and group.completed)
         room: Final = len(self._deferred) + len(self._retrying) < self._max_total
         reservations: Final = self._retrying if deferred or (completed and room) else self._expiring
 
@@ -670,11 +717,48 @@ class _ToolListingSessionTracker:
             finally:
                 reservations.pop(key, None)
 
-        reservations[key] = entry.owner_key
+        reservations[key] = replace(entry, completed=completed)
         self._spawn_termination(retry)
 
     def spawn_cleanup(self, work: _SessionTerminator) -> None:
         self._spawn_termination(work)
+
+    async def _drain_final_page(self, key: _SessionKey, group: _ListingReleases, delay: float) -> None:
+        await asyncio.sleep(delay)
+        # Only relinquish this worker's completed retries. The usual close
+        # reservation still checks other workers' holds and active requests.
+        if group.final_hold:
+            with anyio.move_on_after(1.0):
+                await group.final_hold()
+        if self._releases.get(key) is group and group.completed and not self.is_active(key):
+            self.expire_in(key, 0.0)
+
+    async def drain_cleanups(self, timeout: float) -> None:
+        loop: Final = asyncio.get_running_loop()
+        deadline: Final = loop.time() + timeout
+        # Leave time for the lease check and upstream DELETE before the worker exits.
+        delay: Final = max(0.0, timeout - 2.0)
+        for key, group in self._releases.items():
+            if not group.completed:
+                continue
+            entry: Final = self._entries.get(key) or self._deferred.get(key)
+            if entry and entry.timer and entry.timer.when() > deadline - 2.0:
+                self._spawn_termination(partial(self._drain_final_page, key, group, delay))
+        # Let the normal expiry callbacks check remote leases. A different worker
+        # may still be using a cursor that outlives this worker's shutdown budget.
+        while loop.time() < deadline:
+            if self._pending_cleanups:
+                await asyncio.wait(tuple(self._pending_cleanups), timeout=max(0.0, deadline - loop.time()))
+                continue
+            entries = (*self._entries.values(), *self._deferred.values())
+            due: Final = [
+                entry.timer.when()
+                for entry in entries
+                if entry.timer is not None and not entry.timer.cancelled() and entry.timer.when() < deadline
+            ]
+            if not due:
+                break
+            await asyncio.sleep(max(0.0, min(due) - loop.time()))
 
     def _spawn_termination(self, terminate: _SessionTerminator) -> None:
         if (loop := self._active_loop()) is not None:
@@ -731,6 +815,12 @@ class _ListingRetries(Protocol):
 
 
 @runtime_checkable
+class _ListingCompletions(Protocol):
+    async def mark_completed(self, key: _SessionKey, ttl: float) -> None: ...
+    async def filter_completed(self, sessions: Sequence[_SessionKey]) -> frozenset[_SessionKey]: ...
+
+
+@runtime_checkable
 class _ListingCloseCoordinator(Protocol):
     async def reserve_close(self, server_url: str, session_id: str) -> float: ...
 
@@ -773,6 +863,7 @@ class ToolListingSession:
         self.lease_token: str | None = None
         self.initialized = False
         self.retention_seconds: float | None = None
+        self.interrupted = False
         self.requires_retention = False
         self.preserve_delay = False
         self.retry: _ListingRetry | None = None
@@ -874,6 +965,10 @@ class ToolListingSession:
 
     def stop_retaining_on_error(self, exc: BaseException) -> None:
         self.stop_retaining(preserve_reattaching=_should_preserve_continuation_on_error(exc))
+        if isinstance(exc, asyncio.CancelledError) and self.reattaching and self.final_page_retry_window_seconds > 0:
+            # No new cursor reached the caller. Only the interrupted attempt needs a retry window.
+            self.interrupted = True
+            self.retention_seconds = min(self.ttl_seconds, self.final_page_retry_window_seconds)
 
     async def observe_response(self, response: httpx2.Response) -> None:
         if self.reattaching and response.status_code in {404, 410} and response.request.method == "POST":
@@ -1771,6 +1866,49 @@ class MCPClient:
         else:
             return (server_url, session_id) in closed
 
+    async def _listing_session_gone(self, headers: Mapping[str, str]) -> bool:
+        factory: Final = self._create_httpx_client_factory(transport=self._upstream_transport)
+        try:
+            async with (
+                factory(headers=dict(headers), timeout=httpx2.Timeout(1.0)) as client,
+                stream_within_origin(
+                    client,
+                    "POST",
+                    self.server_url or "",
+                    headers={"Accept": "application/json, text/event-stream"},
+                    json={"jsonrpc": "2.0", "method": "ping", "id": uuid.uuid4().hex},
+                ) as response,
+            ):
+                return response.status_code == 404
+        except httpx2.HTTPError:
+            return False
+
+    async def _prune_closed_retained_sessions(
+        self,
+        tracker: _ToolListingSessionTracker,
+        lease_coordinator: ToolListingSessionLeaseCoordinator | None,
+        owner_key: tuple[str, str],
+    ) -> bool:
+        candidates: Final = tracker.eviction_candidates(owner_key)
+        if tracker.defer_completed(candidates):
+            return True
+        if lease_coordinator is None:
+            return await tracker.reclaim_closed(candidates)
+        if not candidates:
+            return False
+        try:
+            closed_keys: Final = await asyncio.wait_for(lease_coordinator.filter_closed(candidates), 1.0)
+            if not closed_keys and isinstance(lease_coordinator, _ListingCompletions):
+                completed: Final = await asyncio.wait_for(lease_coordinator.filter_completed(candidates), 1.0)
+                if tracker.defer_completed(candidates, completed):
+                    return True
+        except Exception:  # noqa: BLE001  # bounded Redis check failure falls back to local cap
+            verbose_logger.debug("MCP tool listing session bulk close check failed")
+            return False
+        for closed_key in closed_keys:
+            tracker.discard(closed_key)
+        return bool(closed_keys) or await tracker.reclaim_closed(candidates)
+
     @staticmethod
     def _defer_delay(remaining: float | None, budget: float, step: float) -> float:
         if remaining is None:
@@ -1827,10 +1965,17 @@ class MCPClient:
                 release_final_hold=(
                     partial(coord.shorten_idle, *session_key, retry_owner, 0.0) if coord and retry_owner else None
                 ),
+                check_closed=partial(
+                    self._listing_session_gone, dict(self._get_auth_headers()) | dict(session.headers)
+                ),
             )
             if owned
             else None
         )
+        if release is not None and session.interrupted:
+            # A second cancellation may interrupt the Redis wait. Record this
+            # attempt locally first, without shortening a successful peer's hold.
+            release(delay)
         await self._release_listing_session_lease(session, delay)
         if release is None:
             return None if tracker.is_retained_or_active(session_key) else MCPToolListingSessionLimitError()
@@ -1849,6 +1994,12 @@ class MCPClient:
             )
             if completed and not session.pending_aggregate and isinstance(coord, _ListingRetries):
                 await self._shorten_listing_session_lease(shorten, delay, release)
+            if completed and isinstance(coord, _ListingCompletions):
+                try:
+                    # The originating worker may retain page one through several DELETE retries.
+                    await asyncio.wait_for(coord.mark_completed(session_key, session.ttl_seconds), 1.0)
+                except Exception:  # noqa: BLE001  # capacity hints must not fail a completed listing
+                    verbose_logger.debug("MCP listing completion mark failed")
         return None
 
     async def _finalize_listing_session(
@@ -1890,7 +2041,13 @@ class MCPClient:
                 preserve_delay=listing_session.preserve_delay,
             )
             try:
-                admitted: Final = retain()
+                admitted: Final = retain() or (
+                    listing_session.requires_retention
+                    and await self._prune_closed_retained_sessions(
+                        tracker, listing_session.lease_coordinator, owner_key
+                    )
+                    and retain()
+                )
                 owned: Final = admitted or (
                     reattach
                     and tracker.defer_overflow(
