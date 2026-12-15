@@ -1,9 +1,14 @@
+from collections.abc import Mapping
 from itertools import product
+from typing import Final
 
+import httpx
 import pytest
 
 import litellm
 from litellm import main as litellm_main
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.types.utils import LlmProviders
 
@@ -233,3 +238,51 @@ def test_completion_route_matches_the_if_chain_for_every_provider_and_cost_map_m
 
     assert len(cases) > 10_000
     assert mismatches == []
+
+
+class _FailureRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: tuple[tuple[object, object], ...] = ()
+
+    def log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.failures = (*self.failures, (kwargs.get("api_key"), kwargs.get("original_response")))
+
+
+def _logged_failures(monkeypatch: pytest.MonkeyPatch, model: str, api_key: str) -> tuple[tuple[object, object], ...]:
+    recorder: Final = _FailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    upstream: Final = httpx.MockTransport(lambda _: httpx.Response(500, json={"error": "upstream failed"}))
+    with pytest.raises(litellm.InternalServerError):
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            api_key=api_key,
+            api_base="https://example.invalid",
+            client=HTTPHandler(client=httpx.Client(transport=upstream)),
+            num_retries=0,
+        )
+    return recorder.failures
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["deepseek/deepseek-chat", "together_ai/some-model", "heroku/some-model", "ragflow/chat/abc/model", "xai/grok-3"],
+)
+def test_failure_callbacks_see_the_callers_api_key_and_the_upstream_error(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    api_key: Final = "-".join(["caller", "key"])
+
+    assert _logged_failures(monkeypatch, model, api_key) == ((api_key, '{"error":"upstream failed"}'),)
+
+
+@pytest.mark.parametrize("model", ["opencode_go/some-model", "datarobot/azure/gpt-4o"])
+def test_failure_callbacks_get_no_upstream_error_for_providers_that_never_logged_it(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    api_key: Final = "-".join(["caller", "key"])
+
+    assert _logged_failures(monkeypatch, model, api_key) == ((api_key, None),)

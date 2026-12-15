@@ -2104,6 +2104,7 @@ def _complete_with_provider_config(ctx: CompletionDispatchContext) -> _Completio
         if ctx.custom_llm_provider not in _PROVIDERS_WITHOUT_FAILURE_POST_CALL:
             ctx.logging.post_call(
                 input=ctx.messages,
+                api_key=ctx.api_key,
                 original_response=str(error),
                 additional_args={"headers": ctx.headers},
             )
