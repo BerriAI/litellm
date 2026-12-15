@@ -211,7 +211,7 @@ class GenericAPILogger(CustomBatchLogger):
         self._stop_flush = asyncio.Event()
         self._replacement: GenericAPILogger | None = None
         self._flush_task = asyncio.create_task(self._run_periodic_flush())
-        self._shielded_sends: set[asyncio.Task[None]] = set()  # mutable-ok: holds sends that outlive their caller
+        self._full_queue_send: asyncio.Task[None] | None = None
 
     async def _run_periodic_flush(self) -> None:
         while not self._stop_flush.is_set():
@@ -415,10 +415,13 @@ class GenericAPILogger(CustomBatchLogger):
         await self.async_send_batch()
 
     async def _send_batch_shielded_from_caller_cancellation(self) -> None:
-        send: Final = asyncio.create_task(self.async_send_batch())
-        self._shielded_sends.add(send)
-        send.add_done_callback(self._shielded_sends.discard)
-        await asyncio.shield(send)
+        if self._full_queue_send is None or self._full_queue_send.done():
+            self._full_queue_send = asyncio.create_task(self._send_until_queue_is_below_batch_size())
+        await asyncio.shield(self._full_queue_send)
+
+    async def _send_until_queue_is_below_batch_size(self) -> None:
+        while self.log_queue and (self._stop_flush.is_set() or len(self.log_queue) >= self.batch_size):
+            await self.async_send_batch()
 
     async def async_send_batch(self) -> None:
         async with self.flush_lock:
