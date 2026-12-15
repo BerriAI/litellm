@@ -233,3 +233,40 @@ async def test_decisions_message_images_reach_eevo_as_assets_named_in_the_state(
     assert body["assets"][reference] == {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="}
     assert body["state"] == f"The parcel arrived like this.\n\n{reference}"
     assert "images" not in body
+
+
+@pytest.mark.asyncio
+async def test_a_box_question_eevo_finds_nothing_for_answers_a_null_box_on_both_routes(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post(_EEVO_URL).respond(
+        json={
+            "model": "eevo-1.4",
+            "answers": {"customs_form": {"type": "box", "found": 0.03, "box": None}},
+            "usage": {"input_tokens": 1311, "output_tokens": 0},
+        }
+    )
+
+    systemone: Final = await litellm.asystemone(
+        model="eevo/eevo-1",
+        state="The parcel: photo_1",
+        questions={"customs_form": {"type": "box", "instructions": "the customs form"}},
+        assets={"photo_1": dict(_PHOTO_ASSET)},
+        api_key="test-key",
+    )
+    decisions: Final = await litellm.adecisions(
+        model="eevo/eevo-1",
+        input="The parcel",
+        questions=[{"type": "box", "name": "customs_form", "instructions": "the customs form"}],
+        api_key="test-key",
+    )
+
+    assert systemone.model_dump(mode="json")["answers"]["customs_form"] == {
+        "type": "box",
+        "box": None,
+        "confidence": None,
+        "found": 0.03,
+    }
+    assert decisions.model_dump(mode="json")["answers"] == [
+        {"type": "box", "name": "customs_form", "box": None, "confidence": None}
+    ]
