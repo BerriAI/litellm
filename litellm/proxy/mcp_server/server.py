@@ -16,7 +16,7 @@ import types
 from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping, Sequence, Set
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol
 
@@ -356,6 +356,14 @@ def _otel_set_mcp_trace_carrier(carrier: dict[str, str] | None) -> object:
         return None
 
 
+def _otel_ignores_context_propagation() -> bool:
+    try:
+        from litellm.integrations.otel.plumbing.named_trace import ignores_context_propagation
+    except ImportError:
+        return False
+    return ignores_context_propagation()
+
+
 def _otel_reset_mcp_trace_carrier(token: object) -> None:
     """Clear the per-message trace carrier so it never leaks to the next message on
     the same session task. Paired with ``_otel_set_mcp_trace_carrier``."""
@@ -571,7 +579,7 @@ if MCP_AVAILABLE:
     )
     from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
     from mcp.server.auth.provider import AccessToken
-    from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
+    from mcp.server.context import CallNext, HandlerResult, ServerMiddleware, ServerRequestContext
     from mcp.server.lowlevel.server import NotificationOptions
     from mcp.server.lowlevel.server import Server as MCPProtocolServer
     from mcp.server.models import InitializationOptions
@@ -739,6 +747,18 @@ if MCP_AVAILABLE:
                 verbose_logger.warning("Failed to log MCP SDK rejection")
             raise
 
+    def _sdk_middleware_without_ignored_trace_context(sdk: ServerMiddleware[object]) -> ServerMiddleware[object]:
+        """The SDK's own middleware, its OpenTelemetry span, kept off the ``_meta`` trace context of a proxy that
+        ignores context propagation, so its spans parent the way they do for a message that carries none."""
+
+        async def middleware(ctx: ServerRequestContext, call_next: CallNext) -> HandlerResult:
+            if not _otel_ignores_context_propagation():
+                return await sdk(ctx, call_next)
+            return await sdk(replace(ctx, meta=None), lambda _without_meta: call_next(ctx))
+
+        return middleware
+
+    server.middleware[:] = [_sdk_middleware_without_ignored_trace_context(sdk) for sdk in server.middleware]
     server.middleware.extend((finish_scope_response, GatewayVersionPolicy(), _log_sdk_rejection))
     server.create_initialization_options = types.MethodType(_gateway_create_initialization_options, server)
     sse: Final[SseServerTransport] = SseServerTransport("/sse/messages")
