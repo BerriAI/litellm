@@ -2672,7 +2672,7 @@ class _OpencodeService:
         self.outcomes = {"status": status, "restart": restart, "start": start, "models": models}
         self.calls = []
         self.readable_state = readable_state
-        self.running = status != (0, "stopped\n")
+        self.running = status == (0, _RUNNING)
         self.started = 0
 
     def __call__(self, args, **kwargs):
@@ -2848,8 +2848,16 @@ class TestOpencodeServiceRestart:
 
     @pytest.mark.parametrize(
         "in_project, user_args",
-        [(False, []), (True, []), (False, ["mini"]), (False, ["models"]), (False, ["pair"])],
-        ids=["tui", "tui_in_directory", "mini", "models", "pair"],
+        [
+            (False, []),
+            (True, []),
+            (False, ["mini"]),
+            (False, ["models"]),
+            (False, ["pair"]),
+            (False, ["run", "x"]),
+            (False, ["--log-level", "debug", "run", "x"]),
+        ],
+        ids=["tui", "tui_in_directory", "mini", "models", "pair", "run", "log_level_before_run"],
     )
     def test_a_stopped_background_server_is_started_with_the_launch_env_and_not_checked_again(
         self, in_project, user_args, fingerprint, tmp_path
@@ -2861,18 +2869,8 @@ class TestOpencodeServiceRestart:
         )
         assert run.calls == [_STATUS, _START, _MODELS]
         assert start[2] == load[2] == launch[2] and launch[2]["OPENAI_API_KEY"] == "sk-current"
+        assert _kinds(_launch_recording_order(["opencode"], run, fingerprint[1])) == ["launch"]
         assert _kinds(_launch_recording_order(["opencode", "run", "x"], run, fingerprint[1])) == ["launch"]
-        assert run.calls == [_STATUS, _START, _MODELS]
-
-    @pytest.mark.parametrize(
-        "user_args", [["run", "x"], ["--log-level", "debug", "run", "x"]], ids=["run", "log_level_before_run"]
-    )
-    def test_opencode_run_leaves_a_stopped_background_server_stopped(self, user_args, fingerprint):
-        run = _OpencodeService(status=(0, "stopped\n"))
-        events = _launch_recording_order(["opencode", *user_args], run, fingerprint[1])
-        assert _kinds(events) == ["launch"]
-        assert not fingerprint[0].exists()
-        _launch_recording_order(["opencode"], run, fingerprint[1])
         assert run.calls == [_STATUS, _START, _MODELS]
 
     def test_a_server_restarted_outside_lite_is_restarted_on_the_next_launch_with_the_same_env(self, fingerprint):
@@ -2897,6 +2895,14 @@ class TestOpencodeServiceRestart:
         assert _kinds(events) == ["run", "launch"]
         assert _kinds(_launch_recording_order(["opencode"], run, fingerprint[1])) == ["launch"]
         assert run.calls == [_STATUS]
+
+    def test_a_server_running_after_opencode_had_none_is_restarted_with_the_launch_env(self, fingerprint):
+        _launch_recording_order(["opencode"], _OpencodeService(status=(1, "")), fingerprint[1])
+        upgraded = _OpencodeService()
+        events = _launch_recording_order(["opencode"], upgraded, fingerprint[1])
+        assert upgraded.calls == [_STATUS, _RESTART, _MODELS]
+        assert events[1][2]["OPENAI_API_KEY"] == "sk-current"
+        assert _kinds(_launch_recording_order(["opencode"], upgraded, fingerprint[1])) == ["launch"]
 
     def test_a_launch_with_the_same_server_env_does_not_restart_it_again(self, fingerprint):
         path, path_of = fingerprint

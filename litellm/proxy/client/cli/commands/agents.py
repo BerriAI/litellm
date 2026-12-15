@@ -1278,12 +1278,10 @@ def restart_opencode_service(
         return False
     fingerprint: Final = _opencode_server_fingerprint(env, config)
     running_server: Final = server_id(env)
-    if _read_fingerprint(fingerprint_path) in (
-        _served_record(fingerprint, running_server),
-        _no_service_record(fingerprint),
-    ):
+    recorded: Final = _read_fingerprint(fingerprint_path)
+    if recorded == _served_record(fingerprint, running_server):
         return False
-    if running_server is None and _opencode_subcommand(args) == "run":
+    if running_server is None and recorded == _no_service_record(fingerprint):
         return False
     status: Final = _run_opencode(
         binary, ("service", "status"), env, run=run, stdout=subprocess.PIPE, timeout=_OPENCODE_STATUS_TIMEOUT_SECONDS
