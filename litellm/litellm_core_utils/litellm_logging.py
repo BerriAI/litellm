@@ -125,6 +125,7 @@ from litellm.litellm_core_utils.redact_messages import (
     redact_message_input_output_from_logging,
     redacted_model_call_details_for_custom_logger,
     should_redact_message_logging,
+    with_own_containers,
 )
 from litellm.litellm_core_utils.served_output_texts import (
     SERVED_OUTPUT_TEXTS_KEY,
@@ -640,6 +641,15 @@ def _own_logging_hook_pair(
 ) -> _OwnLoggingHookOutput:
     """Once the stream has ended the result is also the complete streamed reply under each streamed response key."""
     return _OwnLoggingHookOutput({**kwargs, **dict.fromkeys(streamed_response_keys, result)}, result)
+
+
+def _runs_own_logging_hook(callback: CustomLogger, hook_name: Literal["logging_hook", "async_logging_hook"]) -> bool:
+    """A guardrail's logging hook already ran on the shared call details, and the base hook changes nothing."""
+    return (
+        opted_out_of_message_logging(callback)
+        and not isinstance(callback, CustomGuardrail)
+        and next(klass for klass in type(callback).__mro__ if hook_name in vars(klass)) is not CustomLogger
+    )
 
 
 def _own_logging_hook_input(
@@ -4128,7 +4138,7 @@ class Logging(LiteLLMLoggingBaseClass):
         opted_out_loggers: Final = tuple(
             callback
             for callback in callbacks
-            if isinstance(callback, CustomLogger) and opted_out_of_message_logging(callback)
+            if isinstance(callback, CustomLogger) and _runs_own_logging_hook(callback, "async_logging_hook")
         )
         own_outputs: Final = [
             await self._own_logging_hook_output_or_none(logger, result) for logger in opted_out_loggers
@@ -4319,7 +4329,7 @@ class Logging(LiteLLMLoggingBaseClass):
             else ()
         )
         hook_input: Final = _own_logging_hook_input(
-            redacted_model_call_details_for_custom_logger(self.model_call_details, callback),
+            with_own_containers(redacted_model_call_details_for_custom_logger(self.model_call_details, callback)),
             result,
             callback,
             streamed_response_keys,
@@ -4339,8 +4349,11 @@ class Logging(LiteLLMLoggingBaseClass):
         streamed_response_keys: tuple[str, ...],
     ) -> _OwnLoggingHookOutput:
         hook: Final[_LoggingHook] = callback
+        redacted_details: Final = redacted_model_call_details_for_custom_logger({**call_details}, callback)
+        if not _runs_own_logging_hook(callback, "logging_hook"):
+            return _own_logging_hook_input(redacted_details, result, callback, streamed_response_keys)
         hook_input: Final = _own_logging_hook_input(
-            redacted_model_call_details_for_custom_logger({**call_details}, callback),
+            with_own_containers(redacted_details),
             result,
             callback,
             streamed_response_keys,

@@ -26,6 +26,7 @@ from pydantic import JsonValue
 import litellm
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import LOGGING_WORKER_MAX_TIME_PER_COROUTINE, REDACTED_BY_LITELLM
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.shadow_eval_logger import GuardrailRequestSnapshot, ShadowEvalLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -40,6 +41,7 @@ from litellm.litellm_core_utils.redact_messages import (
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.main import mock_responses_api_response
 from litellm.responses.utils import responses_api_response_keeping_valid_fields
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import ResponseCompletedEvent
 from litellm.types.router import BaselineRouteStamp
 from litellm.types.utils import (
@@ -1984,6 +1986,51 @@ async def test_logger_opted_out_of_message_logging_gets_the_request_parent_span_
 
     assert len(opted_out_logger.seen) == 1
     assert opted_out_logger.seen[0] is parent_span
+
+class _OptedOutMaskingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(
+            guardrail_name="opted-out-masking-guardrail",
+            event_hook=GuardrailEventHooks.logging_only,
+            default_on=True,
+            message_logging=False,
+        )
+        self.hook_runs: tuple[str, ...] = ()
+
+    def logging_hook(self, kwargs, result, call_type):
+        self.hook_runs = (*self.hook_runs, call_type)
+        kwargs["litellm_params"]["metadata"]["hook_note"] = HOOK_NOTE
+        return kwargs, result
+
+    async def async_logging_hook(self, kwargs, result, call_type):
+        return self.logging_hook(kwargs, result, call_type)
+
+
+@pytest.mark.usefixtures("isolate_litellm_state")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_guardrail_opted_out_of_message_logging_masks_every_callbacks_logs_with_one_hook_run(
+    call_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    guardrail: Final = _OptedOutMaskingGuardrail()
+    plain_logger: Final = _MetadataNoteRecorder()
+    logging_obj: Final = _logging_with_callbacks(call_type, stream=False, callbacks=[guardrail, plain_logger])
+    logging_obj.update_environment_variables(
+        model="gpt-5-mini",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    reply: Final = litellm.ModelResponse(
+        choices=[litellm.Choices(message=litellm.Message(content="hello", role="assistant"))]
+    )
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert (guardrail.hook_runs, plain_logger.seen) == ((call_type,), (("litellm_params.metadata",),))
+
 
 class _StreamedReplyRecorder(CustomLogger):
     def __init__(self) -> None:
