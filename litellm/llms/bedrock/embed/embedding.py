@@ -683,7 +683,7 @@ class BedrockEmbedding(BaseAWSLLM):
         batch_data: list | None = None
         if provider == "cohere":
             data = BedrockCohereEmbeddingConfig().transform_request(
-                model=bedrock_model, input=input, inference_params=inference_params
+                model=bedrock_model, input=input, inference_params=inference_params, custom_llm_provider="bedrock"
             )
         elif provider == "amazon" and bedrock_model in [
             "amazon.titan-embed-image-v1",

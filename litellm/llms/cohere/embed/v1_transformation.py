@@ -66,7 +66,7 @@ class CohereEmbeddingConfig:
     def _transform_request(
         self, model: str, input: list[str], inference_params: Mapping[str, object]
     ) -> CohereEmbeddingRequestWithModel:
-        transformed_request: Final = cohere_embedding_request(model, input)
+        transformed_request: Final = cohere_embedding_request(model, input, "cohere")
         for k, v in inference_params.items():
             transformed_request[k] = v
 

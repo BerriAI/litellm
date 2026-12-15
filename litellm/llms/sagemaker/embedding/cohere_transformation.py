@@ -111,6 +111,7 @@ class SagemakerCohereEmbeddingConfig(BaseEmbeddingConfig):
                 model=model,
                 input=input_list,
                 inference_params=optional_params,
+                custom_llm_provider="sagemaker",
             )
         )
 
