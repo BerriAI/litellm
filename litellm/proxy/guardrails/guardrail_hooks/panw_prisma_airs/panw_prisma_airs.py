@@ -534,7 +534,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         try:
             request_body: Final = json.dumps(
                 payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-            ).encode("utf-8")
+            ).encode("utf-8", "replace")
         except (TypeError, ValueError) as e:
             verbose_proxy_logger.error("PANW Prisma AIRS: Scan request cannot be encoded as JSON: %s", e)
             return {"action": "block", "category": "invalid_scan_request", "_always_block": True}

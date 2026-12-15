@@ -1664,6 +1664,27 @@ class TestPanwAirsIdLength:
             assert original.startswith(value[: len(long_id) // 2])
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "request_fields",
+        [
+            {"messages": [{"role": "user", "content": "hello \ud800 world"}]},
+            {"user": "alice\ud800"},
+            {"litellm_call_id": "call-\ud800"},
+        ],
+        ids=["prompt", "user", "call_id"],
+    )
+    async def test_pre_call_scans_text_holding_a_lone_surrogate(
+        self, monkeypatch: pytest.MonkeyPatch, request_fields: Mapping[str, object]
+    ) -> None:
+        forwarded, scans = await self._pre_call(
+            monkeypatch, {**_simple_data(litellm_call_id="call-surrogate", metadata={}), **request_fields}
+        )
+
+        assert len(scans) == 1
+        assert "\ud800" not in json.dumps(scans[0], ensure_ascii=False)
+        assert forwarded.get("messages") == request_fields.get("messages", _SIMPLE_DATA["messages"])
+
+    @pytest.mark.asyncio
     async def test_pre_call_scan_blocks_metadata_airs_cannot_receive_even_when_failing_open(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
