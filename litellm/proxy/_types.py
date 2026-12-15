@@ -2714,9 +2714,9 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     def validate_access_group_rules(cls, value: object) -> tuple[AccessGroupRule, ...] | None:
         return _validate_rules(value) if value is not None else None
 
-    use_spend_logs_ledger: bool = Field(
-        True,
-        description="Apply request accounting from stored SpendLogs deliveries. Set to false to roll back to the previous in-memory and Redis spend queues.",
+    use_spend_logs_ledger: bool | None = Field(
+        None,
+        description="Apply request accounting from stored SpendLogs deliveries for every request. Unset or false, only the Rust gateway and customer usage requests do, and every other request uses the in-memory and Redis spend queues.",
     )
     disable_spend_logs: bool = Field(
         False,
@@ -5011,7 +5011,7 @@ class UserManagementEndpointParamDocStringEnums(str, enum.Enum):
     permissions_doc_str = (
         """Optional[dict] - [Not Implemented Yet] User-specific permissions, eg. turning off pii masking."""
     )
-    metadata_doc_str = """Optional[dict] - Metadata for user, store information for user. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }"""
+    metadata_doc_str = """Optional[dict] - Metadata for user, store information for user. Example metadata = {"team": "core-infra", "app": "app2", "email": "bob@example.com" }"""
     max_parallel_requests_doc_str = """Optional[int] - Rate limit a user based on the number of parallel requests. Raises 429 error, if user's parallel requests > x."""
     model_max_budget_doc_str = """Optional[dict] - Model-specific max budget for user. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-budgets-to-keys)"""
     model_rpm_limit_doc_str = """Optional[float] - Model-specific rpm limit for user. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-limits-to-keys)"""
