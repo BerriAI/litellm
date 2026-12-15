@@ -1,0 +1,16 @@
+tree /home/yucheng_berri_ai/w/lit11195-fix-b2e911e5/litellm/__init__.py skip
+readiness 200
+chat no-log -> {"id":"chatcmpl-EvEu37fLFVeahO2QotTWxYQcdeo6u","created":1797310691,"model":"gpt-mini","object":"chat.completi  call_id=7a3ac64e-7908-4ab5-bd83-4fe574a8dbdd
+chat stream no-log -> ated":1797310692,"model":"gpt-mini","object":"chat.completion.chunk","choices":[{"finish_reason":"stop","index  data: [DONE]  call_id=41f56730-9f91-4003-bc0e-2c7438b4a1df
+responses no-log -> {"id":"resp_t-3iF-E6JnNu1hSI3CJ0z2G1zvtkG3s3efiOiZM09znbWyczJI2keWN-m0gE0gmR1Af8b95iqKG8A0gWFD4-L8Pgp7C017mKde  call_id=b3677660-cc7b-4e58-98f3-5522597417e5
+messages no-log -> {"id":"resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDpmMGVhYWU3YmRiNmQzY2JiMDcwZDRjNWVhMjBkM2  call_id=e28d30d1-60db-4301-a53e-6912c0432c55
+chat plain -> {"id":"chatcmpl-EvEu8vkgjcBVMFzhDXpfdqturoq8H","created":1797310696,"model":"gpt-mini","object":"chat.completi  call_id=d0f51f21-a554-4cbb-9b59-e91a15bc89ee
+chat redaction header -> {"id":"chatcmpl-EvEu9X2RynHGM3BQKQygnvKQf2MeG","created":1797310697,"model":"gpt-mini","object":"chat.completi  call_id=53c8fb18-e0d8-4029-abee-8793c21ac0f8
+--- what the callback received (prompt = the request's marker, answer = 'ok' text in the raw response)
+chat no-log            events=1 status=success messages_prompt=False raw_request_prompt=False raw_response_redacted=True raw_request={"model": "gpt-5.4-mini"} raw_response=redacted-by-litellm
+chat stream no-log     events=1 status=success messages_prompt=False raw_request_prompt=False raw_response_redacted=True raw_request={"model": "gpt-5.4-mini"} raw_response=redacted-by-litellm
+responses no-log       events=1 status=success messages_prompt=False raw_request_prompt=False raw_response_redacted=True raw_request={} raw_response=redacted-by-litellm
+messages no-log        events=1 status=success messages_prompt=False raw_request_prompt=False raw_response_redacted=True raw_request={} raw_response=redacted-by-litellm
+chat plain             events=1 status=success messages_prompt=True raw_request_prompt=True raw_response_redacted=False raw_request={"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "Reply with t raw_response={"id": "chatcmpl-EvEu8vkgjcBVMFzhDXpfdqturoq8H", "
+chat redaction header  events=1 status=success messages_prompt=False raw_request_prompt=True raw_response_redacted=False raw_request={"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "Reply with t raw_response={"id": "chatcmpl-EvEu9X2RynHGM3BQKQygnvKQf2MeG", "
+leftover proxy processes: 0
