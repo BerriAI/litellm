@@ -133,6 +133,20 @@ class StreamEndGuardrail(CustomGuardrail):
         tag = str(values.get("caller_tag", ""))
         if tag.startswith("{STREAM_END}"):
             values["stream_decision"] = "streamed:" + tag
+
+
+class McpDecisionGuardrail(CustomGuardrail):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        if call_type != "call_mcp_tool":
+            return data
+        values = _spend_logs_metadata(data)
+        text = str((data.get("mcp_arguments") or {{}}).get("text", ""))
+        blocked = text.startswith("{BLOCK}")
+        values["gr_decision"] = ("block:" if blocked else "allow:") + text
+        values["gr_detail"] = {{"rule": "mcp"}}
+        if blocked:
+            raise HTTPException(status_code=400, detail={{"error": "blocked by the MCP decision guardrail"}})
+        return data
 '''
 
 
@@ -260,6 +274,14 @@ def _write_config(directory: Path, sink: str, keys: tuple[str, ...] | None, upst
             {
                 "guardrail_name": "clearing-guardrail",
                 "litellm_params": {"guardrail": f"{module}.ClearingGuardrail", "mode": "post_call", "default_on": True},
+            },
+            {
+                "guardrail_name": "mcp-decision-guardrail",
+                "litellm_params": {
+                    "guardrail": f"{module}.McpDecisionGuardrail",
+                    "mode": "pre_mcp_call",
+                    "default_on": True,
+                },
             },
             {
                 "guardrail_name": "stream-end-guardrail",
@@ -991,8 +1013,10 @@ def _refusing_tool(params: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
     return {"content": [{"type": "text", "text": "refused"}], "isError": True}
 
 
-@pytest.mark.parametrize("tool", ["echo", "refuse"])
-def test_mcp_tool_call_stamps_the_values_on_the_post_that_carries_it(rig: Rig, tool: str) -> None:
+@pytest.mark.parametrize(
+    ("tool", "tag_prefix"), [("echo", "tag-"), ("refuse", "tag-"), ("echo", BLOCK)], ids=["echo", "refuse", "blocked"]
+)
+def test_mcp_tool_call_stamps_the_values_on_the_post_that_carries_it(rig: Rig, tool: str, tag_prefix: str) -> None:
     alias: Final = "spanmeta" + uuid.uuid4().hex[:8]
     with (
         scripted_peer(echo_tool("echo"), ScriptedTool("refuse", _refusing_tool)) as peer,
@@ -1000,7 +1024,7 @@ def test_mcp_tool_call_stamps_the_values_on_the_post_that_carries_it(rig: Rig, t
     ):
         server_id: Final = register_mcp(scenario, peer, alias)
         key: Final = scenario.key(object_permission={"mcp_servers": [server_id]})
-        tag: Final = "tag-" + uuid.uuid4().hex
+        tag: Final = tag_prefix + uuid.uuid4().hex
         trace_id: Final = uuid.uuid4().hex
         since: Final = recorded_spans(rig.sink)[0]
         caller: Final = McpCaller(
@@ -1010,15 +1034,20 @@ def test_mcp_tool_call_stamps_the_values_on_the_post_that_carries_it(rig: Rig, t
             alias,
             {
                 "traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01",
-                "x-litellm-spend-logs-metadata": json.dumps({"caller_tag": tag}),
+                "x-litellm-spend-logs-metadata": json.dumps({"caller_tag": tag, "gr_decision": "forged:" + tag}),
             },
         )
         response: Final = eventually(
             lambda: caller.rpc("tools/call", {"name": f"{alias}-{tool}", "arguments": {"text": tag}}),
-            lambda answered: answered.status_code == 200 and '"result"' in answered.text,
+            lambda answered: (
+                answered.status_code == 200 and ('"result"' in answered.text or '"error"' in answered.text)
+            ),
             seconds=30,
         )
-        assert ('"isError":true' in response.text.replace(" ", "")) == (tool == "refuse"), response.text
+        refused: Final = tool == "refuse" or tag_prefix == BLOCK
+        assert ('"isError":true' in response.text.replace(" ", "") or '"error"' in response.text) == refused, (
+            response.text
+        )
         spans: Final = eventually(
             lambda: rig.spans(since, trace_id, with_model_call=False),
             lambda found: _tool_call_post(found) is not None,
@@ -1027,8 +1056,13 @@ def test_mcp_tool_call_stamps_the_values_on_the_post_that_carries_it(rig: Rig, t
 
     carrier: Final = _tool_call_post(spans)
     assert carrier is not None
+    decided: Final = {
+        CALLER_TAG: tag,
+        DECISION: ("block:" if tag_prefix == BLOCK else "allow:") + tag,
+        RULE: "mcp",
+    }
     stamps: Final = {span["span_id"]: _stamped(span) for span in _server_spans(spans)}
-    assert stamps == {span_id: {CALLER_TAG: tag} if span_id == carrier["span_id"] else {} for span_id in stamps}
+    assert stamps == {span_id: decided if span_id == carrier["span_id"] else {} for span_id in stamps}
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["sync", "stream"])

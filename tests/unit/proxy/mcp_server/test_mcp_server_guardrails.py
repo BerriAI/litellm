@@ -34,8 +34,11 @@ from litellm.proxy.mcp_server.contracts import ProgressCallback
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerConfig, MCPServerManager
 from litellm.proxy.mcp_server.tool_catalog_guard import (
     ToolDescriptionScan,
+    carry_guardrail_spend_logs_metadata,
+    guardrail_spend_logs_metadata,
     guardrails_skipped_on_openapi_tools,
     scan_tool_descriptions,
+    spend_logs_metadata_of,
     unresolved_guardrails_reason,
 )
 from litellm.proxy.utils import ProxyLogging
@@ -1037,3 +1040,70 @@ async def test_a_tool_run_from_the_local_registry_runs_its_server_pre_call_guard
 
     scans: Final = sum((guardrail.scanned_arguments for guardrail in guardrails), ())
     assert (refusal, recorder.arguments, scans) == (expected_refusal, expected_runs, expected_scans)
+
+
+def _guardrail_pass(
+    logging_obj: Logging, brought: Mapping[str, object], write: Callable[[dict[str, object]], None]
+) -> None:
+    values: Final = json.loads(json.dumps(brought))
+    synthetic: Final = {"metadata": {"spend_logs_metadata": values}}
+    before: Final = spend_logs_metadata_of(synthetic)
+    write(values)
+    carry_guardrail_spend_logs_metadata(before, synthetic, logging_obj)
+
+
+def test_only_the_spend_logs_metadata_a_guardrail_wrote_is_carried_to_the_server_span() -> None:
+    logging_obj: Final = _mcp_logging_obj(())
+    brought: Final = {"owner": "key", "detail": {"rule": "pii"}, "kept": "same"}
+
+    _guardrail_pass(logging_obj, brought, lambda values: values.update(decision="allow"))
+    _guardrail_pass(logging_obj, brought, lambda values: cast(dict[str, object], values["detail"]).update(rule="mcp"))
+
+    assert guardrail_spend_logs_metadata(logging_obj) == {"decision": "allow", "detail": {"rule": "mcp"}}
+
+
+def test_a_value_that_cannot_be_compared_carries_nothing_and_raises_nothing() -> None:
+    class Uncomparable:
+        def __ne__(self, other: object) -> bool:
+            raise TypeError("no comparison")
+
+    logging_obj: Final = _mcp_logging_obj(())
+    synthetic: Final = {"metadata": {"spend_logs_metadata": {"decision": "allow"}}}
+    carry_guardrail_spend_logs_metadata({"decision": Uncomparable()}, synthetic, logging_obj)
+
+    assert guardrail_spend_logs_metadata(logging_obj) == {}
+
+
+class _CatalogDecisionGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name=SCOPED, event_hook=GuardrailEventHooks.pre_mcp_call, default_on=True)
+
+    async def async_pre_call_hook(  # pyright: ignore[reportIncompatibleMethodOverride]  # narrower test double of the untyped hook
+        self, user_api_key_dict: UserAPIKeyAuth | None, cache: object, data: dict[str, object], call_type: str
+    ) -> Mapping[str, object]:
+        metadata: Final = cast(dict[str, object], data["metadata"])
+        values: Final = cast(dict[str, object], metadata.setdefault("spend_logs_metadata", {}))
+        values["catalog_decision"] = "allow"
+        return data
+
+
+@pytest.mark.asyncio
+async def test_a_tool_description_guardrail_carries_its_spend_logs_metadata_to_the_server_span(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logging_obj: Final = _mcp_logging_obj(())
+    monkeypatch.setattr(litellm, "callbacks", [_CatalogDecisionGuardrail()])
+    ProxyLogging._callback_capabilities_cache.clear()
+    try:
+        await scan_tool_descriptions(
+            _catalog()[1:],
+            _server(None),
+            ProxyLogging(user_api_key_cache=DualCache()),
+            user_api_key_auth=None,
+            raw_headers=None,
+            litellm_logging_obj=logging_obj,
+        )
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert guardrail_spend_logs_metadata(logging_obj) == {"catalog_decision": "allow"}

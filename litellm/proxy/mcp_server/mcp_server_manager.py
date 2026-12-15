@@ -201,9 +201,11 @@ from litellm.proxy.mcp_server.tool_catalog_guard import (
     BlockedTool,
     CatalogAlert,
     apply_description_overrides,
+    carry_guardrail_spend_logs_metadata,
     guardrails_skipped_on_openapi_tools,
     pin_tool_catalog,
     scan_tool_descriptions,
+    spend_logs_metadata_of,
     unresolved_guardrails_reason,
 )
 from litellm.proxy.mcp_server.tool_catalog_guard import (
@@ -6923,6 +6925,7 @@ class MCPServerManager:
             MCP_SERVER_GUARDRAILS_KEY: list(server.guardrails or ()),
         }
 
+        spend_logs_metadata_before: Final = spend_logs_metadata_of(synthetic_llm_data)
         try:
             # Use standard pre_call_hook
             modified_data: Final = await proxy_logging_obj.pre_call_hook(
@@ -6955,6 +6958,7 @@ class MCPServerManager:
             # from this logger further up the stack, so the record has to be attached
             # before the exception leaves this frame.
             _record_mcp_guardrail_evaluations(synthetic_llm_data, litellm_logging_obj)
+            carry_guardrail_spend_logs_metadata(spend_logs_metadata_before, synthetic_llm_data, litellm_logging_obj)
 
         return hook_result
 
@@ -6999,6 +7003,7 @@ class MCPServerManager:
         synthetic_llm_data: Final = proxy_logging_obj.convert_mcp_to_llm_format(request_obj, during_hook_kwargs)
         synthetic_llm_data["litellm_logging_obj"] = litellm_logging_obj
         synthetic_llm_data[MCP_SERVER_GUARDRAILS_KEY] = list(server_guardrails)
+        spend_logs_metadata_before: Final = spend_logs_metadata_of(synthetic_llm_data)
 
         # Wrapped so the bridge runs inside the task: the caller only holds the task and
         # gathers it later, so there is no other point that still sees a block here.
@@ -7011,6 +7016,7 @@ class MCPServerManager:
                 )
             finally:
                 _record_mcp_guardrail_evaluations(synthetic_llm_data, litellm_logging_obj)
+                carry_guardrail_spend_logs_metadata(spend_logs_metadata_before, synthetic_llm_data, litellm_logging_obj)
 
         return asyncio.create_task(_run_during_call_hook())
 

@@ -416,7 +416,8 @@ lives in [`plumbing/`](./plumbing):
   once the request's guardrails ran: after the post-call guardrails of a non-streaming
   response, when a stream starts and again after its last chunk, after the model call on
   moderations, speech, transcription, rerank and the realtime HTTP routes, after the pre-call
-  guardrails of a pass-through route, after an MCP tool call, and when a request that passed auth fails.
+  guardrails of a pass-through route, after an MCP tool call, with the values its MCP guardrails wrote on their
+  copy of the call taking the place of the caller's, and when a request that passed auth fails.
   Every HTTP route that runs the guardrails is covered, embeddings, images, files, batches and
   A2A included. A WebSocket (`/v1/realtime` and the Responses API in WebSocket mode) has one
   server span for the whole connection, so it is stamped once, when the connection opens or is

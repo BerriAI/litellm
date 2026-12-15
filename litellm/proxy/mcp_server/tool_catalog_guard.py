@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -20,6 +22,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     _sync_guardrail_info_to_logging_obj,  # pyright: ignore[reportPrivateUsage]  # share the guardrail logging bridge
 )
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy.guardrails.guardrail_helpers import (
     reject_unregistered_guardrails_enabled,
     reject_unregistered_request_guardrails,
@@ -363,6 +366,7 @@ async def _guarded_catalog_entry(
     data: Final = _catalog_guardrail_payload(
         tool, server, proxy_logging_obj, user_api_key_auth, raw_headers, guardrail_context, litellm_logging_obj
     )
+    spend_logs_metadata_before: Final = spend_logs_metadata_of(data)
     try:
         return _OPTIONAL_GUARDED.validate_python(
             await proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportCallIssue, reportUnknownArgumentType]  # untyped hook; its overloads want an auth the MCP call types tolerate missing
@@ -374,6 +378,7 @@ async def _guarded_catalog_entry(
         )
     finally:
         record_mcp_guardrail_evaluations(data, litellm_logging_obj)
+        carry_guardrail_spend_logs_metadata(spend_logs_metadata_before, data, litellm_logging_obj)
 
 
 def _block_reason(exc: Exception) -> str:
@@ -424,3 +429,44 @@ def record_mcp_guardrail_evaluations(
         # would let an unexpected type escape that ``finally`` and replace the guardrail's
         # block with a bookkeeping error.
         verbose_logger.warning("Failed to record MCP guardrail evaluation for logging: %s", e)
+
+
+_GUARDRAIL_SPEND_LOGS_METADATA: Final = weakref.WeakKeyDictionary["LiteLLMLoggingObj", Mapping[str, object]]()
+
+
+def spend_logs_metadata_of(synthetic_llm_data: Mapping[str, object]) -> Mapping[str, object]:
+    """A deep copy of the ``spend_logs_metadata`` an MCP synthetic request holds now."""
+    metadata: Final = as_str_mapping(synthetic_llm_data.get("metadata")) or {}
+    return MappingProxyType(copy.deepcopy(dict(as_str_mapping(metadata.get("spend_logs_metadata")) or {})))
+
+
+def carry_guardrail_spend_logs_metadata(
+    before: Mapping[str, object],
+    synthetic_llm_data: Mapping[str, object],
+    litellm_logging_obj: LiteLLMLoggingObj | None,
+) -> None:
+    """Keep the ``spend_logs_metadata`` values the guardrails wrote on an MCP synthetic request for the server span.
+
+    No log reads the synthetic request, so without this the span shows only what the request brought, and a
+    value the caller sent under a key the guardrail wrote would stand in for the guardrail's.
+    """
+    if litellm_logging_obj is None:
+        return
+    try:
+        after: Final = (
+            as_str_mapping((as_str_mapping(synthetic_llm_data.get("metadata")) or {}).get("spend_logs_metadata")) or {}
+        )
+        written: Final = {key: value for key, value in after.items() if key not in before or before[key] != value}
+        if written:
+            _GUARDRAIL_SPEND_LOGS_METADATA[litellm_logging_obj] = MappingProxyType(
+                {**guardrail_spend_logs_metadata(litellm_logging_obj), **written}
+            )
+    except Exception as e:  # noqa: BLE001  # callers run this from a `finally` on the block path
+        verbose_logger.warning("Failed to keep MCP guardrail spend_logs_metadata for the server span: %s", e)
+
+
+def guardrail_spend_logs_metadata(litellm_logging_obj: LiteLLMLoggingObj | None) -> Mapping[str, object]:
+    """The ``spend_logs_metadata`` values MCP guardrails wrote during this tool call."""
+    if litellm_logging_obj is None:
+        return MappingProxyType({})
+    return _GUARDRAIL_SPEND_LOGS_METADATA.get(litellm_logging_obj, MappingProxyType({}))

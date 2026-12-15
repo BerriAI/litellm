@@ -163,6 +163,11 @@ from litellm.proxy.mcp_server.result_conversion import (
     url_elicitation_as_error_result,
 )
 from litellm.proxy.mcp_server.stdio_gate import is_mcp_stdio_blocked
+from litellm.proxy.mcp_server.tool_catalog_guard import (
+    carry_guardrail_spend_logs_metadata,
+    guardrail_spend_logs_metadata,
+    spend_logs_metadata_of,
+)
 from litellm.proxy.mcp_server.tool_registry import (
     global_mcp_tool_registry,
 )
@@ -3163,6 +3168,7 @@ async def _log_mcp_tool_result(
         await logging_obj.async_success_handler(result=result, start_time=start_time, end_time=end_time)
         if user_api_key_auth is not None:
             stamp_server_span_metadata(request_data)
+            _stamp_guardrail_spend_logs_metadata(logging_obj)
         return result
 
     logging_obj.mark_logging_complete(event_type="sync_success")
@@ -3184,7 +3190,14 @@ async def _log_mcp_tool_result(
             user_api_key_dict=user_api_key_auth,
             route="/mcp/call_tool",
         )
+        _stamp_guardrail_spend_logs_metadata(logging_obj)
     return result
+
+
+def _stamp_guardrail_spend_logs_metadata(logging_obj: LiteLLMLoggingObj | None) -> None:
+    written: Final = guardrail_spend_logs_metadata(logging_obj)
+    if written:
+        stamp_server_span_metadata({"metadata": {"spend_logs_metadata": dict(written)}})
 
 
 @dataclass(frozen=True)
@@ -3269,6 +3282,7 @@ async def call_gateway_native_tool(
             if rate_limit_server is not None
             else MCPServer(server_id=server_name, name=server_name, transport=MCPTransport.http),
         )
+        spend_logs_metadata_before: Final = spend_logs_metadata_of(pre_call_data)
         try:
             modified: Final = await proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # ProxyLogging returns a bare dict
                 user_api_key_dict=user_api_key_auth,
@@ -3277,6 +3291,7 @@ async def call_gateway_native_tool(
             )
         finally:
             _record_mcp_guardrail_evaluations(pre_call_data, logging_obj)
+            carry_guardrail_spend_logs_metadata(spend_logs_metadata_before, pre_call_data, logging_obj)
         guarded_arguments: Final = (
             TypeAdapter(Mapping[str, object]).validate_python(
                 proxy_logging_obj.convert_mcp_hook_response_to_kwargs(modified, hook_kwargs)["arguments"]  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # ProxyLogging returns a bare dict
@@ -3406,6 +3421,7 @@ async def fire_mcp_tool_call_failure_logging(
         route="/mcp/call_tool",
         traceback_str=traceback_str,
     )
+    _stamp_guardrail_spend_logs_metadata(logging_obj)
 
 
 def _single_scoped_server(
