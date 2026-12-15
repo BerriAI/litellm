@@ -10,8 +10,8 @@ from typing import Final, TypeVar
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._internal_context import (
+    applying_global_retries,
     billed_separately,
-    call_its_caller_never_retries,
     internal_sub_call,
     is_internal_call,
 )
@@ -96,7 +96,7 @@ async def bill_first_round_on_failure(
     dispatch: Awaitable[_DispatchResult], *, logging_obj: object, response: object, stream: bool
 ) -> _DispatchResult:
     try:
-        with call_its_caller_never_retries():
+        with applying_global_retries():
             return await dispatch
     except Exception as error:
         if stream or not isinstance(logging_obj, LiteLLMLoggingObject):

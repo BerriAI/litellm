@@ -2093,10 +2093,17 @@ _CALL_TYPES_THE_WRAPPER_RETRIES: Final = frozenset(
         CallTypes.aresponses.value,
     }
 )
+_CALL_TYPES_WITH_FALLBACK_ATTEMPTS: Final = frozenset({CallTypes.completion.value, CallTypes.acompletion.value})
+
+
+def _reads_global_num_retries(call_type: str, kwargs: Mapping[str, object]) -> bool:
+    if inside_retrying_call.get():
+        return False
+    return not (call_type in _CALL_TYPES_WITH_FALLBACK_ATTEMPTS and uses_fallbacks(kwargs))
 
 
 def _get_wrapper_num_retries(
-    kwargs: dict[str, object], exception: Exception, *, outermost: bool
+    kwargs: dict[str, object], exception: Exception, *, reads_global: bool
 ) -> tuple[object, dict[str, object]]:
     """
     Get the number of retries from the kwargs and the retry policy.
@@ -2104,7 +2111,7 @@ def _get_wrapper_num_retries(
     """
 
     num_retries = kwargs.get("num_retries", None)
-    if num_retries is None and outermost:
+    if num_retries is None and reads_global:
         num_retries = litellm.num_retries
     if kwargs.get("retry_policy", None):
         get_num_retries_from_retry_policy: Final[Callable[..., int | None]] = (
@@ -2607,7 +2614,7 @@ def client(original_function):
         # DO NOT MOVE THIS. It always needs to run first
         # Check if this is an async function. If so only execute the async function
         call_type: Final = _get_call_type_from_public_name(original_function.__name__)
-        outermost: Final = not inside_retrying_call.get()
+        reads_global: Final = _reads_global_num_retries(call_type, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
         if _is_async_request(kwargs):
             # [OPTIONAL] CHECK MAX RETRIES / REQUEST
             if max_retries_per_request_hit(kwargs, litellm.num_retries_per_request):
@@ -2826,7 +2833,7 @@ def client(original_function):
         except Exception as e:
             _close_unread_speech_sync(result, call_type, "stream" in kwargs and kwargs["stream"] is True)
             if call_type == CallTypes.completion.value:
-                num_retries, _ = _get_wrapper_num_retries(kwargs=kwargs, exception=e, outermost=outermost)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
+                num_retries, _ = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
                 context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict", {})
 
                 is_completion_litellm_router_call: Final = _is_litellm_router_call(kwargs)
@@ -2853,7 +2860,7 @@ def client(original_function):
                         kwargs["model"] = context_window_fallback_dict[model]
                     return original_function(*args, **kwargs)
             elif call_type == CallTypes.responses.value:
-                num_retries, _ = _get_wrapper_num_retries(kwargs=kwargs, exception=e, outermost=outermost)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
+                num_retries, _ = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
 
                 is_responses_litellm_router_call: Final = _is_litellm_router_call(kwargs)
                 if (
@@ -2887,7 +2894,7 @@ def client(original_function):
         print_args_passed_to_litellm(original_function, args, kwargs)
         start_time: Final = datetime.datetime.now()
         call_type: Final = _get_call_type_from_public_name(original_function.__name__)
-        outermost: Final = not inside_retrying_call.get()
+        reads_global: Final = _reads_global_num_retries(call_type, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
         result = None
         _update_response_metadata: Final[_ResponseMetadataUpdater] = litellm_utils.update_response_metadata
         logging_obj: LiteLLMLoggingObject | None = kwargs.get("litellm_logging_obj", None)
@@ -3190,7 +3197,7 @@ def client(original_function):
                     with retrying_call(retries_itself=True):
                         return await original_function(*retry_args, **retry_kwargs)  # pyright: ignore[reportUnknownVariableType]  # original_function is the untyped wrapped callable
 
-            num_retries, kwargs = _get_wrapper_num_retries(kwargs=kwargs, exception=e, outermost=outermost)
+            num_retries, kwargs = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)
             if retry_call_type == CallTypes.acompletion.value:
                 context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict")
 

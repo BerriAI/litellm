@@ -61,8 +61,8 @@ def retrying_call(*, retries_itself: bool) -> Generator[None]:
 
 
 @contextmanager
-def call_its_caller_never_retries() -> Generator[None]:
-    """Marks calls whose failure the enclosing call passes on unretried, so they apply the global retry setting."""
+def applying_global_retries() -> Generator[None]:
+    """Marks calls the enclosing call leaves the global retry setting to, since it does not retry them itself."""
     token: Final = inside_retrying_call.set(False)
     try:
         yield

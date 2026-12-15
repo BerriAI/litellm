@@ -11909,7 +11909,7 @@ def test_pick_cheapest_chat_model_from_llm_provider():
 def test_get_num_retries(num_retries):
     from litellm.utils import _get_wrapper_num_retries
 
-    assert _get_wrapper_num_retries(kwargs={"num_retries": num_retries}, exception=Exception("test"), outermost=True) == (
+    assert _get_wrapper_num_retries(kwargs={"num_retries": num_retries}, exception=Exception("test"), reads_global=True) == (
         num_retries,
         {
             "num_retries": num_retries,
