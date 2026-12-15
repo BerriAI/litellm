@@ -1043,6 +1043,10 @@ def _request_from_a_key(team_alias: object, key_alias: object) -> StandardLoggin
         pytest.param(("TEAM", "KEY"), "ops\ud800eu", "svc", "ops?eu/svc/", id="lone-surrogate"),
         pytest.param(("TEAM", "KEY"), "é" * 200, "svc", f"{'é' * 127}/svc/", id="cut-to-255-bytes-on-a-character"),
         pytest.param(("TEAM", "KEY"), "..", "=", "", id="dot-or-empty-once-cleaned"),
+        pytest.param(("TEAM", "KEY"), "Eng.", "svc. ..", "Eng/svc. /", id="trailing-dots-the-service-drops"),
+        pytest.param(("TEAM", "KEY"), "...", "svc", "svc/", id="only-dots"),
+        pytest.param(("TEAM", "KEY"), "  ", "\u3000", "", id="only-whitespace-the-service-rejects"),
+        pytest.param(("TEAM", "KEY"), " ops ", "svc", " ops /svc/", id="inner-and-edge-spaces-kept"),
         pytest.param(("TEAM", "KEY"), 42, ["svc"], "", id="not-text"),
     ],
 )

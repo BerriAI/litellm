@@ -64,17 +64,18 @@ _COLD_STORAGE_READ_TIMEOUT_SECONDS: Final = 5.0
 
 
 def _alias_folder(alias: object) -> str | None:
-    """An alias as one folder name the Data Lake service accepts: `=` is dropped, `/`, `\\` and C0 and C1 control
-    characters become `_`, a lone surrogate becomes `?`, and the name is cut to 255 bytes. An unset alias, or one left
-    empty, `.` or `..`, names no folder"""
+    """An alias as one folder name the Data Lake service keeps as given: `=` is dropped, `/`, `\\` and C0 and C1
+    control characters become `_`, a lone surrogate becomes `?`, the name is cut to 255 bytes, and trailing dots, which
+    the service drops, are dropped. An unset alias, or one left empty or only whitespace, names no folder"""
     if not isinstance(alias, str):
         return None
     folder: Final = (
         alias.translate(_FOLDER_NAME)
         .encode("utf-8", errors="replace")[:_MAX_FOLDER_NAME_BYTES]
         .decode("utf-8", errors="ignore")
+        .rstrip(".")
     )
-    return None if folder in _DOT_OR_EMPTY_SEGMENTS else folder
+    return folder if folder.strip() else None
 
 
 def cold_storage_file_path(object_key: str) -> str:
