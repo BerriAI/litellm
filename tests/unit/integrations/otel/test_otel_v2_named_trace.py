@@ -496,6 +496,29 @@ def test_a_callers_baggage_reaches_the_request_unless_the_proxy_ignores_context_
     assert (response.json()["baggage"] == {}) is ignored, response.json()
 
 
+def test_a_proxy_whose_config_turns_on_ignoring_context_propagation_after_startup_ignores_the_callers_baggage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OTEL_IGNORE_CONTEXT_PROPAGATION", raising=False)
+
+    async def baggage_route(request: fastapi.Request):
+        return {"user": inbound_user_id(), "baggage": dict(baggage.get_all(resolve_request_span_context()))}
+
+    proxy: Final = _instrumented(monkeypatch, route=baggage_route)
+
+    with proxy.client as client:
+        monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+        response: Final = client.post(
+            PATHS[0],
+            json={"model": "m"},
+            headers={"baggage": "litellm.team.id=team-from-caller,user.id=user-from-caller"},
+        )
+
+    (server,) = [span for span in proxy.otel.get_finished_spans() if span.kind is SpanKind.SERVER]
+    assert LiteLLM.TEAM_ID not in (server.attributes or {}), server.attributes
+    assert response.json() == {"user": None, "baggage": {}}
+
+
 @pytest.mark.parametrize("kind, detached", [(SpanKind.SERVER, True), (SpanKind.INTERNAL, False), (SpanKind.CLIENT, False)])
 def test_a_proxy_ignoring_context_propagation_starts_only_its_server_spans_in_a_new_trace(
     monkeypatch: pytest.MonkeyPatch, kind: SpanKind, detached: bool

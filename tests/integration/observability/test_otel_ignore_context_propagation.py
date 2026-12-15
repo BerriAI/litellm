@@ -59,7 +59,7 @@ def _echo_trace_context(request: Request) -> Reply:
     )
 
 
-def _with_relays(config: Path, upstream: str) -> Path:
+def _with_relays(config: Path, upstream: str, environment_variables: Mapping[str, str]) -> Path:
     settings: Final = yaml.safe_load(config.read_text())
     relays: Final = [
         {"path": "/relay/forward", "forward_headers": True},
@@ -70,29 +70,35 @@ def _with_relays(config: Path, upstream: str) -> Path:
         **settings["general_settings"],
         "pass_through_endpoints": [{**relay, "target": upstream + "/v1/messages", "auth": True} for relay in relays],
     }
-    config.write_text(yaml.safe_dump({**settings, "general_settings": general}))
+    variables: Final = {**settings.get("environment_variables", {}), **environment_variables}
+    config.write_text(yaml.safe_dump({**settings, "general_settings": general, "environment_variables": variables}))
     return config
 
 
-@pytest.fixture(scope="module", params=["true", "false"], ids=["ignoring", "propagating"])
+@pytest.fixture(
+    scope="module",
+    params=[("true", "environment"), ("false", "environment"), ("true", "config")],
+    ids=["ignoring", "propagating", "ignoring-from-config"],
+)
 def rig(
     request: pytest.FixtureRequest,
     audit_sinks: SpanSinks,
     otel_audit_config: AuditConfigWriter,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> Iterator[Rig]:
+    setting, source = request.param
+    flag: Final = {"OTEL_IGNORE_CONTEXT_PROPAGATION": setting}
     directory: Final = tmp_path_factory.mktemp("context-propagation")
     with gateway_from_environment() as base, wire_server(_echo_trace_context) as upstream:
         environment: Final = {
             "LITELLM_OTEL_V2": "true",
-            "OTEL_IGNORE_CONTEXT_PROPAGATION": request.param,
             "ANTHROPIC_API_BASE": upstream.url,
             "ANTHROPIC_API_KEY": "synthetic-provider-key",
+            **(flag if source == "environment" else {}),
         }
-        with owned_proxy(
-            base, directory, environment, config=_with_relays(otel_audit_config(directory, {}), upstream.url)
-        ) as proxy:
-            yield Rig(proxy, request.param == "true")
+        config: Final = _with_relays(otel_audit_config(directory, {}), upstream.url, flag if source == "config" else {})
+        with owned_proxy(base, directory, environment, remove_environment=tuple(flag), config=config) as proxy:
+            yield Rig(proxy, setting == "true")
 
 
 def _caller_traceparent(trace_id: str) -> str:
