@@ -65,7 +65,9 @@ class DeferredReasoningDropWarnings:
         self.held = (*self.held, (msg, args))
 
     def log_unless_dropped_effort_sent(self, sent_params: Mapping[str, object]) -> None:
-        sent_effort: Final = _sent_effort_level(sent_params)
+        self.log_unless_effort_sent(_sent_effort_level(sent_params))
+
+    def log_unless_effort_sent(self, sent_effort: str | None) -> None:
         held: Final = self.held
         self.held = ()
         for msg, args in held:

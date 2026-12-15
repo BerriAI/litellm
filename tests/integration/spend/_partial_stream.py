@@ -68,7 +68,7 @@ def completion() -> bytes:
     ).encode()
 
 
-def peer(delivered: int | None, gate: threading.Event | None = None) -> Callable[[Request], Reply]:
+def peer(delivered: int | None, gate: threading.Event | None = None, pause: float = 0.02) -> Callable[[Request], Reply]:
     def respond(request: Request) -> Reply:
         if request.method != "POST":
             return Reply(status=404)
@@ -82,7 +82,7 @@ def peer(delivered: int | None, gate: threading.Event | None = None) -> Callable
                     b"data: [DONE]\n\n",
                 ),
                 abort_after=delivered,
-                pause_between_chunks=0.02,
+                pause_between_chunks=pause,
                 gate_before_first=gate,
             )
         return Reply(body=completion())

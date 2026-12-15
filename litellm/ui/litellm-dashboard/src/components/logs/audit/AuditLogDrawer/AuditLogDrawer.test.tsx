@@ -3,6 +3,9 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import userEvent from "@testing-library/user-event";
 import { render, screen, within } from "@testing-library/react";
 import moment from "moment";
+import { I18nextProvider } from "react-i18next";
+import i18n from "@/i18n/i18n";
+import zh from "@/i18n/locales/zh-CN.json";
 import { AuditLogDrawer } from "./AuditLogDrawer";
 import { AuditLogEntry } from "../AuditLogsTableColumns";
 
@@ -53,6 +56,19 @@ describe("AuditLogDrawer", () => {
     expect(screen.getByText(moment.utc(baseLog.updated_at).local().format("MMM D, YYYY HH:mm:ss"))).toBeInTheDocument();
   });
 
+  it("localizes the action badge in Chinese", async () => {
+    const locale = i18n.cloneInstance({ forkResourceStore: true });
+    locale.addResourceBundle("zh-CN", "translation", zh);
+    await locale.changeLanguage("zh-CN");
+    render(
+      <I18nextProvider i18n={locale}>
+        <AuditLogDrawer {...defaultProps} />
+      </I18nextProvider>,
+    );
+
+    expect(screen.getByText("已更新")).toBeInTheDocument();
+  });
+
   it("should show the friendly table name for a known table", () => {
     render(<AuditLogDrawer {...defaultProps} />);
     expect(screen.getByText("Table")).toBeInTheDocument();
@@ -83,6 +99,59 @@ describe("AuditLogDrawer", () => {
     render(<AuditLogDrawer {...defaultProps} onClose={onClose} />);
     await user.click(screen.getByRole("button", { name: /close/i }));
     expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("should show a list-valued update whole instead of diffing it by index", () => {
+    const entry = { id: "env_credential_login", ignore: { ignored_by: "admin" } };
+    render(
+      <AuditLogDrawer
+        {...defaultProps}
+        log={{ ...baseLog, table_name: "LiteLLM_UISettings", before_value: [entry], updated_values: [entry, entry] }}
+      />,
+    );
+
+    expect(within(blockNamed("Before")).getByText(/^\[\s+\{\s+"id": "env_credential_login"/)).toBeInTheDocument();
+    expect(within(blockNamed("After")).getAllByText(/env_credential_login/)).toHaveLength(1);
+  });
+
+  it("should show an empty list as an empty list next to the list it became", () => {
+    render(
+      <AuditLogDrawer
+        {...defaultProps}
+        log={{ ...baseLog, before_value: [], updated_values: [{ id: "env_credential_login", ignore: null }] }}
+      />,
+    );
+
+    expect(within(blockNamed("Before")).getByText("[]")).toBeInTheDocument();
+    expect(within(blockNamed("After")).getByText(/"id": "env_credential_login"/)).toBeInTheDocument();
+  });
+
+  it("should show a non-object value on a key update whole", () => {
+    render(
+      <AuditLogDrawer
+        {...defaultProps}
+        log={{
+          ...baseLog,
+          table_name: "LiteLLM_VerificationToken",
+          before_value: 3,
+          updated_values: { max_budget: 5 },
+        }}
+      />,
+    );
+
+    expect(within(blockNamed("Before")).getByText("3")).toBeInTheDocument();
+    expect(within(blockNamed("After")).getByText(/5\.000000/)).toBeInTheDocument();
+  });
+
+  it.each([
+    ["5m", "1h", '"5m"', '"1h"'],
+    [0.5, 0, "0.5", "0"],
+    [true, false, "true", "false"],
+  ])("should show a scalar update from %j to %j as the stored values", (before, after, shownBefore, shownAfter) => {
+    render(<AuditLogDrawer {...defaultProps} log={{ ...baseLog, before_value: before, updated_values: after }} />);
+
+    expect(within(blockNamed("Before")).getByText(shownBefore)).toBeInTheDocument();
+    expect(within(blockNamed("After")).getByText(shownAfter)).toBeInTheDocument();
   });
 
   it("should show only the fields that changed in the before and after blocks", () => {

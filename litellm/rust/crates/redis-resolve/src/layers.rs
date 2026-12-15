@@ -16,7 +16,7 @@ use crate::{
 /// The configured settings over their `REDIS_*` values, `{**environment_kwargs, **env_overrides}`
 /// in `_merge_redis_kwargs`, with the `get_secret` fallbacks it reads filled in. A null left in the result is
 /// an explicit `None` that hid its environment value.
-pub(crate) fn merged(
+pub(crate) fn merge_redis_kwargs(
     configured: &ConfiguredRedis,
     secrets: &SecretSnapshot,
 ) -> Result<Kwargs, Error> {
@@ -55,7 +55,7 @@ fn fallbacks(layered: &Kwargs, has_provider: bool, secrets: &SecretSnapshot) -> 
                 let fallback = kwarg.setting().fallback?;
                 (fallback.when == when).then_some((kwarg, fallback))
             })
-            .filter_map(|(kwarg, fallback)| filled(layered, kwarg, fallback, secrets))
+            .filter_map(|(kwarg, fallback)| secret_fallback(layered, kwarg, fallback, secrets))
             .collect()
     };
     let always = fill(When::Always);
@@ -92,7 +92,7 @@ fn fallbacks(layered: &Kwargs, has_provider: bool, secrets: &SecretSnapshot) -> 
         .collect()
 }
 
-fn filled(
+fn secret_fallback(
     layered: &Kwargs,
     kwarg: Kwarg,
     fallback: Fallback,

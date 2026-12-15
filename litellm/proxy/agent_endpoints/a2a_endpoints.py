@@ -10,8 +10,10 @@ Allows clients to invoke agents through LiteLLM using the A2A protocol.
 The A2A SDK can point to LiteLLM's URL and invoke agents registered with LiteLLM.
 """
 
+import hashlib
 import json
 from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
+from contextlib import aclosing
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 from urllib.parse import urlparse
@@ -24,11 +26,12 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, keyword_arguments, require_get
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
 from litellm.llms.a2a.common_utils import resolve_a2a_hop_auth_header
 from litellm.llms.azure.common_utils import caused_by_entra_rejection
+from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.a2a.agent_card import point_agent_card_at_proxy
@@ -47,12 +50,13 @@ from litellm.proxy.agent_endpoints.databricks_oauth import (
 from litellm.proxy.agent_endpoints.utils import merge_agent_headers
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
-from litellm.proxy.common_utils.openai_error_payload import status_typed_proxy_exception
+from litellm.proxy.common_utils.openai_error_payload import sendable_headers, status_typed_proxy_exception
 from litellm.proxy.common_utils.sse_keepalive import (
     SSE_COMMENT_PING,
     coerce_keepalive_interval,
     wrap_sse_stream_with_keepalive_pings,
 )
+from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import a2a_jsonrpc_error_chunk
 from litellm.proxy.utils import ProxyLogging, get_custom_url
 from litellm.types.utils import all_litellm_params
 
@@ -130,6 +134,11 @@ def _httpx_url(url: object) -> str | httpx.URL:
     if isinstance(url, (str, httpx.URL)):
         return url
     return httpx.URL(url)  # pyright: ignore[reportArgumentType]  # httpx.URL raises its own TypeError
+
+
+def _post_url(url: object) -> str:
+    target: Final = _httpx_url(url)
+    return target if isinstance(target, str) else str(target)
 
 
 def _sse_event(payload: object) -> str:
@@ -216,6 +225,22 @@ def _caller_identity_headers(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, 
             if value
         }
     )
+
+
+def _bridge_session_principal(auth: UserAPIKeyAuth, method: str | None, provider: object, model: object) -> str | None:
+    from litellm.a2a_protocol.providers.config_manager import is_bedrock_agentcore
+
+    key: Final = auth.api_key
+    user_id: Final = auth.user_id if auth.authenticated_by_custom_auth else None
+    if method in ("message/send", "message/stream") and user_id and is_bedrock_agentcore(provider, model):
+        principal: Final = json.dumps(["custom_auth", key or None, user_id]).encode("utf-8")
+        digest: Final = hashlib.sha256(principal).hexdigest()
+        if not key:
+            from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import KeylessAgentCoreSessionPrincipal
+
+            return KeylessAgentCoreSessionPrincipal(digest)
+        return digest
+    return key
 
 
 async def _resolve_backend_auth(
@@ -330,7 +355,7 @@ async def _jsonrpc_refusal(request: Request, refusal: ProxyException | HTTPExcep
             },
         },
         status_code=int(error.code),
-        headers=error.headers if isinstance(refusal, ProxyException) else refusal.headers,
+        headers=sendable_headers(error.headers),
     )
 
 
@@ -386,7 +411,7 @@ def _jsonrpc_body(response: _JsonRpcResponse) -> dict[str, object]:
 
 
 async def _forward_jsonrpc(
-    agent_url: str,
+    agent_url: object,
     body: dict[str, object],
     extra_headers: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
@@ -398,7 +423,7 @@ async def _forward_jsonrpc(
         llm_provider=httpxSpecialProvider.A2A,
         params={"timeout": 60.0},
     )
-    resp: Final = await handler.post(agent_url, json=body, headers=headers)
+    resp: Final = await handler.post(_post_url(agent_url), json=body, headers=headers)
     try:
         result: Final = _jsonrpc_body(resp)
     except Exception:
@@ -473,7 +498,19 @@ async def _a2a_sse_event_source(
         await resp.aclose()
 
 
-def _sse_streaming_response(generator: AsyncGenerator[str, None]) -> StreamingResponse:
+async def _refusals_as_jsonrpc_errors(
+    frames: AsyncGenerator[str, None], request_id: str | int | None
+) -> AsyncGenerator[str, None]:
+    async with aclosing(frames):
+        try:
+            async for frame in frames:
+                yield frame
+        except HTTPException as refusal:
+            yield _sse_event(a2a_jsonrpc_error_chunk(refusal, request_id))
+
+
+def _sse_streaming_response(generator: AsyncGenerator[str, None], request_id: str | int | None) -> StreamingResponse:
+    frames: Final = _refusals_as_jsonrpc_errors(generator, request_id)
     # The upstream agent is only contacted once this generator is first pulled, so
     # a slow first event leaves the response body idle for its whole
     # time-to-first-token and an intermediary with an idle read timeout drops a
@@ -481,9 +518,9 @@ def _sse_streaming_response(generator: AsyncGenerator[str, None]) -> StreamingRe
     # buffering hint only goes out when there are keepalives to protect.
     keepalive_interval: Final = coerce_keepalive_interval(litellm.sse_keepalive_ping_interval_seconds)
     if keepalive_interval is None:
-        return StreamingResponse(generator, media_type="text/event-stream")
+        return StreamingResponse(frames, media_type="text/event-stream")
     return StreamingResponse(
-        wrap_sse_stream_with_keepalive_pings(generator, keepalive_interval, ping_chunk=SSE_COMMENT_PING),
+        wrap_sse_stream_with_keepalive_pings(frames, keepalive_interval, ping_chunk=SSE_COMMENT_PING),
         media_type="text/event-stream",
         headers=_SSE_KEEPALIVE_HEADERS,
     )
@@ -550,7 +587,7 @@ async def _forward_jsonrpc_sse(
 
         generator = _passthrough()
 
-    return _sse_streaming_response(generator)
+    return _sse_streaming_response(generator, request_id)
 
 
 async def _handle_stream_message(
@@ -706,7 +743,7 @@ async def _handle_stream_message(
                 }
             )
 
-    return _sse_streaming_response(stream_response())
+    return _sse_streaming_response(stream_response(), request_id)
 
 
 @router.get(
@@ -915,18 +952,16 @@ async def invoke_agent_a2a(
         litellm_params: dict[str, object] = agent.litellm_params or {}
         custom_llm_provider: Final = litellm_params.get("custom_llm_provider")
 
-        # Hand the authenticated key hash to the completion bridge so provider
-        # configs can scope provider-side session state per key (e.g. LangFlow
-        # session memory) instead of trusting the client-supplied A2A contextId.
-        if custom_llm_provider and user_api_key_dict.api_key:
+        if custom_llm_provider:
             from litellm.a2a_protocol.litellm_completion_bridge.handler import (
                 A2A_USER_API_KEY_HASH_PARAM,
             )
 
-            litellm_params = {
-                **litellm_params,
-                A2A_USER_API_KEY_HASH_PARAM: user_api_key_dict.api_key,
-            }
+            session_principal: Final = _bridge_session_principal(
+                user_api_key_dict, method, custom_llm_provider, litellm_params.get("model")
+            )
+            if session_principal:
+                litellm_params = {**litellm_params, A2A_USER_API_KEY_HASH_PARAM: session_principal}
 
         # URL is required unless using completion bridge with a provider that derives endpoint from model
         # (e.g., bedrock/agentcore derives endpoint from ARN in model string)
@@ -1018,7 +1053,13 @@ async def invoke_agent_a2a(
             agent_extra_headers=merged_agent_headers,
             backend_auth_header=backend_auth.header,
         )
-        forwarded_litellm_params: Final = backend_auth.litellm_params
+        from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import bind_caller_token
+
+        forwarded_litellm_params: Final = bind_caller_token(
+            request,
+            backend_auth.litellm_params,
+            proxy_config.agentcore_caller_token_runtime_arns,
+        )
 
         # Merge agent-level guardrails into data so post_call_success_hook and
         # _handle_stream_message both pick them up.  A2A agents use model
@@ -1123,7 +1164,8 @@ async def invoke_agent_a2a(
             "tasks/pushNotificationConfig/delete",
             "agent/getAuthenticatedExtendedCard",
         }:
-            if not agent_url:
+            task_url: Final[object] = agent_url
+            if not task_url:
                 return _jsonrpc_error(request_id, -32000, f"Agent '{agent_id}' has no URL configured", 500)
             if is_str_keyed_dict(params):
                 params = normalize_request_params(params, served_version, method=method)
@@ -1154,7 +1196,7 @@ async def invoke_agent_a2a(
                 "method": method,
                 "params": params,
             }
-            result = await _forward_jsonrpc(agent_url, forward_body, extra_headers=agent_extra_headers)
+            result = await _forward_jsonrpc(task_url, forward_body, extra_headers=agent_extra_headers)
             if method == "agent/getAuthenticatedExtendedCard":
                 card: Final = result.get("result")
                 if isinstance(card, dict):
@@ -1222,6 +1264,8 @@ async def invoke_agent_a2a(
             )
         except Exception:
             pass
+        if isinstance(e, UnappliableRequestRewrite):
+            return _jsonrpc_error(body.get("id"), -32000, str(e), 400)
         if isinstance(e, litellm.BadRequestError):
             return _jsonrpc_error(body.get("id"), -32602, e.message, 400)
         if isinstance(e, litellm.AuthenticationError) and caused_by_entra_rejection(e):

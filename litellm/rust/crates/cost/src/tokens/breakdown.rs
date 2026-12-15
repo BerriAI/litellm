@@ -1,7 +1,7 @@
-//! The values main stores beside a token call's total: the billed per-token rates (`get_billed_token_rates`), the
+//! The values Python stores beside a token call's total: the billed per-token rates (`get_billed_token_rates`), the
 //! cache-read, cache-write and reasoning lines (`get_token_type_cost_breakdown`) and the prompt-caching savings
 //! (`calculate_prompt_caching_savings`), all in `llm_cost_calc/utils.py`. The rates multiply every uplift the call
-//! names whatever the provider, as main's breakdown does, while the totals only carry their provider's
+//! names whatever the provider, as Python's breakdown does, while the totals only carry their provider's
 
 use crate::call::Speed;
 use crate::price::{Adjustments, CacheReadMode, CacheTtl, Meter, TokenKind, Uplift};
@@ -12,8 +12,8 @@ use crate::row::ProviderEntry;
 
 use super::rule::billed_geo;
 
-/// The product of the residency, FedRAMP, regional endpoint, geo and speed multipliers, in main's order. A speed or
-/// geo value main cannot read counts as no uplift
+/// The product of the residency, FedRAMP, regional endpoint, geo and speed multipliers, in Python's order. A speed or
+/// geo value Python cannot read counts as no uplift
 pub(super) fn multiplier(
     adjustments: &Adjustments,
     basis: &Basis,
@@ -98,7 +98,7 @@ pub(super) fn billed_rates(quote: &Quote<'_>, explicit_reads: bool) -> BilledRat
 
 impl BilledRates {
     /// `BilledTokenRates.scaled`
-    pub fn scaled(self, multiplier: f64) -> Self {
+    pub fn scale(self, multiplier: f64) -> Self {
         Self {
             input: self.input * multiplier,
             output: self.output * multiplier,
