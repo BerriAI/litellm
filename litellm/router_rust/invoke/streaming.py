@@ -4,8 +4,8 @@ The stream wrappers of the Rust router core: host-side objects around a streamed
 Every attempt the Rust core runs that returns a stream is wrapped here before the core sees the
 outcome, the way the Python router wraps each attempt's stream:
 
-- a chat stream (``CustomStreamWrapper``) has its first chunk read inside the attempt, so a stream
-  that fails before any token fails the attempt and the core retries or falls back as for any error
+- a chat or image stream has its first chunk read inside the attempt, so a stream that fails before
+  any token fails the attempt and the core retries or falls back as for any error
 - a chat, ``/v1/messages`` or Responses stream that fails later, before the caller received content,
   hands the failure back to the core: the core decides whether a same-group retry or a fallback takes
   over (``RouterCoreHandle.stream_policy`` / ``retry_stream`` / ``fallback_stream``), and the wrapper
@@ -70,6 +70,7 @@ import litellm.exceptions as litellm_exceptions
 from litellm._logging import verbose_router_logger
 from litellm.exceptions import MidStreamFallbackError
 from litellm.files.types import FileContentStreamingResult
+from litellm.images.streaming import AsyncImageStream, ImageStream
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_retry_headers_to_response,
     get_hidden_params_dict,
@@ -88,6 +89,7 @@ from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hid
 from litellm.litellm_core_utils.on_end_byte_stream import StreamClosedEarly, StreamCompleted, StreamEnd, StreamFailed
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import chunk_has_reported_usage
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.litellm_core_utils.total_deadline import TotalDeadline, under_total_deadline
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, is_signed_or_visible_thinking_block
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
 from litellm.llms.custom_httpx.stream_close import (
@@ -174,6 +176,8 @@ class StreamAttempt:
     counted_cached_tokens: int = 0
     # The provider the walk that opened this stream first sent the caller's key to, for a recovery walk to keep.
     caller_key_origin: str | None = None
+    # The sync call's total_timeout, which still decides whether a fallback starts after the call has returned.
+    total_deadline: TotalDeadline | None = None
     outcome_reported: bool = False
     # The background recording of the stream's failure, which a same-group retry waits for so it
     # picks with the failed deployment already cooled down.
@@ -253,11 +257,15 @@ class StreamAttempt:
             caller_key_origin=self.caller_key_origin,
         )
 
+    def total_timeout_spent(self) -> bool:
+        return self.total_deadline is not None and self.total_deadline.remaining() == 0
+
     def fallback_sync(self, trigger: BaseException) -> object:
         self.close_pod_lease()
-        return self.core.recover_stream_sync(
-            "fallback", self.op, self.request, self.origin(), trigger, caller_key_origin=self.caller_key_origin
-        )
+        with under_total_deadline(self.total_deadline):
+            return self.core.recover_stream_sync(
+                "fallback", self.op, self.request, self.origin(), trigger, caller_key_origin=self.caller_key_origin
+            )
 
     async def retry(self, trigger: BaseException) -> "tuple[object, int, int] | BaseException":
         """A same-group retry: the retried response with the retry count and budget, or the newest failure."""
@@ -1476,6 +1484,7 @@ def wrap_chat_stream_sync(
             ):
                 _raise_original_mid_stream_error(e)
             trigger: Final = _fallback_trigger(e, (litellm_exceptions.ContextWindowExceededError,))
+            skipped_for_total_timeout: Final = attempt.total_timeout_spent()
             try:
                 close_model_response()
                 fallback_response = attempt.fallback_sync(trigger)  # rebind-ok: rebound as the stream advances
@@ -1498,7 +1507,8 @@ def wrap_chat_stream_sync(
                 else:
                     yield None
             except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
-                verbose_router_logger.error("Fallback also failed: %s", fallback_error)
+                if not skipped_for_total_timeout:
+                    verbose_router_logger.error("Fallback also failed: %s", fallback_error)
                 _raise_fallback_failure(fallback_error)
         finally:
             close_model_response()
@@ -3076,8 +3086,8 @@ def close_unclaimed_attempt_stream_sync(response: object, attempt: StreamAttempt
 async def _open_attempt_stream(
     attempt: StreamAttempt, response: object, first_output: FirstOutputDeadline | None
 ) -> object:
-    """What an attempt returns once its stream is wrapped: a chat stream's first chunk is read here, so
-    a stream that fails before any token raises inside the attempt."""
+    """What an attempt returns once its stream is wrapped: a chat or image stream's first chunk is read
+    here, so a stream that fails before any token raises inside the attempt."""
     from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 
     deadline: Final = first_output.at if first_output is not None else None
@@ -3114,6 +3124,9 @@ async def _open_attempt_stream(
         )
         held_slot: Final = attempt.slot.pop_all() if attempt.slot is not None else contextlib.ExitStack()
         return wrap_chat_stream(attempt, response, first_chunk, held_slot)
+    if isinstance(response, AsyncImageStream):
+        await response.read_first_event()
+        return response
     if attempt.op == "aspeech":
         return _reported_speech_stream(attempt, response)
     if not attempt.kwargs.get("stream"):
@@ -3276,6 +3289,8 @@ def open_attempt_stream_sync(attempt: StreamAttempt, response: object) -> object
         if response.completion_stream is None and response.make_call is not None:  # pyright: ignore[reportUnknownMemberType]  # untyped attributes
             response.fetch_sync_stream()
         return wrap_chat_stream_sync(attempt, response, _read_first_chunk(response))
+    if isinstance(response, ImageStream):
+        response.read_first_event()
     if isinstance(response, FileContentStreamingResult):
         leased_iterator: Final = _hold_sync_stream_lease(attempt, response.stream_iterator)
         return _with_file_iterator(response, leased_iterator)
