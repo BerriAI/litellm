@@ -108,6 +108,7 @@ bootstrap:
 
 install-proxy-dev:
 	$(UV) sync --frozen --group proxy-dev --extra proxy
+	$(UV_RUN) python litellm/scripts/prisma_generate_if_needed.py
 
 # CI-compatible installations (matches GitHub workflows exactly)
 install-dev-ci:
