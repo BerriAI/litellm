@@ -9,7 +9,7 @@ import io
 import math
 import os
 import wave
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import reduce
 from itertools import accumulate, pairwise, repeat, takewhile
@@ -18,7 +18,8 @@ from typing import Final, Protocol
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
-from litellm.litellm_core_utils.core_helpers import has_attributes
+from litellm.exceptions import UnsupportedParamsError
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, has_attributes
 from litellm.types.files import (
     AUDIO_FILE_TYPES,
     FILE_EXTENSIONS,
@@ -186,11 +187,11 @@ _TRANSCRIPTION_DIARIZE_STRINGS: Final = MappingProxyType({"true": True, "false":
 
 
 @dataclass(frozen=True, slots=True)
-class MalformedTranscriptionDiarize:
+class _MalformedTranscriptionDiarize:
     message: str
 
 
-def transcription_diarize_flag(value: object, drop_params: bool) -> bool | MalformedTranscriptionDiarize:
+def _transcription_diarize_flag(value: object, drop_params: bool) -> bool | _MalformedTranscriptionDiarize:
     if value is None or isinstance(value, bool):
         return value is True
     parsed: Final = _TRANSCRIPTION_DIARIZE_STRINGS.get(value.lower()) if isinstance(value, str) else None
@@ -198,12 +199,24 @@ def transcription_diarize_flag(value: object, drop_params: bool) -> bool | Malfo
         return parsed
     if drop_params:
         return False
-    return MalformedTranscriptionDiarize(
+    return _MalformedTranscriptionDiarize(
         message=(
             f"`diarize` must be true or false, got {value!r}. "
             "To drop it from the call, set `litellm.drop_params = True`."
         )
     )
+
+
+def requested_transcription_diarization(
+    optional_params: Mapping[str, object], litellm_params: Mapping[str, object], llm_provider: str
+) -> bool:
+    match _transcription_diarize_flag(
+        optional_params.get("diarize"), drop_params=drops_unsupported_params(litellm_params.get("drop_params"))
+    ):
+        case _MalformedTranscriptionDiarize(message=message):
+            raise UnsupportedParamsError(message=message, llm_provider=llm_provider)
+        case diarize:
+            return diarize
 
 
 class _NamedFile(Protocol):

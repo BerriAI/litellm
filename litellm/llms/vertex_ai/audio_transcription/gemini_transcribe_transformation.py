@@ -9,13 +9,11 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.audio_utils.utils import (
-    MalformedTranscriptionDiarize,
     normalize_transcription_language_to_bcp47,
     parse_google_duration_seconds,
     process_audio_file,
-    transcription_diarize_flag,
+    requested_transcription_diarization,
 )
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.audio_transcription.transformation import (
     AudioTranscriptionRequestData,
@@ -180,7 +178,9 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
                 audioTranscriptionConfig=_audio_transcription_config(
                     optional_params.get("language"),
                     optional_params.get("timestamp_granularities"),
-                    diarize=_requested_diarization(optional_params, litellm_params),
+                    diarize=requested_transcription_diarization(
+                        optional_params, litellm_params, llm_provider="vertex_ai"
+                    ),
                 )
             ),
         )
@@ -237,16 +237,6 @@ def _audio_mime_type(content_type: str) -> str:
         if content_type.startswith(VIDEO_MIME_PREFIX)
         else content_type
     )
-
-
-def _requested_diarization(optional_params: Mapping[str, object], litellm_params: Mapping[str, object]) -> bool:
-    match transcription_diarize_flag(
-        optional_params.get("diarize"), drop_params=drops_unsupported_params(litellm_params.get("drop_params"))
-    ):
-        case MalformedTranscriptionDiarize(message=message):
-            raise UnsupportedParamsError(message=message, llm_provider="vertex_ai")
-        case diarize:
-            return diarize
 
 
 def _audio_transcription_config(

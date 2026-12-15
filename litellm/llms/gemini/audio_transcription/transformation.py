@@ -5,16 +5,13 @@ from typing import Final
 from httpx import Headers, Response
 from pydantic import TypeAdapter
 
-from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.audio_utils.subtitle_utils import SUBTITLE_RESPONSE_FORMATS
 from litellm.litellm_core_utils.audio_utils.utils import (
-    MalformedTranscriptionDiarize,
     normalize_transcription_language_to_bcp47,
     parse_google_duration_seconds,
     process_audio_file,
-    transcription_diarize_flag,
+    requested_transcription_diarization,
 )
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.audio_transcription.transformation import (
     AudioTranscriptionRequestData,
@@ -131,7 +128,8 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             model=model,
             audio_input=audio_input,
             transcription_config=_build_transcription_config(
-                optional_params, diarize=_requested_diarization(optional_params, litellm_params)
+                optional_params,
+                diarize=requested_transcription_diarization(optional_params, litellm_params, llm_provider="gemini"),
             ),
         )
         return AudioTranscriptionRequestData(data=dict(request))
@@ -226,16 +224,6 @@ def _language_config(language: object) -> GeminiTranscriptionConfig:
         "language_codes": (normalize_transcription_language_to_bcp47(language),),
     }
     return language_config
-
-
-def _requested_diarization(optional_params: Mapping[str, object], litellm_params: Mapping[str, object]) -> bool:
-    match transcription_diarize_flag(
-        optional_params.get("diarize"), drop_params=drops_unsupported_params(litellm_params.get("drop_params"))
-    ):
-        case MalformedTranscriptionDiarize(message=message):
-            raise UnsupportedParamsError(message=message, llm_provider="gemini")
-        case diarize:
-            return diarize
 
 
 def _timestamp_config(
