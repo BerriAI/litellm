@@ -40,6 +40,9 @@ from litellm.proxy.management_helpers.access_group_team_sync import (
     TEAM_ADVISORY_LOCK_SQL,
     USER_ROWS_LOCK_SQL,
 )
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import (
+    strip_default_team_grants,
+)
 from litellm.proxy.management_helpers.utils import reject_budget_windows
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.chunked_in import delete_many_in, find_many_in, update_many_in
@@ -81,7 +84,7 @@ def new_team_request_with_defaults(
     default_metadata: Final = defaults.get("metadata")
     return NewTeamRequest.model_validate(
         {
-            **defaults,
+            **strip_default_team_grants(defaults),
             "team_id": team_id,
             "team_alias": team_alias,
             "members_with_roles": members_with_roles,

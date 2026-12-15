@@ -142,6 +142,9 @@ from litellm.proxy.management_endpoints.types import (
     get_litellm_user_role,
     is_valid_litellm_user_role,
 )
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import (
+    strip_default_team_grants,
+)
 from litellm.proxy.mcp_server.outbound_credentials.login_assertion_exchange import (
     exchange_login_assertion_if_configured,
 )
@@ -4157,7 +4160,7 @@ class SSOAuthenticationHandler:
         - Adds the litellm_team_id and litellm_team_name to the DefaultTeamSSOParams object
         """
         if isinstance(default_team_params, dict):
-            _team_request: Final = deepcopy(default_team_params)
+            _team_request: Final = dict(strip_default_team_grants(deepcopy(default_team_params)))
             _team_request["team_id"] = litellm_team_id
             _team_request["team_alias"] = litellm_team_name
             team_request = NewTeamRequest.model_validate(_team_request)
