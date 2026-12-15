@@ -518,6 +518,27 @@ def test_tool_search_items_replay_only_when_the_next_request_searches(
     assert _types(sent[1:-1]) == list(expected)
 
 
+DEADLINE: Final = {
+    "type": "reasoning_deadline",
+    "id": "rd_1",
+    "deadline": "2026-12-16T00:00:00Z",
+    "reason": "activated",
+}
+REMINDER: Final = {"type": "current_time_reminder", "id": "ctr_1", "current_time": "2026-12-15T00:00:00Z"}
+CLOCK_CALL: Final = {"type": "clock_call", "id": "cc_1", "status": "completed"}
+CLOCK_OUTPUT: Final = {"type": "clock_call_output", "id": "cco_1", "current_time": "2026-12-15T00:00:05Z"}
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+def test_persistent_reasoning_items_replay_where_openai_emitted_them(stream: bool) -> None:
+    output: Final = (DEADLINE, REMINDER, COMMENTARY, FIRST_REASONING, CLOCK_CALL, CLOCK_OUTPUT, *OUTPUT[2:])
+    assistant: Final = _assistant_turn(output, stream=stream)
+
+    sent: Final = _next_turn_input(assistant)
+
+    assert sent[1:-1] == [DEADLINE, REMINDER, *REPLAYED[:2], CLOCK_CALL, CLOCK_OUTPUT, *REPLAYED[2:]]
+
+
 WEB_SEARCH: Final = {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "search"}}
 
 

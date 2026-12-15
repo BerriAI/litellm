@@ -4,6 +4,7 @@ import os
 import sys
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator, Mapping
 from contextlib import nullcontext
+from functools import partial
 from itertools import chain
 from typing import Final, Literal, Protocol, cast, runtime_checkable
 from unittest.mock import AsyncMock, patch
@@ -2529,6 +2530,141 @@ async def test_messages_continues_persistent_reasoning_with_a_fresh_deadline_bef
     now: Final = datetime.datetime.fromisoformat(cast(str, reminder["current_time"]))
     assert started <= now <= finished
     assert datetime.datetime.fromisoformat(cast(str, deadline["deadline"])) - now == datetime.timedelta(hours=24)
+
+
+OPENAI_DEADLINE: Final = {
+    "type": "reasoning_deadline",
+    "id": "rd_openai",
+    "deadline": "2026-12-16T00:00:00Z",
+    "reason": "activated",
+}
+OPENAI_REMINDER: Final = {"type": "current_time_reminder", "id": "ctr_openai", "current_time": "2026-12-15T00:00:00Z"}
+PERSISTENT_ANSWER: Final = (
+    OPENAI_DEADLINE,
+    OPENAI_REMINDER,
+    {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc-1"},
+    {
+        "type": "message",
+        "id": "msg_1",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+    },
+)
+
+
+def _persistent_response(output: tuple[Mapping[str, object], ...]) -> dict[str, object]:
+    return {
+        "id": "resp_persistent",
+        "object": "response",
+        "created_at": 1797299625,
+        "status": "completed",
+        "model": "gpt-6.3-persistent",
+        "output": list(output),
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+
+
+def _persistent_sse(output: tuple[Mapping[str, object], ...]) -> bytes:
+    def item_events(index: int, item: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+        added: Final = {**item, "content": []} if item["type"] == "message" else item
+        text: Final = (
+            ({"type": "response.output_text.delta", "item_id": item["id"], "output_index": index, "delta": "hi"},)
+            if item["type"] == "message"
+            else ()
+        )
+        return (
+            {"type": "response.output_item.added", "output_index": index, "item": added},
+            *text,
+            {"type": "response.output_item.done", "output_index": index, "item": item},
+        )
+
+    events: Final = (
+        {"type": "response.created", "response": {**_persistent_response(()), "status": "in_progress"}},
+        *chain.from_iterable(item_events(index, item) for index, item in enumerate(output)),
+        {"type": "response.completed", "response": _persistent_response(output)},
+    )
+    return "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
+
+
+def _streamed_content(chunks: Iterator[bytes]) -> list[dict[str, object]]:
+    events: Final = [json.loads(chunk.decode().split("data: ", 1)[1]) for chunk in chunks]
+    starts: Final = [dict(event["content_block"]) for event in events if event["type"] == "content_block_start"]
+    for event in events:
+        if event["type"] != "content_block_delta":
+            continue
+        block, delta = starts[event["index"]], event["delta"]
+        match delta["type"]:
+            case "text_delta":
+                block["text"] = f"{block.get('text', '')}{delta['text']}"
+            case "thinking_delta":
+                block["thinking"] = f"{block.get('thinking', '')}{delta['thinking']}"
+            case "signature_delta":
+                block["signature"] = delta["signature"]
+    return starts
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+def test_messages_replays_the_deadline_openai_sent_instead_of_minting_a_new_one(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-persistent-test")
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    first_reply: Final = (
+        httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=_persistent_sse(PERSISTENT_ANSWER))
+        if stream
+        else httpx.Response(200, json=_persistent_response(PERSISTENT_ANSWER))
+    )
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses")
+    upstream.side_effect = [first_reply, httpx.Response(200, json=TEXT_RESPONSE)]
+    first_user: Final = {"role": "user", "content": "hello"}
+    request: Final = partial(
+        LiteLLMMessagesToResponsesAPIHandler.anthropic_messages_handler,
+        max_tokens=64,
+        model="openai/gpt-6.3-persistent",
+        custom_llm_provider="openai",
+        thinking={"type": "adaptive"},
+        reasoning_effort=PERSISTENT_REASONING,
+    )
+
+    first: Final = request(messages=[first_user], stream=stream)
+    content: Final = (
+        _streamed_content(cast(Iterator[bytes], first)) if stream else cast(Mapping[str, object], first)["content"]
+    )
+    request(messages=[first_user, {"role": "assistant", "content": content}, {"role": "user", "content": "again"}])
+
+    items: Final = cast(list[dict[str, object]], json.loads(upstream.calls[1].request.content)["input"])
+    timing: Final = [item for item in items if item.get("type") in ("reasoning_deadline", "current_time_reminder")]
+    assert items[1:4] == [OPENAI_DEADLINE, OPENAI_REMINDER, {"type": "reasoning", "summary": [], "encrypted_content": "enc-1"}]
+    assert timing == [OPENAI_DEADLINE, OPENAI_REMINDER]
+
+
+@pytest.mark.asyncio
+async def test_messages_keeps_tool_choice_any_on_the_callers_tools_when_it_adds_the_clock(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+
+    body: Final = await _body_sent_upstream(
+        respx_mock,
+        monkeypatch,
+        model="gpt-6.3-persistent",
+        reasoning_effort=PERSISTENT_REASONING,
+        tools=[LOOKUP_TOOL],
+        tool_choice={"type": "any"},
+    )
+
+    assert body["tool_choice"] == {
+        "type": "allowed_tools",
+        "mode": "required",
+        "tools": [{"type": "function", "name": "lookup"}],
+    }
+    assert {"type": "clock"} in cast(list[object], body["tools"])
 
 
 @pytest.mark.asyncio

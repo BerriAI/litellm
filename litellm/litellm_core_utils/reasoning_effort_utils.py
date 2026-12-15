@@ -1,13 +1,13 @@
 import re
 import reprlib
 import uuid
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import Final, Literal, TypeAlias, get_args
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
@@ -141,6 +141,23 @@ def is_hosted_clock_tool(tool: object) -> bool:
     return (as_str_mapping(tool) or {}).get("type") == "clock"
 
 
+PersistentReasoningItemType: TypeAlias = Literal[
+    "reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output"
+]
+PERSISTENT_REASONING_ITEM_TYPES: Final = frozenset(get_args(PersistentReasoningItemType))
+
+
+def persistent_reasoning_item(item: object) -> Mapping[str, object] | None:
+    fields: Final = as_str_mapping(item.model_dump(exclude_unset=True) if isinstance(item, BaseModel) else item)
+    if fields is None or fields.get("type") not in PERSISTENT_REASONING_ITEM_TYPES:
+        return None
+    return MappingProxyType({key: value for key, value in fields.items() if value is not None})
+
+
+def persistent_reasoning_items(items: Iterable[object]) -> tuple[Mapping[str, object], ...]:
+    return tuple(carried for item in items if (carried := persistent_reasoning_item(item)) is not None)
+
+
 def _sent_reasoning(request: Mapping[str, object]) -> object:
     extra_body: Final = as_str_mapping(request.get("extra_body")) or {}
     candidates: Final = (
@@ -152,15 +169,36 @@ def _sent_reasoning(request: Mapping[str, object]) -> object:
     return next((candidate for candidate in candidates if candidate is not None), None)
 
 
-def _with_hosted_clock(request: Mapping[str, object]) -> Mapping[str, object]:
+def _allowed_tool(tool: object) -> Mapping[str, object] | None:
+    fields: Final = as_str_mapping(tool) or {}
+    kind: Final = fields.get("type")
+    name: Final = fields.get("name")
+    return {"type": kind, "name": name} if kind in ("function", "custom") and isinstance(name, str) else None
+
+
+def _tool_choice_without_clock(tool_choice: object, tools: Sequence[object]) -> object:
+    if tool_choice != "required":
+        return tool_choice
+    allowed: Final = tuple(map(_allowed_tool, tools))
+    if not allowed or None in allowed:
+        return tool_choice
+    return {"type": "allowed_tools", "mode": "required", "tools": list(allowed)}
+
+
+def with_hosted_clock(request: Mapping[str, object]) -> Mapping[str, object]:
     tools: Final = as_object_list(request.get("tools")) or ()
     if any(is_hosted_clock_tool(tool) for tool in tools):
         return request
-    return {**request, "tools": [*tools, {"type": "clock"}]}
+    tool_choice: Final = request.get("tool_choice")
+    return {
+        **request,
+        "tools": [*tools, {"type": "clock"}],
+        **({"tool_choice": _tool_choice_without_clock(tool_choice, tools)} if tool_choice is not None else {}),
+    }
 
 
 _DEADLINE_UNITS: Final = MappingProxyType({"s": "seconds", "m": "minutes", "h": "hours", "d": "days"})
-_DEADLINE: Final = re.compile(r"(\d+)([smhd])")
+_DEADLINE: Final = re.compile(r"(\d{1,4})([smhd])")
 
 
 def _persistent_deadline_window(reasoning: object) -> timedelta | None:
@@ -182,7 +220,7 @@ def _utc_timestamp(moment: datetime) -> str:
 def _with_reasoning_deadline(request: Mapping[str, object], window: timedelta) -> Mapping[str, object]:
     items: Final = as_object_list(request.get("input")) or ()
     first_output: Final = next((index for index, item in enumerate(items) if not _is_caller_message(item)), None)
-    if first_output is None:
+    if first_output is None or (as_str_mapping(items[first_output]) or {}).get("type") == "reasoning_deadline":
         return request
     now: Final = datetime.now(timezone.utc)
     timing: Final = (
@@ -202,7 +240,7 @@ def with_persistent_reasoning_requirements(request: Mapping[str, object]) -> Map
     if not requests_persistent_reasoning(sent):
         return request
     window: Final = _persistent_deadline_window(sent)
-    with_clock: Final = _with_hosted_clock(request)
+    with_clock: Final = with_hosted_clock(request)
     return with_clock if window is None else _with_reasoning_deadline(with_clock, window)
 
 

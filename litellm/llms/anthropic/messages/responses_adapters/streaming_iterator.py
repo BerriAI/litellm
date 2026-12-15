@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attribut
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_reasoning_signature,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import persistent_reasoning_item
 from litellm.llms.anthropic.messages.native.utils import (
     INCOMPLETE_STREAM_ERROR_MESSAGE,
     refusal_stop_details,
@@ -198,6 +199,7 @@ class AnthropicResponsesStreamWrapper:
         # Track open function_call items by item_id so we can emit tool_use start
         self._pending_tool_ids: dict[str, str] = {}  # item_id -> call_id / name accumulator
         self._tool_input_settled_blocks: frozenset[int] = frozenset()
+        self._persistent_reasoning_items: tuple[Mapping[str, object], ...] = ()
         self._thinking_block_without_item_id = -1
         self._summary_sent_without_item_id = _SentThinking()
         self._reasoning_text_sent_without_item_id = _SentThinking()
@@ -273,10 +275,16 @@ class AnthropicResponsesStreamWrapper:
     def _field(source: object, name: str) -> object:
         return source.get(name) if isinstance(source, dict) else getattr(source, name, None)
 
+    def _take_persistent_reasoning_items(self) -> tuple[Mapping[str, object], ...]:
+        carried: Final = self._persistent_reasoning_items
+        self._persistent_reasoning_items = ()
+        return carried
+
     def _replay_whole_reasoning_item(self, item: object, item_id: str | None) -> None:
         block: Final = LiteLLMAnthropicToResponsesAPIAdapter.thinking_block_from_reasoning_item(
             iter_items(self._field(item, "summary") or self._field(item, "content") or ()),
             self._field(item, "encrypted_content"),
+            self._take_persistent_reasoning_items(),
         )
         if block is None:
             return
@@ -343,8 +351,9 @@ class AnthropicResponsesStreamWrapper:
                 }
             )
         encrypted_content: Final = self._field(item, "encrypted_content")
+        carried: Final = self._take_persistent_reasoning_items()
         signature: Final = (
-            encrypted_reasoning_signature(encrypted_content)
+            encrypted_reasoning_signature(encrypted_content, carried)
             if isinstance(encrypted_content, str) and encrypted_content
             else None
         )
@@ -538,6 +547,9 @@ class AnthropicResponsesStreamWrapper:
             item = self._field(event, "item")
             done_item_id: Final = self._field(item, "id")
             item_id = done_item_id if isinstance(done_item_id, str) and done_item_id else None
+            if (carried_item := persistent_reasoning_item(item)) is not None:
+                self._persistent_reasoning_items = (*self._persistent_reasoning_items, carried_item)
+                return
             if self._field(item, "type") == "reasoning":
                 self._close_reasoning_item(item, item_id)
                 return

@@ -31,6 +31,7 @@ from litellm.completion_extras.litellm_responses_transformation.history import (
     UnknownPhase,
     message_item_phase,
     output_message_text,
+    persistent_reasoning_fields,
     reasoning_input_item,
     replay_fields,
     replay_items,
@@ -906,9 +907,11 @@ def _fold_choices_into_one(
 def _with_replay_fields(
     choice: "Choices", output_items: Sequence[object], *, completed: bool, structured_output: bool
 ) -> "Choices":
+    carried: Final = {**(choice.message.provider_specific_fields or {}), **persistent_reasoning_fields(output_items)}
+    carrying: Final = choice.message.model_copy(update={"provider_specific_fields": carried or None})
     fields: Final = {
-        **(choice.message.provider_specific_fields or {}),
-        **replay_fields(output_items, choice.message, completed=completed, first_message_only=structured_output),
+        **carried,
+        **replay_fields(output_items, carrying, completed=completed, first_message_only=structured_output),
     }
     message: Final = choice.message.model_copy(update={"provider_specific_fields": fields or None})
     return choice.model_copy(update={"message": message})
@@ -928,15 +931,16 @@ def completed_stream_history(
 ) -> dict[str, object] | None:  # mutable-ok: Delta.provider_specific_fields is typed as a dict
     items: Final = _STREAMED_OUTPUT_ITEMS.validate_python(output_payload)
     calls: Final = tuple(item for item in items if item.get("type") in ("function_call", "custom_tool_call"))
+    carried: Final = {**(tool_search_fields or {}), **persistent_reasoning_fields(items)}
     streamed_message: Final = {
         "role": "assistant",
         "content": output_message_text(items, first_message_only=structured_output),
         "tool_calls": [tool_call_dict_from_output_item(call, index) for index, call in enumerate(calls)],
         "reasoning_items": list(_reasoning_items_from_output_items(items)),
-        "provider_specific_fields": tool_search_fields,
+        "provider_specific_fields": carried or None,
     }
     fields: Final = {
-        **(tool_search_fields or {}),
+        **carried,
         **replay_fields(items, streamed_message, completed=completed, first_message_only=structured_output),
     }
     return fields or None

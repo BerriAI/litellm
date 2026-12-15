@@ -75,7 +75,11 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     model_group_from_metadata,
     resolve_deployment_reasoning_effort,
 )
-from litellm.litellm_core_utils.reasoning_effort_utils import is_hosted_clock_tool, requests_persistent_reasoning
+from litellm.litellm_core_utils.reasoning_effort_utils import (
+    is_hosted_clock_tool,
+    requests_persistent_reasoning,
+    with_hosted_clock,
+)
 from litellm.llms.azure_ai.common_utils import is_foundry_v1_model_router
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
@@ -960,6 +964,11 @@ def _with_sent_reasoning_checked(
     )
     if extra_body is None or "reasoning" not in extra_body:
         checked: Final = check(optional_params, sent_as=reasoning_sent_as)
+        translated_persistent: Final = reasoning_sent_as == "reasoning_effort" and requests_persistent_reasoning(
+            checked.get("reasoning")
+        )
+        if translated_persistent:
+            return with_hosted_clock(checked), extra_body
         return _without_orphaned_clock(checked, optional_params.get("reasoning"), checked.get("reasoning")), extra_body
     checked_extra_body: Final = check(extra_body)
     if "reasoning" in checked_extra_body:

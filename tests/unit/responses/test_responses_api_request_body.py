@@ -257,7 +257,6 @@ async def test_aresponses_forwards_non_enum_reasoning_effort(
     assert response.output[0].content[0].text == "Done."
 
 
-
 _PERSISTENT_REASONING: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
 
 
@@ -304,6 +303,69 @@ async def test_aresponses_drops_the_clock_tool_with_persistent_reasoning_a_model
     request_body: Final = json.loads(upstream.calls[0].request.read())
     assert [tool["type"] for tool in request_body["tools"]] == expected_tool_types
     assert request_body.get("reasoning") == expected_reasoning
+
+
+_LOOKUP_TOOL: Final = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_params", "request_params", "expected_tools", "expected_tool_choice"),
+    [
+        (
+            {"reasoning_effort": _PERSISTENT_REASONING},
+            {"tools": [_LOOKUP_TOOL], "tool_choice": "required"},
+            [_LOOKUP_TOOL, {"type": "clock"}],
+            {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "lookup"}]},
+        ),
+        ({"reasoning_effort": _PERSISTENT_REASONING}, {}, [{"type": "clock"}], None),
+        ({}, {"reasoning": _PERSISTENT_REASONING, "tools": [_LOOKUP_TOOL]}, [_LOOKUP_TOOL], None),
+    ],
+    ids=["deployment-with-tool-choice", "deployment-without-tools", "client-reasoning-as-sent"],
+)
+async def test_aresponses_adds_the_clock_only_for_persistent_reasoning_litellm_translated(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment_params: dict[str, object],
+    request_params: dict[str, object],
+    expected_tools: list[dict[str, object]],
+    expected_tool_choice: object,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-api-key")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-6.3-persistent",
+        {
+            "litellm_provider": "openai",
+            "mode": "responses",
+            "supports_reasoning": True,
+            "supports_persistent_reasoning": True,
+        },
+    )
+    monkeypatch.setattr(
+        litellm, "open_ai_chat_completion_models", {*litellm.open_ai_chat_completion_models, "gpt-6.3-persistent"}
+    )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_clock", "gpt-6.3-persistent"))
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "astra",
+                "litellm_params": {"model": "openai/gpt-6.3-persistent", **deployment_params},
+            }
+        ]
+    )
+
+    await router.aresponses(model="astra", input="hi", **request_params)
+
+    request_body: Final = json.loads(upstream.calls[0].request.read())
+    assert request_body["reasoning"] == _PERSISTENT_REASONING
+    assert request_body["tools"] == expected_tools
+    assert request_body.get("tool_choice") == expected_tool_choice
+
 
 @pytest.mark.asyncio
 async def test_aresponses_forwards_moderation(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter) -> None:

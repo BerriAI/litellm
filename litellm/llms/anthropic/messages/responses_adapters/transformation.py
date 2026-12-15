@@ -26,11 +26,12 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
 )
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_reasoning_signature,
-    responses_reasoning_items_from_thinking_blocks,
+    responses_input_items_from_thinking_blocks,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import (
     ANTHROPIC_DEFAULT_EFFORT,
     is_hosted_clock_tool,
+    persistent_reasoning_items,
     reasoning_effort_from_thinking,
     requested_reasoning_effort_or,
 )
@@ -361,6 +362,14 @@ def _output_item_mapping(item: object) -> Mapping[str, object]:
     return as_str_mapping(item) or MappingProxyType({})
 
 
+def _persistent_reasoning_items_before(
+    output_items: Sequence[Mapping[str, object]], position: int
+) -> tuple[Mapping[str, object], ...]:
+    earlier_reasoning: Final = (index for index in range(position) if output_items[index].get("type") == "reasoning")
+    start: Final = max(earlier_reasoning, default=-1) + 1
+    return persistent_reasoning_items(output_items[start:position])
+
+
 def _tool_input(arguments: object) -> object:
     try:
         return _DECODED_JSON.validate_python(json.loads(str(arguments or "{}")))
@@ -658,6 +667,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         cls,
         summary: Iterable[object],
         encrypted_content: object,
+        carried: Sequence[Mapping[str, object]] = (),
     ) -> dict[str, object] | None:  # mutable-ok: API message payload
         """The one Anthropic block for a Responses reasoning item.
 
@@ -673,7 +683,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
             if not text:
                 return None
             return AnthropicResponseContentBlockThinking(type="thinking", thinking=text, signature="").model_dump()
-        signature: Final = encrypted_reasoning_signature(encrypted_content)
+        signature: Final = encrypted_reasoning_signature(encrypted_content, carried)
         if not text:
             return AnthropicResponseContentBlockRedactedThinking(type="redacted_thinking", data=signature).model_dump()
         return AnthropicResponseContentBlockThinking(type="thinking", thinking=text, signature=signature).model_dump()
@@ -712,7 +722,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         first: Final = group[0]
         btype: Final = first.get("type")
         if btype in ("thinking", "redacted_thinking"):
-            replayed: Final = responses_reasoning_items_from_thinking_blocks(group)
+            replayed: Final = responses_input_items_from_thinking_blocks(group)
             return tuple(dict(item) for item in replayed)
         if btype == "tool_use" and tool_search is not None and tool_search.replays(first.get("id")):
             return (tool_search.call_item(first),)
@@ -1358,7 +1368,8 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
             cast(Iterable[object], response.output)  # cast-ok: output items re-validated per item
         )
 
-        for item in map(_output_item_mapping, response.output):
+        output_items: Final = tuple(map(_output_item_mapping, response.output))
+        for position, item in enumerate(output_items):
             item_type = item.get("type")
             if item_type == "message":
                 for part in filter(None, map(as_str_mapping, iter_items(item.get("content") or ()))):
@@ -1379,6 +1390,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
                 reasoning_block = self.thinking_block_from_reasoning_item(
                     iter_items(item.get("summary") or item.get("content") or ()),
                     item.get("encrypted_content"),
+                    _persistent_reasoning_items_before(output_items, position),
                 )
                 if reasoning_block is not None:
                     content.append(reasoning_block)
