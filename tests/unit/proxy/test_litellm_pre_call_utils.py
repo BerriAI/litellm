@@ -2203,6 +2203,44 @@ async def test_add_litellm_data_to_request_no_log_mode(
 
 
 @pytest.mark.parametrize(
+    ("no_log_mode", "header_survives"),
+    [pytest.param("redact", False, id="redact-drops-it"), pytest.param("skip", True, id="skip-keeps-it")],
+)
+@pytest.mark.asyncio
+async def test_no_log_mode_decides_whether_an_allowed_key_can_opt_out_through_body_metadata_headers(
+    monkeypatch: pytest.MonkeyPatch, no_log_mode: str, header_survives: bool
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    request_mock: Final = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.path = "/v1/chat/completions"
+    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+
+    updated: Final = await add_litellm_data_to_request(
+        data={
+            "model": "gpt-3.5-turbo",
+            "messages": [{"role": "user", "content": "hello"}],
+            "no-log": True,
+            "litellm_metadata": {"headers": dict(_OPT_OUT_HEADER)},
+        },
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="hashed-key", metadata={"allow_client_message_redaction_opt_out": True}
+        ),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert ("litellm-disable-message-redaction" in updated["litellm_metadata"]["headers"]) is header_survives
+
+
+@pytest.mark.parametrize(
     "admin_metadata_kwargs",
     [
         {

@@ -2394,10 +2394,18 @@ async def test_async_post_call_failure_hook_propagates_trace_id_from_logging_obj
         pytest.param("skip", {"turn_off_message_logging": True}, True, id="skip-mode-keeps-the-row-as-before"),
     ],
 )
+@pytest.mark.parametrize("uses_ledger", [True, False], ids=["ledger-row", "legacy-row"])
 @pytest.mark.asyncio
 async def test_failure_spend_row_drops_the_prompt_when_the_request_turned_redaction_on(
-    monkeypatch: pytest.MonkeyPatch, no_log_mode: str, request_fields: dict[str, object], code_word_is_stored: bool
+    monkeypatch: pytest.MonkeyPatch,
+    uses_ledger: bool,
+    no_log_mode: str,
+    request_fields: dict[str, object],
+    code_word_is_stored: bool,
 ) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "use_spend_logs_ledger", uses_ledger)
     monkeypatch.setenv("STORE_PROMPTS_IN_SPEND_LOGS", "true")
     monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
     writer: Final = MagicMock(spec=DBSpendUpdateWriter)
