@@ -476,10 +476,14 @@ def test_redact_mode_reports_a_no_log_request_everywhere_without_its_prompt_or_a
 
 
 @pytest.mark.timeout(300)
-@pytest.mark.parametrize("endpoint", ["/v1/chat/completions", "/v1/ocr"], ids=["chat", "ocr"])
-def test_redact_mode_reports_a_failed_no_log_request_without_its_prompt(redact_rig: _Rig, endpoint: str) -> None:
+@pytest.mark.parametrize("request_shape", ["chat", "ocr", "gemini-format"])
+def test_redact_mode_reports_a_failed_no_log_request_without_its_prompt(redact_rig: _Rig, request_shape: str) -> None:
     rig: Final = redact_rig
-    model: Final = rig.ocr_model if endpoint == "/v1/ocr" else rig.model
+    endpoint, model = {
+        "chat": ("/v1/chat/completions", rig.model),
+        "ocr": ("/v1/ocr", rig.ocr_model),
+        "gemini-format": (f"/v1beta/models/{rig.gemini_model}:generateContent", rig.gemini_model),
+    }[request_shape]
     plain: Final = rig.call(no_log=False, rejected=True, endpoint=endpoint, model=model)
     no_log: Final = rig.call(no_log=True, rejected=True, endpoint=endpoint, model=model)
 

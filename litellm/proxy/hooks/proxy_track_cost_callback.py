@@ -39,7 +39,11 @@ from litellm.litellm_core_utils.litellm_logging import (
     StandardLoggingPayloadSetup,
     UsageObservation,
 )
-from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS, is_redacted_no_log_call
+from litellm.litellm_core_utils.redact_messages import (
+    MESSAGE_REDACTION_ENABLE_HEADERS,
+    is_redacted_no_log_call,
+    litellm_params_with_redacted_request_body,
+)
 from litellm.litellm_core_utils.service_tier_utils import normalize_requested_service_tier
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
@@ -345,9 +349,17 @@ def _redaction_opt_in_lifted_from_litellm_metadata(
 
 
 def _no_log_redaction(request_fields: ObjectMapping) -> ObjectMapping:
-    if is_redacted_no_log_call(request_fields):
-        return {"standard_callback_dynamic_params": {"turn_off_message_logging": True}}
-    return {}
+    if not is_redacted_no_log_call(request_fields):
+        return {}
+    params: Final = request_fields.get("litellm_params")
+    return {
+        "standard_callback_dynamic_params": {"turn_off_message_logging": True},
+        **(
+            {"litellm_params": litellm_params_with_redacted_request_body(params)}
+            if is_str_keyed_mapping(params)
+            else {}
+        ),
+    }
 
 
 def _proxy_spend_writer() -> DBSpendUpdateWriter:

@@ -1346,6 +1346,14 @@ def is_redacted_no_log_call(fields: object) -> bool:
     return redacts_no_log_request(as_str_mapping((proxy_server_request or {}).get("body")))
 
 
+def litellm_params_with_redacted_request_body(params: Mapping[str, object]) -> Mapping[str, object]:
+    """Copy of ``litellm_params`` whose ``proxy_server_request`` body is redacted like a logged call's."""
+    request: Final = as_str_mapping(params.get("proxy_server_request"))
+    if request is None:
+        return params
+    return {**params, "proxy_server_request": _redacted_proxy_server_request(request, redact_body=True)}
+
+
 def should_redact_message_logging(model_call_details: dict) -> bool:
     """
     Determine if message logging should be redacted.

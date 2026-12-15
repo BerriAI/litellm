@@ -2375,6 +2375,20 @@ async def test_async_post_call_failure_hook_propagates_trace_id_from_logging_obj
 
 
 _REWRITTEN_NO_LOG: Final = {"no-log": False, "turn_off_message_logging": True}
+_CODE_WORD_PROMPT: Final = "The code word is VERMILION-42. Reply OK."
+_PROMPT_SHAPES: Final = MappingProxyType(
+    {
+        "chat": {"model": "gpt-5.6", "messages": [{"role": "user", "content": _CODE_WORD_PROMPT}]},
+        "ocr": {
+            "model": "mistral-ocr-latest",
+            "document": {"type": "document_url", "document_url": "https://example.com/VERMILION-42.pdf"},
+        },
+        "gemini-format": {
+            "contents": [{"role": "user", "parts": [{"text": _CODE_WORD_PROMPT}]}],
+            "systemInstruction": {"parts": [{"text": _CODE_WORD_PROMPT}]},
+        },
+    }
+)
 
 
 @pytest.mark.parametrize(
@@ -2398,9 +2412,11 @@ _REWRITTEN_NO_LOG: Final = {"no-log": False, "turn_off_message_logging": True}
     ],
 )
 @pytest.mark.parametrize("uses_ledger", [True, False], ids=["ledger-row", "legacy-row"])
+@pytest.mark.parametrize("prompt_shape", list(_PROMPT_SHAPES))
 @pytest.mark.asyncio
 async def test_failure_spend_row_drops_the_prompt_of_a_no_log_request_that_redact_mode_logs(
     monkeypatch: pytest.MonkeyPatch,
+    prompt_shape: str,
     uses_ledger: bool,
     no_log_mode: str,
     global_disable: bool,
@@ -2416,17 +2432,15 @@ async def test_failure_spend_row_drops_the_prompt_of_a_no_log_request_that_redac
     monkeypatch.setattr(litellm, "global_disable_no_log_param", global_disable)
     writer: Final = MagicMock(spec=DBSpendUpdateWriter)
     writer.update_database = AsyncMock()
-    prompt: Final = "The code word is VERMILION-42. Reply OK."
-    messages: Final = [{"role": "user", "content": prompt}]
+    prompt_fields: Final = _PROMPT_SHAPES[prompt_shape]
 
     await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
         request_data={
-            "model": "gpt-5.6",
-            "messages": messages,
+            **prompt_fields,
             "metadata": {},
             "proxy_server_request": {
                 "url": "http://localhost/v1/chat/completions",
-                "body": {"model": "gpt-5.6", "messages": messages, "temperature": 7, **client_fields},
+                "body": {**prompt_fields, "temperature": 7, **client_fields},
             },
             **request_fields,
         },
