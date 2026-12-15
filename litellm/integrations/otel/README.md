@@ -180,8 +180,11 @@ matching the FastAPI server span); only a genuine error sets `ERROR`.
 
 - **Server spans** (one per HTTP route) are created by the
   `opentelemetry-instrumentation-fastapi` package. It stamps `http.*` attributes
-  and extracts inbound `traceparent` headers, unless `OTEL_IGNORE_CONTEXT_PROPAGATION=true`,
-  which starts every server span as the root of a new trace. This package does **not** create
+  and extracts inbound `traceparent` headers, unless `OTEL_IGNORE_CONTEXT_PROPAGATION` is `true`
+  in any letter case (`ignores_context_propagation` in `plumbing/named_trace.py`). That flag starts
+  every HTTP server span as the root of a new trace, lets a `trace_id` in the request metadata name
+  the Langfuse trace, swaps a caller `traceparent` that a pass-through relay copied upstream for
+  the proxy's own, and keeps the MCP SDK's spans off a message's `_meta` trace context. This package does **not** create
   server spans. It renames passthrough server spans, sets `litellm.call_id` on
   them, and returns each sampled server span to the client in a `traceresponse`
   response header (`trace_response.py`). A relayed upstream `traceresponse` is
