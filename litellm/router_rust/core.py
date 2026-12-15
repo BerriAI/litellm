@@ -3344,6 +3344,7 @@ class RustCore(
         request: Mapping[str, object],
         origin: Mapping[str, object],
         failure: BaseException,
+        pod_scope: Mapping[str, str],
     ) -> "RouterCall[_CallSteps]":
         start: Final = self._handle.retry_stream if recovery == "retry" else self._handle.fallback_stream
         plan: Final = generic_plan(op)
@@ -3357,7 +3358,7 @@ class RustCore(
                 **self._outcome_fields(plan, request),
             }
         )
-        return start(op, routing, _document(origin), attempt_failure(failure))
+        return start(op, routing, _document(origin), {**attempt_failure(failure), **pod_scope})
 
     def stream_policy(
         self, request: Mapping[str, object], origin: Mapping[str, object], trigger: BaseException | None
@@ -3386,7 +3387,7 @@ class RustCore(
         """The fallback walk for a stream that failed before content: the fallback's response with the
         router's headers, or the error the walk ended on. ``caller_key_origin`` is where the failed stream's
         walk first sent the caller's key."""
-        call: Final = self._recovery_call(recovery, op, request, origin, failure)
+        call: Final = self._recovery_call(recovery, op, request, origin, failure, {})
         driver, step = await self._run(
             plan_for(op),
             call,
@@ -3409,7 +3410,7 @@ class RustCore(
         *,
         caller_key_origin: str | None = None,
     ) -> object:
-        call: Final = self._recovery_call(recovery, op, request, origin, failure)
+        call: Final = self._recovery_call(recovery, op, request, origin, failure, {})
         driver, step = self._run_sync(
             plan_for(op),
             call,
@@ -3429,12 +3430,13 @@ class RustCore(
         origin: Mapping[str, object],
         failure: BaseException,
         *,
+        pod_scope: Mapping[str, str],
         caller_key_origin: str | None = None,
     ) -> "tuple[object, int, int] | BaseException":
         """A same-group retry of a stream that failed before content: the retried response (without the
         router's headers) with the retry count and budget, or the newest failure (``failure`` itself
         when no retry ran)."""
-        call: Final = self._recovery_call("retry", op, request, origin, failure)
+        call: Final = self._recovery_call("retry", op, request, origin, failure, pod_scope)
         driver, step = await self._run(
             plan_for(op), call, request, origin.get("deployment_id"), caller_key_origin=caller_key_origin
         )

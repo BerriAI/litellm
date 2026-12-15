@@ -1141,6 +1141,7 @@ impl<H: RouterHost> Call<'_, H> {
             .map(|c| retry_deployment_count(&c, c.routable()))
             .unwrap_or(0);
 
+        let mut declined_ids: Vec<String> = Vec::new();
         for retry in 0..=num_retries {
             if retry > 0 {
                 self.log_retry(level, retry, &failed.error);
@@ -1211,18 +1212,23 @@ impl<H: RouterHost> Call<'_, H> {
             if retry == 0 {
                 self.log_retry(level, 0, &failed.error);
             }
-            if let (Some(status), Some(id)) = (failure.status, refused_by)
-                && !should_retry_status(status)
-                && !inputs.skipped_ids.contains(id)
-            {
-                inputs.skipped_ids.push(id.clone());
+            let declined = failure
+                .status
+                .is_some_and(|status| !should_retry_status(status));
+            if let Some(id) = refused_by {
+                if declined && !declined_ids.contains(id) {
+                    declined_ids.push(id.clone());
+                }
+                if (declined || failure.pod.is_some()) && !inputs.skipped_ids.contains(id) {
+                    inputs.skipped_ids.push(id.clone());
+                }
             }
             // An endpoint a deployment does not serve is retried on the others, until every
             // one refused (`_every_deployment_refused`).
             if failure.is_a("UnsupportedEndpointError")
                 && healthy_deployments
                     .iter()
-                    .all(|d| inputs.skipped_ids.contains(&d.id))
+                    .all(|d| declined_ids.contains(&d.id))
             {
                 return Err(refused_or(refusal, failed));
             }

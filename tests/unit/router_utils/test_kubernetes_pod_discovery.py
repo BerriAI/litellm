@@ -3081,19 +3081,29 @@ def _failing_pods(status_code: int, *pod_ips: str) -> Callable[[httpx.Request], 
     return response_for
 
 
-def _ordered_deployment(deployment: Mapping[str, object], deployment_id: str, order: int) -> dict[str, object]:
-    params: Final = deployment["litellm_params"]
-    assert isinstance(params, Mapping)
-    return {**deployment, "litellm_params": {**params, "order": order}, "model_info": {"id": deployment_id}}
+def _deployment_with(deployment: Mapping[str, object], deployment_id: str, **params: int) -> dict[str, object]:
+    litellm_params: Final = deployment["litellm_params"]
+    assert isinstance(litellm_params, Mapping)
+    return {**deployment, "litellm_params": {**litellm_params, **params}, "model_info": {"id": deployment_id}}
 
 
 def _pods_and_plain_router() -> Router:
     return Router(
         model_list=[
-            _ordered_deployment(_deployment(), "pods", 1),
-            _ordered_deployment(_deployment(_PLAIN_URL, kubernetes_pod_discovery=None), "plain", 2),
+            _deployment_with(_deployment(), "pods", order=1),
+            _deployment_with(_deployment(_PLAIN_URL, kubernetes_pod_discovery=None), "plain", order=2),
         ],
         num_retries=0,
+    )
+
+
+def _mostly_pods_router(model: str = "openai/my-model") -> Router:
+    return Router(
+        model_list=[
+            _deployment_with(_deployment(model=model), "pods", weight=1000),
+            _deployment_with(_deployment(_PLAIN_URL, kubernetes_pod_discovery=None, model=model), "plain", weight=1),
+        ],
+        num_retries=2,
     )
 
 
@@ -3270,6 +3280,121 @@ async def test_pod_429_in_a_single_deployment_group_takes_that_pod_out(monkeypat
         await _send_chats(router, "gpu-model", 7)
 
     assert _hosts(pod_route) == ("10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.1", "10.0.0.2", "10.0.0.1", "10.0.0.2")
+
+
+def _plain_response(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content).get("stream"):
+        return _stream_response(request)
+    return httpx.Response(200, json=_CHAT_RESPONSE, request=request)
+
+
+async def _answer(router: Router, stream: bool) -> str | None:
+    messages: Final = [{"role": "user", "content": "hello"}]
+    if not stream:
+        response: Final = await router.acompletion(model="gpu-model", messages=messages)
+        return response.choices[0].message.content
+    chunks: Final = await router.acompletion(model="gpu-model", messages=messages, stream=True)
+    return "".join([chunk.choices[0].delta.content or "" async for chunk in chunks])
+
+
+def _answer_sync(router: Router) -> str | None:
+    response: Final = router.completion(model="gpu-model", messages=[{"role": "user", "content": "hello"}])
+    return response.choices[0].message.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True), ids=("calls", "streams"))
+@pytest.mark.parametrize("status_code", (429, 503))
+async def test_requests_retry_on_another_deployment_when_every_pod_fails(
+    monkeypatch: pytest.MonkeyPatch, status_code: int, stream: bool
+) -> None:
+    _stub_async_three_pod_dns(monkeypatch)
+    _clear_proxy_environment(monkeypatch)
+    with respx.mock(assert_all_called=True) as respx_mock:
+        respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(
+            side_effect=_failing_pods(status_code, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+        )
+        respx_mock.post(f"{_PLAIN_URL}/chat/completions").mock(side_effect=_plain_response)
+        router: Final = _mostly_pods_router()
+
+        answers: Final = [await _answer(router, stream) for _ in range(6)]
+
+    assert answers == ["ok"] * 6
+
+
+@pytest.mark.parametrize("status_code", (429, 503))
+def test_sync_calls_retry_on_another_deployment_when_every_pod_fails(
+    monkeypatch: pytest.MonkeyPatch, status_code: int
+) -> None:
+    _stub_sync_dns(monkeypatch, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+    _clear_proxy_environment(monkeypatch)
+    with respx.mock(assert_all_called=True) as respx_mock:
+        respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(
+            side_effect=_failing_pods(status_code, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+        )
+        respx_mock.post(f"{_PLAIN_URL}/chat/completions").mock(side_effect=_plain_response)
+        router: Final = _mostly_pods_router()
+
+        answers: Final = [_answer_sync(router) for _ in range(6)]
+
+    assert answers == ["ok"] * 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", (429, 503))
+async def test_a_lone_pod_deployment_retries_a_failed_pod_on_another_pod(
+    monkeypatch: pytest.MonkeyPatch, status_code: int
+) -> None:
+    _stub_async_three_pod_dns(monkeypatch)
+    _clear_proxy_environment(monkeypatch)
+    with respx.mock(assert_all_called=True) as respx_mock:
+        pod_route: Final = respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(
+            side_effect=_failing_pods(status_code, "10.0.0.3")
+        )
+        router: Final = Router(model_list=[_deployment()], num_retries=2)
+
+        answers: Final = [await _answer(router, stream=False) for _ in range(3)]
+
+    assert answers == ["ok"] * 3
+    assert _hosts(pod_route) == ("10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.1")
+
+
+class _StreamBrokenBeforeContent(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield _chunk_event({"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}).encode()
+        raise httpx.ReadError("pod went away")
+
+
+def _streams_broken_before_content(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, stream=_StreamBrokenBeforeContent(), headers=_SSE_HEADERS, request=request)
+
+
+async def _messages_answer(router: Router) -> tuple[str, str]:
+    stream: Final = await router.aanthropic_messages(
+        model="gpu-model", max_tokens=8, stream=True, messages=[{"role": "user", "content": "hello"}]
+    )
+    body: Final = b"".join([chunk async for chunk in stream])
+    events: Final = [
+        json.loads(line.removeprefix(b"data: ")) for line in body.splitlines() if line.startswith(b"data: ")
+    ]
+    text: Final = "".join(event["delta"]["text"] for event in events if event["type"] == "content_block_delta")
+    return text, events[-1]["type"]
+
+
+@pytest.mark.asyncio
+async def test_messages_streams_broken_on_every_pod_retry_on_another_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_async_three_pod_dns(monkeypatch)
+    _clear_proxy_environment(monkeypatch)
+    with respx.mock(assert_all_called=True) as respx_mock:
+        respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(side_effect=_streams_broken_before_content)
+        respx_mock.post(f"{_PLAIN_URL}/chat/completions").mock(side_effect=_plain_response)
+        router: Final = _mostly_pods_router("hosted_vllm/my-model")
+
+        answers: Final = [await _messages_answer(router) for _ in range(3)]
+
+    assert answers == [("ok", "message_stop")] * 3
 
 
 @pytest.mark.asyncio

@@ -458,9 +458,18 @@ fn pre_call_checked(config: RouterConfig) -> RouterConfig {
 }
 
 fn router(config: RouterConfig, dynamic: serde_json::Value, host: Arc<ScriptedHost>) -> Hosted {
+    seeded_router(config, dynamic, 7, host)
+}
+
+fn seeded_router(
+    config: RouterConfig,
+    dynamic: serde_json::Value,
+    seed: u64,
+    host: Arc<ScriptedHost>,
+) -> Hosted {
     let dynamic: RouterDynamicConfig = serde_json::from_value(dynamic).unwrap();
     let router = Router::builder(config, dynamic)
-        .randomness(Arc::new(SeededRandomness::new(7)))
+        .randomness(Arc::new(SeededRandomness::new(seed)))
         .build()
         .unwrap();
     Hosted { router, host }
@@ -1231,6 +1240,65 @@ async fn a_pod_rate_limit_cools_the_pod_and_keeps_the_deployment_up(config: Rout
         ),
         (0, 0, vec![pod.to_owned()])
     );
+}
+
+fn pod_unavailable() -> AttemptError {
+    let mut failure = AttemptError::new(FailureKind::ServiceUnavailable, Some(503));
+    failure.pod = Some("kubernetes_pod:vllm:8000:10.0.0.3".into());
+    failure
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_pod_failure_sends_the_retry_to_another_deployment_of_the_group(config: RouterConfig) {
+    for seed in 0..16 {
+        let host = Arc::new(ScriptedHost::failing("primary", vec![pod_unavailable()]));
+        let router = seeded_router(
+            config.clone(),
+            json!({"num_retries": 2}),
+            seed,
+            host.clone(),
+        );
+        router
+            .call(Op::from("acompletion"), request())
+            .await
+            .unwrap();
+        let selected = host.selected();
+        assert!(
+            selected.len() == 2 && selected[0] != selected[1],
+            "seed {seed} picked {selected:?}"
+        );
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_endpoint_refusal_after_a_pod_failure_still_retries_the_pods_deployment(
+    config: RouterConfig,
+) {
+    let mut unsupported = AttemptError::new(FailureKind::Declined, Some(400));
+    unsupported.classes = ["UnsupportedEndpointError".into(), "BadRequestError".into()].into();
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![pod_unavailable(), unsupported],
+    ));
+    let router = router(config, json!({"num_retries": 2}), host.clone());
+    router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    assert_eq!(host.selected().len(), 3);
+}
+
+#[tokio::test]
+async fn a_pod_failure_of_a_lone_deployment_retries_that_deployment() {
+    let host = Arc::new(ScriptedHost::failing("primary", vec![pod_unavailable()]));
+    let router = router(lone(plain()), json!({"num_retries": 2}), host.clone());
+    router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    assert_eq!(host.selected(), ["p1", "p1"]);
 }
 
 /// `model_list` and `settings`, with a group no request in these tests names.
@@ -2982,6 +3050,52 @@ fn stream_request() -> RouterRequest {
     RouterRequest {
         num_retries: Some(3),
         ..request()
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_stream_pod_failure_sends_its_retry_to_another_deployment_of_the_group(
+    config: RouterConfig,
+) {
+    for seed in 0..16 {
+        let host = Arc::new(ScriptedHost::default());
+        let router = seeded_router(config.clone(), json!({}), seed, host.clone());
+        router
+            .retry_stream(
+                Op::from("acompletion"),
+                stream_request(),
+                origin(json!({"deployment_id": "a1"})),
+                pod_unavailable(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(host.selected(), ["a2"], "seed {seed}");
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_pod_failure_of_a_stream_retry_sends_the_next_retry_to_another_deployment(
+    config: RouterConfig,
+) {
+    for seed in 0..16 {
+        let host = Arc::new(ScriptedHost::failing("primary", vec![pod_unavailable()]));
+        let router = seeded_router(config.clone(), json!({}), seed, host.clone());
+        router
+            .retry_stream(
+                Op::from("acompletion"),
+                stream_request(),
+                stream_origin(),
+                server_error(),
+            )
+            .await
+            .unwrap();
+        let selected = host.selected();
+        assert!(
+            selected.len() == 2 && selected[0] != selected[1],
+            "seed {seed} picked {selected:?}"
+        );
     }
 }
 

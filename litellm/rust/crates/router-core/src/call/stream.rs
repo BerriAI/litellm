@@ -433,6 +433,9 @@ impl<H: RouterHost> Call<'_, H> {
             }
             _ => 0,
         };
+        if let Some(id) = refused_by.filter(|_| failure.pod.is_some()) {
+            inputs.skipped_ids.push(id.to_owned());
+        }
         let lookup = origin.lookup(snapshot, request);
         let mut newest = origin.to_failed(failure);
         let mut committed_budget = origin.committed_budget;
@@ -493,6 +496,12 @@ impl<H: RouterHost> Call<'_, H> {
                 && !inputs.failed_ids.contains(id)
             {
                 inputs.failed_ids.push(id.clone());
+            }
+            if let Some(id) = failed_on
+                && failure.pod.is_some()
+                && !inputs.skipped_ids.contains(id)
+            {
+                inputs.skipped_ids.push(id.clone());
             }
             let refused = refuses(failure);
             if refused {
