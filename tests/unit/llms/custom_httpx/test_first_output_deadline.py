@@ -13,7 +13,9 @@ from typing import Final, TypeAlias
 
 import h2.config
 import h2.connection
+import h2.errors
 import h2.events
+import h2.settings
 import httpcore
 import httpx
 import pytest
@@ -26,6 +28,7 @@ from litellm.llms.custom_httpx.first_output_deadline import (
     first_output_miss_or,
     outside_first_output_deadline,
 )
+from litellm.llms.custom_httpx.http2_graceful_goaway import drain_http2_connections_on_graceful_goaway
 
 _CALLERS_TIMEOUTS: Final = httpx.Timeout(connect=5, read=None, write=2000, pool=None)
 _FAR_OFF: Final = 1000.0
@@ -261,17 +264,41 @@ _PROVIDER_URL: Final = "http://provider.test/stream"
 
 
 class _Http2Peer:
-    def __init__(self, listener: socket.socket, on_request: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        listener: socket.socket,
+        on_request: Callable[[], None],
+        *,
+        max_streams: int = 100,
+        holding_headers_of: frozenset[int] = frozenset(),
+        answering_at_once: bytes | None = None,
+    ) -> None:
         self._h2: Final = h2.connection.H2Connection(h2.config.H2Configuration(client_side=False))
+        self._h2.local_settings = h2.settings.Settings(
+            client=False, initial_values={h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: max_streams}
+        )
         self._guard: Final = threading.Lock()
         self._connection: Final = concurrent.futures.Future[socket.socket]()
         self._on_request: Final = on_request
+        self._holding_headers_of: Final = holding_headers_of
+        self._answering_at_once: Final = answering_at_once
         self.requests: Final = queue.SimpleQueue[int]()
+        self.resets: Final = queue.SimpleQueue[tuple[int, int]]()
         threading.Thread(target=self._serve, args=(listener,), daemon=True).start()
 
     def answer(self, stream_id: int, body: bytes) -> None:
+        held: Final = stream_id in self._holding_headers_of
+
+        def respond() -> None:
+            if held:
+                self._h2.send_headers(stream_id, ((":status", "200"),))
+            self._h2.send_data(stream_id, body, end_stream=True)
+
         with contextlib.suppress(OSError):
-            self._send(lambda: self._h2.send_data(stream_id, body, end_stream=True))
+            self._send(respond)
+
+    def hang_up(self) -> None:
+        self._connection.result(timeout=5).shutdown(socket.SHUT_RDWR)
 
     def _send(self, change: Callable[[], None]) -> None:
         with self._guard:
@@ -289,12 +316,23 @@ class _Http2Peer:
                 for event in events:
                     if isinstance(event, h2.events.StreamEnded):
                         self._headers_for(event.stream_id)
+                    if isinstance(event, h2.events.StreamReset):
+                        self.resets.put((event.stream_id, event.error_code))
                 self._send(lambda: None)
 
     def _headers_for(self, stream_id: int) -> None:
         self._on_request()
         self.requests.put(stream_id)
-        self._send(lambda: self._h2.send_headers(stream_id, ((":status", "200"),)))
+        if stream_id in self._holding_headers_of:
+            return
+        answer: Final = self._answering_at_once
+
+        def respond() -> None:
+            self._h2.send_headers(stream_id, ((":status", "200"),))
+            if answer is not None:
+                self._h2.send_data(stream_id, answer, end_stream=True)
+
+        self._send(respond)
 
 
 def _serve_http11(listener: socket.socket, on_request: Callable[[], None]) -> None:
@@ -316,6 +354,8 @@ def _listening(path: Path) -> socket.socket:
 
 
 def _client_at(path: Path, *, http2: bool) -> httpx.Client:
+    if http2:
+        drain_http2_connections_on_graceful_goaway()
     return httpx.Client(
         transport=httpx.HTTPTransport(uds=str(path), http1=not http2, http2=http2),
         timeout=_CALLERS_TIMEOUTS,
@@ -360,3 +400,179 @@ def test_a_cut_leaves_the_other_streams_on_its_http2_connection_whole(socket_dir
         assert other.read() == b"whole answer"
         assert other.extensions["network_stream"] is cut.extensions["network_stream"]
         cut.close()
+
+
+def test_a_request_left_waiting_for_a_stream_on_a_full_http2_connection_past_its_first_output_deadline_is_never_sent(
+    socket_dir: Path,
+) -> None:
+    path: Final = socket_dir / "provider.sock"
+    with _listening(path) as listener, _client_at(path, http2=True) as client:
+        peer: Final = _Http2Peer(listener, lambda: None, max_streams=1)
+        holding: Final = client.send(client.build_request("GET", _PROVIDER_URL), stream=True)
+        holding_stream_id: Final = peer.requests.get(timeout=5)
+        due: Final = _due(time.monotonic() + 0.2)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            queued: Final = pool.submit(
+                call_due_by, due, lambda: client.send(client.build_request("GET", _PROVIDER_URL), stream=True)
+            )
+            _ = threading.Event().wait(due.at - time.monotonic() + 0.1)
+            peer.answer(holding_stream_id, b"held answer")
+            held_answer: Final = holding.read()
+            holding.close()
+            missed: Final = queued.exception(timeout=5)
+        assert isinstance(missed, httpx.TimeoutException), "the request queued past its deadline was sent"
+        after: Final = client.send(client.build_request("GET", _PROVIDER_URL), stream=True)
+        after_stream_id: Final = peer.requests.get(timeout=5)
+        peer.answer(after_stream_id, b"later answer")
+
+        assert held_answer == b"held answer"
+        assert after.read() == b"later answer"
+        assert after_stream_id == holding_stream_id + 2, "the request queued past its deadline reached the provider"
+        assert after.extensions["network_stream"] is holding.extensions["network_stream"]
+
+
+def _on_a_daemon_thread(call: Callable[[], object]) -> "concurrent.futures.Future[object]":
+    done: Final = concurrent.futures.Future[object]()
+
+    def run() -> None:
+        try:
+            done.set_result(call())
+        except Exception as error:
+            done.set_exception(error)
+
+    threading.Thread(target=run, daemon=True).start()
+    return done
+
+
+@pytest.mark.parametrize("cut_while", ("held", "silent"), ids=("headers-held", "silent-after-headers"))
+def test_a_cut_cancels_its_http2_stream_and_frees_its_slot_on_the_connection_at_once(
+    socket_dir: Path, cut_while: str
+) -> None:
+    path: Final = socket_dir / "provider.sock"
+    with _listening(path) as listener, _client_at(path, http2=True) as client:
+        first_stream: Final = frozenset({1}) if cut_while == "held" else frozenset[int]()
+        peer: Final = _Http2Peer(listener, lambda: None, max_streams=1, holding_headers_of=first_stream)
+        due: Final = _due(time.monotonic() + _FAR_OFF)
+
+        def send_the_cut_one() -> httpx.Response:
+            return call_due_by(due, lambda: client.send(client.build_request("GET", _PROVIDER_URL), stream=True))
+
+        waiting: Final = (
+            _on_a_daemon_thread(send_the_cut_one)
+            if cut_while == "held"
+            else _on_a_daemon_thread(send_the_cut_one().read)
+        )
+        cut_stream_id: Final = peer.requests.get(timeout=5)
+        due.cut()
+        abandoned: Final = waiting.exception(timeout=5)
+        reset: Final = peer.resets.get(timeout=5)
+        after: Final = client.send(client.build_request("GET", _PROVIDER_URL), stream=True)
+        after_stream_id: Final = peer.requests.get(timeout=5)
+        peer.answer(after_stream_id, b"next answer")
+
+        assert isinstance(abandoned, httpx.RemoteProtocolError), abandoned
+        assert reset == (cut_stream_id, h2.errors.ErrorCodes.CANCEL)
+        assert after.read() == b"next answer"
+        assert after_stream_id == cut_stream_id + 2
+
+
+def test_a_cut_frees_its_http2_stream_at_once_while_other_streams_on_the_connection_wait_for_their_headers(
+    socket_dir: Path,
+) -> None:
+    path: Final = socket_dir / "provider.sock"
+    with _listening(path) as listener, _client_at(path, http2=True) as client:
+        peer: Final = _Http2Peer(
+            listener, lambda: None, max_streams=3, holding_headers_of=frozenset({3, 5, 7}), answering_at_once=b"answer"
+        )
+        earlier: Final = client.get(_PROVIDER_URL)
+        _ = peer.requests.get(timeout=5)
+
+        def held_one() -> "concurrent.futures.Future[object]":
+            held: Final = _on_a_daemon_thread(
+                lambda: client.send(client.build_request("GET", _PROVIDER_URL), stream=True).read()
+            )
+            _ = peer.requests.get(timeout=5)
+            return held
+
+        first_held: Final = held_one()
+        second_held: Final = held_one()
+        due: Final = _due(time.monotonic() + _FAR_OFF)
+        cut: Final = _on_a_daemon_thread(
+            lambda: call_due_by(due, lambda: client.send(client.build_request("GET", _PROVIDER_URL), stream=True))
+        )
+        _ = peer.requests.get(timeout=5)
+        due.cut()
+        after: Final = _on_a_daemon_thread(lambda: client.get(_PROVIDER_URL).content)
+        after_answer: Final = after.result(timeout=5)
+        peer.answer(3, b"first held answer")
+        peer.answer(5, b"second held answer")
+
+        assert earlier.content == b"answer"
+        assert after_answer == b"answer"
+        assert (first_held.result(timeout=5), second_held.result(timeout=5)) == (
+            b"first held answer",
+            b"second held answer",
+        )
+        assert isinstance(cut.exception(timeout=5), httpx.RemoteProtocolError)
+
+
+@pytest.mark.parametrize(
+    ("ended_by", "cancelled"),
+    ((("cut",), True), (("settle",), False), (("cut", "settle"), True)),
+    ids=("cut", "settled", "cut-then-settled"),
+)
+def test_a_stream_opened_after_its_call_ended_is_cancelled_only_if_the_call_was_cut_and_is_never_held(
+    ended_by: tuple[str, ...], cancelled: bool
+) -> None:
+    due: Final = _due(time.monotonic() + _FAR_OFF)
+    cancels: Final = queue.SimpleQueue[None]()
+    for end in ended_by:
+        _ = due.cut() if end == "cut" else due.settle()
+
+    def cancel() -> None:
+        cancels.put(None)
+
+    held: Final = weakref.ref(cancel)
+    due.record_stream(cancel)
+    del cancel
+    _ = gc.collect()
+
+    assert cancels.qsize() == int(cancelled)
+    assert held() is None
+
+
+@pytest.mark.parametrize("before_the_cut", ("read to the end", "answered but unread", "provider hung up"))
+def test_a_cut_never_fails_its_caller_and_ends_its_http2_stream_whatever_already_became_of_it(
+    socket_dir: Path, before_the_cut: str
+) -> None:
+    path: Final = socket_dir / "provider.sock"
+    with _listening(path) as listener, _client_at(path, http2=True) as client:
+        answer: Final = None if before_the_cut == "provider hung up" else b"whole answer"
+        peer: Final = _Http2Peer(listener, lambda: None, answering_at_once=answer)
+        due: Final = _due(time.monotonic() + _FAR_OFF)
+        response: Final = call_due_by(due, lambda: client.send(client.build_request("GET", _PROVIDER_URL), stream=True))
+        if before_the_cut == "read to the end":
+            _ = response.read()
+        if before_the_cut == "provider hung up":
+            peer.hang_up()
+
+        due.cut()
+        reading_after_the_cut: Final = _on_a_daemon_thread(response.read).exception(timeout=5)
+
+        assert reading_after_the_cut is None or isinstance(reading_after_the_cut, httpx.TransportError)
+
+
+def test_an_http2_stream_whose_headers_arrived_before_its_first_output_deadline_is_read_whole_after_it(
+    socket_dir: Path,
+) -> None:
+    path: Final = socket_dir / "provider.sock"
+    with _listening(path) as listener, _client_at(path, http2=True) as client:
+        peer: Final = _Http2Peer(listener, lambda: None)
+        due: Final = _due(time.monotonic() + 1)
+        response: Final = call_due_by(due, lambda: client.send(client.build_request("GET", _PROVIDER_URL), stream=True))
+        stream_id: Final = peer.requests.get(timeout=5)
+        _ = threading.Event().wait(due.at - time.monotonic() + 0.1)
+        peer.answer(stream_id, b"answer after the deadline")
+
+        assert response.read() == b"answer after the deadline"
+        response.close()

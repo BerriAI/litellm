@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Final, cast
+from typing import Final, TypeAlias, cast
 
 import httpx
 import pytest
@@ -688,13 +688,24 @@ _HTTP2_PAUSE: Final = _DEADLINE * 3
 class _Http2Arrival:
     prompt: str
     client_port: int
+    at: float
+
+
+@dataclass(frozen=True, slots=True)
+class _Http2Seen:
+    arrivals: "queue.SimpleQueue[_Http2Arrival]"
+    closed_early: "queue.SimpleQueue[_Http2Arrival]"
 
 
 @dataclass(frozen=True, slots=True)
 class _Http2Upstream:
     api_base: str
     cert_file: Path
-    arrivals: "queue.SimpleQueue[_Http2Arrival]"
+    seen: _Http2Seen
+
+    @property
+    def arrivals(self) -> "queue.SimpleQueue[_Http2Arrival]":
+        return self.seen.arrivals
 
 
 def _openai_event(text: str, *, last: bool) -> bytes:
@@ -742,26 +753,35 @@ class _PromptBody(BaseModel, frozen=True):
         return self.contents[-1].parts[0].text if self.contents else self.messages[-1].content
 
 
-async def _http2_provider(
-    arrivals: "queue.SimpleQueue[_Http2Arrival]", scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable
-) -> None:
+async def _closed_within(receive: ASGIReceiveCallable, seconds: float) -> bool:
+    try:
+        message: Final = await asyncio.wait_for(receive(), seconds)
+    except TimeoutError:
+        return False
+    return message["type"] == "http.disconnect"
+
+
+async def _http2_provider(seen: _Http2Seen, scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
     if scope["type"] != "http":
         return
     gemini: Final = "generatecontent" in scope["path"].lower()
     prompt: Final = _PromptBody.model_validate_json(await _request_body(receive)).prompt
     client: Final = scope["client"]
-    arrivals.put(_Http2Arrival(prompt, client[1] if client else 0))
+    arrival: Final = _Http2Arrival(prompt, client[1] if client else 0, time.monotonic())
+    seen.arrivals.put(arrival)
     event: Final[Callable[..., bytes]] = _gemini_event if gemini else _openai_event
-    if prompt == "held":
-        await asyncio.sleep(_HTTP2_PAUSE)
+    if prompt == "held" and await _closed_within(receive, _HTTP2_PAUSE):
+        seen.closed_early.put(arrival)
+        return
     await send(
         HTTPResponseStartEvent(
             type="http.response.start", status=200, headers=[(b"content-type", b"text/event-stream")]
         )
     )
     await send(HTTPResponseBodyEvent(type="http.response.body", body=b"", more_body=True))
-    if prompt == "silent":
-        await asyncio.sleep(_HTTP2_PAUSE)
+    if prompt == "silent" and await _closed_within(receive, _HTTP2_PAUSE):
+        seen.closed_early.put(arrival)
+        return
     await send(
         HTTPResponseBodyEvent(type="http.response.body", body=event(f"{prompt}-first ", last=False), more_body=True)
     )
@@ -773,19 +793,23 @@ async def _http2_provider(
 
 
 @contextmanager
-def _http2_upstream(cert_dir: Path) -> Generator[_Http2Upstream]:
+def _http2_upstream(cert_dir: Path, *, max_streams: int = 100) -> Generator[_Http2Upstream]:
     cert_file, key_file = write_self_signed_cert(cert_dir)
     port: Final = allocate_port()
-    arrivals: Final = queue.SimpleQueue[_Http2Arrival]()
+    seen: Final = _Http2Seen(queue.SimpleQueue[_Http2Arrival](), queue.SimpleQueue[_Http2Arrival]())
     stopping: Final = threading.Event()
     config: Final = Config.from_mapping(
-        bind=[f"127.0.0.1:{port}"], certfile=str(cert_file), keyfile=str(key_file), alpn_protocols=["h2"]
+        bind=[f"127.0.0.1:{port}"],
+        certfile=str(cert_file),
+        keyfile=str(key_file),
+        alpn_protocols=["h2"],
+        h2_max_concurrent_streams=max_streams,
     )
     serving: Final = threading.Thread(
         target=asyncio.run,
         args=(
             serve(
-                functools.partial(_http2_provider, arrivals),
+                functools.partial(_http2_provider, seen),
                 config,
                 shutdown_trigger=lambda: asyncio.to_thread(stopping.wait),
             ),
@@ -802,7 +826,7 @@ def _http2_upstream(cert_dir: Path) -> Generator[_Http2Upstream]:
                 time.sleep(0.05)
         else:
             pytest.fail("the HTTP/2 upstream did not start")
-        yield _Http2Upstream(f"https://127.0.0.1:{port}", cert_file, arrivals)
+        yield _Http2Upstream(f"https://127.0.0.1:{port}", cert_file, seen)
     finally:
         stopping.set()
         serving.join(timeout=10)
@@ -824,41 +848,101 @@ def _close_cached_openai_clients() -> None:
     litellm.in_memory_llm_clients_cache.flush_cache()
 
 
+_Ask: TypeAlias = Callable[[str, Mapping[str, float]], str]
+
+
+@contextmanager
+def _asking_over_http2(monkeypatch: pytest.MonkeyPatch, upstream: _Http2Upstream, provider: str) -> Generator[_Ask]:
+    monkeypatch.setenv("LITELLM_HTTP2", "True")
+    monkeypatch.setenv("SSL_VERIFY", str(upstream.cert_file))
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    module_client: Final = HTTPHandler()
+    monkeypatch.setitem(vars(litellm), "module_level_client", module_client)
+    router: Final = Router(model_list=[_shared_http2_deployment(provider, upstream.api_base)], num_retries=0)
+
+    def ask(prompt: str, deadline: Mapping[str, float]) -> str:
+        stream: Final = router.completion(
+            model="shared", messages=[{"role": "user", "content": prompt}], max_tokens=10, stream=True, **deadline
+        )
+        return "".join(_chunk_text(chunk) for chunk in stream)
+
+    try:
+        yield ask
+    finally:
+        module_client.close()
+        _close_cached_openai_clients()
+
+
+def _arrival_within(arrivals: "queue.SimpleQueue[_Http2Arrival]", seconds: float) -> _Http2Arrival | None:
+    try:
+        return arrivals.get(timeout=seconds)
+    except queue.Empty:
+        return None
+
+
 @pytest.mark.parametrize("provider", ("openai", "gemini"))
 @pytest.mark.parametrize("cut_while", ("held", "silent"), ids=("headers-held", "silent-after-headers"))
 def test_a_sync_chat_stream_cut_at_its_first_output_deadline_leaves_the_other_streams_on_its_http2_connection_whole(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str, cut_while: str
 ) -> None:
-    with _http2_upstream(tmp_path) as upstream:
-        monkeypatch.setenv("LITELLM_HTTP2", "True")
-        monkeypatch.setenv("SSL_VERIFY", str(upstream.cert_file))
-        litellm.in_memory_llm_clients_cache.flush_cache()
-        module_client: Final = HTTPHandler()
-        monkeypatch.setitem(vars(litellm), "module_level_client", module_client)
-        router: Final = Router(model_list=[_shared_http2_deployment(provider, upstream.api_base)], num_retries=0)
-
-        def ask(prompt: str, deadline: Mapping[str, float]) -> str:
-            stream: Final = router.completion(
-                model="shared", messages=[{"role": "user", "content": prompt}], max_tokens=10, stream=True, **deadline
-            )
-            return "".join(_chunk_text(chunk) for chunk in stream)
-
-        try:
-            warm_text: Final = ask("warm", {})
-            warm_arrival: Final = upstream.arrivals.get(timeout=_SILENCE)
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                cut: Final = pool.submit(ask, cut_while, {"stream_ttft_timeout": _DEADLINE})
-                cut_arrival: Final = upstream.arrivals.get(timeout=_SILENCE)
-                sibling: Final = pool.submit(ask, "sibling", {})
-                sibling_arrival: Final = upstream.arrivals.get(timeout=_SILENCE)
-                missed: Final = cut.exception(timeout=_HTTP2_PAUSE * 2)
-                sibling_text: Final = sibling.result(timeout=_HTTP2_PAUSE * 2)
-        finally:
-            module_client.close()
-            _close_cached_openai_clients()
+    with _http2_upstream(tmp_path) as upstream, _asking_over_http2(monkeypatch, upstream, provider) as ask:
+        warm_text: Final = ask("warm", {})
+        warm_arrival: Final = upstream.arrivals.get(timeout=_SILENCE)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            cut: Final = pool.submit(ask, cut_while, {"stream_ttft_timeout": _DEADLINE})
+            cut_arrival: Final = upstream.arrivals.get(timeout=_SILENCE)
+            sibling: Final = pool.submit(ask, "sibling", {})
+            sibling_arrival: Final = upstream.arrivals.get(timeout=_SILENCE)
+            missed: Final = cut.exception(timeout=_HTTP2_PAUSE * 2)
+            sibling_text: Final = sibling.result(timeout=_HTTP2_PAUSE * 2)
     assert (warm_text, warm_arrival.prompt) == ("warm-first warm-rest", "warm")
     assert (cut_arrival.prompt, sibling_arrival.prompt) == (cut_while, "sibling")
     ports: Final = {warm_arrival.client_port, cut_arrival.client_port, sibling_arrival.client_port}
     assert len(ports) == 1, "the streams did not share one connection"
     assert missed is not None and is_stream_ttft_expiry(missed), missed
     assert sibling_text == "sibling-first sibling-rest"
+
+
+@pytest.mark.parametrize("provider", ("openai", "gemini"))
+@pytest.mark.parametrize("cut_while", ("held", "silent"), ids=("headers-held", "silent-after-headers"))
+def test_a_sync_chat_stream_cut_at_its_first_output_deadline_closes_its_http2_stream_and_frees_it_for_the_next_call(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str, cut_while: str
+) -> None:
+    with (
+        _http2_upstream(tmp_path, max_streams=2) as upstream,
+        _asking_over_http2(monkeypatch, upstream, provider) as ask,
+    ):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            holder: Final = pool.submit(ask, "held", {})
+            held_arrival: Final = upstream.arrivals.get(timeout=_SILENCE)
+            cut: Final = pool.submit(ask, cut_while, {"stream_ttft_timeout": _DEADLINE})
+            cut_arrival: Final = upstream.arrivals.get(timeout=_SILENCE)
+            missed: Final = cut.exception(timeout=_HTTP2_PAUSE * 2)
+            next_text: Final = ask("next", {})
+            next_arrival: Final = upstream.arrivals.get(timeout=_SILENCE)
+            held_text: Final = holder.result(timeout=_HTTP2_PAUSE * 2)
+        closed_early: Final = _arrival_within(upstream.seen.closed_early, _SILENCE)
+    assert missed is not None and is_stream_ttft_expiry(missed), missed
+    assert closed_early == cut_arrival, "the provider never saw the cut stream close"
+    assert (next_text, held_text) == ("next-first next-rest", "held-first held-rest")
+    assert next_arrival.at < held_arrival.at + _HTTP2_PAUSE, "the next call waited for a stream on the connection to end"
+
+
+@pytest.mark.parametrize("provider", ("openai", "gemini"))
+def test_a_sync_chat_stream_left_waiting_for_a_full_http2_connection_never_reaches_the_provider_after_its_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str
+) -> None:
+    with (
+        _http2_upstream(tmp_path, max_streams=1) as upstream,
+        _asking_over_http2(monkeypatch, upstream, provider) as ask,
+    ):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            holder: Final = pool.submit(ask, "held", {})
+            _ = upstream.arrivals.get(timeout=_SILENCE)
+            queued: Final = pool.submit(ask, "queued", {"stream_ttft_timeout": _DEADLINE})
+            missed: Final = queued.exception(timeout=_HTTP2_PAUSE * 2)
+            held_text: Final = holder.result(timeout=_HTTP2_PAUSE * 2)
+        late: Final = _arrival_within(upstream.arrivals, _SETTLE)
+    assert held_text == "held-first held-rest"
+    assert missed is not None and is_stream_ttft_expiry(missed), missed
+    assert late is None, f"{late.prompt!r} reached the provider after its call's first output deadline"

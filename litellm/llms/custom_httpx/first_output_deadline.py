@@ -1,5 +1,6 @@
 import contextlib
 import dataclasses
+import functools
 import socket
 import threading
 import time
@@ -10,6 +11,8 @@ from typing import Final, TypeVar, cast  # noqa: TID251  # httpcore's get_extra_
 import httpcore
 import httpx
 from pydantic import TypeAdapter
+
+from litellm.llms.custom_httpx.http2_graceful_goaway import HTTP2_STREAM_OPENED
 
 _T = TypeVar("_T")
 _UNCAPPED_TIMEOUT: Final = "litellm_timeout_before_first_output_cap"
@@ -34,23 +37,33 @@ def shut_down_connection(response: httpx.Response) -> None:
 
 
 class _OpenedResponses:
-    __slots__ = ("_guard", "_open", "_settled")
+    __slots__ = ("_cancels", "_cut", "_guard", "_open", "_settled")
 
     def __init__(self) -> None:
         self._guard: Final = threading.Lock()
         self._open: tuple[httpx.Response, ...] = ()
+        self._cancels: tuple[Callable[[], None], ...] = ()
         self._settled: bool = False
+        self._cut: bool = False
 
     def record(self, response: httpx.Response) -> None:
         with self._guard:
             if not self._settled:
                 self._open = (*(opened for opened in self._open if not opened.is_closed), response)
 
-    def settle(self) -> tuple[httpx.Response, ...]:
+    def record_stream(self, cancel: Callable[[], None]) -> bool:
         with self._guard:
-            opened: Final = self._open
+            if not self._settled:
+                self._cancels = (*self._cancels, cancel)
+            return self._cut
+
+    def settle(self, *, cut: bool) -> tuple[tuple[httpx.Response, ...], tuple[Callable[[], None], ...]]:
+        with self._guard:
+            opened: Final = (self._open, self._cancels)
             self._open = ()
+            self._cancels = ()
             self._settled = True
+            self._cut = self._cut or cut
             return opened
 
 
@@ -63,12 +76,19 @@ class FirstOutputDue:
     def record(self, response: httpx.Response) -> None:
         self._opened.record(response)
 
+    def record_stream(self, cancel: Callable[[], None]) -> None:
+        if self._opened.record_stream(cancel):
+            cancel()
+
     def settle(self) -> None:
-        _ = self._opened.settle()
+        _ = self._opened.settle(cut=False)
 
     def cut(self) -> None:
-        for response in self._opened.settle():
+        responses, cancels = self._opened.settle(cut=True)
+        for response in responses:
             shut_down_connection(response)
+        for cancel in cancels:
+            cancel()
 
 
 _DUE: Final[ContextVar[FirstOutputDue | None]] = ContextVar("litellm_first_output_due", default=None)
@@ -106,10 +126,13 @@ def _uncap(request: httpx.Request | httpcore.Request) -> None:
         extensions["timeout"] = extensions.pop(_UNCAPPED_TIMEOUT)
 
 
-def _uncap_on_shared_connection(event: str, info: Mapping[str, object]) -> None:
+def _on_shared_connection_event(due_at: float, event: str, info: Mapping[str, object]) -> None:
     request: Final = info.get("request")
-    if event.startswith("http2.") and isinstance(request, httpcore.Request):
-        _uncap(request)
+    if not event.startswith("http2.") or not isinstance(request, httpcore.Request):
+        return
+    _uncap(request)
+    if event == "http2.send_request_headers.started" and time.monotonic() >= due_at:
+        raise FirstOutputDeadlinePassed("The first output deadline passed while waiting for an HTTP/2 stream")
 
 
 def _cap_at_first_output_deadline(request: httpx.Request) -> None:
@@ -123,7 +146,8 @@ def _cap_at_first_output_deadline(request: httpx.Request) -> None:
     capped: Final = {kind: _capped(timeouts.get(kind), remaining) for kind in _TIMEOUT_KINDS}
     request.extensions[_UNCAPPED_TIMEOUT] = timeouts  # rebind-ok: an httpx request hook works by editing its request
     request.extensions["timeout"] = capped  # rebind-ok: an httpx request hook works by editing its request
-    request.extensions["trace"] = _uncap_on_shared_connection  # rebind-ok: an httpx request hook edits its request
+    request.extensions["trace"] = functools.partial(_on_shared_connection_event, due.at)  # rebind-ok: a request hook
+    request.extensions[HTTP2_STREAM_OPENED] = due.record_stream  # rebind-ok: an httpx request hook edits its request
 
 
 def _uncap_and_record_after_headers(response: httpx.Response) -> None:
