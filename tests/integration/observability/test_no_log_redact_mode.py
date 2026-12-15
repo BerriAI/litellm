@@ -40,6 +40,35 @@ _V2_OTEL: Final = MappingProxyType(
     {"LITELLM_OTEL_V2": "true", "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "span_only"}
 )
 _LEGACY_OTEL: Final = MappingProxyType({"LITELLM_OTEL_V2": "false"})
+_RAW_CAPTURE_MODULE: Final = """
+import json
+from pathlib import Path
+
+from litellm.integrations.custom_logger import CustomLogger
+
+_CAPTURED = Path(__file__).with_name("raw_capture.jsonl")
+
+
+def _record(kwargs):
+    record = {
+        "call_id": kwargs.get("litellm_call_id"),
+        "raw_request": (kwargs.get("additional_args") or {}).get("complete_input_dict"),
+        "raw_response": kwargs.get("original_response"),
+    }
+    with _CAPTURED.open("a") as captured:
+        captured.write(json.dumps(record, default=str) + "\\n")
+
+
+class RawCapture(CustomLogger):
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        _record(kwargs)
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        _record(kwargs)
+
+
+capture = RawCapture()
+"""
 _KEEPS_MESSAGES: Final[JsonValue] = {
     "logging": [
         {
@@ -152,6 +181,7 @@ class _Rig:
     batches: list[Request]  # mutable-ok: drain() consumes the sink queue, later polls must keep earlier batches
     exported: list[Request]  # mutable-ok: drain() consumes the collector queue, later polls must keep earlier spans
     uploads: list[Request]  # mutable-ok: drain() consumes the bucket queue, later polls must keep earlier objects
+    captured: Path
 
     def call(
         self,
@@ -195,6 +225,11 @@ class _Rig:
     def uploaded(self) -> str:
         self.uploads.extend(self.bucket.drain())
         return "\n".join(request.body.decode(errors="replace") for request in self.uploads)
+
+    def raw_records(self, call: _Call) -> tuple[str, ...]:
+        lines: Final = self.captured.read_text().splitlines() if self.captured.exists() else []
+        call_id: Final = call.response.headers["x-litellm-call-id"]
+        return tuple(line for line in lines if json.loads(line)["call_id"] == call_id)
 
     def counted_requests(self, call: _Call) -> float:
         scrape: Final = self.proxy.request("GET", "/metrics/")
@@ -243,7 +278,7 @@ def _rig(
         config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
         config["litellm_settings"].update(
             {
-                "callbacks": ["generic_api", "prometheus", "s3_v2", "otel"],
+                "callbacks": ["generic_api", "prometheus", "s3_v2", "otel", "raw_capture.capture"],
                 "DEFAULT_FLUSH_INTERVAL_SECONDS": 1,
                 "s3_callback_params": {
                     "s3_bucket_name": "no-log-mode",
@@ -257,6 +292,7 @@ def _rig(
             }
         )
         config["general_settings"]["store_prompts_in_spend_logs"] = True
+        _ = (directory / "raw_capture.py").write_text(_RAW_CAPTURE_MODULE)
         path: Final = directory / "no-log-mode.yaml"
         path.write_text(yaml.safe_dump(config))
         otel_environment: Final = {"OTEL_EXPORTER": "otlp_http", "OTEL_ENDPOINT": collector.url, **otel}
@@ -279,6 +315,7 @@ def _rig(
                 batches=[],
                 exported=[],
                 uploads=[],
+                captured=directory / "raw_capture.jsonl",
             )
 
 
@@ -363,6 +400,22 @@ def test_redact_mode_traces_a_no_log_request_in_otel_v2_without_its_prompt(redac
     assert plain.marker in json.dumps(plain_span), "an ordinary request must keep its prompt in its span"
     assert no_log_span.get("gen_ai.usage.input_tokens") == str(_PROMPT_TOKENS), no_log_span
     assert no_log.marker not in json.dumps(_otlp_spans(rig.exported))
+
+
+@pytest.mark.timeout(300)
+def test_redact_mode_keeps_the_raw_prompt_and_answer_of_a_no_log_request_out_of_a_custom_callback(
+    redact_rig: _Rig,
+) -> None:
+    rig: Final = redact_rig
+    plain: Final = rig.call(no_log=False)
+    no_log: Final = rig.call(no_log=True)
+
+    plain_record: Final = eventually(lambda: rig.raw_records(plain), lambda found: len(found) == 1, seconds=60)[0]
+    no_log_record: Final = eventually(lambda: rig.raw_records(no_log), lambda found: len(found) == 1, seconds=60)[0]
+    assert f"answer to {plain.marker}" in plain_record, (
+        "an ordinary request must reach it with its raw request and answer"
+    )
+    assert no_log.marker not in no_log_record, no_log_record
 
 
 @pytest.mark.timeout(300)
