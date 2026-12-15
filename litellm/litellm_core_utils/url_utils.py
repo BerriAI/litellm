@@ -22,8 +22,10 @@ Admins can opt out via two ``litellm`` globals (wired from proxy config):
 import asyncio
 import os
 import socket
+from collections.abc import Mapping, Sequence
 from ipaddress import IPv6Address, ip_address, ip_network
-from typing import Final, Protocol
+from types import MappingProxyType
+from typing import Final, Protocol, TypeAlias
 from urllib.parse import quote, urlparse, urlsplit, urlunparse
 
 import httpx
@@ -105,6 +107,10 @@ class SSRFError(ValueError):
     """Raised when a URL targets a blocked network."""
 
 
+class OutboundDNSResolutionError(SSRFError):
+    """Raised when a DNS lookup fails to produce a usable address."""
+
+
 def is_https_url_with_host(url: str) -> bool:
     try:
         parsed_url: Final = urlsplit(url)
@@ -131,6 +137,10 @@ def is_loopback_host(host: str) -> bool:
         return False
     effective: Final = address.ipv4_mapped if isinstance(address, IPv6Address) and address.ipv4_mapped else address
     return effective.is_loopback or effective.is_unspecified
+
+
+class BlockedAddressError(SSRFError):
+    """Raised when a URL resolves to an address outbound requests may not reach."""
 
 
 def encode_url_path_segment(value: object, *, field_name: str = "path parameter") -> str:
@@ -309,7 +319,7 @@ def _format_host_header(hostname: str, port: int, default_port: int) -> str:
     return f"{bracketed}:{port}"
 
 
-def _sockaddr_host(sockaddr: _SockAddr) -> str:
+def _sockaddr_host(sockaddr: _SockAddr, *, invalid_host: type[SSRFError] = OutboundDNSResolutionError) -> str:
     """Return the host element of a ``getaddrinfo`` sockaddr as ``str``.
 
     ``getaddrinfo`` with ``IPPROTO_TCP`` returns AF_INET / AF_INET6 sockaddrs
@@ -321,7 +331,7 @@ def _sockaddr_host(sockaddr: _SockAddr) -> str:
     """
     host: Final = sockaddr[0]
     if not isinstance(host, str):
-        raise SSRFError(f"getaddrinfo returned non-string host: {host!r}")
+        raise invalid_host(f"getaddrinfo returned non-string host: {host!r}")
     return host
 
 
@@ -342,7 +352,29 @@ def _is_host_allowlisted(hostname: str, effective_port: int) -> bool:
     return bool(candidates & allowlist)
 
 
-def validate_url(url: str) -> tuple[str, str]:
+def _resolve_host(hostname: str, port: int) -> Sequence[tuple[int, int, int, str, _SockAddr]]:
+    try:
+        addrinfo: Final = socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, UnicodeError) as exc:
+        raise OutboundDNSResolutionError(f"DNS resolution failed for '{hostname}': {exc}") from exc
+
+    if not addrinfo:
+        raise OutboundDNSResolutionError(f"No addresses found for '{hostname}'")
+    return addrinfo
+
+
+def _checked_ip(sockaddr: _SockAddr, *, invalid_host: type[SSRFError], blocked_ip: type[SSRFError] = SSRFError) -> str:
+    ip: Final = _sockaddr_host(sockaddr, invalid_host=invalid_host)
+    if _is_blocked_ip(ip):
+        raise blocked_ip(
+            f"URL targets a blocked address ({ip}). "
+            "If this is a legitimate internal service, add the host "
+            "to `user_url_allowed_hosts` in general_settings."
+        )
+    return ip
+
+
+def validate_url(url: str, *, pin_https: bool = False) -> tuple[str, str]:
     """
     Validate a user-supplied URL and rewrite it to connect to a validated IP.
 
@@ -356,6 +388,7 @@ def validate_url(url: str) -> tuple[str, str]:
 
     Args:
         url: The user-supplied URL to validate.
+        pin_https: Return the checked IP for HTTPS when the caller handles TLS server names.
 
     Returns:
         Tuple of (rewritten_url, host_header).
@@ -378,28 +411,18 @@ def validate_url(url: str) -> tuple[str, str]:
     port: Final = parsed.port
     default_port: Final = _default_port_for_scheme(parsed.scheme)
     effective_port: Final = port if port is not None else default_port
-    host_header: Final = _format_host_header(hostname, effective_port, default_port)
+    try:
+        ascii_hostname = hostname.encode("idna").decode("ascii")  # rebind-ok: an internationalized name as punycode
+    except UnicodeError:
+        ascii_hostname = hostname  # rebind-ok: getaddrinfo reports a name idna cannot encode
+    host_header: Final = _format_host_header(ascii_hostname, effective_port, default_port)
 
     is_allowlisted: Final = _is_host_allowlisted(hostname, effective_port)
 
-    # Resolve hostname and validate ALL addresses
-    try:
-        addrinfo: Final = socket.getaddrinfo(hostname, effective_port, proto=socket.IPPROTO_TCP)
-    except socket.gaierror as e:
-        raise SSRFError(f"DNS resolution failed for '{hostname}': {e}")
-
-    if not addrinfo:
-        raise SSRFError(f"No addresses found for '{hostname}'")
-
+    addrinfo: Final = _resolve_host(hostname, effective_port)
     if not is_allowlisted:
-        for addrinfo_entry in addrinfo:
-            resolved_ip = _sockaddr_host(addrinfo_entry[4])
-            if _is_blocked_ip(resolved_ip):
-                raise SSRFError(
-                    f"URL targets a blocked address ({resolved_ip}). "
-                    "If this is a legitimate internal service, add the host "
-                    "to `user_url_allowed_hosts` in general_settings."
-                )
+        for entry in addrinfo:
+            _checked_ip(entry[4], invalid_host=OutboundDNSResolutionError, blocked_ip=BlockedAddressError)
 
     # For HTTPS with SSL verification enabled, TLS certificate validation
     # binds the connection to the hostname — DNS rebinding can't redirect
@@ -413,13 +436,19 @@ def validate_url(url: str) -> tuple[str, str]:
     ssl_verify_disabled: Final = ssl_verify is False or (
         isinstance(ssl_verify, str) and not os.path.exists(ssl_verify) and str_to_bool(ssl_verify) is False
     )
-    if parsed.scheme == "https" and not ssl_verify_disabled:
+    if parsed.scheme == "https" and not pin_https and not ssl_verify_disabled:
         return url, host_header
 
     # For HTTP, rewrite URL to connect to the validated IP directly
     # to prevent DNS rebinding (no TLS to bind the connection).
-    validated_ip: Final = _sockaddr_host(addrinfo[0][4])
-    is_ipv6: Final = addrinfo[0][0] == socket.AF_INET6
+    # With force_ipv4 the proxy connects over IPv4 only, so pin an IPv4 address when the name has one
+    pinned: Final = (
+        next((entry for entry in addrinfo if entry[0] != socket.AF_INET6), addrinfo[0])
+        if getattr(litellm, "force_ipv4", False)
+        else addrinfo[0]
+    )
+    validated_ip: Final = _sockaddr_host(pinned[4])
+    is_ipv6: Final = pinned[0] == socket.AF_INET6
     ip_host: Final = f"[{validated_ip}]" if is_ipv6 else validated_ip
 
     if port is not None:
@@ -557,3 +586,131 @@ async def async_safe_get(client: _AsyncUrlFetcher, url: str, **kwargs: Unpack[_A
         # relative Location headers keep the original hostname.
         url = _extract_redirect_url(response, url)
     raise SSRFError("Too many redirects")
+
+
+async def async_validate_outbound_url(url: str) -> None:
+    if litellm.user_url_validation:
+        try:
+            await asyncio.to_thread(validate_url, url)
+        except ValueError as exc:
+            raise SSRFError(str(exc)) from exc
+
+
+def sni_hop_options(
+    client: httpx.AsyncClient, target: str, destination: str, extensions: Mapping[str, object] | None
+) -> tuple[Mapping[str, object] | None, bool]:
+    original: Final = urlsplit(target)
+    if original.scheme != "https" or not original.hostname or original.hostname == urlsplit(destination).hostname:
+        return dict(extensions) if extensions else None, False
+    transport: Final = client._transport_for_url(httpx.URL(destination))  # pyright: ignore[reportPrivateUsage]  # httpx has no public lookup of the transport a URL routes through
+    proxy: Final = getattr(getattr(transport, "_pool", None), "_proxy_url", None)
+    if getattr(proxy, "scheme", None) == b"https":
+        return dict(extensions) if extensions else None, False
+    return {**(extensions or {}), "sni_hostname": original.hostname}, True
+
+
+def _origin_of(url: str, *, allow_userinfo: bool = False) -> tuple[str, str, int] | None:
+    try:
+        parsed: Final = httpx.URL(url)
+        host: Final = parsed.host
+    except (httpx.InvalidURL, UnicodeError):
+        return None
+    if parsed.scheme not in _ALLOWED_SCHEMES or not host or parsed.port == 0:
+        return None
+    if not allow_userinfo and parsed.userinfo:
+        return None
+    return parsed.scheme, host, parsed.port if parsed.port is not None else _default_port_for_scheme(parsed.scheme)
+
+
+_Origin: TypeAlias = tuple[str, str | None, int | None]
+
+
+def redirect_keeps_credentials(source: _Origin | None, target: _Origin | None) -> bool:
+    """Only the same origin and a standard HTTP-to-HTTPS upgrade retain credentials."""
+    if source is None or target is None:
+        return False
+    scheme, host, port = source
+    return source == target or (scheme == "http" and port == 80 and target == ("https", host, 443))
+
+
+_CROSS_HOST_HEADERS: Final = frozenset(
+    {
+        "accept",
+        "accept-encoding",
+        "connection",
+        "content-encoding",
+        "content-length",
+        "content-type",
+        "transfer-encoding",
+        "user-agent",
+    }
+)
+
+
+async def _checked_next_hop(
+    client: httpx.AsyncClient, response: httpx.Response, request: httpx.Request
+) -> httpx.Request | None:
+    next_request: Final = response.next_request
+    if next_request is None:
+        return None
+    try:
+        await response.aread()
+    finally:
+        await response.aclose()
+    if next_request.url.scheme not in _ALLOWED_SCHEMES:
+        raise httpx.UnsupportedProtocol(
+            f"Request URL has an unsupported protocol '{next_request.url.scheme}://'.", request=request
+        )
+    sent: Final = response.request
+    named_origin: Final = f"{sent.url.scheme}://{sent.headers['host']}"
+    same_origin: Final = (next_request.url.scheme, next_request.url.netloc) == (sent.url.scheme, sent.url.netloc)
+    target: Final = named_origin + next_request.url.raw_path.decode() if same_origin else str(next_request.url)
+    try:
+        validated_url, host_header = await asyncio.to_thread(validate_url, target)
+    except OutboundDNSResolutionError as e:
+        raise httpx.ConnectError(str(e), request=request) from e
+    carried: Final = MappingProxyType(
+        {key: value for key, value in dict[str, object](next_request.extensions).items() if key != "sni_hostname"}
+    )
+    hop_extensions, sni_rewritten = sni_hop_options(client, target, validated_url, carried)
+    keeps_caller_headers: Final = same_origin or redirect_keeps_credentials(
+        _origin_of(named_origin), _origin_of(target, allow_userinfo=True)
+    )
+    hop_headers: Final = (
+        next_request.headers.copy()
+        if keeps_caller_headers
+        else httpx.Headers({k: v for k, v in next_request.headers.items() if k.lower() in _CROSS_HOST_HEADERS})
+    )
+    if keeps_caller_headers and "authorization" in sent.headers and "authorization" not in hop_headers:
+        hop_headers["Authorization"] = sent.headers["authorization"]
+    hop_headers["Host"] = host_header
+    if sni_rewritten:
+        hop_headers["Connection"] = "close"
+    return httpx.Request(
+        next_request.method,
+        httpx.URL(validated_url).copy_with(userinfo=b""),
+        headers=hop_headers,
+        stream=next_request.stream,
+        extensions=hop_extensions,
+    )
+
+
+async def async_safe_send(
+    client: httpx.AsyncClient,
+    request: httpx.Request,
+    *,
+    stream: bool = True,
+) -> httpx.Response:
+    """Send a prevalidated request, checking each redirect before forwarding it."""
+    if not getattr(litellm, "user_url_validation", True):
+        return await client.send(request, stream=stream)
+    response = await client.send(request, stream=stream, follow_redirects=False, auth=None)  # rebind-ok: hop loop
+    for _ in range(client.max_redirects):
+        hop = await _checked_next_hop(client, response, request)
+        if hop is None:
+            return response
+        response = await client.send(hop, stream=stream, follow_redirects=False, auth=None)
+    if response.next_request is None:
+        return response
+    await response.aclose()
+    raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=request)

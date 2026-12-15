@@ -746,6 +746,15 @@ def _fake_upstream(
     return httpx2.MockTransport(respond)
 
 
+def _holding_every_server(manager: MCPServerManager) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        user_id="user-1",
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="holds-every-server", mcp_servers=sorted(manager.get_registry())
+        ),
+    )
+
+
 async def _loaded_manager(config: Mapping[str, MCPServerConfig], upstream: httpx2.MockTransport) -> MCPServerManager:
     manager: Final = MCPServerManager(upstream_transport=upstream)
     await manager.load_servers_from_config(dict(config))
@@ -846,7 +855,7 @@ async def test_model_tool_loop_checks_a_call_with_the_guardrails_of_the_server_t
         await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
             tool_server_map={f"{requested}-lookup": requested},
             tool_calls=[{"id": "call-1", "function": {"name": f"{requested}-lookup", "arguments": "{}"}}],
-            user_api_key_auth=UserAPIKeyAuth(user_id="user-1"),
+            user_api_key_auth=_holding_every_server(manager),
             served_tools=[MCPTool(name=f"{requested}-lookup", inputSchema={"type": "object"})],
         )
     finally:
@@ -875,7 +884,7 @@ async def test_model_tool_loop_keeps_the_result_of_a_call_whose_server_is_droppe
     results: Final = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
         tool_server_map={"notes-lookup": "notes"},
         tool_calls=[{"id": "call-1", "function": {"name": "notes-lookup", "arguments": "{}"}}],
-        user_api_key_auth=UserAPIKeyAuth(user_id="user-1"),
+        user_api_key_auth=_holding_every_server(manager),
         served_tools=[MCPTool(name="notes-lookup", inputSchema={"type": "object"})],
     )
 

@@ -463,3 +463,7 @@ def user_api_key_has_admin_view(user_api_key_dict: UserAPIKeyAuth) -> bool:
         LitellmUserRoles.PROXY_ADMIN,
         LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
     )
+
+
+class MCPUnsignedCaller(UserAPIKeyAuth):
+    """An MCP request admitted without a LiteLLM sign-in. Every such admission must return this type."""
