@@ -1,9 +1,11 @@
 import asyncio
 import contextlib
+import functools
 import json
 import logging
+import selectors
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
-from typing import Final
+from typing import Final, ParamSpec
 
 import pytest
 from starlette.websockets import WebSocketDisconnect
@@ -30,6 +32,51 @@ from litellm.proxy.realtime_endpoints.sideband import (
     join_sideband,
     realtime_call_id,
 )
+
+_P = ParamSpec("_P")
+
+
+class _VirtualClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class _VirtualTimeSelector(selectors.DefaultSelector):
+    def __init__(self, clock: _VirtualClock) -> None:
+        super().__init__()
+        self._clock: Final = clock
+
+    def select(self, timeout: float | None = None) -> list[tuple[selectors.SelectorKey, int]]:
+        if timeout is None:
+            return super().select(None)
+        ready: Final = super().select(0)
+        if not ready:
+            self._clock.advance(timeout)
+        return ready
+
+
+class _VirtualTimeLoop(asyncio.SelectorEventLoop):
+    def __init__(self) -> None:
+        self._virtual_clock: Final = _VirtualClock()
+        super().__init__(_VirtualTimeSelector(self._virtual_clock))
+
+    def time(self) -> float:
+        return self._virtual_clock.now
+
+
+def _in_virtual_time(test: Callable[_P, Coroutine[object, object, None]]) -> Callable[_P, None]:
+    @functools.wraps(test)
+    def _run(*args: _P.args, **kwargs: _P.kwargs) -> None:
+        loop: Final = _VirtualTimeLoop()
+        try:
+            loop.run_until_complete(test(*args, **kwargs))
+        finally:
+            loop.close()
+
+    return _run
 
 
 @pytest.mark.parametrize(
@@ -127,7 +174,7 @@ async def test_a_sideband_that_never_reaches_the_provider_is_given_up_on_and_sto
     assert await asyncio.wait_for(outcome, 1) == "stopped"
 
 
-@pytest.mark.asyncio
+@_in_virtual_time
 async def test_a_refused_sideband_finishes_releasing_its_holds_before_it_is_stopped() -> None:
     outcome: Final[asyncio.Future[str]] = asyncio.get_running_loop().create_future()
 
@@ -274,7 +321,6 @@ def _call_naming_its_model_after(
     return _session
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("app_error", "refusal_grace"),
     [
@@ -288,6 +334,7 @@ def _call_naming_its_model_after(
         "model-after-the-grace-after-an-invalid-parameter-of-an-event-the-app-named",
     ],
 )
+@_in_virtual_time
 async def test_a_call_that_names_its_model_after_an_error_of_its_own_events_is_metered(
     app_error: Mapping[str, object], refusal_grace: float
 ) -> None:
@@ -341,7 +388,7 @@ async def test_a_call_whose_app_errs_before_the_relay_reads_its_question_is_join
     assert [client.unmetered_reason for client in clients] == [None]
 
 
-@pytest.mark.asyncio
+@_in_virtual_time
 async def test_an_error_naming_no_event_before_the_model_is_asked_does_not_refuse_the_call() -> None:
     clients: Final[list[SidebandClientWebSocket]] = []
     session: Final = _call_erring_before_its_model_is_asked(clients)
@@ -355,7 +402,7 @@ async def test_an_error_naming_no_event_before_the_model_is_asked_does_not_refus
     assert [client.unmetered_reason for client in clients] == [None]
 
 
-@pytest.mark.asyncio
+@_in_virtual_time
 async def test_a_call_that_answers_the_model_question_with_an_error_naming_no_event_and_no_model_runs_another_session_type() -> (
     None
 ):
@@ -608,7 +655,7 @@ async def test_a_rejoined_session_is_told_the_seconds_the_sessions_before_it_bil
     assert told == [0.0, 6.5, 6.5, 15.75]
 
 
-@pytest.mark.asyncio
+@_in_virtual_time
 async def test_a_sideband_given_up_on_while_it_connects_is_stopped_before_it_can_join_and_bill() -> None:
     outcome: Final[asyncio.Future[str]] = asyncio.get_running_loop().create_future()
 
