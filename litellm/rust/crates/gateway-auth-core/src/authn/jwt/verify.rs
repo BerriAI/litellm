@@ -402,31 +402,75 @@ async fn key_from_jwks_url(
     settings: &JwtSettings,
     now: Timestamp,
 ) -> Lookup<Map<String, Value>> {
-    let jwks_url = if url.contains(OIDC_DISCOVERY_PATH) {
-        let cache_key = format!("litellm_oidc_discovery_{url}");
-        match cached_with_stale_fallback(host, &cache_key, Source::Discovery(url), settings, now)
-            .await?
-        {
-            Ok(jwks_uri) => value::display(&jwks_uri),
-            Err(failure) => return Ok(Err(failure)),
-        }
+    let found = if url.contains(OIDC_DISCOVERY_PATH) {
+        keys_through_discovery(host, url, settings, now).await?
     } else {
-        url.to_owned()
+        keys_at(host, url.to_owned(), settings, now).await?
     };
-    let cache_key = format!("litellm_jwt_auth_keys_{jwks_url}");
-    let keys =
-        match cached_with_stale_fallback(host, &cache_key, Source::Jwks(&jwks_url), settings, now)
-            .await?
-        {
-            Ok(keys) => keys,
-            Err(failure) => return Ok(Err(failure)),
-        };
+    let (jwks_url, keys) = match found {
+        Ok(found) => found,
+        Err(failure) => return Ok(Err(failure)),
+    };
     Ok(parse_keys(&keys, kid)
         .cloned()
         .ok_or_else(|| KeyFailure::NoMatch {
             keys: Searched::Url(jwks_url),
             kid: kid.map(str::to_owned),
         }))
+}
+
+async fn keys_at(
+    host: &impl AuthHost,
+    jwks_url: String,
+    settings: &JwtSettings,
+    now: Timestamp,
+) -> Lookup<(String, Value)> {
+    let cache_key = jwks_cache_key(&jwks_url);
+    Ok(
+        cached_with_stale_fallback(host, &cache_key, Source::Jwks(&jwks_url), settings, now)
+            .await?
+            .map(|keys| (jwks_url, keys)),
+    )
+}
+
+fn jwks_cache_key(jwks_url: &str) -> String {
+    format!("litellm_jwt_auth_keys_{jwks_url}")
+}
+
+/// A stale discovery document is only used while its keys need no fetch, since the IdP may have moved `jwks_uri`.
+async fn keys_through_discovery(
+    host: &impl AuthHost,
+    url: &str,
+    settings: &JwtSettings,
+    now: Timestamp,
+) -> Lookup<(String, Value)> {
+    let cache_key = format!("litellm_oidc_discovery_{url}");
+    let refreshing = match held_copy(host, &cache_key, settings, now).await? {
+        Held::Cached(jwks_uri) => {
+            return keys_at(host, value::display(&jwks_uri), settings, now).await;
+        }
+        Held::Graced(jwks_uri) => {
+            let jwks_url = value::display(&jwks_uri);
+            match held_copy(host, &jwks_cache_key(&jwks_url), settings, now).await? {
+                Held::Cached(keys) | Held::Graced(keys) => return Ok(Ok((jwks_url, keys))),
+                Held::Missing { .. } => true,
+            }
+        }
+        Held::Missing { refreshing } => refreshing,
+    };
+    match refresh_or_serve_stale(
+        host,
+        &cache_key,
+        Source::Discovery(url),
+        settings,
+        now,
+        refreshing,
+    )
+    .await?
+    {
+        Ok(jwks_uri) => keys_at(host, value::display(&jwks_uri), settings, now).await,
+        Err(failure) => Ok(Err(failure)),
+    }
 }
 
 /// `parse_keys`: a lone key matches when its kid does or the token names none; among several,
@@ -466,62 +510,133 @@ async fn cached_with_stale_fallback(
     settings: &JwtSettings,
     now: Timestamp,
 ) -> Lookup<Value> {
+    match held_copy(host, cache_key, settings, now).await? {
+        Held::Cached(copy) | Held::Graced(copy) => Ok(Ok(copy)),
+        Held::Missing { refreshing } => {
+            refresh_or_serve_stale(host, cache_key, source, settings, now, refreshing).await
+        }
+    }
+}
+
+enum Held {
+    Cached(Value),
+    Graced(Value),
+    Missing { refreshing: bool },
+}
+
+/// What a request can use without fetching. The stale copy is read only while another request refreshes, so a
+/// refreshing request reads it after its fetch fails, as before the grace existed.
+async fn held_copy(
+    host: &impl AuthHost,
+    cache_key: &str,
+    settings: &JwtSettings,
+    now: Timestamp,
+) -> Result<Held, Error> {
     if let Some(cached) = host.cached_document(cache_key).await? {
-        return Ok(Ok(cached));
+        return Ok(Held::Cached(cached));
     }
     let (ttl, stale_ttl) = (
         settings.config.public_key_ttl,
         settings.config.public_key_stale_ttl,
     );
-    let stale = usable_stale_copy(host, cache_key, ttl, stale_ttl, now).await?;
+    if stale_ttl <= 0.0 {
+        return Ok(Held::Missing { refreshing: false });
+    }
+    let refreshing = host
+        .cached_document(&format!("{REFRESHING_CACHE_KEY_PREFIX}{cache_key}"))
+        .await?
+        == Some(Value::Bool(true));
+    if !refreshing {
+        return Ok(Held::Missing { refreshing });
+    }
+    let Some((stale, written_at)) = usable_stale_copy(host, cache_key, ttl, stale_ttl, now).await?
+    else {
+        return Ok(Held::Missing { refreshing });
+    };
+    let refused_at = host
+        .cached_document(&format!("{REFUSED_CACHE_KEY_PREFIX}{cache_key}"))
+        .await?;
+    if refused_at.is_none_or(|at| at.as_f64().is_some_and(|at| at < written_at)) {
+        Ok(Held::Graced(stale))
+    } else {
+        Ok(Held::Missing { refreshing })
+    }
+}
+
+async fn refresh_or_serve_stale(
+    host: &impl AuthHost,
+    cache_key: &str,
+    source: Source<'_>,
+    settings: &JwtSettings,
+    now: Timestamp,
+    refreshing: bool,
+) -> Lookup<Value> {
+    let (ttl, stale_ttl) = (
+        settings.config.public_key_ttl,
+        settings.config.public_key_stale_ttl,
+    );
     let unreachable_key = format!("{UNREACHABLE_CACHE_KEY_PREFIX}{cache_key}");
     if let Some(recent_failure) = host.cached_document(&unreachable_key).await? {
         let error = value::display(&recent_failure);
-        return Ok(stale
-            .map(|(copy, _)| copy)
-            .ok_or(KeyFailure::Unreachable { error }));
+        return stale_or_unreachable(host, cache_key, ttl, stale_ttl, now, error).await;
     }
     let refreshing_key = format!("{REFRESHING_CACHE_KEY_PREFIX}{cache_key}");
-    let refused_key = format!("{REFUSED_CACHE_KEY_PREFIX}{cache_key}");
     let refresh_window = self::ttl(ttl).min(JWKS_UNREACHABLE_BACKOFF);
-    let refused_at = match stale {
-        Some(_) => host.cached_document(&refused_key).await?,
-        None => None,
-    };
-    let graced = stale
-        .as_ref()
-        .filter(|(_, written_at)| {
-            refused_at
-                .as_ref()
-                .is_none_or(|refused_at| refused_at.as_f64().is_some_and(|at| at < *written_at))
-        })
-        .map(|(copy, _)| copy);
-    if let Some(stale) = graced {
-        if host.cached_document(&refreshing_key).await? == Some(Value::Bool(true)) {
-            return Ok(Ok(stale.clone()));
-        }
+    let marks = stale_ttl > 0.0 && !refreshing;
+    if marks {
         host.cache_document(&refreshing_key, &Value::Bool(true), refresh_window)
             .await?;
     }
     let refreshed = refresh_or_record_outage(host, cache_key, source, ttl, stale_ttl, now).await;
-    if graced.is_some() && !matches!(refreshed, Ok(Ok(_))) {
+    if marks && !matches!(refreshed, Ok(Ok(_))) {
         host.cache_document(&refreshing_key, &Value::Bool(false), refresh_window)
             .await?;
-        if !matches!(refreshed, Ok(Err(KeyFailure::Unreachable { .. }))) {
-            host.replace_document(
-                &refused_key,
-                &json!(epoch_seconds(now)),
-                self::ttl(ttl + stale_ttl),
-            )
-            .await?;
-        }
     }
-    Ok(match refreshed? {
-        Err(KeyFailure::Unreachable { error }) => stale
-            .map(|(copy, _)| copy)
-            .ok_or(KeyFailure::Unreachable { error }),
-        refreshed => refreshed,
-    })
+    if stale_ttl > 0.0 && !matches!(refreshed, Ok(Ok(_) | Err(KeyFailure::Unreachable { .. }))) {
+        record_refusal(host, cache_key, ttl + stale_ttl, now).await?;
+    }
+    match refreshed? {
+        Err(KeyFailure::Unreachable { error }) => {
+            stale_or_unreachable(host, cache_key, ttl, stale_ttl, now, error).await
+        }
+        refreshed => Ok(refreshed),
+    }
+}
+
+/// Stamped no earlier than the copy cached when the refusal came back, so the refusal also ends the grace of a copy
+/// that a refresh started after this request wrote first.
+async fn record_refusal(
+    host: &impl AuthHost,
+    cache_key: &str,
+    lifetime: f64,
+    now: Timestamp,
+) -> Result<(), Error> {
+    let written_at = host
+        .cached_document(&format!("{STALE_WRITTEN_AT_CACHE_KEY_PREFIX}{cache_key}"))
+        .await?;
+    let Some(written_at) = written_at.as_ref().and_then(Value::as_f64) else {
+        return Ok(());
+    };
+    host.replace_document(
+        &format!("{REFUSED_CACHE_KEY_PREFIX}{cache_key}"),
+        &json!(epoch_seconds(now).max(written_at)),
+        self::ttl(lifetime),
+    )
+    .await
+}
+
+async fn stale_or_unreachable(
+    host: &impl AuthHost,
+    cache_key: &str,
+    ttl: f64,
+    stale_ttl: f64,
+    now: Timestamp,
+    error: String,
+) -> Lookup<Value> {
+    Ok(usable_stale_copy(host, cache_key, ttl, stale_ttl, now)
+        .await?
+        .map(|(copy, _)| copy)
+        .ok_or(KeyFailure::Unreachable { error }))
 }
 
 async fn usable_stale_copy(
@@ -1659,17 +1774,17 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             host.calls(),
             [
                 format!("get {discovery_key}"),
-                format!("get litellm_stale_{discovery_key}"),
-                format!("get litellm_stale_written_at_{discovery_key}"),
+                format!("get litellm_jwks_refreshing_{discovery_key}"),
                 format!("get litellm_jwks_unreachable_{discovery_key}"),
+                format!("set litellm_jwks_refreshing_{discovery_key} 30"),
                 format!("fetch {DISCOVERY}"),
                 format!("set {discovery_key} 600"),
                 format!("set litellm_stale_{discovery_key} 4200"),
                 format!("set litellm_stale_written_at_{discovery_key} 4200"),
                 format!("get {keys_key}"),
-                format!("get litellm_stale_{keys_key}"),
-                format!("get litellm_stale_written_at_{keys_key}"),
+                format!("get litellm_jwks_refreshing_{keys_key}"),
                 format!("get litellm_jwks_unreachable_{keys_key}"),
+                format!("set litellm_jwks_refreshing_{keys_key} 30"),
                 format!("fetch {JWKS}"),
                 format!("set {keys_key} 600"),
                 format!("set litellm_stale_{keys_key} 4200"),
@@ -1780,11 +1895,7 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             (
                 expected,
                 vec![format!("fetch {JWKS}")],
-                if served {
-                    vec![format!("set {marker} 30"), format!("set {marker} 30")]
-                } else {
-                    Vec::new()
-                },
+                vec![format!("set {marker} 30"), format!("set {marker} 30")],
                 vec![format!("set {unreachable} 30")]
             )
         );
@@ -2297,8 +2408,11 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
 
     #[rstest]
     #[tokio::test]
-    async fn a_refusal_with_no_usable_copy_writes_no_refresh_markers(settings: JwtSettings) {
+    async fn a_refusal_with_no_copy_records_no_refusal_and_clears_its_marker(
+        settings: JwtSettings,
+    ) {
         let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let marker = format!("litellm_jwks_refreshing_{keys_key}");
         let host = host(&[]);
 
         let verified = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
@@ -2307,9 +2421,15 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             (
                 verified.map(|_| ()),
                 writes(&host, &format!("litellm_jwks_refused_{keys_key}")),
-                writes(&host, &format!("litellm_jwks_refreshing_{keys_key}"))
+                writes(&host, &marker),
+                host.json_cache.lock().unwrap().get(&marker).cloned()
             ),
-            (Err(Error::HostFailed), Vec::new(), Vec::new())
+            (
+                Err(Error::HostFailed),
+                Vec::new(),
+                vec![format!("set {marker} 30"), format!("set {marker} 30")],
+                Some(json!(false))
+            )
         );
     }
 
@@ -2318,7 +2438,7 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
     #[case::marker_capped_at_public_key_ttl(10.0, 3600.0, Some(NOW - 700.0), false, Some(10))]
     #[case::zero_stale_window(600.0, 0.0, Some(NOW - 700.0), true, None)]
     #[case::copy_past_its_window(600.0, 3600.0, Some(NOW - 4201.0), true, None)]
-    #[case::cold_start(600.0, 3600.0, None, false, None)]
+    #[case::cold_start(600.0, 3600.0, None, false, Some(30))]
     #[tokio::test]
     async fn without_a_running_refresh_a_request_refreshes_inline(
         settings: JwtSettings,
