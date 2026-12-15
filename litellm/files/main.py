@@ -78,17 +78,18 @@ _FILE_LIST_UNSUPPORTED_PROVIDERS: Final = frozenset({LlmProviders.GEMINI.value, 
 
 
 def _unsupported_provider_message(custom_llm_provider: str | None, operation: str) -> str:
-    supported: Final = {
-        *OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS,
-        LlmProviders.AZURE.value,
-        *(
-            provider.value
-            for provider in LlmProviders
-            if ProviderConfigManager.get_provider_files_config(model="", provider=provider) is not None
-        ),
-    }
-    if operation == "file_list":
-        supported.difference_update(_FILE_LIST_UNSUPPORTED_PROVIDERS)
+    routed: Final = frozenset(
+        {
+            *OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS,
+            LlmProviders.AZURE.value,
+            *(
+                provider.value
+                for provider in LlmProviders
+                if ProviderConfigManager.get_provider_files_config(model="", provider=provider) is not None
+            ),
+        }
+    )
+    supported: Final = routed - _FILE_LIST_UNSUPPORTED_PROVIDERS if operation == "file_list" else routed
     return (
         f"LiteLLM doesn't support {custom_llm_provider} for '{operation}'. "
         f"Supported providers: {', '.join(sorted(supported))}."
