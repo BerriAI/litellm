@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -242,6 +243,26 @@ def test_multiprocess_directory_is_prepared_only_when_a_scrape_reads_it(
     assert (cli_directory is not None) is is_scraped
     assert (supervisor_directory is not None) is is_scraped
     assert ("PROMETHEUS_MULTIPROC_DIR" in supervisor_environ) is is_scraped
+
+
+@pytest.mark.parametrize(("mode", "is_scraped"), [("prometheus", True), ("both", True), ("otlp", False), (None, True)])
+def test_an_export_mode_named_by_an_environment_reference_is_read_before_the_proxy_resolves_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str | None, is_scraped: bool
+) -> None:
+    litellm_settings: Final = {"callbacks": ["prometheus"], "prometheus_metrics_export_mode": "os.environ/METRICS_MODE"}
+    config: Final = tmp_path / "config.yaml"
+    config.write_text(json.dumps({"litellm_settings": litellm_settings}))
+    monkeypatch.delenv("METRICS_MODE", raising=False)
+    if mode is not None:
+        monkeypatch.setenv("METRICS_MODE", mode)
+    supervisor_environ: Final[dict[str, str]] = {}
+
+    supervisor_directory: Final = shared_multiproc_dir(str(config), supervisor_environ)
+
+    assert prometheus_scrape_configured(litellm_settings) is is_scraped
+    assert (supervisor_directory is not None) is is_scraped
+    if supervisor_directory is not None:
+        shutil.rmtree(supervisor_directory)
 
 
 @pytest.mark.parametrize("metrics_port", [None, 4001])

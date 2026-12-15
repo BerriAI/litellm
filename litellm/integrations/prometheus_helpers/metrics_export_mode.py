@@ -3,6 +3,7 @@ the mode before it decides whether to export ``PROMETHEUS_MULTIPROC_DIR``."""
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from typing import Final, Literal, TypeAlias
 
@@ -27,9 +28,17 @@ def metrics_export_mode(configured: object) -> MetricsExportMode:
             )
 
 
+def _from_environment(configured: object) -> object:
+    """The value an ``os.environ/NAME`` reference names. Settings read straight from config.yaml, before the
+    proxy resolves its references, still carry the reference itself."""
+    if isinstance(configured, str) and configured.startswith("os.environ/"):
+        return os.environ.get(configured.removeprefix("os.environ/"))
+    return configured
+
+
 def settings_export_mode(litellm_settings: Mapping[str, object] | None) -> MetricsExportMode:
     return metrics_export_mode(
-        None if litellm_settings is None else litellm_settings.get("prometheus_metrics_export_mode")
+        None if litellm_settings is None else _from_environment(litellm_settings.get("prometheus_metrics_export_mode"))
     )
 
 
