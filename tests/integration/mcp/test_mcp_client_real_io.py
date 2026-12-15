@@ -5,6 +5,7 @@ import sys
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from itertools import product
 from pathlib import Path
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock
@@ -53,8 +54,7 @@ _JSONRPC_MESSAGE_ADAPTER: Final = TypeAdapter(JSONRPCMessage)
 
 @pytest.mark.parametrize(
     ("transport", "protocol"),
-    [(transport, version) for transport in ("http", "sse") for version in ("auto", *MCP_LEGACY_VERSIONS)]
-    + [("http", "2026-07-28")],
+    (*product(("http", "sse"), ("auto", *MCP_LEGACY_VERSIONS)), ("http", "2026-07-28")),
 )
 @pytest.mark.parametrize(
     ("auth", "scheme"),
@@ -108,7 +108,7 @@ async def test_discovery_and_call_send_the_configured_credential(
         assert "tools/list" in methods
         assert methods.count("tools/call") == 1
         for item in observed:
-            headers = item["headers"]
+            headers: Final = item["headers"]
             assert {key: headers[key] for key in (b"authorization", b"x-api-key") if key in headers} == expected
 
 
