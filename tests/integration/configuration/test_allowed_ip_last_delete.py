@@ -6,8 +6,8 @@ from typing import Final
 
 import pytest
 from integration._support.client import Gateway, JsonValue, eventually, held, object_value
-from integration._support.database import read_rows, scratch_database
-from integration._support.process import owned_proxy
+from integration._support.database import read_rows
+from integration._support.process import OwnedState, owned_proxy
 
 CALLER_IP: Final = "127.0.0.1"
 OTHER_IP: Final = "198.51.100.7"
@@ -27,17 +27,16 @@ class Rig:
 def rig(
     session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
 ) -> Iterator[Rig]:
-    with (
-        scratch_database() as database_url,
-        owned_proxy(
-            session_gateway,
-            tmp_path_factory.mktemp("allowed-ip-last-delete"),
-            {"DATABASE_URL": database_url, "STORE_MODEL_IN_DB": "True"},
-            remove_environment=("DATABASE_URL_READ_REPLICA",),
-            workers=request.param,
-        ) as proxy,
-    ):
-        yield Rig(proxy, database_url)
+    with owned_proxy(
+        session_gateway,
+        tmp_path_factory.mktemp("allowed-ip-last-delete"),
+        {"STORE_MODEL_IN_DB": "True"},
+        remove_environment=("DATABASE_URL_READ_REPLICA",),
+        workers=request.param,
+        state=OwnedState.PRIVATE,
+    ) as proxy:
+        assert proxy.database_url is not None
+        yield Rig(proxy, proxy.database_url)
 
 
 def _status(proxy: Gateway, route: str) -> tuple[str, int, str]:
