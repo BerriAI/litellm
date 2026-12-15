@@ -181,7 +181,7 @@ class _Rig:
     def only_event(self, call: _Call) -> Mapping[str, object]:
         return eventually(lambda: self.events(call), lambda found: len(found) == 1, seconds=30)[0]
 
-    def redacted_everywhere(self, call: _Call) -> None:
+    def assert_redacted_everywhere(self, call: _Call) -> None:
         event: Final = self.only_event(call)
         assert event["status"] == "success", event
         assert (event["prompt_tokens"], event["completion_tokens"]) == (_PROMPT_TOKENS, _COMPLETION_TOKENS), event
@@ -192,7 +192,7 @@ class _Rig:
         assert float(str(row["spend"])) == pytest.approx(_COST), row
         assert call.marker not in str(row["stored"]), row
 
-    def logged_with_content(self, call: _Call) -> None:
+    def assert_logged_with_content(self, call: _Call) -> None:
         assert call.marker in json.dumps(self.only_event(call)), "an ordinary request must keep its content"
         assert call.marker in str(self.spend_row(call)["stored"])
 
@@ -267,8 +267,8 @@ def global_disable_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Ri
 def test_redact_mode_reports_a_no_log_request_everywhere_without_its_prompt_or_answer(
     redact_rig: _Rig, endpoint: str
 ) -> None:
-    redact_rig.logged_with_content(redact_rig.call(no_log=False, endpoint=endpoint))
-    redact_rig.redacted_everywhere(redact_rig.call(no_log=True, endpoint=endpoint))
+    redact_rig.assert_logged_with_content(redact_rig.call(no_log=False, endpoint=endpoint))
+    redact_rig.assert_redacted_everywhere(redact_rig.call(no_log=True, endpoint=endpoint))
 
 
 @pytest.mark.timeout(300)
@@ -288,21 +288,21 @@ def test_redact_mode_reports_a_failed_no_log_request_without_its_prompt(redact_r
 def test_redact_mode_redacts_a_no_log_request_from_a_key_allowed_to_opt_out_of_redaction(redact_rig: _Rig) -> None:
     rig: Final = redact_rig
     opt_out: Final = {"allow_client_message_redaction_opt_out": True}
-    rig.logged_with_content(rig.call(no_log=False, headers=_OPT_OUT_HEADER, metadata=opt_out))
-    rig.redacted_everywhere(rig.call(no_log=True, headers=_OPT_OUT_HEADER, metadata=opt_out))
+    rig.assert_logged_with_content(rig.call(no_log=False, headers=_OPT_OUT_HEADER, metadata=opt_out))
+    rig.assert_redacted_everywhere(rig.call(no_log=True, headers=_OPT_OUT_HEADER, metadata=opt_out))
 
 
 @pytest.mark.timeout(300)
 def test_redact_mode_redacts_a_no_log_request_from_a_key_that_keeps_message_logging_on(redact_rig: _Rig) -> None:
-    redact_rig.logged_with_content(redact_rig.call(no_log=False, metadata=_KEEPS_MESSAGES))
-    redact_rig.redacted_everywhere(redact_rig.call(no_log=True, metadata=_KEEPS_MESSAGES))
+    redact_rig.assert_logged_with_content(redact_rig.call(no_log=False, metadata=_KEEPS_MESSAGES))
+    redact_rig.assert_redacted_everywhere(redact_rig.call(no_log=True, metadata=_KEEPS_MESSAGES))
 
 
 @pytest.mark.timeout(300)
 def test_redact_mode_redacts_a_no_log_request_from_a_team_that_keeps_message_logging_on(redact_rig: _Rig) -> None:
     team: Final = redact_rig.scenario.team(metadata=_KEEPS_MESSAGES, models=[redact_rig.model])
-    redact_rig.logged_with_content(redact_rig.call(no_log=False, team_id=team))
-    redact_rig.redacted_everywhere(redact_rig.call(no_log=True, team_id=team))
+    redact_rig.assert_logged_with_content(redact_rig.call(no_log=False, team_id=team))
+    redact_rig.assert_redacted_everywhere(redact_rig.call(no_log=True, team_id=team))
 
 
 @pytest.mark.timeout(300)
@@ -314,7 +314,7 @@ def test_redact_mode_keeps_a_no_log_prompt_out_of_legacy_otel_spans(legacy_otel_
     exported: Final = eventually(
         rig.spans, lambda spans: no_log.alias in spans and plain.alias in spans and plain.marker in spans, seconds=60
     )
-    rig.redacted_everywhere(no_log)
+    rig.assert_redacted_everywhere(no_log)
     assert no_log.marker not in exported + rig.spans()
 
 
@@ -324,7 +324,7 @@ def test_no_log_request_stays_out_of_callbacks_and_metrics_by_default(default_ri
     no_log: Final = rig.call(no_log=True)
     plain: Final = rig.call(no_log=False)
 
-    rig.logged_with_content(plain)
+    rig.assert_logged_with_content(plain)
     assert eventually(lambda: rig.counted_requests(plain), lambda count: count == 1, seconds=30) == 1
     assert rig.events(no_log) == ()
     assert rig.counted_requests(no_log) == 0
@@ -337,5 +337,5 @@ def test_global_disable_no_log_param_keeps_logging_a_no_log_request_in_full_unde
     rig: Final = global_disable_rig
     no_log: Final = rig.call(no_log=True)
 
-    rig.logged_with_content(no_log)
+    rig.assert_logged_with_content(no_log)
     assert eventually(lambda: rig.counted_requests(no_log), lambda count: count == 1, seconds=30) == 1
