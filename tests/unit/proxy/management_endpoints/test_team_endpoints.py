@@ -240,14 +240,18 @@ def _wire_member_delete_tx(prisma_client):
     return tx
 
 
-def _store_user_teams_writes(tx, prisma_client, stored_teams):
-    """Apply the user.teams writes the delete makes to ``stored_teams``, the committed rows,
-    which may hold teams the user rows the delete read did not."""
+def _committed_user_teams(
+    prisma_client: MagicMock, committed: Mapping[str, Sequence[str]]
+) -> dict[str, list[str]]:
+    """The user.teams column as it stands after the delete's writes land on ``committed``, the
+    committed rows, which may hold teams the user rows the delete read did not."""
+    tx: Final = _wire_member_delete_tx(prisma_client)
+    stored_teams: Final = {user_id: list(teams) for user_id, teams in committed.items()}
 
-    async def _set_teams(where, data):
+    async def _set_teams(where: Mapping[str, str], data: Mapping[str, Mapping[str, Sequence[str]]]) -> None:
         stored_teams[where["user_id"]] = list(data["teams"]["set"])
 
-    async def _execute_raw(sql, team_id, user_ids):
+    async def _execute_raw(sql: str, team_id: str, user_ids: Sequence[str]) -> int:
         assert sql == DETACH_TEAM_FROM_USERS_SQL, sql
         for user_id in user_ids:
             stored_teams[user_id] = [team for team in stored_teams[user_id] if team != team_id]
@@ -6230,8 +6234,7 @@ async def test_team_member_delete_clears_team_left_on_the_user_row_without_a_ros
         return_value=MagicMock()
     )
 
-    stored_teams = _store_user_teams_writes(
-        _wire_member_delete_tx(mock_db_client),
+    stored_teams = _committed_user_teams(
         mock_db_client,
         {test_user_id: [test_team_id, "other-team", test_team_id]},
     )
@@ -6257,12 +6260,12 @@ async def test_team_member_delete_keeps_a_team_added_to_the_user_after_the_delet
     from litellm.proxy._types import TeamMemberDeleteRequest
     from litellm.proxy.management_endpoints.team_endpoints import team_member_delete
 
-    test_team_id = "team-del-race-123"
-    test_user_id = "user-del-race-123"
-    pushed_team_id = "team-pushed-after-the-read"
-    roster_entry = {"user_id": test_user_id, "user_email": None, "role": "user"}
+    test_team_id: Final = "team-del-race-123"
+    test_user_id: Final = "user-del-race-123"
+    pushed_team_id: Final = "team-pushed-after-the-read"
+    roster_entry: Final = {"user_id": test_user_id, "user_email": None, "role": "user"}
 
-    mock_team_row = MagicMock()
+    mock_team_row: Final = MagicMock()
     mock_team_row.model_dump.return_value = {
         "team_id": test_team_id,
         "members_with_roles": [roster_entry],
@@ -6276,7 +6279,7 @@ async def test_team_member_delete_keeps_a_team_added_to_the_user_after_the_delet
     )
     mock_db_client.db.litellm_teamtable.update = AsyncMock(return_value=mock_team_row)
 
-    user_row_as_read = MagicMock()
+    user_row_as_read: Final = MagicMock()
     user_row_as_read.user_id = test_user_id
     user_row_as_read.user_email = None
     user_row_as_read.teams = [test_team_id]
@@ -6289,8 +6292,7 @@ async def test_team_member_delete_keeps_a_team_added_to_the_user_after_the_delet
     mock_db_client.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
     mock_db_client.db.litellm_verificationtoken.delete_many = AsyncMock()
 
-    stored_teams = _store_user_teams_writes(
-        _wire_member_delete_tx(mock_db_client),
+    stored_teams: Final = _committed_user_teams(
         mock_db_client,
         {test_user_id: [test_team_id, pushed_team_id]},
     )
