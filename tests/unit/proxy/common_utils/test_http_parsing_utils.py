@@ -464,11 +464,10 @@ async def test_form_data_fallback_fields_are_decoded_to_lists(field: str, raw: s
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("raw", ["backup", '"backup"', '{"primary": ["backup"]}', '["backup"'])
-async def test_form_data_fallbacks_that_are_not_a_json_array_are_rejected(raw: str) -> None:
-    with pytest.raises(ProxyException) as exc_info:
-        await read_request_body(_multipart_request({"model": "primary", "fallbacks": raw}))
-    assert (exc_info.value.code, exc_info.value.param) == ("400", "fallbacks"), exc_info.value.message
+@pytest.mark.parametrize("raw", ["backup", '"backup"', '{"primary": ["backup"]}', '["backup"', "null", ""])
+async def test_form_data_fallbacks_that_are_not_a_json_array_stay_as_sent(raw: str) -> None:
+    result: Final = await read_request_body(_multipart_request({"model": "primary", "fallbacks": raw}))
+    assert result == {"model": "primary", "fallbacks": raw}, result
 
 
 @pytest.mark.asyncio

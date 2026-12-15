@@ -360,8 +360,12 @@ def _transcription_form_with(monkeypatch: pytest.MonkeyPatch, fields: Mapping[st
 
 
 @pytest.mark.parametrize("field", ["fallbacks", "context_window_fallbacks", "content_policy_fallbacks"])
-def test_audio_transcription_routes_form_fallbacks_as_a_list(
-    client, auth_as, patched_transcription, monkeypatch, field
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [('[{"whisper-1": ["backup"]}]', [{"whisper-1": ["backup"]}]), ("backup", "backup")],
+)
+def test_audio_transcription_routes_json_array_form_fallbacks_as_a_list(
+    client, auth_as, patched_transcription, monkeypatch, field, raw, expected
 ):
     routed: Final[list[Mapping[str, object]]] = []
 
@@ -373,20 +377,11 @@ def test_audio_transcription_routes_form_fallbacks_as_a_list(
         return _llm_call()
 
     monkeypatch.setattr(proxy_server, "route_request", _capture_route_request)
-    _transcription_form_with(monkeypatch, {field: '[{"whisper-1": ["backup"]}]'})
+    _transcription_form_with(monkeypatch, {field: raw})
     with auth_as():
         response = client.post("/v1/audio/transcriptions", files={"file": ("audio.mp3", b"\x00", "audio/mpeg")})
     assert response.status_code == 200, response.text
-    assert [data[field] for data in routed] == [[{"whisper-1": ["backup"]}]]
-
-
-def test_audio_transcription_rejects_form_fallbacks_that_are_not_a_json_array(
-    client, auth_as, patched_transcription, monkeypatch
-):
-    _transcription_form_with(monkeypatch, {"fallbacks": "backup"})
-    with auth_as():
-        response = client.post("/v1/audio/transcriptions", files={"file": ("audio.mp3", b"\x00", "audio/mpeg")})
-    assert (response.status_code, response.json()["error"]["param"]) == (400, "fallbacks"), response.text
+    assert [data[field] for data in routed] == [expected]
 
 
 @pytest.mark.parametrize("path", ["/v1/audio/transcriptions", "/audio/transcriptions"])

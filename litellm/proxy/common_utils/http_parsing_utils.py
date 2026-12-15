@@ -433,23 +433,16 @@ def parse_form_metadata(raw_metadata: str) -> object:
     return parsed
 
 
-def parse_form_fallbacks(field: str, raw_fallbacks: str) -> Sequence[object]:
+def parse_form_fallbacks(raw_fallbacks: str) -> Sequence[object] | str:
     try:
         return _FORM_FALLBACK_LIST.validate_json(raw_fallbacks)
-    except ValidationError as e:
-        raise ProxyException(
-            message=f"Invalid form payload: {field} must be a JSON array",
-            type="invalid_request_error",
-            param=field,
-            code=status.HTTP_400_BAD_REQUEST,
-        ) from e
+    except ValidationError:
+        return raw_fallbacks
 
 
 def decode_form_fallbacks(form: Mapping[str, object]) -> Mapping[str, object]:
     return {
-        field: parse_form_fallbacks(field, value)
-        if field in _FORM_FALLBACK_FIELDS and isinstance(value, str)
-        else value
+        field: parse_form_fallbacks(value) if field in _FORM_FALLBACK_FIELDS and isinstance(value, str) else value
         for field, value in form.items()
     }
 
@@ -460,7 +453,7 @@ def _parse_form_field(field: str, value: object) -> object:
     if field == "metadata":
         return parse_form_metadata(value)
     if field in _FORM_FALLBACK_FIELDS:
-        return parse_form_fallbacks(field, value)
+        return parse_form_fallbacks(value)
     return value
 
 
