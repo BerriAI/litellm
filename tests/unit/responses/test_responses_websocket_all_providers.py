@@ -4675,6 +4675,80 @@ def _deployment_defaults():
     )
 
 
+_ASK_FOR_THE_DATE: Final = {"role": "user", "content": "Run date"}
+_DATE_CALL: Final = {"type": "function_call", "id": "fc_date", "call_id": "call_date", "name": "shell", "arguments": "{}"}
+_DATE_CALL_OUTPUT: Final = {"type": "function_call_output", "call_id": "call_date", "output": "2026-12-15"}
+_OPENAI_DEADLINE: Final = {
+    "type": "reasoning_deadline",
+    "id": "rd_from_openai",
+    "deadline": "2026-12-16T09:22:30Z",
+    "reason": "activated",
+}
+_OPENAI_TIME_REMINDER: Final = {
+    "type": "current_time_reminder",
+    "id": "ctr_from_openai",
+    "current_time": "2026-12-15T09:22:30Z",
+}
+
+
+def _turn_completed_with(output: tuple[Mapping[str, object], ...]) -> str:
+    return json.dumps(
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_turn",
+                "status": "completed",
+                "output": list(output),
+                "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7},
+            },
+        }
+    )
+
+
+def _history_resent(*items: Mapping[str, object]) -> Callable[[str], str]:
+    return lambda _completed_id: json.dumps(
+        {"type": "response.create", "model": "astra-persistent", "input": list(items)}
+    )
+
+
+def _timing_items_sent(frame: Mapping[str, object]) -> list[object]:
+    return [item for item in frame["input"] if item.get("type") in ("reasoning_deadline", "current_time_reminder")]
+
+
+async def _relay_on_a_persistent_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    first_input: list[Mapping[str, object]],
+    provider_outputs: tuple[tuple[Mapping[str, object], ...], ...],
+    *later_turns: Callable[[str], str],
+) -> list[dict[str, object]]:
+    from unittest.mock import patch
+
+    from litellm import Router
+
+    monkeypatch.setenv("LITELLM_RUST", "false")
+    provider: Final = _ProviderResponsesSocket(partial(next, iter(tuple(map(_turn_completed_with, provider_outputs)))))
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "astra-persistent",
+                "litellm_params": {
+                    "model": "openai/gpt-6.3-astra",
+                    "api_key": "sk-fake",
+                    "reasoning_effort": {"experimental": {"persistent": {"deadline": "24h"}}},
+                },
+            }
+        ]
+    )
+
+    with patch("websockets.connect", provider.connect):
+        await router._aresponses_websocket(
+            model="astra-persistent",
+            websocket=_ClientChainingOnEachReply(*later_turns),
+            first_message=json.dumps({"type": "response.create", "model": "astra-persistent", "input": first_input}),
+        )
+    return provider.sent
+
+
 class TestNativeWebSocketDeploymentDefaults:
     """The native relay merges deployment litellm_params into every response.create like HTTP does."""
 
@@ -4833,6 +4907,38 @@ class TestNativeWebSocketDeploymentDefaults:
         )
 
         assert await handler._mask_response_create(frame) is frame
+
+    @pytest.mark.asyncio
+    async def test_persistent_deployment_resends_the_deadline_openai_gave_the_socket(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        sent: Final = await _relay_on_a_persistent_deployment(
+            monkeypatch,
+            [_ASK_FOR_THE_DATE],
+            ((_OPENAI_DEADLINE, _OPENAI_TIME_REMINDER, _DATE_CALL), ()),
+            _history_resent(_ASK_FOR_THE_DATE, _DATE_CALL, _DATE_CALL_OUTPUT),
+        )
+
+        assert [frame["input"] for frame in sent] == [
+            [_ASK_FOR_THE_DATE],
+            [_ASK_FOR_THE_DATE, _OPENAI_DEADLINE, _OPENAI_TIME_REMINDER, _DATE_CALL, _DATE_CALL_OUTPUT],
+        ]
+
+    @pytest.mark.asyncio
+    async def test_persistent_deployment_keeps_the_deadline_it_first_sent_on_the_socket(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        compacted_start: Final = {"role": "user", "content": "Summary of earlier turns: the user asked for the date"}
+
+        first, later = await _relay_on_a_persistent_deployment(
+            monkeypatch,
+            [_ASK_FOR_THE_DATE, _DATE_CALL, _DATE_CALL_OUTPUT],
+            ((_OPENAI_TIME_REMINDER,), ()),
+            _history_resent(compacted_start, _DATE_CALL, _DATE_CALL_OUTPUT),
+        )
+
+        assert [item["type"] for item in _timing_items_sent(first)] == ["reasoning_deadline", "current_time_reminder"]
+        assert _timing_items_sent(later) == _timing_items_sent(first)
 
     @pytest.mark.asyncio
     async def test_extra_body_type_key_never_replaces_the_frame_type(self):

@@ -244,20 +244,44 @@ def _minted_timing_items(
     )
 
 
-def _with_reasoning_deadline(request: Mapping[str, object], window: timedelta, now: datetime) -> Mapping[str, object]:
+def _with_reasoning_deadline(
+    request: Mapping[str, object],
+    window: timedelta,
+    now: datetime,
+    known_timing: Sequence[Mapping[str, object]] = (),
+) -> Mapping[str, object]:
     items: Final = as_object_list(request.get("input")) or ()
     first_output: Final = next((index for index, item in enumerate(items) if not _is_caller_message(item)), None)
     if first_output is None or (as_str_mapping(items[first_output]) or {}).get("type") == "reasoning_deadline":
         return request
-    timing: Final = _minted_timing_items(items[:first_output], window, now)
+    timing: Final = known_timing or _minted_timing_items(items[:first_output], window, now)
     return {**request, "input": [*items[:first_output], *timing, *items[first_output:]]}
 
 
-def input_with_reasoning_deadline(items: object, sent: Mapping[str, object], now: datetime | None = None) -> object:
+def input_with_reasoning_deadline(
+    items: object,
+    sent: Mapping[str, object],
+    now: datetime | None = None,
+    known_timing: Sequence[Mapping[str, object]] = (),
+) -> object:
     window: Final = _persistent_deadline_window(_sent_reasoning(sent))
     if window is None:
         return items
-    return _with_reasoning_deadline({"input": items}, window, now or datetime.now(timezone.utc))["input"]
+    return _with_reasoning_deadline({"input": items}, window, now or datetime.now(timezone.utc), known_timing)["input"]
+
+
+def reasoning_deadline_items(items: Iterable[object]) -> tuple[Mapping[str, object], ...]:
+    carried: Final = persistent_reasoning_items(items)
+    deadline_at: Final = next(
+        (index for index, item in enumerate(carried) if item.get("type") == "reasoning_deadline"), None
+    )
+    if deadline_at is None:
+        return ()
+    reminder: Final = next(
+        (item for item in carried[deadline_at + 1 :] if item.get("type") == "current_time_reminder"), None
+    )
+    kept: Final = (carried[deadline_at],) if reminder is None else (carried[deadline_at], reminder)
+    return tuple(dict(item) for item in kept)
 
 
 def _without_persistent_reasoning_items(request: Mapping[str, object]) -> Mapping[str, object]:

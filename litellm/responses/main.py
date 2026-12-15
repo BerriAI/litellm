@@ -3298,7 +3298,7 @@ def _first_ws_frame_with_routed_input(first_message: str, routed_input: object) 
 
 
 def _with_deployment_persistent_reasoning(
-    persistent: Mapping[str, object], turn: Mapping[str, object]
+    persistent: Mapping[str, object], turn: Mapping[str, object], connection_timing: Sequence[Mapping[str, object]]
 ) -> Mapping[str, object]:
     current: Final = turn.get("reasoning")
     if requests_persistent_reasoning(current):
@@ -3308,7 +3308,10 @@ def _with_deployment_persistent_reasoning(
     )
     if "input" not in shaped or shaped.get("previous_response_id") is not None:
         return shaped
-    return {**shaped, "input": input_with_reasoning_deadline(shaped["input"], shaped)}
+    return {
+        **shaped,
+        "input": input_with_reasoning_deadline(shaped["input"], shaped, known_timing=connection_timing),
+    }
 
 
 def _build_responses_websocket_request_defaults(kwargs: Mapping[str, object]) -> ResponsesWebSocketRequestDefaults:
