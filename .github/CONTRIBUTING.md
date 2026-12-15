@@ -292,10 +292,10 @@ Provider work (a new provider, a new parameter, a new usage or cost field) is th
 To run the proxy server locally:
 
 ```bash
-# Install proxy dependencies
+# Install proxy dependencies, skip this when make bootstrap already set up the tree
 make install-proxy-dev
 
-# Start the proxy server with ./config.yaml (when it exists) and .env
+# Start the proxy server with ./config.yaml (when it exists) and .env, generating the Prisma client first if it is out of date
 make run-proxy
 
 # Pass any other proxy flags through ARGS, a later --config wins over ./config.yaml
