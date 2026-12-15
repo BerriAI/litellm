@@ -631,9 +631,9 @@ jobs:
 
       - name: Reject real email addresses, phone numbers, and keys added to API examples
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
+          BASE_SHA=$(git cat-file -p HEAD | sed -n 's/^parent //p' | head -1)
+          test -n "$BASE_SHA"
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
           uv run --no-sync python ./tests/code_coverage_tests/check_example_pii.py --base="$BASE_SHA"
 

@@ -118,6 +118,23 @@ def test_compact_parenthesized_and_leading_one_phone_numbers_are_flagged(number:
     assert checks.example_pii_kinds(f"call {number}") == ("phone number",)
 
 
+@pytest.mark.parametrize("number", ["+1202555" + "0123", "+1555202" + "0123"])
+def test_compact_numbers_with_a_555_area_or_exchange_pass(number: str) -> None:
+    assert checks.example_pii_kinds(f"call {number}") == ()
+
+
+@pytest.mark.parametrize("line", ["sizes 64 128-256-1024", "range 128-256-1024 2048", "id 099-612-9992-01"])
+def test_dashed_digits_inside_a_longer_number_run_are_not_phone_numbers(line: str) -> None:
+    assert checks.example_pii_kinds(line) == ()
+
+
+@pytest.mark.parametrize("word", ["your", "example", "placeholder", "test"])
+def test_one_placeholder_word_makes_an_otherwise_random_key_pass(word: str) -> None:
+    random_part: Final = "Q7vZ2mK9" + "pW4xR8nB3"
+    assert checks.example_pii_kinds("sk-" + random_part) == ("key",)
+    assert checks.example_pii_kinds("sk-" + word + random_part) == ()
+
+
 def test_marker_skips_the_line() -> None:
     assert checks.example_pii_kinds(f'"{TEAM_EMAIL}"  # keep-example-pii') == ()
 

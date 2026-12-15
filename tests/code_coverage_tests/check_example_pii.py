@@ -81,9 +81,6 @@ class DiffError(NamedTuple):
 
 
 def is_checked_path(path: str) -> bool:
-    normalized: Final = f"/{path}"
-    if "/_experimental/out/" in normalized or "/node_modules/" in normalized:
-        return False
     return path.endswith((".py", ".d.ts")) or path.endswith("_lazy_openapi_snapshot.json")
 
 
