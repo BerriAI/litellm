@@ -1329,6 +1329,7 @@
     }
   ],
   "metric_labels": {
+    "litellm_callback_duration_seconds": [],
     "litellm_llm_api_latency_metric": [
       "model_group",
       "model",
@@ -2040,10 +2041,12 @@
     "error_type",
     "exception_class",
     "exception_status",
+    "execution_path",
     "fallback_model",
     "file_type",
     "guardrail_name",
     "hashed_api_key",
+    "hook",
     "hook_type",
     "input_sequence_length",
     "litellm_model_name",
