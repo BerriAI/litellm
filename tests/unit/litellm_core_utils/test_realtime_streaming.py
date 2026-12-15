@@ -7999,6 +7999,21 @@ class _BatchRealtimeConfig(_PassthroughRealtimeConfig):
         return {**passthrough, "response": json.loads(message)}
 
 
+@pytest.mark.parametrize("disconnect", (False, True))
+async def test_speech_usage_is_logged_once_even_if_the_client_leaves_during_audio_done(disconnect: bool) -> None:
+    done: Final = {"type": "response.done", "response": {"id": "turn", "usage": {"input_characters": 19}}}
+    batch: Final = json.dumps([{"type": "response.output_audio.done", "response_id": "turn"}, done]).encode()
+    client: Final = _client_ws_that_never_sends()
+    if disconnect:
+        client.send_text = AsyncMock(side_effect=WebSocketDisconnect(code=1006))
+    backend: Final = _backend_ws_closing_with(batch, ConnectionClosed(Close(1000, ""), None))
+    session: Final = _relay_session(client, backend, _BatchRealtimeConfig())
+
+    await session.run()
+
+    assert session.logging.logged_sessions == ((done,),)
+
+
 def _billed_transcriptions(streaming: RealTimeStreaming) -> tuple[object, ...]:
     return tuple(
         message

@@ -9,7 +9,7 @@ import io
 import math
 import os
 import wave
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import reduce
 from itertools import accumulate, pairwise, repeat, takewhile
@@ -17,7 +17,7 @@ from typing import Final, Protocol
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
-from litellm.litellm_core_utils.core_helpers import has_attributes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes
 from litellm.types.files import (
     AUDIO_FILE_TYPES,
     FILE_EXTENSIONS,
@@ -26,6 +26,15 @@ from litellm.types.files import (
     get_file_mime_type_from_extension,
 )
 from litellm.types.utils import FileTypes
+
+
+def realtime_speech_characters(event: Mapping[str, object]) -> int:
+    if event.get("type") != "response.done":
+        return 0
+    response: Final = as_str_mapping(event.get("response"))
+    usage: Final = as_str_mapping(response.get("usage")) if response is not None else None
+    count: Final = usage.get("input_characters") if usage is not None else None
+    return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0
 
 
 def normalized_audio_duration_seconds(value: object) -> float | None:

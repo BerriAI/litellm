@@ -24,6 +24,9 @@ RealtimeConnect: TypeAlias = Callable[[str, Mapping[str, str]], Awaitable[Realti
 
 OPEN_TIMEOUT_SECONDS: Final = 8.0
 KEEPALIVE_SECONDS: Final = 5.0
+DIALOGUE_KEEP_ALIVE: Final = '{"keep_alive":true}'
+DIALOGUE_CLOSE: Final = '{"close_socket":true}'
+DIALOGUE_FLUSH: Final = '{"flush":true}'
 
 
 class _AudioChunk(BaseModel):
@@ -113,12 +116,15 @@ class ElevenLabsRealtimeBackend:
         *,
         connect: RealtimeConnect = open_realtime_websocket,
         on_audio_sent: Callable[[float], None] | None = None,
+        on_dialogue_sent: Callable[[str], None] | None = None,
         keepalive_seconds: float = KEEPALIVE_SECONDS,
     ) -> None:
         self._url: Final = url
         self._headers: Final = headers
         self._connect: Final = connect
         self._on_audio_sent: Final = on_audio_sent
+        self._on_dialogue_sent: Final = on_dialogue_sent
+        self._registration: str | bytes | None = None
         self._keepalive_seconds: Final = keepalive_seconds
         self._ready: Final = asyncio.Event()
         self._activity: Final = asyncio.Event()
@@ -146,10 +152,16 @@ class ElevenLabsRealtimeBackend:
         return _normal_closure()
 
     async def send(self, message: str | bytes) -> None:
+        if self._closed or self._failure is not None:
+            raise self._closure()
         upstream: Final = self._upstream
         if upstream is not None:
             await upstream.send(message)
             self._activity.set()
+            if self._on_dialogue_sent is not None and isinstance(message, str):
+                self._on_dialogue_sent(message)
+                if message == DIALOGUE_CLOSE and self._keepalive is not None:
+                    self._keepalive.cancel()
             if self._on_audio_sent is not None and isinstance(message, str):
                 try:
                     chunk: Final = _AUDIO_CHUNK_ADAPTER.validate_json(message)
@@ -160,14 +172,13 @@ class ElevenLabsRealtimeBackend:
                 if chunk.sample_rate > 0:
                     self._on_audio_sent(audio_bytes / (chunk.sample_rate * 2))
             return
-        if self._closed or self._failure is not None:
-            raise self._closure()
         if self._opening:
             raise RuntimeError("the ElevenLabs realtime session is already being configured")
-        configure: Final = _parse_configure(message)
+        configure: Final = _parse_configure(message) if self._on_dialogue_sent is None else None
+        url: Final = self._url if configure is None else f"{self._url}?{configure.query}"
         self._opening = True
         try:
-            opened: Final = await self._connect(f"{self._url}?{configure.query}", self._headers)
+            opened: Final = await self._connect(url, self._headers)
         except (OSError, TimeoutError, asyncio.TimeoutError, InvalidHandshake) as error:
             if self._closed:
                 raise _normal_closure() from None
@@ -180,7 +191,15 @@ class ElevenLabsRealtimeBackend:
             await opened.close()
             raise _normal_closure()
         self._upstream = opened
-        self._keepalive = asyncio.create_task(self._keep_alive(opened, _keepalive_chunk(configure.sample_rate)))
+        if configure is None:
+            try:
+                await opened.send(message)
+            except ConnectionClosed:
+                self._ready.set()
+                raise
+            self._registration = message
+        keepalive: Final = DIALOGUE_KEEP_ALIVE if configure is None else _keepalive_chunk(configure.sample_rate)
+        self._keepalive = asyncio.create_task(self._keep_alive(opened, keepalive))
         self._ready.set()
 
     async def _went_idle(self) -> bool:
@@ -192,7 +211,7 @@ class ElevenLabsRealtimeBackend:
         return False
 
     async def _keep_alive(self, upstream: RealtimeBackend, chunk: str) -> None:
-        while True:
+        while not self._closed:
             if not await self._went_idle():
                 continue
             try:
@@ -205,6 +224,10 @@ class ElevenLabsRealtimeBackend:
         upstream: Final = self._upstream
         if upstream is None:
             raise self._closure()
+        registration: Final = self._registration
+        if registration is not None:
+            self._registration = None
+            return registration
         return await upstream.recv(decode)
 
     async def close(self) -> None:
@@ -213,6 +236,7 @@ class ElevenLabsRealtimeBackend:
         keepalive: Final = self._keepalive
         if keepalive is not None:
             keepalive.cancel()
+            await asyncio.gather(keepalive, return_exceptions=True)
         upstream: Final = self._upstream
         if upstream is not None:
             await upstream.close()

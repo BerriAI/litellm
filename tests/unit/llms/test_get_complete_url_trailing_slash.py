@@ -78,6 +78,7 @@ INPUTS_BY_BUILDER: Final[Mapping[str, BuilderInputs]] = MappingProxyType(
         "black_forest_labs.image_generation.transformation.BlackForestLabsImageGenerationConfig": BuilderInputs(
             call={"model": "flux-pro-1.1"}
         ),
+        "elevenlabs.realtime.dialogue.ElevenLabsDialogueConfig": BuilderInputs(call={"model": "eleven_v4_turbo"}),
         "elevenlabs.realtime.transformation.ElevenLabsRealtimeConfig": BuilderInputs(
             call={"model": "scribe_v2_realtime"}
         ),

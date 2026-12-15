@@ -35,7 +35,7 @@ from litellm.llms.base_llm.realtime.transcription_protocol import (
     uses_server_vad,
 )
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeBackend
-from litellm.llms.elevenlabs.common_utils import ElevenLabsException, normalize_model, supports_realtime
+from litellm.llms.elevenlabs.common_utils import ElevenLabsException, normalize_model, realtime_kind
 from litellm.llms.elevenlabs.realtime.backend import (
     OPEN_TIMEOUT_SECONDS,
     ElevenLabsRealtimeBackend,
@@ -448,6 +448,13 @@ def _default_backend_factory(
     return ElevenLabsRealtimeBackend(url, headers, on_audio_sent=on_audio_sent)
 
 
+def realtime_api_key(api_key: str | None) -> str:
+    key: Final = (api_key or get_secret_str("ELEVENLABS_API_KEY") or "").strip()
+    if not key:
+        raise ValueError("ElevenLabs API key is required. Set ELEVENLABS_API_KEY environment variable.")
+    return key
+
+
 class ElevenLabsRealtimeConfig(BaseRealtimeConfig):
     def __init__(
         self,
@@ -472,13 +479,10 @@ class ElevenLabsRealtimeConfig(BaseRealtimeConfig):
         model: str,
         api_key: str | None = None,
     ) -> dict[str, str]:  # mutable-ok: BaseRealtimeConfig contract
-        key: Final = (api_key or get_secret_str("ELEVENLABS_API_KEY") or "").strip()
-        if not key:
-            raise ValueError("ElevenLabs API key is required. Set ELEVENLABS_API_KEY environment variable.")
-        return {**headers, "xi-api-key": key}
+        return {**headers, "xi-api-key": realtime_api_key(api_key)}
 
     def get_complete_url(self, api_base: str | None, model: str, api_key: str | None = None) -> str:
-        if not supports_realtime(model):
+        if realtime_kind(model) != "transcription":
             raise ValueError(f"Unsupported ElevenLabs realtime model: {model}")
         return build_elevenlabs_realtime_url(api_base or get_secret_str("ELEVENLABS_API_BASE"))
 

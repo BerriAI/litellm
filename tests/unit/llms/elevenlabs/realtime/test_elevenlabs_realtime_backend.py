@@ -311,3 +311,30 @@ async def test_the_keepalive_stops_quietly_once_elevenlabs_closed_the_connection
 
     assert upstream.sent == [KEEPALIVE]
     await backend.close()
+
+
+async def test_idle_dialogue_keeps_the_socket_open_without_sending_or_billing_audio() -> None:
+    sent: Final = asyncio.Event()
+    registration: Final = '{"voices":["speaker"]}'
+
+    class IdleConnection(FakeUpstream):
+        async def send(self, message: str | bytes) -> None:
+            await super().send(message)
+            if message != registration:
+                sent.set()
+                await asyncio.Event().wait()
+
+    upstream: Final = IdleConnection()
+    forwarded: Final = asyncio.Queue[str]()
+    async with ElevenLabsRealtimeBackend(
+        "wss://example.test",
+        HEADERS,
+        connect=RecordingConnect(upstream),
+        on_dialogue_sent=forwarded.put_nowait,
+        keepalive_seconds=0,
+    ) as backend:
+        await backend.send(registration)
+        await sent.wait()
+    assert upstream.sent == [registration, '{"keep_alive":true}']
+    assert forwarded.empty()
+    assert upstream.closed
