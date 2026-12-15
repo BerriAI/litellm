@@ -483,6 +483,29 @@ def test_litellm_num_retries_is_spent_once_on_each_model_when_every_model_fails(
     assert _models_requested(route) == ("first", "first", "first", "second", "second", "second")
 
 
+@pytest.mark.parametrize("sync", [True, False])
+def test_litellm_num_retries_is_spent_once_when_a_responses_call_sent_as_chat_falls_back(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync: bool
+) -> None:
+    route: Final = _route_failing_the_first_model(respx_mock, monkeypatch, fallback_status=500)
+    request: Final = {
+        "model": "openai/first",
+        "input": "hi",
+        "use_chat_completions_api": True,
+        "fallbacks": ["openai/second"],
+        "api_base": "https://fallbacks.test/v1",
+        "api_key": "unused",
+        "max_retries": 0,
+    }
+
+    with pytest.raises(litellm.APIConnectionError, match="All fallback attempts failed"):
+        _ = litellm.responses(**request) if sync else asyncio.run(litellm.aresponses(**request))
+
+    assert _models_requested(route) == ("first", "second") * 3, (
+        "the responses call owns the retries, so the chain of two models is walked 1 + 2 times"
+    )
+
+
 def test_completion_fallbacks_sync(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(

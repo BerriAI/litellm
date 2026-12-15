@@ -363,7 +363,7 @@ from collections.abc import (
     Sized,
 )
 from collections.abc import Set as AbstractSet
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
 
 from typing_extensions import assert_never
 
@@ -2096,10 +2096,19 @@ _CALL_TYPES_THE_WRAPPER_RETRIES: Final = frozenset(
 _CALL_TYPES_WITH_FALLBACK_ATTEMPTS: Final = frozenset({CallTypes.completion.value, CallTypes.acompletion.value})
 
 
-def _reads_global_num_retries(call_type: str, kwargs: Mapping[str, object]) -> bool:
-    if inside_retrying_call.get():
-        return False
-    return not (call_type in _CALL_TYPES_WITH_FALLBACK_ATTEMPTS and uses_fallbacks(kwargs))
+class _RetryOwnership(NamedTuple):
+    reads_global: bool
+    retries_itself: bool
+
+
+def _retry_ownership(call_type: str, kwargs: Mapping[str, object]) -> _RetryOwnership:
+    leaves_retries_to_fallback_attempts: Final = call_type in _CALL_TYPES_WITH_FALLBACK_ATTEMPTS and uses_fallbacks(
+        kwargs
+    )
+    return _RetryOwnership(
+        reads_global=not inside_retrying_call.get() and not leaves_retries_to_fallback_attempts,
+        retries_itself=call_type in _CALL_TYPES_THE_WRAPPER_RETRIES and not leaves_retries_to_fallback_attempts,
+    )
 
 
 def _get_wrapper_num_retries(
@@ -2614,7 +2623,7 @@ def client(original_function):
         # DO NOT MOVE THIS. It always needs to run first
         # Check if this is an async function. If so only execute the async function
         call_type: Final = _get_call_type_from_public_name(original_function.__name__)
-        reads_global: Final = _reads_global_num_retries(call_type, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
+        reads_global, retries_itself = _retry_ownership(call_type, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
         if _is_async_request(kwargs):
             # [OPTIONAL] CHECK MAX RETRIES / REQUEST
             if max_retries_per_request_hit(kwargs, litellm.num_retries_per_request):
@@ -2721,7 +2730,7 @@ def client(original_function):
             clamp_max_tokens(model, args, kwargs, call_type)
             # MODEL CALL
             try:
-                with retrying_call(retries_itself=call_type in _CALL_TYPES_THE_WRAPPER_RETRIES):
+                with retrying_call(retries_itself=retries_itself):
                     result = original_function(*args, **kwargs)
             except Exception as deployment_error:
                 report_failed_sync_fallback_attempt(kwargs, call_type, deployment_error)
@@ -2894,7 +2903,7 @@ def client(original_function):
         print_args_passed_to_litellm(original_function, args, kwargs)
         start_time: Final = datetime.datetime.now()
         call_type: Final = _get_call_type_from_public_name(original_function.__name__)
-        reads_global: Final = _reads_global_num_retries(call_type, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
+        reads_global, retries_itself = _retry_ownership(call_type, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
         result = None
         _update_response_metadata: Final[_ResponseMetadataUpdater] = litellm_utils.update_response_metadata
         logging_obj: LiteLLMLoggingObject | None = kwargs.get("litellm_logging_obj", None)
@@ -3013,7 +3022,7 @@ def client(original_function):
             )
             try:
                 async with github_copilot_shared_login_api_base(kwargs, model, call_type):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
-                    with retrying_call(retries_itself=call_type in _CALL_TYPES_THE_WRAPPER_RETRIES):
+                    with retrying_call(retries_itself=retries_itself):
                         result = await original_function(*args, **call_kwargs)
             except Exception as deployment_error:
                 _deployment_call_end_time = datetime.datetime.now()  # noqa: DTZ005  # matches the naive datetimes this whole function already times start_time/end_time with
