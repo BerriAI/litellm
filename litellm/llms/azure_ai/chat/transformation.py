@@ -176,10 +176,18 @@ def _deployment_reads_breakpoints(model: str, litellm_params: Mapping[str, objec
 
 
 _REASONING_CONTENT_MODEL_PREFIXES: Final = (AZURE_FOUNDRY_FIREWORKS_MODEL_ID_PREFIX.casefold(), "kimi-")
+_MISTRAL_MODEL_PREFIXES: Final = ("mistral", "ministral", "codestral", "pixtral", "magistral", "devstral")
 
 
 def _capability_models(model: str, base_model: str | None) -> tuple[str, ...]:
     return tuple(name.removeprefix("azure_ai/") for name in (model, base_model) if name)
+
+
+def _is_mistral_model(model: str, base_model: str | None) -> bool:
+    return any(
+        name.rsplit("/", 1)[-1].casefold().startswith(_MISTRAL_MODEL_PREFIXES)
+        for name in _capability_models(model, base_model)
+    )
 
 
 def _message_fields_to_strip(model: str, base_model: str | None) -> tuple[str, ...]:
@@ -452,6 +460,11 @@ class AzureAIStudioConfig(OpenAIConfig):
             ),
             **foundry_effort,
         }
+        if "max_completion_tokens" in mapped_params and _is_mistral_model(model, base_model):
+            return {
+                **{param: value for param, value in mapped_params.items() if param != "max_completion_tokens"},
+                "max_tokens": mapped_params["max_completion_tokens"],
+            }
         if "gpt-5-chat" not in model.rsplit("/", 1)[-1] or "max_tokens" not in mapped_params:
             return mapped_params
         return {

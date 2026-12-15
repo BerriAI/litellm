@@ -2797,6 +2797,41 @@ def test_a_custom_named_foundry_deployment_takes_its_base_models_request_shape(
     assert "reasoning_effort" not in params
 
 
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [
+        ("mistral-large-3", None),
+        ("Codestral-2501", None),
+        ("prod-chat", "azure_ai/mistral-small-2503"),
+    ],
+)
+@pytest.mark.parametrize(
+    "token_limits",
+    [
+        MappingProxyType({"max_completion_tokens": 50}),
+        MappingProxyType({"max_tokens": 10, "max_completion_tokens": 50}),
+    ],
+)
+def test_a_foundry_mistral_deployment_gets_max_completion_tokens_as_max_tokens(
+    local_model_cost_map: None, model: str, base_model: str | None, token_limits: MappingProxyType[str, int]
+) -> None:
+    params: Final = litellm.get_optional_params(
+        model=model, custom_llm_provider="azure_ai", base_model=base_model, **token_limits
+    )
+    assert params["max_tokens"] == 50
+    assert "max_completion_tokens" not in params
+
+
+def test_a_foundry_deployment_outside_the_mistral_family_keeps_max_completion_tokens(
+    local_model_cost_map: None,
+) -> None:
+    params: Final = litellm.get_optional_params(
+        model="Llama-3.3-70B-Instruct", custom_llm_provider="azure_ai", max_completion_tokens=50
+    )
+    assert params["max_completion_tokens"] == 50
+    assert "max_tokens" not in params
+
+
 _GET_WEATHER_TOOL: Final = {
     "type": "function",
     "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
