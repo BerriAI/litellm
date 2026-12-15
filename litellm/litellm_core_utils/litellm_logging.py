@@ -117,9 +117,11 @@ from litellm.litellm_core_utils.logging_utils import (
     truncate_base64_in_messages,
     truncate_base64_in_messages_async,
 )
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
+    perform_redaction,
     redact_message_input_output_from_custom_logger,
     redact_message_input_output_from_logging,
     redact_streaming_responses_for_custom_logger,
@@ -209,6 +211,7 @@ from litellm.types.utils import (
 from litellm.types.videos.main import VideoObject
 from litellm.utils import get_base_model_from_metadata, print_verbose, refresh_scheduled_pricing
 
+from ..integrations.additional_logging_utils import billed_stream_failure_usage
 from ..integrations.argilla import ArgillaLogger
 from ..integrations.arize.arize_phoenix import ArizePhoenixLogger
 from ..integrations.athina import AthinaLogger
@@ -362,7 +365,13 @@ _PREVIOUS_ATTEMPT_FAILURE_DETAILS: Final = (
     "traceback_exception",
 )
 _LOGGING_OWNED_BILLING_FIELDS: Final = frozenset(
-    {IMAGE_ANSWERS_BILLED_ON_FAILURE, IMAGE_ANSWER_TOKENS_COUNTED_ON_FAILURE, "failed_attempts_billed_on_success"}
+    {
+        IMAGE_ANSWERS_BILLED_ON_FAILURE,
+        IMAGE_ANSWER_TOKENS_COUNTED_ON_FAILURE,
+        "failed_attempts_billed_on_success",
+        "stream_guardrail_refused",
+        "stream_success_refused",
+    }
 )
 
 
@@ -2670,7 +2679,11 @@ class Logging(LiteLLMLoggingBaseClass):
         """Bill a fully streamed response on the failure log when a post-call hook rejects it."""
         usage: Final = getattr(assembled, "usage", None)
         if isinstance(usage, Usage):
-            self.record_partial_usage_for_failure(usage, self.response_cost_calculator(result=assembled) or 0.0)
+            cache_hit: Final = self.caching_details is not None and self.caching_details["cache_hit"] is True
+            if cache_hit:
+                self.model_call_details["cache_hit"] = True
+            cost: Final = 0.0 if cache_hit else self.response_cost_calculator(result=assembled) or 0.0
+            self.record_partial_usage_for_failure(usage, cost)
 
     async def dispatch_failure_handlers(
         self,
@@ -4032,10 +4045,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
                 # print standard logging payload
                 self._emit_stored_standard_logging_payload()
-        callbacks: Final = self.get_combined_callback_list(
-            dynamic_success_callbacks=self.dynamic_async_success_callbacks,
-            global_callbacks=litellm._async_success_callback,
-        )
+        callbacks: Final = self._async_success_callbacks()
 
         result = redact_message_input_output_from_logging(
             model_call_details=(self.model_call_details if hasattr(self, "model_call_details") else {}),
@@ -4226,25 +4236,64 @@ class Logging(LiteLLMLoggingBaseClass):
     async def mask_refused_stream_failure_log(self) -> None:
         if should_redact_message_logging(self.model_call_details):
             return
+        masking_failed = False  # rebind-ok: collect failures while running all masking hooks
         for callback in self._async_failure_callbacks():
             if not isinstance(callback, CustomGuardrail):
                 continue
             try:
                 await self._run_guardrail_logging_hook(callback, None)
             except Exception:  # noqa: BLE001  # one failing hook must not skip the failure log
-                verbose_logger.error(
-                    "LiteLLM.LoggingError: [Non-Blocking] Exception occurred in async_logging_hook %s",
-                    traceback.format_exc(),
-                )
+                verbose_logger.error("LiteLLM.LoggingError: Refusal logging guardrail failed, redacting logged content")
                 self._handle_callback_failure(callback=callback)
+                masking_failed = True
+        if masking_failed:
+            perform_redaction(self.model_call_details, result=None)
+            self.model_call_details.pop("optional_params", None)
 
-    def _async_failure_callbacks(self) -> tuple[str | Callable[..., object] | CustomLogger, ...]:
-        return tuple(
-            self.get_combined_callback_list(
-                dynamic_success_callbacks=self.dynamic_async_failure_callbacks,
-                global_callbacks=litellm._async_failure_callback,
-            )
+    def _async_failure_callbacks(
+        self, *, include_billing_callbacks: bool = False
+    ) -> tuple[str | Callable[..., object] | CustomLogger, ...]:
+        callbacks: Final = self.get_combined_callback_list(
+            dynamic_success_callbacks=self.dynamic_async_failure_callbacks,
+            global_callbacks=litellm._async_failure_callback,
         )
+        if not include_billing_callbacks:
+            return tuple(callbacks)
+        sync_success: Final = self.get_combined_callback_list(
+            dynamic_success_callbacks=self.dynamic_success_callbacks,
+            global_callbacks=litellm.success_callback,
+            deduplicate=False,
+        )
+        async_success: Final = self._async_success_callbacks(deduplicate=False)
+        billing_loggers: Final = (
+            openMeterLogger if isinstance(callback, str) and callback == "openmeter" else callback
+            for callback in (*sync_success, *async_success)
+        )
+        billed_failure_callbacks: Final = (
+            logger
+            for logger in billing_loggers
+            if isinstance(logger, CustomLogger) and logger.billed_stream_failure_delivery is not None
+        )
+        keyed_callbacks: Final = tuple(
+            (self._billed_stream_failure_callback_key(callback, index), callback)
+            for index, callback in enumerate((*callbacks, *billed_failure_callbacks))
+        )
+        # Keep the first registration and its position, including failure-side precedence.
+        first_by_key: Final = dict(reversed(keyed_callbacks))
+        return tuple(first_by_key[key] for key in dict.fromkeys(key for key, _ in keyed_callbacks))
+
+    @staticmethod
+    def _billed_stream_failure_callback_key(
+        callback: str | Callable[..., object] | CustomLogger, index: int
+    ) -> tuple[int] | int | type[CustomLogger]:
+        if not isinstance(callback, CustomLogger) or callback.billed_stream_failure_delivery is None:
+            return (index,)
+        logger_type: Final = type(callback)
+        if logger_type in (LagoLogger, OpenMeterLogger) or (
+            callback.billed_stream_failure_delivery == "inline" and logger_type is _get_cached_prometheus_logger()
+        ):
+            return logger_type
+        return id(callback)
 
     def _handle_callback_failure(self, callback: object):
         """
@@ -4284,6 +4333,8 @@ class Logging(LiteLLMLoggingBaseClass):
         ):
             return start_time, self.model_call_details["end_time"]
 
+        if self.stream_success_refused and not self.stream_success_claimed:
+            self.model_call_details["stream_success_refused"] = True
         self.model_call_details["log_event_type"] = "failed_api_call"
         self.model_call_details["exception"] = exception
         self.model_call_details["traceback_exception"] = (
@@ -4586,7 +4637,9 @@ class Logging(LiteLLMLoggingBaseClass):
             end_time=end_time,
         )
 
-        callbacks: Final = self._async_failure_callbacks()
+        callbacks: Final = self._async_failure_callbacks(
+            include_billing_callbacks=billed_stream_failure_usage(self.model_call_details) is not None,
+        )
 
         result: Final = None  # result sent to all loggers, init this to None incase it's not created
 
@@ -4603,12 +4656,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 if not should_run:
                     continue
                 if isinstance(callback, CustomLogger):  # custom logger class
-                    await callback.async_log_failure_event(
-                        kwargs=self.model_call_details,
-                        response_obj=result,
-                        start_time=start_time,
-                        end_time=end_time,
-                    )
+                    await self._deliver_async_failure(callback, start_time=start_time, end_time=end_time)
                 if callable(callback):  # custom logger functions
                     global customLogger
                     if customLogger is None:
@@ -4630,6 +4678,20 @@ class Logging(LiteLLMLoggingBaseClass):
                 # Track callback logging failures in Prometheus
                 self._handle_callback_failure(callback=callback)
         await flush_post_call_redis_batches()
+
+    async def _deliver_async_failure(self, callback: CustomLogger, *, start_time: object, end_time: object) -> None:
+        if (
+            callback.billed_stream_failure_delivery == "background"
+            and billed_stream_failure_usage(self.model_call_details) is not None
+        ):
+            kwargs: Final = callback.redact_standard_logging_payload_from_model_call_details(
+                model_call_details=dict(self.model_call_details)
+            )
+            event: Final = callback.prepare_billed_stream_failure_event(kwargs)
+            if event is not None:
+                GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(event)
+                return
+        await callback.async_log_failure_event(self.model_call_details, None, start_time, end_time)
 
     def get_trace_id(self, service_name: Literal["langfuse"]) -> str | None:
         """
@@ -4735,10 +4797,26 @@ class Logging(LiteLLMLoggingBaseClass):
         _filtered_failure_callbacks = self._remove_internal_litellm_callbacks(_filtered_failure_callbacks)
         return len(_filtered_failure_callbacks) > 0
 
-    def get_combined_callback_list(self, dynamic_success_callbacks: list | None, global_callbacks: list) -> list:
+    def _async_success_callbacks(
+        self, *, deduplicate: bool = True
+    ) -> Sequence[str | Callable[..., object] | CustomLogger]:
+        return self.get_combined_callback_list(
+            dynamic_success_callbacks=self.dynamic_async_success_callbacks,
+            global_callbacks=litellm._async_success_callback,
+            deduplicate=deduplicate,
+        )
+
+    def get_combined_callback_list(
+        self,
+        dynamic_success_callbacks: Sequence[str | Callable[..., object] | CustomLogger] | None,
+        global_callbacks: Sequence[str | Callable[..., object] | CustomLogger],
+        *,
+        deduplicate: bool = True,
+    ) -> list[str | Callable[..., object] | CustomLogger]:
         if dynamic_success_callbacks is None:
             return list(global_callbacks)
-        return list(dict.fromkeys(dynamic_success_callbacks + global_callbacks))
+        combined: Final = (*dynamic_success_callbacks, *global_callbacks)
+        return list(dict.fromkeys(combined)) if deduplicate else list(combined)
 
     def _remove_internal_litellm_callbacks(self, callbacks: list) -> list:
         """

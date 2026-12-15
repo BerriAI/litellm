@@ -2,9 +2,9 @@
 #    On success, logs events to Promptlayer
 import re
 import traceback
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Coroutine, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Optional
 
 from pydantic import BaseModel
 
@@ -64,6 +64,7 @@ _BASE64_INLINE_PATTERN: Final = re.compile(
 
 
 class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callback#callback-class
+    billed_stream_failure_delivery: ClassVar[Literal["inline", "background"] | None] = None
     # Class variables or attributes
     server_fulfilled_tool_names: ClassVar[frozenset[str]] = frozenset()
 
@@ -189,6 +190,9 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         pass
+
+    def prepare_billed_stream_failure_event(self, kwargs: Mapping[str, object]) -> Coroutine[object, None, None] | None:
+        return None
 
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
         pass
