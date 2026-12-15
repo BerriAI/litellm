@@ -2859,6 +2859,55 @@ def test_a_foundry_deployment_outside_the_mistral_family_keeps_max_completion_to
     assert "max_tokens" not in params
 
 
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [
+        ("mistral-team-o3", "azure_ai/o3"),
+        ("mistral-team-o4", "azure/o4-mini"),
+        ("mistral-large-3", "azure_ai/Llama-3.3-70B-Instruct"),
+        ("model_router/mistral-router", None),
+    ],
+)
+def test_a_deployment_named_like_mistral_that_serves_another_model_keeps_max_completion_tokens(
+    model: str, base_model: str | None
+) -> None:
+    params: Final = litellm.get_optional_params(
+        model=model, custom_llm_provider="azure_ai", base_model=base_model, max_completion_tokens=50
+    )
+
+    assert {name: params.get(name) for name in ("max_tokens", "max_completion_tokens")} == {
+        "max_tokens": None,
+        "max_completion_tokens": 50,
+    }
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("model", "base_model", "sent"),
+    [
+        ("mistral-large-3", None, None),
+        ("Codestral-2501", None, None),
+        ("prod-chat", "azure_ai/mistral-small-2503", None),
+        ("mistral-not-in-the-cost-map", None, None),
+        ("Llama-3.3-70B-Instruct", None, {"include_usage": True}),
+        ("mistral-team-o3", "azure_ai/o3", {"include_usage": True}),
+    ],
+)
+def test_stream_options_reach_only_the_foundry_deployments_that_accept_them(
+    model: str, base_model: str | None, sent: dict[str, bool] | None
+) -> None:
+    params: Final = litellm.get_optional_params(
+        model=model,
+        custom_llm_provider="azure_ai",
+        base_model=base_model,
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+
+    assert params.get("stream_options") == sent
+
+
 _GET_WEATHER_TOOL: Final = {
     "type": "function",
     "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},

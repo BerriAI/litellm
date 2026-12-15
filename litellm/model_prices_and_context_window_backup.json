@@ -13774,7 +13774,8 @@
         ],
         "supports_max_completion_tokens": false,
         "supports_native_streaming": true,
-        "supports_pdf_input": false
+        "supports_pdf_input": false,
+        "supports_stream_options": false
     },
     "azure_ai/FLUX-1.1-pro": {
         "successor_model": "azure_ai/flux.2-pro",
@@ -14922,6 +14923,7 @@
         "supports_function_calling": true,
         "supports_max_completion_tokens": false,
         "supports_pdf_input": false,
+        "supports_stream_options": false,
         "supports_tool_choice": true
     },
     "azure_ai/mistral-large-latest": {
@@ -14935,6 +14937,7 @@
         "supports_function_calling": true,
         "supports_max_completion_tokens": false,
         "supports_pdf_input": false,
+        "supports_stream_options": false,
         "supports_tool_choice": true
     },
     "azure_ai/mistral-large-3": {
@@ -14948,6 +14951,7 @@
         "supports_function_calling": true,
         "supports_max_completion_tokens": false,
         "supports_pdf_input": false,
+        "supports_stream_options": false,
         "supports_tool_choice": true,
         "supports_vision": true
     },
@@ -14965,6 +14969,7 @@
         "supports_function_calling": true,
         "supports_max_completion_tokens": false,
         "supports_pdf_input": false,
+        "supports_stream_options": false,
         "supports_tool_choice": true
     },
     "azure_ai/mistral-nemo": {
@@ -14980,7 +14985,8 @@
         "source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/retired-models",
         "supports_function_calling": true,
         "supports_max_completion_tokens": false,
-        "supports_pdf_input": false
+        "supports_pdf_input": false,
+        "supports_stream_options": false
     },
     "azure_ai/mistral-small-2503": {
         "deprecation_date": "2027-02-15",
@@ -14995,6 +15001,7 @@
         "supports_function_calling": true,
         "supports_max_completion_tokens": false,
         "supports_pdf_input": false,
+        "supports_stream_options": false,
         "supports_tool_choice": true,
         "supports_vision": true
     },
@@ -78698,6 +78705,7 @@
         "supports_max_completion_tokens": false,
         "supports_pdf_input": false,
         "supports_response_schema": true,
+        "supports_stream_options": false,
         "supports_vision": true
     },
     "azure_ai/deepseek-r1": {
@@ -112587,6 +112595,7 @@
         "supports_pdf_input": false,
         "supports_reasoning": true,
         "supports_response_schema": true,
+        "supports_stream_options": false,
         "supports_tool_choice": true,
         "supports_vision": true
     },
