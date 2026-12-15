@@ -326,7 +326,7 @@ class CategoryFileData(TypedDict, total=False):
 
 def _contains_whole_phrase(phrase: str, text: str) -> bool:
     leading_boundary: Final = r"\b" if re.match(r"\w", phrase) else ""
-    trailing_boundary: Final = r"(?!\d)" if phrase[-1:].isdigit() else r"\b" if re.search(r"\w$", phrase) else ""
+    trailing_boundary: Final = r"\b" if re.search(r"\w$", phrase) else ""
     return re.search(leading_boundary + re.escape(phrase) + trailing_boundary, text) is not None
 
 

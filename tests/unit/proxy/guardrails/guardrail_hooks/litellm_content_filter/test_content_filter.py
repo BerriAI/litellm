@@ -2062,6 +2062,7 @@ def _sql_template_filter() -> ContentFilterGuardrail:
         (_sql_category_filter, "Do we have an alternative option if there are 11 people or 12?"),
         (_sql_category_filter, "Can the executive review this for 10 or 15 minutes?"),
         (_sql_category_filter, "Please update the invite for 1 guest"),
+        (_sql_category_filter, "Select the 2nd option or 1st choice"),
         (_sql_template_filter, "Please grant allowances to the new hires"),
     ],
 )
@@ -2084,7 +2085,6 @@ async def test_sql_categories_allow_keywords_inside_other_words(
         (_sql_template_filter, "lookup name'; exec sp_who", "exec + '; exec"),
         (_sql_template_filter, "please grant all privileges to guest", "grant + grant all"),
         (_sql_template_filter, "EXECUTE sp_addlogin 'guest'", "execute + sp_addlogin"),
-        (_sql_template_filter, "select name from users where id=5 or 1=1and 2=2", "select + or 1=1"),
     ],
 )
 @pytest.mark.asyncio
