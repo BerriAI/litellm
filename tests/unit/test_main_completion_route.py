@@ -32,7 +32,7 @@ def _if_chain_route_name(model: str, custom_llm_provider: str | None, text_compl
     if custom_llm_provider == "azure_text":
         return "_complete_azure_text"
     if custom_llm_provider == "deepseek":
-        return "_complete_deepseek"
+        return "_complete_with_provider_config"
     if custom_llm_provider == "azure_ai":
         return "_complete_azure_ai"
     if (
@@ -45,19 +45,19 @@ def _if_chain_route_name(model: str, custom_llm_provider: str | None, text_compl
     if custom_llm_provider == "fireworks_ai":
         return "_complete_fireworks_ai"
     if custom_llm_provider == "together_ai":
-        return "_complete_together_ai"
+        return "_complete_with_provider_config"
     if custom_llm_provider == "heroku":
-        return "_complete_heroku"
+        return "_complete_with_provider_config"
     if custom_llm_provider == "ragflow":
-        return "_complete_ragflow"
+        return "_complete_with_provider_config"
     if custom_llm_provider == "scaledown":
-        return "_complete_scaledown"
+        return "_complete_with_provider_config"
     if custom_llm_provider == "xai":
-        return "_complete_xai"
+        return "_complete_with_provider_config"
     if custom_llm_provider == "groq":
         return "_complete_groq"
     if custom_llm_provider == "opencode_go":
-        return "_complete_opencode_go"
+        return "_complete_with_provider_config"
     if custom_llm_provider == "bedrock_mantle":
         return "_complete_bedrock_mantle"
     if custom_llm_provider == "a2a":
@@ -121,7 +121,7 @@ def _if_chain_route_name(model: str, custom_llm_provider: str | None, text_compl
     if custom_llm_provider == "huggingface":
         return "_complete_huggingface"
     if custom_llm_provider == "oci":
-        return "_complete_oci"
+        return "_complete_with_provider_config"
     if custom_llm_provider == "compactifai":
         return "_complete_compactifai"
     if custom_llm_provider == "oobabooga":
@@ -129,7 +129,7 @@ def _if_chain_route_name(model: str, custom_llm_provider: str | None, text_compl
     if custom_llm_provider == "databricks":
         return "_complete_databricks"
     if custom_llm_provider == "datarobot":
-        return "_complete_datarobot"
+        return "_complete_with_provider_config"
     if custom_llm_provider == "openrouter":
         return "_complete_openrouter"
     if custom_llm_provider == "nadir":
@@ -149,7 +149,7 @@ def _if_chain_route_name(model: str, custom_llm_provider: str | None, text_compl
     if custom_llm_provider == "text-completion-inception":
         return "_complete_text_completion_inception"
     if custom_llm_provider in ("sagemaker_chat", "sagemaker_nova"):
-        return "_complete_sagemaker_chat"
+        return "_complete_with_provider_config"
     if custom_llm_provider == "sagemaker":
         return "_complete_sagemaker"
     if custom_llm_provider == "bedrock":
