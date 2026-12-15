@@ -258,13 +258,11 @@ class _CostRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.costs: tuple[object, ...] = ()
-        self.logged_usages: tuple[object, ...] = ()
 
     async def async_log_success_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
         self.costs = (*self.costs, kwargs.get("response_cost"))
-        self.logged_usages = (*self.logged_usages, getattr(response_obj, "usage", None))
 
 
 _COST_OPT_IN_HEADER: Final = {"proxy_server_request": {"headers": {"X-LiteLLM-Include-Cost-In-Streaming-Usage": "true"}}}
@@ -275,7 +273,7 @@ async def _streamed_terminal_usage(
     iterator_cls: type[InteractionsAPIStreamingIterator] | type[SyncInteractionsAPIStreamingIterator],
     terminal_event: dict[str, object],
     litellm_params: dict[str, object],
-) -> tuple[dict[str, object] | None, tuple[object, ...], tuple[object, ...]]:
+) -> tuple[dict[str, object] | None, tuple[object, ...], object]:
     recorder: Final = _CostRecorder()
     logging_obj: Final = LitellmLogging(
         model="gemini/gemini-3.1-pro-preview",
@@ -302,7 +300,9 @@ async def _streamed_terminal_usage(
     terminal: Final = await _first_event(iterator)
     await drain_logging_tasks()
     usage: Final = (terminal.interaction or {}).get("usage") or terminal.usage
-    return (usage if isinstance(usage, dict) else None), recorder.costs, recorder.logged_usages
+    kept: Final = iterator.completed_response
+    kept_usage: Final = ((kept.interaction or {}).get("usage") or kept.usage) if kept else None
+    return (usage if isinstance(usage, dict) else None), recorder.costs, kept_usage
 
 
 @pytest.mark.asyncio
@@ -324,16 +324,16 @@ async def test_opted_in_stream_reports_the_logged_cost_on_its_terminal_usage(
 ) -> None:
     monkeypatch.setattr(litellm, "include_cost_in_streaming_usage", opt_in == "global_flag")
 
-    usage, logged_costs, logged_usages = await _streamed_terminal_usage(
+    usage, logged_costs, provider_usage = await _streamed_terminal_usage(
         iterator_cls, terminal_event, _COST_OPT_IN_HEADER if opt_in == "request_header" else {}
     )
 
     assert usage is not None
     assert isinstance(usage.get("cost"), float) and usage["cost"] > 0, usage
     assert {key: value for key, value in usage.items() if key != "cost"} == _COMPLETED_USAGE
+    assert provider_usage == _COMPLETED_USAGE
     if iterator_cls is InteractionsAPIStreamingIterator:
         assert logged_costs == (usage["cost"],)
-        assert logged_usages == (_COMPLETED_USAGE,)
 
 
 @pytest.mark.asyncio
