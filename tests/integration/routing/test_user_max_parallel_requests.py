@@ -8,16 +8,21 @@ import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Final
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import jwt
+import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from jwt.algorithms import RSAAlgorithm
 
 from tests.integration._support.client import Gateway, Scenario, eventually
 from tests.integration._support.mcp import McpCaller, mcp_peer, register_mcp, tool_calls
 from tests.integration._support.oauth_server import oauth_server
 from tests.integration._support.openai_wire import chat_reply
+from tests.integration._support.process import owned_proxy
 from tests.integration._support.wire import Reply, Request, wire_server
 
 HELD_REPLY_SECONDS: Final = 30
@@ -26,6 +31,7 @@ FAIL: Final = "fail this call"
 QUICK: Final = "answer this call"
 HELD_TOOL_SECONDS: Final = 15
 CLIENT_REDIRECT: Final = "http://127.0.0.1:9/cb"
+JWT_KEY_ID: Final = "user-cap-signing-key"
 
 
 def _provider(release: threading.Event) -> Callable[[Request], Reply]:
@@ -244,3 +250,84 @@ def test_user_cap_holds_a_dcr_login_to_one_mcp_tool_call_at_a_time(gateway: Gate
             lambda: caller.call(f"{alias}-add", {"a": 2, "b": 3}), lambda outcome: outcome.ok, seconds=30
         )
         assert served.text == "5", served.raw
+
+
+def _provider_listing_no_models(release: threading.Event) -> Callable[[Request], Reply]:
+    chat: Final = _provider(release)
+
+    def respond(request: Request) -> Reply:
+        if request.method == "GET":
+            return Reply(body=json.dumps({"object": "list", "data": []}).encode())
+        return chat(request)
+
+    return respond
+
+
+def _jwt_proxy_config(directory: Path, model: str, provider_url: str) -> Path:
+    config: Final = directory / "user_cap_jwt_config.yaml"
+    config.write_text(
+        json.dumps(
+            {
+                "model_list": [
+                    {
+                        "model_name": model,
+                        "litellm_params": {"model": "openai/gpt-4o-mini", "api_base": provider_url, "api_key": "sk-x"},
+                    }
+                ],
+                "general_settings": {
+                    "master_key": "os.environ/LITELLM_MASTER_KEY",
+                    "database_url": "os.environ/DATABASE_URL",
+                    "enable_jwt_auth": True,
+                    "litellm_jwtauth": {"user_id_jwt_field": "sub", "user_id_upsert": False},
+                },
+                "router_settings": {"disable_cooldowns": True},
+            }
+        )
+    )
+    return config
+
+
+@pytest.mark.shares_worker_state
+def test_user_cap_counts_the_users_jwt_and_key_against_one_slot(gateway: Gateway, tmp_path: Path) -> None:
+    signing_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk: Final = json.loads(RSAAlgorithm.to_jwk(signing_key.public_key()))
+    jwks: Final = json.dumps({"keys": [{**jwk, "kid": JWT_KEY_ID, "use": "sig", "alg": "RS256"}]}).encode()
+    release: Final = threading.Event()
+    model: Final = "user-cap-jwt-" + uuid.uuid4().hex
+    with (
+        wire_server(lambda request: Reply(body=jwks)) as issuer,
+        wire_server(_provider_listing_no_models(release)) as wire,
+        owned_proxy(
+            gateway,
+            tmp_path,
+            {"JWT_PUBLIC_KEY_URL": issuer.url + "/jwks"},
+            config=_jwt_proxy_config(tmp_path, model, wire.url),
+        ) as candidate,
+        candidate.scenario() as scenario,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        user: Final = scenario.user(max_parallel_requests=1)
+        key: Final = scenario.key(models=[model], user_id=user)
+        now: Final = int(time.time())
+        token: Final = jwt.encode(
+            {"sub": user, "iat": now, "exp": now + 600}, signing_key, algorithm="RS256", headers={"kid": JWT_KEY_ID}
+        )
+        other_user: Final = scenario.user(max_parallel_requests=1)
+        other_token: Final = jwt.encode(
+            {"sub": other_user, "iat": now, "exp": now + 600},
+            signing_key,
+            algorithm="RS256",
+            headers={"kid": JWT_KEY_ID},
+        )
+        wire.drain()
+        held: Final = pool.submit(_chat, candidate, model, key, HOLD)
+        try:
+            eventually(wire.received.qsize, lambda count: count == 1)
+            refused: Final = _chat(candidate, model, token)
+            assert refused.status_code == 429, refused.text
+            assert wire.received.qsize() == 1, "the refused JWT call must not reach the provider"
+            assert _status(candidate, model, other_token) == 200, "another user's JWT keeps its own slot"
+        finally:
+            release.set()
+        assert held.result().status_code == 200
+        eventually(lambda: _status(candidate, model, token), lambda status: status == 200)
