@@ -13,18 +13,19 @@ import pytest
 SCRIPT_PATH: Final = Path(__file__).resolve().parent / "check_example_pii.py"
 _SPEC: Final = importlib.util.spec_from_file_location("check_example_pii", SCRIPT_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
-checks = importlib.util.module_from_spec(_SPEC)
+checks: Final = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = checks
 _SPEC.loader.exec_module(checks)
 
 TEAM_EMAIL: Final = "jane" + "@" + "berri.ai"
 ENCODED_TEAM_EMAIL: Final = "jane" + "%40" + "berri.ai"
-GMAIL: Final = "jane.doe" + "@" + "gmail.com"
+PERSONAL_EMAIL: Final = "jane.doe" + "@" + "corp.internal"
 LOOKALIKE_NOREPLY: Final = "user" + "@" + "evilnoreply.github.com"
-REAL_PHONE: Final = "+1 412-" + "612-9992"
+REAL_PHONE: Final = "+1 099-" + "612-9992"
 REAL_KEY: Final = "sk-" + "tXL0wt5lOOVK" + "9sfY2UacA"
 DIGIT_FREE_KEY: Final = "sk-" + "tXLawtflOOVK" + "bsfYAUacA"
 REDIS_URL: Final = "redis://" + "default" + ":" + "pass" + "word" + "@cache.internal.net:6379"
+DATABASE_URL_LINE: Final = "DATABASE_URL=postgresql://admin:" + "pw" + "@db.corp.io:5432/litellm"
 
 
 def _git(root: Path, *args: str) -> None:
@@ -50,7 +51,7 @@ def _write(root: Path, rel_path: str, content: str) -> None:
 
 def test_team_personal_and_percent_encoded_addresses_are_flagged() -> None:
     assert checks.example_pii_kinds(f'-d \'{{"user_email": "{TEAM_EMAIL}"}}\'') == ("email address",)
-    assert checks.example_pii_kinds(f"contact {GMAIL}") == ("email address",)
+    assert checks.example_pii_kinds(f"contact {PERSONAL_EMAIL}") == ("email address",)
     assert checks.example_pii_kinds(
         f"curl -X GET 'http://localhost:4000/user/info?user_id={ENCODED_TEAM_EMAIL}'"
     ) == ("email address",)
@@ -70,6 +71,9 @@ def test_team_personal_and_percent_encoded_addresses_are_flagged() -> None:
         "1+someone@users.noreply.github.com",
         "postgresql://<user>:<password>@db.internal.svc:5432/litellm",
         REDIS_URL,
+        DATABASE_URL_LINE,
+        "owner support@litellm.ai",
+        'DEFAULT_LITELLM_EMAIL = "notifications@alerts.litellm.ai"',
         '@router.post("/key/generate")',
     ],
 )
@@ -79,7 +83,7 @@ def test_example_domains_public_inboxes_and_connection_strings_pass(line: str) -
 
 def test_addresses_in_url_path_or_query_are_flagged() -> None:
     assert checks.example_pii_kinds(f"https://dashboard.example.com/users/{TEAM_EMAIL}") == ("email address",)
-    assert checks.example_pii_kinds(f"https://app.example.com/invite?email={GMAIL}") == ("email address",)
+    assert checks.example_pii_kinds(f"https://app.example.com/invite?email={PERSONAL_EMAIL}") == ("email address",)
 
 
 def test_real_phone_numbers_are_flagged_and_555_numbers_pass() -> None:
@@ -91,15 +95,27 @@ def test_real_phone_numbers_are_flagged_and_555_numbers_pass() -> None:
 def test_random_looking_keys_are_flagged_and_placeholders_pass() -> None:
     assert checks.example_pii_kinds(f'"key": "{REAL_KEY}"') == ("key",)
     assert checks.example_pii_kinds(f'"key": "{DIGIT_FREE_KEY}"') == ("key",)
-    for line in (
-        "sk-your-key",
-        "sk-your-virtual-key-here",
-        "sk-test-example-key-123",
-        "sk-ExamplePlaceholderKey",
-        "sk-ant-api03-YOUR-KEY-HERE",
-        "sk-proj-XXXXXXXXXXXXXXXX1a",
+    for suffix in (
+        "your-key",
+        "your-virtual-key-here",
+        "test-example-key-123",
+        "ExamplePlaceholderKey",
+        "ant-api03-YOUR-KEY-HERE",
+        "proj-XXXXXXXXXXXXXXXX1a",
     ):
-        assert checks.example_pii_kinds(line) == (), line
+        assert checks.example_pii_kinds("sk-" + suffix) == (), suffix
+
+
+def test_keys_without_mixed_case_are_flagged_and_low_entropy_or_sequential_placeholders_pass() -> None:
+    assert checks.example_pii_kinds("sk-" + "9f86d081884c7d65" + "9a2feaa0c55ad015") == ("key",)
+    assert checks.example_pii_kinds("sk-" + "q8w3e9r2t7y4u1i6o5p0a9s8d7f6g5h4j3k2l1z0x9c8v7b6") == ("key",)
+    assert checks.example_pii_kinds("sk-" + "abababab12121212") == ()
+    assert checks.example_pii_kinds("sk-" + "1234tokenvaluexyzQ") == ()
+
+
+@pytest.mark.parametrize("number", ["+1" + "0996129992", "(099)" + "612-9992", "1-099-" + "612-9992"])
+def test_compact_parenthesized_and_leading_one_phone_numbers_are_flagged(number: str) -> None:
+    assert checks.example_pii_kinds(f"call {number}") == ("phone number",)
 
 
 def test_marker_skips_the_line() -> None:
@@ -113,7 +129,7 @@ def test_only_added_lines_in_proxy_and_generated_types_are_reported(tmp_path: Pa
     _write(tmp_path, "litellm/proxy/_lazy_openapi_snapshot.json", '{"paths": {}}\n')
     _commit_all(tmp_path)
 
-    _write(tmp_path, "litellm/proxy/_types.py", f'OLD = "{TEAM_EMAIL}"\nNEW = "{GMAIL}"\n')
+    _write(tmp_path, "litellm/proxy/_types.py", f'OLD = "{TEAM_EMAIL}"\nNEW = "{PERSONAL_EMAIL}"\n')
     _write(
         tmp_path,
         "litellm/ui/litellm-dashboard/src/lib/http/schema.d.ts",
@@ -124,7 +140,7 @@ def test_only_added_lines_in_proxy_and_generated_types_are_reported(tmp_path: Pa
         "litellm/proxy/_lazy_openapi_snapshot.json",
         f'{{"description": "Contact {TEAM_EMAIL}"}}\n',
     )
-    _write(tmp_path, "litellm/proxy/_experimental/out/chunk.js", f'const x = "{GMAIL}";\n')
+    _write(tmp_path, "litellm/proxy/_experimental/out/chunk.js", f'const x = "{PERSONAL_EMAIL}";\n')
     _write(tmp_path, "litellm/proxy/new_endpoint.py", f'"""Key {REAL_KEY}"""\n')
 
     findings: Final = checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path)
@@ -143,7 +159,7 @@ def test_added_lines_starting_with_plus_signs_are_checked(tmp_path: Path) -> Non
     _write(tmp_path, "litellm/proxy/endpoints.py", '"""Doc"""\n')
     _commit_all(tmp_path)
 
-    _write(tmp_path, "litellm/proxy/endpoints.py", f'"""Doc\n++ {GMAIL}\nNew {TEAM_EMAIL}\n"""\n')
+    _write(tmp_path, "litellm/proxy/endpoints.py", f'"""Doc\n++ {PERSONAL_EMAIL}\nNew {TEAM_EMAIL}\n"""\n')
     findings: Final = checks.example_pii_findings("HEAD", ("litellm/proxy",), repo_root=tmp_path)
     assert not isinstance(findings, checks.DiffError)
     assert sorted((f.path, f.line_no) for f in findings) == [
@@ -159,7 +175,7 @@ def test_diff_prefix_settings_do_not_hide_added_lines(tmp_path: Path, setting: s
     _write(tmp_path, "litellm/proxy/endpoints.py", '"""Doc"""\n')
     _commit_all(tmp_path)
 
-    _write(tmp_path, "litellm/proxy/endpoints.py", f'"""Doc\nNew {GMAIL}\n"""\n')
+    _write(tmp_path, "litellm/proxy/endpoints.py", f'"""Doc\nNew {PERSONAL_EMAIL}\n"""\n')
     findings: Final = checks.example_pii_findings("HEAD", ("litellm/proxy",), repo_root=tmp_path)
     assert not isinstance(findings, checks.DiffError)
     assert [(f.path, f.line_no) for f in findings] == [("litellm/proxy/endpoints.py", 2)]
@@ -173,8 +189,8 @@ def test_filenames_with_spaces_accents_tabs_and_quotes_are_checked(tmp_path: Pat
     _commit_all(tmp_path)
 
     for name in names:
-        _write(tmp_path, f"litellm/proxy/{name}", f'"""Doc\nNew {GMAIL}\n"""\n')
-        _write(tmp_path, f"litellm/proxy/new {name}", f'"""New {GMAIL}"""\n')
+        _write(tmp_path, f"litellm/proxy/{name}", f'"""Doc\nNew {PERSONAL_EMAIL}\n"""\n')
+        _write(tmp_path, f"litellm/proxy/new {name}", f'"""New {PERSONAL_EMAIL}"""\n')
 
     findings: Final = checks.example_pii_findings("HEAD", ("litellm/proxy",), repo_root=tmp_path)
     assert not isinstance(findings, checks.DiffError)
@@ -204,3 +220,45 @@ def test_cli_output_does_not_repeat_flagged_values(tmp_path: Path) -> None:
     assert "example-pii (3):" in result.stdout
     for value in (TEAM_EMAIL, REAL_PHONE, REAL_KEY, REAL_KEY[3:]):
         assert value not in combined, value
+
+
+def test_cli_reports_a_base_git_cannot_diff_against(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _commit_all(tmp_path)
+
+    result: Final = subprocess.run(
+        [sys.executable, "-I", str(SCRIPT_PATH), "--base=no-such-ref", f"--repo-root={tmp_path}"],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1
+    assert "cannot diff against `no-such-ref`" in result.stderr
+
+
+def test_published_route_folders_outside_proxy_are_checked(tmp_path: Path) -> None:
+    published: Final = (
+        "litellm/enterprise/litellm_enterprise/proxy/audit_endpoints.py",
+        "litellm/integrations/lens/proxy/lens_endpoints.py",
+        "litellm/types/proxy/guardrails/vendor.py",
+    )
+    _init_repo(tmp_path)
+    _commit_all(tmp_path)
+    for rel_path in (*published, "litellm/llms/vendor/chat.py"):
+        _write(tmp_path, rel_path, f'"""Contact {PERSONAL_EMAIL}"""\n')
+
+    findings: Final = checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path)
+    assert not isinstance(findings, checks.DiffError)
+    assert sorted(f.path for f in findings) == sorted(published)
+
+
+def test_non_utf8_bytes_in_a_changed_file_do_not_stop_the_check(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _write(tmp_path, "litellm/proxy/rates.csv", "name\n")
+    _write(tmp_path, "litellm/proxy/endpoints.py", '"""Doc"""\n')
+    _commit_all(tmp_path)
+    (tmp_path / "litellm/proxy/rates.csv").write_bytes(b"name\ncaf\xe9\n")
+    _write(tmp_path, "litellm/proxy/endpoints.py", f'"""Doc\nNew {PERSONAL_EMAIL}\n"""\n')
+
+    findings: Final = checks.example_pii_findings("HEAD", ("litellm/proxy",), repo_root=tmp_path)
+    assert not isinstance(findings, checks.DiffError)
+    assert [(f.path, f.line_no) for f in findings] == [("litellm/proxy/endpoints.py", 2)]
