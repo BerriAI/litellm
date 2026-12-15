@@ -467,6 +467,7 @@ class LLMCallSpanData:
     routing_attributes: Mapping[str, RoutingAttributeValue] = field(default_factory=lambda: MappingProxyType({}))
     cache_hit: bool | None = None
     saved_cache_cost: float | None = None
+    used_client_oauth_token: bool | None = None
 
     @classmethod
     def from_standard_logging_payload(
@@ -548,6 +549,9 @@ class LLMCallSpanData:
             embedding_output=embedding_output if capture_content else None,
             routing_attributes=routing_decision_attributes(decision),
             cache_hit=cache_hit,
+            used_client_oauth_token=(
+                metadata["used_client_oauth_token"] if metadata and "used_client_oauth_token" in metadata else None
+            ),
             saved_cache_cost=as_float(payload.get("saved_cache_cost")) if cache_hit else None,  # pyright: ignore[reportUnknownMemberType]  # TypedDict .get on a str key is partially unknown
         )
 

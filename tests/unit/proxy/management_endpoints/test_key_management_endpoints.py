@@ -19399,6 +19399,80 @@ async def test_update_key_non_admin_omits_permissions_succeeds(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [{}, {"allow_pii_controls": True}, None], ids=["empty", "non_empty", "null_column"])
+async def test_update_key_non_admin_resending_stored_permissions_succeeds(monkeypatch, stored):
+    mock_prisma_client = AsyncMock()
+    mock_prisma_client.jsonify_object = lambda data: data
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+
+    existing_key_row = _make_personal_key_row_for_alice()
+    existing_key_row.permissions = stored
+
+    raised: HTTPException | None = None
+    try:
+        await _validate_update_key_data(
+            data=UpdateKeyRequest(key="sk-alice-personal", tpm_limit=42, permissions=dict(stored or {})),
+            existing_key_row=existing_key_row,
+            user_api_key_dict=_make_alice_internal_user(),
+            llm_router=None,
+            premium_user=True,
+            prisma_client=mock_prisma_client,
+            user_api_key_cache=MagicMock(),
+        )
+    except HTTPException as exc:
+        raised = exc
+    assert raised is None, f"resending stored permissions {stored!r} was rejected: {raised.detail}"
+
+
+@pytest.mark.asyncio
+async def test_prepare_key_update_data_does_not_rewrite_resent_stored_permissions():
+    existing_key_row = _make_personal_key_row_for_alice()
+    existing_key_row.permissions = {"allow_pii_controls": True}
+
+    prepared = await prepare_key_update_data(
+        data=UpdateKeyRequest(key="sk-alice-personal", tpm_limit=42, permissions={"allow_pii_controls": True}),
+        existing_key_row=existing_key_row,
+    )
+
+    assert prepared["tpm_limit"] == 42
+    assert "permissions" not in prepared
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [
+        ({"allow_pii_controls": True}, {"allow_pii_controls": False}),
+        ({"allow_pii_controls": True}, {"allow_pii_controls": 1}),
+        ({"allow_pii_controls": True}, {}),
+        ({}, {"allow_pii_controls": True}),
+        ({}, None),
+    ],
+    ids=["value_changed", "int_for_bool", "cleared", "added", "null"],
+)
+async def test_update_key_non_admin_changing_stored_permissions_rejected(monkeypatch, stored, sent):
+    mock_prisma_client = AsyncMock()
+    mock_prisma_client.jsonify_object = lambda data: data
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+
+    existing_key_row = _make_personal_key_row_for_alice()
+    existing_key_row.permissions = stored
+
+    with pytest.raises(HTTPException) as exc:
+        await _validate_update_key_data(
+            data=UpdateKeyRequest(key="sk-alice-personal", permissions=sent),
+            existing_key_row=existing_key_row,
+            user_api_key_dict=_make_alice_internal_user(),
+            llm_router=None,
+            premium_user=True,
+            prisma_client=mock_prisma_client,
+            user_api_key_cache=MagicMock(),
+        )
+    assert exc.value.status_code == 403
+    assert exc.value.detail == {"error": "Only proxy admins can set `permissions`."}
+
+
+@pytest.mark.asyncio
 async def test_update_key_admin_can_set_permissions(monkeypatch):
     """`_validate_update_key_data` accepts a PROXY_ADMIN caller for every
     shape of `permissions` in the request body."""
@@ -25547,6 +25621,60 @@ def test_key_health_failure_body_carries_a_json_null_param():
     assert "callback_name is required in key_logging" in error["message"]
     assert error["type"] == "internal_server_error"
     assert error["param"] is None
+
+
+def test_update_key_missing_selector_lists_fleet_key_id() -> None:
+    with pytest.raises(ValidationError, match="one of key, key_alias, or fleet_key_id must be provided"):
+        UpdateKeyRequest.model_validate({})
+
+
+@pytest.mark.asyncio
+async def test_update_key_audits_only_the_managed_fleet_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import Request
+
+    from litellm.proxy.management_endpoints.key_management_endpoints import update_key_fn
+    from litellm.proxy.management_helpers.audit_logs import drain_audit_tasks
+
+    regional_key_id: Final = str(uuid4())
+    key_hash: Final = hash_token("regional fixture")
+    existing_key: Final = LiteLLM_VerificationToken(
+        key_id=regional_key_id,
+        token=key_hash,
+        key_alias="fleet-proof-key",
+        rpm_limit=42,
+        tpm_limit=100,
+        max_budget=12,
+        metadata={"private": "not part of the audit"},
+    )
+    prisma_client: Final = MagicMock()
+    key_table: Final = prisma_client.writer_db.litellm_verificationtoken
+    key_table.find_unique = AsyncMock(return_value=existing_key)
+    key_table.update_many = AsyncMock(return_value=1)
+    audit_insert: Final = AsyncMock()
+    prisma_client.db.litellm_auditlog.create = audit_insert
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setattr("litellm.store_audit_logs", True)
+
+    response: Final = await update_key_fn(
+        request=MagicMock(spec=Request),
+        data=UpdateKeyRequest(fleet_key_id=regional_key_id, rpm_limit=0, tpm_limit=None),
+        user_api_key_dict=UserAPIKeyAuth(user_id="fleet-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        litellm_changed_by=None,
+    )
+    await drain_audit_tasks()
+
+    assert response.status_code == 204
+    audit_insert.assert_awaited_once()
+    audit_row: Final = audit_insert.await_args.kwargs["data"]
+    assert (audit_row["action"], audit_row["table_name"], audit_row["object_id"], audit_row["changed_by"]) == (
+        "updated",
+        "LiteLLM_VerificationToken",
+        key_hash,
+        "fleet-admin",
+    )
+    assert json.loads(audit_row["before_value"]) == {"rpm_limit": 42, "tpm_limit": 100}
+    assert json.loads(audit_row["updated_values"]) == {"rpm_limit": 0, "tpm_limit": None}
 
 
 @pytest.mark.asyncio

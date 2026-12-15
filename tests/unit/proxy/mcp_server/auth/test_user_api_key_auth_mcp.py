@@ -6586,6 +6586,7 @@ async def test_get_allowed_mcp_servers_for_team_expands_all_proxy_sentinel_dynam
         LiteLLM_TeamTable,
         SpecialMCPServerName,
     )
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
     from litellm.proxy.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
     )
@@ -6634,7 +6635,7 @@ async def test_get_allowed_mcp_servers_for_team_expands_all_proxy_sentinel_dynam
         _start_patches(patches)
         try:
             result = await MCPRequestHandler._get_allowed_mcp_servers_for_team(auth)
-            assert set(result) == {"srv-x", "srv-y"}
+            assert set(result) == {"srv-x", "srv-y", ARTIFACTS_MCP_ID}
 
             global_mcp_server_manager.registry["srv-z"] = MCPServer(
                 server_id="srv-z",
@@ -10057,7 +10058,7 @@ class TestAdmittedSubjectPerTeamOrgCap:
         # patch missed (it returned the full registry before capping).
         assert set(result) == {"srv1"}
 
-    async def test_fresh_org_ceiling_reflects_revocation_between_team_checks(
+    async def test_fresh_org_ceiling_is_read_once_per_snapshot_across_team_checks(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from litellm.proxy.auth import auth_checks
@@ -10066,14 +10067,13 @@ class TestAdmittedSubjectPerTeamOrgCap:
             "team-a": _make_team("team-a", ["srv1"], org_id="org-a"),
             "team-b": _make_team("team-b", ["srv2"], org_id="org-a"),
         }
-        initial: Final = LiteLLM_ObjectPermissionTable(object_permission_id="orgop-org-a", mcp_servers=["srv1", "srv2"])
-        updated: Final = initial.model_copy(update={"mcp_servers": ["srv1"]})
+        ceiling: Final = LiteLLM_ObjectPermissionTable(object_permission_id="orgop-org-a", mcp_servers=["srv1"])
         auth: Final = _make_admitted_subject("sso-user")
         auth.requires_fresh_policy = True
-        read_org_permission: Final = AsyncMock(side_effect=(initial, updated))
+        read_org_permission: Final = AsyncMock(return_value=ceiling)
 
         with (
-            self._patch(teams_by_id=teams, user_teams=list(teams), org_perms={"org-a": initial}),
+            self._patch(teams_by_id=teams, user_teams=list(teams), org_perms={"org-a": ceiling}),
             monkeypatch.context() as permission_patch,
         ):
             permission_patch.setattr(auth_checks, "get_object_permission", read_org_permission)
@@ -10081,6 +10081,8 @@ class TestAdmittedSubjectPerTeamOrgCap:
                 result: Final = await MCPRequestHandler.get_allowed_mcp_servers(auth)
 
         assert result == ["srv1"]
+        read_org_permission.assert_awaited_once()
+        assert read_org_permission.await_args.kwargs["check_db_only"] is True
 
     async def test_org_row_without_object_permission_does_not_cap(self):
         teams = {"team-a": _make_team("team-a", ["srv1", "srv2"], org_id="org-a")}
