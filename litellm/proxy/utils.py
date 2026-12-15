@@ -27,13 +27,14 @@ from collections.abc import (
 )
 from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formatdate
-from functools import partial, reduce, wraps
-from itertools import accumulate, chain, count, takewhile
+from functools import partial, reduce
+from itertools import accumulate, chain, takewhile
 from operator import attrgetter
 from types import MappingProxyType
 from typing import (
@@ -7246,52 +7247,27 @@ class InsertRefused(HTTPException):
     """A declined insert, distinct from a transient driver failure."""
 
 
-class _UserInsertRefused(InsertRefused):
-    pass
+_refused_user_writes: Final = ContextVar("refused_user_writes", default=0)
 
 
-_InsertTable: TypeAlias = Literal["user", "key", "config", "spend", "team", "user_notification"]
-_InsertResult = TypeVar("_InsertResult", covariant=True)
+def _raise_user_insert_refusal(*, status_code: Literal[400, 403], detail: str | Mapping[str, str]) -> Never:
+    _refused_user_writes.set(_refused_user_writes.get() + 1)
+    raise HTTPException(status_code=status_code, detail=detail)
 
 
-class _Insert(Protocol[_InsertResult]):
-    def __call__(
-        self,
-        client: "PrismaClient",
-        /,
-        data: Mapping[str, object],
-        table_name: _InsertTable,
-        *,
-        allow_existing_user: bool,
-        key_writer: "KeyWriter | None",
-    ) -> Awaitable[_InsertResult]: ...
+def _stop_insert_retry(error: Exception) -> bool:
+    if isinstance(error, InsertRefused):
+        return True
+    return isinstance(error, HTTPException) and (error.status_code == 409 or _refused_user_writes.get() >= 2)
 
 
-def _retry_insert(insert: _Insert[_T]) -> Callable[..., Awaitable[_T]]:
-    @wraps(insert)
-    async def retry(
-        self: "PrismaClient",
-        data: Mapping[str, object],
-        table_name: _InsertTable,
-        *,
-        allow_existing_user: bool = True,
-        key_writer: "KeyWriter | None" = None,
-    ) -> _T:
-        refusals: Final = count(1)
-
-        def giveup(error: Exception) -> bool:
-            if isinstance(error, _UserInsertRefused):
-                return next(refusals) >= 2
-            return isinstance(error, InsertRefused) or (isinstance(error, HTTPException) and error.status_code == 409)
-
-        attempt: Final = backoff.on_exception(
-            backoff.expo, Exception, max_tries=3, max_time=10, on_backoff=on_backoff, giveup=giveup
-        )(insert)
-        return await attempt(
-            self, data=data, table_name=table_name, allow_existing_user=allow_existing_user, key_writer=key_writer
-        )
-
-    return retry
+@contextlib.asynccontextmanager
+async def _count_refusals_per_insert() -> AsyncGenerator[None, None]:
+    token: Final = _refused_user_writes.set(0)
+    try:
+        yield
+    finally:
+        _refused_user_writes.reset(token)
 
 
 class KeyWriter(Protocol):
@@ -8097,12 +8073,20 @@ class PrismaClient:
             db_data["budget_limits"] = json.dumps(db_data["budget_limits"])
         return db_data
 
-    @_retry_insert
+    @_count_refusals_per_insert()
+    @backoff.on_exception(
+        backoff.expo,
+        Exception,
+        max_tries=3,
+        max_time=10,
+        on_backoff=on_backoff,
+        giveup=_stop_insert_retry,
+    )
     @log_db_metrics
     async def insert_data(
         self,
         data: Mapping[str, object],
-        table_name: _InsertTable,
+        table_name: Literal["user", "key", "config", "spend", "team", "user_notification"],
         *,
         allow_existing_user: bool = True,
         key_writer: KeyWriter | None = None,
@@ -8153,7 +8137,7 @@ class PrismaClient:
                         db_data, allow_existing=allow_existing_user
                     )
                     if new_user_row is None:
-                        raise _UserInsertRefused(
+                        _raise_user_insert_refusal(
                             status_code=403,
                             detail="SSO for more than 5 users requires a LiteLLM Enterprise license. Existing users can still sign in.",
                         )
@@ -8164,7 +8148,7 @@ class PrismaClient:
                         "Foreign key constraint failed on the field: `LiteLLM_UserTable_organization_id_fkey (index)`"
                         in str(e)
                     ):
-                        raise _UserInsertRefused(
+                        _raise_user_insert_refusal(
                             status_code=400,
                             detail={
                                 "error": f"Foreign Key Constraint failed. Organization ID={db_data['organization_id']} does not exist in LiteLLM_OrganizationTable. Create via `/organization/new`."
