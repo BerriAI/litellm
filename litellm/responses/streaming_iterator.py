@@ -41,6 +41,7 @@ from litellm.constants import (
     RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY,
     STREAM_SSE_DONE_STRING,
 )
+from litellm.cost.shared.response_usage import served_service_tier
 from litellm.exceptions import (
     MidStreamFallbackError,
     MissingResponsesMessageRoleError,
@@ -74,6 +75,7 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     update_response_metadata,
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import instruction_text
+from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
 from litellm.litellm_core_utils.socket_logging import (
     forget_turn_give_backs,
     give_back_turn_reservations,
@@ -83,6 +85,8 @@ from litellm.litellm_core_utils.socket_logging import (
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
+from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, SyncStreamCleanup, close_async_stream
+from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
 from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
@@ -718,8 +722,9 @@ class BaseResponsesAPIStreamingIterator:
             if self._completed_response_cache_hit
             else self.logging_obj.uncached_price(response)
         )
+        usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(response.usage)
         spend: Final = BilledRoundsSpend(
-            ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(response.usage),
+            usage_with_service_tier(usage, served_service_tier(response, usage)),
             price.cost or 0.0,
             price.cost_breakdown,
         )
@@ -835,13 +840,14 @@ class BaseResponsesAPIStreamingIterator:
         if usage_obj is None:
             return
         try:
-            failed_usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)
+            chat_usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)
         except (TypeError, ValueError) as usage_error:
             verbose_logger.debug(
                 "could not record usage for failed responses stream: %s",
                 usage_error,
             )
             return
+        failed_usage: Final = usage_with_service_tier(chat_usage, served_service_tier(response_obj, None))
         failed_cost: Final = self.logging_obj.response_cost_calculator(result=response_obj) or 0.0
         if self._earlier_rounds_spend is None:
             self.logging_obj.model_call_details["combined_usage_object"] = failed_usage
@@ -1136,7 +1142,9 @@ class BaseResponsesAPIStreamingIterator:
             self.logging_obj.record_assembled_response_for_failure(assembled)
             return
         self.logging_obj.record_failure_after_earlier_rounds(
-            self._earlier_rounds_spend, usage, self.logging_obj.response_cost_calculator(result=assembled) or 0.0
+            self._earlier_rounds_spend,
+            usage_with_service_tier(usage, served_service_tier(assembled, None)),
+            self.logging_obj.response_cost_calculator(result=assembled) or 0.0,
         )
 
     def _handle_failure(self, exception: Exception):
@@ -1396,6 +1404,7 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             request_data,
             call_type,
         )
+        self.async_stream_cleanup: Final = AsyncStreamCleanup()
         self._replays_stored_stream = replays_stored_stream
         self.stream_iterator = SSEDecoder().aiter_bytes(response.aiter_bytes())
         self._outlives_its_consumer = False
@@ -1407,11 +1416,15 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         return self
 
     async def __anext__(self) -> ResponsesAPIStreamingResponse:
-        try:
-            return await self._next_event()
-        except Exception:
-            await self._await_pending_logging()
-            raise
+        async with self.async_stream_cleanup.close_on_iteration_end(self.aclose):
+            try:
+                return await self._next_event()
+            except Exception:
+                await self._await_pending_logging()
+                raise
+
+    def close(self) -> None:
+        close_async_stream(self.aclose)
 
     async def aclose(self) -> None:
         if not self._outlives_its_consumer or self._settled_after_consumer_left or self._reached_its_end():
@@ -1471,7 +1484,10 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         pending: Final = self._pending_upstream_read
         if pending is not None and not pending.cancel() and not pending.cancelled():
             pending.exception()
-        await self.response.aclose()
+        try:
+            await self.response.aclose()
+        finally:
+            await self.async_stream_cleanup.aclose()
 
     async def _read_upstream_event(self) -> ServerSentEvent | None:
         if not self._outlives_its_consumer:
@@ -1569,15 +1585,26 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             call_type,
         )
         self._replays_stored_stream = replays_stored_stream
+        self.sync_stream_cleanup: Final = SyncStreamCleanup()
         self.stream_iterator = SSEDecoder().iter_bytes(response.iter_bytes())
 
     def __iter__(self):
         return self
 
     def close(self) -> None:
-        self.response.close()
+        try:
+            self.response.close()
+        finally:
+            self.sync_stream_cleanup.close()
 
-    def __next__(self):
+    async def aclose(self) -> None:
+        await asyncio.to_thread(self.close)
+
+    def __next__(self) -> ResponsesAPIStreamingResponse:
+        with self.sync_stream_cleanup.close_on_iteration_end(self.close):
+            return self._next_chunk()
+
+    def _next_chunk(self) -> ResponsesAPIStreamingResponse:
         try:
             self._check_max_streaming_duration()
             while True:
@@ -1652,6 +1679,7 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         request_data: dict[str, object] | None = None,
         call_type: str | None = None,
     ):
+        self.sync_stream_cleanup: Final = SyncStreamCleanup()
         transformed: Final = responses_api_provider_config.transform_response_api_response(
             model=model,
             raw_response=response,
@@ -1709,7 +1737,14 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
     def __iter__(self):
         return self
 
+    def close(self) -> None:
+        self.sync_stream_cleanup.close()
+
     def __next__(self) -> ResponsesAPIStreamingResponse:
+        with self.sync_stream_cleanup.close_on_iteration_end(self.close):
+            return self._next_chunk()
+
+    def _next_chunk(self) -> ResponsesAPIStreamingResponse:
         if self._idx >= len(self._events):
             raise StopIteration
         evt: Final = self._events[self._idx]
@@ -1743,6 +1778,7 @@ class CachedResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             request_data=request_data,
             call_type=call_type,
         )
+        self.sync_stream_cleanup: Final = SyncStreamCleanup()
         self._completed_response_cache_hit = True
         self._persist_completed_response_before_logging = False
         self._events: list[ResponsesAPIStreamingResponse] = []
@@ -1782,7 +1818,14 @@ class CachedResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
     def __iter__(self):
         return self
 
+    def close(self) -> None:
+        self.sync_stream_cleanup.close()
+
     def __next__(self) -> ResponsesAPIStreamingResponse:
+        with self.sync_stream_cleanup.close_on_iteration_end(self.close):
+            return self._next_chunk()
+
+    def _next_chunk(self) -> ResponsesAPIStreamingResponse:
         if self._idx >= len(self._events):
             raise StopIteration
         evt: Final = self._events[self._idx]
@@ -2937,7 +2980,9 @@ def _record_usage_for_failure(turn_logging_obj: LiteLLMLoggingObj, events: Seque
 
     logging_result: Final = ResponsesWebSocketTokenUsageProcessor.create_logging_object(events)
     response_cost: Final = turn_logging_obj.response_cost_calculator(result=logging_result) or 0.0
-    turn_logging_obj.record_partial_usage_for_failure(logging_result.usage, response_cost)
+    turn_logging_obj.record_partial_usage_for_failure(
+        usage_with_service_tier(logging_result.usage, logging_result.service_tier), response_cost
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -2975,9 +3020,10 @@ def _ws_event_error(event: Mapping[str, object]) -> object:
 
 
 def _replayable_input_items(items: Sequence[object], model: str, custom_llm_provider: str | None) -> object:
+    sendable_items: Final = [item for item in items if not is_gemini_web_search_call(item)]
     return replayable_responses_input(
         responses_input_without_foreign_thought_signatures(
-            ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(copy.deepcopy(list(items))),
+            ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(copy.deepcopy(sendable_items)),
             model,
             custom_llm_provider,
         )
