@@ -143,8 +143,12 @@ _BACKLOG: Final = """SELECT COUNT(*) FILTER (WHERE state = 'pending') AS pending
         AS oldest_pending_seconds
 FROM "LiteLLM_SpendLogDelivery"
 WHERE state IN ('pending', 'parked')"""
-_ANY_PENDING: Final = """SELECT EXISTS (SELECT 1 FROM "LiteLLM_SpendLogDelivery" WHERE state = 'pending') AS pending"""
-_PENDING_ROWS: Final = TypeAdapter(tuple[dict[str, bool], ...])
+_EXPIRED_APPLIED: Final = """state = 'applied' AND NOT is_batch
+    AND applied_at < (NOW() AT TIME ZONE 'UTC') - make_interval(days => $1::integer)"""
+_NEEDS_FLUSH: Final = f"""SELECT EXISTS (
+    SELECT 1 FROM "LiteLLM_SpendLogDelivery" WHERE state = 'pending' AND next_attempt_at <= (NOW() AT TIME ZONE 'UTC')
+) OR EXISTS (SELECT 1 FROM "LiteLLM_SpendLogDelivery" WHERE {_EXPIRED_APPLIED}) AS needs_flush"""
+_NEEDS_FLUSH_ROWS: Final = TypeAdapter(tuple[dict[str, bool], ...])
 _STORAGE: Final = """SELECT (SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery" WHERE is_batch) AS batch_count,
     pg_total_relation_size('"LiteLLM_SpendLogDelivery"') AS table_bytes"""
 _UNDECODABLE: Final = """UPDATE "LiteLLM_SpendLogDelivery"
@@ -341,9 +345,11 @@ class AccountingDeliveryRepository:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             return DeliveryBacklog.model_validate((await transaction.query_raw(_BACKLOG))[0])
 
-    async def has_pending(self) -> bool:
+    async def needs_flush(self, *, retention_days: int) -> bool:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
-            return _PENDING_ROWS.validate_python(await transaction.query_raw(_ANY_PENDING))[0]["pending"]
+            return _NEEDS_FLUSH_ROWS.validate_python(await transaction.query_raw(_NEEDS_FLUSH, retention_days))[0][
+                "needs_flush"
+            ]
 
     async def storage(self) -> DeliveryStorage:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
@@ -355,8 +361,7 @@ class AccountingDeliveryRepository:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             return await transaction.execute_raw(
                 'DELETE FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id IN ('
-                'SELECT delivery_id FROM "LiteLLM_SpendLogDelivery" '
-                "WHERE state = 'applied' AND NOT is_batch AND applied_at < (NOW() AT TIME ZONE 'UTC') - make_interval(days => $1::integer) "
+                f'SELECT delivery_id FROM "LiteLLM_SpendLogDelivery" WHERE {_EXPIRED_APPLIED} '
                 "ORDER BY applied_at, delivery_id LIMIT $2::integer FOR UPDATE SKIP LOCKED)",
                 retention_days,
                 batch_size,

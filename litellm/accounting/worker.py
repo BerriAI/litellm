@@ -66,6 +66,10 @@ def _applies_deliveries() -> bool:
     return str_to_bool(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_ENABLED")) is not False
 
 
+def _retention_days() -> int:
+    return int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_RETENTION_DAYS", "1"))
+
+
 def _drain_seconds() -> float:
     """How long one flush keeps starting batches, kept under the drain lock's expiry."""
     return min(
@@ -79,7 +83,7 @@ async def flush_accounting_deliveries(
     prisma_client: "PrismaClient",
     proxy_logging_obj: "ProxyLogging",
     *,
-    only_when_pending: bool = False,
+    only_when_needed: bool = False,
 ) -> None:
     if not _applies_deliveries():
         return
@@ -96,7 +100,7 @@ async def flush_accounting_deliveries(
         clock=time.monotonic,
         drain_deadline=deadline,
     )
-    if only_when_pending and not await repository.has_pending():
+    if only_when_needed and not await repository.needs_flush(retention_days=_retention_days()):
         return
     try:
         await asyncio.wait_for(
@@ -204,11 +208,10 @@ async def _clean_up_and_report(
     if acquired is False:
         return
     try:
-        retention_days: Final = int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_RETENTION_DAYS", "1"))
         cleanup_deadline: Final = time.monotonic() + 5
         for _ in range(batch_size):
             if (
-                await repository.cleanup_applied(retention_days=retention_days, batch_size=batch_size * 2)
+                await repository.cleanup_applied(retention_days=_retention_days(), batch_size=batch_size * 2)
                 < batch_size * 2
                 or time.monotonic() >= cleanup_deadline
             ):

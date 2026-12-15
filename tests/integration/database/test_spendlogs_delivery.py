@@ -769,6 +769,43 @@ async def test_two_drains_at_once_claim_different_rows_and_charge_each_once(
     ).fetchone() == (2,)
 
 
+@pytest.mark.parametrize(
+    ("state", "attempts", "due_in_seconds", "is_batch", "applied_days_ago", "needed"),
+    [
+        ("pending", 0, -1, False, None, True),
+        ("pending", 2, -1, False, None, True),
+        ("pending", 2, 30, False, None, False),
+        ("parked", 3, -1, False, None, False),
+        ("applied", 0, -1, False, 2, True),
+        ("applied", 0, -1, False, 0, False),
+        ("applied", 0, -1, True, 2, False),
+    ],
+    ids=["due", "retry-due", "backing-off", "parked", "past-retention", "within-retention", "batch-past-retention"],
+)
+@pytest.mark.asyncio
+async def test_a_flush_is_needed_only_for_a_due_delivery_or_an_applied_one_that_cleanup_deletes(
+    delivery_database: psycopg.Connection[tuple[object, ...]],
+    delivery_client: Prisma,
+    state: str,
+    attempts: int,
+    due_in_seconds: int,
+    is_batch: bool,
+    applied_days_ago: int | None,
+    needed: bool,
+) -> None:
+    _insert(delivery_database, (_row("only"),))
+    delivery_database.execute(
+        'UPDATE "LiteLLM_SpendLogDelivery" SET state = %s::"AccountingDeliveryState", attempts = %s, is_batch = %s, '
+        "next_attempt_at = (NOW() AT TIME ZONE 'UTC') + make_interval(secs => %s), "
+        "applied_at = (NOW() AT TIME ZONE 'UTC') - make_interval(days => %s) - interval '1 second'",
+        (state, attempts, is_batch, due_in_seconds, applied_days_ago if applied_days_ago is not None else 0),
+    )
+    repository: Final = AccountingDeliveryRepository(delivery_client)
+
+    assert await repository.needs_flush(retention_days=1) is needed
+    assert await repository.cleanup_applied(retention_days=1) == int(needed and state == "applied")
+
+
 async def _charge_total(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
     await transaction.execute_raw(
         "UPDATE totals SET spend = spend + $1::float8", sum(float(str(delivery.row["spend"])) for delivery in rows)

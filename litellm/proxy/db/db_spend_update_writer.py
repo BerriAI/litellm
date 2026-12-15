@@ -2083,6 +2083,8 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient,
         n_retry_times: int,
         proxy_logging_obj: ProxyLogging,
+        *,
+        on_shutdown: bool = False,
     ):
         """
         Handles commiting update spend transactions to db
@@ -2093,6 +2095,8 @@ class DBSpendUpdateWriter:
             prisma_client: PrismaClient object
             n_retry_times: int, number of retry times
             proxy_logging_obj: ProxyLogging object
+            on_shutdown: the proxy is shutting down, so a pod with no reason to apply deliveries leaves them to the
+                pods that keep running
 
         How this works:
         - Check `general_settings.use_redis_transaction_buffer`
@@ -2104,12 +2108,14 @@ class DBSpendUpdateWriter:
         from litellm.accounting.worker import flush_accounting_deliveries
         from litellm.proxy.spend_tracking.rust_spend_log_rows import drains_spend_logs_ledger
 
-        try:
-            await flush_accounting_deliveries(
-                self, prisma_client, proxy_logging_obj, only_when_pending=not drains_spend_logs_ledger()
-            )
-        except Exception:  # noqa: BLE001  # pending deliveries survive outages while legacy queues must still drain
-            verbose_proxy_logger.exception("Accounting delivery flush failed; pending work will retry")
+        drains_ledger: Final = drains_spend_logs_ledger()
+        if drains_ledger or not on_shutdown:
+            try:
+                await flush_accounting_deliveries(
+                    self, prisma_client, proxy_logging_obj, only_when_needed=not drains_ledger
+                )
+            except Exception:  # noqa: BLE001  # pending deliveries survive outages while legacy queues must still drain
+                verbose_proxy_logger.exception("Accounting delivery flush failed; pending work will retry")
 
         if RedisUpdateBuffer.should_commit_spend_updates_to_redis():
             await self._commit_spend_updates_to_db_with_redis(

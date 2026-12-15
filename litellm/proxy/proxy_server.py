@@ -1454,7 +1454,7 @@ async def flush_spend_counters_on_shutdown() -> None:
         return
     try:
         await proxy_logging_obj.db_spend_update_writer.db_update_spend_transaction_handler(
-            prisma_client=prisma_client, n_retry_times=3, proxy_logging_obj=proxy_logging_obj
+            prisma_client=prisma_client, n_retry_times=3, proxy_logging_obj=proxy_logging_obj, on_shutdown=True
         )
     except Exception as e:  # noqa: BLE001  # shutdown must continue even if the commit fails
         verbose_proxy_logger.exception("Error flushing spend counters on shutdown: %s", e)

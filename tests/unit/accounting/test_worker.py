@@ -78,10 +78,11 @@ class _Ledger:
     attempts: int = 0
     lock_timeouts: int = 0
     retry_due: bool = False
+    expired_applied: bool = False
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if query.startswith("SELECT EXISTS"):
-            return ({"pending": self.pending},)
+            return ({"needs_flush": self.pending or self.expired_applied},)
         if query.startswith("SELECT delivery_id, attempts"):
             if (
                 not self.pending
@@ -100,6 +101,9 @@ class _Ledger:
     async def execute(self, query: str, *args: object) -> int:
         if "SET state = 'applied'" in query:
             self.pending = False
+        if query.startswith("DELETE FROM") and self.expired_applied:
+            self.expired_applied = False
+            return 1
         return 0
 
     def update_key(self, *, where: object, data: object) -> None:
@@ -846,40 +850,61 @@ async def test_a_delivery_rejected_for_its_conflict_key_rechecks_the_key_after_i
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("pending", [True, False])
-async def test_a_flush_only_when_pending_applies_a_delivery_left_pending_and_otherwise_sends_only_the_check(
-    pending: bool,
+@pytest.mark.parametrize(
+    ("pending", "expired_applied"), [(True, False), (False, True), (False, False)], ids=["due", "expired", "neither"]
+)
+async def test_a_flush_only_when_needed_applies_what_is_due_deletes_what_is_past_retention_or_sends_only_the_check(
+    pending: bool, expired_applied: bool
 ) -> None:
-    ledger: Final = _CountedLedger(pending=pending, unavailable=False)
+    ledger: Final = _CountedLedger(pending=pending, unavailable=False, expired_applied=expired_applied)
 
     await flush_accounting_deliveries(
         DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
         _database_over(ledger),
         ProxyLogging(user_api_key_cache=UserApiKeyCache()),
-        only_when_pending=True,
+        only_when_needed=True,
     )
 
-    assert (ledger.pending, ledger.spend) == (False, 0.25 if pending else 0.0)
-    assert (ledger.statements > 1) is pending, f"sent the database {ledger.statements} statements"
+    assert (ledger.pending, ledger.expired_applied, ledger.spend) == (False, False, 0.25 if pending else 0.0)
+    assert (ledger.statements > 1) is (pending or expired_applied), f"sent the database {ledger.statements} statements"
 
 
 @pytest.mark.asyncio
-async def test_a_pod_with_the_ledger_setting_unset_applies_a_delivery_a_pod_of_an_earlier_release_left_pending(
+@pytest.mark.parametrize(
+    ("settings", "on_shutdown", "pending", "applied", "statements"),
+    [
+        ({}, False, True, True, 2),
+        ({}, True, True, False, 0),
+        ({"use_spend_logs_ledger": True}, True, True, True, 2),
+        ({}, False, False, False, 1),
+    ],
+    ids=["unset", "unset-shutting-down", "true-shutting-down", "unset-nothing-due"],
+)
+async def test_a_pod_with_the_ledger_setting_unset_applies_a_delivery_an_earlier_release_left_unless_shutting_down(
     monkeypatch: pytest.MonkeyPatch,
+    settings: dict[str, object],
+    on_shutdown: bool,
+    pending: bool,
+    applied: bool,
+    statements: int,
 ) -> None:
     from litellm.proxy import proxy_server
 
     monkeypatch.delenv(SUPERVISED_ENV, raising=False)
-    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
     capture_spend_logs_ledger_setting({})()
     note_spend_logs_delivery_stored()()
-    ledger: Final = _Ledger(pending=True, unavailable=False)
+    ledger: Final = _CountedLedger(pending=pending, unavailable=False)
 
     await DBSpendUpdateWriter(accounting_clock=lambda: 0.0).db_update_spend_transaction_handler(
-        _database_over(ledger), 0, ProxyLogging(user_api_key_cache=UserApiKeyCache())
+        _database_over(ledger), 0, ProxyLogging(user_api_key_cache=UserApiKeyCache()), on_shutdown=on_shutdown
     )
 
-    assert (ledger.pending, ledger.spend) == (False, 0.25)
+    assert (ledger.pending, ledger.spend, min(ledger.statements, 2)) == (
+        pending and not applied,
+        0.25 if applied else 0.0,
+        statements,
+    ), f"sent the database {ledger.statements} statements"
 
 
 @pytest.mark.asyncio
