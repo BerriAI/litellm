@@ -933,6 +933,67 @@ async def test_a_replayed_anthropic_messages_stream_a_guardrail_blocks_in_stream
 
 
 @pytest.mark.asyncio
+async def test_a_replayed_anthropic_messages_round_already_logged_as_a_success_is_not_counted_again_when_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.anthropic.messages.native.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
+    from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
+
+    monkeypatch.setattr(litellm, "callbacks", list(_stream_guardrails("blocked_with_custom_code_block")))
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
+    recorder: Final = _SpendRowRecorder()
+    logging_obj: Final = Logging(
+        model="claude-sonnet-5-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="answered-then-replayed-messages",
+        function_id="answered-then-replayed-messages",
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        model="claude-sonnet-5-5", user=None, optional_params={}, litellm_params={}, custom_llm_provider="anthropic"
+    )
+    answered: Final = AnthropicMessagesResponse(
+        id="msg_answered",
+        type="message",
+        role="assistant",
+        model="claude-sonnet-5-5",
+        content=[{"type": "text", "text": "pineapple"}],
+        stop_reason="end_turn",
+        stop_sequence=None,
+        usage={"input_tokens": 366, "output_tokens": 6},
+    )
+    GLOBAL_LOGGING_WORKER.start()
+    running_before: Final = frozenset(asyncio.all_tasks())
+    dispatch_success_logging(
+        logging_obj=logging_obj,
+        result=answered,
+        start_time=datetime.now(),
+        end_time=datetime.now(),
+        is_completion_with_fallbacks=False,
+        is_litellm_internal_call=False,
+    )
+    replayed: Final = FakeAnthropicMessagesStreamIterator(answered)
+    request_data: Final[dict[str, object]] = {"model": "claude-sonnet-5-5", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(request_route="/v1/messages")
+    ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+        replayed, "anthropic_messages", user_api_key_dict, logging_obj
+    )
+    frames: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+        replayed, user_api_key_dict, request_data, proxy_logging
+    )
+    wire: Final = b"".join([_frame_bytes(frame) async for frame in frames])
+    await _settle_stream_logging(running_before)
+
+    assert b"Blocked pineapple in the response" in wire
+    assert sum(row["prompt_tokens"] for row in recorder.rows) == 366
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model", "cached_call_types", "filled_by"),
     [

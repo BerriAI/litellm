@@ -6722,10 +6722,11 @@ class ProxyLogging:
         provider_stream: object,
     ) -> bool:
         """Log a stream a guardrail refused with an in-stream error frame as the failure it would have raised.
-        Returns False when the stream was not refused that way, so the caller logs it as it ended."""
+        Returns False when the stream was not refused that way, or when it replays a response whose success log
+        already went out, so the caller logs it as it ended and nothing is billed twice."""
         logging_obj: Final = request_data.get("litellm_logging_obj")
         refusal: Final = logging_obj.stream_refused_in_band if isinstance(logging_obj, Logging) else None
-        if not isinstance(logging_obj, Logging) or refusal is None:
+        if not isinstance(logging_obj, Logging) or refusal is None or logging_obj.async_success_log_enqueued:
             return False
         fail_request: Final = partial(report_failure, refusal)
         unlogged_billing: Final = ProxyLogging._refuse_unparked_stream(request_data, refusal, read_tap, provider_stream)
