@@ -1,0 +1,66 @@
+# Older proof for the OTel v2 context propagation change
+
+Moved out of the PR body for its size limit, unchanged.
+
+<details>
+<summary>More live legs at b34f920ee15, before the two baggage commits</summary>
+
+4 workers, Jaeger, recorders in front of every upstream, the merge base run from the same tree with the four runtime files swapped back
+
+| Leg | Flag `true` at head | Flag off, head against base |
+|---|---|---|
+| burst of 40 mixed (chat, chat stream, `/v1/responses`, `/v1/messages`, `forward_headers` relay) | 40 x 200, 40 new traces, 0 spans under caller IDs, upstream never saw a caller trace or `tracestate` | identical burst summary, 58 of 59 single cells identical, the last one a server span name that flips between `POST` and `POST /v1/messages` in every tree |
+| A2A agent, plain and with `extra_headers: ["traceparent"]` | plain gets the proxy trace and no `tracestate`, `extra_headers` gets the caller's value unchanged | identical |
+| `/vertex_ai` with the caller's own `Authorization`, `/anthropic/v1/messages` plain and streaming | upstream gets the proxy trace and no `tracestate` | identical |
+| WebSocket pass-through handshake, `/openai`, `/gemini`, `/cohere` | proxy trace, no `tracestate`, root span | identical |
+| `/v1/realtime` against a fake realtime upstream | 101 and `session.created`, root span | identical |
+| MCP with the official client and raw JSON-RPC, `_meta` with `baggage: litellm.team.id=team-from-meta` | SDK span under `POST /mcp`, 0 spans in the `_meta` trace, no team ID, MCP upstream gets the proxy trace | identical, the SDK span joins the `_meta` trace on both |
+| flag set only in config `environment_variables` | same as the env var | not applicable |
+| `TRUE`, `" True "`, `1`, `yes`, empty | the first two ignore the caller, the rest keep it | not applicable |
+
+Every screenshot of this run is in [b34f920](https://github.com/BerriAI/litellm/tree/assets-pr58687/evidence/b34f920)
+
+</details>
+
+<details>
+<summary>Audit at b0b62ec927c, 255 cells and 6 chaos legs, 0 failures</summary>
+
+A separate audit ran the merge base e5256ac4abb and b0b62ec927c side by side on a Mac with Postgres, Jaeger, a self-hosted Langfuse 3.227.1 and recorders in front of real OpenAI. It drove chat, `/v1/messages` and `/v1/responses`, streaming and not, through curl and the OpenAI and Anthropic SDKs, sync and async, with the flag unset, `false`, `true` and `TRUE`. Hostile `traceparent` values (malformed, empty, 5 KB, sent twice, all-zero, unsampled), auth and model errors, odd metadata `trace_id` values and `forward_traceparent_to_llm_provider: true` all ran on both sides. Every cell passed. With the flag unset or `false`, head matched base. With it on, the caller's trace held 0 Jaeger spans and 0 Langfuse observations, OpenAI never received the caller's `traceparent`, and the `/anthropic` relay sent the proxy's trace with no `tracestate`, while `x-pass-traceparent` and `forward_traceparent_to_llm_provider` still sent theirs
+
+Chaos, run twice per side: Jaeger and Langfuse stopped and then restarted mid-burst, both paused with SIGSTOP, and one worker killed mid-burst. Every request answered 200, every recovered request landed once in Jaeger and Langfuse, and nothing was duplicated
+
+![Jaeger at head, the proxy span is the root of a new trace](https://raw.githubusercontent.com/BerriAI/litellm/assets-pr58687/evidence/b0b62ec/audit/ui-head-true_jaeger_proxy_trace_b0b62ec927c.png)
+
+![Jaeger at base with the flag unset, the proxy span inside the caller's trace](https://raw.githubusercontent.com/BerriAI/litellm/assets-pr58687/evidence/b0b62ec/audit/ui-base-unset_jaeger_proxy_trace_e5256ac4abb.png)
+
+![Whole flow at head with the flag on](https://raw.githubusercontent.com/BerriAI/litellm/assets-pr58687/evidence/b0b62ec/audit/flow_ui-head-true_b0b62ec927c.webp)
+
+Every screenshot of this run is in [b0b62ec/audit](https://github.com/BerriAI/litellm/tree/assets-pr58687/evidence/b0b62ec/audit)
+
+</details>
+
+<details>
+<summary>Stress and POST load at b0b62ec927c, Mac numbers</summary>
+
+| Leg | Before | After |
+|---|---|---|
+| Load, `/v1/models`, 600 then 2 x 1200 requests at concurrency 50 | all 200, 208 to 287 rps across legs | all 200, same range with no consistent order, 1200 of 1200 new traces with the flag on |
+| Spike, 60 concurrent real chats | 60 x 200, 312 spans under caller IDs | 60 x 200, 60 new traces, 0 under caller IDs |
+| Chaos, Jaeger stopped during 30 concurrent chats, then restarted | 30 x 200, recovered | 30 x 200, after restart 10 of 10 new traces exported, 0 under caller IDs |
+
+With the flag on, a POST that sends a `traceparent` now has its body read for a Langfuse trace name before auth, as a POST without one already did on main. To price that, each tree ran 2-minute POST chat loads with a fresh `traceparent` and a 1.7 KB body on every request, 32 at a time, against a fixed fake OpenAI upstream so only the proxy is measured, with 4 workers, OTel v2 exporting to Jaeger, and the first 10 seconds left out. Legs ran one at a time in the order base, head, head, base or head, base, base, head. Commands: `run.sh <leg> <tree> <flag>` ([run.sh](https://raw.githubusercontent.com/BerriAI/litellm/assets-pr58687/evidence/b0b62ec/post-load/run.sh), [drive.py](https://raw.githubusercontent.com/BerriAI/litellm/assets-pr58687/evidence/b0b62ec/post-load/drive.py), [fake_openai.py](https://raw.githubusercontent.com/BerriAI/litellm/assets-pr58687/evidence/b0b62ec/post-load/fake_openai.py), [config.yaml](https://raw.githubusercontent.com/BerriAI/litellm/assets-pr58687/evidence/b0b62ec/post-load/config.yaml)), raw results in [results.json](https://raw.githubusercontent.com/BerriAI/litellm/assets-pr58687/evidence/b0b62ec/post-load/results.json)
+
+| Leg | Requests, all 200 | rps | p50 ms | p90 ms | p99 ms |
+|---|---|---|---|---|---|
+| before, flag `true`, run 1 | 47391 | 394.9 | 95.3 | 141.1 | 171.5 |
+| before, flag `true`, run 2 | 44956 | 374.6 | 97.6 | 157.9 | 221.6 |
+| after, flag `true`, run 1 | 42074 | 350.6 | 90.7 | 181.5 | 234.5 |
+| after, flag `true`, run 2 | 48188 | 401.6 | 104.9 | 158.9 | 182.0 |
+| before, flag unset, run 1 | 44857 | 373.8 | 119.2 | 166.7 | 201.3 |
+| before, flag unset, run 2 | 40465 | 337.2 | 96.5 | 111.4 | 129.7 |
+| after, flag unset, run 1 | 48955 | 408.0 | 52.9 | 194.2 | 216.3 |
+| after, flag unset, run 2 | 46938 | 391.1 | 117.8 | 158.9 | 196.0 |
+
+No request failed, and there is no consistent order between the trees: two runs of the same tree and flag differ by as much as the trees do. The flag-unset legs were rerun with Jaeger capped at 20000 traces after the first pair ran out of memory in Jaeger, and only the rerun is shown
+
+</details>
