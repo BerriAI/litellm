@@ -342,6 +342,44 @@ async def test_legacy_resources_refuse_when_initialization_ends_without_a_listen
 
 
 @pytest.mark.asyncio
+async def test_legacy_resource_cannot_miss_initialization_completion() -> None:
+    class PausingCondition(asyncio.Condition):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered: Final = asyncio.Event()
+            self.unpause: Final = asyncio.Event()
+
+        async def wait(self) -> bool:
+            self.entered.set()
+            await self.unpause.wait()
+            return await super().wait()
+
+    service: Final = subscriptions.GatewaySubscriptions()
+    changed: Final = PausingCondition()
+    service._legacy_changed = changed
+    ctx: Final = context(Mock(spec=ServerSession), "2025-11-25")
+    initialized: Final = asyncio.Event()
+    finish: Final = asyncio.Event()
+
+    async def initialize() -> None:
+        async with service.initializing(ctx):
+            initialized.set()
+            await finish.wait()
+
+    initializer: Final = asyncio.create_task(initialize())
+    await initialized.wait()
+    resource: Final = asyncio.create_task(service.legacy_resource(ctx, "test://value", subscribe=True))
+    await changed.entered.wait()
+    finish.set()
+    await asyncio.sleep(0)
+    assert not initializer.done()
+    changed.unpause.set()
+    with pytest.raises(MCPError, match="Resource subscriptions are unavailable"):
+        await resource
+    await initializer
+
+
+@pytest.mark.asyncio
 async def test_sessionless_legacy_resource_subscription_is_rejected() -> None:
     session = Mock(spec=ServerSession)
     session.client_params = None
