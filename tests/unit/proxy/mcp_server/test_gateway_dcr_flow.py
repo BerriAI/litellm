@@ -22,7 +22,11 @@ from starlette.responses import Response
 from litellm.caching.caching import DualCache
 from litellm.llms.base_llm.auth.jwt_signing import rfc7638_thumbprint
 from litellm.proxy.auth.dpop import access_token_hash
-from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
+from litellm.proxy.common_utils.encrypt_decrypt_utils import (
+    decrypt_bearer_token,
+    encrypt_bearer_token,
+    encrypt_value_helper,
+)
 from litellm.proxy.mcp_server.gateway_dcr_flow import (
     _AUTH_CODE_DEBUG_KEY,
     ACCESS_TOKEN_TOKEN_TYPE,
@@ -1127,7 +1131,11 @@ async def _finish_connect_page(response, scoped_server=None):
 def _sealed_wire_json(sealed, prefix, debug_key):
     from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 
-    raw = decrypt_value_helper(sealed.removeprefix(prefix), debug_key, return_original_value=False)
+    raw = (
+        decrypt_bearer_token(sealed, prefix=prefix)
+        if prefix == GATEWAY_AUTH_CODE_PREFIX
+        else decrypt_value_helper(sealed.removeprefix(prefix), debug_key, return_original_value=False)
+    )
     assert isinstance(raw, str)
     return json.loads(raw)
 
@@ -1164,23 +1172,25 @@ def test_legacy_server_scope_payloads_open_as_single_server_ids():
         "exp": 2,
         "resource_server_id": "server-1",
     }
-    encrypted_code_payload: Final = encrypt_value_helper(json.dumps(code_payload))
-    assert isinstance(encrypted_code_payload, str)
+    encrypted_code_payload: Final = encrypt_bearer_token(
+        json.dumps(code_payload),
+        prefix=GATEWAY_AUTH_CODE_PREFIX,
+    )
     opened_code: Final = _open_sealed(
-        f"{GATEWAY_AUTH_CODE_PREFIX}{encrypted_code_payload}",
+        encrypted_code_payload,
         GATEWAY_AUTH_CODE_PREFIX,
         _GatewayAuthCode,
         _AUTH_CODE_DEBUG_KEY,
     )
     assert opened_code is not None
     assert opened_code.resource_server_ids == ("server-1",)
-    rejected_code_payload: Final = encrypt_value_helper(
-        json.dumps(code_payload | {"resource_server_ids": ["server-1"]})
+    rejected_code_payload: Final = encrypt_bearer_token(
+        json.dumps(code_payload | {"resource_server_ids": ["server-1"]}),
+        prefix=GATEWAY_AUTH_CODE_PREFIX,
     )
-    assert isinstance(rejected_code_payload, str)
     assert (
         _open_sealed(
-            f"{GATEWAY_AUTH_CODE_PREFIX}{rejected_code_payload}",
+            rejected_code_payload,
             GATEWAY_AUTH_CODE_PREFIX,
             _GatewayAuthCode,
             _AUTH_CODE_DEBUG_KEY,
@@ -1813,7 +1823,13 @@ class _Minter:
         if self.result is not None:
             return self.result
         return MintedProxyCredential(
-            key=f"sk-cli-{user_id}", expires_in=3600, user_id=user_id, team_id=team_id, user_role="proxy_admin"
+            key=f"sk-cli-{user_id}",
+            expires_in=3600,
+            user_id=user_id,
+            team_id=team_id,
+            user_role="proxy_admin",
+            user_email=f"{user_id}@example.com",
+            user_alias="Ada Lovelace",
         )
 
 
@@ -1838,6 +1854,7 @@ async def _native_authorize(client_id, session_user_id="u1", lookup=None, **over
         "response_type": "code",
         "session_user_id": session_user_id,
         "lookup_consent_teams": lookup if lookup is not None else _ConsentTeams(),
+        "lookup_teams_from_database": lookup if lookup is not None else _ConsentTeams(),
     }
     return await native_client_authorize(**{**arguments, **overrides})
 
@@ -2033,11 +2050,14 @@ async def test_a_moyai_deployment_served_under_a_path_signs_in_at_its_own_callba
     signs in at the callback under that path."""
     callback = "https://moyai.example/next/auth/litellm/callback"
     client_id = (await _register([callback]))["client_id"]
-    page = await _native_authorize(
-        client_id, redirect_uri=callback, lookup_hosted_redirect_origin=_connected("https://moyai.example/next/")
+    returned = await _native_authorize(
+        client_id,
+        redirect_uri=callback,
+        lookup=_ConsentTeams(()),
+        lookup_hosted_redirect_origin=_connected("https://moyai.example/next/"),
     )
-    assert page.status_code == 200
-    assert "https://moyai.example" in page.body.decode()
+    assert returned.status_code == 303
+    assert returned.headers["location"].startswith(f"{callback}?code=")
 
 
 MOYAI_KEY = ec.generate_private_key(ec.SECP256R1())
@@ -2071,8 +2091,7 @@ async def _moyai_code(cache, also_registered=()):
         client_id, redirect_uri=callback, lookup_hosted_redirect_origin=_connected("https://moyai.example/")
     )
     assert consent.status_code == 200
-    assert "https://moyai.example" in consent.body.decode()
-    approved = await _complete_consent(consent, cache=cache, decision="approve", team_id="team-b")
+    approved = await _complete_consent(consent, cache=cache, team_id="team-b")
     assert approved.status_code == 303
     assert approved.headers["location"].startswith(f"{callback}?code=")
     return (
@@ -2126,6 +2145,7 @@ async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credenti
     payload = json.loads(redeemed.body)
     assert (payload["token_type"], payload["user_id"], payload["team_id"]) == ("DPoP", "u1", "team-b")
     assert payload["user_role"] == "proxy_admin"
+    assert (payload["user_email"], payload["user_alias"]) == ("u1@example.com", "Ada Lovelace")
 
     renewal = {**grant, "grant_type": "refresh_token", "refresh_token": payload["refresh_token"]}
     for stranger in (None, ec.generate_private_key(ec.SECP256R1())):
@@ -2142,6 +2162,119 @@ async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credenti
     assert minter.calls == [("u1", "team-b"), ("u1", "team-b")]
     assert minter.allowed_routes == [HOSTED_CLIENT_ROUTES, HOSTED_CLIENT_ROUTES]
     assert minter.server_held == [(HOSTED_CREDENTIAL_TTL_SECONDS, MOYAI_JKT)] * 2
+
+
+MOYAI_CALLBACK = "https://moyai.example/auth/litellm/callback"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "teams, team_id",
+    [((), None), ((ConsentTeam(team_id="team-b"),), "team-b")],
+    ids=["no team", "one team"],
+)
+async def test_a_user_returns_to_the_connected_moyai_without_an_approval_page(teams, team_id):
+    """The admin approved Moyai's sign-in callback by connecting it, so someone with nothing to choose
+    goes straight back with a code for their team, and that code buys the same key-bound credential."""
+    client_id = (await _register([MOYAI_CALLBACK]))["client_id"]
+    returned = await _native_authorize(
+        client_id,
+        redirect_uri=MOYAI_CALLBACK,
+        lookup=_ConsentTeams(teams),
+        lookup_hosted_redirect_origin=_connected("https://moyai.example/"),
+    )
+    assert returned.status_code == 303
+    assert returned.headers["location"].startswith(f"{MOYAI_CALLBACK}?code=")
+    assert "state=client-state-123" in returned.headers["location"]
+    assert returned.headers["cache-control"] == "no-store"
+    assert "set-cookie" not in returned.headers
+    minter = _Minter()
+    redeemed = await _redeem(
+        _code_from(returned),
+        client_id,
+        request=_token_request(),
+        redirect_uri=MOYAI_CALLBACK,
+        resource=PROXY_API_RESOURCE,
+        mint_proxy_credential=minter,
+        lookup_hosted_redirect_origin=_connected("https://moyai.example/"),
+    )
+    assert (redeemed.status_code, json.loads(redeemed.body)["token_type"]) == (200, "DPoP")
+    assert minter.calls == [("u1", team_id)]
+
+
+@pytest.mark.asyncio
+async def test_a_user_with_several_teams_only_chooses_one_for_the_connected_moyai():
+    client_id = (await _register([MOYAI_CALLBACK]))["client_id"]
+    chooser = await _native_authorize(
+        client_id, redirect_uri=MOYAI_CALLBACK, lookup_hosted_redirect_origin=_connected("https://moyai.example")
+    )
+    page = chooser.body.decode()
+    assert chooser.status_code == 200
+    assert "Choose a team for Moyai" in page
+    assert '<select id="team_id" name="team_id" required>' in page
+    assert '<button type="submit" class="approve">Continue</button>' in page
+    assert 'name="decision"' not in page
+    continued = await _complete_consent(chooser, team_id="team-a")
+    assert continued.status_code == 303
+    assert continued.headers["location"].startswith(f"{MOYAI_CALLBACK}?code=")
+
+
+@pytest.mark.asyncio
+async def test_the_connected_moyai_sign_in_picks_from_the_teams_in_the_database():
+    """Nobody reviews a team picked without an approval page, so it comes from the database row the
+    minter re-checks: a user the cache still shows with no team returns with the team they just joined,
+    and one it shows with a single team is asked which of their two to use. Every other sign-in keeps
+    reading the cached user."""
+    client_id = (await _register([MOYAI_CALLBACK, LOOPBACK_REDIRECT_URI]))["client_id"]
+    cached, moyai = _ConsentTeams(()), {"lookup_hosted_redirect_origin": _connected("https://moyai.example")}
+    joined_first_team = await _native_authorize(
+        client_id,
+        redirect_uri=MOYAI_CALLBACK,
+        lookup_consent_teams=cached,
+        lookup_teams_from_database=_ConsentTeams((ConsentTeam(team_id="team-b"),)),
+        **moyai,
+    )
+    minter = _Minter()
+    await _redeem(
+        _code_from(joined_first_team),
+        client_id,
+        request=_token_request(),
+        redirect_uri=MOYAI_CALLBACK,
+        resource=PROXY_API_RESOURCE,
+        mint_proxy_credential=minter,
+        **moyai,
+    )
+    assert minter.calls == [("u1", "team-b")]
+    joined_second_team = await _native_authorize(
+        client_id,
+        redirect_uri=MOYAI_CALLBACK,
+        lookup_consent_teams=cached,
+        lookup_teams_from_database=_ConsentTeams(),
+        **moyai,
+    )
+    assert (
+        '<option value="team-a">Team A</option><option value="team-b">team-b</option>'
+        in joined_second_team.body.decode()
+    )
+    assert cached.calls == []
+    database = _ConsentTeams()
+    await _native_authorize(client_id, lookup_consent_teams=cached, lookup_teams_from_database=database, **moyai)
+    assert (cached.calls, database.calls) == (["u1"], [])
+
+
+@pytest.mark.asyncio
+async def test_a_client_on_the_users_own_machine_is_still_asked_to_approve_while_moyai_is_connected():
+    """The admin approved one callback, the connected deployment's. A loopback client still needs the
+    user's own Approve before a code is sent there."""
+    client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
+    consent = await _native_authorize(
+        client_id,
+        lookup=_ConsentTeams((ConsentTeam(team_id="team-b"),)),
+        lookup_hosted_redirect_origin=_connected("https://moyai.example"),
+    )
+    assert consent.status_code == 200
+    assert '<button type="submit" name="decision" value="approve"' in consent.body.decode()
+    assert '<button type="submit" name="decision" value="deny"' in consent.body.decode()
 
 
 @pytest.mark.asyncio
@@ -4255,3 +4388,43 @@ async def test_an_agent_refusal_at_redemption_leaves_the_assertion_unused() -> N
     served: Final = await _redeem_assertion_native(_Minter(), _Redeemer(), cache=cache)
 
     assert (refused.status_code, served.status_code) == (400, 200)
+
+
+@pytest.mark.asyncio
+async def test_gateway_auth_code_rejects_generic_and_reprefixed_ciphertexts() -> None:
+    now: Final = int(datetime.now(timezone.utc).timestamp())
+    payload: Final = json.dumps(
+        {
+            "user_id": "u1",
+            "client_id": "llm_dcrc_x",
+            "redirect_uri": REDIRECT_URI,
+            "code_challenge": CODE_CHALLENGE,
+            "jti": "forged-jti",
+            "iat": now,
+            "exp": now + GATEWAY_AUTH_CODE_TTL_SECONDS,
+        }
+    )
+    generic_ciphertext: Final = encrypt_value_helper(payload)
+    assert isinstance(generic_ciphertext, str)
+    forged_from_generic: Final = f"{GATEWAY_AUTH_CODE_PREFIX}{generic_ciphertext}"
+    other_purpose_ciphertext: Final = encrypt_bearer_token(payload, prefix="llm_other_")
+    reprefixed: Final = f"{GATEWAY_AUTH_CODE_PREFIX}{other_purpose_ciphertext.removeprefix('llm_other_')}"
+
+    assert _open_sealed(forged_from_generic, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode, _AUTH_CODE_DEBUG_KEY) is None
+    assert _open_sealed(reprefixed, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode, _AUTH_CODE_DEBUG_KEY) is None
+
+    for bad_code in (forged_from_generic, reprefixed):
+        response: Final = await aggregate_token(
+            request=_request("/token", method="POST"),
+            grant_type="authorization_code",
+            code=bad_code,
+            redirect_uri=REDIRECT_URI,
+            client_id="llm_dcrc_x",
+            code_verifier=CODE_VERIFIER,
+            refresh_token=None,
+            master_key=MASTER_KEY,
+            reload_user=_reload_user_active,
+            cache=DualCache(),
+        )
+        assert response.status_code == 400
+        assert json.loads(response.body)["error"] == "invalid_grant"
