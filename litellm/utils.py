@@ -58,9 +58,9 @@ import litellm.litellm_core_utils.json_validation_rule
 from litellm._internal_context import inside_retrying_call, is_internal_call, is_resent_failure, retrying_call
 from litellm._lazy_imports import (
     _get_modified_max_tokens,
-    get_default_encoding,
     get_message_has_media,
     get_messages_reach_token_count,
+    get_openai_tokenizer_encoding,
     get_token_counter_new,
 )
 from litellm._logging import redact_secrets
@@ -3450,7 +3450,7 @@ def _select_tokenizer_helper(model: str) -> SelectTokenizerResponse:
 
 
 def _return_openai_tokenizer(model: str) -> SelectTokenizerResponse:
-    return {"type": "openai_tokenizer", "tokenizer": get_default_encoding()}
+    return {"type": "openai_tokenizer", "tokenizer": get_openai_tokenizer_encoding(model)}
 
 
 def uses_anthropic_tokenizer(model: str) -> bool:
