@@ -96780,6 +96780,11 @@
         "supports_vision": true,
         "supports_reasoning": true,
         "supports_web_search": true,
+        "search_context_cost_per_query": {
+            "search_context_size_low": 0.00825,
+            "search_context_size_medium": 0.00825,
+            "search_context_size_high": 0.00825
+        },
         "supports_prompt_caching": true,
         "supports_function_calling": true,
         "supports_response_schema": true,
