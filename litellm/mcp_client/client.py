@@ -96,7 +96,7 @@ from mcp.types import (
 from mcp.types import CallToolRequestParams as MCPCallToolRequestParams
 from mcp.types import CallToolResult as MCPCallToolResult
 from mcp.types import Tool as MCPTool
-from pydantic import AnyUrl, TypeAdapter
+from pydantic import AnyUrl, JsonValue, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.constants import (
@@ -134,6 +134,51 @@ from litellm.types.mcp import (
 if TYPE_CHECKING:
     from litellm.proxy.mcp_server.contracts import CatalogListRequest, CatalogListResult
     from litellm.proxy.mcp_server.legacy_callbacks import ElicitationCallback
+
+
+MCP_APPS_UI_EXTENSION: Final = "io.modelcontextprotocol/ui"
+MCPClientExtensions: TypeAlias = Mapping[str, Mapping[str, JsonValue]]
+_CLIENT_EXTENSION_SETTINGS: Final = TypeAdapter(dict[str, JsonValue])
+_CLIENT_EXTENSIONS_MAP: Final = TypeAdapter(dict[str, dict[str, JsonValue]])
+
+
+def _thaw_json_mapping(value: object) -> object:
+    if isinstance(value, Mapping):
+        if not all(isinstance(key, str) for key in value):
+            raise TypeError("MCP extension settings keys must be strings")
+        return {key: _thaw_json_mapping(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_thaw_json_mapping(item) for item in value]
+    return value
+
+
+def _normalize_extension_entry(key: object, raw_settings: object) -> tuple[str, Mapping[str, JsonValue]] | None:
+    if not isinstance(key, str) or not isinstance(raw_settings, Mapping):
+        return None
+    try:
+        validated: Final = _CLIENT_EXTENSION_SETTINGS.validate_python(_thaw_json_mapping(raw_settings))
+        serialized: Final = json.dumps(validated, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return key, MappingProxyType(_CLIENT_EXTENSION_SETTINGS.validate_json(serialized))
+    except (ValidationError, TypeError, ValueError, RecursionError):
+        return None
+
+
+def normalize_mcp_client_extensions(extensions: object) -> MCPClientExtensions | None:
+    if not isinstance(extensions, Mapping):
+        return None
+    entries: Final = tuple(
+        entry
+        for key, raw_settings in extensions.items()
+        if (entry := _normalize_extension_entry(key, raw_settings)) is not None
+    )
+    return MappingProxyType(dict(entries)) if entries else None
+
+
+def canonical_mcp_client_extensions_key(extensions: object) -> str | None:
+    normalized: Final = normalize_mcp_client_extensions(extensions)
+    if normalized is None:
+        return None
+    return json.dumps(_thaw_json_mapping(normalized), sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def _mcp_response_hooks() -> tuple[Callable[[httpx2.Response], Awaitable[None]], ...]:
@@ -603,6 +648,7 @@ class MCPClient:
         protocol_version: MCPUpstreamProtocol = "auto",
         skip_tool_output_validation: bool = False,
         upstream_transport: httpx2.AsyncBaseTransport | None = None,
+        client_extensions: MCPClientExtensions | None = None,
     ):
         self.protocol_version: MCPUpstreamProtocol = TypeAdapter[MCPUpstreamProtocol](
             MCPUpstreamProtocol
@@ -632,6 +678,7 @@ class MCPClient:
         self._elicitation_callback: ElicitationCallback | None = elicitation_callback
         self._logging_callback: LoggingFnT | None = logging_callback
         self._upstream_transport: httpx2.AsyncBaseTransport | None = upstream_transport
+        self._client_extensions_json: Final[str | None] = canonical_mcp_client_extensions_key(client_extensions)
         self._session_callbacks_override: _SessionCallbackMap | None = None
         # handle the basic auth value if provided
         if auth_value:
@@ -645,7 +692,20 @@ class MCPClient:
             "response_hooks": _mcp_response_hooks(),
         }
 
-    def session_settings(self) -> tuple[MCPTransport, MCPUpstreamProtocol, float, bool, bool, bool, bool]:
+    @property
+    def client_extensions_key(self) -> str | None:
+        return self._client_extensions_json
+
+    def _client_extensions_for_sdk(
+        self,
+    ) -> dict[str, dict[str, JsonValue]] | None:  # mutable-ok: MCP SDK ClientSession and ClientCapabilities take dict
+        if self._client_extensions_json is None:
+            return None
+        return _CLIENT_EXTENSIONS_MAP.validate_json(self._client_extensions_json)
+
+    def session_settings(
+        self,
+    ) -> tuple[MCPTransport, MCPUpstreamProtocol, float, bool, bool, bool, bool, str | None]:
         callbacks: Final = self.session_callbacks()
         return (
             self.transport_type,
@@ -655,6 +715,7 @@ class MCPClient:
             callbacks["elicitation_callback"] is not None,
             callbacks["logging_callback"] is not None,
             self.skip_tool_output_validation,
+            self._client_extensions_json,
         )
 
     def route_session_callbacks(self, callbacks: _SessionCallbackMap) -> None:
@@ -815,19 +876,31 @@ class MCPClient:
             if automatic.protocol_version not in MCP_LEGACY_VERSIONS:
                 raise MCPError(code=-32022, message="Upstream selected an unsupported MCP protocol version")
             return automatic
+        sampling_capability: Final = SamplingCapability() if self._sampling_callback is not None else None
+        elicitation_capability: Final = (
+            ElicitationCapability(form=FormElicitationCapability(), url=UrlElicitationCapability())
+            if self._elicitation_callback is not None
+            else None
+        )
+        extensions: Final = self._client_extensions_for_sdk()
+        capabilities: Final = (
+            ClientCapabilities(
+                sampling=sampling_capability,
+                elicitation=elicitation_capability,
+                extensions=extensions,
+            )
+            if extensions is not None
+            else ClientCapabilities(
+                sampling=sampling_capability,
+                elicitation=elicitation_capability,
+            )
+        )
         result: Final = await session.send_request(
             InitializeRequest(
                 params=InitializeRequestParams(
                     protocol_version=self.protocol_version,
                     client_info=Implementation(name="litellm", version=version("litellm")),
-                    capabilities=ClientCapabilities(
-                        sampling=SamplingCapability() if self._sampling_callback is not None else None,
-                        elicitation=ElicitationCapability(
-                            form=FormElicitationCapability(), url=UrlElicitationCapability()
-                        )
-                        if self._elicitation_callback is not None
-                        else None,
-                    ),
+                    capabilities=capabilities,
                 )
             ),
             InitializeResult,
@@ -883,17 +956,34 @@ class MCPClient:
                     discovery_dispatcher: Final = (
                         dispatcher_factory(read_stream, write_stream) if dispatcher_factory is not None else None
                     )
-                    session_ctx: Final = session_type(
-                        read_stream if discovery_dispatcher is None else None,
-                        write_stream if discovery_dispatcher is None else None,
-                        dispatcher=discovery_dispatcher,
-                        read_timeout_seconds=self.timeout,
-                        message_handler=partial(
-                            _receive_session_message, stream_error=stream_error, on_notification=on_notification
-                        ),
-                        sampling_callback=session_kwargs["sampling_callback"],
-                        elicitation_callback=session_kwargs["elicitation_callback"],
-                        logging_callback=session_kwargs["logging_callback"],
+                    extensions: Final = self._client_extensions_for_sdk()
+                    session_ctx: Final = (
+                        session_type(
+                            read_stream if discovery_dispatcher is None else None,
+                            write_stream if discovery_dispatcher is None else None,
+                            dispatcher=discovery_dispatcher,
+                            read_timeout_seconds=self.timeout,
+                            message_handler=partial(
+                                _receive_session_message, stream_error=stream_error, on_notification=on_notification
+                            ),
+                            sampling_callback=session_kwargs["sampling_callback"],
+                            elicitation_callback=session_kwargs["elicitation_callback"],
+                            logging_callback=session_kwargs["logging_callback"],
+                            extensions=extensions,
+                        )
+                        if extensions is not None
+                        else session_type(
+                            read_stream if discovery_dispatcher is None else None,
+                            write_stream if discovery_dispatcher is None else None,
+                            dispatcher=discovery_dispatcher,
+                            read_timeout_seconds=self.timeout,
+                            message_handler=partial(
+                                _receive_session_message, stream_error=stream_error, on_notification=on_notification
+                            ),
+                            sampling_callback=session_kwargs["sampling_callback"],
+                            elicitation_callback=session_kwargs["elicitation_callback"],
+                            logging_callback=session_kwargs["logging_callback"],
+                        )
                     )
                     session: Final = await session_ctx.__aenter__()
                     try:

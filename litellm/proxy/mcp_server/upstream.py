@@ -13,7 +13,7 @@ from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import MCP_CLIENT_TIMEOUT, MCP_NPM_CACHE_DIR, MCP_STDIO_ALLOWED_COMMANDS
-from litellm.mcp_client.client import MCPClient, MCPSigV4Auth, strip_auth_scheme
+from litellm.mcp_client.client import MCPClient, MCPClientExtensions, MCPSigV4Auth, strip_auth_scheme
 from litellm.proxy._types import MCPTransport, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth import jwt as proxy_jwt
 from litellm.proxy.auth.core import proxy_settings
@@ -419,6 +419,7 @@ async def prepare_upstream_client(
     elicitation_callback: ElicitationCallback | None = None,
     upstream_transport: httpx2.AsyncBaseTransport | None = None,
     for_tool_listing: bool = False,
+    client_extensions: MCPClientExtensions | None = None,
 ) -> MCPClient:
     if isinstance(server, BuiltinLensServer):
         auth: Final = await lens_upstream_auth(server, user_api_key_auth)
@@ -429,6 +430,7 @@ async def prepare_upstream_client(
             protocol_version=protocol_version,
             resolved_auth=auth,
             upstream_transport=upstream_transport,
+            client_extensions=client_extensions,
         )
     transport: Final[MCPTransportType] = server.transport or MCPTransport.sse
     server_spec: Final = None if transport == MCPTransport.stdio else to_server_spec_fail_closed(server)
@@ -465,6 +467,7 @@ async def prepare_upstream_client(
             extra_headers=extra_headers,
             sampling_callback=sampling_callback,
             elicitation_callback=elicitation_callback,
+            client_extensions=client_extensions,
         )
     if spec is not None:
         inbound_token, forwarded_headers = (
@@ -500,6 +503,7 @@ async def prepare_upstream_client(
                 resolved_auth=resolved_auth,
                 sampling_callback=sampling_callback,
                 elicitation_callback=elicitation_callback,
+                client_extensions=client_extensions,
             ),
             for_tool_listing=for_tool_listing,
         )
@@ -543,6 +547,7 @@ async def prepare_upstream_client(
         aws_auth=aws_auth,
         sampling_callback=sampling_callback,
         elicitation_callback=elicitation_callback,
+        client_extensions=client_extensions,
     )
     openapi_injected: Final = (
         None

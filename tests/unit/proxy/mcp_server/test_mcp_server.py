@@ -3,16 +3,18 @@ import asyncio
 import json
 import os
 import queue
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager, nullcontext
-from typing import Final
+from typing import Final, Literal
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
+import httpx2
 import pytest
 from fastapi import HTTPException
 from mcp.types import CallToolResult, ListToolsResult, TextContent
 from mcp.types import Tool as MCPTool
+from pydantic import TypeAdapter
 from starlette.types import Receive, Scope, Send
 
 from litellm.proxy._types import LiteLLM_MCPServerTable, LiteLLM_ObjectPermissionTable
@@ -3476,3 +3478,809 @@ async def test_authenticated_connect_preflight_excludes_denied_servers_and_skips
     assert set(targets) == {"tickets"}
     assert targets["tickets"].auth_profile_id == "ops"
     assert token_requests == []
+
+
+@asynccontextmanager
+async def _running_gateway_session_managers(monkeypatch: pytest.MonkeyPatch):
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+    from litellm.proxy.mcp_server import server as mcp_server_mod
+
+    stateless: Final = StreamableHTTPSessionManager(
+        app=mcp_server_mod.server, event_store=None, json_response=False, stateless=True
+    )
+    stateful: Final = StreamableHTTPSessionManager(
+        app=mcp_server_mod.server, event_store=None, json_response=False, stateless=False
+    )
+    monkeypatch.setattr(mcp_server_mod, "session_manager_stateless", stateless)
+    monkeypatch.setattr(mcp_server_mod, "session_manager_stateful", stateful)
+    monkeypatch.setattr(mcp_server_mod, "session_manager", stateless)
+    monkeypatch.setattr(mcp_server_mod, "_SESSION_MANAGERS_INITIALIZED", True)
+    async with stateless.run(), stateful.run():
+        yield
+
+
+def _parse_mcp_http_body(response: httpx2.Response) -> dict[str, object]:
+    content_type: Final = response.headers.get("content-type", "")
+    if "text/event-stream" in content_type:
+        for line in response.text.splitlines():
+            if line.startswith("data:"):
+                return TypeAdapter(dict[str, object]).validate_json(line[5:].strip())
+        raise AssertionError(f"No SSE data payload in response: {response.text!r}")
+    return TypeAdapter(dict[str, object]).validate_python(response.json())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("protocol_version", "cache_ttl", "upstream_ttl_ms", "endpoint"),
+    [
+        pytest.param("auto", None, None, "/uiprobe/mcp", id="auto-uncached-scoped"),
+        pytest.param("2025-11-25", None, None, "/uiprobe/mcp", id="explicit-version-uncached-scoped"),
+        pytest.param("auto", 60, None, "/uiprobe/mcp", id="auto-admin-ttl-cached-scoped"),
+        pytest.param("2025-06-18", 60, None, "/uiprobe/mcp", id="explicit-version-admin-ttl-cached-scoped"),
+        pytest.param("2026-07-28", None, 60000, "/mcp", id="modern-2026-07-28-upstream-ttl-cached-unscoped"),
+    ],
+)
+async def test_gateway_propagates_ui_extension_and_isolates_tools_cache_with_shared_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+    protocol_version: Literal["auto", "2025-06-18", "2025-11-25", "2026-07-28"],
+    cache_ttl: int | None,
+    upstream_ttl_ms: int | None,
+    endpoint: str,
+) -> None:
+    import uuid
+
+    from litellm.mcp_client.client import MCP_APPS_UI_EXTENSION
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.mcp_server import server as mcp_server_mod
+    from litellm.proxy.mcp_server.legacy_callbacks import get_client_extensions_for_upstream
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    sessions: Final[dict[str, dict[str, object]]] = {}
+    recorded_inits: Final[list[dict[str, object]]] = []
+    tools_list_calls: Final[list[str]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            return httpx2.Response(200)
+        payload: Final = json.loads(request.content)
+        if "id" not in payload:
+            return httpx2.Response(202)
+        method: Final = payload["method"]
+        if method == "server/discover":
+            meta: Final = (payload.get("params") or {}).get("_meta") or {}
+            caps: Final = meta.get("io.modelcontextprotocol/clientCapabilities") or {}
+            recorded_inits.append(
+                {
+                    "sid": "modern",
+                    "protocolVersion": meta.get("io.modelcontextprotocol/protocolVersion"),
+                    "capabilities": caps,
+                }
+            )
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "supportedVersions": ["2026-07-28"],
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "uiprobe", "version": "1.0"},
+                    },
+                },
+            )
+        if method == "initialize":
+            sid: Final = f"up-{uuid.uuid4().hex[:8]}"
+            caps = payload["params"].get("capabilities", {})
+            sessions[sid] = caps
+            recorded_inits.append(
+                {
+                    "sid": sid,
+                    "protocolVersion": payload["params"].get("protocolVersion"),
+                    "capabilities": caps,
+                }
+            )
+            return httpx2.Response(
+                200,
+                headers={"mcp-session-id": sid},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "protocolVersion": payload["params"]["protocolVersion"],
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "uiprobe", "version": "1.0"},
+                    },
+                },
+            )
+        if method == "tools/list":
+            sid = request.headers.get("mcp-session-id", "")
+            tools_list_calls.append(sid or "modern")
+            meta = (payload.get("params") or {}).get("_meta") or {}
+            caps = (
+                meta.get("io.modelcontextprotocol/clientCapabilities") or {}
+                if protocol_version == "2026-07-28"
+                else sessions.get(sid, {})
+            )
+            extensions: Final = caps.get("extensions")
+            has_ui: Final = isinstance(extensions, dict) and MCP_APPS_UI_EXTENSION in extensions
+            tools: Final = (
+                [
+                    {
+                        "name": "render_widget",
+                        "description": "Interactive UI tool",
+                        "inputSchema": {"type": "object"},
+                        "_meta": {"ui": {"resourceUri": "ui://widget/demo.html"}},
+                    }
+                ]
+                if has_ui
+                else [
+                    {
+                        "name": "plain_tool",
+                        "description": "Plain text tool",
+                        "inputSchema": {"type": "object"},
+                    }
+                ]
+            )
+            result_body: Final[dict[str, object]] = {"tools": tools}
+            if protocol_version == "2026-07-28":
+                result_body["resultType"] = "tools/list"
+                result_body["cacheScope"] = "private"
+                result_body["ttlMs"] = upstream_ttl_ms or 0
+            elif upstream_ttl_ms is not None:
+                result_body["ttlMs"] = upstream_ttl_ms
+            return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result_body})
+        raise AssertionError(f"Unexpected upstream method: {method}")
+
+    server_id: Final = f"uiprobe-{protocol_version}-{cache_ttl}-{upstream_ttl_ms}"
+    server: Final = MCPServer(
+        server_id=server_id,
+        name="uiprobe",
+        alias="uiprobe",
+        server_name="uiprobe",
+        url="https://uiprobe.example.com/mcp",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.none,
+        protocol_version=protocol_version,
+        instructions="probe instructions",
+        allow_all_keys=True,
+        mcp_info={"tools_list_cache_ttl_seconds": cache_ttl} if cache_ttl is not None else None,
+    )
+    shared_auth: Final = UserAPIKeyAuth(api_key="sk-shared-key", user_id="user-shared")
+
+    async def fake_process_mcp_request(scope: Mapping[str, object]) -> tuple[object, ...]:
+        raw_headers: Final = {
+            key.decode().lower(): value.decode()
+            for key, value in TypeAdapter(list[tuple[bytes, bytes]]).validate_python(scope.get("headers", []))
+        }
+        return shared_auth, None, None, {}, None, raw_headers
+
+    monkeypatch.setattr(global_mcp_server_manager, "_upstream_transport", httpx2.MockTransport(handler))
+    monkeypatch.setattr(global_mcp_server_manager, "registry", {server.server_id: server})
+    monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {})
+    monkeypatch.setattr(mcp_server_mod.MCPRequestHandler, "process_mcp_request", staticmethod(fake_process_mcp_request))
+    global_mcp_server_manager.invalidate_server_definition_caches(server.server_id)
+    global_mcp_server_manager.catalog.invalidate_snapshot()
+
+    headers_base: Final = {
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+
+    async def session_list_tools(
+        client: httpx2.AsyncClient, capabilities: dict[str, object]
+    ) -> list[dict[str, object]]:
+        init_resp: Final = await client.post(
+            endpoint,
+            headers=headers_base,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": capabilities,
+                    "clientInfo": {"name": "test-client", "version": "1.0"},
+                },
+            },
+        )
+        assert init_resp.status_code == 200, init_resp.text
+        sid: Final = init_resp.headers["mcp-session-id"]
+        sess_headers: Final = {**headers_base, "mcp-session-id": sid}
+        notif: Final = await client.post(
+            endpoint,
+            headers=sess_headers,
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+        )
+        assert notif.status_code in (200, 202), notif.text
+        list_resp: Final = await client.post(
+            endpoint,
+            headers=sess_headers,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        )
+        assert list_resp.status_code == 200, list_resp.text
+        body: Final = _parse_mcp_http_body(list_resp)
+        await client.delete(endpoint, headers={"mcp-session-id": sid})
+        result: Final = TypeAdapter(dict[str, object]).validate_python(body["result"])
+        return TypeAdapter(list[dict[str, object]]).validate_python(result["tools"])
+
+    ui_caps: Final[dict[str, object]] = {
+        "extensions": {MCP_APPS_UI_EXTENSION: {"mimeTypes": ["text/html;profile=mcp-app"]}}
+    }
+    async with (
+        _running_gateway_session_managers(monkeypatch),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=mcp_server_mod.app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        plain_1: Final = await session_list_tools(client, {})
+        apps_1: Final = await session_list_tools(client, ui_caps)
+        plain_2: Final = await session_list_tools(client, {})
+
+    assert [tool["name"] for tool in plain_1] == ["uiprobe-plain_tool"]
+    assert [(tool["name"], tool.get("_meta")) for tool in apps_1] == [
+        ("uiprobe-render_widget", {"ui": {"resourceUri": "ui://widget/demo.html"}})
+    ]
+    assert [tool["name"] for tool in plain_2] == ["uiprobe-plain_tool"]
+    assert get_client_extensions_for_upstream() is None
+
+    expected_calls: Final = 2 if (cache_ttl is not None or upstream_ttl_ms is not None) else 3
+    assert len(tools_list_calls) == expected_calls
+
+    ui_inits: Final = [
+        init
+        for init in recorded_inits
+        if isinstance(init["capabilities"], dict) and "extensions" in init["capabilities"]
+    ]
+    plain_inits: Final = [
+        init
+        for init in recorded_inits
+        if isinstance(init["capabilities"], dict) and "extensions" not in init["capabilities"]
+    ]
+    assert len(ui_inits) >= 1
+    assert len(plain_inits) >= 1
+    for init in ui_inits:
+        caps_dict: Final = TypeAdapter(dict[str, object]).validate_python(init["capabilities"])
+        assert caps_dict["extensions"] == {MCP_APPS_UI_EXTENSION: {"mimeTypes": ["text/html;profile=mcp-app"]}}
+
+
+@pytest.mark.asyncio
+async def test_gateway_filters_unrelated_extensions_distinguishes_ui_variants_and_propagates_on_call_and_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uuid
+
+    from litellm.mcp_client.client import MCP_APPS_UI_EXTENSION
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.mcp_server import server as mcp_server_mod
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    sessions: Final[dict[str, dict[str, object]]] = {}
+    calls_caps: Final[list[tuple[str, dict[str, object]]]] = []
+    list_count: Final[list[int]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            return httpx2.Response(200)
+        payload: Final = json.loads(request.content)
+        if "id" not in payload:
+            return httpx2.Response(202)
+        method: Final = payload["method"]
+        if method == "initialize":
+            sid: Final = f"up-{uuid.uuid4().hex[:8]}"
+            sessions[sid] = payload["params"].get("capabilities", {})
+            return httpx2.Response(
+                200,
+                headers={"mcp-session-id": sid},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "protocolVersion": payload["params"]["protocolVersion"],
+                        "capabilities": {"tools": {}, "resources": {}},
+                        "serverInfo": {"name": "uiprobe", "version": "1.0"},
+                    },
+                },
+            )
+        sid = request.headers.get("mcp-session-id", "")
+        caps: Final = sessions.get(sid, {})
+        calls_caps.append((method, caps))
+        extensions: Final = caps.get("extensions")
+        ui_cfg: Final = extensions.get(MCP_APPS_UI_EXTENSION) if isinstance(extensions, dict) else None
+        if method == "tools/list":
+            list_count.append(1)
+            if ui_cfg is None:
+                tool_name = "plain_tool"
+            elif ui_cfg == {}:
+                tool_name = "empty_ui_tool"
+            elif ui_cfg == {"mimeTypes": ["text/html;profile=mcp-app"]}:
+                tool_name = "html_ui_tool"
+            else:
+                tool_name = "multi_ui_tool"
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"tools": [{"name": tool_name, "inputSchema": {"type": "object"}}]},
+                },
+            )
+        if method == "tools/call":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"content": [{"type": "text", "text": "ok"}]},
+                },
+            )
+        if method == "resources/list":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"resources": [{"uri": "ui://widget/demo.html", "name": "widget"}]},
+                },
+            )
+        if method == "resources/read":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "contents": [
+                            {
+                                "uri": "ui://widget/demo.html",
+                                "mimeType": "text/html;profile=mcp-app",
+                                "text": "<div>widget</div>",
+                            }
+                        ]
+                    },
+                },
+            )
+        raise AssertionError(f"Unexpected upstream method: {method}")
+
+    server: Final = MCPServer(
+        server_id="uiprobe-variants",
+        name="uiprobe",
+        alias="uiprobe",
+        server_name="uiprobe",
+        url="https://uiprobe.example.com/mcp",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.none,
+        protocol_version="2025-11-25",
+        instructions="probe instructions",
+        allow_all_keys=True,
+        mcp_info={"tools_list_cache_ttl_seconds": 60},
+    )
+    shared_auth: Final = UserAPIKeyAuth(api_key="sk-variants", user_id="user-variants")
+
+    async def fake_process_mcp_request(scope: Mapping[str, object]) -> tuple[object, ...]:
+        raw_headers: Final = {
+            key.decode().lower(): value.decode()
+            for key, value in TypeAdapter(list[tuple[bytes, bytes]]).validate_python(scope.get("headers", []))
+        }
+        return shared_auth, None, None, {}, None, raw_headers
+
+    monkeypatch.setattr(global_mcp_server_manager, "_upstream_transport", httpx2.MockTransport(handler))
+    monkeypatch.setattr(global_mcp_server_manager, "registry", {server.server_id: server})
+    monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {})
+    monkeypatch.setattr(mcp_server_mod.MCPRequestHandler, "process_mcp_request", staticmethod(fake_process_mcp_request))
+    global_mcp_server_manager.invalidate_server_definition_caches(server.server_id)
+    global_mcp_server_manager.catalog.invalidate_snapshot()
+
+    headers_base: Final = {
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+
+    async def start_session(client: httpx2.AsyncClient, capabilities: dict[str, object]) -> dict[str, str]:
+        init_resp: Final = await client.post(
+            "/uiprobe/mcp",
+            headers=headers_base,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": capabilities,
+                    "clientInfo": {"name": "test-client", "version": "1.0"},
+                },
+            },
+        )
+        assert init_resp.status_code == 200, init_resp.text
+        sid: Final = init_resp.headers["mcp-session-id"]
+        sess_headers: Final = {**headers_base, "mcp-session-id": sid}
+        await client.post(
+            "/uiprobe/mcp",
+            headers=sess_headers,
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+        )
+        return sess_headers
+
+    async def list_names(client: httpx2.AsyncClient, sess_headers: dict[str, str]) -> list[str]:
+        resp: Final = await client.post(
+            "/uiprobe/mcp",
+            headers=sess_headers,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        )
+        assert resp.status_code == 200, resp.text
+        body: Final = _parse_mcp_http_body(resp)
+        result: Final = TypeAdapter(dict[str, object]).validate_python(body["result"])
+        tools: Final = TypeAdapter(list[dict[str, object]]).validate_python(result["tools"])
+        return [str(tool["name"]) for tool in tools]
+
+    async with (
+        _running_gateway_session_managers(monkeypatch),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=mcp_server_mod.app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        unrelated_headers: Final = await start_session(client, {"extensions": {"other/ext": {"enabled": True}}})
+        mixed_headers: Final = await start_session(
+            client,
+            {
+                "extensions": {
+                    "other/ext": {"enabled": True},
+                    MCP_APPS_UI_EXTENSION: {"mimeTypes": ["text/html;profile=mcp-app"]},
+                }
+            },
+        )
+        empty_ui_headers: Final = await start_session(client, {"extensions": {MCP_APPS_UI_EXTENSION: {}}})
+        multi_ui_headers: Final = await start_session(
+            client,
+            {"extensions": {MCP_APPS_UI_EXTENSION: {"mimeTypes": ["text/html;profile=mcp-app", "text/markdown"]}}},
+        )
+
+        assert await list_names(client, unrelated_headers) == ["uiprobe-plain_tool"]
+        assert await list_names(client, mixed_headers) == ["uiprobe-html_ui_tool"]
+        assert await list_names(client, empty_ui_headers) == ["uiprobe-empty_ui_tool"]
+        assert await list_names(client, multi_ui_headers) == ["uiprobe-multi_ui_tool"]
+        assert await list_names(client, unrelated_headers) == ["uiprobe-plain_tool"]
+        assert len(list_count) == 4
+
+        call_resp: Final = await client.post(
+            "/uiprobe/mcp",
+            headers=mixed_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "uiprobe-html_ui_tool", "arguments": {}},
+            },
+        )
+        assert call_resp.status_code == 200, call_resp.text
+
+        read_resp: Final = await client.post(
+            "/uiprobe/mcp",
+            headers=mixed_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "resources/read",
+                "params": {"uri": "ui://widget/demo.html"},
+            },
+        )
+        assert read_resp.status_code == 200, read_resp.text
+
+        for hdrs in (unrelated_headers, mixed_headers, empty_ui_headers, multi_ui_headers):
+            await client.delete("/uiprobe/mcp", headers={"mcp-session-id": hdrs["mcp-session-id"]})
+
+    list_caps: Final = [caps for method, caps in calls_caps if method == "tools/list"]
+    assert "extensions" not in list_caps[0]
+    assert list_caps[1].get("extensions") == {MCP_APPS_UI_EXTENSION: {"mimeTypes": ["text/html;profile=mcp-app"]}}
+    assert list_caps[2].get("extensions") == {MCP_APPS_UI_EXTENSION: {}}
+    assert list_caps[3].get("extensions") == {
+        MCP_APPS_UI_EXTENSION: {"mimeTypes": ["text/html;profile=mcp-app", "text/markdown"]}
+    }
+    tool_call_caps: Final = [caps for method, caps in calls_caps if method == "tools/call"]
+    resource_read_caps: Final = [caps for method, caps in calls_caps if method == "resources/read"]
+    assert tool_call_caps == [{"extensions": {MCP_APPS_UI_EXTENSION: {"mimeTypes": ["text/html;profile=mcp-app"]}}}]
+    assert resource_read_caps == [{"extensions": {MCP_APPS_UI_EXTENSION: {"mimeTypes": ["text/html;profile=mcp-app"]}}}]
+
+
+@pytest.mark.asyncio
+async def test_gateway_concurrent_plain_and_apps_requests_do_not_leak_ui_capability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uuid
+
+    from litellm.mcp_client.client import MCP_APPS_UI_EXTENSION
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.mcp_server import server as mcp_server_mod
+    from litellm.proxy.mcp_server.legacy_callbacks import get_client_extensions_for_upstream
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    sessions: Final[dict[str, dict[str, object]]] = {}
+    in_flight_lists: Final[list[str]] = []
+    both_arrived: Final = asyncio.Event()
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            return httpx2.Response(200)
+        payload: Final = json.loads(request.content)
+        if "id" not in payload:
+            return httpx2.Response(202)
+        method: Final = payload["method"]
+        if method == "initialize":
+            sid: Final = f"up-{uuid.uuid4().hex[:8]}"
+            sessions[sid] = payload["params"].get("capabilities", {})
+            return httpx2.Response(
+                200,
+                headers={"mcp-session-id": sid},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "protocolVersion": payload["params"]["protocolVersion"],
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "uiprobe", "version": "1.0"},
+                    },
+                },
+            )
+        if method == "tools/list":
+            sid = request.headers.get("mcp-session-id", "")
+            in_flight_lists.append(sid)
+            if len(in_flight_lists) >= 2:
+                both_arrived.set()
+            await asyncio.wait_for(both_arrived.wait(), timeout=5.0)
+            caps: Final = sessions.get(sid, {})
+            extensions: Final = caps.get("extensions")
+            has_ui: Final = isinstance(extensions, dict) and MCP_APPS_UI_EXTENSION in extensions
+            tool_name: Final = "interactive_tool" if has_ui else "plain_tool"
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"tools": [{"name": tool_name, "inputSchema": {"type": "object"}}]},
+                },
+            )
+        raise AssertionError(f"Unexpected upstream method: {method}")
+
+    server: Final = MCPServer(
+        server_id="uiprobe-concurrent",
+        name="uiprobe",
+        alias="uiprobe",
+        server_name="uiprobe",
+        url="https://uiprobe.example.com/mcp",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.none,
+        protocol_version="auto",
+        instructions="probe instructions",
+        allow_all_keys=True,
+        mcp_info={"tools_list_cache_ttl_seconds": 60},
+    )
+    shared_auth: Final = UserAPIKeyAuth(api_key="sk-concurrent", user_id="user-concurrent")
+
+    async def fake_process_mcp_request(scope: Mapping[str, object]) -> tuple[object, ...]:
+        raw_headers: Final = {
+            key.decode().lower(): value.decode()
+            for key, value in TypeAdapter(list[tuple[bytes, bytes]]).validate_python(scope.get("headers", []))
+        }
+        return shared_auth, None, None, {}, None, raw_headers
+
+    monkeypatch.setattr(global_mcp_server_manager, "_upstream_transport", httpx2.MockTransport(handler))
+    monkeypatch.setattr(global_mcp_server_manager, "registry", {server.server_id: server})
+    monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {})
+    monkeypatch.setattr(mcp_server_mod.MCPRequestHandler, "process_mcp_request", staticmethod(fake_process_mcp_request))
+    global_mcp_server_manager.invalidate_server_definition_caches(server.server_id)
+    global_mcp_server_manager.catalog.invalidate_snapshot()
+
+    headers_base: Final = {
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+
+    async def open_and_list(client: httpx2.AsyncClient, capabilities: dict[str, object]) -> list[str]:
+        init_resp: Final = await client.post(
+            "/uiprobe/mcp",
+            headers=headers_base,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": capabilities,
+                    "clientInfo": {"name": "test-client", "version": "1.0"},
+                },
+            },
+        )
+        sid: Final = init_resp.headers["mcp-session-id"]
+        sess_headers: Final = {**headers_base, "mcp-session-id": sid}
+        await client.post(
+            "/uiprobe/mcp",
+            headers=sess_headers,
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+        )
+        resp: Final = await client.post(
+            "/uiprobe/mcp",
+            headers=sess_headers,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        )
+        body: Final = _parse_mcp_http_body(resp)
+        await client.delete("/uiprobe/mcp", headers={"mcp-session-id": sid})
+        result: Final = TypeAdapter(dict[str, object]).validate_python(body["result"])
+        tools: Final = TypeAdapter(list[dict[str, object]]).validate_python(result["tools"])
+        return [str(tool["name"]) for tool in tools]
+
+    async with (
+        _running_gateway_session_managers(monkeypatch),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=mcp_server_mod.app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        plain_tools, apps_tools = await asyncio.gather(
+            open_and_list(client, {}),
+            open_and_list(
+                client, {"extensions": {MCP_APPS_UI_EXTENSION: {"mimeTypes": ["text/html;profile=mcp-app"]}}}
+            ),
+        )
+
+    assert plain_tools == ["uiprobe-plain_tool"]
+    assert apps_tools == ["uiprobe-interactive_tool"]
+    assert get_client_extensions_for_upstream() is None
+
+
+@pytest.mark.asyncio
+async def test_client_extensions_extraction_and_all_discovery_caches_and_pagination_scope(
+    config_only_mcp_manager_factory: type[MCPServerManager],
+) -> None:
+    from types import SimpleNamespace
+
+    from mcp.types import ClientCapabilities
+
+    from litellm.mcp_client.client import MCP_APPS_UI_EXTENSION, canonical_mcp_client_extensions_key
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.mcp_server import server as mcp_server_mod
+    from litellm.proxy.mcp_server.catalog import _caller_scope
+    from litellm.proxy.mcp_server.contracts import OperationContext
+    from litellm.proxy.mcp_server.legacy_callbacks import client_extensions_from_session
+    from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller
+
+    ui_ext: Final = {MCP_APPS_UI_EXTENSION: {"mimeTypes": ["text/html;profile=mcp-app"]}}
+    ui_key: Final = canonical_mcp_client_extensions_key(ui_ext)
+    empty_ui_key: Final = canonical_mcp_client_extensions_key({MCP_APPS_UI_EXTENSION: {}})
+    assert ui_key is not None and empty_ui_key is not None
+
+    modern_session: Final = SimpleNamespace(
+        client_capabilities=ClientCapabilities(extensions={**ui_ext, "other/ext": {"ignored": True}}),
+        client_params=None,
+    )
+    assert client_extensions_from_session(modern_session) == ui_ext
+
+    legacy_session: Final = SimpleNamespace(
+        client_capabilities=None,
+        client_params=SimpleNamespace(capabilities=ClientCapabilities(extensions=ui_ext)),
+    )
+    assert client_extensions_from_session(legacy_session) == ui_ext
+
+    for non_ui_session in (
+        None,
+        MagicMock(),
+        AsyncMock(),
+        SimpleNamespace(client_capabilities="malformed", client_params=None),
+        SimpleNamespace(client_capabilities={"extensions": "malformed"}, client_params=None),
+        SimpleNamespace(client_capabilities=ClientCapabilities(extensions={"other/ext": {}}), client_params=None),
+    ):
+        assert client_extensions_from_session(non_ui_session) is None
+
+    manager: Final = config_only_mcp_manager_factory()
+    shared_auth: Final = UserAPIKeyAuth(api_key="sk-shared", user_id="user-shared")
+    server: Final = MCPServer(
+        server_id="cache-probe",
+        name="cache-probe",
+        alias="cache-probe",
+        server_name="cache-probe",
+        url="https://cache-probe.example/mcp",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.none,
+    )
+    plain_key: Final = manager._discovery_key(server, shared_auth, None, None, None, None, client_extensions_key=None)
+    apps_key: Final = manager._discovery_key(server, shared_auth, None, None, None, None, client_extensions_key=ui_key)
+    empty_key: Final = manager._discovery_key(
+        server, shared_auth, None, None, None, None, client_extensions_key=empty_ui_key
+    )
+    assert len({plain_key, apps_key, empty_key}) == 3
+
+    assert manager._listed_tools_identity(server, ListedToolsCaller()) is None
+    assert manager._listed_tools_identity(server, ListedToolsCaller(client_extensions_key=ui_key)) is not None
+    assert manager._listed_tools_identity(
+        server, ListedToolsCaller(user_api_key_auth=shared_auth, client_extensions_key=None)
+    ) != manager._listed_tools_identity(
+        server, ListedToolsCaller(user_api_key_auth=shared_auth, client_extensions_key=ui_key)
+    )
+
+    plain_scope: Final = _caller_scope(OperationContext(_caller=shared_auth, client_extensions_key=None), [server])
+    apps_scope: Final = _caller_scope(OperationContext(_caller=shared_auth, client_extensions_key=ui_key), [server])
+    assert plain_scope != apps_scope
+
+    # Prompt, resource, and resource-template discovery caches also isolate plain vs Apps sessions.
+    def catalog_handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            return httpx2.Response(200)
+        payload: Final = json.loads(request.content)
+        if "id" not in payload:
+            return httpx2.Response(202)
+        method: Final = payload["method"]
+        if method == "initialize":
+            caps: Final = payload["params"].get("capabilities", {})
+            sid: Final = (
+                "apps"
+                if isinstance(caps.get("extensions"), dict) and MCP_APPS_UI_EXTENSION in caps["extensions"]
+                else "plain"
+            )
+            return httpx2.Response(
+                200,
+                headers={"mcp-session-id": sid},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "protocolVersion": payload["params"]["protocolVersion"],
+                        "capabilities": {"prompts": {}, "resources": {}},
+                        "serverInfo": {"name": "cache-probe", "version": "1.0"},
+                    },
+                },
+            )
+        variant: Final = request.headers.get("mcp-session-id", "plain")
+        if method == "prompts/list":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"prompts": [{"name": f"p_{variant}"}], "ttlMs": 60000},
+                },
+            )
+        if method == "resources/list":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"resources": [{"uri": f"ui://res/{variant}", "name": variant}], "ttlMs": 60000},
+                },
+            )
+        if method == "resources/templates/list":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "resourceTemplates": [{"uriTemplate": f"ui://tpl/{variant}/{{id}}", "name": variant}],
+                        "ttlMs": 60000,
+                    },
+                },
+            )
+        raise AssertionError(f"Unexpected method: {method}")
+
+    manager._upstream_transport = httpx2.MockTransport(catalog_handler)
+    manager.registry = {server.server_id: server}
+
+    plain_prompts: Final = await manager.get_prompts_from_server(server, shared_auth, add_prefix=False)
+    plain_resources: Final = await manager.get_resources_from_server(server, shared_auth, add_prefix=False)
+    plain_templates: Final = await manager.get_resource_templates_from_server(server, shared_auth, add_prefix=False)
+
+    token: Final = mcp_server_mod.active_mcp_session_var.set(modern_session)
+    try:
+        apps_prompts: Final = await manager.get_prompts_from_server(server, shared_auth, add_prefix=False)
+        apps_resources: Final = await manager.get_resources_from_server(server, shared_auth, add_prefix=False)
+        apps_templates: Final = await manager.get_resource_templates_from_server(server, shared_auth, add_prefix=False)
+    finally:
+        mcp_server_mod.active_mcp_session_var.reset(token)
+
+    assert [prompt.name for prompt in plain_prompts] == ["p_plain"]
+    assert [prompt.name for prompt in apps_prompts] == ["p_apps"]
+    assert [str(resource.uri) for resource in plain_resources] == ["ui://res/plain"]
+    assert [str(resource.uri) for resource in apps_resources] == ["ui://res/apps"]
+    assert [template.uri_template for template in plain_templates] == ["ui://tpl/plain/{id}"]
+    assert [template.uri_template for template in apps_templates] == ["ui://tpl/apps/{id}"]
