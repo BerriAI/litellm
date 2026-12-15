@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any, Dict, Final
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from fastapi import HTTPException
 from prisma.errors import PrismaError
@@ -306,6 +307,43 @@ async def test_failure_handler_alerts_but_leaves_prisma_error_event_to_log_db_me
         "service_failure_called": proxy_logging.service_logging_obj.async_service_failure_hook.called,
     }
     assert snapshot == {"alerting_handler_scheduled": True, "service_failure_called": False}
+
+
+@pytest.mark.asyncio
+async def test_failure_handler_alert_names_the_exception_and_keeps_the_traceback_tail(proxy_logging, monkeypatch):
+    proxy_logging.alert_types = [AlertType.db_exceptions]
+    proxy_logging.alerting_handler = AsyncMock()
+    proxy_logging.service_logging_obj = MagicMock(async_service_failure_hook=AsyncMock())
+    monkeypatch.setattr(litellm_logging, "capture_exception", None)
+    head: Final = "Args passed in: {'table_name': 'combined_view'}\n" * 40
+    tail: Final = 'File "httpx/_transports/default.py", line 101\nhttpx.ReadError: connection reset\n'
+    await proxy_logging.failure_handler(
+        original_exception=httpx.ReadError("connection reset"),
+        duration=1.0,
+        call_type="get_data",
+        traceback_str=head + tail,
+    )
+    message: Final = proxy_logging.alerting_handler.call_args.kwargs["message"]
+    prefix: Final = "DB read/write call failed: ReadError: connection reset"
+    assert message.startswith(prefix), message
+    assert message.endswith(tail), message
+    assert len(message) - len(prefix) == 1000, message
+
+
+@pytest.mark.asyncio
+async def test_failure_handler_alert_redacts_a_secret_cut_by_the_traceback_window(proxy_logging, monkeypatch):
+    proxy_logging.alert_types = [AlertType.db_exceptions]
+    proxy_logging.alerting_handler = AsyncMock()
+    proxy_logging.service_logging_obj = MagicMock(async_service_failure_hook=AsyncMock())
+    monkeypatch.setattr(litellm_logging, "capture_exception", None)
+    secret_tail: Final = "9f8e7d6c5b4a39281706f5e4d3c2b1a0"
+    traceback_str: Final = "x" * 2000 + f"'token': 'sk-0123456789{secret_tail}'\n" + "y" * 960
+    await proxy_logging.failure_handler(
+        original_exception=httpx.ReadError(""), duration=1.0, call_type="get_data", traceback_str=traceback_str
+    )
+    message: Final = proxy_logging.alerting_handler.call_args.kwargs["message"]
+    assert "y" * 960 in message, message
+    assert secret_tail[-20:] not in message, message
 
 
 @pytest.mark.asyncio
