@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, Mock, patch
 import httpx
 import pytest
 import respx
-from openai import AsyncOpenAI, AzureOpenAI, Omit, OpenAI, omit
+from openai import AsyncOpenAI, AzureOpenAI, Omit, OpenAI, OpenAIError as OpenAISDKError, omit
 from openai._legacy_response import LegacyAPIResponse
 from openai._types import Response as SDKResponse
 from pydantic import BaseModel, ConfigDict, JsonValue
@@ -276,7 +276,6 @@ async def test_acompletion_never_sends_the_openai_admin_key_for_a_deployment_wit
     assert all(authorization is None for authorization in sent), sent
 
 
-
 class _SearchingChatGate(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
@@ -517,6 +516,124 @@ async def test_acompletion_raises_a_422_without_resending_when_drop_params_is_of
 
     assert outbound.get_nowait()["user"] == "end-user-1"
     assert outbound.empty()
+
+
+def _rejecting_every_request(
+    outbound: asyncio.Queue[dict[str, object]], status_code: int, message: str
+) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        outbound.put_nowait(json.loads(request.content))
+        return httpx.Response(status_code, json={"error": {"message": message}})
+
+    return httpx.MockTransport(respond)
+
+
+_REJECTIONS_ECHOING_THE_REQUEST: Final = (
+    "still unprocessable",
+    "input: check the rate limit docs",
+    "input: Request too large for one page",
+    "input: the Request timed out yesterday",
+    "input: The server had an error processing your request.",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("message", _REJECTIONS_ECHOING_THE_REQUEST)
+async def test_acompletion_raises_the_422_when_the_resend_is_also_rejected(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, message: str
+):
+    monkeypatch.setattr(litellm, "drop_params", True)
+    outbound: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+
+    async with httpx.AsyncClient(transport=_rejecting_every_request(outbound, 422, message)) as http_client:
+        with pytest.raises(litellm.BadRequestError, match=message) as rejected:
+            await asyncio.wait_for(
+                litellm.acompletion(
+                    model="openai/gpt-5.6",
+                    api_key="transport-only",
+                    client=AsyncOpenAI(api_key="transport-only", http_client=http_client),
+                    messages=[{"role": "user", "content": "hi"}],
+                    stream=stream,
+                    num_retries=0,
+                    max_retries=0,
+                ),
+                timeout=10,
+            )
+
+    assert rejected.value.status_code == 422
+    assert outbound.qsize() == 2
+
+
+@pytest.mark.parametrize(
+    ("status_code", "message"),
+    [
+        *((422, message) for message in _REJECTIONS_ECHOING_THE_REQUEST),
+        (400, "Conversation roles must alternate user/assistant"),
+    ],
+)
+def test_completion_raises_the_upstream_error_when_the_resend_is_also_rejected(
+    monkeypatch: pytest.MonkeyPatch, status_code: int, message: str
+):
+    monkeypatch.setattr(litellm, "drop_params", True)
+    outbound: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+
+    with httpx.Client(transport=_rejecting_every_request(outbound, status_code, message)) as http_client:
+        with pytest.raises(litellm.BadRequestError, match=message) as rejected:
+            litellm.completion(
+                model="openai/gpt-5.6",
+                api_key="transport-only",
+                client=OpenAI(api_key="transport-only", http_client=http_client),
+                messages=[{"role": "user", "content": "hi"}],
+                num_retries=0,
+                max_retries=0,
+            )
+
+    assert rejected.value.status_code == status_code
+    assert outbound.qsize() == 2
+
+
+@pytest.mark.parametrize(
+    ("model", "message"),
+    [
+        ("litellm_proxy/gpt-5.6", "input: litellm.RateLimitError: slow down"),
+        ("azure/o_series/gpt-5.6", "input: Internal server error"),
+        ("azure/o_series/gpt-5.6", "input: Connection error"),
+        ("azure/o_series/gpt-5.6", "input: DeploymentNotFound"),
+        ("inferenceapis/gpt-5.6", "input: maximum context length"),
+    ],
+)
+def test_completion_does_not_take_the_error_class_from_the_text_of_a_twice_rejected_request(
+    monkeypatch: pytest.MonkeyPatch, model: str, message: str
+):
+    monkeypatch.setattr(litellm, "drop_params", True)
+    outbound: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+    client_class: Final = AzureOpenAI if model.startswith("azure/") else OpenAI
+
+    with httpx.Client(transport=_rejecting_every_request(outbound, 422, message)) as http_client:
+        client: Final = client_class(
+            api_key="transport-only",
+            base_url="http://upstream.invalid/v1",
+            http_client=http_client,
+            **({"api_version": "2025-04-01-preview"} if client_class is AzureOpenAI else {}),
+        )
+        with pytest.raises(litellm.BadRequestError, match=message) as rejected:
+            litellm.completion(
+                model=model,
+                api_key="transport-only",
+                api_base="http://upstream.invalid/v1",
+                api_version="2025-04-01-preview",
+                client=client,
+                messages=[{"role": "user", "content": "hi"}],
+                num_retries=0,
+                max_retries=0,
+            )
+
+    assert type(rejected.value) is litellm.BadRequestError
+    assert rejected.value.status_code == 422
+    assert outbound.qsize() == 2
+    assert rejected.value.status_code == 422
+    assert outbound.qsize() == 2
 
 
 @pytest.mark.asyncio
@@ -947,9 +1064,7 @@ def test_mapped_error_keeps_the_upstream_body_without_the_provider_credentials(
         max_retries=0,
         http_client=httpx.Client(
             transport=httpx.MockTransport(
-                lambda _request: httpx.Response(
-                    status_code, content=body, headers={"content-type": "application/json"}
-                )
+                lambda _request: httpx.Response(status_code, content=body, headers={"content-type": "application/json"})
             )
         ),
     )
@@ -2321,9 +2436,7 @@ async def test_openai_prediction_param_mock():
 
     client = AsyncOpenAI(api_key="fake-api-key")
 
-    with patch.object(
-        client, "post"
-    ) as mock_client:
+    with patch.object(client, "post") as mock_client:
         try:
             await litellm.acompletion(
                 model="gpt-4o-mini",
@@ -2466,9 +2579,7 @@ async def test_openai_safety_identifier_parameter():
     litellm.set_verbose = True
     client = AsyncOpenAI(api_key="fake-api-key")
 
-    with patch.object(
-        client, "post"
-    ) as mock_client:
+    with patch.object(client, "post") as mock_client:
         try:
             await litellm.acompletion(
                 model="openai/gpt-4o",
@@ -2495,9 +2606,7 @@ def test_openai_safety_identifier_parameter_sync():
     litellm.set_verbose = True
     client = OpenAI(api_key="fake-api-key")
 
-    with patch.object(
-        client, "post"
-    ) as mock_client:
+    with patch.object(client, "post") as mock_client:
         try:
             litellm.completion(
                 model="openai/gpt-4o",
@@ -2525,9 +2634,7 @@ async def test_openai_service_tier_parameter():
     litellm.set_verbose = True
     client = AsyncOpenAI(api_key="fake-api-key")
 
-    with patch.object(
-        client, "post"
-    ) as mock_client:
+    with patch.object(client, "post") as mock_client:
         try:
             await litellm.acompletion(
                 model="openai/gpt-4o",
@@ -2544,9 +2651,7 @@ async def test_openai_service_tier_parameter():
         # Verify the request contains the service_tier parameter
         assert "service_tier" in request_body, "service_tier should be in request body"
         # Verify service_tier is correctly sent to the API
-        assert (
-            request_body["service_tier"] == "priority"
-        ), "service_tier should be 'priority'"
+        assert request_body["service_tier"] == "priority", "service_tier should be 'priority'"
 
 
 def test_openai_service_tier_parameter_sync():
@@ -2556,9 +2661,7 @@ def test_openai_service_tier_parameter_sync():
     litellm.set_verbose = True
     client = OpenAI(api_key="fake-api-key")
 
-    with patch.object(
-        client, "post"
-    ) as mock_client:
+    with patch.object(client, "post") as mock_client:
         try:
             litellm.completion(
                 model="openai/gpt-4o",
@@ -2575,9 +2678,7 @@ def test_openai_service_tier_parameter_sync():
         # Verify the request contains the service_tier parameter
         assert "service_tier" in request_body, "service_tier should be in request body"
         # Verify service_tier is correctly sent to the API
-        assert (
-            request_body["service_tier"] == "priority"
-        ), "service_tier should be 'priority'"
+        assert request_body["service_tier"] == "priority", "service_tier should be 'priority'"
 
 
 def test_responses_gpt54_with_xhigh_reasoning():
@@ -2804,7 +2905,12 @@ def _developer_message_after_a_user_turn() -> list[dict[str, str]]:
     ("custom_llm_provider", "api_base", "declared", "expected_roles"),
     [
         ("openai", "https://api.openai.com/v1", False, ["system", "user", "assistant", "system", "user"]),
-        ("azure_ai", "https://example.services.ai.azure.com/models", None, ["system", "user", "assistant", "system", "user"]),
+        (
+            "azure_ai",
+            "https://example.services.ai.azure.com/models",
+            None,
+            ["system", "user", "assistant", "system", "user"],
+        ),
         ("azure_ai", "https://example.services.ai.azure.com/models", False, ["system", "user", "assistant", "user"]),
     ],
 )
@@ -2852,7 +2958,9 @@ class _ChatCompletionOnlyAgenticLoop(CustomLogger):
         kwargs: dict,
     ) -> ModelResponse:
         return ModelResponse(
-            choices=[{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "order shipped"}}]
+            choices=[
+                {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "order shipped"}}
+            ]
         )
 
 
@@ -3058,3 +3166,516 @@ async def test_streamed_chat_chunks_decode_exactly_like_the_sdk_for_strict_and_l
     assert [_model_state(chunk) for chunk in decoded] == [
         _model_state(construct_type(type_=ChatCompletionChunk, value=payload)) for payload in _STREAM_CHUNK_PAYLOADS
     ]
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_completion_keeps_the_provider_message_from_a_200_error_body(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200, json={"error": {"message": "Conversation roles must alternate user/assistant", "code": 400}}
+        )
+    )
+
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        litellm.completion(
+            model="openai/gpt-5.4",
+            api_base="https://api.openai.com/v1",
+            api_key="<API_KEY>",
+            messages=[{"role": "user", "content": "Hi"}, {"role": "user", "content": "Hi again"}],
+            num_retries=0,
+        )
+
+    assert exc_info.value.message.endswith("OpenAIException - Conversation roles must alternate user/assistant")
+    assert route.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "message, expected_error, expected_status",
+    [
+        ("Provider returned error: upstream overloaded", litellm.BadGatewayError, 502),
+        ("Request timed out", litellm.Timeout, 408),
+        ("Rate limit exceeded", litellm.RateLimitError, 429),
+        ("This model's maximum context length is 4096 tokens", litellm.ContextWindowExceededError, 502),
+    ],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_completion_classifies_a_200_error_body_by_its_provider_message(
+    respx_mock: respx.MockRouter, message: str, expected_error: type[OpenAISDKError], expected_status: int
+) -> None:
+    _ = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json={"error": {"message": message, "code": 502}})
+    )
+
+    with pytest.raises(OpenAISDKError) as exc_info:
+        _ = litellm.completion(
+            model="openai/gpt-5.4",
+            api_base="https://api.openai.com/v1",
+            api_key="<API_KEY>",
+            messages=[{"role": "user", "content": "Hi"}],
+            num_retries=0,
+        )
+
+    assert (type(exc_info.value), getattr(exc_info.value, "status_code", None)) == (expected_error, expected_status)
+
+
+def _openai_422_for_param(param: str) -> dict[str, object]:
+    return {
+        "error": {
+            "type": "unprocessable_entity",
+            "message": json.dumps(
+                {"detail": [{"type": "extra_forbidden", "loc": ["body", param], "msg": "Extra inputs"}]}
+            ),
+        }
+    }
+
+
+def _openai_chat_ok(model: str = "gpt-5.4") -> dict[str, object]:
+    return {
+        "id": "chatcmpl-recovered",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+    }
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_openai_sync_completion_422_retry_records_recovered_error_and_preserves_original_request(
+    respx_mock: respx.MockRouter,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging as _logging
+    from datetime import datetime as _datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=[
+            httpx.Response(422, json=_openai_422_for_param("top_p")),
+            httpx.Response(200, json=_openai_chat_ok()),
+        ]
+    )
+    messages: Final[list[dict[str, object]]] = [{"role": "user", "content": "hi"}]
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-5.4",
+        messages=messages,
+        stream=False,
+        call_type="completion",
+        start_time=_datetime(2026, 1, 1),
+        litellm_call_id="call-openai-sync-422",
+        function_id="fn-openai-sync-422",
+    )
+    pre_call_count = 0
+    original_pre_call = logging_obj.pre_call
+
+    def counting_pre_call(*args: object, **kwargs: object) -> object:
+        nonlocal pre_call_count
+        pre_call_count += 1
+        return original_pre_call(*args, **kwargs)
+
+    setattr(logging_obj, "pre_call", counting_pre_call)
+
+    with caplog.at_level(_logging.WARNING, logger="LiteLLM"):
+        response: Final = OpenAIChatCompletion().completion(
+            model_response=litellm.ModelResponse(),
+            timeout=5.0,
+            optional_params={"top_p": 0.9},
+            litellm_params={},
+            logging_obj=logging_obj,
+            model="gpt-5.4",
+            messages=messages,
+            print_verbose=None,
+            api_key="<API_KEY>",
+            api_base="https://api.openai.com/v1",
+            acompletion=False,
+            drop_params=True,
+        )
+
+    assert route.call_count == 2
+    assert pre_call_count == 1
+    assert response.choices[0].message.content == "ok"
+    assert any(
+        r.levelno == _logging.WARNING
+        and "status=422" in r.getMessage()
+        and "trigger=unprocessable_entity_param_drop" in r.getMessage()
+        and "attempt=2/2" in r.getMessage()
+        for r in caplog.records
+    )
+
+    recorded: Final = logging_obj.model_call_details["recovered_provider_errors"]
+    assert len(recorded) == 1
+    assert recorded[0]["attempt"] == 1
+    assert recorded[0]["status_code"] == 422
+    assert recorded[0]["trigger"] == "unprocessable_entity_param_drop"
+    assert logging_obj.model_call_details["additional_args"]["complete_input_dict"]["top_p"] == 0.9
+    assert "top_p" not in logging_obj.model_call_details["retried_request_body"]
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj=response,
+        start_time=_datetime(2026, 1, 1),
+        end_time=_datetime(2026, 1, 1),
+        logging_obj=logging_obj,
+        status="success",
+    )
+    assert payload is not None
+    assert payload["recovered_provider_errors"] == recorded
+
+
+@pytest.mark.parametrize(
+    ("trigger", "error_message", "initial_messages", "expected_retried_messages"),
+    [
+        (
+            "alternating_roles_rewrite",
+            "Conversation roles must alternate user/assistant",
+            [{"role": "user", "content": "one"}, {"role": "user", "content": "two"}],
+            [
+                {"role": "user", "content": "one"},
+                {"role": "assistant", "content": ""},
+                {"role": "user", "content": "two"},
+            ],
+        ),
+        (
+            "last_message_user_rewrite",
+            "Last message must have role `user`",
+            [{"role": "user", "content": "one"}, {"role": "assistant", "content": "reply"}],
+            [
+                {"role": "user", "content": "one"},
+                {"role": "assistant", "content": "reply"},
+                {"role": "user", "content": ""},
+            ],
+        ),
+        (
+            "tool_call_index_strip",
+            "unknown field: parameter index is not a valid field",
+            [
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "call_1", "index": 0, "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                    ],
+                }
+            ],
+            [
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}],
+                }
+            ],
+        ),
+    ],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_openai_sync_completion_message_rewrite_records_recovered_error_without_mutating_caller_messages(
+    respx_mock: respx.MockRouter,
+    caplog: pytest.LogCaptureFixture,
+    trigger: str,
+    error_message: str,
+    initial_messages: list[dict[str, object]],
+    expected_retried_messages: list[dict[str, object]],
+) -> None:
+    import copy as _copy
+    import logging as _logging
+    from datetime import datetime as _datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=[
+            httpx.Response(400, json={"error": {"type": "invalid_request_error", "message": error_message}}),
+            httpx.Response(200, json=_openai_chat_ok()),
+        ]
+    )
+    caller_messages: Final = _copy.deepcopy(initial_messages)
+    snapshot: Final = _copy.deepcopy(initial_messages)
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-5.4",
+        messages=caller_messages,
+        stream=False,
+        call_type="completion",
+        start_time=_datetime(2026, 1, 1),
+        litellm_call_id=f"call-openai-sync-{trigger}",
+        function_id=f"fn-openai-sync-{trigger}",
+    )
+    logging_obj.model_call_details["messages"] = caller_messages
+
+    with caplog.at_level(_logging.WARNING, logger="LiteLLM"):
+        OpenAIChatCompletion().completion(
+            model_response=litellm.ModelResponse(),
+            timeout=5.0,
+            optional_params={},
+            litellm_params={},
+            logging_obj=logging_obj,
+            model="gpt-5.4",
+            messages=caller_messages,
+            print_verbose=None,
+            api_key="<API_KEY>",
+            api_base="https://api.openai.com/v1",
+            acompletion=False,
+        )
+
+    assert route.call_count == 2
+    assert caller_messages == snapshot
+    assert logging_obj.model_call_details["messages"] == snapshot
+    assert logging_obj.model_call_details["input"] == snapshot
+    assert logging_obj.model_call_details["additional_args"]["complete_input_dict"]["messages"] == snapshot
+    assert logging_obj.model_call_details["retried_request_body"]["messages"] == expected_retried_messages
+    assert any(
+        r.levelno == _logging.WARNING
+        and "status=400" in r.getMessage()
+        and f"trigger={trigger}" in r.getMessage()
+        and "attempt=2/2" in r.getMessage()
+        for r in caplog.records
+    )
+    recorded: Final = logging_obj.model_call_details["recovered_provider_errors"]
+    assert len(recorded) == 1
+    assert recorded[0]["attempt"] == 1
+    assert recorded[0]["status_code"] == 400
+    assert recorded[0]["trigger"] == trigger
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=True)
+async def test_openai_acompletion_422_retry_records_recovered_error_and_preserves_original_request(
+    respx_mock: respx.MockRouter,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging as _logging
+    from datetime import datetime as _datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+    from openai import AsyncOpenAI
+
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=[
+            httpx.Response(422, json=_openai_422_for_param("top_p")),
+            httpx.Response(200, json=_openai_chat_ok()),
+        ]
+    )
+    messages: Final[list[dict[str, object]]] = [{"role": "user", "content": "hi"}]
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-5.4",
+        messages=messages,
+        stream=False,
+        call_type="acompletion",
+        start_time=_datetime(2026, 1, 1),
+        litellm_call_id="call-openai-async-422",
+        function_id="fn-openai-async-422",
+    )
+    pre_call_count = 0
+    original_pre_call = logging_obj.pre_call
+
+    def counting_pre_call(*args: object, **kwargs: object) -> object:
+        nonlocal pre_call_count
+        pre_call_count += 1
+        return original_pre_call(*args, **kwargs)
+
+    setattr(logging_obj, "pre_call", counting_pre_call)
+
+    with caplog.at_level(_logging.WARNING, logger="LiteLLM"):
+        async with httpx.AsyncClient() as http_client:
+            response: Final = await OpenAIChatCompletion().acompletion(
+                messages=messages,
+                optional_params={"top_p": 0.9},
+                litellm_params={},
+                provider_config=OpenAIConfig(),
+                model="gpt-5.4",
+                model_response=litellm.ModelResponse(),
+                logging_obj=logging_obj,
+                timeout=5.0,
+                api_key="<API_KEY>",
+                api_base="https://api.openai.com/v1",
+                client=AsyncOpenAI(
+                    api_key="<API_KEY>",
+                    base_url="https://api.openai.com/v1",
+                    http_client=http_client,
+                    max_retries=0,
+                ),
+                max_retries=0,
+                drop_params=True,
+            )
+
+    assert route.call_count == 2
+    assert pre_call_count == 1
+    assert response.choices[0].message.content == "ok"
+    assert any(
+        r.levelno == _logging.WARNING
+        and "status=422" in r.getMessage()
+        and "trigger=unprocessable_entity_param_drop" in r.getMessage()
+        and "attempt=2/2" in r.getMessage()
+        for r in caplog.records
+    )
+    recorded: Final = logging_obj.model_call_details["recovered_provider_errors"]
+    assert len(recorded) == 1
+    assert recorded[0]["trigger"] == "unprocessable_entity_param_drop"
+    assert logging_obj.model_call_details["additional_args"]["complete_input_dict"]["top_p"] == 0.9
+    assert "top_p" not in logging_obj.model_call_details["retried_request_body"]
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj=response,
+        start_time=_datetime(2026, 1, 1),
+        end_time=_datetime(2026, 1, 1),
+        logging_obj=logging_obj,
+        status="success",
+    )
+    assert payload is not None
+    assert payload["recovered_provider_errors"] == recorded
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=True)
+async def test_openai_async_streaming_422_retry_records_recovered_error_and_preserves_original_request(
+    respx_mock: respx.MockRouter,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging as _logging
+    from datetime import datetime as _datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from openai import AsyncOpenAI
+
+    chunk: Final = {
+        "id": "chatcmpl-stream-1",
+        "object": "chat.completion.chunk",
+        "created": 1700000000,
+        "model": "gpt-5.4",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+    }
+    sse_body: Final = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n"
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=[
+            httpx.Response(422, json=_openai_422_for_param("top_p")),
+            httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse_body),
+        ]
+    )
+    messages: Final[list[dict[str, object]]] = [{"role": "user", "content": "hi"}]
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-5.4",
+        messages=messages,
+        stream=True,
+        call_type="acompletion",
+        start_time=_datetime(2026, 1, 1),
+        litellm_call_id="call-openai-stream-422",
+        function_id="fn-openai-stream-422",
+    )
+    pre_call_count = 0
+    original_pre_call = logging_obj.pre_call
+
+    def counting_pre_call(*args: object, **kwargs: object) -> object:
+        nonlocal pre_call_count
+        pre_call_count += 1
+        return original_pre_call(*args, **kwargs)
+
+    setattr(logging_obj, "pre_call", counting_pre_call)
+
+    with caplog.at_level(_logging.WARNING, logger="LiteLLM"):
+        async with httpx.AsyncClient() as http_client:
+            stream: Final = await OpenAIChatCompletion().async_streaming(
+                timeout=5.0,
+                messages=messages,
+                optional_params={"top_p": 0.9},
+                litellm_params={},
+                provider_config=OpenAIConfig(),
+                model="gpt-5.4",
+                logging_obj=logging_obj,
+                api_key="<API_KEY>",
+                api_base="https://api.openai.com/v1",
+                client=AsyncOpenAI(
+                    api_key="<API_KEY>",
+                    base_url="https://api.openai.com/v1",
+                    http_client=http_client,
+                    max_retries=0,
+                ),
+                max_retries=0,
+                drop_params=True,
+            )
+            chunks: Final = [part async for part in stream]
+
+    assert route.call_count == 2
+    assert pre_call_count == 1
+    assert len(chunks) >= 1
+    assert any(
+        r.levelno == _logging.WARNING
+        and "status=422" in r.getMessage()
+        and "trigger=unprocessable_entity_param_drop" in r.getMessage()
+        and "attempt=2/2" in r.getMessage()
+        for r in caplog.records
+    )
+    recorded: Final = logging_obj.model_call_details["recovered_provider_errors"]
+    assert len(recorded) == 1
+    assert recorded[0]["trigger"] == "unprocessable_entity_param_drop"
+    assert logging_obj.model_call_details["additional_args"]["complete_input_dict"]["top_p"] == 0.9
+    assert "top_p" not in logging_obj.model_call_details["retried_request_body"]
+
+
+def test_openai_sync_completion_retries_when_messages_contain_uncopyable_model(
+    respx_mock: respx.MockRouter,
+) -> None:
+    import threading
+    from datetime import datetime as _datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from openai import OpenAI
+    from pydantic import BaseModel, ConfigDict, PrivateAttr
+
+    class _UncopyableMessage(BaseModel):
+        model_config = ConfigDict(frozen=True)
+        role: str = "user"
+        content: str = "hi"
+        _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=[
+            httpx.Response(422, json=_openai_422_for_param("seed")),
+            httpx.Response(200, json=_openai_chat_ok()),
+        ]
+    )
+    messages: Final[list[object]] = [_UncopyableMessage()]
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-5.4",
+        messages=messages,
+        stream=False,
+        call_type="completion",
+        start_time=_datetime(2026, 1, 1),
+        litellm_call_id="call-openai-sync-uncopyable",
+        function_id="fn-openai-sync-uncopyable",
+    )
+
+    with httpx.Client() as http_client:
+        response: Final = OpenAIChatCompletion().completion(
+            model_response=litellm.ModelResponse(),
+            timeout=5.0,
+            optional_params={"seed": 7},
+            litellm_params={},
+            logging_obj=logging_obj,
+            model="gpt-5.4",
+            messages=messages,
+            print_verbose=None,
+            api_key="<API_KEY>",
+            api_base="https://api.openai.com/v1",
+            acompletion=False,
+            client=OpenAI(
+                api_key="<API_KEY>",
+                base_url="https://api.openai.com/v1",
+                http_client=http_client,
+                max_retries=0,
+            ),
+            drop_params=True,
+        )
+
+    assert route.call_count == 2
+    assert response.choices[0].message.content == "ok"
+    assert len(logging_obj.model_call_details["recovered_provider_errors"]) == 1
+    assert "seed" not in logging_obj.model_call_details["retried_request_body"]

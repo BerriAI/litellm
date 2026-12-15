@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use litellm_host::call::CallOutput;
+use litellm_llms::prompt_cache::{CacheLimits, Policy};
 use litellm_llms::{
     ErrorDetail,
     base_llm::messages::context::{MessagesModelCapabilities, MessagesShapeOptions},
@@ -63,6 +64,13 @@ pub struct MessagesShaping {
     pub capabilities: MessagesModelCapabilities,
     #[serde(default)]
     pub vertex: VertexShaping,
+    /// The prompt cache breakpoints the route places on the normalized request. The Python host
+    /// places its own before the call, so it projects none.
+    #[serde(skip)]
+    pub cache_policy: Policy,
+    /// What the deployment's model allows those breakpoints, from its cost map entry.
+    #[serde(skip)]
+    pub cache_limits: CacheLimits,
     #[serde(flatten)]
     pub settings: MessagesSettings,
 }
@@ -222,6 +230,8 @@ mod tests {
         }),
         MessagesShaping {
             vertex: VertexShaping::default(),
+            cache_policy: Default::default(),
+            cache_limits: Default::default(),
             settings: MessagesSettings {
                 drop_params: true,
                 reasoning_auto_summary: true,
