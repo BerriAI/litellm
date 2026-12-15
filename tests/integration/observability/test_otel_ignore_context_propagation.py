@@ -27,6 +27,7 @@ pytestmark: Final = pytest.mark.timeout(180)
 SERVER: Final = 2
 CALLER_SPAN: Final = "00f067aa0ba902b7"
 CALLER_STATE: Final = "vendor=caller"
+CALLER_BAGGAGE: Final = "litellm.team.id=team-from-caller,session.id=session-from-caller"
 MESSAGE: Final = {
     "model": "claude-sonnet-4-5-20250929",
     "max_tokens": 8,
@@ -41,8 +42,8 @@ class Rig:
 
 
 def _echo_trace_context(request: Request) -> Reply:
-    """An Anthropic message whose text is the trace context the upstream received."""
-    received: Final = {name: request.headers.get(name) for name in ("traceparent", "tracestate")}
+    """An Anthropic message whose text is the trace context and baggage the upstream received."""
+    received: Final = {name: request.headers.get(name) for name in ("traceparent", "tracestate", "baggage")}
     return Reply(
         body=json.dumps(
             {
@@ -163,7 +164,7 @@ def test_a_proxy_ignoring_propagation_starts_its_own_trace_for_a_request_with_a_
     assert sessions[0]["session_id"] == caller_trace_id, sessions
 
 
-def test_a_proxy_ignoring_propagation_drops_the_callers_baggage_from_spans_but_keeps_its_session_id(
+def test_a_proxy_ignoring_propagation_takes_neither_span_attributes_nor_the_session_id_from_the_callers_baggage(
     rig: Rig, audit_sinks: SpanSinks
 ) -> None:
     caller_team: Final = "team-from-caller-" + uuid.uuid4().hex
@@ -202,12 +203,12 @@ def test_a_proxy_ignoring_propagation_drops_the_callers_baggage_from_spans_but_k
     assert any(_is_model_call(span) for span in request_spans), sorted(span["name"] for span in request_spans)
     assert (stamped == []) is rig.ignores, stamped
     assert (server["attributes"].get("litellm.team.id") == caller_team) is not rig.ignores, server["attributes"]
-    assert sessions[0]["session_id"] == caller_session, sessions
-    assert conversations == {caller_session}, conversations
+    assert (sessions[0]["session_id"] == caller_session) is not rig.ignores, sessions
+    assert (conversations == {caller_session}) is not rig.ignores, conversations
 
 
 @pytest.mark.parametrize("route", ["/relay/forward", "/relay/plain", "/anthropic/v1/messages"])
-def test_a_relay_sends_the_proxy_trace_upstream_without_the_callers_tracestate_when_ignoring_propagation(
+def test_a_relay_sends_the_proxy_trace_upstream_without_the_callers_tracestate_or_baggage_when_ignoring_propagation(
     rig: Rig, route: str
 ) -> None:
     caller_trace_id: Final = uuid.uuid4().hex
@@ -215,7 +216,11 @@ def test_a_relay_sends_the_proxy_trace_upstream_without_the_callers_tracestate_w
         "POST",
         route,
         MESSAGE,
-        headers={"traceparent": _caller_traceparent(caller_trace_id), "tracestate": CALLER_STATE},
+        headers={
+            "traceparent": _caller_traceparent(caller_trace_id),
+            "tracestate": CALLER_STATE,
+            "baggage": CALLER_BAGGAGE,
+        },
     )
     assert response.status_code == 200, response.text
 
@@ -226,6 +231,7 @@ def test_a_relay_sends_the_proxy_trace_upstream_without_the_callers_tracestate_w
     assert sent_span != CALLER_SPAN, sent
     assert (sent_trace == caller_trace_id) is not rig.ignores, sent
     assert sent["tracestate"] == (None if rig.ignores else CALLER_STATE), sent
+    assert sent["baggage"] == (None if rig.ignores or route == "/relay/plain" else CALLER_BAGGAGE), sent
 
 
 @pytest.mark.parametrize(
@@ -239,9 +245,20 @@ def test_a_relay_sends_the_trace_a_route_or_caller_chose_upstream_unchanged_when
     caller_trace_id: Final = uuid.uuid4().hex
     caller: Final = _caller_traceparent(caller_trace_id)
     explicit: Final = {None: None, "own": caller, "another": _caller_traceparent(uuid.uuid4().hex)}[x_pass]
-    chosen: Final = {} if explicit is None else {"x-pass-traceparent": explicit, "x-pass-tracestate": "vendor=explicit"}
+    chosen: Final = (
+        {}
+        if explicit is None
+        else {
+            "x-pass-traceparent": explicit,
+            "x-pass-tracestate": "vendor=explicit",
+            "x-pass-baggage": "tenant=explicit",
+        }
+    )
     response: Final = rig.proxy.request(
-        "POST", route, MESSAGE, headers={"traceparent": caller, "tracestate": CALLER_STATE, **chosen}
+        "POST",
+        route,
+        MESSAGE,
+        headers={"traceparent": caller, "tracestate": CALLER_STATE, "baggage": CALLER_BAGGAGE, **chosen},
     )
     assert response.status_code == 200, response.text
 
@@ -250,9 +267,11 @@ def test_a_relay_sends_the_trace_a_route_or_caller_chose_upstream_unchanged_when
         assert sent == {
             "traceparent": explicit or caller,
             "tracestate": CALLER_STATE if explicit is None else "vendor=explicit",
+            "baggage": CALLER_BAGGAGE if explicit is None else "tenant=explicit",
         }, sent
     else:
         assert str(sent["traceparent"]).split("-")[1] == caller_trace_id, sent
+        assert sent["baggage"] == "tenant=explicit", sent
 
 
 def test_a_metadata_trace_id_names_the_langfuse_trace_of_a_request_with_a_traceparent_when_ignoring_propagation(

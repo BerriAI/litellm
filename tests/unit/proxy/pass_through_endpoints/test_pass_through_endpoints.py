@@ -6867,6 +6867,67 @@ async def test_pass_through_request_ignoring_caller_trace_context_still_preserve
     assert _upstream_trace_headers(upstream_headers) == dict(_CALLER_TRACE_HEADERS)
 
 
+_CALLER_BAGGAGE: Final = "litellm.team.id=team-from-caller,session.id=session-from-caller"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("otel_v2")
+@pytest.mark.parametrize("setting, ignored", [("true", True), ("false", False)])
+@pytest.mark.parametrize(
+    "forward_headers, custom_headers",
+    [(True, {}), (False, {"baggage": _CALLER_BAGGAGE})],
+    ids=["forward_headers", "route_copies_caller_headers"],
+)
+async def test_pass_through_request_drops_a_copied_caller_baggage_only_when_ignoring_context_propagation(
+    monkeypatch: pytest.MonkeyPatch,
+    setting: str,
+    ignored: bool,
+    forward_headers: bool,
+    custom_headers: Mapping[str, str],
+):
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
+    upstream_headers, _ = await _relay_with_trace_headers(
+        {**_CALLER_TRACE_HEADERS, "baggage": _CALLER_BAGGAGE},
+        forward_headers=forward_headers,
+        custom_headers=custom_headers,
+        proxy_starts_its_own_trace=True,
+    )
+
+    assert upstream_headers.get("baggage") == (None if ignored else _CALLER_BAGGAGE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("otel_v2")
+@pytest.mark.parametrize("forward_headers", [True, False])
+@pytest.mark.parametrize(
+    "inbound, custom_headers, preserve_trace_context, sent",
+    [
+        ({"baggage": _CALLER_BAGGAGE}, {"baggage": "tenant=operator"}, False, "tenant=operator"),
+        ({"baggage": _CALLER_BAGGAGE, "x-pass-baggage": "tenant=explicit"}, {}, False, "tenant=explicit"),
+        ({"baggage": _CALLER_BAGGAGE}, {"baggage": _CALLER_BAGGAGE}, True, _CALLER_BAGGAGE),
+    ],
+    ids=["route-configured", "x-pass-baggage", "preserve_trace_context"],
+)
+async def test_pass_through_request_ignoring_context_propagation_still_sends_a_baggage_someone_chose(
+    monkeypatch: pytest.MonkeyPatch,
+    forward_headers: bool,
+    inbound: Mapping[str, str],
+    custom_headers: Mapping[str, str],
+    preserve_trace_context: bool,
+    sent: str,
+):
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    upstream_headers, _ = await _relay_with_trace_headers(
+        dict(inbound),
+        forward_headers=forward_headers,
+        custom_headers=custom_headers,
+        preserve_trace_context=preserve_trace_context,
+        proxy_starts_its_own_trace=True,
+    )
+
+    assert upstream_headers.get("baggage") == sent
+
+
 @pytest.mark.asyncio
 async def test_pass_through_request_without_caller_trace_headers_still_propagates_proxy_span():
     from opentelemetry.trace import get_current_span

@@ -3241,19 +3241,26 @@ def _with_trace_context(
         from litellm.integrations.otel.plumbing.named_trace import ignores_context_propagation
     except ImportError:
         return dict(headers)
+    ignored: Final[Mapping[str, str]] = (
+        _callers_trace_context(inbound) if ignores_context_propagation() else MappingProxyType({})
+    )
     return inject_trace_context(
-        headers,
+        {
+            name: value
+            for name, value in headers.items()
+            if name.lower() != "baggage" or ignored.get("baggage") != value
+        },
         parent_span=parent_span,
-        ignored=_callers_trace_context(inbound) if ignores_context_propagation() else MappingProxyType({}),
+        ignored=ignored,
     )
 
 
 def _callers_trace_context(inbound: Mapping[str, str]) -> Mapping[str, str]:
-    """The caller's ``traceparent`` and ``tracestate``, less any the caller also sends upstream on purpose through an
-    ``x-pass-`` header of the same name."""
+    """The caller's ``traceparent``, ``tracestate`` and ``baggage``, less any the caller also sends upstream on purpose
+    through an ``x-pass-`` header of the same name."""
     return {
         name: inbound[name]
-        for name in ("traceparent", "tracestate")
+        for name in ("traceparent", "tracestate", "baggage")
         if name in inbound and PASS_THROUGH_HEADER_PREFIX + name not in inbound
     }
 
