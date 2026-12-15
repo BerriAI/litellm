@@ -281,7 +281,7 @@ export function UserEditView({
           {!isBulkEdit && (
             <Field>
               <FieldLabel htmlFor={userIdInputId}>{t("users.editView.fields.userId")}</FieldLabel>
-              <Input id={userIdInputId} value={userData.user_id} disabled />
+              <Input id={userIdInputId} name="user_id" value={userData.user_id} disabled />
             </Field>
           )}
 
