@@ -215,6 +215,7 @@ from litellm.litellm_core_utils.redact_messages import (
     redacted_model_call_details_for_custom_logger,
     redacted_standard_logging_payload,
     should_redact_message_logging,
+    with_own_containers,
 )
 from litellm.litellm_core_utils.served_output_texts import (
     SERVED_OUTPUT_TEXTS_KEY,
@@ -1173,6 +1174,15 @@ def _own_hook_outcome_from(
     callback: CustomLogger, details: Mapping[str, object], result: object, streamed_reply_keys: tuple[str, ...]
 ) -> _OwnHookOutcome:
     return _OwnHookOutcome(callback, {**details, **dict.fromkeys(streamed_reply_keys, result)}, result)
+
+
+def _own_hook_kwargs(
+    callback: CustomLogger, redacted: Mapping[str, object], hook_name: Literal["logging_hook", "async_logging_hook"]
+) -> Mapping[str, object]:
+    """Only a logger with its own hook can write into the call details' dicts and lists, so only it pays to copy
+    them."""
+    defines_hook: Final = next(klass for klass in type(callback).__mro__ if hook_name in vars(klass))
+    return redacted if defines_hook is CustomLogger else with_own_containers(redacted)
 
 
 def _own_hook_input(
@@ -5519,7 +5529,9 @@ class Logging(LiteLLMLoggingBaseClass):
             )
             return _LogHookRun(details=details, result=result, own_outcomes=prepared.own_outcomes)
         streamed_reply_keys: Final = _SYNC_STREAMED_REPLY_KEYS if streamed_to_completion else ()
-        hook_input: Final = _own_hook_input(callback, hook_kwargs, prepared.result, streamed_reply_keys)
+        hook_input: Final = _own_hook_input(
+            callback, _own_hook_kwargs(callback, hook_kwargs, "logging_hook"), prepared.result, streamed_reply_keys
+        )
         own_details, own_result = callback.logging_hook(
             kwargs=hook_input.details, result=hook_input.result, call_type=self.call_type
         )
@@ -6249,7 +6261,12 @@ class Logging(LiteLLMLoggingBaseClass):
                 if self.stream is True and "async_complete_streaming_response" in self.model_call_details
                 else ()
             )
-            hook_input: Final = _own_hook_input(callback, hook_kwargs, prepared.result, streamed_reply_keys)
+            hook_input: Final = _own_hook_input(
+                callback,
+                _own_hook_kwargs(callback, hook_kwargs, "async_logging_hook"),
+                prepared.result,
+                streamed_reply_keys,
+            )
             own_details, own_result = await callback.async_logging_hook(
                 kwargs=hook_input.details, result=hook_input.result, call_type=self.call_type
             )

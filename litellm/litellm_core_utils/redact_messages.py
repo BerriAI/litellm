@@ -105,15 +105,13 @@ def redacted_model_call_details_for_custom_logger(
     """
     Returns a copy of model_call_details with the request messages, instructions and streaming responses
     redacted when the custom logger has opted out of message logging. The shared model_call_details is left
-    untouched so other callbacks and the spend log still receive the unredacted values, and every dict and list in
-    it is the logger's own so a hook writing into any of them reaches no other callback.
+    untouched so other callbacks and the spend log still receive the unredacted values.
     """
     if not opted_out_of_message_logging(custom_logger):
         return model_call_details
-    own_details: Final = _own_containers(model_call_details)
     return {
-        **{key: value for key, value in own_details.items() if key != SERVED_OUTPUT_TEXTS_KEY},
-        **_redacted_entries_for_opted_out_logger(own_details),
+        **{key: value for key, value in model_call_details.items() if key != SERVED_OUTPUT_TEXTS_KEY},
+        **_redacted_entries_for_opted_out_logger(model_call_details),
     }
 
 
@@ -167,32 +165,31 @@ def _entries(node: object) -> tuple[tuple[object, object], ...]:
     return ()
 
 
-def _reachable_containers(roots: Iterable[object]) -> Mapping[int, tuple[object, tuple[tuple[object, object], ...]]]:
-    """Each plain dict and list reachable from roots through dicts and lists, by id, with a snapshot of its entries."""
-    found: Final[dict[int, tuple[object, tuple[tuple[object, object], ...]]]] = {}  # mutable-ok: id memo of the walk
-    pending: Final[list[object]] = list(roots)  # mutable-ok: iterative walk, recursive_detector bans recursion here
-    while pending:
-        if id(node := pending.pop()) in found:
-            continue
-        found[id(node)] = (node, (entries := _entries(node)))
-        pending.extend(value for _, value in entries if _is_container(value))
-    return found
+def _empty_copy_of(container: object) -> dict[object, object] | list[object]:  # mutable-ok: filled by the walk
+    return {} if type(container) is dict else []
 
 
-def _own_containers(details: Mapping[str, object]) -> dict[str, object]:
+def with_own_containers(details: Mapping[str, object]) -> Mapping[str, object]:
     """Copies every dict and list reachable from details once, so aliases stay aliased in the copy and a write
     through any of them stays the copy's own, while every other object, such as a span or a result, stays shared."""
-    top_level: Final = tuple(details.items())
-    found: Final = _reachable_containers(value for _, value in top_level if _is_container(value))
-    copies: Final[Mapping[int, dict[object, object] | list[object]]] = {  # mutable-ok: hooks write into these copies
-        node_id: {} if type(node) is dict else [] for node_id, (node, _) in found.items()
-    }
-    for node_id, (_, entries) in found.items():
-        if isinstance(own := copies[node_id], dict):
+    root: Final = dict(details)
+    own_root: Final[dict[object, object]] = {}  # mutable-ok: filled by the walk below
+    copies: Final[dict[int, dict[object, object] | list[object]]] = {id(root): own_root}  # mutable-ok: id memo
+    pending: Final[list[tuple[object, dict[object, object] | list[object]]]] = [  # mutable-ok: iterative walk
+        (root, own_root)
+    ]
+    while pending:
+        node, own = pending.pop()
+        entries = _entries(node)
+        for _, value in entries:
+            if _is_container(value) and id(value) not in copies:
+                copies[id(value)] = (child := _empty_copy_of(value))
+                pending.append((value, child))
+        if isinstance(own, dict):
             own.update((key, copies.get(id(value), value)) for key, value in entries)
         else:
             own.extend(copies.get(id(value), value) for _, value in entries)
-    return {key: copies.get(id(value), value) for key, value in top_level}
+    return {str(key): value for key, value in own_root.items()}
 
 
 def fully_redacted_response_obj_for_custom_logger(response_obj: object, custom_logger: CustomLogger) -> object:
