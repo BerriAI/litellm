@@ -7984,3 +7984,59 @@ async def test_input_masking_ignores_client_supplied_pii_tokens(mock_user_api_ke
             call_type="completion",
         )
     assert result["messages"][0]["content"] == "My email is <EMAIL_ADDRESS>.", result["messages"]
+
+
+@pytest.mark.asyncio
+async def test_output_masking_survives_crafted_pii_tokens(mock_user_api_key):
+    """
+    A caller planting a non-string value in metadata.pii_tokens must not
+    crash output masking. The streaming path fails open on masking errors,
+    so a crash there would release the model output unmasked.
+    """
+    from litellm.types.utils import ModelResponseStream
+
+    guardrail = OPTIONAL_PresidioPIIMasking(
+        apply_to_output=True,
+        presidio_analyzer_api_base="http://analyzer:3000/",
+        presidio_anonymizer_api_base="http://anonymizer:3000/",
+        pii_entities_config={PiiEntityType.EMAIL_ADDRESS: PiiAction.MASK},
+    )
+    request_data: Final = {
+        "messages": [{"role": "user", "content": "Who should I contact?"}],
+        "model": "fake-model",
+        "metadata": {"pii_tokens": {"x": []}},
+    }
+    content: Final = "Contact other.person@example.org for details."
+    expected: Final = "Contact <EMAIL_ADDRESS> for details."
+
+    with patch.object(guardrail, "_get_session_iterator", _presidio_fake_server_iterator()):
+        response = ModelResponse(
+            choices=[Choices(message=Message(role="assistant", content=content), index=0, finish_reason="stop")]
+        )
+        masked = await guardrail.async_post_call_success_hook(
+            data=request_data,
+            user_api_key_dict=mock_user_api_key,
+            response=response,
+        )
+        assert masked.choices[0].message.content == expected, masked.choices[0].message.content
+
+        async def _chunks():
+            yield ModelResponseStream(
+                choices=[StreamingChoices(delta=Delta(content=content, role="assistant"), index=0, finish_reason=None)]
+            )
+            yield ModelResponseStream(
+                choices=[StreamingChoices(delta=Delta(content="", role="assistant"), index=0, finish_reason="stop")]
+            )
+
+        stream = guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=mock_user_api_key,
+            response=_chunks(),
+            request_data=request_data,
+        )
+        collected = ""
+        async for chunk in stream:
+            if isinstance(chunk, ModelResponseStream):
+                for choice in chunk.choices:
+                    if choice.delta and choice.delta.content:
+                        collected += choice.delta.content
+        assert collected == expected, collected

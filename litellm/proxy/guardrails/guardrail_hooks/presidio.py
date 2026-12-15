@@ -1458,8 +1458,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         request_data: dict[str, object],
     ) -> list[PresidioAnalyzeResponseItem]:
         metadata: Final = request_data.get("metadata")
-        pii_tokens: Final = metadata.get("pii_tokens") if isinstance(metadata, dict) else None
-        restored_values: Final = set(pii_tokens.values()) if isinstance(pii_tokens, dict) else set()
+        restored_values: Final = set(
+            _string_pii_tokens(metadata.get("pii_tokens") if isinstance(metadata, dict) else None).values()
+        )
         if not restored_values:
             return analyze_results
 
