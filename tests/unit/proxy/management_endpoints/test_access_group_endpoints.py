@@ -1494,6 +1494,54 @@ def test_update_access_group_hashes_raw_assigned_key_ids(client_and_mocks: _Clie
     assert mock_key_table.update.call_args.kwargs["where"] == {"token": hashed_key}
 
 
+def test_update_access_group_locks_group_before_all_touched_keys_in_sorted_order(
+    client_and_mocks: _ClientAndMocks,
+) -> None:
+    """Update locks the access group before locking both added and removed keys in COLLATE C order."""
+    client, mock_prisma, mock_access_group_table, *_ = client_and_mocks
+    mock_key_table = mock_prisma.db.litellm_verificationtoken
+
+    existing = _make_access_group_record(access_group_id="ag-lock", assigned_key_ids=["key-a"])
+    mock_access_group_table.find_unique = AsyncMock(return_value=existing)
+    key_a = types.SimpleNamespace(token="key-a", access_group_ids=["ag-lock"], key_alias=None)
+    key_b = types.SimpleNamespace(token="key-b", access_group_ids=[], key_alias=None)
+    mock_key_table.find_many = AsyncMock(return_value=[key_a, key_b])
+    mock_key_table.find_unique = AsyncMock(side_effect=lambda *, where: key_a if where["token"] == "key-a" else key_b)
+
+    recorded_queries: list[tuple[str, tuple[object, ...]]] = []
+    orig_tx = mock_prisma.db.tx
+
+    @asynccontextmanager
+    async def recording_tx():
+        async with orig_tx() as tx:
+            orig_query_raw = tx.query_raw
+
+            async def wrapped_query_raw(sql: str, *args: object) -> object:
+                recorded_queries.append((sql, args))
+                return await orig_query_raw(sql, *args)
+
+            tx.query_raw = wrapped_query_raw
+            yield tx
+
+    mock_prisma.db.tx = recording_tx
+
+    resp = client.put("/v1/access_group/ag-lock", json={"assigned_key_ids": ["key-b"]})
+    assert resp.status_code == 200
+
+    for_update_calls = [(sql, args) for sql, args in recorded_queries if "FOR UPDATE" in sql]
+    tables_locked = [
+        "group" if "LiteLLM_AccessGroupTable" in sql else "key"
+        for sql, _ in for_update_calls
+        if "LiteLLM_AccessGroupTable" in sql or "LiteLLM_VerificationToken" in sql
+    ]
+    assert tables_locked == ["group", "key"], f"Expected group locked before keys, got {tables_locked}"
+    key_lock_sql, key_lock_args = next(
+        (sql, args) for sql, args in for_update_calls if "LiteLLM_VerificationToken" in sql
+    )
+    assert 'ORDER BY token COLLATE "C" FOR UPDATE' in key_lock_sql
+    assert set(key_lock_args[0]) == {"key-a", "key-b"}
+
+
 def test_update_access_group_syncs_removed_keys(client_and_mocks):
     """Update removes access_group_id from de-assigned keys."""
     client, mock_prisma, mock_access_group_table, mock_cache, mock_proxy_logging = client_and_mocks

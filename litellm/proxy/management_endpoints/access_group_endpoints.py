@@ -243,8 +243,6 @@ async def _pin_assignment(
         if conflict:
             raise HTTPException(status_code=409, detail=f"Access group '{new_name}' already exists")
     rows: Final = await tx.query_raw(_CHANGED_TEAMS, requested, group_id) if requested is not None else ()
-    if requested_keys:
-        await _require_keys_exist(tx, requested_keys, lock=True, group_id=group_id)
     pinned: Final = await tx.query_raw(
         "SELECT array_remove(assigned_team_ids, NULL) AS assigned_team_ids, "
         'array_remove(assigned_key_ids, NULL) AS assigned_key_ids FROM "LiteLLM_AccessGroupTable" '
@@ -270,7 +268,7 @@ async def _locked_assignment(
     requested_keys: Sequence[str] | None = None,
     new_name: str | None = None,
 ) -> AsyncGenerator[tuple[_AccessGroupTx, _PinnedAssignments, frozenset[str]], None]:
-    """Lock changed teams and requested keys before the group. Retry if the pinned group requires another team lock."""
+    """Lock changed teams before the group. Retry if the pinned group requires another team lock."""
     for _ in range(3):
         async with _access_group_transaction(client) as tx:
             if (assignment := await _pin_assignment(tx, group_id, requested, requested_keys, new_name)) is not None:
@@ -470,6 +468,22 @@ async def _require_keys_exist(
     ):
         raise HTTPException(status_code=404, detail=f"Access group '{group_id}' not found")
     _reject_missing_keys(missing)
+
+
+async def _lock_and_require_keys(
+    tx: _AccessGroupTx,
+    *,
+    required: Sequence[str],
+    also_lock: Sequence[str] = (),
+) -> None:
+    to_lock: Final = tuple(dict.fromkeys((*required, *also_lock)))
+    if not to_lock:
+        return
+    rows: Final = await tx.query_raw(
+        'SELECT token FROM "LiteLLM_VerificationToken" WHERE token = ANY($1::text[]) ORDER BY token COLLATE "C" FOR UPDATE',
+        to_lock,
+    )
+    _reject_missing_keys(frozenset(required).difference(row["token"] for row in rows))
 
 
 def _record_to_access_group_table(record: _AccessGroupRecord) -> LiteLLM_AccessGroupTable:
@@ -867,6 +881,8 @@ async def update_access_group(
             teams_to_remove = list(old_team_ids - new_team_ids)
             keys_to_add = list(new_key_ids - old_key_ids)
             keys_to_remove = list(old_key_ids - new_key_ids)
+            if requested_keys is not None:
+                await _lock_and_require_keys(tx, required=requested_keys, also_lock=keys_to_remove)
 
             record: Final = await tx.litellm_accessgrouptable.update(
                 where={"access_group_id": access_group_id},
