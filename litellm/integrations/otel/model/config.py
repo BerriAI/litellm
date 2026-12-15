@@ -16,6 +16,7 @@ from litellm.integrations.otel.model.baggage import (
     DEFAULT_BAGGAGE_METADATA_KEYS,
     DEFAULT_BAGGAGE_TEAM_METADATA_KEYS,
     usable_metric_metadata_keys,
+    usable_server_span_metadata_keys,
 )
 from litellm.integrations.otel.model.spans import POSTGRESQL, db_system
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -409,7 +410,6 @@ class OpenTelemetryV2Config(BaseSettings):
         "baggage_promoted_keys",
         "baggage_metadata_keys",
         "baggage_team_metadata_keys",
-        "server_span_metadata_keys",
         "mapper_names",
         mode="before",
     )
@@ -431,6 +431,11 @@ class OpenTelemetryV2Config(BaseSettings):
     @classmethod
     def _read_metric_metadata_keys(cls, value: object) -> tuple[str, ...]:
         return usable_metric_metadata_keys(value)
+
+    @field_validator("server_span_metadata_keys", mode="before")
+    @classmethod
+    def _read_server_span_metadata_keys(cls, value: object) -> tuple[str, ...]:
+        return usable_server_span_metadata_keys(value)
 
     @field_validator("excluded_services", mode="before")
     @classmethod

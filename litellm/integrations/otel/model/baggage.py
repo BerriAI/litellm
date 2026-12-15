@@ -84,6 +84,7 @@ MAX_METRIC_METADATA_KEYS: Final = 20
 _RESERVED_METADATA_PREFIX: Final = "user_api_key_"
 _REQUEST_HEADERS_KEY: Final = "headers"
 _METRIC_METADATA_ENTRIES: Final = TypeAdapter(list[object])
+SPEND_LOGS_METADATA_PATH: Final = "spend_logs_metadata."
 
 
 def destination_metadata_keys_error(value: str) -> str | None:
@@ -125,7 +126,9 @@ def usable_metric_metadata_keys(value: object) -> tuple[str, ...]:
     of any other shape, is logged and dropped.
     """
     usable: Final = tuple(
-        key for key in dict.fromkeys(_metric_metadata_entries(value)) if _is_usable_metric_metadata_key(key)
+        key
+        for key in dict.fromkeys(_metadata_key_entries("metric_metadata_keys", REQUESTER_METADATA_PATH, value))
+        if _is_usable_metric_metadata_key(key)
     )
     if len(usable) > MAX_METRIC_METADATA_KEYS:
         verbose_logger.error(
@@ -136,20 +139,37 @@ def usable_metric_metadata_keys(value: object) -> tuple[str, ...]:
     return usable[:MAX_METRIC_METADATA_KEYS]
 
 
-def _metric_metadata_entries(value: object) -> tuple[str, ...]:
+def usable_server_span_metadata_keys(value: object) -> tuple[str, ...]:
+    """The ``server_span_metadata_keys`` entries, in order and without repeats.
+
+    Each entry names a key of the request's ``spend_logs_metadata`` (``spend_logs_metadata.<key>``).
+    Every other entry, and a value of any other shape, is logged and dropped, as ``metric_metadata_keys`` does.
+    """
+    entries: Final = tuple(
+        dict.fromkeys(_metadata_key_entries("server_span_metadata_keys", SPEND_LOGS_METADATA_PATH, value))
+    )
+    ignored: Final = tuple(
+        key for key in entries if not key.startswith(SPEND_LOGS_METADATA_PATH) or key == SPEND_LOGS_METADATA_PATH
+    )
+    if ignored:
+        verbose_logger.error(
+            "server_span_metadata_keys entries %r ignored: use %s<key>", ignored, SPEND_LOGS_METADATA_PATH
+        )
+    return tuple(key for key in entries if key not in ignored)
+
+
+def _metadata_key_entries(setting: str, prefix: str, value: object) -> tuple[str, ...]:
     if value is None:
         return ()
     if isinstance(value, str):
         return tuple(entry.strip() for entry in value.split(",") if entry.strip())
     if not isinstance(value, (list, tuple)):
-        verbose_logger.error(
-            "metric_metadata_keys %r ignored: use a list of %s<key> entries", value, REQUESTER_METADATA_PATH
-        )
+        verbose_logger.error("%s %r ignored: use a list of %s<key> entries", setting, value, prefix)
         return ()
     entries: Final = _METRIC_METADATA_ENTRIES.validate_python(value)
     ignored: Final = tuple(entry for entry in entries if not isinstance(entry, str))
     if ignored:
-        verbose_logger.error("metric_metadata_keys entries %r ignored: each entry must be a string", ignored)
+        verbose_logger.error("%s entries %r ignored: each entry must be a string", setting, ignored)
     return tuple(entry.strip() for entry in entries if isinstance(entry, str))
 
 
