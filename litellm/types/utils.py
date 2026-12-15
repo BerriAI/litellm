@@ -4890,6 +4890,7 @@ class LlmProviders(str, Enum):
     ELEVENLABS = "elevenlabs"
     GRADIUM = "gradium"
     NOVITA = "novita"
+    NOTHOLY = "notholy"
     AIOHTTP_OPENAI = "aiohttp_openai"
     LANGFUSE = "langfuse"
     HUMANLOOP = "humanloop"
