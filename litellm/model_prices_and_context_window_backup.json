@@ -13772,6 +13772,7 @@
         "supported_output_modalities": [
             "text"
         ],
+        "supports_max_completion_tokens": false,
         "supports_native_streaming": true,
         "supports_pdf_input": false
     },
@@ -14919,6 +14920,7 @@
         "output_cost_per_token": 4e-08,
         "source": "https://marketplace.microsoft.com/en/marketplace/apps/000-000.ministral-3b-2410-offer?tab=Overview",
         "supports_function_calling": true,
+        "supports_max_completion_tokens": false,
         "supports_pdf_input": false,
         "supports_tool_choice": true
     },
@@ -14931,6 +14933,7 @@
         "output_cost_per_token": 6e-06,
         "source": "https://marketplace.microsoft.com/en/marketplace/apps/000-000.mistral-ai-large-2407-offer?tab=Overview",
         "supports_function_calling": true,
+        "supports_max_completion_tokens": false,
         "supports_pdf_input": false,
         "supports_tool_choice": true
     },
@@ -14943,6 +14946,7 @@
         "output_cost_per_token": 1.5e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_function_calling": true,
+        "supports_max_completion_tokens": false,
         "supports_pdf_input": false,
         "supports_tool_choice": true,
         "supports_vision": true
@@ -14959,6 +14963,7 @@
         "output_cost_per_token": 2e-06,
         "supports_assistant_prefill": true,
         "supports_function_calling": true,
+        "supports_max_completion_tokens": false,
         "supports_pdf_input": false,
         "supports_tool_choice": true
     },
@@ -14974,6 +14979,7 @@
         "output_cost_per_token": 1.5e-07,
         "source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/retired-models",
         "supports_function_calling": true,
+        "supports_max_completion_tokens": false,
         "supports_pdf_input": false
     },
     "azure_ai/mistral-small-2503": {
@@ -14987,6 +14993,7 @@
         "mode": "chat",
         "output_cost_per_token": 3e-07,
         "supports_function_calling": true,
+        "supports_max_completion_tokens": false,
         "supports_pdf_input": false,
         "supports_tool_choice": true,
         "supports_vision": true
@@ -78688,6 +78695,7 @@
         "supported_output_modalities": [
             "text"
         ],
+        "supports_max_completion_tokens": false,
         "supports_pdf_input": false,
         "supports_response_schema": true,
         "supports_vision": true
@@ -112575,6 +112583,7 @@
         "source": "https://docs.mistral.ai/models/mistral-large-4-0",
         "supports_assistant_prefill": true,
         "supports_function_calling": true,
+        "supports_max_completion_tokens": false,
         "supports_pdf_input": false,
         "supports_reasoning": true,
         "supports_response_schema": true,

@@ -558,6 +558,7 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_image_input: ReadOnly[bool | None]
     supports_logit_bias: ReadOnly[bool | None]
     supports_logprobs: ReadOnly[bool | None]
+    supports_max_completion_tokens: ReadOnly[bool | None]
     supports_multimodal: ReadOnly[bool | None]
     supports_parallel_tool_use_config: ReadOnly[bool | None]
     supports_search_tools_with_functions: ReadOnly[bool | None]

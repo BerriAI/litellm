@@ -183,13 +183,6 @@ def _capability_models(model: str, base_model: str | None) -> tuple[str, ...]:
     return tuple(name.removeprefix("azure_ai/") for name in (model, base_model) if name)
 
 
-def _is_mistral_model(model: str, base_model: str | None) -> bool:
-    return any(
-        name.rsplit("/", 1)[-1].casefold().startswith(_MISTRAL_MODEL_PREFIXES)
-        for name in _capability_models(model, base_model)
-    )
-
-
 def _message_fields_to_strip(model: str, base_model: str | None) -> tuple[str, ...]:
     names: Final = _capability_models(model, base_model)
     if not any(name.casefold().startswith(_REASONING_CONTENT_MODEL_PREFIXES) for name in names):
@@ -237,6 +230,14 @@ def _catalog_row(key: str) -> Mapping[str, object] | None:
     if catalog_row is None or registered_row is None:
         return registered_row if catalog_row is None else catalog_row
     return {**catalog_row, **registered_row}
+
+
+def _rejects_max_completion_tokens(model: str, base_model: str | None) -> bool:
+    names: Final = _capability_models(model, base_model)
+    rows: Final = tuple(row for row in (_catalog_row(f"azure_ai/{name}") for name in names) if row is not None)
+    if rows:
+        return any(row.get("supports_max_completion_tokens") is False for row in rows)
+    return any(name.rsplit("/", 1)[-1].casefold().startswith(_MISTRAL_MODEL_PREFIXES) for name in names)
 
 
 def _catalog_levels(model: str) -> tuple[str, ...] | None:
@@ -460,7 +461,7 @@ class AzureAIStudioConfig(OpenAIConfig):
             ),
             **foundry_effort,
         }
-        if "max_completion_tokens" in mapped_params and _is_mistral_model(model, base_model):
+        if "max_completion_tokens" in mapped_params and _rejects_max_completion_tokens(model, base_model):
             return {
                 **{param: value for param, value in mapped_params.items() if param != "max_completion_tokens"},
                 "max_tokens": mapped_params["max_completion_tokens"],

@@ -2803,6 +2803,7 @@ def test_a_custom_named_foundry_deployment_takes_its_base_models_request_shape(
         ("mistral-large-3", None),
         ("Codestral-2501", None),
         ("prod-chat", "azure_ai/mistral-small-2503"),
+        ("mistral-not-in-the-cost-map", None),
     ],
 )
 @pytest.mark.parametrize(
