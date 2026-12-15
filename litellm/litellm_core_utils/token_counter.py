@@ -882,7 +882,8 @@ def _data_uri_media_scope(
         return _bedrock_data_uri_media_scope(resolved_model, media, input_type)
     if provider == "jina_ai":
         return "per_item"
-    if not supports_embedding_image_input(model):
+    unmapped: Final = _missing_from_model_map(model)
+    if not unmapped and not supports_embedding_image_input(model):
         return None
     match provider:
         case "cohere":
@@ -892,7 +893,13 @@ def _data_uri_media_scope(
         case "oci":
             return "per_item" if input_type is not None and input_type.lower() == "image" else None
         case _:
-            return "per_item" if provider in _PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS else None
+            return "per_item" if unmapped or provider in _PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS else None
+
+
+def _missing_from_model_map(model: str) -> bool:
+    from litellm.utils import ModelInfoLookupMiss, lookup_catalog_model_info
+
+    return isinstance(lookup_catalog_model_info(model, None), ModelInfoLookupMiss)
 
 
 def count_embedding_input_tokens(
@@ -926,7 +933,9 @@ def count_embedding_input_tokens(
     return (
         cast(_EmbeddingInputT, priced_text),  # cast-ok: the projection keeps the input's shape
         media_tokens,
-        read_as_text or (reads_strings_as_text and embedding_input_holds_data_uri_text(value)),
+        read_as_text
+        or any(map(_missing_from_model_map, models))
+        or (reads_strings_as_text and embedding_input_holds_data_uri_text(value)),
     )
 
 

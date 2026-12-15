@@ -17,12 +17,12 @@ import contextvars
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from functools import partial
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Any, Final, TypeVar
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -949,6 +949,43 @@ async def _raise_if_turn_input_passes_itpm(
     refusal: Final = _rate_limit_error("ITPM", limit, with_turn)
     refusal.deployment_has_itpm_room = count < limit  # pyright: ignore[reportAttributeAccessIssue]  # read by the router's refusal handling
     raise refusal
+
+
+def _estimate_key(deployment: Mapping[str, object]) -> tuple[str, tuple[str, ...]]:
+    tokenizer_model, _ = _tokenizer_and_served_models(deployment)
+    return tokenizer_model, deployment_backend_models((deployment,))
+
+
+def _passes_itpm_on_its_own(deployment: Mapping[str, object], estimated_input: int) -> bool:
+    itpm_limit, _ = get_deployment_io_token_limits(dict(deployment))
+    return itpm_limit is not None and _reservation_value(estimated_input, itpm_limit) > min(itpm_limit, MAX_INCREMENT)
+
+
+_DeploymentT = TypeVar("_DeploymentT", bound=Mapping[str, object])
+
+
+async def async_deployments_the_request_fits(
+    deployments: Sequence[_DeploymentT], request_kwargs: Mapping[str, object]
+) -> tuple[_DeploymentT, ...]:
+    limited: Final = MappingProxyType(
+        {
+            _estimate_key(deployment): deployment
+            for deployment in deployments
+            if get_deployment_io_token_limits(dict(deployment))[0] is not None
+        }
+    )
+    estimates: Final = await asyncio.gather(
+        *(
+            offload_token_count(_estimate_input_tokens)(request_kwargs, deployment, model=key[0])
+            for key, deployment in limited.items()
+        )
+    )
+    estimated_input: Final = MappingProxyType(dict(zip(limited, estimates, strict=True)))
+    return tuple(
+        deployment
+        for deployment in deployments
+        if not _passes_itpm_on_its_own(deployment, estimated_input.get(_estimate_key(deployment), 0))
+    )
 
 
 @with_service_target(ROUTER_USAGE_TARGET)

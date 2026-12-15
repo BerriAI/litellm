@@ -104,9 +104,14 @@ def _rate_limit_check() -> ModelRateLimitingCheck:
         ({"websocket": _CLIENT_SOCKET}, False),
         ({"websocket": _CLIENT_SOCKET, "first_message": "{}"}, True),
         ({"websocket": _CLIENT_SOCKET, "first_message": "{}", "previous_response_id": "resp_1"}, False),
+        ({"messages": [{"role": "user", "content": "hi"}]}, True),
+        ({"input": "hi"}, True),
+        ({"prompt": "hi"}, True),
+        ({"input": "hi", "previous_response_id": "resp_1"}, False),
+        ({"websocket": "x", "input": "hi"}, False),
     ],
 )
-async def test_the_model_rate_limit_check_filters_only_a_new_socket_turn(
+async def test_the_model_rate_limit_check_filters_a_new_socket_turn_or_a_request_carrying_input(
     make_core: MakeCore, host: ScriptedHost, request_kwargs: Mapping[str, object], filters: bool
 ) -> None:
     host.lists["callbacks"].append(_rate_limit_check())

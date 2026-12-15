@@ -2158,6 +2158,16 @@ def _media_embedding_model(provider: str, name_part: str = "") -> str:
     )
 
 
+def _text_only_embedding_model() -> str:
+    return next(
+        model if model.startswith("openai/") else f"openai/{model}"
+        for model, info in litellm.model_cost.items()
+        if info.get("litellm_provider") == "openai"
+        and info.get("mode") == "embedding"
+        and not info.get("supports_embedding_image_input")
+    )
+
+
 def _png_data_uri(width: int, height: int, padding_bytes: int = 0) -> str:
     header: Final = (
         b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + width.to_bytes(4, "big") + height.to_bytes(4, "big")
@@ -2227,9 +2237,27 @@ async def test_media_in_an_embedding_counts_as_media_only_on_a_deployment_whose_
     await async_io_token_pre_call_check(_memory_usage(), deployment(model))
     embed_media({})
     with pytest.raises(litellm.RateLimitError, match="ITPM limit=10000"):
-        await async_io_token_pre_call_check(_memory_usage(), deployment(UNMAPPED_MODEL))
+        await async_io_token_pre_call_check(_memory_usage(), deployment(_text_only_embedding_model()))
 
     assert media_model_metadata[ITPM_RESERVED_KEY] in range(1, 10_000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    [UNMAPPED_MODEL, "litellm_proxy/litellm-io-unmapped-model", "hosted_vllm/litellm-io-unmapped-model"],
+)
+async def test_an_image_sent_to_a_model_the_cost_map_lacks_counts_toward_itpm_as_one_image_whatever_its_size(
+    model: str,
+) -> None:
+    deployment: Final = {
+        "litellm_params": {"model": model, "itpm": 10_000},
+        "model_info": {"id": f"unmapped-itpm-{uuid4().hex}"},
+    }
+
+    photo_reserved: Final = await _itpm_reserved([_png_data_uri(1024, 768, 400_000)], deployment)
+
+    assert photo_reserved == await _itpm_reserved([_png_data_uri(1, 1)], deployment)
 
 
 @pytest.mark.asyncio
@@ -2555,6 +2583,33 @@ async def test_a_request_past_the_deployment_itpm_on_its_own_leaves_the_group_se
         await call(router, "word " * 400)
 
     assert await call(router, "hi") is not None
+
+
+async def _acompletion(router: Router, text: str) -> object:
+    return await router.acompletion(model="limited", messages=[{"role": "user", "content": text}], mock_response="hi")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", [_acompletion, _aembedding, _atext_completion], ids=lambda call: call.__name__)
+async def test_a_request_past_one_deployment_s_itpm_on_its_own_is_served_by_a_deployment_it_fits(
+    call: Callable[[Router, str], Awaitable[object]],
+) -> None:
+    api_key: Final = f"<API_KEY>-{uuid4().hex}"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {"model": UNMAPPED_MODEL, "api_key": api_key, **limits},
+                "model_info": {"id": f"{name}-{api_key}"},
+            }
+            for name, limits in (("itpm-100", {"itpm": 100}), ("unlimited", {}))
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+
+    served: Final = [await call(router, "word " * 400) for _ in range(20)]
+
+    assert {getattr(response, "_hidden_params", {}).get("model_id") for response in served} == {f"unlimited-{api_key}"}
 
 
 @pytest.mark.asyncio
