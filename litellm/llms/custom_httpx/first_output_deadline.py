@@ -3,7 +3,7 @@ import dataclasses
 import socket
 import threading
 import time
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, MutableMapping
 from contextvars import ContextVar
 from typing import Final, TypeVar, cast  # noqa: TID251  # httpcore's get_extra_info returns Any
 
@@ -22,6 +22,8 @@ class FirstOutputDeadlinePassed(httpx.TimeoutException):
 
 
 def shut_down_connection(response: httpx.Response) -> None:
+    if not response.http_version.startswith("HTTP/1."):
+        return
     network_stream: Final[object] = response.extensions.get("network_stream")
     if not isinstance(network_stream, httpcore.NetworkStream):
         return
@@ -98,6 +100,18 @@ def _capped(timeout: float | None, remaining: float) -> float:
     return remaining if timeout is None else min(timeout, remaining)
 
 
+def _uncap(request: httpx.Request | httpcore.Request) -> None:
+    extensions: Final = cast(MutableMapping[str, object], request.extensions)  # cast-ok: httpcore leaves it untyped
+    if _UNCAPPED_TIMEOUT in extensions:
+        extensions["timeout"] = extensions.pop(_UNCAPPED_TIMEOUT)
+
+
+def _uncap_on_shared_connection(event: str, info: Mapping[str, object]) -> None:
+    request: Final = info.get("request")
+    if event.startswith("http2.") and isinstance(request, httpcore.Request):
+        _uncap(request)
+
+
 def _cap_at_first_output_deadline(request: httpx.Request) -> None:
     due: Final = _DUE.get()
     if due is None:
@@ -109,12 +123,11 @@ def _cap_at_first_output_deadline(request: httpx.Request) -> None:
     capped: Final = {kind: _capped(timeouts.get(kind), remaining) for kind in _TIMEOUT_KINDS}
     request.extensions[_UNCAPPED_TIMEOUT] = timeouts  # rebind-ok: an httpx request hook works by editing its request
     request.extensions["timeout"] = capped  # rebind-ok: an httpx request hook works by editing its request
+    request.extensions["trace"] = _uncap_on_shared_connection  # rebind-ok: an httpx request hook edits its request
 
 
 def _uncap_and_record_after_headers(response: httpx.Response) -> None:
-    extensions: Final = response.request.extensions
-    if _UNCAPPED_TIMEOUT in extensions:
-        extensions["timeout"] = extensions.pop(_UNCAPPED_TIMEOUT)
+    _uncap(response.request)
     due: Final = _DUE.get()
     if due is not None:
         due.record(response)

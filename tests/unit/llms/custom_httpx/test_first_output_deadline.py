@@ -1,3 +1,5 @@
+import concurrent.futures
+import contextlib
 import gc
 import queue
 import select
@@ -6,8 +8,12 @@ import threading
 import time
 import weakref
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Final, TypeAlias
 
+import h2.config
+import h2.connection
+import h2.events
 import httpcore
 import httpx
 import pytest
@@ -249,3 +255,108 @@ def test_a_first_output_deadline_holds_no_response_once_its_call_settles_or_the_
         _ = gc.collect()
 
         assert held() is None
+
+
+_PROVIDER_URL: Final = "http://provider.test/stream"
+
+
+class _Http2Peer:
+    def __init__(self, listener: socket.socket, on_request: Callable[[], None]) -> None:
+        self._h2: Final = h2.connection.H2Connection(h2.config.H2Configuration(client_side=False))
+        self._guard: Final = threading.Lock()
+        self._connection: Final = concurrent.futures.Future[socket.socket]()
+        self._on_request: Final = on_request
+        self.requests: Final = queue.SimpleQueue[int]()
+        threading.Thread(target=self._serve, args=(listener,), daemon=True).start()
+
+    def answer(self, stream_id: int, body: bytes) -> None:
+        with contextlib.suppress(OSError):
+            self._send(lambda: self._h2.send_data(stream_id, body, end_stream=True))
+
+    def _send(self, change: Callable[[], None]) -> None:
+        with self._guard:
+            change()
+            self._connection.result(timeout=5).sendall(self._h2.data_to_send())
+
+    def _serve(self, listener: socket.socket) -> None:
+        connection = listener.accept()[0]
+        self._connection.set_result(connection)
+        self._send(self._h2.initiate_connection)
+        with connection, contextlib.suppress(OSError):
+            while data := connection.recv(65536):
+                with self._guard:
+                    events = self._h2.receive_data(data)  # rebind-ok: one batch of frames per read
+                for event in events:
+                    if isinstance(event, h2.events.StreamEnded):
+                        self._headers_for(event.stream_id)
+                self._send(lambda: None)
+
+    def _headers_for(self, stream_id: int) -> None:
+        self._on_request()
+        self.requests.put(stream_id)
+        self._send(lambda: self._h2.send_headers(stream_id, ((":status", "200"),)))
+
+
+def _serve_http11(listener: socket.socket, on_request: Callable[[], None]) -> None:
+    def serve() -> None:
+        connection = listener.accept()[0]
+        with connection:
+            _ = connection.recv(65536)
+            on_request()
+            connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nanswer")
+
+    threading.Thread(target=serve, daemon=True).start()
+
+
+def _listening(path: Path) -> socket.socket:
+    listener: Final = socket.socket(socket.AF_UNIX)
+    listener.bind(str(path))
+    listener.listen()
+    return listener
+
+
+def _client_at(path: Path, *, http2: bool) -> httpx.Client:
+    return httpx.Client(
+        transport=httpx.HTTPTransport(uds=str(path), http1=not http2, http2=http2),
+        timeout=_CALLERS_TIMEOUTS,
+        event_hooks=first_output_deadline_hooks(),
+    )
+
+
+@pytest.mark.parametrize("http2", (True, False), ids=("http2", "http1.1"))
+def test_a_header_wait_under_a_first_output_deadline_caps_only_a_connection_no_other_stream_shares(
+    socket_dir: Path, http2: bool
+) -> None:
+    path: Final = socket_dir / "provider.sock"
+    seen: Final = queue.SimpleQueue[_Timeouts]()
+    with _listening(path) as listener, _client_at(path, http2=http2) as client:
+        request: Final = client.build_request("GET", _PROVIDER_URL)
+
+        def record_the_wait() -> None:
+            seen.put(_timeouts_of(request))
+
+        if http2:
+            _ = _Http2Peer(listener, record_the_wait)
+        else:
+            _serve_http11(listener, record_the_wait)
+        call_due_by(_due(time.monotonic() + _FAR_OFF), lambda: client.send(request, stream=True)).close()
+
+    waited_under: Final = seen.get_nowait()
+    assert (waited_under == _CALLERS_TIMEOUTS.as_dict()) is http2
+    assert (waited_under["read"] is None) is http2
+
+
+def test_a_cut_leaves_the_other_streams_on_its_http2_connection_whole(socket_dir: Path) -> None:
+    path: Final = socket_dir / "provider.sock"
+    with _listening(path) as listener, _client_at(path, http2=True) as client:
+        peer: Final = _Http2Peer(listener, lambda: None)
+        due: Final = _due(time.monotonic() + _FAR_OFF)
+        cut: Final = call_due_by(due, lambda: client.send(client.build_request("GET", _PROVIDER_URL), stream=True))
+        other: Final = client.send(client.build_request("GET", _PROVIDER_URL), stream=True)
+        _, other_stream_id = peer.requests.get(timeout=5), peer.requests.get(timeout=5)
+        due.cut()
+        peer.answer(other_stream_id, b"whole answer")
+
+        assert other.read() == b"whole answer"
+        assert other.extensions["network_stream"] is cut.extensions["network_stream"]
+        cut.close()

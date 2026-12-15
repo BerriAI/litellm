@@ -1275,12 +1275,15 @@ class _ConnectionStream(httpcore.NetworkStream):
         return self._connection if info == "socket" else None
 
 
-def _response_over(body: _ConnectionBody, connection: socket.socket | None) -> httpx.Response:
+def _response_over(
+    body: _ConnectionBody, connection: socket.socket | None, http_version: bytes = b"HTTP/1.1"
+) -> httpx.Response:
     return httpx.Response(
         200,
         stream=body,
         request=httpx.Request("POST", "http://upstream/chat/completions"),
-        extensions={} if connection is None else {"network_stream": _ConnectionStream(connection)},
+        extensions={"http_version": http_version}
+        | ({} if connection is None else {"network_stream": _ConnectionStream(connection)}),
     )
 
 
@@ -1404,17 +1407,19 @@ def test_a_sync_chat_stream_first_read_after_its_first_output_deadline_shuts_dow
         assert upstream.recv(1) == b""
 
 
-def test_a_sync_chat_stream_cut_at_its_first_output_deadline_without_a_reachable_connection_closes_on_its_next_read(
-    stream_attempt: StreamAttempt,
+@pytest.mark.parametrize("http2", (False, True), ids=("unreachable", "shared-by-http2-streams"))
+def test_a_sync_chat_stream_cut_at_its_first_output_deadline_without_a_connection_of_its_own_closes_on_its_next_read(
+    stream_attempt: StreamAttempt, http2: bool
 ) -> None:
     upstream, connection = socket.socketpair()
     with upstream, connection:
         body: Final = _ConnectionBody(connection)
+        response: Final = _response_over(body, connection, b"HTTP/2") if http2 else _response_over(body, None)
 
         with pytest.raises(litellm.Timeout, match="stream_ttft_timeout"):
             open_attempt_stream_sync(
                 _chat_attempt(stream_attempt),
-                _cached_chat_stream(_openai_sdk_stream(_response_over(body, None))),
+                _cached_chat_stream(_openai_sdk_stream(response)),
                 _deadline_in(stream_attempt, 0.3),
             )
         upstream.settimeout(0.3)

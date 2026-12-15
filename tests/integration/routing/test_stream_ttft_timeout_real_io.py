@@ -1,20 +1,29 @@
 import asyncio
+import functools
 import itertools
 import json
 import queue
 import select
+import socket
 import threading
 import time
-from collections.abc import AsyncIterable, Generator, Mapping
+from collections.abc import AsyncIterable, Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Final, cast
 
 import httpx
 import pytest
-from pydantic import TypeAdapter
+from openai import OpenAI
+from hypercorn.asyncio import (
+    serve,  # pyright: ignore[reportUnknownVariableType]  # hypercorn's serve signature passes through untyped worker hooks
+)
+from hypercorn.config import Config
+from hypercorn.typing import ASGIReceiveCallable, ASGISendCallable, HTTPResponseBodyEvent, HTTPResponseStartEvent, Scope
+from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm import Router
@@ -23,7 +32,9 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from integration._support.ports import allocate_port
 from integration._support.timing import assert_cut_short, assert_enforced_within
+from integration._support.tls import write_self_signed_cert
 from litellm.types.utils import ModelResponseStream, TextCompletionResponse
 from tests.test_litellm_rust.support.recording_server import ResponseSpec, recording_service
 from tests.unit.test_router.core.streaming_helpers import request_logging
@@ -668,3 +679,186 @@ def test_a_connection_shut_down_at_the_first_output_deadline_is_not_reused_by_th
     assert served == ("ttft-fallback", "ttft-primary")
     _assert_closed_at_the_deadline(cut, started)
     assert cut.client_port not in later_ports
+
+
+_HTTP2_PAUSE: Final = _DEADLINE * 3
+
+
+@dataclass(frozen=True, slots=True)
+class _Http2Arrival:
+    prompt: str
+    client_port: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Http2Upstream:
+    api_base: str
+    cert_file: Path
+    arrivals: "queue.SimpleQueue[_Http2Arrival]"
+
+
+def _openai_event(text: str, *, last: bool) -> bytes:
+    choice: Final = {"index": 0, "delta": {"content": text}, "finish_reason": "stop" if last else None}
+    frame: Final = json.dumps(
+        {"id": "c-1", "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": [choice]}
+    )
+    return f"data: {frame}\n\n".encode() + (b"data: [DONE]\n\n" if last else b"")
+
+
+def _gemini_event(text: str, *, last: bool) -> bytes:
+    candidate: Final = {"content": {"parts": [{"text": text}], "role": "model"}, "index": 0}
+    usage: Final = {"usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 2, "totalTokenCount": 3}}
+    payload: Final = (
+        {"candidates": [{**candidate, "finishReason": "STOP"}], **usage} if last else {"candidates": [candidate]}
+    )
+    return f"data: {json.dumps(payload)}\r\n\r\n".encode()
+
+
+async def _request_body(receive: ASGIReceiveCallable) -> bytes:
+    message: Final = await receive()
+    if message["type"] != "http.request":
+        return b""
+    return message["body"] + (await _request_body(receive) if message["more_body"] else b"")
+
+
+class _Part(BaseModel, frozen=True):
+    text: str
+
+
+class _Content(BaseModel, frozen=True):
+    parts: tuple[_Part, ...]
+
+
+class _Message(BaseModel, frozen=True):
+    content: str
+
+
+class _PromptBody(BaseModel, frozen=True):
+    contents: tuple[_Content, ...] = ()
+    messages: tuple[_Message, ...] = ()
+
+    @property
+    def prompt(self) -> str:
+        return self.contents[-1].parts[0].text if self.contents else self.messages[-1].content
+
+
+async def _http2_provider(
+    arrivals: "queue.SimpleQueue[_Http2Arrival]", scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable
+) -> None:
+    if scope["type"] != "http":
+        return
+    gemini: Final = "generatecontent" in scope["path"].lower()
+    prompt: Final = _PromptBody.model_validate_json(await _request_body(receive)).prompt
+    client: Final = scope["client"]
+    arrivals.put(_Http2Arrival(prompt, client[1] if client else 0))
+    event: Final[Callable[..., bytes]] = _gemini_event if gemini else _openai_event
+    if prompt == "held":
+        await asyncio.sleep(_HTTP2_PAUSE)
+    await send(
+        HTTPResponseStartEvent(
+            type="http.response.start", status=200, headers=[(b"content-type", b"text/event-stream")]
+        )
+    )
+    await send(HTTPResponseBodyEvent(type="http.response.body", body=b"", more_body=True))
+    if prompt == "silent":
+        await asyncio.sleep(_HTTP2_PAUSE)
+    await send(
+        HTTPResponseBodyEvent(type="http.response.body", body=event(f"{prompt}-first ", last=False), more_body=True)
+    )
+    if prompt == "sibling":
+        await asyncio.sleep(_HTTP2_PAUSE)
+    await send(
+        HTTPResponseBodyEvent(type="http.response.body", body=event(f"{prompt}-rest", last=True), more_body=False)
+    )
+
+
+@contextmanager
+def _http2_upstream(cert_dir: Path) -> Generator[_Http2Upstream]:
+    cert_file, key_file = write_self_signed_cert(cert_dir)
+    port: Final = allocate_port()
+    arrivals: Final = queue.SimpleQueue[_Http2Arrival]()
+    stopping: Final = threading.Event()
+    config: Final = Config.from_mapping(
+        bind=[f"127.0.0.1:{port}"], certfile=str(cert_file), keyfile=str(key_file), alpn_protocols=["h2"]
+    )
+    serving: Final = threading.Thread(
+        target=asyncio.run,
+        args=(
+            serve(
+                functools.partial(_http2_provider, arrivals),
+                config,
+                shutdown_trigger=lambda: asyncio.to_thread(stopping.wait),
+            ),
+        ),
+        daemon=True,
+    )
+    serving.start()
+    try:
+        for _ in range(100):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            pytest.fail("the HTTP/2 upstream did not start")
+        yield _Http2Upstream(f"https://127.0.0.1:{port}", cert_file, arrivals)
+    finally:
+        stopping.set()
+        serving.join(timeout=10)
+
+
+def _shared_http2_deployment(provider: str, api_base: str) -> Mapping[str, object]:
+    params: Final[Mapping[str, Mapping[str, object]]] = {
+        "openai": {"model": "openai/ttft-shared", "api_key": "fake"},
+        "gemini": {"model": "gemini/gemini-3.8-flash", "api_key": "fake"},
+    }
+    return {"model_name": "shared", "litellm_params": {**params[provider], "api_base": api_base}}
+
+
+def _close_cached_openai_clients() -> None:
+    cached: Final = cast(Mapping[str, object], litellm.in_memory_llm_clients_cache.cache_dict)  # cast-ok: untyped cache
+    for client in tuple(cached.values()):
+        if isinstance(client, OpenAI):
+            client.close()
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+
+@pytest.mark.parametrize("provider", ("openai", "gemini"))
+@pytest.mark.parametrize("cut_while", ("held", "silent"), ids=("headers-held", "silent-after-headers"))
+def test_a_sync_chat_stream_cut_at_its_first_output_deadline_leaves_the_other_streams_on_its_http2_connection_whole(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str, cut_while: str
+) -> None:
+    with _http2_upstream(tmp_path) as upstream:
+        monkeypatch.setenv("LITELLM_HTTP2", "True")
+        monkeypatch.setenv("SSL_VERIFY", str(upstream.cert_file))
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        module_client: Final = HTTPHandler()
+        monkeypatch.setitem(vars(litellm), "module_level_client", module_client)
+        router: Final = Router(model_list=[_shared_http2_deployment(provider, upstream.api_base)], num_retries=0)
+
+        def ask(prompt: str, deadline: Mapping[str, float]) -> str:
+            stream: Final = router.completion(
+                model="shared", messages=[{"role": "user", "content": prompt}], max_tokens=10, stream=True, **deadline
+            )
+            return "".join(_chunk_text(chunk) for chunk in stream)
+
+        try:
+            warm_text: Final = ask("warm", {})
+            warm_arrival: Final = upstream.arrivals.get(timeout=_SILENCE)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                cut: Final = pool.submit(ask, cut_while, {"stream_ttft_timeout": _DEADLINE})
+                cut_arrival: Final = upstream.arrivals.get(timeout=_SILENCE)
+                sibling: Final = pool.submit(ask, "sibling", {})
+                sibling_arrival: Final = upstream.arrivals.get(timeout=_SILENCE)
+                missed: Final = cut.exception(timeout=_HTTP2_PAUSE * 2)
+                sibling_text: Final = sibling.result(timeout=_HTTP2_PAUSE * 2)
+        finally:
+            module_client.close()
+            _close_cached_openai_clients()
+    assert (warm_text, warm_arrival.prompt) == ("warm-first warm-rest", "warm")
+    assert (cut_arrival.prompt, sibling_arrival.prompt) == (cut_while, "sibling")
+    ports: Final = {warm_arrival.client_port, cut_arrival.client_port, sibling_arrival.client_port}
+    assert len(ports) == 1, "the streams did not share one connection"
+    assert missed is not None and is_stream_ttft_expiry(missed), missed
+    assert sibling_text == "sibling-first sibling-rest"
