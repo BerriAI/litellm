@@ -13,11 +13,12 @@ import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 from pydantic import JsonValue, TypeAdapter
+from redis import Redis
 
 from tests.integration._support.client import Gateway, eventually, gateway_from_environment
 from tests.integration._support.ports import allocate_port
 from tests.integration._support.process import owned_proxy
-from tests.integration._support.redis_process import owned_redis
+from tests.integration._support.redis_process import OwnedRedis, owned_redis
 from tests.integration._support.wire import Reply, Request, Wire, wire_server
 
 _KEY_ID: Final = "stale-fallback-signing-key"
@@ -242,7 +243,7 @@ def _held_idp_respond(private_key: rsa.RSAPrivateKey, idp: _HeldIdp) -> Callable
 @contextmanager
 def _peers_sharing_the_auth_cache(
     tmp_path: Path, respond: Callable[[Request], Reply]
-) -> Iterator[tuple[Gateway, Gateway, Wire]]:
+) -> Iterator[tuple[Gateway, Gateway, Wire, OwnedRedis]]:
     with (
         gateway_from_environment() as base,
         owned_redis(tmp_path / "redis") as redis,
@@ -258,7 +259,7 @@ def _peers_sharing_the_auth_cache(
             owned_proxy(base, tmp_path / "first", shared, config=config) as first,
             owned_proxy(base, tmp_path / "peer", shared, config=config) as peer,
         ):
-            yield first, peer, jwks
+            yield first, peer, jwks, redis
 
 
 def test_jwt_request_on_a_peer_during_a_shared_jwks_refresh_is_served_the_stale_keys_without_waiting(
@@ -268,7 +269,7 @@ def test_jwt_request_on_a_peer_during_a_shared_jwks_refresh_is_served_the_stale_
     token: Final = _admin_jwt(private_key)
     idp: Final = _HeldIdp(*(threading.Event() for _ in range(4)))
     with (
-        _peers_sharing_the_auth_cache(tmp_path, _held_idp_respond(private_key, idp)) as (first, peer, jwks),
+        _peers_sharing_the_auth_cache(tmp_path, _held_idp_respond(private_key, idp)) as (first, peer, jwks, _),
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
 
@@ -303,7 +304,7 @@ def test_jwt_request_on_a_peer_after_a_shared_jwks_refresh_was_refused_is_denied
     token: Final = _admin_jwt(private_key)
     idp: Final = _HeldIdp(*(threading.Event() for _ in range(4)))
     with (
-        _peers_sharing_the_auth_cache(tmp_path, _held_idp_respond(private_key, idp)) as (first, peer, jwks),
+        _peers_sharing_the_auth_cache(tmp_path, _held_idp_respond(private_key, idp)) as (first, peer, jwks, _),
         ThreadPoolExecutor(max_workers=2) as pool,
     ):
 
@@ -341,7 +342,7 @@ def test_jwt_request_on_a_peer_during_a_shared_jwks_refresh_after_a_refusal_reco
     token: Final = _admin_jwt(private_key)
     idp: Final = _HeldIdp(*(threading.Event() for _ in range(4)))
     with (
-        _peers_sharing_the_auth_cache(tmp_path, _held_idp_respond(private_key, idp)) as (first, peer, jwks),
+        _peers_sharing_the_auth_cache(tmp_path, _held_idp_respond(private_key, idp)) as (first, peer, jwks, _),
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
 
@@ -519,3 +520,191 @@ def test_refused_jwks_connection_with_nothing_cached_answers_503_naming_the_tran
         reason: Final = f"Error: TransportError fetching {url} after 3 attempts"
         assert first.json()["error"]["message"].endswith(reason), first.text
         assert second.json()["error"]["message"] == first.json()["error"]["message"]
+
+
+def _discovery_idp(
+    private_key: rsa.RSAPrivateKey, holding_discovery: threading.Event, discovery_held: threading.Event
+) -> tuple[Callable[[Request], Reply], threading.Event, threading.Event]:
+    keys: Final = _signing_keys(private_key)
+    moved, release = threading.Event(), threading.Event()
+
+    def respond(request: Request) -> Reply:
+        if request.target == _DISCOVERY_TARGET:
+            if holding_discovery.is_set():
+                discovery_held.set()
+                _ = release.wait(timeout=_DURING_REFRESH_TIMEOUT_SECONDS * 10)
+            path = "/jwks-moved" if moved.is_set() else "/jwks"
+            return Reply(body=json.dumps({"jwks_uri": f"http://{request.headers['host']}{path}"}).encode())
+        if request.target == "/jwks" and moved.is_set():
+            return Reply(status=404, body=b'{"error":"retired"}')
+        return Reply(body=keys)
+
+    return respond, moved, release
+
+
+def test_jwt_request_during_a_discovery_refresh_follows_a_moved_jwks_uri(tmp_path: Path) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    token: Final = _admin_jwt(private_key)
+    holding_discovery, discovery_held = threading.Event(), threading.Event()
+    respond, moved, release = _discovery_idp(private_key, holding_discovery, discovery_held)
+    with (
+        gateway_from_environment() as base,
+        wire_server(respond) as idp,
+        owned_proxy(
+            base,
+            tmp_path / "proxy",
+            {"JWT_PUBLIC_KEY_URL": f"{idp.url}{_DISCOVERY_TARGET}"},
+            config=_proxy_config(tmp_path),
+        ) as gateway,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        warm: Final = gateway.request("GET", "/v1/models", key=token)
+        assert warm.status_code == 200, warm.text
+        time.sleep(_PUBLIC_KEY_TTL_SECONDS + 2)
+        moved.set()
+        holding_discovery.set()
+        refreshing: Final = pool.submit(gateway.request, "GET", "/v1/models", key=token)
+        try:
+            assert discovery_held.wait(timeout=_DURING_REFRESH_TIMEOUT_SECONDS * 10), "discovery was never refetched"
+            during: Final = pool.submit(gateway.request, "GET", "/v1/models", key=token)
+            _ = wait([during], timeout=_DURING_REFRESH_TIMEOUT_SECONDS)
+        finally:
+            holding_discovery.clear()
+            release.set()
+
+        assert (refreshing.result().status_code, during.result().status_code) == (200, 200), during.result().text
+
+
+def test_jwt_request_during_a_refresh_after_a_refusal_behind_a_slow_discovery_waits_and_is_denied(
+    tmp_path: Path,
+) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    keys: Final = _signing_keys(private_key)
+    token: Final = _admin_jwt(private_key)
+    holding_discovery, discovery_held, release_discovery = (threading.Event() for _ in range(3))
+    refusing: Final = threading.Event()
+    idp_keys: Final = _HeldIdp(refusing, *(threading.Event() for _ in range(3)))
+
+    def respond(request: Request) -> Reply:
+        if request.target == _DISCOVERY_TARGET:
+            if holding_discovery.is_set():
+                discovery_held.set()
+                _ = release_discovery.wait(timeout=_DURING_REFRESH_TIMEOUT_SECONDS * 10)
+            return Reply(body=json.dumps({"jwks_uri": f"http://{request.headers['host']}/jwks"}).encode())
+        if idp_keys.holding.is_set():
+            idp_keys.refresh_held.set()
+            _ = idp_keys.released.wait(timeout=_DURING_REFRESH_TIMEOUT_SECONDS * 10)
+        if refusing.is_set():
+            return Reply(status=404, body=b'{"error":"not found"}')
+        return Reply(body=keys)
+
+    with (
+        gateway_from_environment() as base,
+        wire_server(respond) as idp,
+        owned_proxy(
+            base,
+            tmp_path / "proxy",
+            {"JWT_PUBLIC_KEY_URL": f"{idp.url}{_DISCOVERY_TARGET}"},
+            config=_proxy_config(tmp_path),
+        ) as gateway,
+        ThreadPoolExecutor(max_workers=4) as pool,
+    ):
+
+        def status() -> int:
+            return gateway.request("GET", "/v1/models", key=token).status_code
+
+        warm: Final = status()
+        time.sleep(_PUBLIC_KEY_TTL_SECONDS + 1)
+        holding_discovery.set()
+        slow_refusal: Final = pool.submit(status)
+        assert discovery_held.wait(timeout=_DURING_REFRESH_TIMEOUT_SECONDS * 10), "discovery was never refetched"
+        later_refresh: Final = pool.submit(status)
+        _ = wait([later_refresh], timeout=_DURING_REFRESH_TIMEOUT_SECONDS)
+        refusing.set()
+        time.sleep(_PUBLIC_KEY_TTL_SECONDS + 0.5)
+        holding_discovery.clear()
+        release_discovery.set()
+        assert slow_refusal.result() == 401
+        _ = later_refresh.result()
+        idp_keys.holding.set()
+        refreshing: Final = pool.submit(status)
+        try:
+            assert idp_keys.refresh_held.wait(timeout=_DURING_REFRESH_TIMEOUT_SECONDS * 10), "JWKS never refetched"
+            during: Final = pool.submit(status)
+            _, pending = wait([during], timeout=_DURING_REFRESH_TIMEOUT_SECONDS)
+            assert during in pending, during.result()
+        finally:
+            idp_keys.holding.clear()
+            idp_keys.released.set()
+
+        assert (warm, refreshing.result(), during.result()) == (200, 401, 401)
+
+
+def test_jwks_outage_fetch_that_outlives_the_stale_copy_answers_503(tmp_path: Path) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    keys: Final = _signing_keys(private_key)
+    token: Final = _admin_jwt(private_key)
+    failing, slowed = threading.Event(), threading.Event()
+    stale_ttl: Final = 4
+
+    def respond(request: Request) -> Reply:
+        assert request.target == "/jwks"
+        if not failing.is_set():
+            return Reply(body=keys)
+        if not slowed.is_set():
+            slowed.set()
+            time.sleep(stale_ttl + 0.5)
+        return Reply(status=503, body=b'{"error":"unavailable"}')
+
+    with (
+        gateway_from_environment() as base,
+        wire_server(respond) as idp,
+        owned_proxy(
+            base,
+            tmp_path / "proxy",
+            {"JWT_PUBLIC_KEY_URL": f"{idp.url}/jwks"},
+            config=_proxy_config(tmp_path, public_key_stale_ttl=stale_ttl),
+        ) as gateway,
+    ):
+        warm: Final = gateway.request("GET", "/v1/models", key=token)
+        warmed_at: Final = time.monotonic()
+        failing.set()
+        time.sleep(max(0.0, warmed_at + _PUBLIC_KEY_TTL_SECONDS + 1 - time.monotonic()))
+        started: Final = time.monotonic() - warmed_at
+        outage: Final = gateway.request("GET", "/v1/models", key=token)
+        answered: Final = time.monotonic() - warmed_at
+
+        assert warm.status_code == 200, warm.text
+        assert started < _PUBLIC_KEY_TTL_SECONDS + stale_ttl < answered, (started, answered)
+        assert outage.status_code == 503, outage.text
+        assert outage.json()["error"]["type"] == "auth_provider_unavailable"
+
+
+def test_jwks_outage_on_a_peer_serves_its_refreshed_stale_copy_after_redis_loses_it(tmp_path: Path) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    token: Final = _admin_jwt(private_key)
+    failing: Final = threading.Event()
+    in_memory_backfill_ttl_seconds: Final = 60
+    with _peers_sharing_the_auth_cache(tmp_path, _idp_respond(private_key, failing, "/jwks", 500)) as (
+        first,
+        peer,
+        jwks,
+        redis,
+    ):
+        warm: Final = first.request("GET", "/v1/models", key=token)
+        time.sleep(_REFRESH_WINDOW_TTL_SECONDS + 1)
+        fetched: Final = jwks.received.qsize()
+        peer_refresh: Final = peer.request("GET", "/v1/models", key=token)
+        peer_fetched: Final = jwks.received.qsize()
+        time.sleep(in_memory_backfill_ttl_seconds + 5)
+        failing.set()
+        with Redis(host=redis.host, port=redis.port) as client:
+            lost: Final = tuple(client.scan_iter("litellm_stale_*"))
+            _ = client.delete(*lost)
+
+        outage: Final = peer.request("GET", "/v1/models", key=token)
+
+        assert (warm.status_code, peer_refresh.status_code) == (200, 200), peer_refresh.text
+        assert peer_fetched == fetched + 1
+        assert len(lost) == 2, lost
+        assert outage.status_code == 200, outage.text

@@ -2132,6 +2132,149 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
         assert_eq!((verified.map(|_| ()), fetches(&host)), expected);
     }
 
+    const MOVED_JWKS: &str = "https://idp.example/jwks-v2";
+
+    #[rstest]
+    #[case::no_old_keys_copy(false, false, vec![format!("fetch {DISCOVERY}"), format!("fetch {MOVED_JWKS}")])]
+    #[case::old_keys_copy_needs_a_fetch(true, false, vec![format!("fetch {DISCOVERY}"), format!("fetch {MOVED_JWKS}")])]
+    #[case::old_keys_copy_served_during_their_refresh(true, true, Vec::new())]
+    #[tokio::test]
+    async fn a_stale_discovery_document_is_used_only_while_its_keys_need_no_fetch(
+        settings: JwtSettings,
+        #[case] old_keys_copy: bool,
+        #[case] old_keys_refreshing: bool,
+        #[case] fetched: Vec<String>,
+    ) {
+        let settings = JwtSettings {
+            public_key_urls: vec![DISCOVERY.to_owned()],
+            ..settings
+        };
+        let discovery_key = format!("litellm_oidc_discovery_{DISCOVERY}");
+        let old_keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let discovery_refresh = [
+            (format!("litellm_stale_{discovery_key}"), json!(JWKS)),
+            (
+                format!("litellm_stale_written_at_{discovery_key}"),
+                json!(NOW - 700.0),
+            ),
+            (
+                format!("litellm_jwks_refreshing_{discovery_key}"),
+                json!(true),
+            ),
+        ];
+        let old_keys = old_keys_copy
+            .then(|| usable_copy(&old_keys_key))
+            .into_iter()
+            .flatten()
+            .chain(old_keys_refreshing.then(|| {
+                (
+                    format!("litellm_jwks_refreshing_{old_keys_key}"),
+                    json!(true),
+                )
+            }));
+        let host = with_cache(
+            host(&[
+                (DISCOVERY, Some(json!({"jwks_uri": MOVED_JWKS}))),
+                (MOVED_JWKS, jwks(&[rsa_jwk("k", RSA_A_N)])),
+            ]),
+            &discovery_refresh
+                .into_iter()
+                .chain(old_keys)
+                .collect::<Vec<_>>(),
+        );
+
+        let verified = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
+
+        assert_eq!((verified.map(|_| ()), fetches(&host)), (Ok(()), fetched));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_refusal_that_returns_after_a_later_started_refresh_succeeded_still_ends_the_grace(
+        settings: JwtSettings,
+    ) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let marker = format!("litellm_jwks_refreshing_{keys_key}");
+        let mut host = with_cache(
+            host(&[(JWKS, jwks(&[rsa_jwk("k", RSA_A_N)]))]),
+            &usable_copy(&keys_key),
+        );
+        let token = rs256(Some("k"), json!({}));
+
+        let refreshed = verify(&host, &token, &settings, AT).await.map(|_| ());
+        host.fetched.clear();
+        {
+            let mut cache = host.json_cache.lock().unwrap();
+            cache.remove(&keys_key);
+            cache.remove(&marker);
+        }
+        let started_earlier = AT - SignedDuration::from_secs(5);
+        let refused = verify(&host, &token, &settings, started_earlier)
+            .await
+            .map(|_| ());
+        host.json_cache.lock().unwrap().insert(marker, json!(true));
+        let during_refresh = verify(&host, &token, &settings, AT).await.map(|_| ());
+
+        assert_eq!(
+            (refreshed, refused, during_refresh, fetches(&host)),
+            (
+                Ok(()),
+                Err(Error::HostFailed),
+                Err(Error::HostFailed),
+                vec![format!("fetch {JWKS}"); 3]
+            )
+        );
+    }
+
+    fn stale_copy_expires(cache: &mut HashMap<String, Value>) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        cache.remove(&format!("litellm_stale_{keys_key}"));
+        cache.remove(&format!("litellm_stale_written_at_{keys_key}"));
+    }
+
+    fn peer_caches_a_stale_copy(cache: &mut HashMap<String, Value>) {
+        cache.extend(usable_copy(&format!("litellm_jwt_auth_keys_{JWKS}")));
+    }
+
+    #[rstest]
+    #[case::copy_expires_during_the_fetch(true, stale_copy_expires, false)]
+    #[case::peer_caches_a_copy_during_a_cold_fetch(false, peer_caches_a_stale_copy, true)]
+    #[tokio::test]
+    async fn an_outage_serves_the_stale_copy_cached_when_the_fetch_failed(
+        settings: JwtSettings,
+        #[case] cached_before: bool,
+        #[case] change: fn(&mut HashMap<String, Value>),
+        #[case] served: bool,
+    ) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let host = ScriptedHost {
+            cache_changes_during_fetch: Some(change),
+            ..with_cache(
+                host(&[(JWKS, None)]),
+                &cached_before
+                    .then(|| usable_copy(&keys_key))
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        let verified = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
+
+        let expected = if served {
+            Ok(())
+        } else {
+            Err(VerifyDenial::Key(KeyFailure::Unreachable {
+                error: UNREACHABLE.to_owned(),
+            })
+            .into())
+        };
+        assert_eq!(
+            (verified.map(|_| ()), fetches(&host)),
+            (expected, vec![format!("fetch {JWKS}")])
+        );
+    }
+
     #[rstest]
     #[tokio::test]
     async fn a_zero_stale_window_refresh_touches_no_refresh_markers(settings: JwtSettings) {

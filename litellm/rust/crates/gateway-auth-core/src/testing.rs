@@ -76,6 +76,8 @@ pub(crate) struct ScriptedHost {
     pub(crate) unavailable: HashMap<String, u16>,
     pub(crate) userinfo: Option<Value>,
     pub(crate) json_cache: Mutex<HashMap<String, Value>>,
+    /// What other requests change in the cache while a fetch is in flight.
+    pub(crate) cache_changes_during_fetch: Option<fn(&mut HashMap<String, Value>)>,
     pub(crate) custom_validate_passes: bool,
     /// The host cannot run operator code, like one that does not embed Python.
     pub(crate) no_operator_hooks: bool,
@@ -316,6 +318,9 @@ impl AuthHost for ScriptedHost {
 
     async fn fetch_json(&self, url: &str) -> Result<JsonFetch, Error> {
         self.record(format!("fetch {url}"));
+        if let Some(change) = self.cache_changes_during_fetch {
+            change(&mut self.json_cache.lock().unwrap());
+        }
         if let Some(status) = self.unavailable.get(url) {
             return Ok(JsonFetch::Unavailable(*status));
         }
