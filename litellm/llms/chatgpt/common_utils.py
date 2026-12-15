@@ -131,6 +131,9 @@ You are producing plain text that will later be styled by the CLI. Follow these 
 
 _USAGE_WINDOWS: Final = ("primary", "secondary")
 _RETRY_AFTER_HEADER: Final = "retry-after"
+_LONGEST_RESET_SECONDS: Final = 7 * 24 * 60 * 60
+# A retry sleeps through a Retry-After of up to this long, which would hold the caller's request open.
+_LONGEST_RETRY_SLEEP_SECONDS: Final = 60
 _ERROR_BODY: Final = TypeAdapter(dict[str, object])
 
 
@@ -146,14 +149,14 @@ def _number(value: object) -> float | None:
         return None
     try:
         number: Final = float(value)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
 
 
 def _whole_seconds_ahead(value: object) -> int | None:
     seconds: Final = _number(value)
-    return math.ceil(seconds) if seconds is not None and seconds > 0 else None
+    return min(math.ceil(seconds), _LONGEST_RESET_SECONDS) if seconds is not None and seconds > 0 else None
 
 
 def _exhausted_window_reset_seconds(headers: Mapping[str, object], window: str) -> int | None:
@@ -193,7 +196,9 @@ def with_usage_limit_retry_after(
     if status_code != 429 or any(name.lower() == _RETRY_AFTER_HEADER for name in headers):
         return headers
     seconds: Final = usage_limit_reset_seconds(error_message, headers)
-    return headers if seconds is None else {**headers, _RETRY_AFTER_HEADER: str(seconds)}
+    if seconds is None or seconds <= _LONGEST_RETRY_SLEEP_SECONDS:
+        return headers
+    return {**headers, _RETRY_AFTER_HEADER: str(seconds)}
 
 
 class ChatGPTAuthError(BaseLLMException):
