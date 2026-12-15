@@ -24,9 +24,10 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.integrations.custom_prompt_management import CustomPromptManagement
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
-from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.llms.openai import AllMessageValues, ResponsesAPIResponse
 from tests.unit.llms.bedrock.slow_upstream import (
     STREAM_TIMEOUT_SECONDS,
     UPSTREAM_FIRST_BYTE_SECONDS,
@@ -460,6 +461,155 @@ async def test_aresponses_sends_a_declared_level_the_model_map_disables(
 
     assert upstream.call_count == 1
     assert json.loads(upstream.calls[0].request.read())["reasoning"] == {"effort": level}
+
+
+@pytest.mark.parametrize("base_model_from_metadata", [False, True], ids=["sdk-argument", "model-info"])
+@pytest.mark.parametrize("effort", ["low", "none"])
+@pytest.mark.parametrize(
+    "deployment, base_model",
+    [
+        ("responses-deployment", "gpt-5.1-2025-11-13"),
+        ("gpt-5.1-2025-11-13", "custom-pricing-key"),
+        ("gpt-5.1-2025-11-13", "custom-gpt-5.1-price"),
+    ],
+    ids=["deployment-alias", "unknown-base-model", "unregistered-family-lookalike"],
+)
+async def test_azure_responses_sampling_uses_the_recognized_model(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    base_model_from_metadata: bool,
+    effort: str,
+    deployment: str,
+    base_model: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = "https://example-resource.openai.azure.com"
+    upstream: Final = respx_mock.post(url__startswith=f"{api_base}/openai/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_azure_sampling", base_model))
+    )
+    sampling: Final = {"temperature": 0.5, "top_p": 0.9}
+
+    await litellm.aresponses(
+        model=f"azure/{deployment}",
+        input="Hello",
+        reasoning={"effort": effort},
+        temperature=sampling["temperature"],
+        top_p=sampling["top_p"],
+        api_base=api_base,
+        api_version="2025-04-01-preview",
+        api_key="<API_KEY>",
+        drop_params=True,
+        max_retries=0,
+        **(
+            {"model_info": {"base_model": f"azure/{base_model}"}}
+            if base_model_from_metadata
+            else {"base_model": base_model}
+        ),
+    )
+
+    assert upstream.call_count == 1
+    assert json.loads(upstream.calls[0].request.content) == {
+        "model": deployment,
+        "input": "Hello",
+        "reasoning": {"effort": effort},
+        **(sampling if effort == "none" else {}),
+    }
+
+
+class _AzureModelOverride(CustomPromptManagement):
+    def __init__(self, target: str) -> None:
+        super().__init__()
+        self.target = target
+
+    def get_chat_completion_prompt(
+        self, model: str, messages: list[AllMessageValues], **prompt_context: object
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return self.target, messages, {}
+
+    async def async_get_chat_completion_prompt(
+        self, model: str, messages: list[AllMessageValues], **prompt_context: object
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return self.get_chat_completion_prompt(model, messages, **prompt_context)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["responses", "aresponses"])
+@pytest.mark.parametrize("drop_params", [False, True], ids=["strict", "drop"])
+@pytest.mark.parametrize("base_model_from_metadata", [False, True], ids=["sdk-argument", "model-info"])
+async def test_azure_responses_sampling_uses_the_model_selected_by_the_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    asynchronous: bool,
+    drop_params: bool,
+    base_model_from_metadata: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = "https://example-resource.openai.azure.com"
+    upstream: Final = respx_mock.post(url__startswith=f"{api_base}/openai/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_prompt_sampling", "gpt-4.1"))
+    )
+    base_model: Final = "azure/gpt-5-2025-08-07"
+    request: Final = {
+        "model": "azure/source-deployment",
+        "input": "Hello",
+        "prompt_id": "deployment-override",
+        "callbacks": [_AzureModelOverride("azure/gpt-4.1")],
+        "temperature": 0.5,
+        "top_p": 0.9,
+        "api_base": api_base,
+        "api_version": "2025-04-01-preview",
+        "api_key": "<API_KEY>",
+        "drop_params": drop_params,
+        "max_retries": 0,
+        **({"model_info": {"base_model": base_model}} if base_model_from_metadata else {"base_model": base_model}),
+    }
+
+    if asynchronous:
+        await litellm.aresponses(**request)
+    else:
+        litellm.responses(**request)
+
+    assert upstream.call_count == 1
+    assert json.loads(upstream.calls[0].request.content) == {
+        "model": "gpt-4.1",
+        "input": [{"role": "user", "content": "Hello"}],
+        "temperature": 0.5,
+        "top_p": 0.9,
+    }
+
+
+@pytest.mark.parametrize("routing_prefix", ["responses/", "gpt5_series/"])
+async def test_azure_responses_keeps_the_base_model_when_the_prompt_removes_the_routing_prefix(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, routing_prefix: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = "https://example-resource.openai.azure.com"
+    base_model: Final = "azure/gpt-5.1-2025-11-13"
+    upstream: Final = respx_mock.post(url__startswith=f"{api_base}/openai/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_prefix_sampling", base_model))
+    )
+
+    await litellm.aresponses(
+        model=f"azure/{routing_prefix}source-deployment",
+        input="Hello",
+        prompt_id="deployment-override",
+        callbacks=[_AzureModelOverride("azure/source-deployment")],
+        model_info={"base_model": base_model},
+        reasoning={"effort": "low"},
+        temperature=0.5,
+        top_p=0.9,
+        api_base=api_base,
+        api_version="2025-04-01-preview",
+        api_key="<API_KEY>",
+        drop_params=True,
+        max_retries=0,
+    )
+
+    assert upstream.call_count == 1
+    assert json.loads(upstream.calls[0].request.content) == {
+        "model": "source-deployment",
+        "input": [{"role": "user", "content": "Hello"}],
+        "reasoning": {"effort": "low"},
+    }
 
 
 @pytest.mark.asyncio

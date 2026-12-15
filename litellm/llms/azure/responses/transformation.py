@@ -117,6 +117,15 @@ def _without_fields_azure_rejects(item: object, rejected_fields: Mapping[str, fr
     return {key: value for key, value in item.items() if key not in rejected} if rejected else item
 
 
+def azure_responses_deployment_name(model: str) -> str:
+    return (
+        model.replace("responses/", "")
+        .replace("o_series/", "")
+        .replace("azure_ai/", "")
+        .replace(AzureOpenAIGPT5Config.GPT5_SERIES_ROUTE, "")
+    )
+
+
 class AzureOpenAIResponsesAPIConfig(OpenAIResponsesAPIConfig):
     error_exception_class: ClassVar[type[BaseLLMException]] = RelayOnlyBodyLLMException
 
@@ -170,12 +179,7 @@ class AzureOpenAIResponsesAPIConfig(OpenAIResponsesAPIConfig):
         return BaseAzureLLM.base_validate_azure_environment(headers=headers, litellm_params=litellm_params)
 
     def get_stripped_model_name(self, model: str) -> str:
-        return (
-            model.replace("responses/", "")
-            .replace("o_series/", "")
-            .replace("azure_ai/", "")
-            .replace(AzureOpenAIGPT5Config.GPT5_SERIES_ROUTE, "")
-        )
+        return azure_responses_deployment_name(model)
 
     def _validate_input_param(
         self, input: str | ResponseInputParam, *, drop_params: bool = False

@@ -372,19 +372,22 @@ class ResponsesAPIRequestUtils:
         allowed_openai_params: Sequence[str] | None = None,
         drop_params: bool | None = None,
         declared_reasoning_efforts: Collection[str] | None = None,
+        *,
+        base_model: str | None = None,
     ) -> dict[str, object]:
         """
         Get optional parameters for the responses API.
 
         Args:
             params: Dictionary of all parameters
-            model: The model name
+            model: The model or deployment name
+            base_model: The underlying model to use for Azure parameter mapping
             responses_api_provider_config: The provider configuration for responses API
 
         Returns:
             A dictionary of supported parameters for the responses API
         """
-        from litellm.utils import apply_openai_param_overrides
+        from litellm.utils import apply_openai_param_overrides, has_catalog_entry
 
         # Remove None values and internal parameters
         # Get supported parameters for the model
@@ -403,11 +406,21 @@ class ResponsesAPIRequestUtils:
         )
 
         # Map parameters to provider-specific format
+        mapping_model: Final = (
+            base_model
+            if base_model
+            and responses_api_provider_config.custom_llm_provider == litellm.LlmProviders.AZURE
+            and (
+                has_catalog_entry(base_model, litellm.LlmProviders.AZURE)
+                or has_catalog_entry(f"azure/{base_model}", litellm.LlmProviders.AZURE)
+            )
+            else model
+        )
         mapped_params: Final[dict[str, object]] = TypeAdapter(dict[str, object]).validate_python(
             _provider_mapped_params(
                 responses_api_provider_config,
                 response_api_optional_params,
-                model,
+                mapping_model,
                 should_drop_params,
                 declared_reasoning_efforts,
                 allowed_openai_param_names(allowed_openai_params),

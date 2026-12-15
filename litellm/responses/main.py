@@ -862,6 +862,16 @@ class _AsyncPromptManagementOutcome:
     merged_optional_params: Mapping[str, object]
     deployment_model_info: object
     chat_bridge_prompt_kwargs: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
+    requested_target: tuple[str | None, str] | None = None
+
+
+def _responses_prompt_target(model: str, provider: str | None) -> tuple[str | None, str]:
+    provider_model: Final = model.removeprefix(f"{provider}/") if provider is not None else model
+    if provider == "azure":
+        from litellm.llms.azure.responses.transformation import azure_responses_deployment_name
+
+        return provider, azure_responses_deployment_name(provider_model)
+    return provider, provider_model
 
 
 def _chat_bridge_prompt_kwargs(
@@ -902,6 +912,12 @@ def _resolve_responses_api_provider_config(
     return OpenAILikeResponsesConfig()
 
 
+def _responses_base_model(
+    request_kwargs: Mapping[str, object], deployment_model_info: Mapping[str, object] | None
+) -> str | None:
+    return str_param(request_kwargs, "base_model") or str_param(deployment_model_info or {}, "base_model")
+
+
 def _with_reasoning_the_backend_accepts(
     fields: Mapping[str, object],
     *,
@@ -921,7 +937,7 @@ def _with_reasoning_the_backend_accepts(
     checked: Final = native_reasoning(
         requested,
         model=model,
-        base_model=str_param(request_kwargs, "base_model") or str_param(model_info or {}, "base_model"),
+        base_model=_responses_base_model(request_kwargs, model_info),
         custom_llm_provider=custom_llm_provider,
         responses_config=responses_config,
         deployment_model_info=model_info,
@@ -1319,6 +1335,7 @@ async def aresponses(
                     params_the_hook_saw,
                     merged_optional_params,
                 ),
+                requested_target=_responses_prompt_target(original_model, requested_provider),
             )
 
         func: Final = partial(
@@ -1892,6 +1909,13 @@ def responses(
             )
         )
 
+        async_prompt_outcome: Final = kwargs.get("_async_prompt_merged_params")
+        requested_target: Final = (
+            async_prompt_outcome.requested_target
+            if isinstance(async_prompt_outcome, _AsyncPromptManagementOutcome)
+            and async_prompt_outcome.requested_target is not None
+            else _responses_prompt_target(model, custom_llm_provider)
+        )
         input, model, custom_llm_provider, deployment_model_info, chat_bridge_prompt_kwargs = (
             _apply_prompt_management_to_responses_call(
                 input=input,
@@ -1903,6 +1927,11 @@ def responses(
                 local_vars=local_vars,
                 use_chat_completions_api=use_chat_completions_api,
             )
+        )
+        base_model_for_sampling: Final = (
+            _responses_base_model(request_kwargs, as_str_mapping(deployment_model_info))
+            if requested_target == _responses_prompt_target(model, custom_llm_provider)
+            else None
         )
         _record_model_for_the_responses_agentic_loop(litellm_logging_obj, model, request_kwargs)
 
@@ -2140,6 +2169,7 @@ def responses(
             allowed_openai_params=allowed_openai_params,
             drop_params=normalize_drop_params(request_drop_params),
             declared_reasoning_efforts=deployment_reasoning_effort_levels(deployment_model_info) or (),
+            base_model=base_model_for_sampling,
         )
 
         litellm_logging_obj.update_from_kwargs(
