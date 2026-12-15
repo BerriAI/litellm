@@ -1,0 +1,59 @@
+environment_variables:
+  OTEL_IGNORE_CONTEXT_PROPAGATION: "true"
+model_list:
+  - model_name: live-nano
+    litellm_params:
+      model: openai/gpt-5.4-nano
+      api_key: os.environ/OPENAI_API_KEY
+      api_base: http://127.0.0.1:16541/o/v1
+litellm_settings:
+  callbacks: ["otel"]
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  pass_through_endpoints:
+    - path: /relay/forward
+      target: http://127.0.0.1:16541/o/v1/chat/completions
+      headers:
+        Authorization: "Bearer os.environ/OPENAI_API_KEY"
+      forward_headers: true
+      auth: true
+    - path: /relay/preserve
+      target: http://127.0.0.1:16541/o/v1/chat/completions
+      headers:
+        Authorization: "Bearer os.environ/OPENAI_API_KEY"
+      forward_headers: true
+      preserve_trace_context: true
+      auth: true
+    - path: /relay/preserve-plain
+      target: http://127.0.0.1:16541/o/v1/chat/completions
+      headers:
+        Authorization: "Bearer os.environ/OPENAI_API_KEY"
+      preserve_trace_context: true
+      auth: true
+    - path: /relay/eq
+      target: http://127.0.0.1:16541/o/v1/chat/completions
+      headers:
+        Authorization: "Bearer os.environ/OPENAI_API_KEY"
+        traceparent: "00-5eb9c0de5eb9c0de5eb9c0de5eb9c0de-00f067aa0ba902b7-01"
+        tracestate: "vendor=caller"
+        baggage: "route.eq=qa-equal-baggage"
+      forward_headers: true
+      auth: true
+    - path: /relay/eq-plain
+      target: http://127.0.0.1:16541/o/v1/chat/completions
+      headers:
+        Authorization: "Bearer os.environ/OPENAI_API_KEY"
+        traceparent: "00-5eb9c0de5eb9c0de5eb9c0de5eb9c0de-00f067aa0ba902b7-01"
+        tracestate: "vendor=caller"
+        baggage: "route.eq=qa-equal-baggage"
+      forward_headers: false
+      auth: true
+  plugins:
+    - name: qa-plugin
+      url: "http://127.0.0.1:16541/p"
+      display_name: "QA echo plugin"
+mcp_servers:
+  qa_math_xh:
+    url: http://127.0.0.1:16542/mcp
+    transport: http
+    extra_headers: ["traceparent", "baggage"]
