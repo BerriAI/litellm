@@ -26,7 +26,7 @@ from litellm.types.utils import LlmProviders, TranscriptionResponse, Transcripti
 from litellm.utils import ProviderConfigManager, get_optional_params_transcription
 
 AUDIO_BYTES = b"fake-audio-bytes"
-MALFORMED_DIARIZE_VALUES = ["yes", "1", "", "maybe", 1, 0, ["true"]]
+MALFORMED_DIARIZE_VALUES = ["", "maybe", "2", 2, 1.5, ["true"]]
 TRANSCRIPT_TEXT = (
     "Four score and seven years ago our fathers brought forth on this continent, a new nation, "
     "conceived in Liberty, and dedicated to the proposition that all men are created equal. "
@@ -228,6 +228,8 @@ class TestTransformRequest:
             ({"timestamp_granularities": None, "language": "en"}, {"languageCodes": ("en-US",)}),
             ({"timestamp_granularities": ["word"], "diarize": True}, {"wordTimestamp": True, "diarization": True}),
             ({"diarize": "TRUE"}, {"wordTimestamp": True, "diarization": True}),
+            ({"diarize": "1"}, {"wordTimestamp": True, "diarization": True}),
+            ({"diarize": 1}, {"wordTimestamp": True, "diarization": True}),
             (
                 {"timestamp_granularities": ["segment"], "language": "en", "diarize": "true"},
                 {"languageCodes": ("en-US",), "wordTimestamp": True, "diarization": True},
@@ -235,6 +237,8 @@ class TestTransformRequest:
             ({"timestamp_granularities": ["word"], "diarize": False}, {"wordTimestamp": True}),
             ({"timestamp_granularities": ["word"], "diarize": "False"}, {"wordTimestamp": True}),
             ({"diarize": "false"}, {}),
+            ({"timestamp_granularities": ["word"], "diarize": "0"}, {"wordTimestamp": True}),
+            ({"diarize": "no"}, {}),
         ],
     )
     def test_word_timestamps_request_diarization_only_when_diarize_is_on(

@@ -18,7 +18,7 @@ AUDIO_BYTES = b"RIFF....WAVEfmt fake-wav-bytes"
 INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 WORD_TIMESTAMP_MODE = {"type": "verbatim", "timestamp_granularities": ["word"]}
 DIARIZED_WORD_TIMESTAMP_MODE = {**WORD_TIMESTAMP_MODE, "diarization_mode": "speaker"}
-MALFORMED_DIARIZE_VALUES = ["yes", "1", "", "maybe", 1, 0, ["true"]]
+MALFORMED_DIARIZE_VALUES = ["", "maybe", "2", 2, 1.5, ["true"]]
 
 COMPLETED_RESPONSE = {
     "id": "v1_abc123",
@@ -221,7 +221,7 @@ class TestDiarize:
             )
         )
 
-    @pytest.mark.parametrize("diarize", [True, "true", "TRUE", "True"])
+    @pytest.mark.parametrize("diarize", [True, "true", "TRUE", " True ", "1", "yes", "on", 1])
     @pytest.mark.parametrize(
         "optional_params",
         [
@@ -242,7 +242,7 @@ class TestDiarize:
             "transcription_config": {"language_codes": ["en-US"], "mode": DIARIZED_WORD_TIMESTAMP_MODE}
         }
 
-    @pytest.mark.parametrize("diarize", [False, "false", "FALSE", None])
+    @pytest.mark.parametrize("diarize", [False, "false", "FALSE", "0", "no", "off", 0, None])
     @pytest.mark.parametrize(
         "optional_params", [{}, {"timestamp_granularities": ["word"]}, {"response_format": "vtt"}, {"language": "fr"}]
     )

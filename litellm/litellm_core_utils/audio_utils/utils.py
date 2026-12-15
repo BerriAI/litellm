@@ -13,13 +13,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import reduce
 from itertools import accumulate, pairwise, repeat, takewhile
-from types import MappingProxyType
 from typing import Final, Protocol
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 from litellm.exceptions import UnsupportedParamsError
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, has_attributes
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, has_attributes, lax_bool
 from litellm.types.files import (
     AUDIO_FILE_TYPES,
     FILE_EXTENSIONS,
@@ -183,18 +182,15 @@ def normalize_transcription_language_to_bcp47(language: str) -> str:
     return BARE_ISO_639_1_TO_BCP47.get(language.lower(), language)
 
 
-_TRANSCRIPTION_DIARIZE_STRINGS: Final = MappingProxyType({"true": True, "false": False})
-
-
 @dataclass(frozen=True, slots=True)
 class _MalformedTranscriptionDiarize:
     message: str
 
 
 def _transcription_diarize_flag(value: object, drop_params: bool) -> bool | _MalformedTranscriptionDiarize:
-    if value is None or isinstance(value, bool):
-        return value is True
-    parsed: Final = _TRANSCRIPTION_DIARIZE_STRINGS.get(value.lower()) if isinstance(value, str) else None
+    if value is None:
+        return False
+    parsed: Final = lax_bool(value)
     if parsed is not None:
         return parsed
     if drop_params:
