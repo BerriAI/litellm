@@ -1,3 +1,4 @@
+import { RequestLogTimeZone } from "../request/RequestLogTimeZone";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
@@ -695,20 +696,19 @@ describe("LogDetailContent", () => {
     expect(within(retriesItem()).getByText("-")).toBeInTheDocument();
   });
 
-  it("should display start and end time in ISO format", () => {
-    render(
-      <LogDetailContent
-        logEntry={createLogEntry({
-          startTime: "2025-11-14T12:00:00.000Z",
-          endTime: "2025-11-14T12:00:01.500Z",
-        })}
-      />,
-    );
-
-    expect(screen.getByText("Start Time")).toBeInTheDocument();
-    expect(screen.getByText("End Time")).toBeInTheDocument();
-    const dateElements = screen.getAllByText((content) => content.includes("2025-11-14"));
-    expect(dateElements.length).toBeGreaterThanOrEqual(2);
+  it("renders the same start and end instants with the selected zone and accurate offset", () => {
+    vi.stubEnv("TZ", "America/Chicago");
+    try {
+      const detail = <LogDetailContent logEntry={createLogEntry()} />;
+      const view = render(<RequestLogTimeZone.Provider value="UTC">{detail}</RequestLogTimeZone.Provider>);
+      expect(screen.getByText("2025-11-14T00:00:00.000Z")).toBeInTheDocument();
+      expect(screen.getByText("2025-11-14T00:00:01.000Z")).toBeInTheDocument();
+      view.rerender(<RequestLogTimeZone.Provider value="local">{detail}</RequestLogTimeZone.Provider>);
+      expect(screen.getByText("2025-11-13T18:00:00.000-06:00")).toBeInTheDocument();
+      expect(screen.getByText("2025-11-13T18:00:01.000-06:00")).toBeInTheDocument();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("should display Vector Store Requests when vector store data exists", () => {

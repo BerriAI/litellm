@@ -3,12 +3,16 @@ import os
 import sys
 import time
 import webbrowser
-from collections.abc import Callable, Mapping, Sequence
-from typing import Final, Protocol, TypeVar
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from threading import Lock
+from typing import Final, NoReturn, Protocol, TypeVar
 from urllib.parse import urlencode
 
 import click
 import requests
+from filelock import Timeout
 from pydantic import ConfigDict, TypeAdapter
 from rich.console import Console
 from rich.table import Table
@@ -31,19 +35,23 @@ from litellm.litellm_core_utils.cli_keyring import (
 from litellm.litellm_core_utils.cli_token_utils import (
     CliTokenRecord,
     CredentialNotCleared,
+    CredentialNotLoaded,
     CredentialNotRecorded,
     CredentialNotSaved,
     LoginRecordNotMoved,
     SecretSave,
     clear_cli_token,
+    cli_token_lock,
     get_cli_token_file_path,
     is_cli_token_fresh,
     load_cli_token,
     load_cli_token_left_in_keychain,
+    read_cli_token,
     save_cli_token,
 )
-from litellm.litellm_core_utils.core_helpers import joined, length_of, require_get, subscript
+from litellm.litellm_core_utils.core_helpers import as_object_list, joined, length_of, require_get, subscript
 
+from ..presentation import interactive_terminal
 from .claude_settings import (
     STARTING_MODEL_ROLE,
     ApiKeyHelper,
@@ -68,6 +76,7 @@ from .pkce_login import (
     pkce_token_record,
     revoke_stored_credential,
     run_pkce_login,
+    same_credential_scope,
 )
 
 
@@ -144,6 +153,24 @@ class CliAuthResult(TypedDict):
     user_id: str | None
     teams: list[str]
     team_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class CliLoginFailure:
+    reason: str
+
+
+LOGIN_TIMED_OUT: Final = CliLoginFailure(
+    "Authentication timed out. The proxy never reported the browser sign-in as finished. "
+    "Run `lite login` again and finish the sign-in in the browser within 5 minutes. "
+    "If the page or the lines above showed an error, check the proxy logs for details."
+)
+
+TEAM_NOT_PICKED: Final = CliLoginFailure(
+    "No team was picked because the team prompt was cancelled or got no input, so the proxy issued no key. "
+    "Run `lite login` again and enter a team's "
+    "index number or 'skip' at the team prompt."
+)
 
 
 _TeamMapping = TypeVar("_TeamMapping", bound=Mapping[str, object])
@@ -234,13 +261,14 @@ def context_secret_vault(ctx: click.Context) -> SecretVault:
 
 
 def load_token(*, vault: SecretVault = SYSTEM_KEYRING) -> Mapping[str, object] | None:
-    """The stored credential as a plain mapping, with the secret resolved out of the vault.
-
-    The PKCE renewal and revocation helpers read records by field name, so this is the
-    shape they get; the keychain split lives underneath, in `load_cli_token`.
-    """
-    record: Final = load_cli_token(vault=vault)
-    return None if record is None else record.model_dump(exclude_none=True)
+    """Read a stored credential, reporting lock failures separately from a missing login."""
+    match read_cli_token(vault=vault):
+        case CliTokenRecord() as record:
+            return record.model_dump(exclude_none=True)
+        case CredentialNotLoaded(detail=detail):
+            _raise_credential_error(detail)
+        case None:
+            return None
 
 
 def is_pkce_login(token_data: Mapping[str, object] | None, base_url: str) -> bool:
@@ -320,6 +348,26 @@ def get_stored_api_key(
         return None
     if expected_base_url is not None and token_data.get("base_url") != expected_base_url.rstrip("/"):
         return None
+    return _fresh_stored_key(token_data, vault)
+
+
+def stored_pkce_key_provider(base_url: str, key: str, vault: SecretVault) -> Callable[[], str | None] | None:
+    login: Final = load_token(vault=vault)
+    if login is None or login.get("key") != key or not is_pkce_login(login, base_url):
+        return None
+    lock: Final = Lock()
+
+    def current_key() -> str | None:
+        with lock:
+            current: Final = load_token(vault=vault)
+            if current is None or not is_pkce_login(current, base_url) or not same_credential_scope(login, current):
+                return None
+            return _fresh_stored_key(current, vault)
+
+    return current_key
+
+
+def _fresh_stored_key(token_data: Mapping[str, object], vault: SecretVault) -> str | None:
     http: Final = requests.Session()
     return fresh_api_key(
         token_data,
@@ -327,11 +375,16 @@ def get_stored_api_key(
         http,
         reload=_renewal_reader(vault),
         warn=_warn,
+        lock_failure=_raise_credential_error,
     )
 
 
 def _warn(message: str) -> None:
     click.echo(message, err=True)
+
+
+def _raise_credential_error(message: str) -> NoReturn:
+    raise click.ClickException(message)
 
 
 def _login_command(renews: bool) -> str:
@@ -633,17 +686,19 @@ def _normalize_teams(teams: object, team_details: object) -> list[CliTeam]:
     Returns:
         _type_: _description_
     """
-    if isinstance(team_details, list) and team_details:
+    team_detail_list: Final = as_object_list(team_details)
+    if team_detail_list:
         return [
             {
                 "team_id": i.get("team_id") or i.get("id"),
                 "team_alias": i.get("team_alias"),
             }
-            for i in team_details
+            for i in team_detail_list
             if isinstance(i, dict) and (i.get("team_id") or i.get("id"))
         ]
-    if isinstance(teams, list):
-        return [{"team_id": str(t), "team_alias": None} for t in teams]
+    team_list: Final = as_object_list(teams)
+    if team_list is not None:
+        return [{"team_id": str(t), "team_alias": None} for t in team_list]
     return []
 
 
@@ -706,13 +761,8 @@ def _get_cli_sso_poll_headers(poll_secret: str) -> dict[str, str]:
     return {"x-litellm-cli-poll-secret": poll_secret}
 
 
-def _poll_for_authentication(base_url: str, key_id: str, poll_secret: str) -> CliAuthResult | None:
-    """
-    Poll the server for authentication completion and handle team selection.
-
-    Returns:
-        Dictionary with authentication data if successful, None otherwise
-    """
+def _poll_for_authentication(base_url: str, key_id: str, poll_secret: str) -> CliAuthResult | CliLoginFailure:
+    """Poll the server for authentication completion and handle team selection."""
     poll_url: Final = f"{base_url}/sso/cli/poll/{key_id}"
     data: Final = _poll_for_ready_data(
         poll_url,
@@ -720,82 +770,52 @@ def _poll_for_authentication(base_url: str, key_id: str, poll_secret: str) -> Cl
         pending_message="Still waiting for authentication...",
     )
     if not data:
-        return None
+        return LOGIN_TIMED_OUT
+    user_id: Final = data.get("user_id")
+    teams: Final = data.get("teams", [])
     if data.get("requires_team_selection"):
-        teams = data.get("teams", [])
-        team_details: Final = data.get("team_details")
-        user_id = data.get("user_id")
-        normalized_teams: Final[list[CliTeam]] = _normalize_teams(teams, team_details)
+        normalized_teams: Final[list[CliTeam]] = _normalize_teams(teams, data.get("team_details"))
         if not normalized_teams:
-            click.echo("Warning: No teams available for selection.")
-            return None
-
-        # User has multiple teams - let them select
+            return CliLoginFailure("The proxy asked you to pick a team but sent no teams to pick from.")
         jwt_with_team: Final = _handle_team_selection_during_polling(
             base_url=base_url,
             key_id=key_id,
             poll_secret=poll_secret,
             teams=normalized_teams,
         )
-
-        # Use the team-specific JWT if selection succeeded
-        if jwt_with_team:
-            return {
-                "api_key": jwt_with_team,
-                "user_id": user_id,
-                "teams": teams,
-                "team_id": None,  # Set by server in JWT
-            }
-
-        click.echo("Team selection cancelled or JWT generation failed.")
-        return None
-
-    # JWT is ready (single team or team already selected)
-    api_key: Final = data.get("key")
-    user_id = data.get("user_id")
-    teams = data.get("teams", [])
-    team_id: Final = data.get("team_id")
-
-    # Show which team was assigned
-    if team_id and len(teams) == 1:
-        click.echo(f"\nAutomatically assigned to team: {team_id}")
-
-    if api_key:
+        if isinstance(jwt_with_team, CliLoginFailure):
+            return jwt_with_team
         return {
-            "api_key": api_key,
+            "api_key": jwt_with_team,
             "user_id": user_id,
             "teams": teams,
-            "team_id": team_id,
+            "team_id": None,
         }
 
-    return None
+    api_key: Final = data.get("key")
+    team_id: Final = data.get("team_id")
+    if team_id and len(teams) == 1:
+        click.echo(f"\nAutomatically assigned to team: {team_id}")
+    if not api_key:
+        return CliLoginFailure("The proxy reported the sign-in as finished but sent no key.")
+    return {
+        "api_key": api_key,
+        "user_id": user_id,
+        "teams": teams,
+        "team_id": team_id,
+    }
 
 
 def _handle_team_selection_during_polling(
     base_url: str, key_id: str, poll_secret: str, teams: list[CliTeam]
-) -> str | None:
-    """
-    Handle team selection and re-poll with selected team_id.
-
-    Args:
-        teams: List of team IDs (strings)
-
-    Returns:
-        The JWT token with the selected team, or None if selection was skipped
-    """
-    if not teams:
-        click.echo("No teams found. You can create or join teams using the web interface.")
-        return None
-
+) -> str | CliLoginFailure:
+    """Let the user pick one of their teams, then poll for the key the proxy mints for that team."""
     click.echo("\n" + "=" * 60)
     click.echo("Select a team for your CLI session...")
 
     team_id: Final = _render_and_prompt_for_team_selection(teams)
-
-    if not team_id:
-        click.echo("No team selected.")
-        return None
-
+    if isinstance(team_id, CliLoginFailure):
+        return team_id
     click.echo(f"\nGenerating JWT for team: {team_id}")
 
     poll_url: Final = f"{base_url}/sso/cli/poll/{key_id}?team_id={team_id}"
@@ -807,21 +827,16 @@ def _handle_team_selection_during_polling(
         http_error_log_every=10,
     )
     if not data:
-        return None
+        return CliLoginFailure(f"Timed out waiting for the proxy to issue a key for team {team_id}.")
     jwt_token: Final = data.get("key")
-    if jwt_token:
-        click.echo(f"Successfully generated JWT for team: {team_id}")
-        return jwt_token
+    if not jwt_token:
+        return CliLoginFailure(f"The proxy sent no key for team {team_id}.")
+    click.echo(f"Successfully generated JWT for team: {team_id}")
+    return jwt_token
 
-    return None
 
-
-def _render_and_prompt_for_team_selection(teams: list[CliTeam]) -> str | None:
-    """Render teams table and prompt user for a team selection.
-
-    Returns the selected team_id as a string, or None if selection was
-    cancelled or skipped without any teams available.
-    """
+def _render_and_prompt_for_team_selection(teams: list[CliTeam]) -> str | CliLoginFailure:
+    """Render teams table and prompt user for a team selection."""
     # Display teams as a simple list, but prefer showing aliases where
     # available while still keeping the underlying IDs intact.
     console: Final = Console()
@@ -847,12 +862,7 @@ def _render_and_prompt_for_team_selection(teams: list[CliTeam]) -> str | None:
             choice = prompt_response.strip()
 
             if choice.lower() == "skip":
-                # Default to the first team's ID if the user skips an
-                # explicit selection.
-                if teams:
-                    first_team = teams[0]
-                    return str(first_team.get("team_id"))
-                return None
+                return str(teams[0].get("team_id"))
 
             index = int(choice) - 1
             if 0 <= index < len(teams):
@@ -865,9 +875,9 @@ def _render_and_prompt_for_team_selection(teams: list[CliTeam]) -> str | None:
             click.echo(f"Invalid selection. Please enter a number between 1 and {len(teams)}")
         except ValueError:
             click.echo("Invalid input. Please enter a number or 'skip'")
-        except KeyboardInterrupt:
-            click.echo("\nTeam selection cancelled.")
-            return None
+        except click.Abort:
+            click.echo(err=True)
+            return TEAM_NOT_PICKED
 
 
 def _claude_credential(base_url: str, api_key: str, renews: bool, stored: SecretSave) -> ClaudeCredential:
@@ -917,34 +927,95 @@ def _configure_claude_code(base_url: str, credential: ClaudeCredential, renews: 
     )
 
 
-def _finish_login(base_url: str, api_key: str, config_claude: bool, stored: SecretSave, *, renews: bool) -> None:
+def _guide_tool_setup(base_url: str, api_key: str, vault: SecretVault, *, renews: bool, saved: bool) -> bool:
+    from .login_setup import guide_login
+
+    try:
+        key_provider: Final = stored_pkce_key_provider(base_url, api_key, vault) if renews and saved else None
+        return guide_login(base_url, api_key, stored=saved, key_provider=key_provider)
+    except (KeyboardInterrupt, EOFError):
+        click.echo("\nSkipped tool setup.")
+        return False
+
+
+def _later_commands_get(record: CliTokenData, stored: SecretSave, vault: SecretVault) -> bool:
+    """A keychain that took the new secret pairs it with the token file it could not replace, which still holds the
+    earlier login's proxy, client and expiry. Later commands get this login only when that file already said the
+    same. The save may move the stamp past the earlier login's, so the stamp is left out."""
+    match stored:
+        case CredentialNotSaved():
+            return False
+        case CredentialNotRecorded():
+            login: Final = load_cli_token(vault=vault)
+            expected: Final = CliTokenRecord.model_validate(record)
+            return login is not None and login.model_copy(update={"timestamp": expected.timestamp}) == expected
+        case _:
+            return True
+
+
+def _finish_login(
+    base_url: str,
+    record: CliTokenData,
+    config_claude: bool,
+    stored: SecretSave,
+    *,
+    saved: bool,
+    renews: bool,
+    guided: bool,
+    vault: SecretVault,
+) -> None:
     """Claude Code is configured from the key in hand, so it does not wait on the CLI's own store: a login whose
     token file or keychain refused it still has a usable key, and `--config-claude` asked for exactly that
     key to be written into settings.json."""
     from litellm.proxy.client.cli.interface import show_commands
 
+    api_key: Final = record["key"]
     click.echo("\nLogin successful!")
-    click.echo(f"JWT Token: {api_key[:20]}...")
-    click.echo(storage_notice(stored))
+    if not guided or not isinstance(stored, SecretStored):
+        click.echo(storage_notice(stored))
     if config_claude:
         _configure_claude_code(base_url, _claude_credential(base_url, api_key, renews, stored), renews)
-    if isinstance(stored, (CredentialNotSaved, CredentialNotRecorded)):
+    launched: Final = guided and _guide_tool_setup(base_url, api_key, vault, renews=renews, saved=saved)
+    if not saved and not launched:
         if config_claude:
             click.echo("Claude Code was configured with this key even though the CLI itself could not keep it.")
+            return
+        raise click.ClickException(
+            "The new login was not fully saved, so later lite commands will not use it, "
+            "or will stop using it when the earlier login expires."
+        )
+    if guided:
         return
     click.echo("You can now use the CLI without specifying --api-key")
     click.echo("\n" + "=" * 60)
     show_commands()
 
 
-def _replace_stored_token(record: CliTokenData, http: Http, vault: SecretVault) -> SecretSave:
+@contextmanager
+def _locked_credentials() -> Generator[None, None, None]:
+    try:
+        lock: Final = cli_token_lock()
+        lock.acquire()
+    except (OSError, Timeout) as error:
+        raise click.ClickException(
+            "Could not lock the CLI credential store. No credential operation was started"
+        ) from error
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+@_locked_credentials()
+def _replace_stored_token(record: CliTokenData, http: Http, vault: SecretVault) -> tuple[SecretSave, bool]:
     previous: Final = _credentials_to_revoke(vault)
     stored: Final = save_token(record, vault=vault)
+    saved: Final = _later_commands_get(record, stored, vault)
     if isinstance(stored, CredentialNotSaved):
-        return stored
+        return stored, saved
     for login in previous:
         _revoke_the_replaced_login(login, http, click.echo)
-    return stored
+    return stored, saved
 
 
 def _revoke_the_replaced_login(login: Mapping[str, object], http: Http, report: Callable[[str], None]) -> None:
@@ -956,14 +1027,14 @@ def _revoke_the_replaced_login(login: Mapping[str, object], http: Http, report: 
         )
 
 
-def _pkce_login(base_url: str, config_claude: bool, vault: SecretVault) -> None:
+def _pkce_login(base_url: str, config_claude: bool, vault: SecretVault, *, guided: bool) -> None:
     http: Final = requests.Session()
     credential: Final = run_pkce_login(base_url, http, echo=click.echo)
     if isinstance(credential, PkceFailure):
-        click.echo(f"Authentication failed: {credential.reason}")
-        return
-    stored: Final = _replace_stored_token(pkce_token_record(base_url, credential), http, vault)
-    _finish_login(base_url, credential.access_token, config_claude, stored, renews=True)
+        raise click.ClickException(f"Authentication failed: {credential.reason}")
+    record: Final = pkce_token_record(base_url, credential)
+    stored, saved = _replace_stored_token(record, http, vault)
+    _finish_login(base_url, record, config_claude, stored, saved=saved, renews=True, guided=guided, vault=vault)
 
 
 @click.command(name="login")
@@ -993,6 +1064,11 @@ def login(ctx: click.Context, config_claude: bool, pkce: bool | None) -> None:
 
     ctx_obj: Final = cli_context_obj(ctx)
     base_url: Final = ctx_obj["base_url"]
+    guided: Final = (
+        not config_claude
+        and (ctx.parent is None or isinstance(ctx.parent.command, click.Group))
+        and interactive_terminal()
+    )
     if config_claude:
         settings_path: Final = claude_settings_path(os.environ)
         try:
@@ -1002,7 +1078,7 @@ def login(ctx: click.Context, config_claude: bool, pkce: bool | None) -> None:
 
     try:
         if pkce if pkce is not None else pkce_default():
-            _pkce_login(base_url, config_claude, context_secret_vault(ctx))
+            _pkce_login(base_url, config_claude, context_secret_vault(ctx), guided=guided)
             return
         cli_sso_flow: Final = _start_cli_sso_flow(base_url=base_url)
         key_id: Final = cli_sso_flow["login_id"]
@@ -1034,48 +1110,33 @@ def login(ctx: click.Context, config_claude: bool, pkce: bool | None) -> None:
         click.echo("Waiting for authentication...")
 
         auth_result: Final = _poll_for_authentication(base_url=base_url, key_id=key_id, poll_secret=poll_secret)
+        if isinstance(auth_result, CliLoginFailure):
+            raise click.ClickException(auth_result.reason)
 
-        if auth_result:
-            api_key: Final = auth_result["api_key"]
-            user_id: Final = auth_result["user_id"]
-
-            # Save token data. base_url is stored so we can verify origin
-            # before reusing the key on a subsequent CLI invocation.
-            stored: Final = _replace_stored_token(
-                {
-                    "base_url": base_url.rstrip("/"),
-                    "key": api_key,
-                    "user_id": user_id or "cli-user",
-                    "user_email": "unknown",
-                    "user_role": "cli",
-                    "auth_header_name": "Authorization",
-                    "jwt_token": "",
-                    "timestamp": time.time(),
-                },
-                requests.Session(),
-                context_secret_vault(ctx),
-            )
-
-            _finish_login(base_url, api_key, config_claude, stored, renews=False)
-            return
-        else:
-            click.echo("Authentication timed out. Please try again.")
-            click.echo(
-                "The proxy never reported the browser sign-in as finished. If you did complete it, "
-                "check the proxy logs for /sso/callback errors and confirm SSO is configured on the proxy."
-            )
-            return
+        api_key: Final = auth_result["api_key"]
+        # Save token data. base_url is stored so we can verify origin
+        # before reusing the key on a subsequent CLI invocation.
+        vault: Final = context_secret_vault(ctx)
+        record: Final[CliTokenData] = {
+            "base_url": base_url.rstrip("/"),
+            "key": api_key,
+            "user_id": auth_result["user_id"] or "cli-user",
+            "user_email": "unknown",
+            "user_role": "cli",
+            "auth_header_name": "Authorization",
+            "jwt_token": "",
+            "timestamp": time.time(),
+        }
+        stored, saved = _replace_stored_token(record, requests.Session(), vault)
+        _finish_login(base_url, record, config_claude, stored, saved=saved, renews=False, guided=guided, vault=vault)
 
     except KeyboardInterrupt:
-        click.echo("\nAuthentication cancelled by user.")
-        return
-    except click.ClickException:
-        # Login itself already succeeded; only the post-login step failed, so this
-        # must not be relabelled as an authentication failure by the handler below.
+        click.echo(err=True)
+        raise click.ClickException("Authentication cancelled by user.")
+    except (click.ClickException, click.Abort, click.exceptions.Exit):
         raise
     except Exception as e:
-        click.echo(f"Authentication failed: {e}")
-        return
+        raise click.ClickException(f"Authentication failed: {e}") from e
 
 
 def _revoke_before_logout(left: Mapping[str, object] | None, current: Mapping[str, object] | None, http: Http) -> None:
@@ -1110,6 +1171,7 @@ def _revoke_the_login_or_keep_it(token_data: Mapping[str, object] | None, http: 
 
 @click.command(name="logout")
 @click.pass_context
+@_locked_credentials()
 def logout(ctx: click.Context):
     """Logout and clear stored authentication"""
     vault: Final = context_secret_vault(ctx)
@@ -1196,9 +1258,11 @@ def print_token(ctx: click.Context, otel_headers: bool = False):
         click.echo(keychain_unreadable_notice(vault, _renewing_login_command(ctx_obj)), err=True)
         sys.exit(1)
 
+    stored_key: Final = token_data.get("key")
+    fresh_stored_key: Final = stored_key if isinstance(stored_key, str) and is_cli_token_fresh(token_data) else None
     http: Final = requests.Session()
     api_key: Final = (
-        ctx_obj.get("api_key")
+        ctx_obj.get("api_key") or fresh_stored_key
         if issued_for_this_server and ctx_obj.get("api_key_from_token_file")
         else fresh_api_key(
             token_data,
@@ -1206,6 +1270,7 @@ def print_token(ctx: click.Context, otel_headers: bool = False):
             http,
             reload=_renewal_reader(vault),
             warn=_warn,
+            lock_failure=_raise_credential_error,
         )
     )
     if not api_key:

@@ -1,4 +1,7 @@
+use std::collections::BTreeMap;
+
 use litellm_cost::money::UnitPrice;
+use litellm_cost::price::ServiceTier;
 use litellm_cost::schedule::{UtcWindow, Weekday};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -24,6 +27,7 @@ pub struct TierRow {
     pub range: Option<[u64; 2]>,
     pub max_results_range: Option<[u64; 2]>,
     pub prices: Vec<FlatPrice>,
+    pub(crate) use_registered_text_output: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -32,6 +36,7 @@ pub struct OffPeakBlock {
     pub windows: Option<Vec<OffPeakWindow>>,
     pub weekday_timezone: Option<String>,
     pub prices: Vec<FlatPrice>,
+    pub(crate) registered_reasoning_by_tier: Option<BTreeMap<ServiceTier, UnitPrice>>,
 }
 
 /// One UTC window or a list of them.
@@ -60,6 +65,16 @@ pub struct SearchContextCostPerQuery {
     pub search_context_size_low: Option<UnitPrice>,
     pub search_context_size_medium: Option<UnitPrice>,
     pub search_context_size_high: Option<UnitPrice>,
+}
+
+/// One `scheduled_pricing` entry as written. The JSON schema checks its date and price keys, and the Python host
+/// applies it to the row once its time has passed.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct ScheduledChange {
+    pub effective_at: String,
+    pub source: Option<String>,
+    #[serde(flatten)]
+    pub prices: BTreeMap<String, Value>,
 }
 
 impl UtcHours {
@@ -138,6 +153,12 @@ impl Reader<'_> {
         let fields = self.object(&path, value)?;
         let mut row = TierRow {
             path: path.clone(),
+            use_registered_text_output: fields
+                .get("_use_registered_text_output")
+                .filter(|value| !value.is_null())
+                .and_then(|value| {
+                    self.value(pointer_child(&path, "_use_registered_text_output"), value)
+                }),
             ..TierRow::default()
         };
         for (name, value) in fields.iter().filter(|(_, value)| !value.is_null()) {
@@ -146,6 +167,7 @@ impl Reader<'_> {
             match name.as_str() {
                 "range" => row.range = self.bounds(child_path, value),
                 "max_results_range" => row.max_results_range = self.bounds(child_path, value),
+                "_use_registered_text_output" => (),
                 _ => row
                     .prices
                     .extend(self.block_price(name, key, child_path, value)),
@@ -161,6 +183,44 @@ impl Reader<'_> {
             .ok()
     }
 
+    /// A malformed window is reported and the well-formed ones are kept, since Python skips only the window it cannot read
+    fn utc_hours(&mut self, path: String, value: &Value) -> Option<UtcHours> {
+        self.value(path, value).or_else(|| well_formed_hours(value))
+    }
+
+    fn off_peak_windows(&mut self, path: String, value: &Value) -> Option<Vec<OffPeakWindow>> {
+        let Value::Array(rules) = value else {
+            return self.value(path, value);
+        };
+        Some(
+            rules
+                .iter()
+                .enumerate()
+                .filter_map(|(index, rule)| self.off_peak_window(format!("{path}/{index}"), rule))
+                .collect(),
+        )
+    }
+
+    /// A malformed rule is reported, then read the way Python reads it: without hours it is dropped, a malformed
+    /// weekday is left out, and weekdays that are not a list match no day
+    fn off_peak_window(&mut self, path: String, value: &Value) -> Option<OffPeakWindow> {
+        self.value(path, value).or_else(|| {
+            let rule = value.as_object()?;
+            Some(OffPeakWindow {
+                hours_utc: well_formed_hours(rule.get("hours_utc")?)?,
+                weekdays: match rule.get("weekdays") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Array(days)) => Some(
+                        days.iter()
+                            .filter_map(|day| Weekday::deserialize(day).ok())
+                            .collect(),
+                    ),
+                    Some(_) => Some(Vec::new()),
+                },
+            })
+        })
+    }
+
     pub(crate) fn off_peak(&mut self, value: &Value) -> Option<OffPeakBlock> {
         let path = pointer_for_key("off_peak_pricing");
         let fields = self.object(&path, value)?;
@@ -169,14 +229,29 @@ impl Reader<'_> {
             let key = format!("off_peak_pricing.{name}");
             let child_path = pointer_child(&path, name);
             match name.as_str() {
-                "hours_utc" => block.hours_utc = self.value(child_path, value),
-                "windows" => block.windows = self.value(child_path, value),
+                "hours_utc" => block.hours_utc = self.utc_hours(child_path, value),
+                "windows" => block.windows = self.off_peak_windows(child_path, value),
                 "weekday_timezone" => block.weekday_timezone = self.value(child_path, value),
+                "_registered_reasoning_by_tier" => {
+                    block.registered_reasoning_by_tier = self.value(child_path, value);
+                }
                 _ => block
                     .prices
                     .extend(self.block_price(name, key, child_path, value)),
             }
         }
         Some(block)
+    }
+}
+
+fn well_formed_hours(value: &Value) -> Option<UtcHours> {
+    match value {
+        Value::Array(windows) => Some(UtcHours::Multiple(
+            windows
+                .iter()
+                .filter_map(|window| UtcWindow::deserialize(window).ok())
+                .collect(),
+        )),
+        single => UtcWindow::deserialize(single).ok().map(UtcHours::Single),
     }
 }

@@ -21,11 +21,12 @@ from typing_extensions import ReadOnly, Required, TypedDict
 
 from litellm import verbose_logger
 from litellm.exceptions import BadRequestError
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, iter_items
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
 from litellm.litellm_core_utils.json_validation_rule import normalize_json_schema_types, normalize_tool_schema
 from litellm.litellm_core_utils.prompt_templates.common_utils import filter_value_from_dict
+from litellm.llms.custom_httpx.stream_close import aclose_if_supported, close_if_supported
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantMessage,
@@ -447,6 +448,12 @@ class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
         self.finish_chunk_awaiting_usage = None
         return finish_chunk
 
+    def close(self) -> None:
+        close_if_supported(attribute_or_none(self, "completion_stream"))
+
+    async def aclose(self) -> None:
+        await aclose_if_supported(attribute_or_none(self, "completion_stream"))
+
     def __next__(self):
         try:
             if not hasattr(self.completion_stream, "__iter__"):
@@ -522,7 +529,7 @@ class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
                                 tool_call_data["arguments"],
                             )
                     if parts:
-                        final_chunk: Final = {
+                        final_chunk: Final[_JsonDict] = {
                             "candidates": [
                                 {
                                     "content": {"parts": parts, "role": "model"},

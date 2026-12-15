@@ -19,7 +19,7 @@ from litellm.repositories.base_repository import (
     record_to_dict,
 )
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.rust_bridge._native import RustTeamRepository
+from litellm.rust_bridge._rust import RustTeamRepository
 
 if TYPE_CHECKING:
     from prisma import Prisma
