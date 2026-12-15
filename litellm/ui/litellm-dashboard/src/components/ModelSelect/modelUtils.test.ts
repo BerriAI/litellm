@@ -107,6 +107,16 @@ describe("filterTeamModelsByOrganization", () => {
     ).toEqual(["openai/o1", "openai/gpt-4o-grouped", "group-openai"]);
   });
 
+  it("matches deployed wildcard routes with start-anchored router semantics when picking the winning route", () => {
+    const allProxyModels = ["openai/gpt-4o-mini-2024", "openai/o1", "group-openai"];
+    const accessGroupMembers = new Map<string, ReadonlySet<string>>([["group-openai", new Set(["openai/*"])]]);
+    const deployedModelNames = new Set(["openai/*", "openai/*-mini"]);
+
+    expect(
+      filterTeamModelsByOrganization(allProxyModels, ["group-openai"], accessGroupMembers, deployedModelNames),
+    ).toEqual(["openai/o1", "group-openai"]);
+  });
+
   it("falls back to literal matching when access group members are unavailable or empty", () => {
     const allProxyModels = ["model-A", "group-X", "model-outside"];
 

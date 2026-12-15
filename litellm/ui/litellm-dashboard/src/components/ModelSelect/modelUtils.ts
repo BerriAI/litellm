@@ -36,6 +36,20 @@ const matchesWildcardPattern = (value: string, pattern: string): boolean => {
   return true;
 };
 
+const matchesRouterWildcardPattern = (value: string, pattern: string): boolean => {
+  const parts = pattern.split("*");
+  if (!value.startsWith(parts[0])) return false;
+  let cursor = parts[0].length;
+  for (let i = 1; i < parts.length; i++) {
+    const part = parts[i];
+    if (!part) continue;
+    const found = value.indexOf(part, cursor);
+    if (found === -1) return false;
+    cursor = found + part.length;
+  }
+  return true;
+};
+
 const REGEX_ESCAPED_CHARS = new Set("()[]{}?+-|^$\\.&~# \t\n\r\x0b\x0c");
 const REGEX_COMPLEXITY_CHARS = new Set("*+?\\^$|()");
 
@@ -110,9 +124,9 @@ export const filterTeamModelsByOrganization = (
       return false;
     }
     if (deployedWildcards) {
-      const winningPattern = deployedWildcards.find((pattern) => matchesWildcardPattern(model, pattern));
+      const winningPattern = deployedWildcards.find((pattern) => matchesRouterWildcardPattern(model, pattern));
       return winningPattern !== undefined && groupedWildcardPatterns.has(winningPattern);
     }
-    return Array.from(groupedWildcardPatterns).some((pattern) => matchesWildcardPattern(model, pattern));
+    return Array.from(groupedWildcardPatterns).some((pattern) => matchesRouterWildcardPattern(model, pattern));
   });
 };
