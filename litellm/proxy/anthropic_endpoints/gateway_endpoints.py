@@ -27,7 +27,7 @@ from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
@@ -122,7 +122,9 @@ class _DeviceAuthorizationBody(LiteLLMBaseModel):
     interval: int
 
 
-class _ManagedSettingsBody(LiteLLMBaseModel):
+class ClaudeCodeManagedSettings(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
     uuid: str
     checksum: str
     settings: dict[str, object]
@@ -512,8 +514,22 @@ async def oauth_revoke(request: Request) -> Response:
     )
 
 
-@router.get("/managed/settings", include_in_schema=False, dependencies=_AUTHENTICATED)
+@router.get(
+    "/managed/settings",
+    dependencies=_AUTHENTICATED,
+    responses={
+        200: {"model": ClaudeCodeManagedSettings},
+        304: {"description": "`If-None-Match` matches the current ETag"},
+        404: {"description": "The gateway is disabled or no managed settings are set"},
+    },
+)
 async def managed_settings(request: Request) -> Response:
+    """
+    The organization-wide Claude Code managed settings the gateway serves to signed-in Claude Code clients.
+
+    Set them with `general_settings.claude_code_gateway_managed_settings` in config.yaml, or store them in the database
+    as a proxy admin with `POST /config/field/update`. The response carries an ETag.
+    """
     ensure_gateway_enabled()
 
     settings: Final = _managed_settings()
@@ -526,7 +542,7 @@ async def managed_settings(request: Request) -> Response:
     headers: Final = MappingProxyType({"ETag": etag})
     if request.headers.get("If-None-Match") == etag:
         return Response(status_code=304, headers=headers)
-    body: Final = _ManagedSettingsBody(uuid=checksum, checksum=checksum, settings=settings)
+    body: Final = ClaudeCodeManagedSettings(uuid=checksum, checksum=checksum, settings=settings)
     return Response(content=body.model_dump_json(), media_type="application/json", headers=headers)
 
 
