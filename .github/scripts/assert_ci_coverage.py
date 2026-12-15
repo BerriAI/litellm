@@ -427,32 +427,48 @@ def _matrix_entries(body: object) -> tuple[Mapping[str, object], ...]:
     return tuple(entry for entry in include if isinstance(entry, Mapping)) if isinstance(include, list) else ()
 
 
-def _shards(workflows: Iterable[pathlib.Path]) -> tuple[Shard, ...]:
+def _job_shards(workflow: str, job: str, body: object) -> tuple[Shard, ...]:
     return tuple(
         Shard(
             name=str(entry.get("shard", job)),
-            matrix=f"{path.name}:{job}:python-{entry.get('python-version')}",
-            selection=_selection_for_scalar(Scalar(key="test-path", value=test_path)),
+            matrix=f"{workflow}:{job}:python-{entry.get('python-version')}",
+            selection=_selection_for_scalar(Scalar(key="test-path", value=str(entry["test-path"]))),
         )
-        for path in workflows
-        for job, body in (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("jobs", {}).items()
         for entry in _matrix_entries(body)
-        for test_path in (entry.get("test-path"),)
-        if isinstance(test_path, str)
+        if isinstance(entry.get("test-path"), str)
     )
+
+
+def _workflow_shards(path: pathlib.Path) -> tuple[Shard, ...]:
+    document: Final = yaml.safe_load(path.read_text(encoding="utf-8"))
+    jobs: Final = document.get("jobs") if isinstance(document, Mapping) else None
+    return (
+        tuple(chain.from_iterable(_job_shards(path.name, str(job), body) for job, body in jobs.items()))
+        if isinstance(jobs, Mapping)
+        else ()
+    )
+
+
+def _shards(workflows: Iterable[pathlib.Path]) -> tuple[Shard, ...]:
+    return tuple(chain.from_iterable(_workflow_shards(path) for path in workflows))
+
+
+def _repeats_in_matrix(siblings: tuple[Shard, ...], relative_path: str) -> tuple[Finding, ...]:
+    owners: Final = tuple(shard.name for shard in siblings if shard.selection.covers(relative_path))
+    return (Finding(subject=relative_path, detail=f"runs in {', '.join(owners)}"),) if len(owners) > 1 else ()
+
+
+def _repeats_of_file(matrices: tuple[tuple[Shard, ...], ...], relative_path: str) -> tuple[Finding, ...]:
+    return tuple(chain.from_iterable(_repeats_in_matrix(siblings, relative_path) for siblings in matrices))
 
 
 def _tests_run_by_several_shards(shards: Iterable[Shard], test_files: Iterable[str]) -> tuple[Finding, ...]:
-    shards_by_matrix: Final[dict[str, list[Shard]]] = {}
-    for shard in shards:
-        shards_by_matrix.setdefault(shard.matrix, []).append(shard)
-    return tuple(
-        Finding(subject=relative_path, detail=f"runs in {', '.join(owners)}")
-        for relative_path in test_files
-        for siblings in shards_by_matrix.values()
-        for owners in (tuple(shard.name for shard in siblings if shard.selection.covers(relative_path)),)
-        if len(owners) > 1
+    all_shards: Final = tuple(shards)
+    matrices: Final = tuple(
+        tuple(shard for shard in all_shards if shard.matrix == matrix)
+        for matrix in dict.fromkeys(shard.matrix for shard in all_shards)
     )
+    return tuple(chain.from_iterable(_repeats_of_file(matrices, relative_path) for relative_path in test_files))
 
 
 def _uncovered_dockerfiles(allowlist: Allowlist, tokens: frozenset[str]) -> tuple[Finding, ...]:
