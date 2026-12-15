@@ -339,6 +339,9 @@ async def new_tag(
         if existing_tag is not None:
             raise HTTPException(status_code=400, detail=f"Tag {tag.name} already exists")
 
+        model_ids: Final = await _deployment_model_ids(tag.models or [], llm_router)
+        await _require_models_in_database(prisma_client, model_ids)
+
         # Handle budget creation/assignment using common helper
         budget_id: Final = await handle_budget_for_entity(
             data=tag,
@@ -350,8 +353,6 @@ async def new_tag(
 
         # Get model names for model_info
         model_info: Final = await _get_model_names(prisma_client, tag.models or [])
-
-        model_ids: Final = await _deployment_model_ids(tag.models or [], llm_router)
 
         async with _NewTagTxClient.model_validate(prisma_client).tx(timeout=_NEW_TAG_TX_TIMEOUT) as transaction:
             new_tag_record: Final = await transaction.litellm_tagtable.create(
@@ -441,6 +442,16 @@ async def _deployment_model_ids(models: Sequence[str], llm_router: "Router") -> 
             if deployment.model_info.id is not None
         )
     )
+
+
+async def _require_models_in_database(prisma_client: "PrismaClient", model_ids: Sequence[str]) -> None:
+    if not model_ids:
+        return
+    stored: Final = await _table(ModelRepository(prisma_client)).find_many(where={"model_id": {"in": model_ids}})
+    stored_ids: Final = frozenset(model.model_id for model in stored)
+    missing: Final = next((model_id for model_id in model_ids if model_id not in stored_ids), None)
+    if missing is not None:
+        raise HTTPException(status_code=404, detail=f"Model {missing} not found in database")
 
 
 async def _add_tag_to_model(transaction: _NewTagTx, model_id: str, tag: str) -> None:

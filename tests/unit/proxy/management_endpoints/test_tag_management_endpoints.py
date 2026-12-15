@@ -44,8 +44,11 @@ def _tx_yielding(db: object):
 
 
 class _ModelRows:
-    def __init__(self, params_by_model_id: Mapping[str, Mapping[str, object]]) -> None:
+    def __init__(
+        self, params_by_model_id: Mapping[str, Mapping[str, object]], unwritable: frozenset[str] = frozenset()
+    ) -> None:
         self.params_by_model_id = dict(params_by_model_id)
+        self.unwritable = unwritable
 
     def _row(self, model_id: str) -> SimpleNamespace:
         return SimpleNamespace(model_id=model_id, model_name=model_id, litellm_params=self.params_by_model_id[model_id])
@@ -57,6 +60,8 @@ class _ModelRows:
         return [self._row(model_id) for model_id in where["model_id"]["in"] if model_id in self.params_by_model_id]
 
     async def update(self, where: Mapping[str, str], data: Mapping[str, str]) -> SimpleNamespace:
+        if where["model_id"] in self.unwritable:
+            raise ConnectionError("database connection lost")
         self.params_by_model_id[where["model_id"]] = json.loads(data["litellm_params"])
         return self._row(where["model_id"])
 
@@ -74,16 +79,30 @@ class _TagRows:
         return row
 
 
+class _BudgetRows:
+    def __init__(self) -> None:
+        self.rows: list[Mapping[str, object]] = []
+
+    async def create(self, data: Mapping[str, object]) -> SimpleNamespace:
+        self.rows.append(data)
+        return SimpleNamespace(budget_id=f"budget-{len(self.rows)}")
+
+
 class _RollbackDb:
     """Tag and model tables whose ``tx`` keeps its writes only when the block exits cleanly."""
 
-    def __init__(self, params_by_model_id: Mapping[str, Mapping[str, object]]) -> None:
-        self.litellm_proxymodeltable = _ModelRows(params_by_model_id)
+    def __init__(
+        self, params_by_model_id: Mapping[str, Mapping[str, object]], unwritable: frozenset[str] = frozenset()
+    ) -> None:
+        self.litellm_proxymodeltable = _ModelRows(params_by_model_id, unwritable)
         self.litellm_tagtable = _TagRows({})
+        self.litellm_budgettable = _BudgetRows()
 
     @asynccontextmanager
     async def tx(self, **_: object) -> AsyncIterator["_RollbackDb"]:
-        transaction: Final = _RollbackDb(self.litellm_proxymodeltable.params_by_model_id)
+        transaction: Final = _RollbackDb(
+            self.litellm_proxymodeltable.params_by_model_id, self.litellm_proxymodeltable.unwritable
+        )
         transaction.litellm_tagtable = _TagRows(self.litellm_tagtable.rows_by_name)
         yield transaction
         self.litellm_proxymodeltable = transaction.litellm_proxymodeltable
@@ -890,13 +909,9 @@ async def test_new_tag_invalidates_tag_and_registry_caches():
         app.dependency_overrides.clear()
 
 
-@pytest.mark.asyncio
-async def test_new_tag_that_fails_on_a_model_leaves_nothing_behind_so_the_retry_succeeds():
-    from litellm.proxy.management_endpoints.tag_management_endpoints import new_tag
+@contextmanager
+def _new_tag_doubles(db: _RollbackDb):
     from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
-
-    db: Final = _RollbackDb({"db-model": {"model": "gpt-4"}})
-    admin: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
 
     async def deployments_of(model: str, _router: object) -> list[Deployment]:
         return [
@@ -906,7 +921,7 @@ async def test_new_tag_that_fails_on_a_model_leaves_nothing_behind_so_the_retry_
     with (
         patch(  # test-quality-ok: endpoint resolves the fake database through proxy_server
             "litellm.proxy.proxy_server.prisma_client",
-            SimpleNamespace(db=db, tx=db.tx, jsonify_object=lambda data: dict(data)),
+            SimpleNamespace(db=db, writer_db=db, tx=db.tx, jsonify_object=lambda data: dict(data)),
         ),
         patch(  # test-quality-ok: endpoint reads the audit actor from proxy_server
             "litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"
@@ -919,20 +934,53 @@ async def test_new_tag_that_fails_on_a_model_leaves_nothing_behind_so_the_retry_
         ),
         _tag_cache_doubles(),
     ):
+        yield
+
+
+@pytest.mark.asyncio
+async def test_new_tag_naming_a_model_without_a_database_row_leaves_nothing_behind_so_the_retry_succeeds():
+    from litellm.proxy.management_endpoints.tag_management_endpoints import new_tag
+
+    db: Final = _RollbackDb({"db-model": {"model": "gpt-4"}})
+    admin: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    with _new_tag_doubles(db):
         with pytest.raises(HTTPException, match="config-only-model not found in database"):
             await new_tag(
-                tag=TagNewRequest(name="retry-tag", models=["db-model", "config-only-model"]), user_api_key_dict=admin
+                tag=TagNewRequest(name="retry-tag", models=["db-model", "config-only-model"], max_budget=10.0),
+                user_api_key_dict=admin,
             )
         after_failed_create: Final = (
             dict(db.litellm_tagtable.rows_by_name),
             dict(db.litellm_proxymodeltable.params_by_model_id),
+            len(db.litellm_budgettable.rows),
         )
 
-        await new_tag(tag=TagNewRequest(name="retry-tag", models=["db-model"]), user_api_key_dict=admin)
+        await new_tag(
+            tag=TagNewRequest(name="retry-tag", models=["db-model"], max_budget=10.0), user_api_key_dict=admin
+        )
 
-    assert after_failed_create == ({}, {"db-model": {"model": "gpt-4"}})
+    assert after_failed_create == ({}, {"db-model": {"model": "gpt-4"}}, 0)
     assert list(db.litellm_tagtable.rows_by_name) == ["retry-tag"]
     assert db.litellm_proxymodeltable.params_by_model_id == {"db-model": {"model": "gpt-4", "tags": ["retry-tag"]}}
+    assert len(db.litellm_budgettable.rows) == 1
+
+
+@pytest.mark.asyncio
+async def test_new_tag_whose_model_write_fails_keeps_neither_the_tag_nor_the_models_already_tagged():
+    from litellm.proxy.management_endpoints.tag_management_endpoints import new_tag
+
+    untagged: Final = {"first-model": {"model": "gpt-4"}, "second-model": {"model": "gpt-4"}}
+    db: Final = _RollbackDb(untagged, unwritable=frozenset({"second-model"}))
+    admin: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    with _new_tag_doubles(db), pytest.raises(HTTPException, match="database connection lost"):
+        await new_tag(
+            tag=TagNewRequest(name="retry-tag", models=["first-model", "second-model"]), user_api_key_dict=admin
+        )
+
+    assert db.litellm_tagtable.rows_by_name == {}
+    assert db.litellm_proxymodeltable.params_by_model_id == untagged
 
 
 @pytest.mark.asyncio
