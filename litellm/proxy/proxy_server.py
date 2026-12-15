@@ -2345,6 +2345,10 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
 
             proxy_config.stop_cache_invalidation_subscriber()
 
+            if "litellm.mcp_client.client" in sys.modules:
+                from litellm.mcp_client.client import listing_session_tracker
+
+                await listing_session_tracker().drain_cleanups(GracefulShutdownManager.remaining())
             await proxy_shutdown_event(worker_heartbeat=worker_heartbeat)
 
             if prometheus_multiproc_dir:

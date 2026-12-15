@@ -7,7 +7,7 @@ from typing import Final, Literal
 import httpx
 import pytest
 import yaml
-from integration._support.client import Gateway
+from integration._support.client import Gateway, eventually
 from integration._support.mcp import McpPeer, paginated_mcp_peer, tool_calls
 from integration._support.process import owned_proxy
 from mcp import ClientSession, MCPError
@@ -955,3 +955,207 @@ def test_sdk_result_validation_can_list_after_retained_slots_fill(tmp_path: Path
         ) as gateway:
             asyncio.run(exercise(gateway))
             assert len(tool_calls(peer.drain())) == 10
+
+
+def session_id(event: dict[str, object]) -> bytes | None:
+    headers: Final = event.get("headers")
+    value: Final = headers.get(b"mcp-session-id") if isinstance(headers, Mapping) else None
+    return value if isinstance(value, bytes) else None
+
+
+@pytest.mark.parametrize(("retry_window", "shutdown_timeout"), [("3", "30"), ("30", "5")])
+def test_shutdown_drains_the_final_page_retry_before_closing_the_worker(
+    tmp_path: Path, retry_window: str, shutdown_timeout: str
+) -> None:
+    import os
+
+    async def walk(worker: Gateway) -> None:
+        async with catalog_session(worker) as session:
+            first: Final = await session.list_tools()
+            assert first.next_cursor
+            last: Final = await session.list_tools(params=PaginatedRequestParams(cursor=first.next_cursor))
+            assert [tool.name for tool in last.tools] == ["pages-add1"]
+            assert last.next_cursor is None
+
+    with paginated_mcp_peer(page_size=1, total_tools=2, session_bound=True) as peer, httpx.Client() as client:
+        seed: Final = Gateway(client, MASTER_KEY, peer.url)
+        config: Final = config_file(tmp_path, peer.url, "2025-11-25")
+        environment: Final = {
+            "STORE_MODEL_IN_DB": "False",
+            "DISABLE_SCHEMA_UPDATE": "true",
+            "LITELLM_SALT_KEY": "shared-session-bound-test",
+            "LITELLM_MCP_SESSION_BOUND_LISTING_SERVERS": "pages",
+            "LITELLM_MCP_TOOL_LISTING_FINAL_PAGE_RETRY_WINDOW_SECONDS": retry_window,
+            "GRACEFUL_SHUTDOWN_TIMEOUT": shutdown_timeout,
+        }
+        if retry_window == "30":
+            settings: Final = yaml.safe_load(config.read_text())
+            settings["general_settings"]["coordination_redis"] = {
+                "host": os.environ.get("REDIS_HOST", "127.0.0.1"),
+                "port": int(os.environ.get("REDIS_PORT", "6379")),
+            }
+            config.write_text(yaml.safe_dump(settings))
+        with owned_proxy(
+            seed, tmp_path, environment, config=config, database_setup=(), remove_environment=REMOVE_DATABASE
+        ) as worker:
+            wait_for_startup_mapping_sessions(peer, worker_count=1)
+            asyncio.run(walk(worker))
+            events: Final = peer.drain()
+            listing_ids: Final = [
+                session_id(event)
+                for event in events
+                if isinstance(event.get("body"), Mapping) and event["body"].get("method") == "tools/list"
+            ]
+            assert len(listing_ids) >= 2 and listing_ids[-1] is not None and listing_ids[-1] == listing_ids[-2]
+
+            def deleted(event: dict[str, object]) -> bool:
+                return event.get("method") == "DELETE" and session_id(event) == listing_ids[-1]
+
+            assert not any(map(deleted, events))
+        assert sum(map(deleted, peer.drain())) == 1
+
+
+def test_redis_completed_walks_free_slots_before_final_page_retry_expires(tmp_path: Path) -> None:
+    import os
+
+    async def exercise(first: Gateway, second: Gateway) -> None:
+        async with catalog_session(first) as a, catalog_session(second) as b:
+            cursors: list[str] = []
+            for index in range(48):
+                start = await a.list_tools()
+                assert start.next_cursor
+                cursors.append(start.next_cursor)
+                worker = a if index < 24 else b
+                end = await worker.list_tools(params=PaginatedRequestParams(cursor=start.next_cursor))
+                assert [tool.name for tool in (*start.tools, *end.tools)] == ["pages-add0", "pages-add1"]
+                assert end.next_cursor is None
+            replay: Final = await a.list_tools(params=PaginatedRequestParams(cursor=cursors[0]))
+            assert [tool.name for tool in replay.tools] == ["pages-add1"]
+            assert replay.next_cursor is None
+
+    with paginated_mcp_peer(page_size=1, total_tools=2, session_bound=True) as peer, httpx.Client() as client:
+        seed: Final = Gateway(client, MASTER_KEY, peer.url)
+        config: Final = config_file(tmp_path, peer.url, "2025-11-25")
+        settings: Final = yaml.safe_load(config.read_text())
+        settings["general_settings"]["coordination_redis"] = {
+            "host": os.environ.get("REDIS_HOST", "127.0.0.1"),
+            "port": int(os.environ.get("REDIS_PORT", "6379")),
+        }
+        config.write_text(yaml.safe_dump(settings))
+        environment: Final = {
+            "STORE_MODEL_IN_DB": "False",
+            "DISABLE_SCHEMA_UPDATE": "true",
+            "LITELLM_SALT_KEY": "shared-session-bound-test",
+            "LITELLM_MCP_SESSION_BOUND_LISTING_SERVERS": "pages",
+        }
+        options: Final = dict(config=config, database_setup=(), remove_environment=REMOVE_DATABASE)
+        with (
+            owned_proxy(seed, tmp_path / "worker-a", environment, **options) as first,
+            owned_proxy(seed, tmp_path / "worker-b", environment, **options) as second,
+        ):
+            wait_for_startup_mapping_sessions(peer, worker_count=2)
+            asyncio.run(exercise(first, second))
+
+
+@pytest.mark.parametrize(("page_size", "walks", "retry"), [(30, 10, True), (1, 1, True), (50, 10, False)])
+def test_session_bound_tools_listing_crosses_proxy_workers(
+    tmp_path: Path, page_size: int, walks: int, retry: bool
+) -> None:
+    async def exercise(first: Gateway, second: Gateway, peer: McpPeer) -> None:
+        async def walk_pages(
+            index: int, sent_cursor: str | None
+        ) -> tuple[tuple[str, ...], tuple[dict[str, object], ...], str | None, tuple[str, ...]]:
+            worker: Final = first if index % 2 == 0 else second
+            async with catalog_session(worker) as session:
+                page: Final = await session.list_tools(params=PaginatedRequestParams(cursor=sent_cursor))
+            page_names: Final = tuple(tool.name for tool in page.tools)
+            page_events: Final = tuple(peer.drain())
+            page_session_ids: Final = tuple(
+                session_id(event)
+                for event in page_events
+                if isinstance(event.get("body"), Mapping) and event["body"].get("method") == "tools/list"
+            )
+            assert page_session_ids
+            listing_session_id: Final = page_session_ids[-1]
+            assert listing_session_id is not None
+            assert not any(
+                event.get("method") == "DELETE" and session_id(event) == listing_session_id for event in page_events
+            )
+            assert (page.next_cursor is None) == (index == page_count - 1)
+            if index == page_count - 1:
+                return page_names, page_events, sent_cursor, page_names
+            rest_names, rest_events, final_cursor, final_names = await walk_pages(index + 1, page.next_cursor)
+            return page_names + rest_names, page_events + rest_events, final_cursor, final_names
+
+        page_count: Final = (100 + page_size - 1) // page_size
+        expected_requests: Final = page_count + int(retry)
+        retry_worker: Final = second if (page_count - 1) % 2 == 0 else first
+        for _ in range(walks):
+            names, walked_events, final_page_cursor, final_page_names = await walk_pages(0, None)
+            assert names == tuple(f"pages-add{index}" for index in range(100))
+            assert final_page_cursor is not None
+            if retry:
+                async with catalog_session(retry_worker) as session:
+                    retried_page: Final = await session.list_tools(
+                        params=PaginatedRequestParams(cursor=final_page_cursor)
+                    )
+                assert tuple(tool.name for tool in retried_page.tools) == final_page_names
+                assert retried_page.next_cursor is None
+            events: Final = walked_events + tuple(peer.drain())
+
+            tool_events: Final = tuple(
+                event
+                for event in events
+                if isinstance(event.get("body"), Mapping) and event["body"].get("method") == "tools/list"
+            )
+            tool_bodies: Final = tuple(event["body"] for event in tool_events)
+            request_ids: Final = tuple(body.get("id") for body in tool_bodies)
+            tool_headers: Final = tuple(event.get("headers") for event in tool_events)
+            session_ids: Final = tuple(
+                next(
+                    (value for name, value in headers.items() if name.lower() == b"mcp-session-id"),
+                    None,
+                )
+                for headers in tool_headers
+                if isinstance(headers, Mapping)
+            )
+            assert len(tool_bodies) == expected_requests
+            assert len(session_ids) == expected_requests
+            assert None not in request_ids and len(set(request_ids)) == expected_requests
+            assert session_ids[0] is not None and len(set(session_ids)) == 1
+            assert all(
+                next(
+                    (value for name, value in headers.items() if name.lower() == b"mcp-protocol-version"),
+                    None,
+                )
+                == b"2025-11-25"
+                for headers in tool_headers[1:]
+                if isinstance(headers, Mapping)
+            )
+
+            def has_delete(batch: tuple[dict[str, object], ...], target: bytes | None) -> bool:
+                return any(event.get("method") == "DELETE" and session_id(event) == target for event in batch)
+
+            if not has_delete(events, session_ids[0]):
+                await asyncio.to_thread(
+                    eventually, peer.drain, lambda batch, sid=session_ids[0]: has_delete(batch, sid)
+                )
+
+    with paginated_mcp_peer(page_size=page_size, total_tools=100, session_bound=True) as peer, httpx.Client() as client:
+        seed: Final = Gateway(client, MASTER_KEY, peer.url)
+        config: Final = config_file(tmp_path, peer.url, "2025-11-25")
+        environment: Final = {
+            "STORE_MODEL_IN_DB": "False",
+            "DISABLE_SCHEMA_UPDATE": "true",
+            "LITELLM_SALT_KEY": "shared-session-bound-test",
+            "LITELLM_MCP_SESSION_BOUND_LISTING_SERVERS": "pages",
+            "LITELLM_MCP_TOOL_LISTING_FINAL_PAGE_RETRY_WINDOW_SECONDS": "2",
+        }
+        remove_environment: Final = REMOVE_DATABASE + ("REDIS_HOST", "REDIS_URL", "REDIS_PORT", "REDIS_PASSWORD")
+        options: Final = dict(config=config, database_setup=(), remove_environment=remove_environment)
+        with (
+            owned_proxy(seed, tmp_path / "worker-a", environment, **options) as first,
+            owned_proxy(seed, tmp_path / "worker-b", environment, **options) as second,
+        ):
+            wait_for_startup_mapping_sessions(peer, worker_count=2)
+            asyncio.run(exercise(first, second, peer))
