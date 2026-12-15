@@ -3005,6 +3005,118 @@ def test_cross_provider_deployment_takes_the_discount_of_the_provider_serving_th
     assert cost == pytest.approx((1000 * 2e-6 + 200 * 8e-6) * 0.5)
 
 
+def test_image_generation_cost_takes_the_provider_discount_then_margin(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openai/discounted-image-model",
+        {"mode": "image_generation", "litellm_provider": "openai", "output_cost_per_image": 0.5},
+    )
+    monkeypatch.setattr(litellm, "cost_discount_config", {"openai": 0.1})
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": 0.2})
+
+    logger: Final = Logging(
+        model="discounted-image-model",
+        messages=[],
+        stream=False,
+        call_type="image_generation",
+        start_time=datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="image-discount-test",
+        function_id="image-discount-test",
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(url="https://example.com/img.png")]),
+        model="discounted-image-model",
+        custom_llm_provider="openai",
+        call_type="image_generation",
+        litellm_logging_obj=logger,
+    )
+
+    assert cost == pytest.approx(0.5 * 0.9 * 1.2)
+
+    breakdown: Final = logger.cost_breakdown
+    assert breakdown is not None
+    assert {
+        field: breakdown.get(field)
+        for field in (
+            "total_cost",
+            "original_cost",
+            "discount_percent",
+            "discount_amount",
+            "margin_percent",
+            "margin_total_amount",
+        )
+    } == pytest.approx(
+        {
+            "total_cost": cost,
+            "original_cost": 0.5,
+            "discount_percent": 0.1,
+            "discount_amount": 0.5 * 0.1,
+            "margin_percent": 0.2,
+            "margin_total_amount": 0.5 * 0.9 * 0.2,
+        }
+    )
+
+
+def test_video_generation_cost_takes_the_provider_discount_then_margin(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openai/discounted-video-model",
+        {"mode": "video_generation", "litellm_provider": "openai", "output_cost_per_video_per_second": 0.25},
+    )
+    monkeypatch.setattr(litellm, "cost_discount_config", {"openai": 0.1})
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": 0.2})
+
+    logger: Final = Logging(
+        model="discounted-video-model",
+        messages=[],
+        stream=False,
+        call_type="create_video",
+        start_time=datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="video-discount-test",
+        function_id="video-discount-test",
+    )
+
+    cost: Final = completion_cost(
+        completion_response=VideoObject(
+            id="video_1", object="video", status="queued", model="discounted-video-model", usage={"duration_seconds": 4}
+        ),
+        model="discounted-video-model",
+        custom_llm_provider="openai",
+        call_type="create_video",
+        litellm_logging_obj=logger,
+    )
+
+    assert cost == pytest.approx(4 * 0.25 * 0.9 * 1.2)
+
+    breakdown: Final = logger.cost_breakdown
+    assert breakdown is not None
+    assert {
+        field: breakdown.get(field)
+        for field in (
+            "total_cost",
+            "original_cost",
+            "discount_percent",
+            "discount_amount",
+            "margin_percent",
+            "margin_total_amount",
+        )
+    } == pytest.approx(
+        {
+            "total_cost": cost,
+            "original_cost": 4 * 0.25,
+            "discount_percent": 0.1,
+            "discount_amount": 4 * 0.25 * 0.1,
+            "margin_percent": 0.2,
+            "margin_total_amount": 4 * 0.25 * 0.9 * 0.2,
+        }
+    )
+
+
 @pytest.mark.parametrize("declared_provider", (None, "azure"))
 def test_realtime_session_bills_the_deployment_prices_whatever_provider_it_declares(
     declared_provider: str | None,
@@ -3393,6 +3505,28 @@ def test_rerank_cost_prefers_caller_set_prices_over_the_reported_cost(
     model: str, pricing: dict[str, object], expected: float, _priced_test_reranker: None
 ) -> None:
     assert _rerank_cost(_provider_usage_rerank({"cost": 0.5}), model, **pricing) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("billed_units", "billed_queries"),
+    [
+        pytest.param({"search_units": 0}, 0, id="reported-zero"),
+        pytest.param({"search_units": 4}, 4, id="reported-four"),
+        pytest.param({"search_units": None}, 1, id="null-count"),
+        pytest.param({}, 1, id="omitted-count"),
+    ],
+)
+def test_rerank_caller_set_output_price_bills_a_reported_zero_search_units_as_no_queries(
+    billed_units: dict[str, int | None], billed_queries: int, _priced_test_reranker: None
+) -> None:
+    output_price: Final = 0.01
+
+    cost: Final = _rerank_cost(
+        RerankResponse(id="rerank-zero-units", results=[], meta={"billed_units": billed_units}),
+        custom_cost_per_token={"input_cost_per_token": 0.0, "output_cost_per_token": output_price},
+    )
+
+    assert cost == pytest.approx(billed_queries * output_price), f"billed_units={billed_units}"
 
 
 @pytest.mark.parametrize("usage", [None, {"search_units": _SEARCH_UNITS}, {"cost": "n/a"}])

@@ -21,6 +21,7 @@ from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.models.skills import LiteLLM_SkillsTable
 from litellm.proxy.deps.repositories import PluginUploadRepositoryDep
 from litellm.proxy.discovery_endpoints.agent_skills_archive import SkillArchive, build_skill_archive
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.types.proxy.discovery_endpoints.agent_skills_endpoints import (
     MAX_SKILL_DESCRIPTION_LENGTH,
     MAX_SKILL_NAME_LENGTH,
@@ -117,6 +118,7 @@ async def agent_skills_index(
 
 @router.get(
     "/v1/skills/{skill_id}/archive",
+    openapi_extra=route_category(RouteCategory.INFERENCE),
     dependencies=(Depends(ensure_index_enabled),),
     response_class=ZipArchiveResponse,
 )

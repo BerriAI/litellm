@@ -39,12 +39,18 @@ def response_time_ms_for_cost(
     return litellm_logging_obj.get_response_ms()
 
 
-def model_is_none_error(completion_response_text: str, litellm_logging_obj: LitellmLoggingObject | None) -> ValueError:
+def _response_text(completion_response: object) -> str:
+    if isinstance(completion_response, (bytes, bytearray)):
+        return f"<{len(completion_response)} bytes>"
+    return str(completion_response)
+
+
+def model_is_none_error(completion_response: object, litellm_logging_obj: LitellmLoggingObject | None) -> ValueError:
     message: Final = "Model is None and does not exist in passed completion_response."
     model_call_details: Final = {} if litellm_logging_obj is None else litellm_logging_obj.model_call_details
     if should_redact_message_logging(model_call_details) or model_call_details.get("query_image") is not None:
         return ValueError(message)
-    return ValueError(f"{message} Passed completion_response={completion_response_text}, model=None")
+    return ValueError(f"{message} Passed completion_response={_response_text(completion_response)}, model=None")
 
 
 def breakdown_total(litellm_logging_obj: LitellmLoggingObject | None) -> float | None:
@@ -58,8 +64,9 @@ def billed_flat_cost(
     custom_llm_provider: str | None,
     model: str | None,
     litellm_logging_obj: LitellmLoggingObject | None,
+    region_name: str | None = None,
 ) -> float:
-    adjusted: Final = adjusted_cost(base_cost, custom_llm_provider, model)
+    adjusted: Final = adjusted_cost(base_cost, custom_llm_provider, model, region_name)
     _store_cost_breakdown_in_logging_obj(
         litellm_logging_obj=litellm_logging_obj,
         prompt_tokens_cost_usd_dollar=None,
