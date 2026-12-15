@@ -163,10 +163,11 @@ def test_a_proxy_ignoring_propagation_starts_its_own_trace_for_a_request_with_a_
     assert sessions[0]["session_id"] == caller_trace_id, sessions
 
 
-def test_a_proxy_ignoring_propagation_stamps_none_of_the_callers_baggage_on_the_request_spans(
+def test_a_proxy_ignoring_propagation_drops_the_callers_baggage_from_spans_but_keeps_its_session_id(
     rig: Rig, audit_sinks: SpanSinks
 ) -> None:
     caller_team: Final = "team-from-caller-" + uuid.uuid4().hex
+    caller_session: Final = "session-from-caller-" + uuid.uuid4().hex
     with rig.proxy.scenario() as scenario:
         model: Final = scenario.model()
         start, _ = recorded_spans(audit_sinks.operator)
@@ -174,7 +175,7 @@ def test_a_proxy_ignoring_propagation_stamps_none_of_the_callers_baggage_on_the_
             "POST",
             "/v1/chat/completions",
             {"model": model, "messages": [{"role": "user", "content": f"whose baggage {uuid.uuid4().hex}"}]},
-            headers={"baggage": f"litellm.team.id={caller_team}"},
+            headers={"baggage": f"litellm.team.id={caller_team},session.id={caller_session}"},
         )
         assert response.status_code == 200, response.text
         call_id: Final = response.headers["x-litellm-call-id"]
@@ -184,15 +185,25 @@ def test_a_proxy_ignoring_propagation_stamps_none_of_the_callers_baggage_on_the_
             seconds=60,
             return_last_on_timeout=True,
         )
+        sessions: Final = eventually(
+            lambda: rig.proxy.rows('SELECT session_id FROM "LiteLLM_SpendLogs" WHERE litellm_call_id=%s', (call_id,)),
+            lambda rows: len(rows) == 1,
+            seconds=70,
+        )
 
     request_spans: Final = _request_spans(spans, call_id)
     (server,) = (span for span in request_spans if span["kind"] == SERVER)
     stamped: Final = [
         span["name"] for span in request_spans if span["attributes"].get("litellm.team.id") == caller_team
     ]
+    conversations: Final = {
+        span["attributes"].get("gen_ai.conversation.id") for span in request_spans if _is_model_call(span)
+    }
     assert any(_is_model_call(span) for span in request_spans), sorted(span["name"] for span in request_spans)
     assert (stamped == []) is rig.ignores, stamped
     assert (server["attributes"].get("litellm.team.id") == caller_team) is not rig.ignores, server["attributes"]
+    assert sessions[0]["session_id"] == caller_session, sessions
+    assert conversations == {caller_session}, conversations
 
 
 @pytest.mark.parametrize("route", ["/relay/forward", "/relay/plain", "/anthropic/v1/messages"])
