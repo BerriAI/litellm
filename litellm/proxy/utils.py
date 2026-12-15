@@ -7205,7 +7205,7 @@ class _Insert(Protocol[_InsertResult]):
 def _retry_insert(insert: _Insert[_T]) -> Callable[..., Awaitable[_T]]:
     @wraps(insert)
     async def retry(
-        client: "PrismaClient",
+        self: "PrismaClient",
         data: Mapping[str, object],
         table_name: _InsertTable,
         *,
@@ -7223,7 +7223,7 @@ def _retry_insert(insert: _Insert[_T]) -> Callable[..., Awaitable[_T]]:
             backoff.expo, Exception, max_tries=3, max_time=10, on_backoff=on_backoff, giveup=giveup
         )(insert)
         return await attempt(
-            client, data=data, table_name=table_name, allow_existing_user=allow_existing_user, key_writer=key_writer
+            self, data=data, table_name=table_name, allow_existing_user=allow_existing_user, key_writer=key_writer
         )
 
     return retry

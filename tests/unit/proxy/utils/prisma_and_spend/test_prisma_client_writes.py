@@ -271,6 +271,16 @@ async def test_insert_data_user_organization_fk_raises_400(
 
 
 @pytest.mark.asyncio
+async def test_insert_data_accepts_the_original_self_keyword(prisma_client: PrismaClient) -> None:
+    upsert: Final = AsyncMock(return_value=SimpleNamespace(user_id="u1"))
+    prisma_client.db.litellm_usertable.upsert = upsert
+
+    await PrismaClient.insert_data(self=prisma_client, data={"user_id": "u1"}, table_name="user")
+
+    upsert.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_a_user_insert_refused_with_a_400_stops_after_two_attempts(
     prisma_client: PrismaClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
