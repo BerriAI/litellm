@@ -28,27 +28,27 @@ def _minted(request: Mapping[str, object], now: datetime) -> Sequence[Mapping[st
     return [item for item in items if item.get("type") in _TIMING_TYPES]
 
 
-def test_every_turn_of_a_text_only_conversation_mints_the_same_timing_items_within_the_hour():
-    turn_two: Final = _minted(_text_only_history("hello", 2), datetime(2026, 12, 15, 10, 5, 7, tzinfo=timezone.utc))
-    turn_four: Final = _minted(_text_only_history("hello", 4), datetime(2026, 12, 15, 10, 59, 59, tzinfo=timezone.utc))
+def test_every_turn_of_a_text_only_conversation_mints_the_same_timing_items_within_five_minutes():
+    turn_two: Final = _minted(_text_only_history("hello", 2), datetime(2026, 12, 15, 10, 50, 7, tzinfo=timezone.utc))
+    turn_four: Final = _minted(_text_only_history("hello", 4), datetime(2026, 12, 15, 10, 54, 59, tzinfo=timezone.utc))
 
     assert turn_two == turn_four
     deadline, reminder = turn_two
-    assert reminder["current_time"] == "2026-12-15T10:00:00Z"
-    assert deadline["deadline"] == "2026-12-16T10:00:00Z"
+    assert reminder["current_time"] == "2026-12-15T10:50:00Z"
+    assert deadline["deadline"] == "2026-12-16T10:50:00Z"
     assert str(deadline["id"]).startswith("rd_litellm_")
     assert str(reminder["id"]).startswith("ctr_litellm_")
 
 
-def test_minted_timing_items_differ_across_hours_and_conversations():
+def test_minted_timing_items_differ_across_five_minute_steps_and_conversations():
     ten_thirty: Final = datetime(2026, 12, 15, 10, 30, tzinfo=timezone.utc)
     minted_ids: Final = {item["id"] for item in _minted(_text_only_history("hello", 2), ten_thirty)}
 
-    next_hour: Final = _minted(_text_only_history("hello", 2), ten_thirty + timedelta(hours=1))
+    next_step: Final = _minted(_text_only_history("hello", 2), ten_thirty + timedelta(minutes=5))
     other_chat: Final = _minted(_text_only_history("something else", 2), ten_thirty)
 
-    assert next_hour[1]["current_time"] == "2026-12-15T11:00:00Z"
-    assert minted_ids.isdisjoint(item["id"] for item in next_hour)
+    assert next_step[1]["current_time"] == "2026-12-15T10:35:00Z"
+    assert minted_ids.isdisjoint(item["id"] for item in next_step)
     assert minted_ids.isdisjoint(item["id"] for item in other_chat)
 
 

@@ -226,10 +226,14 @@ def _utc_timestamp(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_MINTED_TIME_STEP: Final = timedelta(minutes=5)
+
+
 def _minted_timing_items(
     conversation_start: Sequence[object], window: timedelta, now: datetime
 ) -> tuple[Mapping[str, object], ...]:
-    started: Final = now.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    current: Final = now.astimezone(timezone.utc)
+    started: Final = current - (current - current.replace(minute=0, second=0, microsecond=0)) % _MINTED_TIME_STEP
     seed: Final = hashlib.sha256(
         json.dumps([_utc_timestamp(started), list(conversation_start)], sort_keys=True, default=str).encode()
     ).hexdigest()
