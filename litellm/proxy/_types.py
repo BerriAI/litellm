@@ -324,19 +324,6 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/fine_tuning/jobs",
         "/fine_tuning/jobs/{fine_tuning_job_id}/cancel",
         "/v1/fine_tuning/jobs/{fine_tuning_job_id}/cancel",
-        # assistants-related routes
-        "/assistants",
-        "/v1/assistants",
-        "/v1/assistants/{assistant_id}",
-        "/assistants/{assistant_id}",
-        "/threads",
-        "/v1/threads",
-        "/threads/{thread_id}",
-        "/v1/threads/{thread_id}",
-        "/threads/{thread_id}/messages",
-        "/v1/threads/{thread_id}/messages",
-        "/threads/{thread_id}/runs",
-        "/v1/threads/{thread_id}/runs",
         # models
         *MODEL_LIST_ROUTES,
         # token counter
@@ -2454,6 +2441,13 @@ class PassThroughGenericEndpoint(LiteLLMPydanticObjectBase):
         default=False,
         description="Forward caller traceparent and tracestate even when forward_headers is disabled, "
         "without injecting LiteLLM trace context on this HTTP endpoint.",
+    )
+    strip_litellm_params: bool = Field(
+        default=True,
+        description="Remove top-level request body keys that share a name with a LiteLLM parameter "
+        "(litellm.types.utils.all_litellm_params, e.g. metadata, tags, order, id) before forwarding. "
+        "Set to False to send the target those keys as the client sent them. "
+        "LiteLLM reads them for its own use either way.",
     )
     auth: bool = Field(
         default=True,

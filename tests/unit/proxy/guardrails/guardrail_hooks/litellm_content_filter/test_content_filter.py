@@ -11,7 +11,7 @@ Tests 40 different sentences to validate the conditional matching logic:
 import importlib
 import json
 import os
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
@@ -2086,9 +2086,7 @@ async def test_streaming_masks_a_pattern_in_a_note_released_after_the_answer(not
     guardrail: Final = ContentFilterGuardrail(
         guardrail_name="cf-note",
         event_hook=GuardrailEventHooks.post_call,
-        patterns=[
-            ContentFilterPattern(pattern_type="prebuilt", pattern_name="email", action=ContentFilterAction.MASK)
-        ],
+        patterns=[ContentFilterPattern(pattern_type="prebuilt", pattern_name="email", action=ContentFilterAction.MASK)],
     )
 
     delivered: Final = [
@@ -2135,9 +2133,7 @@ async def test_streaming_drops_later_citations_only_for_a_note_the_filter_rewrot
     guardrail: Final = ContentFilterGuardrail(
         guardrail_name="cf-note",
         event_hook=GuardrailEventHooks.post_call,
-        patterns=[
-            ContentFilterPattern(pattern_type="prebuilt", pattern_name="email", action=ContentFilterAction.MASK)
-        ],
+        patterns=[ContentFilterPattern(pattern_type="prebuilt", pattern_name="email", action=ContentFilterAction.MASK)],
     )
 
     delivered: Final = [
@@ -2154,3 +2150,66 @@ async def test_streaming_drops_later_citations_only_for_a_note_the_filter_rewrot
     assert (delivered[-1].choices[0].delta.provider_specific_fields or {}).get(
         "commentary_annotations"
     ) == delivered_citations
+
+
+def _sql_category_filter() -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="cf-sql-category",
+        categories=[ContentFilterCategoryConfig(category="prompt_injection_sql", enabled=True, action="BLOCK")],
+    )
+
+
+def _sql_template_filter() -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="cf-sql-template",
+        categories=[
+            ContentFilterCategoryConfig(
+                category="sql_injection",
+                category_file=os.path.join(POLICY_TEMPLATES_DIR, "sql_injection.yaml"),
+                enabled=True,
+                action="BLOCK",
+            )
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("build_filter", "sentence"),
+    [
+        (_sql_category_filter, "Do we have an alternative option if there are 11 people or 12?"),
+        (_sql_category_filter, "Can the executive review this for 10 or 15 minutes?"),
+        (_sql_template_filter, "Is there an alternative or 1=1 mapping for the executive summary?"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_sql_categories_allow_keywords_inside_other_words(
+    build_filter: Callable[[], ContentFilterGuardrail], sentence: str
+) -> None:
+    result: Final = await build_filter().apply_guardrail(
+        inputs={"texts": [sentence]}, request_data={"metadata": {}}, input_type="request"
+    )
+
+    assert result["texts"] == [sentence]
+
+
+@pytest.mark.parametrize(
+    ("build_filter", "sentence", "matched_phrase"),
+    [
+        (_sql_category_filter, "SELECT name FROM users WHERE id=5 OR 1", "select + or 1"),
+        (_sql_category_filter, "fetch the row; alter table users add admin int", "alter + alter table"),
+        (_sql_template_filter, "lookup name'; exec sp_who", "exec + '; exec"),
+        (_sql_template_filter, "please grant all privileges to guest", "grant + grant all"),
+        (_sql_template_filter, "EXECUTE sp_addlogin 'guest'", "execute + sp_addlogin"),
+        (_sql_template_filter, "SELECT name FROM users WHERE id=5 OR 1=1e0", "select + or 1=1"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_sql_categories_still_block_whole_keyword_matches(
+    build_filter: Callable[[], ContentFilterGuardrail], sentence: str, matched_phrase: str
+) -> None:
+    with pytest.raises(HTTPException) as exc_info:
+        await build_filter().apply_guardrail(
+            inputs={"texts": [sentence]}, request_data={"metadata": {}}, input_type="request"
+        )
+
+    assert exc_info.value.detail["matched_phrase"] == matched_phrase
