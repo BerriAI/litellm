@@ -1,0 +1,36 @@
+tree /home/yucheng_berri_ai/w/lit11195-cav-6ab859e8/litellm/__init__.py skip
+model_list:
+  - model_name: gpt-mini
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY}
+  - model_name: gpt-bad
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY, temperature: 99}
+prompts:
+  - prompt_id: probe
+    litellm_params:
+      prompt_id: probe
+      prompt_integration: dotprompt
+      dotprompt_content: |
+        ---
+        model: gpt-mini
+        ---
+        User: Reply with only the word ok. Note {{name}}
+litellm_settings:
+  callbacks: capture.handler
+  no_log_mode: redact
+  log_raw_request_response: true
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+proxy pid 1368470
+readiness 200
+prompt-vars nolog -> code= answer_marker_in_client_reply=0 call_id=
+provider-400 nolog -> code=HTTP/1.1 400 Bad Request answer_marker_in_client_reply=0 call_id=13f6a237-8b98-42ce-9fe9-766b78d23d0d
+prompt-vars plain -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=0 call_id=2fb59966-8fee-4a61-b6aa-742b7eba0d47
+provider-400 plain -> code=HTTP/1.1 400 Bad Request answer_marker_in_client_reply=0 call_id=0b747c07-dc16-4488-8c5d-7383d78075c2
+--- fields of the callback kwargs holding the prompt marker (P) or the answer marker (A)
+prompt-vars nolog      events=0
+provider-400 nolog     failure hits=['raw_request_typed_dict.raw_request_body.messages[P]']
+prompt-vars plain      success hits=['input[P]', 'litellm_params.metadata.raw_request[P]', 'litellm_params.proxy_server_request.body.messages[P]', 'litellm_params.proxy_server_request.body.metadata[P]', 'messages[P]', 'additional_args.complete_input_dict.messages[P]', 'raw_request_typed_dict.raw_request_body.messages[P]', 'standard_logging_object.messages[P]']
+provider-400 plain     failure hits=['input[P]', 'litellm_params.metadata.raw_request[P]', 'litellm_params.proxy_server_request.body.messages[P]', 'litellm_params.proxy_server_request.body.metadata[P]', 'messages[P]', 'additional_args.complete_input_dict.messages[P]', 'raw_request_typed_dict.raw_request_body.messages[P]', 'standard_logging_object.messages[P]']
+leftover: 0
+/tmp/lit11195-caveats-probe/run2.sh: line 71: 1368470 Killed                  setsid nohup timeout 600 $OLDPWD/.venv/bin/litellm --config $OUT/config.yaml --port $PORT --num_workers 1 > $OUT/proxy.log 2>&1 < /dev/null
+cvm exit=0
