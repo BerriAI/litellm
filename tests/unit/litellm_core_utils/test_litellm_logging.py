@@ -106,6 +106,7 @@ from litellm.types.integrations.custom_logger_v2 import MetadataKind as V2Metada
 from litellm.types.integrations.custom_logger_v2 import Outcome as V2RecordOutcome
 from litellm.types.integrations.custom_logger_v2 import Usage as V2Usage
 from litellm.types.integrations.custom_logger_v2 import UsageRecord as V2UsageRecord
+from litellm.types.decisions import DecisionsResponse, DecisionsUsage
 from litellm.types.llms.openai import AllMessageValues, ResponseAPIUsage, ResponseCompletedEvent, ResponsesAPIResponse
 from litellm.types.mcp import MCPPostCallResponseObject
 from litellm.types.prompts.init_prompts import PromptSpec
@@ -20047,3 +20048,64 @@ def test_preserving_original_request_for_retry_survives_uncopyable_messages(logg
     assert "thinking" not in recorded_retried
     assert recorded_retried["messages"][0] is uncopyable_msg
     assert logging_obj.model_call_details["recovered_provider_errors"] == [error]
+
+
+def _systemone_logging_obj() -> LitellmLogging:
+    logging_obj: Final = LitellmLogging(
+        model="gpt-6-luna",
+        messages=[{"role": "user", "content": "state"}],
+        stream=False,
+        call_type="asystemone",
+        start_time=time.time(),
+        litellm_call_id="systemone-cache-usage",
+        function_id="systemone-cache-usage",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-6-luna", user="", optional_params={}, litellm_params={"metadata": {}}, custom_llm_provider="openai"
+    )
+    return logging_obj
+
+
+def _systemone_cached_response() -> DecisionsResponse:
+    return DecisionsResponse(
+        model="gpt-6-luna",
+        answers={},
+        usage=DecisionsUsage.model_validate(
+            {
+                "input_tokens": 6437,
+                "output_tokens": 0,
+                "cached_tokens": 6284,
+                "cache_write_tokens": 153,
+                "provider_field": "kept",
+            }
+        ),
+    )
+
+
+def test_systemone_cache_tokens_reach_the_standard_logging_payload() -> None:
+    now: Final = datetime.datetime.now()
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs={"call_type": "asystemone", "litellm_params": {"metadata": {}}},
+        init_response_obj=_systemone_cached_response(),
+        start_time=now,
+        end_time=now,
+        logging_obj=_systemone_logging_obj(),
+        status="success",
+    )
+
+    assert payload is not None
+    details: Final = payload["metadata"]["usage_object"]["prompt_tokens_details"]
+    assert (payload["prompt_tokens"], details["cached_tokens"], details["cache_write_tokens"]) == (6437, 6284, 153)
+    assert payload["metadata"]["usage_object"]["provider_field"] == "kept"
+
+
+def test_systemone_cache_tokens_reach_the_prepared_cost_usage_the_proxy_records() -> None:
+    prepared: Final = _systemone_logging_obj().prepare_response_cost(
+        _systemone_cached_response(), datetime.datetime.now(datetime.timezone.utc)
+    )
+
+    assert prepared is not None
+    details: Final = prepared.usage.prompt_tokens_details
+    assert details is not None
+    assert (prepared.usage.prompt_tokens, details.cached_tokens, details.cache_write_tokens) == (6437, 6284, 153)
