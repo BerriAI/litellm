@@ -917,28 +917,38 @@ _FOO_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "fo
 _IMAGE_PART: Final = {"type": "image_url", "image_url": {"url": "https://example.com/image.jpg"}}
 
 
-def _sent_messages(messages: list[dict], model: str = "moonshot-v1-8k") -> list[dict]:
+def _sent_messages(messages: list[dict[str, object]], model: str = "moonshot-v1-8k") -> list[dict[str, object]]:
     return MoonshotChatConfig().transform_request(
         model=model, messages=messages, optional_params={}, litellm_params={}, headers={}
     )["messages"]
 
 
-@pytest.mark.parametrize("role", ["assistant", "user", "system"])
-@pytest.mark.parametrize("empty_content", [[_EMPTY_TEXT_PART], [_EMPTY_TEXT_PART, _EMPTY_TEXT_PART], "", [], None])
-def test_a_message_moonshot_rejects_as_empty_is_sent_with_a_single_space(role: str, empty_content: object):
+_EMPTY_CONTENTS: Final = [[_EMPTY_TEXT_PART], [_EMPTY_TEXT_PART, _EMPTY_TEXT_PART], "", [], None]
+
+
+@pytest.mark.parametrize("empty_content", _EMPTY_CONTENTS)
+def test_an_assistant_message_moonshot_rejects_as_empty_is_sent_with_a_single_space(empty_content: object):
     sent: Final = _sent_messages(
         [
             {"role": "user", "content": "list files"},
-            {"role": role, "content": empty_content},
+            {"role": "assistant", "content": empty_content},
             {"role": "user", "content": "continue"},
         ]
     )
 
     assert sent == [
         {"role": "user", "content": "list files"},
-        {"role": role, "content": " "},
+        {"role": "assistant", "content": " "},
         {"role": "user", "content": "continue"},
     ]
+
+
+@pytest.mark.parametrize("role", ["user", "system"])
+@pytest.mark.parametrize("empty_content", _EMPTY_CONTENTS)
+def test_an_empty_user_or_system_message_is_sent_as_written(role: str, empty_content: object):
+    message: Final = {"role": role, "content": empty_content}
+
+    assert _sent_messages([message, {"role": "user", "content": "continue"}])[0] == message
 
 
 def test_an_empty_text_part_is_replaced_in_a_request_that_also_carries_an_image():
@@ -959,10 +969,12 @@ def test_an_empty_text_part_is_replaced_in_a_request_that_also_carries_an_image(
         ({"role": "assistant", "content": None, "tool_calls": [_FOO_CALL]}, None),
         ({"role": "tool", "tool_call_id": "call_1", "content": [_EMPTY_TEXT_PART]}, ""),
         ({"role": "tool", "tool_call_id": "call_1", "content": ""}, ""),
+        ({"role": "assistant", "content": [_EMPTY_TEXT_PART], "reasoning_content": "thinking"}, ""),
+        ({"role": "assistant", "content": "", "reasoning_content": "thinking"}, ""),
     ],
 )
-def test_tool_call_and_tool_result_messages_keep_empty_content_without_an_empty_text_part(
-    message: dict, sent_content: str | None
+def test_tool_call_reasoning_and_tool_result_messages_keep_empty_content_without_an_empty_text_part(
+    message: dict[str, object], sent_content: str | None
 ):
     sent: Final = _sent_messages([{"role": "user", "content": "hi"}, message])
 

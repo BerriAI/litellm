@@ -3,7 +3,7 @@ Translates from OpenAI's `/v1/chat/completions` to Moonshot AI's `/v1/chat/compl
 """
 
 import re
-from collections.abc import Coroutine, Mapping
+from collections.abc import Coroutine, Mapping, Sequence
 from typing import Final, Literal, cast, overload
 
 from pydantic import TypeAdapter, ValidationError
@@ -73,32 +73,41 @@ def _is_empty_text_part(part: object) -> bool:
 
 
 def _may_be_empty(fields: Mapping[str, object]) -> bool:
-    return fields.get("role") == "tool" or bool(fields.get("tool_calls"))
+    return fields.get("role") == "tool" or bool(fields.get("tool_calls")) or bool(fields.get("reasoning_content"))
 
 
 def _with_content(fields: Mapping[str, object], content: object) -> AllMessageValues:
     return cast(AllMessageValues, {**fields, "content": content})  # cast-ok: the same message with new content
 
 
+def _parts(content: object) -> Sequence[object] | None:
+    try:
+        return _LIST.validate_python(content)
+    except ValidationError:
+        return None
+
+
 def _without_empty_text(message: AllMessageValues) -> AllMessageValues:
     """Moonshot answers 400 "text content is empty" to an empty text part and 400 "must not be
-    empty" to a user, system, or tool-call-free assistant message with nothing in it, and a single
-    space is the least it accepts there. A tool result or a tool-call message may be empty."""
+    empty" to an assistant message with no content, tool calls, or reasoning, and a single space is
+    the least it accepts there. An empty user or system message is the caller's to fix and is sent
+    as written."""
     fields: Final = _MAPPING.validate_python(message)
     content: Final = fields.get("content")
-    placeholder: Final = "" if _may_be_empty(fields) else " "
-    try:
-        parts: Final = _LIST.validate_python(content)
-    except ValidationError:
-        return message if content or _may_be_empty(fields) else _with_content(fields, placeholder)
-    kept: Final = [part for part in parts if not _is_empty_text_part(part)]
-    if len(kept) == len(parts) > 0:
+    parts: Final = _parts(content)
+    kept: Final = [part for part in parts or [] if not _is_empty_text_part(part)]
+    if kept:
+        return message if parts is not None and len(kept) == len(parts) else _with_content(fields, kept)
+    if parts is None and content:
         return message
-    return _with_content(fields, kept or placeholder)
+    if _may_be_empty(fields):
+        return message if parts is None else _with_content(fields, "")
+    return _with_content(fields, " ") if fields.get("role") == "assistant" else message
 
 
 class MoonshotChatConfig(OpenAIGPTConfig):
     _named_tool_choice_conflicts_with_thinking: bool = True
+    _rejects_empty_text: bool = True
 
     @overload
     def _transform_messages(
@@ -135,7 +144,9 @@ class MoonshotChatConfig(OpenAIGPTConfig):
 
         if not has_non_text:
             messages = handle_messages_with_content_list_to_str_conversion(messages)
-        sendable: Final = [_without_empty_text(message) for message in messages]
+        sendable: Final = (
+            [_without_empty_text(message) for message in messages] if self._rejects_empty_text else messages
+        )
 
         if is_async:
             return super()._transform_messages(messages=sendable, model=model, is_async=True)
