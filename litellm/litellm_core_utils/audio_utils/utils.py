@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import reduce
 from itertools import accumulate, pairwise, repeat, takewhile
+from types import MappingProxyType
 from typing import Final, Protocol
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
@@ -179,6 +180,30 @@ def normalize_transcription_language_to_bcp47(language: str) -> str:
     if "-" in language:
         return language
     return BARE_ISO_639_1_TO_BCP47.get(language.lower(), language)
+
+
+_TRANSCRIPTION_DIARIZE_STRINGS: Final = MappingProxyType({"true": True, "false": False})
+
+
+@dataclass(frozen=True, slots=True)
+class MalformedTranscriptionDiarize:
+    message: str
+
+
+def transcription_diarize_flag(value: object, drop_params: bool) -> bool | MalformedTranscriptionDiarize:
+    if value is None or isinstance(value, bool):
+        return value is True
+    parsed: Final = _TRANSCRIPTION_DIARIZE_STRINGS.get(value.lower()) if isinstance(value, str) else None
+    if parsed is not None:
+        return parsed
+    if drop_params:
+        return False
+    return MalformedTranscriptionDiarize(
+        message=(
+            f"`diarize` must be true or false, got {value!r}. "
+            "To drop it from the call, set `litellm.drop_params = True`."
+        )
+    )
 
 
 class _NamedFile(Protocol):

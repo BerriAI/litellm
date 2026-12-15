@@ -5,12 +5,16 @@ from typing import Final
 from httpx import Headers, Response
 from pydantic import TypeAdapter
 
+from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.audio_utils.subtitle_utils import SUBTITLE_RESPONSE_FORMATS
 from litellm.litellm_core_utils.audio_utils.utils import (
+    MalformedTranscriptionDiarize,
     normalize_transcription_language_to_bcp47,
     parse_google_duration_seconds,
     process_audio_file,
+    transcription_diarize_flag,
 )
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.audio_transcription.transformation import (
     AudioTranscriptionRequestData,
@@ -126,7 +130,9 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         request: Final = _build_interaction_request(
             model=model,
             audio_input=audio_input,
-            transcription_config=_build_transcription_config(optional_params),
+            transcription_config=_build_transcription_config(
+                optional_params, diarize=_requested_diarization(optional_params, litellm_params)
+            ),
         )
         return AudioTranscriptionRequestData(data=dict(request))
 
@@ -187,11 +193,10 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
 
 _EMPTY_TRANSCRIPTION_CONFIG: Final[GeminiTranscriptionConfig] = {}
 _WORD_TIMESTAMP_CONFIG: Final[GeminiTranscriptionConfig] = {
-    "mode": {
-        "type": "verbatim",
-        "timestamp_granularities": ("word",),
-        "diarization_mode": "speaker",
-    },
+    "mode": {"type": "verbatim", "timestamp_granularities": ("word",)},
+}
+_DIARIZED_WORD_TIMESTAMP_CONFIG: Final[GeminiTranscriptionConfig] = {
+    "mode": {"type": "verbatim", "timestamp_granularities": ("word",), "diarization_mode": "speaker"},
 }
 
 
@@ -223,17 +228,33 @@ def _language_config(language: object) -> GeminiTranscriptionConfig:
     return language_config
 
 
-def _timestamp_config(timestamp_granularities: object, response_format: object) -> GeminiTranscriptionConfig:
+def _requested_diarization(optional_params: Mapping[str, object], litellm_params: Mapping[str, object]) -> bool:
+    match transcription_diarize_flag(
+        optional_params.get("diarize"), drop_params=drops_unsupported_params(litellm_params.get("drop_params"))
+    ):
+        case MalformedTranscriptionDiarize(message=message):
+            raise UnsupportedParamsError(message=message, llm_provider="gemini")
+        case diarize:
+            return diarize
+
+
+def _timestamp_config(
+    timestamp_granularities: object, response_format: object, diarize: bool
+) -> GeminiTranscriptionConfig:
+    if diarize:
+        return _DIARIZED_WORD_TIMESTAMP_CONFIG
     wants_word_timestamps: Final = (
         isinstance(timestamp_granularities, list) and "word" in timestamp_granularities
     ) or (isinstance(response_format, str) and response_format in SUBTITLE_RESPONSE_FORMATS)
     return _WORD_TIMESTAMP_CONFIG if wants_word_timestamps else _EMPTY_TRANSCRIPTION_CONFIG
 
 
-def _build_transcription_config(optional_params: Mapping[str, object]) -> GeminiTranscriptionConfig:
+def _build_transcription_config(optional_params: Mapping[str, object], diarize: bool) -> GeminiTranscriptionConfig:
     transcription_config: Final[GeminiTranscriptionConfig] = {
         **_language_config(optional_params.get("language")),
-        **_timestamp_config(optional_params.get("timestamp_granularities"), optional_params.get("response_format")),
+        **_timestamp_config(
+            optional_params.get("timestamp_granularities"), optional_params.get("response_format"), diarize
+        ),
     }
     return transcription_config
 

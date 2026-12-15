@@ -9,10 +9,13 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.audio_utils.utils import (
+    MalformedTranscriptionDiarize,
     normalize_transcription_language_to_bcp47,
     parse_google_duration_seconds,
     process_audio_file,
+    transcription_diarize_flag,
 )
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.audio_transcription.transformation import (
     AudioTranscriptionRequestData,
@@ -175,7 +178,9 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
             ),
             generationConfig=VertexGeminiTranscriptionGenerationConfig(
                 audioTranscriptionConfig=_audio_transcription_config(
-                    optional_params.get("language"), optional_params.get("timestamp_granularities")
+                    optional_params.get("language"),
+                    optional_params.get("timestamp_granularities"),
+                    diarize=_requested_diarization(optional_params, litellm_params),
                 )
             ),
         )
@@ -234,21 +239,34 @@ def _audio_mime_type(content_type: str) -> str:
     )
 
 
+def _requested_diarization(optional_params: Mapping[str, object], litellm_params: Mapping[str, object]) -> bool:
+    match transcription_diarize_flag(
+        optional_params.get("diarize"), drop_params=drops_unsupported_params(litellm_params.get("drop_params"))
+    ):
+        case MalformedTranscriptionDiarize(message=message):
+            raise UnsupportedParamsError(message=message, llm_provider="vertex_ai")
+        case diarize:
+            return diarize
+
+
 def _audio_transcription_config(
-    language: object, timestamp_granularities: object
+    language: object, timestamp_granularities: object, diarize: bool
 ) -> VertexGeminiTranscriptionAudioConfig:
     language_config: Final = (
         VertexGeminiTranscriptionAudioConfig(languageCodes=(normalize_transcription_language_to_bcp47(language),))
         if isinstance(language, str) and language
         else VertexGeminiTranscriptionAudioConfig()
     )
+    if diarize:
+        diarized_config: Final[VertexGeminiTranscriptionAudioConfig] = {
+            **language_config,
+            "wordTimestamp": True,
+            "diarization": True,
+        }
+        return diarized_config
     if not isinstance(timestamp_granularities, list) or "word" not in timestamp_granularities:
         return language_config
-    word_timestamp_config: Final[VertexGeminiTranscriptionAudioConfig] = {
-        **language_config,
-        "wordTimestamp": True,
-        "diarization": True,
-    }
+    word_timestamp_config: Final[VertexGeminiTranscriptionAudioConfig] = {**language_config, "wordTimestamp": True}
     return word_timestamp_config
 
 
