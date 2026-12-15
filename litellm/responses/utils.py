@@ -211,8 +211,8 @@ def _filled_counts(known: _KnownCounts, estimate: Callable[[], ResponseAPIUsage]
         case _KnownCounts(input_tokens=int() as input_tokens, output_tokens=int() as output_tokens):
             return _counts(input_tokens, output_tokens, known.total_tokens)
         case _KnownCounts(input_tokens=None, output_tokens=None, total_tokens=int() as total):
-            estimated_input: Final = min(estimate().input_tokens, total)
-            return _counts(estimated_input, total - estimated_input, total)
+            input_share: Final = _input_share_of_total(estimate(), total)
+            return _counts(input_share, total - input_share, total)
         case _KnownCounts(input_tokens=input_tokens, output_tokens=output_tokens, reasoning_tokens=reasoning_tokens):
             estimated: Final = estimate()
             return _counts(
@@ -220,6 +220,11 @@ def _filled_counts(known: _KnownCounts, estimate: Callable[[], ResponseAPIUsage]
                 _estimated_output(estimated, reasoning_tokens) if output_tokens is None else output_tokens,
                 known.total_tokens,
             )
+
+
+def _input_share_of_total(estimated: ResponseAPIUsage, total: int) -> int:
+    estimated_total: Final = estimated.input_tokens + estimated.output_tokens
+    return 0 if estimated_total == 0 else round(total * estimated.input_tokens / estimated_total)
 
 
 def _estimated_output(estimated: ResponseAPIUsage, reported_reasoning_tokens: int) -> int:

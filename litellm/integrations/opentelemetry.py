@@ -184,6 +184,12 @@ def _token_count(count: object) -> int | float:
     return count if isinstance(count, int | float) else 0
 
 
+def _usage_count(usage: object, chat_key: str, responses_key: str) -> object:
+    usage_fields: Final = _readable(usage)
+    count: Final = usage_fields.get(chat_key)
+    return usage_fields.get(responses_key) if count is None else count
+
+
 def _response_field(response_obj: object, key: str) -> object:
     return _readable(response_obj).get(key)
 
@@ -1915,10 +1921,11 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             ):
                 in_attrs: Final = {**common_attrs, TOKEN_TYPE_ATTRIBUTE: "input"}
                 out_attrs: Final = {**common_attrs, TOKEN_TYPE_ATTRIBUTE: "output"}
-                usage_fields: Final = _readable(usage)
-                self._token_usage_histogram.record(_token_count(usage_fields.get("prompt_tokens")), attributes=in_attrs)
                 self._token_usage_histogram.record(
-                    _token_count(usage_fields.get("completion_tokens")), attributes=out_attrs
+                    _token_count(_usage_count(usage, "prompt_tokens", "input_tokens")), attributes=in_attrs
+                )
+                self._token_usage_histogram.record(
+                    _token_count(_usage_count(usage, "completion_tokens", "output_tokens")), attributes=out_attrs
                 )
 
         cost: Final = kwargs.get("response_cost")
@@ -1997,7 +2004,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             return
 
         usage: Final = _response_field(response_obj, "usage")
-        completion_tokens: Final = _readable(usage).get("completion_tokens") if usage else None
+        completion_tokens: Final = _usage_count(usage, "completion_tokens", "output_tokens") if usage else None
         if not isinstance(completion_tokens, int | float) or completion_tokens <= 0:
             return
 
@@ -2840,25 +2847,24 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
             usage: Final = _billed_usage(response_obj, kwargs.get("call_type"), litellm_params)
             if usage:
-                usage_fields: Final = require_attributes(usage, _SupportsGet, "get")
                 self.safe_set_attribute(
                     span=span,
                     key=SpanAttributes.GEN_AI_USAGE_TOTAL_TOKENS.value,
-                    value=usage_fields.get("total_tokens"),
+                    value=_readable(usage).get("total_tokens"),
                 )
 
                 # The number of tokens used in the LLM response (completion).
                 self.safe_set_attribute(
                     span=span,
                     key=SpanAttributes.GEN_AI_USAGE_OUTPUT_TOKENS.value,
-                    value=usage_fields.get("completion_tokens"),
+                    value=_usage_count(usage, "completion_tokens", "output_tokens"),
                 )
 
                 # The number of tokens used in the LLM prompt.
                 self.safe_set_attribute(
                     span=span,
                     key=SpanAttributes.GEN_AI_USAGE_INPUT_TOKENS.value,
-                    value=usage_fields.get("prompt_tokens"),
+                    value=_usage_count(usage, "prompt_tokens", "input_tokens"),
                 )
 
                 ########################################################################

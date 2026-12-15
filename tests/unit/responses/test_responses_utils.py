@@ -409,8 +409,8 @@ class TestResponseAPILoggingUtils:
             ({"input_tokens": None, "output_tokens": 30, "total_tokens": None, "cost": 0.0042}, (5, 30, 35, 0, 0.0042)),
             ({"input_tokens": 12, "output_tokens": 2.5, "total_tokens": 10, "cost": 0.0042}, (12, 7, 19, 0, 0.0042)),
             ({"input_tokens": 12, "output_tokens": None, "total_tokens": 5, "cost": 0.0042}, (12, 7, 19, 0, 0.0042)),
-            ({"input_tokens": None, "output_tokens": None, "total_tokens": 30}, (5, 25, 30, 0, None)),
-            ({"input_tokens": None, "output_tokens": None, "total_tokens": 3}, (3, 0, 3, 0, None)),
+            ({"input_tokens": None, "output_tokens": None, "total_tokens": 36}, (15, 21, 36, 0, None)),
+            ({"input_tokens": None, "output_tokens": None, "total_tokens": 3}, (1, 2, 3, 0, None)),
             (
                 {
                     "input_tokens": 12,
@@ -547,6 +547,26 @@ class TestResponseAPILoggingUtils:
         chat_usage: Final = {"prompt_tokens": 12, "completion_tokens": 30, "total_tokens": 42}
 
         assert ResponseAPILoggingUtils.usage_with_missing_counts_filled(chat_usage, no_estimate) is None
+
+    @pytest.mark.parametrize(
+        ("estimated_input", "estimated_output", "filled"),
+        [(50, 50, (20, 20, 40)), (0, 0, (0, 40, 40))],
+        ids=["input_estimate_above_the_total", "nothing_estimated"],
+    )
+    def test_usage_with_only_a_total_splits_it_by_the_estimated_shares(
+        self, estimated_input: int, estimated_output: int, filled: tuple[int, int, int]
+    ) -> None:
+        result: Final = ResponseAPILoggingUtils.usage_with_missing_counts_filled(
+            {"input_tokens": None, "output_tokens": None, "total_tokens": 40},
+            lambda: ResponseAPIUsage(
+                input_tokens=estimated_input,
+                output_tokens=estimated_output,
+                total_tokens=estimated_input + estimated_output,
+            ),
+        )
+
+        assert result is not None
+        assert (result.input_tokens, result.output_tokens, result.total_tokens) == filled
 
     @pytest.mark.parametrize(
         "usage",

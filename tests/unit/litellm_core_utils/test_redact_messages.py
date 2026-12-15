@@ -2222,6 +2222,16 @@ async def test_streaming_redaction_scoped_to_opted_out_logger():
         litellm.callbacks = []
 
 
+_MESSAGES: Final = TypeAdapter(list[dict[str, object]])
+
+
+def _prompt_and_answer(kwargs: Mapping[str, object], result: object) -> tuple[object, object]:
+    assert isinstance(result, litellm.ModelResponse)
+    choice: Final = result.choices[0]
+    assert isinstance(choice, litellm.Choices)
+    return _MESSAGES.validate_python(kwargs["messages"])[0]["content"], choice.message.content
+
+
 class _PromptAndAnswerRecorder(CustomLogger):
     def __init__(self, **kwargs: bool) -> None:
         super().__init__(**kwargs)
@@ -2229,12 +2239,16 @@ class _PromptAndAnswerRecorder(CustomLogger):
         self.seen: tuple[tuple[object, object], ...] = ()
         self.logged: Final = asyncio.Event()
 
-    async def async_logging_hook(self, kwargs, result, call_type):
-        self.hooked = (*self.hooked, (kwargs["messages"][0]["content"], result.choices[0].message.content))
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        self.hooked = (*self.hooked, _prompt_and_answer(kwargs, result))
         return kwargs, result
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
-        self.seen = (*self.seen, (kwargs["messages"][0]["content"], response_obj.choices[0].message.content))
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.seen = (*self.seen, _prompt_and_answer(kwargs, response_obj))
         self.logged.set()
 
 
@@ -2695,6 +2709,30 @@ async def test_an_opted_out_callback_gets_its_own_copy_of_a_video_job_with_its_u
     assert "set_by_the_opted_out_logger" not in served.hidden_params
 
 
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(("call_type", "build_served"), _TYPED_RESULTS_AND_VIDEO)
+async def test_an_opted_out_callback_gets_the_cost_but_not_the_provider_body_kept_in_hidden_params(
+    call_type: str, build_served: Callable[[], object], sync: bool
+) -> None:
+    served: Final = build_served()
+    assert isinstance(served, _HasHiddenParams)
+    served.hidden_params["results"] = {"channels": [{"alternatives": [{"transcript": SECRET}]}]}
+    opted_out: Final = _SuccessRecorder(message_logging=False)
+    next_logger: Final = _SuccessRecorder()
+
+    await _deliver_success(call_type, served, [opted_out, next_logger], sync=sync)
+
+    (redacted,) = opted_out.delivered
+    (as_served,) = next_logger.delivered
+    assert isinstance(redacted, _HasHiddenParams)
+    assert isinstance(as_served, _HasHiddenParams)
+    assert SECRET in repr(as_served.hidden_params)
+    assert SECRET not in repr(redacted.hidden_params)
+    assert redacted.hidden_params.get("response_cost") == as_served.hidden_params.get("response_cost")
+
+
 class _AddsAHiddenParamWhileCopied:
     def __init__(self, hidden_params: dict[str, object]) -> None:
         self.hidden_params = hidden_params
@@ -2968,6 +3006,97 @@ def test_an_opted_out_sync_callback_gets_a_streamed_chunk_redacted_and_the_next_
 
     assert opted_out.results == (("hook", {"text": REDACTED_BY_LITELLM}), ("streamed", {"text": REDACTED_BY_LITELLM}))
     assert next_logger.results == (("hook", chunk), ("streamed", chunk))
+
+
+class _HookRewritingRecorder(CustomLogger):
+    def __init__(self, name: str, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.name: Final = name
+        self.delivered: tuple[tuple[object, object, object], ...] = ()
+
+    def _rewritten(self, kwargs: dict[str, object], result: object) -> tuple[dict[str, object], object]:
+        return {**kwargs, "hooked_by": self.name}, {"hooked_by": self.name, "hooked_result": result}
+
+    def _record(self, kwargs: dict[str, object], response_obj: object) -> None:
+        self.delivered = (*self.delivered, (kwargs.get("hooked_by"), kwargs.get("messages"), response_obj))
+
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        return self._rewritten(kwargs, result)
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        return self._rewritten(kwargs, result)
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self._record(kwargs, response_obj)
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self._record(kwargs, response_obj)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+async def test_an_opted_out_callback_gets_what_its_own_logging_hook_returned_and_no_other_callback_does(
+    sync: bool,
+) -> None:
+    served: Final = CallToolResult(content=[TextContent(type="text", text=SECRET)])
+    opted_out: Final = _HookRewritingRecorder("opted_out", message_logging=False)
+    next_logger: Final = _HookRewritingRecorder("next")
+
+    await _deliver_success("call_mcp_tool", served, [opted_out, next_logger], sync=sync)
+
+    assert opted_out.delivered == (
+        (
+            "opted_out",
+            [{"role": "user", "content": REDACTED_BY_LITELLM}],
+            {"hooked_by": "opted_out", "hooked_result": {"text": REDACTED_BY_LITELLM}},
+        ),
+    )
+    assert next_logger.delivered == (
+        ("next", [{"role": "user", "content": SECRET}], {"hooked_by": "next", "hooked_result": served}),
+    )
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+def test_an_opted_out_sync_callback_gets_its_own_hook_output_with_the_finished_stream_redacted() -> None:
+    finished_stream: Final = _transcription_result()
+    finished_stream.hidden_params["results"] = {"channels": [{"alternatives": [{"transcript": SECRET}]}]}
+    opted_out: Final = _HookRewritingRecorder("opted_out", message_logging=False)
+    next_logger: Final = _HookRewritingRecorder("next")
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": SECRET}],
+        stream=True,
+        call_type="transcription",
+        start_time=_LOGGED_AT,
+        litellm_call_id="sync-finished-stream",
+        function_id="sync-finished-stream",
+        dynamic_success_callbacks=[opted_out, next_logger],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": "sync-finished-stream", "metadata": {}},
+        custom_llm_provider="openai",
+    )
+
+    logging_obj.success_handler(result=finished_stream, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+
+    ((hooked_by, _, redacted),) = opted_out.delivered
+    ((next_hooked_by, _, as_served),) = next_logger.delivered
+    assert isinstance(redacted, TranscriptionResponse)
+    assert isinstance(as_served, TranscriptionResponse)
+    assert (hooked_by, SECRET in repr((redacted, redacted.hidden_params))) == ("opted_out", False)
+    assert (next_hooked_by, SECRET in repr(as_served.hidden_params)) == ("next", True)
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")

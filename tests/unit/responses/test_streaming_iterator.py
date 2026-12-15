@@ -1699,7 +1699,8 @@ async def test_streaming_logging_copy_shares_no_output_item_with_the_caller_when
     events: Final = [event async for event in iterator]
     logged[0].response.output[0].arguments = "rewritten by a callback"
 
-    assert events[-1].response.output[0].arguments == arguments
+    served: Final = json.loads(events[-1].model_dump_json(exclude_none=True, exclude_unset=True))
+    assert served["response"]["output"][0]["arguments"] == arguments
 
 
 class _SuccessRecordingLogger(CustomLogger):
@@ -1876,7 +1877,12 @@ async def _stream_terminal_event(
         ),
         (
             {"input_tokens": None, "output_tokens": None, "total_tokens": 30, "cost": 0.0042},
-            lambda estimated_input, estimated_output: (estimated_input, 30 - estimated_input, 30, 0.0042),
+            lambda estimated_input, estimated_output: (
+                round(30 * estimated_input / (estimated_input + estimated_output)),
+                30 - round(30 * estimated_input / (estimated_input + estimated_output)),
+                30,
+                0.0042,
+            ),
         ),
         (
             {"input_tokens": 12, "output_tokens": None, "total_tokens": 5, "cost": 0.0042},
@@ -2152,6 +2158,59 @@ async def test_stream_whose_terminal_response_cannot_be_validated_still_bills_it
         estimated_output,
         15 + estimated_output,
     )
+
+
+_PROVIDER_TOOLS_WITH_NULLS: Final = (
+    {
+        "type": "function",
+        "name": "lookup",
+        "description": None,
+        "parameters": {"type": "object", "properties": {}},
+        "strict": True,
+        "output_schema": None,
+    },
+    {
+        "type": "mcp",
+        "server_label": "docs",
+        "server_url": "https://mcp.example/mcp",
+        "allowed_tools": None,
+        "headers": None,
+        "require_approval": "never",
+        "server_description": None,
+    },
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("usage", "billed"),
+    [
+        (
+            {"input_tokens": 15, "output_tokens": None, "total_tokens": None},
+            lambda estimated_input, estimated_output: (15, estimated_output, 15 + estimated_output),
+        ),
+        (
+            {"input_tokens": None, "output_tokens": 6, "total_tokens": None},
+            lambda estimated_input, estimated_output: (estimated_input, 6, estimated_input + 6),
+        ),
+    ],
+    ids=["null_output", "null_input"],
+)
+async def test_stream_with_a_null_usage_count_serves_every_provider_field_and_bills_filled_counts(
+    usage: Mapping[str, object], billed: Callable[[int, int], tuple[int, int, int]]
+) -> None:
+    recorder: Final = _SuccessRecordingLogger()
+    served: Final = await _stream_terminal_event(
+        usage,
+        _openai_logging_obj(callbacks=(recorder,)),
+        response_fields={"tools": list(_PROVIDER_TOOLS_WITH_NULLS)},
+    )
+
+    assert isinstance(served, BaseModel)
+    served_response: Final = json.loads(served.model_dump_json(exclude_none=True, exclude_unset=True))["response"]
+    assert (served_response["tools"], served_response["usage"]) == (list(_PROVIDER_TOOLS_WITH_NULLS), usage)
+    await _wait_until(lambda: len(recorder.logged_payloads) == 1)
+    assert _billed(recorder.logged_payloads[0])[:3] == billed(*_estimated_counts())
 
 
 @pytest.mark.asyncio
@@ -2492,7 +2551,8 @@ async def test_completed_event_with_a_dict_response_is_typed_and_billed():
     yielded: Final = [chunk async for chunk in iterator]
 
     terminal_event: Final = iterator.completed_response
-    assert yielded[-1] is terminal_event
+    assert isinstance(yielded[-1].response, ResponsesAPIResponse)
+    assert yielded[-1].response.id == terminal_event.response.id
     completed_response: Final = terminal_event.response
     assert isinstance(completed_response, ResponsesAPIResponse)
     usage: Final = completed_response.usage

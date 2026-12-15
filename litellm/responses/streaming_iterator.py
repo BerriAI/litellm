@@ -729,7 +729,7 @@ class BaseResponsesAPIStreamingIterator:
         else:
             self._handle_logging_completed_response()
 
-        return terminal_chunk
+        return _served_as_the_provider_sent_it(terminal_chunk, response_obj)
 
     def _terminal_needs_usage_estimate(self, event: ResponsesAPIStreamingResponse) -> bool:
         chunk_type: Final[object] = getattr(event, "type", None)
@@ -2125,6 +2125,18 @@ def _billed_terminal_response(
     usage: Final = fields.get("usage")
     return responses_api_response_keeping_valid_fields(fields).model_copy(
         update={"usage": usage if usage is not None or estimate is None else estimate()}
+    )
+
+
+def _served_as_the_provider_sent_it(
+    terminal_chunk: ResponsesAPIStreamingResponse, response_obj: object
+) -> ResponsesAPIStreamingResponse:
+    provider_fields: Final = None if isinstance(response_obj, ResponsesAPIResponse) else as_str_mapping(response_obj)
+    billed: Final = getattr(terminal_chunk, "response", None)
+    if provider_fields is None or not isinstance(billed, ResponsesAPIResponse):
+        return terminal_chunk
+    return terminal_chunk.model_copy(
+        update={"response": billed.model_copy(update={**provider_fields, "usage": billed.usage})}
     )
 
 

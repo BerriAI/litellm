@@ -724,7 +724,7 @@ _PLAIN_CHAT_STREAM_ENDINGS: Final[Mapping[str, tuple[tuple[str, ...], int, tuple
         "blocked_with_http_exception": (("failure",), 0, ("HTTPException",)),
         "blocked_with_guardrail_exception": (("failure",), 0, ("GuardrailRaisedException",)),
         "blocked_with_value_error": ((), 0, ("ValueError",)),
-        "blocked_with_custom_code_block": ((), 0, ()),
+        "blocked_with_custom_code_block": (("failure",), 0, ("HTTPException",)),
         "blocked_with_passthrough_block": ((), 0, ()),
         "left_at_finish": (("success",), 0, ()),
         "left_mid_stream": (("success",), 0, ()),
@@ -749,7 +749,9 @@ async def test_a_guarded_chat_stream_bridged_to_the_responses_api_logs_and_runs_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ending", ["full_read", "left_at_finish", "blocked_with_guardrail_exception"])
+@pytest.mark.parametrize(
+    "ending", ["full_read", "left_at_finish", "blocked_with_guardrail_exception", "blocked_with_custom_code_block"]
+)
 @pytest.mark.parametrize(
     ("usage", "billed"),
     [
@@ -771,6 +773,25 @@ async def test_a_guarded_chat_stream_bridged_to_the_responses_api_bills_the_resp
         (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"], row["response_cost"])
         for row in stream.rows
     ] == [pytest.approx(billed)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["gpt-4o-mini", _BRIDGED_TO_RESPONSES], ids=["plain_chat", "bridged_to_responses"])
+async def test_a_chat_stream_a_guardrail_blocks_with_an_in_stream_error_logs_one_failure_row_with_its_verdict(
+    model: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stream: Final = await _stream_guarded_chat(
+        model, "blocked_with_custom_code_block", _REPORTED_USAGE, respx_mock, monkeypatch
+    )
+
+    assert [
+        (
+            row["status"],
+            [(entry["guardrail_name"], entry["guardrail_status"]) for entry in row["guardrail_information"] or ()],
+        )
+        for row in stream.rows
+    ] == [("failure", [("block-pineapple", "guardrail_intervened")])]
+    assert (stream.failures, stream.logging_worker_errors) == (("HTTPException",), ())
 
 
 @pytest.mark.asyncio
@@ -893,9 +914,12 @@ class _FailureSpendRows:
         return False
 
 
-async def _spend_rows_of_a_native_responses_stream_whose_hook_raises(
-    raise_after: str, usage: Mapping[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-) -> tuple[tuple[tuple[object, ...], ...], tuple[Mapping[str, object], ...]]:
+async def _spend_rows_of_a_guarded_native_responses_stream(
+    guardrail: CustomGuardrail,
+    usage: Mapping[str, object],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[tuple[StandardLoggingPayload, ...], tuple[Mapping[str, object], ...]]:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     litellm.in_memory_llm_clients_cache.flush_cache()
@@ -904,7 +928,7 @@ async def _spend_rows_of_a_native_responses_stream_whose_hook_raises(
     monkeypatch.setattr(
         litellm,
         "callbacks",
-        [_StreamEventBlocker(raise_after), ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, failure_rows))],
+        [guardrail, ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, failure_rows))],
     )
     monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
     recorder: Final = _SpendRowRecorder()
@@ -935,7 +959,7 @@ async def _spend_rows_of_a_native_responses_stream_whose_hook_raises(
     async for _ in frames:
         pass
     await _settle_stream_logging(running_before)
-    return tuple((row["status"], row["prompt_tokens"], row["response_cost"]) for row in recorder.rows), failure_rows.rows
+    return recorder.rows, failure_rows.rows
 
 
 @pytest.mark.asyncio
@@ -947,22 +971,46 @@ async def _spend_rows_of_a_native_responses_stream_whose_hook_raises(
 async def test_a_native_responses_stream_a_hook_error_raised_after_response_completed_writes_only_its_success_row(
     usage: Mapping[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    rows: Final = await _spend_rows_of_a_native_responses_stream_whose_hook_raises(
-        "response.completed", usage, respx_mock, monkeypatch
+    recorded, failure_rows = await _spend_rows_of_a_guarded_native_responses_stream(
+        _StreamEventBlocker("response.completed"), usage, respx_mock, monkeypatch
     )
 
-    assert rows == ((("success", 12, 0.0042),), ())
+    assert ([(row["status"], row["prompt_tokens"], row["response_cost"]) for row in recorded], failure_rows) == (
+        [("success", 12, 0.0042)],
+        (),
+    )
 
 
 @pytest.mark.asyncio
 async def test_a_native_responses_stream_a_hook_error_raised_mid_stream_still_writes_its_failure_row(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    recorded, failure_rows = await _spend_rows_of_a_native_responses_stream_whose_hook_raises(
-        "response.created", _REPORTED_USAGE, respx_mock, monkeypatch
+    recorded, failure_rows = await _spend_rows_of_a_guarded_native_responses_stream(
+        _StreamEventBlocker("response.created"), _REPORTED_USAGE, respx_mock, monkeypatch
     )
 
     assert (recorded, len(failure_rows)) == ((), 1)
+
+
+@pytest.mark.asyncio
+async def test_a_native_responses_stream_a_guardrail_blocks_mid_stream_with_an_in_stream_error_logs_one_failure_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blocks_the_sampled_text_before_response_completed: Final = CustomCodeGuardrail(
+        custom_code=_BLOCK_PINEAPPLE.replace('"pineapple"', '"pine"'),
+        guardrail_name="block-pine",
+        default_on=True,
+        event_hook=GuardrailEventHooks.post_call,
+    )
+
+    recorded, failure_rows = await _spend_rows_of_a_guarded_native_responses_stream(
+        blocks_the_sampled_text_before_response_completed, _REPORTED_USAGE, respx_mock, monkeypatch
+    )
+
+    assert [(row["status"], row["guardrail_information"][-1]["guardrail_status"]) for row in recorded] == [
+        ("failure", "guardrail_intervened")
+    ]
+    assert len(failure_rows) == 1
 
 
 # ---------------------------------------------------------------------------

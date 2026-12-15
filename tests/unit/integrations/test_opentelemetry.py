@@ -34,7 +34,7 @@ from opentelemetry.sdk._logs.export import (
     SimpleLogRecordProcessor,
 )
 from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.metrics.export import InMemoryMetricReader, MetricsData
+from opentelemetry.sdk.metrics.export import HistogramDataPoint, InMemoryMetricReader, MetricsData
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExportResult
@@ -84,6 +84,7 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRPageDimensions, OCRResponse, OCRUsageInfo
 from litellm.llms.base_llm.search.transformation import SearchResponse, SearchResult
 from litellm.types.agents import LiteLLMSendMessageResponse
+from litellm.types.decisions import OpenAIChoiceAnswer, OpenAIDecisionResponse, OpenAIDecisionUsage
 from litellm.types.llms.openai import HttpxBinaryResponseContent
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
@@ -7514,6 +7515,56 @@ class TestOpenTelemetryNonInferenceUsage(unittest.TestCase):
         self.assertEqual(
             self._time_per_output_token_calls("aget_responses", response_obj=self.BACKGROUND_RESPONSE_OBJ), 1
         )
+
+
+def _histogram_points(reader: InMemoryMetricReader, name: str) -> tuple[HistogramDataPoint, ...]:
+    data: Final = reader.get_metrics_data()
+    assert data is not None
+    scopes: Final = chain.from_iterable(resource.scope_metrics for resource in data.resource_metrics)
+    metrics: Final = chain.from_iterable(scope.metrics for scope in scopes)
+    points: Final = chain.from_iterable(metric.data.data_points for metric in metrics if metric.name == name)
+    return tuple(point for point in points if isinstance(point, HistogramDataPoint))
+
+
+@patch.dict(os.environ, {"LITELLM_OTEL_INTEGRATION_ENABLE_METRICS": "true"})
+def test_decision_usage_reaches_the_span_and_the_token_metrics() -> None:
+    span_exporter: Final = InMemorySpanExporter()
+    tracer_provider: Final = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(span_exporter))
+    metric_reader: Final = InMemoryMetricReader()
+    otel: Final = OpenTelemetry(
+        tracer_provider=tracer_provider, meter_provider=MeterProvider(metric_readers=[metric_reader])
+    )
+    start: Final = datetime.now(timezone.utc)
+
+    otel._handle_success(
+        {
+            "model": "decision-model",
+            "call_type": "adecisions",
+            "litellm_params": {"custom_llm_provider": "openai", "metadata": {}},
+            "standard_logging_object": {"id": "decision-call", "call_type": "adecisions", "metadata": {}},
+        },
+        OpenAIDecisionResponse(
+            model="decision-model",
+            answers=(OpenAIChoiceAnswer(name="intent", choice="refund", probabilities=()),),
+            usage=OpenAIDecisionUsage(input_tokens=11, output_tokens=2, total_tokens=13),
+        ),
+        start,
+        start + timedelta(seconds=1),
+    )
+
+    span_attributes: Final = chain.from_iterable(
+        (span.attributes or {}).items() for span in span_exporter.get_finished_spans()
+    )
+    span_usage: Final = {key: value for key, value in span_attributes if key.startswith("gen_ai.usage.")}
+    assert span_usage == {
+        "gen_ai.usage.input_tokens": 11,
+        "gen_ai.usage.output_tokens": 2,
+        "gen_ai.usage.total_tokens": 13,
+    }
+    token_points: Final = _histogram_points(metric_reader, "gen_ai.client.token.usage")
+    assert {point.attributes["gen_ai.token.type"]: point.sum for point in token_points} == {"input": 11, "output": 2}
+    assert len(_histogram_points(metric_reader, "gen_ai.server.time_per_output_token")) == 1
 
 
 def _raw_response_span_attributes(original_response: str) -> dict[str, object]:

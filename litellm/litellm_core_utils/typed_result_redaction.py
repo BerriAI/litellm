@@ -1,4 +1,5 @@
 import copy
+from collections.abc import Iterator, Mapping
 from types import MappingProxyType
 from typing import Final
 
@@ -12,6 +13,7 @@ from litellm.types.utils import (
     ImageResponse,
     LiteLLMBatch,
     LiteLLMRealtimeStreamLoggingObject,
+    StandardLoggingHiddenParams,
     TranscriptionResponse,
     Usage,
 )
@@ -21,6 +23,9 @@ _TRANSCRIPTION_METADATA_FIELDS: Final = frozenset(("task", "language", "duration
 _EXTRA_FIELDS: Final = TypeAdapter(dict[str, object])
 _BATCH_METADATA_FIELDS: Final = MappingProxyType(
     {field: True for field in LiteLLMBatch.model_fields if field not in ("metadata", "errors")}
+)
+_LOGGING_HIDDEN_PARAMS: Final = (
+    StandardLoggingHiddenParams.__required_keys__ | StandardLoggingHiddenParams.__optional_keys__
 )
 
 
@@ -44,9 +49,13 @@ def redacted_typed_result(result: object) -> object:
             return {"text": REDACTED_BY_LITELLM}
 
 
+def _logging_hidden_params(hidden_params: Mapping[str, object]) -> Iterator[tuple[str, object]]:
+    return ((key, value) for key, value in hidden_params.items() if key in _LOGGING_HIDDEN_PARAMS)
+
+
 def _copied_video(video: VideoObject) -> VideoObject:
     copied: Final = video.model_copy()
-    copied.hidden_params = dict(video.hidden_params)
+    copied.hidden_params = dict(_logging_hidden_params(video.hidden_params))
     return copied
 
 
@@ -62,7 +71,7 @@ def _redacted_image_response(response: ImageResponse) -> ImageResponse:
             "svg_usage": copy.deepcopy(response.svg_usage),
         }
     )
-    redacted.hidden_params = dict(response.hidden_params)
+    redacted.hidden_params = dict(_logging_hidden_params(response.hidden_params))
     return redacted
 
 
@@ -77,7 +86,7 @@ def _redacted_transcription_response(response: TranscriptionResponse) -> Transcr
     redacted: Final = TranscriptionResponse(text=REDACTED_BY_LITELLM).model_copy(
         update={"usage": copy.deepcopy(response.usage), **languages, **metadata}
     )
-    redacted.hidden_params = dict(response.hidden_params)
+    redacted.hidden_params = dict(_logging_hidden_params(response.hidden_params))
     return redacted
 
 
@@ -102,7 +111,7 @@ def _redacted_rerank_response(response: RerankResponse) -> RerankResponse:
             "provider_usage": copy.deepcopy(response.provider_usage),
         }
     )
-    redacted.hidden_params = dict(response.hidden_params)
+    redacted.hidden_params = dict(_logging_hidden_params(response.hidden_params))
     return redacted
 
 
@@ -110,7 +119,7 @@ def _redacted_realtime_session(session: LiteLLMRealtimeStreamLoggingObject) -> L
     redacted: Final = LiteLLMRealtimeStreamLoggingObject(results=[], usage=Usage()).model_copy(
         update={"usage": copy.deepcopy(session.usage), "service_tier": session.service_tier, "id": session.id}
     )
-    redacted.hidden_params = dict(session.hidden_params)
+    redacted.hidden_params = dict(_logging_hidden_params(session.hidden_params))
     return redacted
 
 
@@ -127,11 +136,11 @@ def _redacted_interaction(interaction: InteractionsAPIResponse) -> InteractionsA
             "usage": copy.deepcopy(interaction.usage),
         }
     )
-    redacted.hidden_params = dict(interaction.hidden_params)
+    redacted.hidden_params = dict(_logging_hidden_params(interaction.hidden_params))
     return redacted
 
 
 def _redacted_batch(batch: LiteLLMBatch) -> LiteLLMBatch:
     redacted: Final = LiteLLMBatch.model_validate(batch.model_dump(include=_BATCH_METADATA_FIELDS))
-    redacted.hidden_params = dict(batch.hidden_params)
+    redacted.hidden_params = dict(_logging_hidden_params(batch.hidden_params))
     return redacted
