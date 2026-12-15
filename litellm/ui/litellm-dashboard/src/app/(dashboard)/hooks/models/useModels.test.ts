@@ -1425,7 +1425,7 @@ describe("useAutoRouterModelGroups", () => {
     });
 
     it("fetches deployments with includeTeamModels disabled and suppresses error toasts", async () => {
-      (modelInfoCall as any).mockResolvedValue({
+      const deploymentsResponse: PaginatedModelInfoResponse = {
         data: [
           { model_name: "model-A", model_info: { access_groups: ["group-X"] } },
           { model_name: "model-B", model_info: { access_groups: ["group-X"] } },
@@ -1434,7 +1434,8 @@ describe("useAutoRouterModelGroups", () => {
         current_page: 1,
         total_pages: 1,
         size: 1000,
-      });
+      };
+      (modelInfoCall as any).mockResolvedValue(deploymentsResponse);
 
       const { result } = renderHook(() => useModelAccessGroupMembers({ enabled: true }), { wrapper });
 

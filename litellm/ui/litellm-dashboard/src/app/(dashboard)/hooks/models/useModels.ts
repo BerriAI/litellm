@@ -292,7 +292,7 @@ export const useModelAccessGroupMembers = ({ enabled = true }: { enabled?: boole
   Error
 > => {
   const { accessToken, userId, userRole } = useAuthorized();
-  return useQuery<AutoRouterDeployment[], Error, ReadonlyMap<string, ReadonlySet<string>>>({
+  const options: UseQueryOptions<AutoRouterDeployment[], Error, ReadonlyMap<string, ReadonlySet<string>>> = {
     queryKey: modelKeys.list({
       filters: {
         scope: "accessGroupMembers",
@@ -308,7 +308,8 @@ export const useModelAccessGroupMembers = ({ enabled = true }: { enabled?: boole
     enabled: enabled && Boolean(accessToken && userId && userRole),
     select: selectModelAccessGroupMembers,
     staleTime: AUTO_ROUTER_LIST_STALE_MS,
-  });
+  };
+  return useQuery(options);
 };
 
 export const useInvalidateAutoRouters = (): (() => Promise<void>) => {

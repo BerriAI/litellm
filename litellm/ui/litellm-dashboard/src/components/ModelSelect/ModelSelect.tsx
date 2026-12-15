@@ -165,11 +165,8 @@ export const ModelSelect = (props: ModelSelectProps) => {
   // The org's ceiling rides on /team/info, which a team admin may read; /organization/info 403s for them.
   const organizationModels = team?.organization_models ?? organization?.models;
   const organizationHasAllProxyModels = organizationModels !== undefined && isUncappedModelCeiling(organizationModels);
-  const needsAccessGroupExpansion =
-    context === "team" &&
-    !showAllProxyModelsOverride &&
-    organizationModels !== undefined &&
-    !organizationHasAllProxyModels;
+  const isCappedOrgCeiling = organizationModels !== undefined && !organizationHasAllProxyModels;
+  const needsAccessGroupExpansion = context === "team" && !showAllProxyModelsOverride && isCappedOrgCeiling;
   const { data: accessGroupMembers, isLoading: isLoadingAccessGroupMembers } = useModelAccessGroupMembers({
     enabled: needsAccessGroupExpansion,
   });
