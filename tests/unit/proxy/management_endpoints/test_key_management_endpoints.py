@@ -1510,23 +1510,22 @@ async def test_key_info_returns_object_permission(monkeypatch):
         return_value=mock_key_info
     )
 
-    # Mock object permission record
-    mock_object_permission = MagicMock()
-    mock_object_permission.model_dump.return_value = {
-        "object_permission_id": test_object_permission_id,
-        "mcp_access_groups": ["test_group_1", "test_group_2"],
-        "mcp_servers": ["server_1"],
-        "vector_stores": ["vs_1", "vs_2"],
-        "agents": ["agent_1"],
-    }
-    mock_object_permission.dict.return_value = (
-        mock_object_permission.model_dump.return_value
-    )
-
-    # Mock find_unique for object permission lookup
-    mock_prisma_client.db.litellm_objectpermissiontable.find_unique = AsyncMock(
-        return_value=mock_object_permission
-    )
+    mock_prisma_client.db.query_raw.return_value = [
+        {
+            "permission": LiteLLM_ObjectPermissionTable(
+                object_permission_id=test_object_permission_id,
+                mcp_access_groups=["test_group_1", "test_group_2"],
+                mcp_servers=["server_1"],
+                vector_stores=["vs_1", "vs_2"],
+                agents=["agent_1"],
+                mcp_toolsets=[],
+                skills=[],
+                apps=[],
+            ).model_dump()
+            | {"mcp_auth_profiles": {"server_1": "reader"}},
+            "encoded_tools": '{"server_1":["lookup"]}',
+        }
+    ]
 
     # Create user API key dict
     user_api_key_dict = UserAPIKeyAuth(
@@ -1559,10 +1558,9 @@ async def test_key_info_returns_object_permission(monkeypatch):
     assert obj_perm["vector_stores"] == ["vs_1", "vs_2"]
     assert obj_perm["agents"] == ["agent_1"]
 
-    # Verify the object permission was actually queried from database
-    mock_prisma_client.db.litellm_objectpermissiontable.find_unique.assert_called_once_with(
-        where={"object_permission_id": test_object_permission_id}
-    )
+    assert obj_perm["mcp_tool_permissions"] == {"server_1": ["lookup"]}
+    assert "mcp_auth_profiles" not in obj_perm
+    assert result["info"]["mcp_auth_profiles"] == {"server_1": "reader"}
 
 
 def _stored_key_with_lifetime_spend(token: str, spend: float, total_spend: float) -> LiteLLM_VerificationToken:
@@ -1594,9 +1592,14 @@ async def test_key_info_returns_lifetime_total_spend_next_to_resettable_spend(mo
 @pytest.mark.asyncio
 async def test_list_keys_full_object_returns_lifetime_total_spend():
     mock_prisma_client = AsyncMock()
-    mock_prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(
-        return_value=[_stored_key_with_lifetime_spend(token="hashed_key", spend=0.0, total_spend=3.75)]
+    key: Final = _stored_key_with_lifetime_spend(token="hashed_key", spend=0.0, total_spend=3.75).model_copy(
+        update={"object_permission_id": "permission"}
     )
+    mock_prisma_client.db.litellm_objectpermissiontable.find_unique.return_value = LiteLLM_ObjectPermissionTable(
+        object_permission_id="permission"
+    )
+    mock_prisma_client.db.query_raw.return_value = []
+    mock_prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[key])
     mock_prisma_client.db.litellm_verificationtoken.count = AsyncMock(return_value=1)
 
     result = await list_key_helper(
@@ -1617,6 +1620,7 @@ async def test_list_keys_full_object_returns_lifetime_total_spend():
     assert isinstance(listed_key, UserAPIKeyAuth)
     assert listed_key.spend == 0.0
     assert listed_key.total_spend == 3.75
+    mock_prisma_client.db.query_raw.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -6868,7 +6872,7 @@ async def test_list_keys_with_expand_user():
         "key_alias": "key1",
         "models": ["gpt-4"],
     }
-    mock_key1 = MagicMock()
+    mock_key1 = MagicMock(object_permission_id=None)
     mock_key1.token = "token1"
     mock_key1.user_id = "user123"
     mock_key1.created_by = None
@@ -6884,7 +6888,7 @@ async def test_list_keys_with_expand_user():
         "key_alias": "key2",
         "models": ["gpt-3.5-turbo"],
     }
-    mock_key2 = MagicMock()
+    mock_key2 = MagicMock(object_permission_id=None)
     mock_key2.token = "token2"
     mock_key2.user_id = "user456"
     mock_key2.created_by = None
@@ -6952,6 +6956,7 @@ async def test_list_keys_with_expand_user():
             "admin_team_ids": None,
             "include_created_by_keys": False,
             "expand": ["user"],  # Test the expand parameter
+            "include_mcp_auth_profiles": True,
         }
 
         result = await list_key_helper(**args)
@@ -6959,6 +6964,7 @@ async def test_list_keys_with_expand_user():
         # Verify that keys were fetched
         mock_find_many_keys.assert_called_once()
         mock_count_keys.assert_called_once()
+        mock_prisma_client.db.query_raw.assert_not_awaited()
 
         # Verify that users were fetched
         # Note: Order doesn't matter for the 'in' query, so we just check that both user_ids are present
@@ -7009,7 +7015,7 @@ async def test_list_keys_with_expand_user_includes_created_by_user():
         "key_alias": "key1",
         "models": ["gpt-4"],
     }
-    mock_key1 = MagicMock()
+    mock_key1 = MagicMock(object_permission_id=None)
     mock_key1.token = "token1"
     mock_key1.user_id = "user123"
     mock_key1.created_by = "user789"
@@ -7063,6 +7069,7 @@ async def test_list_keys_with_expand_user_includes_created_by_user():
             "admin_team_ids": None,
             "include_created_by_keys": False,
             "expand": ["user"],
+            "include_mcp_auth_profiles": True,
         }
 
         result = await list_key_helper(**args)
@@ -8072,6 +8079,7 @@ async def _run_bulk_update_on_one_key(
     mock_prisma_client.tx = MagicMock()
     transaction: Final = mock_prisma_client.tx.return_value.__aenter__.return_value
     transaction.query_raw = AsyncMock(return_value=[key_in_db.model_dump()])
+    transaction.litellm_verificationtoken.find_unique = AsyncMock(return_value=key_in_db)
     transaction.litellm_verificationtoken.update = AsyncMock(return_value=key_in_db)
     _setup_update_key_mocks(monkeypatch, mock_prisma_client)
     if user_api_key_cache is not None:
@@ -8216,7 +8224,8 @@ async def test_bulk_update_keys_object_permission_is_granted_not_dropped(monkeyp
     """
     prisma = await _bulk_update_one_key(monkeypatch, {"object_permission": {"vector_stores": ["vs-1"]}})
 
-    upserted = prisma.db.litellm_objectpermissiontable.upsert.call_args.kwargs["data"]["create"]
+    transaction = prisma.tx.return_value.__aenter__.return_value
+    upserted = transaction.litellm_objectpermissiontable.upsert.call_args.kwargs["data"]["create"]
     assert upserted["vector_stores"] == ["vs-1"]
     written = _written_key_row(prisma)
     assert written["object_permission_id"] == upserted["object_permission_id"]
@@ -14146,7 +14155,19 @@ def test_enforce_upperbound_no_config_is_noop(monkeypatch):
 # --- Tests: _execute_virtual_key_regeneration enforces upperbound ---
 
 
-def _make_regenerate_mock_prisma():
+def _mock_guarded_write(client: AsyncMock, existing_key: LiteLLM_VerificationToken) -> None:
+    from litellm.proxy.utils import PrismaClient
+
+    client.jsonify_object = PrismaClient.jsonify_object.__get__(client)
+    client.tx = MagicMock()
+    transaction: Final = client.tx.return_value.__aenter__.return_value
+    transaction.query_raw = AsyncMock(return_value=[{"locked": 1}])
+    transaction.litellm_verificationtoken.find_unique = AsyncMock(return_value=existing_key)
+    transaction.litellm_verificationtoken.update = client.db.litellm_verificationtoken.update
+    transaction.litellm_objectpermissiontable = client.db.litellm_objectpermissiontable
+
+
+def _make_regenerate_mock_prisma(existing_key: LiteLLM_VerificationToken | None = None) -> AsyncMock:
     """Mock prisma client shaped for _execute_virtual_key_regeneration."""
 
     class DictLikeResult:
@@ -14168,6 +14189,9 @@ def _make_regenerate_mock_prisma():
     )
     mock_prisma_client.db.litellm_verificationtoken.create = AsyncMock(
         return_value=None
+    )
+    _mock_guarded_write(
+        mock_prisma_client, existing_key if existing_key is not None else _make_regenerate_existing_key()
     )
     mock_prisma_client.jsonify_object = MagicMock(side_effect=lambda data: data)
     return mock_prisma_client
@@ -14908,6 +14932,10 @@ def _record_object_permission_writes(mock_prisma_client: AsyncMock, events: list
         return MagicMock(object_permission_id=_OBJECT_PERMISSION_ID_AFTER_POLICY)
 
     mock_prisma_client.db.litellm_objectpermissiontable.upsert = AsyncMock(side_effect=upsert)
+    if isinstance(mock_prisma_client.tx, AsyncMock):
+        existing: Final = _policy_existing_team_key()
+        mock_prisma_client.db.litellm_verificationtoken.update = AsyncMock(return_value=existing)
+        _mock_guarded_write(mock_prisma_client, existing)
 
 
 def _recording_policy(events: list[str], allowed: bool):
@@ -14965,7 +14993,9 @@ async def test_update_key_fn_writes_the_object_permission_row_only_after_the_pol
 
     await _update_key_fn_with_object_permission(max_budget=50.0)
 
-    _assert_permission_row_written_after_policy(events, mock_prisma_client.update_data.await_args.kwargs["data"])
+    _assert_permission_row_written_after_policy(
+        events, mock_prisma_client.db.litellm_verificationtoken.update.await_args.kwargs["data"]
+    )
 
 
 @pytest.mark.asyncio
@@ -14993,7 +15023,9 @@ async def test_process_single_key_update_writes_the_object_permission_row_only_a
         mock_prisma_client, _update_with_object_permission(max_budget=50.0), _recording_policy(events, allowed=True)
     )
 
-    _assert_permission_row_written_after_policy(events, mock_prisma_client.update_data.await_args.kwargs["data"])
+    _assert_permission_row_written_after_policy(
+        events, mock_prisma_client.db.litellm_verificationtoken.update.await_args.kwargs["data"]
+    )
 
 
 @pytest.mark.asyncio
@@ -21817,6 +21849,8 @@ async def test_update_key_syncs_access_group_assigned_key_ids_in_both_directions
     raw_mock = _access_group_table_mocks(
         monkeypatch, mock_prisma_client, access_groups
     )
+    mock_prisma_client.db.litellm_verificationtoken.update = AsyncMock(return_value=key_in_db)
+    _mock_guarded_write(mock_prisma_client, key_in_db)
     _setup_update_key_mocks(monkeypatch, mock_prisma_client)
 
     with (
@@ -21949,6 +21983,8 @@ async def test_bulk_update_keys_syncs_access_group_assigned_key_ids(monkeypatch)
     mock_prisma_client = AsyncMock()
     mock_prisma_client.update_data = AsyncMock(return_value={"data": {}})
     _access_group_table_mocks(monkeypatch, mock_prisma_client, access_groups)
+    mock_prisma_client.db.litellm_verificationtoken.update = AsyncMock(return_value=key_in_db)
+    _mock_guarded_write(mock_prisma_client, key_in_db)
     _setup_update_key_mocks(monkeypatch, mock_prisma_client)
 
     with (
@@ -22204,6 +22240,8 @@ async def test_key_write_paths_revoke_the_key_cache_before_syncing_access_groups
     mock_prisma_client.db.query_raw = AsyncMock(
         side_effect=lambda *a, **k: order.append("sync") or []
     )
+    mock_prisma_client.db.litellm_verificationtoken.update = AsyncMock(return_value=key_in_db)
+    _mock_guarded_write(mock_prisma_client, key_in_db)
     _setup_update_key_mocks(monkeypatch, mock_prisma_client)
 
     with (
@@ -22269,6 +22307,8 @@ async def test_update_key_syncs_many_access_groups_in_one_statement_per_directio
     mock_prisma_client.db.litellm_verificationtoken.find_first = AsyncMock(return_value=None)
     mock_prisma_client.update_data = AsyncMock(return_value={"data": {}})
     raw_mock = _access_group_table_mocks(monkeypatch, mock_prisma_client, access_groups)
+    mock_prisma_client.db.litellm_verificationtoken.update = AsyncMock(return_value=key_in_db)
+    _mock_guarded_write(mock_prisma_client, key_in_db)
     _setup_update_key_mocks(monkeypatch, mock_prisma_client)
 
     with (
@@ -24250,7 +24290,7 @@ async def test_regenerate_requires_caller_in_project_team(
     expected_updates: int,
 ) -> None:
     existing_key: Final = LiteLLM_VerificationToken(token="abc123", user_id="caller-user", team_id=None)
-    mock_prisma_client: Final = _make_regenerate_mock_prisma()
+    mock_prisma_client: Final = _make_regenerate_mock_prisma(existing_key)
     mock_prisma_client.writer_db = MagicMock()
     mock_prisma_client.writer_db.litellm_projecttable = MagicMock()
     mock_prisma_client.writer_db.litellm_projecttable.find_unique = AsyncMock(
@@ -24614,7 +24654,9 @@ async def test_key_update_invalidates_cached_object_permission(monkeypatch):
     )
     updated_key = MagicMock()
     updated_key.model_dump.return_value = {"user_id": "user-123"}
-    mock_prisma_client.update_data = AsyncMock(return_value={"data": updated_key})
+    mock_prisma_client.writer_db.query_raw = AsyncMock(return_value=[])
+    mock_prisma_client.db.litellm_verificationtoken.update = AsyncMock(return_value=updated_key)
+    _mock_guarded_write(mock_prisma_client, existing_key_row)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
 
     user_api_key_cache = UserApiKeyCache()
@@ -24694,7 +24736,15 @@ async def test_key_regeneration_invalidates_cached_object_permission(
 
     stored_permissions = install_rust_auth_stores(monkeypatch).object_permission
     stored_permissions.seed(permission_id, _stored_row())
-    mock_prisma_client = _make_regenerate_mock_prisma()
+    existing_key: Final = _make_regenerate_existing_key().model_copy(
+        update={"object_permission_id": permission_id if key_has_permission else None}
+    )
+    mock_prisma_client: Final = _make_regenerate_mock_prisma(existing_key)
+    if key_has_permission:
+        snapshot: Final = [{"state": _stored_row().model_dump_json()}]
+        mock_prisma_client.writer_db.query_raw = AsyncMock(return_value=snapshot)
+        transaction: Final = mock_prisma_client.tx.return_value.__aenter__.return_value
+        transaction.query_raw = AsyncMock(side_effect=[snapshot, [{"locked": 1}]])
     mock_prisma_client.db.litellm_objectpermissiontable.find_unique = AsyncMock(side_effect=_row)
     mock_prisma_client.db.litellm_objectpermissiontable.upsert = AsyncMock(
         return_value=MagicMock(object_permission_id=permission_id)
@@ -24705,9 +24755,6 @@ async def test_key_regeneration_invalidates_cached_object_permission(
         lambda: UUID(permission_id),
     )
 
-    existing_key = _make_regenerate_existing_key()
-    if key_has_permission:
-        existing_key.object_permission_id = permission_id
     user_api_key_cache = UserApiKeyCache()
     assert (
         await get_object_permission(
@@ -24833,7 +24880,9 @@ async def test_key_update_evicts_object_permission_before_key_object(monkeypatch
     mock_prisma_client.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=existing_key_row)
     updated_key = MagicMock()
     updated_key.model_dump.return_value = {"user_id": "user-123"}
-    mock_prisma_client.update_data = AsyncMock(return_value={"data": updated_key})
+    mock_prisma_client.writer_db.query_raw = AsyncMock(return_value=[])
+    mock_prisma_client.db.litellm_verificationtoken.update = AsyncMock(return_value=updated_key)
+    _mock_guarded_write(mock_prisma_client, existing_key_row)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
 
     with patch(
@@ -25687,6 +25736,8 @@ async def test_update_key_audits_only_the_managed_fleet_limits(monkeypatch: pyte
     await drain_audit_tasks()
 
     assert response.status_code == 204
+    key_table.update_many.assert_awaited_once()
+    prisma_client.update_data.assert_not_called()
     audit_insert.assert_awaited_once()
     audit_row: Final = audit_insert.await_args.kwargs["data"]
     assert (audit_row["action"], audit_row["table_name"], audit_row["object_id"], audit_row["changed_by"]) == (

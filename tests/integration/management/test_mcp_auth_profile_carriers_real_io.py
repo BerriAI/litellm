@@ -28,7 +28,6 @@ from litellm.proxy._types import (
     ProxyException,
     RegenerateKeyRequest,
     UpdateCustomerRequest,
-    UpdateKeyRequest,
     UpdateProjectRequest,
     UpdateTeamRequest,
     UserAPIKeyAuth,
@@ -38,10 +37,8 @@ from litellm.proxy.auth.litellm_license import LicenseCheck
 from litellm.proxy.management_endpoints.customer_endpoints import new_end_user, update_end_user
 from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update, new_user, user_update
 from litellm.proxy.management_endpoints.key_management_endpoints import (
-    bulk_update_keys,
     generate_key_fn,
     regenerate_key_fn,
-    update_key_fn,
 )
 from litellm.proxy.management_endpoints.organization_endpoints import (
     new_organization,
@@ -57,7 +54,6 @@ from litellm.repositories.user_repository import UserRepository
 from litellm.router import Router
 from litellm.types.agents import AgentConfig, PatchAgentRequest
 from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkNewUserRequest, BulkUpdateUserRequest
-from litellm.types.proxy.management_endpoints.key_management_endpoints import BulkUpdateKeyRequest
 from litellm.types.proxy.management_endpoints.user_requests import UpdateUserRequest
 from tests.integration._support.database import scratch_database
 from tests.integration._support.prisma_clients import connected_proxy_prisma
@@ -370,11 +366,6 @@ def _team_update(team_id: str, sent: Sent) -> Mapping[str, object]:
 
 
 _UNWRITTEN: Final[Mapping[str, Callable[[Sent], Awaitable[object]]]] = {
-    "key-update": lambda sent: update_key_fn(
-        _request("/key/update"),
-        UpdateKeyRequest.model_validate({"key": "missing-key", "object_permission": sent}),
-        _ADMIN,
-    ),
     "key-regenerate": lambda sent: regenerate_key_fn(
         key="missing-key",
         data=RegenerateKeyRequest.model_validate({"object_permission": sent}),
@@ -420,20 +411,6 @@ async def test_a_carrier_route_that_does_not_write_grants_yet_refuses_any_sent_v
         await _UNWRITTEN[route](_sent(sent))
     assert _status(refused.value) == 400
     assert UNWRITTEN_GRANTS in _message(refused.value)
-    assert _counts(proxy) == before
-
-
-@pytest.mark.asyncio(loop_scope="module")
-@pytest.mark.parametrize("sent", sorted(_SENT))
-async def test_a_bulk_key_update_refuses_any_sent_value_per_key_and_writes_nothing(proxy: str, sent: str) -> None:
-    before: Final = _counts(proxy)
-
-    result: Final = await bulk_update_keys(
-        BulkUpdateKeyRequest.model_validate({"keys": [{"key": "missing-key", "object_permission": _sent(sent)}]}),
-        _ADMIN,
-    )
-
-    assert [failed.failed_reason for failed in result.failed_updates] == [UNWRITTEN_GRANTS]
     assert _counts(proxy) == before
 
 
