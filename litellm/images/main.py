@@ -129,9 +129,9 @@ def _get_ImageEditRequestUtils() -> type["ImageEditRequestUtils"]:
     return _ImageEditRequestUtils_cache
 
 
-def _without_extra_headers_in_extra_body(optional_params: dict[str, object]) -> dict[str, object]:
-    extra_body: Final = optional_params.get("extra_body")
-    if not isinstance(extra_body, Mapping) or "extra_headers" not in extra_body:
+def _without_extra_headers_in_extra_body(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+    extra_body: Final = _OPTIONAL_OBJECT_DICT_ADAPTER.validate_python(optional_params.get("extra_body"))
+    if extra_body is None or "extra_headers" not in extra_body:
         return optional_params
     body_fields: Final = {key: value for key, value in extra_body.items() if key != "extra_headers"}
     return {
@@ -527,7 +527,7 @@ def image_generation(
                 azure_ad_token=azure_ad_token,
                 azure_ad_token_provider=_token_provider_of(azure_ad_token_provider),
                 logging_obj=litellm_logging_obj,
-                optional_params=_without_extra_headers_in_extra_body(optional_params),
+                optional_params=dict(_without_extra_headers_in_extra_body(optional_params)),
                 model_response=model_response,
                 api_version=api_version,
                 aimg_generation=aimg_generation,
@@ -646,7 +646,7 @@ def image_generation(
                 azure_ad_token=None,
                 azure_ad_token_provider=_token_provider_of(azure_ad_token_provider),
                 logging_obj=litellm_logging_obj,
-                optional_params=_without_extra_headers_in_extra_body(optional_params),
+                optional_params=dict(_without_extra_headers_in_extra_body(optional_params)),
                 model_response=model_response,
                 api_version=api_version,
                 aimg_generation=aimg_generation,
@@ -685,7 +685,7 @@ def image_generation(
                 api_base=api_base,
                 logging_obj=litellm_logging_obj,
                 optional_params=(
-                    sdk_optional_params
+                    dict(sdk_optional_params)
                     if sdk_max_retries is None
                     else {**sdk_optional_params, "max_retries": sdk_max_retries}
                 ),
