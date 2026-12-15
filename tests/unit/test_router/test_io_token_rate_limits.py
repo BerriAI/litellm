@@ -2165,7 +2165,6 @@ def _async_invoke(bedrock_model: str) -> str:
             {"input_type": "video"},
         ),
         (_media_embedding_model("oci", "image"), _png_data_uri(512, 512, 60_000), {"input_type": "image"}),
-        (_media_embedding_model("empiriolabs"), _png_data_uri(512, 512, 60_000), {}),
         (_media_embedding_model("nvidia_nim"), _png_data_uri(512, 512, 60_000), {}),
     ],
     ids=[
@@ -2176,7 +2175,6 @@ def _async_invoke(bedrock_model: str) -> str:
         "marengo_video",
         "marengo_2_video",
         "oci_image",
-        "empiriolabs_image",
         "nvidia_nim_image",
     ],
 )
@@ -2376,17 +2374,49 @@ async def test_a_voyage_image_in_a_content_block_counts_its_pixels_toward_itpm(b
     assert reserved in range(2_194, 2_300)
 
 
-@pytest.mark.asyncio
-async def test_a_data_uri_voyage_reads_as_a_plain_string_counts_as_text_toward_itpm() -> None:
-    set_io_token_rate_limit_request_kwargs(
-        {"input": [_png_data_uri(1280, 960, 200_000)], "metadata": {}},
-        opens_responses_socket=False,
-        metadata_channel="metadata",
-    )
+_PHOTO: Final = _png_data_uri(1280, 960, 200_000)
 
-    # Voyage billed voyage-multimodal-3.5 32,000 text tokens for a data URI sent as text (live API, 2026-12-14)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "image_item"),
+    [
+        ("voyage", {"content": [{"type": "image_base64", "image_base64": _PHOTO}]}),
+        ("empiriolabs", {"image": _PHOTO}),
+    ],
+    ids=["voyage", "empiriolabs"],
+)
+async def test_a_data_uri_counts_toward_itpm_as_text_in_a_plain_string_and_as_an_image_in_an_object(
+    provider: str, image_item: Mapping[str, object]
+) -> None:
+    deployment: Final = {
+        "litellm_params": {"model": _media_embedding_model(provider), "itpm": 30_000},
+        "model_info": {"id": f"{provider}-itpm-{uuid4().hex}"},
+    }
+
+    # Voyage billed voyage-multimodal-3.5 32,000 text tokens for a data URI sent as text (live API, 2026-12-14), and
+    # EmpirioLabs billed skylark-embedding-vision 41,143 text tokens for a 512x512 JPEG one (live API, 2026-12-15)
     with pytest.raises(litellm.RateLimitError, match="ITPM limit=30000"):
-        await async_io_token_pre_call_check(_memory_usage(), _voyage_deployment(30_000))
+        await _itpm_reserved([_PHOTO], deployment)
+    assert await _itpm_reserved([image_item], deployment) in range(1, 30_000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url_item", "deployment"),
+    [
+        ({"content": [{"type": "image_url", "image_url": _IMAGE_URL}]}, _voyage_deployment(20_000)),
+        ({"image": _IMAGE_URL}, _jina_omni_deployment(1_000)),
+    ],
+    ids=["voyage", "jina_omni"],
+)
+async def test_an_image_given_only_by_url_is_admitted_under_an_itpm_an_ordinary_photo_fits_under(
+    url_item: Mapping[str, object], deployment: Mapping[str, object]
+) -> None:
+    reserved: Final = await _itpm_reserved([url_item], deployment)
+
+    # Voyage billed voyage-multimodal-3.5 1,872 tokens for a 1024x1024 PNG URL (live API, 2026-12-15)
+    assert reserved in range(1, 1_000)
 
 
 def _router_with_itpm_100() -> Router:

@@ -452,6 +452,7 @@ _PIXEL_IMAGE_TOKEN_COSTS: Final = MappingProxyType(
         "voyage-multimodal-3.5": (560, 16_000_000),
     }
 )
+_SMALLEST_IMAGE: Final = (1, 1)
 _BOUNDED_PATCH_IMAGE_TOKENS: Final = MappingProxyType(
     {
         "jina-embeddings-v5-omni-small": (256, 1280),
@@ -731,15 +732,16 @@ def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None,
     cohere_policy: Final = _COHERE_EMBED_IMAGE_POLICIES.get(family)
     if cohere_policy is not None:
         return _cohere_image_tokens(dimensions, cohere_policy)
+    sized: Final = _SMALLEST_IMAGE if dimensions is None and data.startswith(("https://", "http://")) else dimensions
     grid: Final = _GRID_IMAGE_TOKEN_COSTS.get(family)
     if grid is not None:
-        return _grid_image_tokens(grid, dimensions, data)
+        return _grid_image_tokens(grid, sized, data)
     pixel_costs: Final = _PIXEL_IMAGE_TOKEN_COSTS.get(family)
     if pixel_costs is not None:
-        return _pixel_image_tokens(pixel_costs, dimensions)
+        return _pixel_image_tokens(pixel_costs, sized)
     patch_bounds: Final = _BOUNDED_PATCH_IMAGE_TOKENS.get(family)
     if patch_bounds is not None:
-        return _bounded_patch_image_tokens(patch_bounds, dimensions)
+        return _bounded_patch_image_tokens(patch_bounds, sized)
     anthropic_limits: Final = _ANTHROPIC_IMAGE_LIMITS.get(family)
     if anthropic_limits is not None:
         return _anthropic_image_tokens(dimensions, anthropic_limits)
@@ -838,11 +840,9 @@ def estimate_media_block_tokens(block: Mapping[str, object], models: Sequence[st
             )
 
 
-_PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS: Final = frozenset(
-    {"vertex_ai", "gemini", "azure_ai", "jina_ai", "empiriolabs", "nvidia_nim"}
-)
+_PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS: Final = frozenset({"vertex_ai", "gemini", "azure_ai", "jina_ai", "nvidia_nim"})
 
-_DataUriMediaScope: TypeAlias = Literal["per_item", "whole_batch", "content_blocks"]
+_DataUriMediaScope: TypeAlias = Literal["per_item", "whole_batch", "object_items"]
 
 
 def _is_pdf_block(block: Mapping[str, object]) -> bool:
@@ -887,8 +887,8 @@ def _data_uri_media_scope(
     match provider:
         case "cohere":
             return "whole_batch"
-        case "voyage":
-            return "content_blocks"
+        case "voyage" | "empiriolabs":
+            return "object_items"
         case "oci":
             return "per_item" if input_type is not None and input_type.lower() == "image" else None
         case _:
@@ -952,7 +952,7 @@ def _prices_embedding_media(
         bool(models)
         and None not in scopes
         and ("whole_batch" not in scopes or embedding_input_is_all_media(value))
-        and ("content_blocks" not in scopes or not embedding_input_holds_data_uri_text(value))
+        and ("object_items" not in scopes or not embedding_input_holds_data_uri_text(value))
     )
 
 

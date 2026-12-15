@@ -5,6 +5,7 @@ Unit Tests for the max parallel request limiter v3 for the proxy
 import asyncio
 import base64
 import logging
+import random
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
@@ -1602,11 +1603,12 @@ async def test_embedding_media_no_deployment_prices_refunds_its_tpm_reservation_
     assert counted == 0
 
 
-def _png_data_uri(width: int, height: int) -> str:
+def _png_data_uri(width: int, height: int, padding_bytes: int = 0) -> str:
     header: Final = (
         b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + width.to_bytes(4, "big") + height.to_bytes(4, "big")
     )
-    return "data:image/png;base64," + base64.b64encode(header + b"\x08\x06\x00\x00\x00").decode()
+    padding: Final = random.Random(padding_bytes).randbytes(padding_bytes)
+    return "data:image/png;base64," + base64.b64encode(header + b"\x08\x06\x00\x00\x00" + padding).decode()
 
 
 @pytest.mark.asyncio
@@ -1634,6 +1636,34 @@ async def test_an_image_a_jina_model_bills_by_its_pixels_is_refused_past_the_key
             user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("jina-image-key"), tpm_limit=1_000),
             cache=cache,
             data={"model": "jina-image", "input": [image_input]},
+            call_type="aembedding",
+        )
+
+    assert exc_info.value.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_a_data_uri_empiriolabs_reads_as_a_plain_string_is_refused_past_the_key_tpm_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", raising=False)
+    empiriolabs_model: Final = next(
+        name
+        for name, info in litellm.model_cost.items()
+        if info.get("litellm_provider") == "empiriolabs" and info.get("supports_embedding_image_input")
+    )
+    cache: Final = DualCache()
+    handler: Final = NativeLimiter(
+        internal_usage_cache=InternalUsageCache(cache),
+        media_model_resolver=lambda _model, _team_id: (empiriolabs_model,),
+    )
+
+    # EmpirioLabs billed skylark-embedding-vision 41,143 text tokens for a 512x512 JPEG data URI string (2026-12-15)
+    with pytest.raises(HTTPException) as exc_info:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("empiriolabs-string-key"), tpm_limit=10_000),
+            cache=cache,
+            data={"model": "empiriolabs-image", "input": [_png_data_uri(512, 512, 60_000)]},
             call_type="aembedding",
         )
 
