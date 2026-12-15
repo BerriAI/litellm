@@ -241,8 +241,10 @@ async def test_sdk_embedding_reports_a_non_json_upstream_body_as_a_bad_gateway(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, asynchronous: bool
 ) -> None:
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
-    sign_in_page: Final = "\n\n<html><title>Sign in</title></html>"
-    respx_mock.post("http://ollama.test/api/embed").respond(200, text=sign_in_page)
+    sign_in_page: Final = "\n\n<html><title>Sign in</title>Read timed out</html>"
+    respx_mock.post("http://ollama.test/api/embed").respond(
+        200, text=sign_in_page, headers={"Set-Cookie": "gateway_session=refreshed"}
+    )
 
     async def embed() -> EmbeddingResponse:
         if asynchronous:
@@ -256,7 +258,7 @@ async def test_sdk_embedding_reports_a_non_json_upstream_body_as_a_bad_gateway(
 
     assert raised.value.status_code == 502
     assert "answered HTTP 200 with a body that is not JSON" in raised.value.message, raised.value.message
-    assert repr(sign_in_page) in raised.value.message, raised.value.message
+    assert "set-cookie" not in httpx.Headers(raised.value.litellm_response_headers)
 
 
 @pytest.fixture
