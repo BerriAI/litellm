@@ -9942,13 +9942,18 @@ def speech(
             or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
         )
 
-        headers = headers or litellm.headers
+        request_headers: Final = {
+            **(headers or litellm.headers or {}),
+            **(_FORWARDED_HEADERS_ADAPTER.validate_python(extra_headers) or {}),
+        }
 
         response = openai_chat_completions.audio_speech(
             model=model,
             input=input,
             voice=voice,
-            optional_params=optional_params,
+            optional_params={**optional_params, "extra_headers": request_headers}
+            if request_headers
+            else optional_params,
             api_key=api_key,
             api_base=api_base,
             organization=organization,
