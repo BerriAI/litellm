@@ -432,11 +432,11 @@ async def _migrate(
         return NothingToMigrate.NO_DATABASE
     if change.from_key == change.to_key:
         return NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY
+    if change.refused_when_database_stores_salt_key and await _database_stores_salt_key(database):
+        raise SaltKeyStoredInDatabaseError
     found: Final = await count_values_encrypted_with(database, change.from_key)
     if found == 0:
         return NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY
-    if change.refused_when_database_stores_salt_key and await _database_stores_salt_key(database):
-        raise SaltKeyStoredInDatabaseError
     log(f"Re-encrypting {found} stored value(s) from the {change.variable} key to the {change.new_key}.")
     migrated: Final = Migrated(
         migrated=await reencrypt_stored_values(database, from_key=change.from_key, to_key=change.to_key) or 0,

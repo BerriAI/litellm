@@ -968,6 +968,36 @@ async def test_boot_refuses_the_salt_key_migration_when_the_database_stores_a_sa
 
 
 @pytest.mark.asyncio
+async def test_a_restart_refuses_a_stored_salt_key_when_everything_is_already_on_the_new_salt_key() -> None:
+    tables: Final = _seeded_tables()
+    database: Final = _FakeDatabase(tables)
+    environ: Final = {MIGRATE_FROM_SALT_KEY_ENV_VAR: PREVIOUS_KEY, SALT_KEY_ENV_VAR: NEW_SALT_KEY}
+    first_boot: Final = await migrate_from_salt_key_if_requested(
+        environ=environ,
+        master_key=NEW_KEY,
+        connected_database=lambda: database,
+        log=lambda _: None,
+        raise_unless_tolerated=_raise,
+    )
+    assert first_boot == Migrated(migrated=_VALUES_UNDER_THE_PREVIOUS_KEY, remaining=0)
+    tables["LiteLLM_Config"][0]["param_value"] = {SALT_KEY_ENV_VAR: _encrypted("a-stored-salt-key", NEW_SALT_KEY)}
+    before_restart: Final = copy.deepcopy(tables)
+    writes_before_restart: Final = list(database.writes)
+
+    with pytest.raises(SaltKeyStoredInDatabaseError):
+        await migrate_from_salt_key_if_requested(
+            environ=environ,
+            master_key=NEW_KEY,
+            connected_database=lambda: database,
+            log=lambda _: None,
+            raise_unless_tolerated=_tolerate,
+        )
+
+    assert tables == before_restart
+    assert database.writes == writes_before_restart
+
+
+@pytest.mark.asyncio
 async def test_a_null_stored_salt_key_is_never_applied_so_the_salt_key_migration_runs() -> None:
     tables: Final = _seeded_tables()
     tables["LiteLLM_Config"][0]["param_value"] = {SALT_KEY_ENV_VAR: None}
