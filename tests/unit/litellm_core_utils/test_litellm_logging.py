@@ -3097,19 +3097,19 @@ class TestRetrieveBatchCostPassesModelIdentity:
         _use_vertex_batch_test_env(monkeypatch, {"VERTEXAI_LOCATION": "us-central1"})
         recorder: Final = _BatchSpendRecorderSlowToPrepareItsFirstLog()
         monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
-        monkeypatch.setattr(
-            logging_module,
-            "handle_completed_batch",
-            AsyncMock(
-                return_value=BatchCostUsageResult(
-                    cost=0.75,
+        price: Final = AsyncMock(
+            side_effect=[
+                BatchCostUsageResult(
+                    cost=cost,
                     usage=Usage(prompt_tokens=20000, completion_tokens=5000, total_tokens=25000),
                     models=["fake-regional-batch-model"],
                     successful_requests=20000,
                     failed_requests=0,
                 )
-            ),
+                for cost in (0.75, 0.9)
+            ]
         )
+        monkeypatch.setattr(logging_module, "handle_completed_batch", price)
         logging_obj: Final = _batch_read_logging("late-deadline-batch-call", {"vertex_project": "proj-1"})
         success_callback: Final = asyncio.ensure_future(
             logging_obj.async_success_handler(result=_finished_batch("late-deadline-batch"))
@@ -3122,6 +3122,7 @@ class TestRetrieveBatchCostPassesModelIdentity:
 
         assert success_callback.cancelled()
         assert logged["response_cost"] == 0.75
+        assert price.await_count == 1
         assert recorder.logged.empty()
 
     @pytest.mark.asyncio

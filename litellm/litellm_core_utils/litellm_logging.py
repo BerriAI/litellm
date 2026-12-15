@@ -1700,6 +1700,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._async_success_enqueued: bool = False
         self._sync_success_scheduled: bool = False
         self._batch_pricing_to_log: asyncio.Future[BatchCostUsageResult] | None = None
+        self._batch_pricing_waited_on: asyncio.Future[BatchCostUsageResult] | None = None
         self._held_sync_success: _HeldSyncSuccess | None = None
         self.on_detached_stream_failure: Callable[[Logging, Exception], Awaitable[None]] | None = None
         self._stream_failure_claimed: bool = False
@@ -5294,6 +5295,7 @@ class Logging(LiteLLMLoggingBaseClass):
         pricing: asyncio.Future[BatchCostUsageResult],
     ) -> None:
         if not _batch_pricing_failed(pricing):
+            self._batch_pricing_waited_on = pricing
             GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
                 self.async_success_handler(result=result, start_time=start_time, end_time=end_time)
             )
@@ -5312,6 +5314,43 @@ class Logging(LiteLLMLoggingBaseClass):
     def _litellm_metadata_flag_is_set(self, key: str) -> bool:
         litellm_metadata: Final = (self.litellm_params or {}).get("litellm_metadata") or {}
         return litellm_metadata.get(key, False) is True
+
+    async def _admit_finished_batch_pricing(
+        self, finished_batch: LiteLLMBatch, batch_provider: str | None
+    ) -> "asyncio.Future[BatchCostUsageResult]":
+        deployment_model: Final = self.get_deployment_model_for_cost()
+        batch_litellm_params: Final = _LITELLM_PARAMS.validate_python(
+            self.litellm_params  # pyright: ignore[reportUnknownMemberType]  # Logging.litellm_params is untyped
+        )
+        batch_vertex_location: Final = resolve_vertex_batch_location_for_cost(
+            custom_llm_provider=batch_provider,
+            litellm_params=batch_litellm_params,
+            model=deployment_model,
+        )
+        admitted: Final = await admit_batch_pricing(
+            key=json.dumps(
+                (
+                    batch_provider,
+                    finished_batch.id,
+                    finished_batch.output_file_id,
+                    deployment_model,
+                    self.get_router_model_id(),
+                    batch_vertex_location,
+                    get_litellm_params_sensitive_credential_hash(batch_litellm_params),
+                )
+            ),
+            price=lambda: handle_completed_batch(
+                batch=finished_batch,
+                custom_llm_provider=self.custom_llm_provider,
+                model_name=deployment_model,
+                litellm_params=batch_litellm_params,
+                model_info=self.get_router_deployment_model_info(),
+                vertex_location=batch_vertex_location,
+            ),
+        )
+        if admitted.started_here:
+            self._batch_pricing_to_log = admitted.priced
+        return admitted.priced
 
     def _attribute_batch_without_a_model(self, batch_models: Sequence[str]) -> None:
         if self.get_deployment_model_for_cost() or not batch_models:
@@ -5979,39 +6018,12 @@ class Logging(LiteLLMLoggingBaseClass):
             elif should_compute_batch_data:
                 finished_batch: Final = result
                 batch_provider: Final = _OPTIONAL_STR.validate_python(self.custom_llm_provider)
-                deployment_model: Final = self.get_deployment_model_for_cost()
-                batch_litellm_params: Final = _LITELLM_PARAMS.validate_python(
-                    self.litellm_params  # pyright: ignore[reportUnknownMemberType]  # Logging.litellm_params is untyped
+                finished_batch_pricing: Final = (
+                    self._batch_pricing_waited_on
+                    if self._batch_pricing_waited_on is not None
+                    else await self._admit_finished_batch_pricing(finished_batch, batch_provider)
                 )
-                batch_vertex_location: Final = resolve_vertex_batch_location_for_cost(
-                    custom_llm_provider=batch_provider,
-                    litellm_params=batch_litellm_params,
-                    model=deployment_model,
-                )
-                admitted: Final = await admit_batch_pricing(
-                    key=json.dumps(
-                        (
-                            batch_provider,
-                            finished_batch.id,
-                            finished_batch.output_file_id,
-                            deployment_model,
-                            self.get_router_model_id(),
-                            batch_vertex_location,
-                            get_litellm_params_sensitive_credential_hash(batch_litellm_params),
-                        )
-                    ),
-                    price=lambda: handle_completed_batch(
-                        batch=finished_batch,
-                        custom_llm_provider=self.custom_llm_provider,
-                        model_name=deployment_model,
-                        litellm_params=self.litellm_params,
-                        model_info=self.get_router_deployment_model_info(),
-                        vertex_location=batch_vertex_location,
-                    ),
-                )
-                if admitted.started_here:
-                    self._batch_pricing_to_log = admitted.priced
-                batch_result: Final = copy.deepcopy(await asyncio.shield(admitted.priced))
+                batch_result: Final = copy.deepcopy(await asyncio.shield(finished_batch_pricing))
                 models_in_batch: Final = frozenset(batch_result.models)
                 if (batch_provider or "").startswith("vertex_ai") and len(models_in_batch) == 1:
                     self.model_call_details["model"] = next(iter(models_in_batch))
