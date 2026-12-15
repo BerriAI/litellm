@@ -231,10 +231,15 @@ def _provider_mapped_params(
 
 
 def _param_mapping_model(config: BaseResponsesAPIConfig, model: str, base_model: str | None) -> str:
-    """The catalogued base model of a deployment whose name is not its model, else the name itself."""
+    """The catalogued base model of a deployment whose name is not its model, else the name itself.
+
+    An o-series base model keeps the name, because Azure picks its o-series config from the deployment name.
+    """
     from litellm.utils import has_catalog_entry
 
     if not base_model or not config.deployment_names_wrap_openai_models():
+        return model
+    if litellm.openaiOSeriesConfig.is_model_o_series_model(model=base_model):
         return model
     return base_model if has_catalog_entry(base_model, config.custom_llm_provider.value) else model
 

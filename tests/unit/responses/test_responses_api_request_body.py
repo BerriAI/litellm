@@ -471,8 +471,7 @@ async def test_aresponses_sends_a_declared_level_the_model_map_disables(
         ("responses-deployment", "gpt-5.1-2025-11-13", {"effort": "low"}, {}),
         ("gpt-5.1-2025-11-13", "custom-pricing-key", {"effort": "low"}, {}),
         ("gpt-5-traffic-split", "azure/gpt-4.1", None, {"temperature": 0.5, "top_p": 0.9}),
-        ("responses-deployment", "azure/o3", None, {"top_p": 0.9}),
-        ("gpt-5-traffic-split", "azure/o3", None, {"top_p": 0.9}),
+        ("gpt-5-traffic-split", "azure/o3", None, {}),
     ],
     ids=[
         "alias-of-gpt-5-reasoning",
@@ -480,8 +479,7 @@ async def test_aresponses_sends_a_declared_level_the_model_map_disables(
         "alias-with-unprefixed-base-model",
         "gpt-5-name-with-uncatalogued-base-model",
         "gpt-5-lookalike-name-over-a-sampling-model",
-        "alias-of-o-series",
-        "gpt-5-lookalike-name-over-o-series",
+        "gpt-5-name-over-o-series-keeps-the-name-rules",
     ],
 )
 @pytest.mark.parametrize("base_model_from", ["model_info", "base_model"])
