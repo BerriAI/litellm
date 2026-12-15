@@ -1109,8 +1109,11 @@ def codex_model_sync_args(
 
 _OPENCODE_STATUS_TIMEOUT_SECONDS: Final = 10.0
 _OPENCODE_RESTART_TIMEOUT_SECONDS: Final = 30.0
-_OPENCODE_SERVERLESS_FLAGS: Final = frozenset({"--standalone", "--server", "--help", "-h", "--version", "-v"})
+_OPENCODE_SERVERLESS_FLAGS: Final = frozenset(
+    {"--standalone", "--server", "--help", "-h", "--version", "-v", "--completions"}
+)
 _OPENCODE_SERVERLESS_COMMANDS: Final = frozenset({"acp", "pair", "serve", "service", "uninstall", "update", "upgrade"})
+_OPENCODE_VALUE_FLAGS: Final = frozenset({"--prompt", "-p", "--session", "-s", "--log-level"})
 _JSON_ADAPTER: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 
 
@@ -1137,7 +1140,15 @@ def _write_fingerprint(path_of: Callable[[], Path], fingerprint: str) -> None:
 def _uses_opencode_service(args: Sequence[str]) -> bool:
     if any(arg.split("=", 1)[0] in _OPENCODE_SERVERLESS_FLAGS for arg in args):
         return False
-    return next((arg for arg in args if not arg.startswith("-")), None) not in _OPENCODE_SERVERLESS_COMMANDS
+    subcommand: Final = next(
+        (
+            arg
+            for previous, arg in zip(("", *args), args)
+            if not arg.startswith("-") and previous not in _OPENCODE_VALUE_FLAGS
+        ),
+        None,
+    )
+    return subcommand not in _OPENCODE_SERVERLESS_COMMANDS
 
 
 def _canonical_json(text: str) -> str:

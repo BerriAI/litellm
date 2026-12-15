@@ -2719,8 +2719,28 @@ class TestOpencodeServiceRestart:
 
     @pytest.mark.parametrize(
         "user_args",
-        [["run", "x"], [], ["~/proj"], ["--model", "litellm/gpt", "models"]],
-        ids=["run", "tui", "tui_in_directory", "models"],
+        [
+            ["run", "x"],
+            [],
+            ["~/proj"],
+            ["--model", "litellm/gpt", "models"],
+            ["--prompt", "update"],
+            ["-p", "upgrade"],
+            ["-s", "serve"],
+            ["--session", "pair"],
+            ["--log-level", "debug", "run", "x"],
+        ],
+        ids=[
+            "run",
+            "tui",
+            "tui_in_directory",
+            "models",
+            "prompt_named_like_a_subcommand",
+            "short_prompt_named_like_a_subcommand",
+            "session_named_like_a_subcommand",
+            "long_session_named_like_a_subcommand",
+            "log_level_before_run",
+        ],
     )
     def test_a_running_background_server_restarts_with_the_launch_env_before_opencode_opens(
         self, user_args, fingerprint
@@ -2747,6 +2767,9 @@ class TestOpencodeServiceRestart:
             ["serve"],
             ["upgrade"],
             ["acp"],
+            ["--log-level", "debug", "serve"],
+            ["-p", "x", "service", "status"],
+            ["--completions", "zsh"],
         ],
     )
     def test_a_launch_that_never_uses_the_background_server_leaves_it_alone(self, user_args, fingerprint):
