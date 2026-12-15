@@ -6874,13 +6874,13 @@ async def test_cold_storage_key_names_the_team_and_key_folders_the_azure_data_la
     monkeypatch.delenv("AZURE_STORAGE_USE_KEY_PREFIX", raising=False)
     for name, value in settings.items():
         monkeypatch.setenv(name, value)
-    logger = AzureBlobStorageLogger()
+    logger: Final = AzureBlobStorageLogger()
     monkeypatch.setattr(litellm, "cold_storage_custom_logger", "azure_storage")
-    monkeypatch.setattr(
-        litellm.logging_callback_manager, "get_active_custom_logger_for_callback_name", lambda name: logger
-    )
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    for registered in ("success_callback", "failure_callback", "_async_success_callback", "_async_failure_callback"):
+        monkeypatch.setattr(litellm, registered, [])
 
-    metadata = StandardLoggingPayloadSetup.get_standard_logging_metadata(
+    metadata: Final = StandardLoggingPayloadSetup.get_standard_logging_metadata(
         metadata={"user_api_key_team_alias": "analytics", "user_api_key_alias": "svc/prod"},
         start_time=dt_object(2025, 1, 15, 10, 30, 45, 123456, datetime.timezone.utc),
         response_id="chatcmpl-test-12345",

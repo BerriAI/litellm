@@ -1037,6 +1037,10 @@ def _request_from_a_key(team_alias: object, key_alias: object) -> StandardLoggin
         ),
         pytest.param(("TEAM", "KEY"), "R&D #1?", "svc", "R&D #1?/svc/", id="url-separators-stay-in-the-name"),
         pytest.param(("TEAM", "KEY"), "ops\\eu", "svc\tprod\n", "ops_eu/svc_prod_/", id="backslash-and-control-chars"),
+        pytest.param(
+            ("TEAM", "KEY"), "Ops\x81EU\x9f", "svc\x7fprod", "Ops_EU_/svc_prod/", id="c1-controls-azure-rejects"
+        ),
+        pytest.param(("TEAM", "KEY"), "ops\ud800eu", "svc", "ops?eu/svc/", id="lone-surrogate"),
         pytest.param(("TEAM", "KEY"), "é" * 200, "svc", f"{'é' * 127}/svc/", id="cut-to-255-bytes-on-a-character"),
         pytest.param(("TEAM", "KEY"), "..", "=", "", id="dot-or-empty-once-cleaned"),
         pytest.param(("TEAM", "KEY"), 42, ["svc"], "", id="not-text"),

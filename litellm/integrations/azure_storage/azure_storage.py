@@ -41,7 +41,9 @@ from litellm.types.utils import StandardAuditLogPayload, StandardLoggingPayload
 AZURE_STORAGE_TOKEN_SCOPE: Final = "https://storage.azure.com/.default"
 _ADLS_SAFE_NAME: Final = str.maketrans("/", "_", "=")
 _DOT_OR_EMPTY_SEGMENTS: Final = frozenset(("", ".", ".."))
-_FOLDER_NAME: Final = str.maketrans({"=": None, "/": "_", "\\": "_", **{chr(code): "_" for code in (*range(32), 127)}})
+_FOLDER_NAME: Final = str.maketrans(
+    {"=": None, "/": "_", "\\": "_", **{chr(code): "_" for code in (*range(32), *range(127, 160))}}
+)
 _MAX_FOLDER_NAME_BYTES: Final = 255
 
 
@@ -62,12 +64,15 @@ _COLD_STORAGE_READ_TIMEOUT_SECONDS: Final = 5.0
 
 
 def _alias_folder(alias: object) -> str | None:
-    """An alias as one folder name the Data Lake service accepts: `=` is dropped, `/`, `\\` and control characters
-    become `_`, and the name is cut to 255 bytes. An unset alias, or one left empty, `.` or `..`, names no folder"""
+    """An alias as one folder name the Data Lake service accepts: `=` is dropped, `/`, `\\` and C0 and C1 control
+    characters become `_`, a lone surrogate becomes `?`, and the name is cut to 255 bytes. An unset alias, or one left
+    empty, `.` or `..`, names no folder"""
     if not isinstance(alias, str):
         return None
     folder: Final = (
-        alias.translate(_FOLDER_NAME).encode("utf-8")[:_MAX_FOLDER_NAME_BYTES].decode("utf-8", errors="ignore")
+        alias.translate(_FOLDER_NAME)
+        .encode("utf-8", errors="replace")[:_MAX_FOLDER_NAME_BYTES]
+        .decode("utf-8", errors="ignore")
     )
     return None if folder in _DOT_OR_EMPTY_SEGMENTS else folder
 
