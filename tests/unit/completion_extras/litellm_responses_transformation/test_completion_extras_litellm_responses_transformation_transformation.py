@@ -1574,8 +1574,10 @@ def test_bridged_chat_stream_carries_the_annotations_the_non_stream_reply_has(
         whole: Final = litellm.completion(**request).choices[0].message
         chunks: Final = list(litellm.completion(**request, stream=True))
 
-    deltas: Final = [choice.delta for chunk in chunks for choice in chunk.choices]
-    streamed: Final = [a for delta in deltas for a in (getattr(delta, "annotations", None) or ())]
+    deltas: Final = [choice.delta for choice in itertools.chain.from_iterable(chunk.choices for chunk in chunks)]
+    streamed: Final = list(
+        itertools.chain.from_iterable(getattr(delta, "annotations", None) or () for delta in deltas)
+    )
     streamed_text: Final = "".join(delta.content or "" for delta in deltas)
     rebuilt: Final = litellm.stream_chunk_builder(chunks=chunks).choices[0].message
 
