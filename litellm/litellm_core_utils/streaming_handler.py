@@ -313,6 +313,15 @@ def _response_choice_index(response_obj: Mapping[str, object]) -> int:
     return _upstream_choice_index(response_obj.get("original_chunk"))
 
 
+def _tool_calling_choice_indices(upstream_choices: Sequence[object]) -> frozenset[int]:
+    return frozenset(
+        index
+        for choice in upstream_choices
+        if isinstance(index := attribute_or_none(choice, "index"), int)
+        and attribute_or_none(attribute_or_none(choice, "delta"), "tool_calls")
+    )
+
+
 def _carries_payload(choice: StreamingChoices) -> bool:
     return choice.logprobs is not None or any(choice.delta.model_dump(exclude_none=True, exclude={"role"}).values())
 
@@ -463,7 +472,6 @@ class _UpstreamDeltaLike(Protocol):
 
 
 class _UpstreamChoiceLike(Protocol):
-    index: int
     delta: _UpstreamDeltaLike | None
 
 
@@ -2250,11 +2258,7 @@ class CustomStreamWrapper:
                     )
                 upstream_chunk: Final = require_attributes(original_chunk, _UpstreamChunkLike, "choices")
                 if upstream_chunk.choices and len(upstream_chunk.choices) > 0:
-                    self.tool_call_choice_indices |= {
-                        choice.index
-                        for choice in upstream_chunk.choices
-                        if choice.delta is not None and choice.delta.tool_calls
-                    }
+                    self.tool_call_choice_indices |= _tool_calling_choice_indices(upstream_chunk.choices[1:])
                     delta: Final = upstream_chunk.choices[0].delta
                     if delta is not None and (delta.function_call is not None or delta.tool_calls is not None):
                         try:
@@ -2287,6 +2291,7 @@ class CustomStreamWrapper:
                             model_response.choices[0].delta = Delta(**_json_delta)
                             if model_response.choices[0].delta.tool_calls:
                                 self.tool_call = True
+                                self.tool_call_choice_indices |= {_response_choice_index(response_obj)}
                         except Exception as e:
                             verbose_logger.exception(
                                 "litellm.CustomStreamWrapper.chunk_creator(): Exception occured - %s", e
