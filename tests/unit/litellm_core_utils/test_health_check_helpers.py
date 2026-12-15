@@ -976,6 +976,106 @@ def test_default_health_check_mode_falls_back_to_cost_map_then_chat(
     )
 
 
+_OMNI_COST_MAP_ROW: Final = MappingProxyType(
+    {
+        "mode": "chat",
+        "supported_endpoints": ["/v1beta/interactions"],
+        "supported_output_modalities": ["text", "video"],
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "cost_map_row", "expected"),
+    (
+        ("gemini/gemini-omni-1.2-flash", {**_OMNI_COST_MAP_ROW, "litellm_provider": "gemini"}, "interactions"),
+        ("vertex_ai/gemini-omni-1.2-flash", {**_OMNI_COST_MAP_ROW, "litellm_provider": "vertex_ai"}, "interactions"),
+        (
+            "gemini/gemini-3.8-flash",
+            {
+                "litellm_provider": "gemini",
+                "mode": "chat",
+                "supported_endpoints": ["/v1/chat/completions", "/v1beta/interactions"],
+            },
+            "chat",
+        ),
+        (
+            "openai/omni-lookalike",
+            {**_OMNI_COST_MAP_ROW, "litellm_provider": "openai"},
+            "chat",
+        ),
+    ),
+)
+def test_health_check_mode_probes_interactions_only_models_through_interactions(
+    model: str, cost_map_row: dict[str, object], expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", {model: cost_map_row})
+
+    assert resolve_health_check_mode({}, {"model": model}) == expected
+
+
+def _interactions_reply(model: str) -> dict[str, object]:
+    return {
+        "id": "int_health",
+        "object": "interaction",
+        "model": model,
+        "status": "completed",
+        "outputs": [],
+        "usage": {"total_input_tokens": 2, "total_output_tokens": 5793},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("output_modalities", "health_check_params", "expected_response_format"),
+    (
+        (["text", "video"], {}, {"type": "video", "duration": "3s", "resolution": "360p"}),
+        (["text"], {}, None),
+        (
+            ["text", "video"],
+            {"response_format": {"type": "video", "duration": "5s", "resolution": "720p"}},
+            {"type": "video", "duration": "5s", "resolution": "720p"},
+        ),
+    ),
+    ids=("video-model-gets-shortest-clip", "text-model-gets-no-format", "operator-format-wins"),
+)
+async def test_ahealth_check_sends_interactions_only_models_a_cheap_interaction(
+    output_modalities: list[str],
+    health_check_params: dict[str, object],
+    expected_response_format: dict[str, str] | None,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    model: Final = "gemini/gemini-omni-1.2-flash"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            model: {
+                **_OMNI_COST_MAP_ROW,
+                "litellm_provider": "gemini",
+                "supported_output_modalities": output_modalities,
+            }
+        },
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://generativelanguage.googleapis.com/v1beta/interactions").respond(
+        json=_interactions_reply("gemini-omni-1.2-flash")
+    )
+    litellm_params: Final = {"model": model, "api_key": "test-key", "messages": [{"role": "user", "content": "x"}]}
+
+    result: Final = await ahealth_check({**litellm_params, **health_check_params}, prompt="test from litellm")
+
+    assert "error" not in result, result
+    assert upstream.call_count == 1
+    sent: Final = json.loads(upstream.calls[0].request.content)
+    assert sent["input"] == "test from litellm"
+    assert sent["store"] is False
+    assert sent.get("response_format") == expected_response_format
+    assert "generation_config" not in sent
+
+
 _MANTLE_CLAUDE_REPLY: Final = MappingProxyType(
     {
         "id": "msg_health",
