@@ -1055,7 +1055,7 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     router as pass_through_router,
 )
-from litellm.proxy.prometheus_cleanup import mark_dead_workers, mark_worker_exit
+from litellm.proxy.prometheus_cleanup import mark_dead_workers, mark_worker_exit, remove_created_directories
 from litellm.proxy.public_endpoints import router as public_endpoints_router
 from litellm.proxy.public_endpoints.public_v1 import router as public_v1_router
 from litellm.proxy.rag_endpoints.endpoints import router as rag_router
@@ -2343,6 +2343,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
 
             if prometheus_multiproc_dir:
                 mark_worker_exit(os.getpid())
+                remove_created_directories()
 
 
 def _generate_stable_operation_id(route: "APIRoute") -> str:

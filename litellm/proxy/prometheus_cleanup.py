@@ -41,19 +41,28 @@ def configured_directory(environ: Mapping[str, str]) -> str | None:
     return environ.get("PROMETHEUS_MULTIPROC_DIR") or environ.get("prometheus_multiproc_dir") or None
 
 
-def _remove_created_directory(directory: str, creator_pid: int) -> None:
-    if os.getpid() == creator_pid:
-        shutil.rmtree(directory, ignore_errors=True)
+_created_directories: Final[dict[str, int]] = {}  # mutable-ok: filled once at boot, read again at shutdown
+
+
+def remove_created_directories() -> None:
+    """Remove the directories this process auto-created. A forked worker inherits the record but not the
+    ownership, so only the process that created a directory removes it."""
+    for directory, creator_pid in tuple(_created_directories.items()):
+        if os.getpid() == creator_pid:
+            shutil.rmtree(directory, ignore_errors=True)
+            del _created_directories[directory]
 
 
 def _create_directory() -> str | None:
-    """A new directory only this boot uses, removed when the process that created it exits. A name shared by
-    every boot would let a second proxy on the host wipe the files a running one is still writing."""
+    """A new directory only this boot uses, removed when the process that created it shuts down. A name shared
+    by every boot would let a second proxy on the host wipe the files a running one is still writing."""
     try:
         directory: Final = tempfile.mkdtemp(prefix="litellm_prometheus_multiproc_")
     except FileNotFoundError:
         return None
-    atexit.register(_remove_created_directory, directory, os.getpid())
+    if not _created_directories:
+        atexit.register(remove_created_directories)
+    _created_directories[directory] = os.getpid()
     return directory
 
 

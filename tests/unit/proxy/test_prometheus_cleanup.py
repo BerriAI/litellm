@@ -17,7 +17,12 @@ import pytest
 from prometheus_client import CollectorRegistry, multiprocess
 
 from litellm.constants import PROMETHEUS_ADMITTED_SERIES_FILE_PREFIX
-from litellm.proxy.prometheus_cleanup import mark_dead_workers, mark_worker_exit, wipe_directory
+from litellm.proxy.prometheus_cleanup import (
+    mark_dead_workers,
+    mark_worker_exit,
+    remove_created_directories,
+    wipe_directory,
+)
 from litellm.proxy.proxy_cli import ProxyInitializationHelpers
 
 _WORKER: Final = """
@@ -342,6 +347,26 @@ class TestMaybeSetupPrometheusMultiprocDir:
         assert second is not None
         assert second != first
         assert live_samples.read_text() == "live"
+
+    def test_auto_created_dir_is_removed_at_shutdown_and_an_operator_dir_is_kept(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        litellm_settings: Final = {"callbacks": ["prometheus"]}
+        monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR", raising=False)
+        monkeypatch.delenv("prometheus_multiproc_dir", raising=False)
+        created: Final = ProxyInitializationHelpers.maybe_setup_prometheus_multiproc_dir(
+            num_workers=2, litellm_settings=litellm_settings
+        )
+        monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
+        ProxyInitializationHelpers.maybe_setup_prometheus_multiproc_dir(
+            num_workers=2, litellm_settings=litellm_settings
+        )
+
+        remove_created_directories()
+
+        assert created is not None
+        assert not os.path.exists(created)
+        assert tmp_path.is_dir()
 
     @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
     def test_auto_created_dir_outlives_forked_workers_and_is_removed_when_the_proxy_exits(self) -> None:
