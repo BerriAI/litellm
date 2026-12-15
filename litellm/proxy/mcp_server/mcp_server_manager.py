@@ -767,10 +767,9 @@ def _config_auth_profiles(server_name: str, server_config: MCPServerConfig) -> t
     profiles: Final = parse_auth_profiles(server_name, server_config.get("additional_auth"))
     if isinstance(profiles, InvalidAuthProfiles):
         raise _invalid_config(server_name, profiles)
-    if profiles:
-        refusal: Final = _config_profile_refusal(server_name, server_config, profiles)
-        if refusal is not None:
-            raise _invalid_config(server_name, refusal)
+    refusal: Final = _config_profile_refusal(server_name, server_config, profiles)
+    if refusal is not None:
+        raise _invalid_config(server_name, refusal)
     return profiles
 
 

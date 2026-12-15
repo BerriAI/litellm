@@ -106,6 +106,7 @@ class TestConfigAuthProfiles:
                 "repeats",
             ),
             ({"server_id": "   "}, "non-empty string"),
+            ({"additional_auth": [], "auth_type": "oauth_delegate"}, "client-managed"),
             ({"transport": MCPTransport.stdio, "command": "run"}, "stdio, BYOK or OpenAPI"),
             ({"spec_path": "/spec.json"}, "stdio, BYOK or OpenAPI"),
             ({"auth_type": "true_passthrough"}, "client-managed"),
@@ -120,6 +121,7 @@ class TestConfigAuthProfiles:
             "reserved-id",
             "repeated-id",
             "blank-server-id",
+            "empty-on-delegated-host",
             "stdio",
             "openapi",
             "passthrough",
@@ -144,11 +146,15 @@ class TestConfigAuthProfiles:
         assert self._SECRET not in str(refused.value)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("empty", [True, False])
     async def test_a_server_without_a_pinned_id_cannot_declare_profiles(
-        self, config_only_mcp_manager_factory: Callable[[], MCPServerManager]
+        self, config_only_mcp_manager_factory: Callable[[], MCPServerManager], empty: bool
     ) -> None:
         manager: Final = config_only_mcp_manager_factory()
-        unpinned: Final = {"url": "https://tickets.example.com/mcp", "additional_auth": [self._profile()]}
+        unpinned: Final = {
+            "url": "https://tickets.example.com/mcp",
+            "additional_auth": [] if empty else [self._profile()],
+        }
 
         with pytest.raises(ValueError, match="pinned server_id") as refused:
             await manager.load_servers_from_config({"tickets": unpinned})
