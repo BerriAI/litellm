@@ -4155,6 +4155,7 @@ class TestSpendLogsPayload:
                 side_effect=_signal_insert,
             ) as mock_client,
             patch.object(litellm.proxy.proxy_server, "prisma_client"),
+            patch.dict(litellm.proxy.proxy_server.general_settings, {"use_spend_logs_ledger": True}),
         ):
             response = await litellm.acompletion(
                 model="gpt-4o",

@@ -2588,6 +2588,65 @@ def test_translate_system_message_skips_empty_list_content():
     assert result[0]["text"] == "Valid content"
 
 
+@pytest.mark.parametrize(
+    "system_content",
+    [
+        "   ",
+        "\n\t",
+        [{"type": "text", "text": "   "}],
+        [{"type": "text", "text": " \n"}, {"type": "text", "text": "\t"}],
+    ],
+)
+def test_transform_request_drops_whitespace_only_system_message(system_content: str | list[dict[str, str]]) -> None:
+    request: Final = AnthropicConfig().transform_request(
+        model="claude-haiku-4-5",
+        messages=[{"role": "system", "content": system_content}, {"role": "user", "content": "Hello"}],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert "system" not in request
+    assert request["messages"] == [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}]
+
+
+def test_transform_request_keeps_only_non_whitespace_system_blocks() -> None:
+    request: Final = AnthropicConfig().transform_request(
+        model="claude-haiku-4-5",
+        messages=[
+            {"role": "system", "content": "  "},
+            {
+                "role": "system",
+                "content": [
+                    {"type": "text", "text": " \n "},
+                    {"type": "text", "text": "  Reply in French.  "},
+                ],
+            },
+            {"role": "user", "content": "Hello"},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["system"] == [{"type": "text", "text": "  Reply in French.  "}]
+
+
+def test_transform_request_keeps_non_string_system_text_for_provider_validation() -> None:
+    request: Final = AnthropicConfig().transform_request(
+        model="claude-haiku-4-5",
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": 123}]},
+            {"role": "user", "content": "Hello"},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["system"] == [{"type": "text", "text": 123}]
+
+
 def test_translate_system_message_preserves_valid_content():
     """
     Test that translate_system_message preserves valid system message content.
