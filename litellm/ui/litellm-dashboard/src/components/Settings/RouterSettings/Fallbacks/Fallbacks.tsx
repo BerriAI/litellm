@@ -20,9 +20,13 @@ import {
 import { isProxyAdminRole } from "@/utils/roles";
 import AddFallbacks from "./AddFallbacks";
 import EditFallbacks from "./EditFallbacks";
-
-type FallbackEntry = { [modelName: string]: string[] };
-type Fallbacks = FallbackEntry[];
+import {
+  fallbackTargetModel,
+  fallbackTargetOverrides,
+  type FallbackEntry,
+  type Fallbacks,
+  type FallbackTarget,
+} from "./mapper";
 
 const modelCardClass =
   "inline-flex items-center gap-2 px-2.5 py-1 rounded-md border border-border bg-muted text-sm font-medium text-foreground shrink-0";
@@ -41,18 +45,23 @@ function renderModelNameCell(modelName: string, getProviderFromModel?: (modelNam
 
 function renderFallbacksChain(
   _primaryModel: string,
-  fallbackModels: string[],
+  fallbackTargets: FallbackTarget[],
   getProviderFromModel?: (modelName: string) => string,
 ): React.ReactNode {
-  const list = Array.isArray(fallbackModels) ? fallbackModels : [];
+  const list = Array.isArray(fallbackTargets) ? fallbackTargets : [];
   if (list.length === 0) return null;
 
-  const ChainCard = ({ modelName }: { modelName: string }) => {
+  const ChainCard = ({ target }: { target: FallbackTarget }) => {
+    const modelName = fallbackTargetModel(target);
+    const overrides = fallbackTargetOverrides(target);
     const provider = getProviderFromModel?.(modelName) ?? modelName;
     return (
       <span className={modelCardClass}>
         <ProviderLogo provider={provider} className="w-4 h-4 shrink-0" />
         <span className="break-words">{modelName}</span>
+        {overrides.length > 0 && (
+          <span className="break-words text-xs font-normal text-muted-foreground">{overrides.join(", ")}</span>
+        )}
       </span>
     );
   };
@@ -62,14 +71,14 @@ function renderFallbacksChain(
         <ArrowRight className="w-5 h-5 stroke-[2.5]" />
       </span>
       <span className="flex flex-wrap items-start gap-1 min-w-0">
-        {list.map((model, i) => (
-          <React.Fragment key={model}>
+        {list.map((target, i) => (
+          <React.Fragment key={`${fallbackTargetModel(target)}-${i}`}>
             {i > 0 && (
               <span className={`${iconWrapperClass} text-muted-foreground`}>
                 <ArrowRight className="h-3 w-3 shrink-0" />
               </span>
             )}
-            <ChainCard modelName={model} />
+            <ChainCard target={target} />
           </React.Fragment>
         ))}
       </span>
@@ -285,7 +294,7 @@ const Fallbacks: React.FC<FallbacksProps> = ({ accessToken, userRole, userID }) 
   return (
     <TooltipProvider>
       {canModify && (
-        <div className="flex items-center">
+        <div className="mb-4 flex items-center">
           <AddFallbacks
             accessToken={accessToken || ""}
             value={routerSettings.fallbacks || []}

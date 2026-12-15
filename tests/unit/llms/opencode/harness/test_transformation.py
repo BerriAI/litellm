@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
@@ -8,7 +8,7 @@ from typing import Final
 import pytest
 from pydantic import BaseModel
 
-from litellm.harness.context import SessionContext
+from litellm.harness.context import GatewayTarget, SessionContext
 from litellm.harness.errors import (
     CapabilityUnsupported,
     HarnessError,
@@ -363,6 +363,7 @@ def test_disable_tools_map_to_native_denies_after_wildcard():
 def test_build_config_merges_user_config_under_managed_keys():
     config = build_opencode_config(
         model="m1",
+        images=True,
         base_url="http://h:1/v1",
         token_path="/tmp/p/token",
         permissions="full",
@@ -376,7 +377,12 @@ def test_build_config_merges_user_config_under_managed_keys():
         "baseURL": "http://h:1/v1",
         "apiKey": "{file:/tmp/p/token}",
     }
-    assert provider["models"] == {"m1": {}}
+    assert provider["models"] == {
+        "m1": {
+            "attachment": True,
+            "modalities": {"input": ("text", "image"), "output": ("text",)},
+        }
+    }
     assert config["model"] == config["small_model"] == "litellm/m1"
     assert config["enabled_providers"] == ["litellm"]
     assert config["instructions"] == ["RULES.md", "/tmp/p/instructions.md"]
@@ -892,7 +898,12 @@ async def test_model_falls_back_to_endpoint_model():
     sandbox.outputs.append(fixture_proc("turn1_write_read.jsonl"))
     await collect(handler, ctx, "x")
     assert "litellm/gw-model" in sandbox.execs[0]["cmd"]
-    assert exec_config(sandbox)["provider"]["litellm"]["models"] == {"gw-model": {}}
+    assert exec_config(sandbox)["provider"]["litellm"]["models"] == {
+        "gw-model": {
+            "attachment": True,
+            "modalities": {"input": ["text", "image"], "output": ["text"]},
+        }
+    }
 
 
 def test_turn_request_never_loads_plugins():
@@ -912,3 +923,34 @@ def test_endpoint_request_fixture_documents_contract():
     assert {r["path"] for r in requests} == {"/v1/chat/completions"}
     assert all(r["stream"] is True for r in requests)
     assert all(r["stream_options"] == {"include_usage": True} for r in requests)
+
+
+IMAGE_INPUT: Final[Mapping[str, object]] = {
+    "attachment": True,
+    "modalities": {"input": ["text", "image"], "output": ["text"]},
+}
+GATEWAY: Final = GatewayTarget(api_base="http://gateway.test", api_key="sk-test")
+UNLISTED: Final = "a-group-the-model-map-does-not-list"
+
+
+@pytest.mark.parametrize(
+    ("model", "gateway", "declared"),
+    [
+        ("claude-haiku-4-5-20251001", None, IMAGE_INPUT),
+        ("gpt-3.5-turbo", None, {}),
+        (UNLISTED, None, IMAGE_INPUT),
+        ("ollama/a-model-the-model-map-does-not-list", None, IMAGE_INPUT),
+        ("gpt-3.5-turbo", GATEWAY, {}),
+        (UNLISTED, GATEWAY, IMAGE_INPUT),
+    ],
+)
+def test_model_takes_images_unless_the_model_map_lists_it_without_vision(
+    model: str, gateway: GatewayTarget | None, declared: Mapping[str, object]
+) -> None:
+    config: Final = setup_config(setup_for(make_ctx(model=model, gateway=gateway)))
+    assert config["provider"]["litellm"]["models"] == {model: declared}
+
+
+def test_gateway_group_lookup_prints_nothing(capsys: pytest.CaptureFixture[str]) -> None:
+    setup_for(make_ctx(model=UNLISTED, gateway=GATEWAY))
+    assert capsys.readouterr().out == ""

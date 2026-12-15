@@ -2,10 +2,12 @@
 
 Customers send a shared service key with ``x-litellm-customer-org-alias`` and ``x-litellm-customer-member-id``
 on every call, and their users appear for the first time on their first request. The member is created under
-the organization's ``default`` team, so it inherits the organization's default budget. An organization without
-a default budget cannot host an unregistered member, because a member must have some budget to be charged to.
+the organization's ``default`` team, so it inherits the organization's default budget. In an organization without
+a default budget the member is registered with no budget: its spend is tracked and nothing caps it until an admin
+assigns one.
 """
 
+import asyncio
 from typing import TYPE_CHECKING, Final
 
 from litellm._logging import verbose_proxy_logger
@@ -25,6 +27,7 @@ if TYPE_CHECKING:
 AUTO_CREATE_ACTOR: Final = "x-litellm-customer-member-id"
 AUTO_CREATE_ORG_ACTOR: Final = "x-litellm-customer-org-alias"
 DEFAULT_TEAM_ALIAS: Final = "default"
+_ONE_ORGANIZATION_REGISTRATION_AT_A_TIME: Final = asyncio.Lock()
 
 
 def default_team_id(customer_org_id: str) -> str:
@@ -50,12 +53,16 @@ async def ensure_customer_member(
 ) -> CustomerMember | Failure:
     """The member row for ``customer_member_id`` in ``customer_org_id``'s default team, created when absent.
     Two workers registering the same member at once both end up with the one row."""
-    hierarchy: Final = CustomerHierarchy(prisma_client)
+    from litellm.proxy.proxy_server import premium_user
+
+    hierarchy: Final = CustomerHierarchy(prisma_client, premium_user=premium_user)
     team: Final = await _default_team(hierarchy, customer_org_id)
     if isinstance(team, Failure):
         return team
     created: Final = await hierarchy.create_member(
-        MemberCreate(customer_member_id=customer_member_id, parent_team_ids=(team.customer_team_id,)), AUTO_CREATE_ACTOR
+        MemberCreate(customer_member_id=customer_member_id, parent_team_ids=(team.customer_team_id,)),
+        AUTO_CREATE_ACTOR,
+        budget_required=False,
     )
     if isinstance(created, Failure) and created.code is ErrorCode.ALREADY_EXISTS:
         return await hierarchy.get_member(customer_member_id)
@@ -74,11 +81,16 @@ async def ensure_customer_organization(
 ) -> Organization | Failure:
     """The organization row carrying ``customer_org_alias``, created with the alias as its id when absent, so a
     customer's first request is charged to it. Two workers registering the same alias at once both end up with
-    the one row."""
-    hierarchy: Final = CustomerHierarchy(prisma_client)
-    created: Final = await hierarchy.create_organization(
-        OrganizationCreate(customer_org_id=customer_org_alias, alias=customer_org_alias), AUTO_CREATE_ORG_ACTOR
-    )
+    the one row. Every organization create waits on one database-wide lock inside its transaction, so a worker
+    opens one registration transaction at a time and a burst of new aliases queues here instead of holding every
+    writer connection until the transactions time out."""
+    from litellm.proxy.proxy_server import premium_user
+
+    hierarchy: Final = CustomerHierarchy(prisma_client, premium_user=premium_user)
+    async with _ONE_ORGANIZATION_REGISTRATION_AT_A_TIME:
+        created: Final = await hierarchy.create_organization(
+            OrganizationCreate(customer_org_id=customer_org_alias, alias=customer_org_alias), AUTO_CREATE_ORG_ACTOR
+        )
     if isinstance(created, Failure) and created.code in (ErrorCode.ALREADY_EXISTS, ErrorCode.ALIAS_ALREADY_EXISTS):
         return await hierarchy.get_organization(customer_org_alias)
     if not isinstance(created, Failure):

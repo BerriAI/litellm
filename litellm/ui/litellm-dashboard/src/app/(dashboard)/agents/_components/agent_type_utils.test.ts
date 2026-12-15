@@ -147,4 +147,33 @@ describe("API agent metadata validation", () => {
     expect(agent.litellm_params?.api_base).toBe("https://agent.example.com");
     expect(agent.object_permission?.mcp_tool_permissions).toEqual({ server: ["search"] });
   });
+
+  it("preserves an existing Okta identity binding when parsing a dynamic agent for edit", () => {
+    const oktaIdentity = {
+      provider: "okta" as const,
+      issuer: "https://acme.okta.com/oauth2/aus1",
+      tenant_id: "acme",
+      client_id: "0oa1234",
+      required_scopes: ["litellm:llm"],
+      active: true,
+      revision: "r1",
+    };
+    const oktaApiAgent = {
+      ...apiAgent,
+      execution_mode: "delegated" as const,
+      enabled: false,
+      identity_managed: true,
+      identity: oktaIdentity,
+    };
+    const agent = toAgent(oktaApiAgent);
+
+    const formValues = parseDynamicAgentForForm(agent, bedrockAgentcoreInfo);
+
+    expect(formValues.identity_provider).toBe("okta");
+    expect(formValues.identity_okta_issuer).toBe("https://acme.okta.com/oauth2/aus1");
+    expect(formValues.identity_okta_client_id).toBe("0oa1234");
+    expect(formValues.identity_okta_required_scopes).toBe("litellm:llm");
+    expect(formValues.execution_mode).toBe("delegated");
+    expect(formValues.enabled).toBe(false);
+  });
 });

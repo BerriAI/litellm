@@ -6,6 +6,7 @@ from the Google Interactions API, similar to the responses API streaming iterato
 """
 
 import asyncio
+import copy
 import json
 from collections.abc import Mapping
 from datetime import datetime
@@ -23,6 +24,12 @@ from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_b
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.interactions.transformation import BaseInteractionsAPIConfig
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
+from litellm.llms.custom_httpx.stream_close import (
+    AsyncStreamCleanup,
+    SyncStreamCleanup,
+    close_async_stream,
+)
+from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.interactions import (
     InteractionsAPIStreamingResponse,
 )
@@ -31,6 +38,7 @@ from litellm.utils import CustomStreamWrapper
 _INTERACTIONS_STREAMING_CHUNK_ADAPTER: Final = TypeAdapter(
     object, config=ConfigDict(strict=True, hide_input_in_errors=True)
 )
+_OPAQUE_LITELLM_PARAMS: Final = TypeAdapter(object)
 
 
 class _SupportsGet(Protocol):
@@ -59,6 +67,7 @@ class BaseInteractionsAPIStreamingIterator:
         self.finished = False
         self.interactions_api_config = interactions_api_config
         self.completed_response: InteractionsAPIStreamingResponse | None = None
+        self._audio_steps: frozenset[int | None] = frozenset()
         self.start_time = logging_obj.start_time
 
         # set request kwargs
@@ -68,7 +77,9 @@ class BaseInteractionsAPIStreamingIterator:
         # set hidden params for response headers
         _api_base: Final = get_api_base(
             model=model or "",
-            optional_params=self.logging_obj.model_call_details.get("litellm_params", {}),
+            optional_params=_OPAQUE_LITELLM_PARAMS.validate_python(
+                self.logging_obj.model_call_details.get("litellm_params", {})
+            ),
         )
         _model_info: Final[object] = litellm_metadata.get("model_info", {}) if litellm_metadata else {}
         self._hidden_params = {
@@ -110,6 +121,7 @@ class BaseInteractionsAPIStreamingIterator:
                 # Legacy schema signals completion via status="completed".
                 # New schema (Api-Revision: 2026-05-20) uses event_type="interaction.completed".
                 # Remove the legacy check after June 8, 2026.
+                self._remember_streamed_audio(streaming_response)
                 if streaming_response and (
                     getattr(streaming_response, "status", None) == "completed"
                     or getattr(streaming_response, "event_type", None) == "interaction.completed"
@@ -124,6 +136,24 @@ class BaseInteractionsAPIStreamingIterator:
             # If we can't parse the chunk, continue
             verbose_logger.debug("Failed to parse streaming chunk: %s...", stripped_chunk[:200])
             return None
+
+    def _remember_streamed_audio(self, event: InteractionsAPIStreamingResponse) -> None:
+        delta: Final = event.delta
+        if event.event_type == "step.delta" and delta is not None and delta.get("type") == "audio":
+            self._audio_steps = self._audio_steps | {event.index}
+
+    def _completed_response_for_logging(self) -> InteractionsAPIStreamingResponse | None:
+        """
+        A stream delivers audio in ``step.delta`` and its ``interaction.completed`` carries no steps,
+        so the logged copy carries the count of steps that streamed audio for cost tracking.
+        """
+        logging_response: Final = copy.deepcopy(self.completed_response)
+        if logging_response is not None and self._audio_steps:
+            logging_response.hidden_params = {
+                **logging_response.hidden_params,
+                "generated_audio_outputs": len(self._audio_steps),
+            }
+        return logging_response
 
     def _handle_logging_completed_response(self):
         """Base implementation - should be overridden by subclasses."""
@@ -152,11 +182,25 @@ class InteractionsAPIStreamingIterator(BaseInteractionsAPIStreamingIterator):
             custom_llm_provider=custom_llm_provider,
         )
         self.stream_iterator = aiter_sse_lines(response.aiter_text())
+        self.async_stream_cleanup: Final = AsyncStreamCleanup()
 
     def __aiter__(self):
         return self
 
     async def __anext__(self) -> InteractionsAPIStreamingResponse:
+        async with self.async_stream_cleanup.close_on_iteration_end(self.aclose):
+            return await self._next_event()
+
+    def close(self) -> None:
+        close_async_stream(self.aclose)
+
+    async def aclose(self) -> None:
+        try:
+            await self.response.aclose()
+        finally:
+            await self.async_stream_cleanup.aclose()
+
+    async def _next_event(self) -> InteractionsAPIStreamingResponse:
         try:
             while True:
                 # Get the next chunk from the stream
@@ -181,18 +225,18 @@ class InteractionsAPIStreamingIterator(BaseInteractionsAPIStreamingIterator):
 
     def _handle_logging_completed_response(self):
         """Handle logging for completed responses in async context."""
-        import copy
+        logging_response: Final = self._completed_response_for_logging()
 
-        logging_response: Final = copy.deepcopy(self.completed_response)
-
-        asyncio.create_task(
+        spawn_logging_task(
+            asyncio.get_running_loop(),
             self.logging_obj.dispatch_success_handlers(
                 logging_response,
                 start_time=self.start_time,
                 end_time=datetime.now(),
                 cache_hit=None,
                 prefer_async_handlers=True,
-            )
+            ),
+            task_name="Interactions API stream success logging",
         )
 
 
@@ -219,11 +263,25 @@ class SyncInteractionsAPIStreamingIterator(BaseInteractionsAPIStreamingIterator)
             custom_llm_provider=custom_llm_provider,
         )
         self.stream_iterator = iter_sse_lines(response.iter_text())
+        self.sync_stream_cleanup: Final = SyncStreamCleanup()
 
     def __iter__(self):
         return self
 
     def __next__(self) -> InteractionsAPIStreamingResponse:
+        with self.sync_stream_cleanup.close_on_iteration_end(self.close):
+            return self._next_event()
+
+    def close(self) -> None:
+        try:
+            self.response.close()
+        finally:
+            self.sync_stream_cleanup.close()
+
+    async def aclose(self) -> None:
+        await asyncio.to_thread(self.close)
+
+    def _next_event(self) -> InteractionsAPIStreamingResponse:
         try:
             while True:
                 # Get the next chunk from the stream
@@ -248,9 +306,7 @@ class SyncInteractionsAPIStreamingIterator(BaseInteractionsAPIStreamingIterator)
 
     def _handle_logging_completed_response(self):
         """Handle logging for completed responses in sync context."""
-        import copy
-
-        logging_response: Final = copy.deepcopy(self.completed_response)
+        logging_response: Final = self._completed_response_for_logging()
 
         run_async_function(
             async_function=self.logging_obj.async_success_handler,
