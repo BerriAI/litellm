@@ -2237,7 +2237,8 @@ async def test_no_log_mode_decides_whether_an_allowed_key_can_opt_out_through_bo
         version="test-version",
     )
 
-    assert ("litellm-disable-message-redaction" in updated["litellm_metadata"]["headers"]) is header_survives
+    logged_body: Final = updated["proxy_server_request"]["body"]
+    assert ("litellm-disable-message-redaction" in logged_body["litellm_metadata"]["headers"]) is header_survives
 
 
 @pytest.mark.parametrize(
