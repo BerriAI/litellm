@@ -2030,12 +2030,17 @@ class CustomGuardrail(CustomLogger):
             return {}
         if original_inputs is None or not isinstance(response, Mapping):
             return response
+        is_pre_call: Final = event_type == GuardrailEventHooks.pre_call
         compared_response: Final[Mapping[str, object]] = (
             MappingProxyType({key: value for key, value in response.items() if key in _PRE_CALL_CONTENT_KEYS})
-            if event_type == GuardrailEventHooks.pre_call
+            if is_pre_call
             else response
         )
-        return "mask" if self._inputs_were_modified(original_inputs, compared_response) else "allow"
+        return (
+            "mask"
+            if self._inputs_were_modified(original_inputs, compared_response, include_missing_keys=is_pre_call)
+            else "allow"
+        )
 
     @staticmethod
     def _is_guardrail_intervention(e: Exception) -> bool:
@@ -2076,9 +2081,16 @@ class CustomGuardrail(CustomLogger):
         )
         raise e
 
-    def _inputs_were_modified(self, original_inputs: Mapping[str, object], response: Mapping[str, object]) -> bool:
-        """True when any returned content key differs from the original input (mask), False otherwise (allow)."""
-        compared_keys: Final = response.keys() - _STREAM_CONTROL_KEYS
+    def _inputs_were_modified(
+        self,
+        original_inputs: Mapping[str, object],
+        response: Mapping[str, object],
+        *,
+        include_missing_keys: bool = False,
+    ) -> bool:
+        """True when any compared content key differs from the original input (mask), False otherwise (allow)."""
+        keys: Final = (original_inputs.keys() | response.keys()) if include_missing_keys else response.keys()
+        compared_keys: Final = keys - _STREAM_CONTROL_KEYS
         return any(original_inputs.get(key) != response.get(key) for key in compared_keys)
 
     def mask_content_in_string(

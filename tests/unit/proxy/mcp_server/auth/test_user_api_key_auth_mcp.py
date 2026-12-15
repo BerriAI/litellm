@@ -6586,6 +6586,7 @@ async def test_get_allowed_mcp_servers_for_team_expands_all_proxy_sentinel_dynam
         LiteLLM_TeamTable,
         SpecialMCPServerName,
     )
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
     from litellm.proxy.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
     )
@@ -6634,7 +6635,7 @@ async def test_get_allowed_mcp_servers_for_team_expands_all_proxy_sentinel_dynam
         _start_patches(patches)
         try:
             result = await MCPRequestHandler._get_allowed_mcp_servers_for_team(auth)
-            assert set(result) == {"srv-x", "srv-y"}
+            assert set(result) == {"srv-x", "srv-y", ARTIFACTS_MCP_ID}
 
             global_mcp_server_manager.registry["srv-z"] = MCPServer(
                 server_id="srv-z",

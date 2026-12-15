@@ -840,6 +840,28 @@ async def test_update_budget_serializes_model_max_budget_for_prisma(
     }
 
 
+@pytest.mark.parametrize(
+    "field,cleared", [("model_max_budget", {}), ("model_tpm_limit", None), ("model_rpm_limit", None)]
+)
+def test_update_budget_clears_a_per_model_field_sent_as_null(
+    client_and_mocks: tuple[TestClient, MagicMock, MagicMock], field: str, cleared: object
+) -> None:
+    from prisma import models
+    from prisma.builder import QueryBuilder
+
+    client, _, table = client_and_mocks
+
+    resp: Final = client.post("/budget/update", json={"budget_id": "budget_per_model", field: None})
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()[field] == cleared
+    query: Final = QueryBuilder(
+        method="update", model=models.LiteLLM_BudgetTable,
+        arguments=table.update.call_args.kwargs, root_selection=["budget_id"],
+    ).build_query()
+    assert f"{field}: {json.dumps(json.dumps(cleared))}" in query
+
+
 @pytest.fixture
 def admin_client(client_and_mocks):
     client, mock_prisma, mock_table = client_and_mocks

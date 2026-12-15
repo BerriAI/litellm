@@ -33,6 +33,7 @@ from litellm.llms.base_llm.files.s3_storage_backend import S3_STORAGE_URL_PREFIX
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.artifacts import limits
+from litellm.proxy.artifacts.domains import ArtifactDomains
 from litellm.proxy.artifacts.limits import UNLIMITED, Audience, Limit, Scope
 from litellm.proxy.list_api.common import escape_like
 from litellm.repositories.prisma_protocols import TableActions
@@ -92,6 +93,7 @@ class ArtifactVisibility(str, Enum):
 class ArtifactSettings(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    viewer_domains: ArtifactDomains = ArtifactDomains()
     storage_backend: Literal["litellm_db", "s3", "azure_storage"] = LITELLM_DB_STORAGE_BACKEND_NAME
     s3_bucket_name: str | None = None
     s3_region_name: str | None = None
@@ -196,6 +198,7 @@ class Artifact(BaseModel):
 class OpenedArtifact(Artifact):
     source: ArtifactSource
     content_hash: str
+    viewer_policy: ArtifactDomains | None = None
     allow_public_links: bool = False
     allow_sharing_with_everyone: bool = False
 
@@ -232,6 +235,7 @@ class Sharing:
     everyone: bool
     limit: Limit = UNLIMITED
     organization_id: str | None = None
+    viewer_policy: ArtifactDomains | None = None
 
     @property
     def opens_public_links(self) -> bool:
@@ -242,19 +246,69 @@ class Sharing:
         return self.everyone and self.limit.allows("everyone")
 
 
+_SETTINGS_MAPPING: Final = TypeAdapter(dict[str, object])
+
+
 def load_artifact_settings(general_settings: Mapping[str, object]) -> ArtifactSettings | None:
     """None when artifacts are off. Settings that do not validate also leave artifacts off, never half-configured."""
-    if general_settings.get("artifacts_enabled", True) is not True:
+    if general_settings.get("artifacts_enabled") is not True:
         return None
     if ARTIFACT_SETTINGS_KEY not in general_settings:
         return ArtifactSettings()
     try:
-        return ArtifactSettings.model_validate(general_settings[ARTIFACT_SETTINGS_KEY])
+        raw: Final = _SETTINGS_MAPPING.validate_python(general_settings[ARTIFACT_SETTINGS_KEY])
+        if "viewer_domains" in raw:
+            verbose_proxy_logger.error(
+                "Set allowed_link_domains, allowed_image_domains, and allowed_data_origins directly under artifact_settings"
+            )
+            return None
+        domains: Final = {key: value for key, value in raw.items() if key in ArtifactDomains.model_fields}
+        settings: Final = {key: value for key, value in raw.items() if key not in domains}
+        return ArtifactSettings.model_validate({**settings, "viewer_domains": domains})
     except ValidationError as error:
         # Without the rejected values: a credential pasted into the wrong setting must not reach the log.
         problems: Final = error.errors(include_input=False, include_context=False, include_url=False)
         verbose_proxy_logger.error("Ignoring invalid %s, artifacts stay disabled: %s", ARTIFACT_SETTINGS_KEY, problems)
         return None
+
+
+class ArtifactSettingsError(Enum):
+    DISABLED = "artifacts_disabled"
+    DISABLED_BY_CONFIG = "artifacts_disabled_by_config"
+    INVALID = "invalid_artifact_settings"
+    UNAVAILABLE = "artifact_settings_unavailable"
+
+    @property
+    def message(self) -> str:
+        if self is ArtifactSettingsError.UNAVAILABLE:
+            return "Unable to verify gateway settings. Please retry."
+        if self is ArtifactSettingsError.INVALID:
+            return "Ask your gateway admin to check the Artifacts configuration."
+        return "Artifacts are not enabled on your gateway. Ask your gateway admin to turn them on."
+
+
+async def resolve_artifact_settings(
+    prisma_client: "PrismaClient", config: Mapping[str, object]
+) -> ArtifactSettings | ArtifactSettingsError:
+    from litellm.proxy.config_resolvers import SettingsStore
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import ui_setting_from_primary
+
+    configured: Final = (
+        config.owned_by_config("artifacts_enabled")
+        if isinstance(config, SettingsStore)
+        else "artifacts_enabled" in config
+    )
+    if configured:
+        if config.get("artifacts_enabled") is not True:
+            return ArtifactSettingsError.DISABLED_BY_CONFIG
+    else:
+        try:
+            enabled: Final = await ui_setting_from_primary(prisma_client, "artifacts_enabled")
+        except Exception:  # noqa: BLE001  # database errors can contain private connection details
+            return ArtifactSettingsError.UNAVAILABLE
+        if enabled is not True:
+            return ArtifactSettingsError.DISABLED
+    return load_artifact_settings({**config, "artifacts_enabled": True}) or ArtifactSettingsError.INVALID
 
 
 async def viewer_for(prisma_client: "PrismaClient", key: UserAPIKeyAuth) -> Viewer | None:
@@ -277,10 +331,14 @@ async def viewer_for(prisma_client: "PrismaClient", key: UserAPIKeyAuth) -> View
 async def sharing_for(prisma_client: "PrismaClient", settings: ArtifactSettings) -> Sharing:
     """``scope_user_search_to_org`` is how an admin says the gateway's organizations are kept apart. It decides
     who can open a page, so it is read from the primary and not from the ten-minute settings cache."""
-    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import ui_setting_from_primary
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import ui_settings_from_primary
 
-    kept_apart: Final = await ui_setting_from_primary(prisma_client, "scope_user_search_to_org") is True
-    return Sharing(public_links=settings.allow_public_links, everyone=not kept_apart)
+    stored: Final = await ui_settings_from_primary(prisma_client)
+    return Sharing(
+        public_links=settings.allow_public_links,
+        everyone=stored.get("scope_user_search_to_org") is not True,
+        viewer_policy=settings.viewer_domains.with_saved_defaults(stored),
+    )
 
 
 async def _within_limits(
@@ -894,17 +952,35 @@ class PreparedPublish:
     save: Callable[[], Awaitable[Artifact | Refused]]
 
 
+async def upload_revision(
+    prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, artifact_id: str | None
+) -> datetime | Refused | None:
+    if artifact_id is None:
+        limit: Final = settings.max_artifacts_per_user
+        if await _table(prisma_client).count(where={"user_id": viewer.user_id}) >= limit:
+            return _at_limit(limit)
+        return None
+    existing: Final = await _found(prisma_client, artifact_id)
+    if existing is None or existing.user_id != viewer.user_id:
+        return NOT_FOUND
+    return existing.updated_at
+
+
 async def prepare_publish(
     prisma_client: "PrismaClient",
     settings: ArtifactSettings,
     viewer: Viewer,
     request: PublishRequest,
+    *,
+    expected_revision: datetime | None = None,
 ) -> PreparedPublish | Refused:
     if not viewer.has_user_row:
         return Refused(NO_USER)
     existing: Final = None if request.artifact_id is None else await _found(prisma_client, request.artifact_id)
     if request.artifact_id is not None and (existing is None or not can_edit(existing, viewer)):
         return NOT_FOUND
+    if expected_revision is not None and (existing is None or existing.updated_at != expected_revision):
+        return STALE_ARTIFACT
     change: Final = _visibility_change(request.visibility, existing)
     team_id: Final = existing.team_id if existing is not None else viewer.key_team_id
     owner_id: Final = existing.user_id if existing is not None else viewer.user_id
@@ -1133,6 +1209,9 @@ async def _open_revision(
         {
             **artifact.model_dump(),
             "source": source,
+            "viewer_policy": sharing.viewer_policy
+            if viewer and artifact.visibility != ArtifactVisibility.PUBLIC
+            else None,
             "content_hash": sha256(source.content.encode()).hexdigest(),
             "allow_public_links": sharing.opens_public_links if artifact.can_edit else False,
             "allow_sharing_with_everyone": sharing.opens_to_everyone if artifact.can_edit else False,
