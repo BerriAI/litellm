@@ -28,6 +28,7 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import reduce
 from itertools import accumulate, chain, count, groupby, pairwise
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, cast
@@ -99,7 +100,7 @@ from litellm.types.proxy.guardrails.guardrail_hooks.presidio import (
     PresidioAnalyzeRequest,
     PresidioAnalyzeResponseItem,
 )
-from litellm.types.utils import ChatCompletionMessageToolCall, GuardrailStatus, Message, StreamingChoices
+from litellm.types.utils import ChatCompletionMessageToolCall, Delta, GuardrailStatus, Message, StreamingChoices
 from litellm.utils import (
     EmbeddingResponse,
     ImageResponse,
@@ -182,6 +183,40 @@ def _holds_json_object_frame(frames: bytes) -> bool:
     return any(
         line.startswith(b"data:") and line[len(b"data:") :].lstrip().startswith(b"{") for line in frames.splitlines()
     )
+
+
+def _unfinished_placeholder_length(text: str, pii_tokens: Mapping[str, str]) -> int:
+    """Length of the longest ending of text that a later chunk could complete into a placeholder."""
+    return max(
+        (
+            next(
+                (size for size in range(min(len(token) - 1, len(text)), 0, -1) if token.startswith(text[-size:])),
+                0,
+            )
+            for token in pii_tokens
+        ),
+        default=0,
+    )
+
+
+def _streams_only_text(chunk: ModelResponseStream) -> bool:
+    return all(
+        not choice.delta.tool_calls
+        and choice.delta.function_call is None
+        and not attribute_or_none(choice.delta, "refusal")
+        and not anthropic_server_tool_call_params(choice.delta)
+        for choice in chunk.choices
+    )
+
+
+def _held_text_chunk(
+    template: ModelResponseStream | None, held_text: Mapping[int, str]
+) -> Iterator[ModelResponseStream]:
+    choices: Final = [
+        StreamingChoices(index=index, delta=Delta(content=text)) for index, text in sorted(held_text.items()) if text
+    ]
+    if template is not None and choices:
+        yield ModelResponseStream(id=template.id, model=template.model, created=template.created, choices=choices)
 
 
 def _flush_unmaskable_buffer(all_chunks: list[ModelResponseStream]) -> Iterator[ModelResponseStream]:
@@ -2029,30 +2064,96 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 elif hasattr(content_block, "text") and isinstance(content_block.text, str):
                     content_block.text = self._unmask_pii_text(content_block.text, pii_tokens)
 
-    async def _stream_pii_unmasking(
+    def _unmasked_text_chunk(
+        self, chunk: ModelResponseStream, held_text: Mapping[int, str], pii_tokens: Mapping[str, str]
+    ) -> tuple[ModelResponseStream, Mapping[int, str]]:
+        """Restore the chunk's finished placeholders and hold back an ending that may be the start of one."""
+        if not any(choice.delta.content or held_text.get(choice.index) for choice in chunk.choices):
+            return chunk, held_text
+        unmasked: Final = chunk.model_copy(deep=True)
+        still_held: Final[dict[int, str]] = {}  # mutable-ok: filled per choice of this chunk, then returned read-only
+        for choice in unmasked.choices:
+            text = held_text.get(choice.index, "") + (choice.delta.content or "")
+            if choice.finish_reason is not None:
+                choice.delta.content = self._unmask_pii_text(text, dict(pii_tokens)) or choice.delta.content
+                still_held[choice.index] = ""
+                continue
+            ready = text[: len(text) - _unfinished_placeholder_length(text, pii_tokens)]
+            still_held[choice.index] = text[len(ready) :]
+            choice.delta.content = reduce(lambda done, token: done.replace(token, pii_tokens[token]), pii_tokens, ready)
+        return unmasked, {**held_text, **still_held}
+
+    async def _unmasked_buffered_chunks(
         self,
-        response: AsyncIterable[object],
-        request_data: dict,
-    ) -> AsyncGenerator[object, None]:
-        """Apply PII unmasking to streaming output (output_parse_pii=True path)."""
+        buffered_chunks: Sequence[ModelResponseStream],
+        held_text: Mapping[int, str],
+        last_text_chunk: ModelResponseStream | None,
+        request_data: dict[str, object],  # mutable-ok: _process_response_for_pii takes the request dict itself
+        pii_tokens: Mapping[str, str],
+    ) -> AsyncGenerator[ModelResponseStream, None]:
         from litellm.llms.base_llm.base_model_iterator import (
             convert_model_response_to_streaming,
         )
         from litellm.main import stream_chunk_builder
         from litellm.types.utils import ModelResponse
 
+        if not buffered_chunks:
+            for held_chunk in _held_text_chunk(
+                last_text_chunk,
+                {index: self._unmask_pii_text(text, dict(pii_tokens)) for index, text in held_text.items()},
+            ):
+                yield held_chunk
+            return
+
+        messages: Final = request_data.get("messages")
+        assembled_model_response: Final = stream_chunk_builder(
+            chunks=list(buffered_chunks), messages=messages if isinstance(messages, list) else None
+        )
+
+        if not isinstance(assembled_model_response, ModelResponse):
+            for chunk in chain(_held_text_chunk(last_text_chunk, held_text), buffered_chunks):
+                yield chunk
+            return
+
+        self._preserve_usage_from_last_chunk(assembled_model_response, list(buffered_chunks))
+        for choice in assembled_model_response.choices:
+            message: Message | None = getattr(choice, "message", None)
+            if message is not None and held_text.get(choice.index):
+                message.content = held_text[choice.index] + (message.content or "")
+
+        await self._process_response_for_pii(
+            response=assembled_model_response,
+            request_data=request_data,
+            mode="unmask",
+        )
+
+        mock_response_stream: Final = convert_model_response_to_streaming(assembled_model_response)
+        yield mock_response_stream
+
+    async def _stream_pii_unmasking(
+        self,
+        response: AsyncIterable[object],
+        request_data: dict,
+    ) -> AsyncGenerator[object, None]:
+        """Apply PII unmasking to streaming output (output_parse_pii=True path)."""
         metadata: Final = (request_data.get("metadata") or {}) if request_data else {}
         pii_tokens: Final = cast("dict[str, str]", metadata.get("pii_tokens", {}))  # cast-ok: this hook's map
 
         remaining_chunks: list[ModelResponseStream] = []
+        held_text: Mapping[int, str] = {}  # rebind-ok: each text chunk hands its unfinished placeholder to the next
+        last_text_chunk: ModelResponseStream | None = None  # rebind-ok: the latest text chunk shapes a flush chunk
         saw_non_chat_chunk = False
         try:
             async for chunk in response:
                 if isinstance(chunk, ModelResponseStream):
                     if saw_non_chat_chunk:
                         yield chunk
-                    else:
+                    elif remaining_chunks or not _streams_only_text(chunk):
                         remaining_chunks.append(chunk)
+                    else:
+                        last_text_chunk = chunk
+                        unmasked_chunk, held_text = self._unmasked_text_chunk(chunk, held_text, pii_tokens)
+                        yield unmasked_chunk
                 elif isinstance(chunk, bytes):
                     if pii_tokens:
                         yield self._unmask_sse_bytes_chunk(chunk, pii_tokens)
@@ -2060,13 +2161,11 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                         yield chunk
                     continue
                 else:
-                    # /v1/responses events: unmask response.completed text in-place.
-                    # A mixed stream can't be reassembled, so flush buffered chat
-                    # chunks in order before passthrough instead of dropping them.
-                    if remaining_chunks and not saw_non_chat_chunk:
-                        for buffered_chunk in remaining_chunks:
+                    if not saw_non_chat_chunk:
+                        for buffered_chunk in chain(_held_text_chunk(last_text_chunk, held_text), remaining_chunks):
                             yield buffered_chunk
                         remaining_chunks = []
+                        held_text = {}
                     chunk_type = getattr(chunk, "type", None)
                     if chunk_type in ("response.completed", "response.incomplete") and pii_tokens:
                         self._unmask_responses_api_completed_chunk(chunk, pii_tokens)
@@ -2076,32 +2175,14 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             if saw_non_chat_chunk:
                 return
 
-            if not remaining_chunks:
-                return
-
-            assembled_model_response: Final = stream_chunk_builder(
-                chunks=remaining_chunks, messages=request_data.get("messages")
-            )
-
-            if not isinstance(assembled_model_response, ModelResponse):
-                for chunk in remaining_chunks:
-                    yield chunk
-                return
-
-            self._preserve_usage_from_last_chunk(assembled_model_response, remaining_chunks)
-
-            await self._process_response_for_pii(
-                response=assembled_model_response,
-                request_data=request_data,
-                mode="unmask",
-            )
-
-            mock_response_stream: Final = convert_model_response_to_streaming(assembled_model_response)
-            yield mock_response_stream
+            async for unmasked_chunk in self._unmasked_buffered_chunks(
+                remaining_chunks, held_text, last_text_chunk, request_data, pii_tokens
+            ):
+                yield unmasked_chunk
 
         except Exception as e:
             verbose_proxy_logger.error("Error in PII streaming processing: %s", e)
-            for chunk in remaining_chunks:
+            for chunk in chain(_held_text_chunk(last_text_chunk, held_text), remaining_chunks):
                 yield chunk
 
     async def async_post_call_streaming_iterator_hook(
