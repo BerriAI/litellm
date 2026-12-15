@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from litellm.anthropic_beta_gated_fields import log_beta_gated_strips, strip_beta_gated_thinking
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RESPONSE_FORMAT_TOOL_NAME
+from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
@@ -72,6 +73,7 @@ from ...anthropic.chat.transformation import (
     AnthropicConfig,
     tools_without_unsupported_tool_search,
 )
+from ...anthropic.common_utils import SamplingPairRefused
 from ...openai_like.chat.transformation import OpenAILikeChatConfig
 from ..common_utils import DATABRICKS_HOSTED_MODEL_PREFIXES, DatabricksBase, DatabricksException
 
@@ -604,7 +606,15 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             drop_params=drop_params,
             handling=self.hosted_mcp_tool_handling(model),
         )
-        mapped_params: Final = super().map_openai_params(request_params, optional_params, model, drop_params)
+        requested_params: Final = cast(  # cast-ok: request_params is the untyped dict of the shared signature
+            Mapping[str, object], request_params
+        )
+        sampling_pair: Final = self.sampling_pair_decision(model, requested_params, drop_params, "databricks")
+        if isinstance(sampling_pair, SamplingPairRefused):
+            raise UnsupportedParamsError(message=sampling_pair.message, status_code=400)
+        mapped_params: Final = super().map_openai_params(
+            {k: v for k, v in requested_params.items() if k != sampling_pair}, optional_params, model, drop_params
+        )
         if "claude" in model:
             AnthropicConfig.map_disabled_thinking(
                 model=model, optional_params=mapped_params, custom_llm_provider="databricks"

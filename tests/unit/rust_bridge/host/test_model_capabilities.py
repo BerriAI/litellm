@@ -64,6 +64,23 @@ def test_unmapped_model_keeps_sampling_params_and_no_reasoning_features() -> Non
     assert capabilities["effort_tiers"] == dict.fromkeys(("minimal", "low", "medium", "high", "xhigh", "max"), False)
 
 
+@pytest.mark.parametrize(
+    "flags, expected",
+    [
+        ({"supports_temperature_with_top_p": False}, False),
+        ({}, True),
+    ],
+)
+def test_temperature_with_top_p_capability_is_projected(
+    monkeypatch: pytest.MonkeyPatch, flags: dict[str, bool], expected: bool
+) -> None:
+    _flag_model(monkeypatch, "claude-test-sampling-pair", **flags)
+
+    capabilities: Final = anthropic_model_capabilities("anthropic/claude-test-sampling-pair", None)
+
+    assert capabilities["supports_temperature_with_top_p"] is expected
+
+
 def test_capability_source_observes_runtime_registration_changes(monkeypatch: pytest.MonkeyPatch) -> None:
     model: Final = "claude-test-runtime-registration"
     _flag_model(monkeypatch, model, supports_reasoning=True, supports_output_config=True)

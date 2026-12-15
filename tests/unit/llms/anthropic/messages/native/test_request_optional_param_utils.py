@@ -104,15 +104,16 @@ def test_drop_params_strips_sampling_params_for_provider_prefixed_model(monkeypa
     assert result == {}
 
 
-def test_sampling_params_kept_for_supporting_model(monkeypatch):
+@pytest.mark.parametrize("sampling", [{"temperature": 0.3, "top_k": 40}, {"top_p": 0.9, "top_k": 40}])
+def test_sampling_params_kept_for_supporting_model(monkeypatch: pytest.MonkeyPatch, sampling: dict[str, float]) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     result = AnthropicMessagesRequestUtils.get_requested_anthropic_messages_optional_param(
-        params={"temperature": 0.3, "top_p": 0.9, "top_k": 40},
+        params=dict(sampling),
         model="claude-sonnet-4-6",
         drop_params=True,
     )
 
-    assert result == {"temperature": 0.3, "top_p": 0.9, "top_k": 40}
+    assert result == sampling
 
 
 def test_temperature_1_kept_for_unsupported_model(monkeypatch):
@@ -276,3 +277,32 @@ def test_param_missing_from_the_drop_list_still_raises_the_unsupported_param_400
         )
 
     assert raised.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("params", "drop_params", "sent"),
+    [
+        ({"temperature": 0.1, "top_p": 1}, True, {"temperature": 0.1}),
+        ({"temperature": 1, "top_p": 0.5}, True, {"top_p": 0.5}),
+        (
+            {"temperature": 0.1, "top_p": 1, "thinking": {"type": "enabled", "budget_tokens": 1024}},
+            True,
+            {"top_p": 1},
+        ),
+        ({"temperature": 0.1, "top_p": 1}, False, {"temperature": 0.1, "top_p": 1}),
+    ],
+)
+def test_messages_send_one_of_temperature_and_top_p_only_with_drop_params_when_the_model_rejects_the_pair(
+    monkeypatch: pytest.MonkeyPatch, params: dict[str, object], drop_params: bool, sent: dict[str, float]
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setitem(litellm.model_cost, "claude-pair-9", {"supports_temperature_with_top_p": False})
+
+    result: Final = AnthropicMessagesRequestUtils.get_requested_anthropic_messages_optional_param(
+        params={**params, "max_tokens": 4096},
+        model="claude-pair-9",
+        drop_params=drop_params,
+        custom_llm_provider="anthropic",
+    )
+
+    assert {name: result[name] for name in ("temperature", "top_p") if name in result} == sent

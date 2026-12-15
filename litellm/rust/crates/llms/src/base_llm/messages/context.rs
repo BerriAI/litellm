@@ -49,6 +49,8 @@ pub struct MessagesModelCapabilities {
     pub supports_output_config: bool,
     #[serde(default = "default_true")]
     pub supports_sampling_params: bool,
+    #[serde(default = "default_true")]
+    pub supports_temperature_with_top_p: bool,
     #[serde(default)]
     pub supports_speed: bool,
     #[serde(default)]
@@ -124,6 +126,7 @@ impl Default for MessagesModelCapabilities {
             supports_legacy_thinking: false,
             supports_output_config: false,
             supports_sampling_params: true,
+            supports_temperature_with_top_p: true,
             supports_speed: false,
             supports_mid_conversation_system: false,
             supports_per_turn_effort: false,
