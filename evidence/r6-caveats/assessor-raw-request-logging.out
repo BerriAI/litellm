@@ -1,0 +1,78 @@
+cvm: syncing the venv (uv.lock changed)...
+tree /home/yucheng_berri_ai/w/lit11195-cav-6ab859e8/litellm/__init__.py skip
+model_list:
+  - model_name: gpt-mini
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY}
+litellm_settings:
+  callbacks: capture.handler
+  no_log_mode: redact
+  log_raw_request_response: true
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+proxy pid 1320339
+readiness 200
+chat nolog -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=1 call_id=c12c03a8-e643-4cc7-8502-319c76f9ae36
+chat-stream nolog -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=0 call_id=c3ef00b8-7021-4c98-ba4a-97ff2c742ed4
+responses nolog -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=1 call_id=2a13ae1d-da6f-42e7-b41d-adad5b7cd99b
+messages nolog -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=1 call_id=ec43343a-7a8e-41b1-acd8-9aa5501606c2
+chat header -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=1 call_id=f8062f34-cd11-42d5-b52d-87e6c7b83b5c
+chat-stream header -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=0 call_id=d312895d-1b7d-4973-947e-f90b5f0f9285
+responses header -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=1 call_id=e8deb120-932a-44c5-9bb3-779014bd93c2
+messages header -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=1 call_id=a41f45f7-9de2-40e4-8ccb-57010e5e739e
+chat plain -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=1 call_id=bdd6124d-7b22-4fbc-a9f2-39b89bf2111b
+chat-stream plain -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=0 call_id=d5c87e0f-e446-43b4-afb7-84e1f0d34f80
+responses plain -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=1 call_id=646dbda2-4b7b-4939-903a-fcceb78d96c5
+messages plain -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=1 call_id=a1606585-eb4b-48c8-900c-2c35c481f52e
+--- fields of the callback kwargs holding the prompt marker (P) or the answer marker (A)
+chat nolog             success hits=['raw_request_typed_dict.raw_request_body.messages[P]']
+chat-stream nolog      success hits=['raw_request_typed_dict.raw_request_body.messages[P]']
+responses nolog        success hits=['raw_request_typed_dict.raw_request_body.input[P]']
+messages nolog         success hits=['raw_request_typed_dict.raw_request_body.input[P]']
+chat header            success hits=['additional_args.complete_input_dict.messages[P]', 'raw_request_typed_dict.raw_request_body.messages[P]', 'original_response[A]']
+chat-stream header     success hits=['additional_args.complete_input_dict.messages[P]', 'raw_request_typed_dict.raw_request_body.messages[P]']
+responses header       success hits=['raw_request_typed_dict.raw_request_body.input[P]', 'original_response[A]']
+messages header        success hits=['raw_request_typed_dict.raw_request_body.input[P]', 'original_response[A]']
+chat plain             success hits=['input[P]', 'litellm_params.metadata.raw_request[P]', 'litellm_params.proxy_server_request.body.messages[P]', 'litellm_params.proxy_server_request.body.metadata[P]', 'messages[P]', 'additional_args.complete_input_dict.messages[P]', 'raw_request_typed_dict.raw_request_body.messages[P]', 'original_response[A]', 'served_output_texts[A]', 'standard_logging_object.messages[P]', 'standard_logging_object.response.choices[A]', '<response_obj>[A]']
+chat-stream plain      success hits=['input[P]', 'litellm_params.metadata.raw_request[P]', 'litellm_params.proxy_server_request.body.messages[P]', 'litellm_params.proxy_server_request.body.metadata[P]', 'messages[P]', 'additional_args.complete_input_dict.messages[P]', 'raw_request_typed_dict.raw_request_body.messages[P]', 'async_complete_streaming_response[A]', 'standard_logging_object.messages[P]', 'standard_logging_object.response.choices[A]', '<response_obj>[A]']
+responses plain        success hits=['litellm_params.metadata.raw_request[P]', 'litellm_params.proxy_server_request.body.input[P]', 'messages[P]', 'raw_request_typed_dict.raw_request_body.input[P]', 'original_response[A]', 'served_output_texts[A]', 'standard_logging_object.messages[P]', 'standard_logging_object.response.output[A]', '<response_obj>[A]']
+messages plain         success hits=['litellm_params.metadata.raw_request[P]', 'litellm_params.proxy_server_request.body.messages[P]', 'messages[P]', 'raw_request_typed_dict.raw_request_body.input[P]', 'original_response[A]', 'served_output_texts[A]', 'standard_logging_object.messages[P]', 'standard_logging_object.response.choices[A]', '<response_obj>[A]']
+leftover: 0
+tree /home/yucheng_berri_ai/w/lit11195-cav-6ab859e8/litellm/__init__.py skip
+model_list:
+  - model_name: gpt-mini
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY}
+litellm_settings:
+  callbacks: capture.handler
+  no_log_mode: redact
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+proxy pid 1345947
+readiness 200
+chat nolog -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=1 call_id=d782795c-cb90-4e9d-b1ae-4cfba86e43c8
+chat-stream nolog -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=0 call_id=ce9df44c-279e-45c5-aa6a-d039f6f4211a
+responses nolog -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=1 call_id=bb639cb0-cb0f-4fb3-93a3-391aeb14cdc6
+messages nolog -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=1 call_id=abfa5116-c4a8-4d87-b20c-d7945cbf13bb
+chat header -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=1 call_id=87db7173-7aaa-4f24-8d46-a09913f96896
+chat-stream header -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=0 call_id=eb38a027-f272-40ac-9e4a-85756135a6a8
+responses header -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=1 call_id=e2bf6827-dabe-44df-9c47-0773355e4fda
+messages header -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=1 call_id=de4fdb78-7fb4-429a-bfb0-069a4fc742c2
+chat plain -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=0 call_id=93fce80b-e7ff-40d4-a961-5d3ed6ae8a96
+chat-stream plain -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=0 call_id=89a84492-d7ae-4e49-a8e2-0b0d65b1a35d
+responses plain -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=1 call_id=d6e7320b-fba1-415c-a75e-bc0b29646a66
+messages plain -> code=HTTP/1.1 200 OK answer_marker_in_client_reply=1 call_id=1f957b08-0a1c-4fbc-8bcc-1e0002a566e4
+--- fields of the callback kwargs holding the prompt marker (P) or the answer marker (A)
+chat nolog             success hits=[]
+chat-stream nolog      success hits=[]
+responses nolog        success hits=[]
+messages nolog         success hits=[]
+chat header            success hits=['additional_args.complete_input_dict.messages[P]', 'original_response[A]']
+chat-stream header     success hits=['additional_args.complete_input_dict.messages[P]']
+responses header       success hits=['original_response[A]']
+messages header        success hits=['original_response[A]']
+chat plain             success hits=['input[P]', 'litellm_params.proxy_server_request.body.messages[P]', 'messages[P]', 'additional_args.complete_input_dict.messages[P]', 'standard_logging_object.messages[P]']
+chat-stream plain      success hits=['input[P]', 'litellm_params.proxy_server_request.body.messages[P]', 'messages[P]', 'additional_args.complete_input_dict.messages[P]', 'async_complete_streaming_response[A]', 'standard_logging_object.messages[P]', 'standard_logging_object.response.choices[A]', '<response_obj>[A]']
+responses plain        success hits=['litellm_params.proxy_server_request.body.input[P]', 'messages[P]', 'original_response[A]', 'served_output_texts[A]', 'standard_logging_object.messages[P]', 'standard_logging_object.response.output[A]', '<response_obj>[A]']
+messages plain         success hits=['litellm_params.proxy_server_request.body.messages[P]', 'messages[P]', 'original_response[A]', 'served_output_texts[A]', 'standard_logging_object.messages[P]', 'standard_logging_object.response.choices[A]', '<response_obj>[A]']
+leftover: 0
+cvm exit=0
