@@ -481,8 +481,16 @@ def _chat_gate_refuses_reasoning_effort_none(model: str, custom_llm_provider: st
 
 
 def serves_only_responses(model: str, custom_llm_provider: str) -> bool:
-    return (custom_llm_provider == LlmProviders.VERTEX_AI.value and is_vertex_muse_model(model)) or (
-        custom_llm_provider == LlmProviders.PERPLEXITY.value and is_perplexity_agent_api_model(model)
+    return custom_llm_provider == LlmProviders.VERTEX_AI.value and is_vertex_muse_model(model)
+
+
+def is_unpinned_perplexity_agent_api_model(
+    provider_local_model: str, custom_llm_provider: str, deployment_model_info: Mapping[str, object] | None
+) -> bool:
+    return (
+        custom_llm_provider == LlmProviders.PERPLEXITY.value
+        and is_perplexity_agent_api_model(provider_local_model)
+        and deployment_routing_mode(deployment_model_info, custom_llm_provider) != "chat"
     )
 
 

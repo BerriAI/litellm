@@ -1615,6 +1615,7 @@ from litellm.responses.bridge_check import (  # noqa: E402  # re-export at the o
 from litellm.responses.bridge_check import (
     bridge_reasoning_effort,
     drop_refused_extra_body_reasoning,
+    is_unpinned_perplexity_agent_api_model,
     serves_only_responses,
     settle_chat_reasoning_effort,
     str_keyed_mapping,
@@ -6584,6 +6585,8 @@ def completion(
             api_base=api_base,
             deployment_model_info=deployment_model_info,
         )
+        if is_unpinned_perplexity_agent_api_model(model, custom_llm_provider, deployment_model_info):
+            responses_api_model_info["mode"] = "responses"
         drop_unsupported_reasoning: Final = (
             litellm.drop_params is True or normalize_drop_params(routing_kwargs.get("drop_params")) is True
         )

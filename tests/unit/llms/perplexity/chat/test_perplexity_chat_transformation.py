@@ -1076,7 +1076,7 @@ def test_chat_tools_reach_a_perplexity_own_agent_model_whose_id_repeats_the_prov
     assert sent["parallel_tool_calls"] is False
 
 
-def test_supported_params_for_an_unmapped_doubled_prefix_id_leave_out_tools_without_raising() -> None:
+def test_supported_params_for_an_unmapped_agent_model_include_tools() -> None:
     model: Final = "perplexity/perplexity/not-a-mapped-agent-model"
     assert model not in litellm.model_cost
 
@@ -1085,7 +1085,7 @@ def test_supported_params_for_an_unmapped_doubled_prefix_id_leave_out_tools_with
     )
 
     assert params is not None and "stream" in params
-    assert not {"tools", "tool_choice", "parallel_tool_calls"} & set(params)
+    assert {"tools", "tool_choice", "parallel_tool_calls"} <= set(params)
 
 
 @pytest.mark.parametrize("supported", [True, False])
@@ -1113,9 +1113,10 @@ def test_supported_params_for_a_perplexity_own_agent_model_follow_its_cost_map_r
     assert {name: name in params for name in capability_params} == dict.fromkeys(capability_params, supported)
 
 
-def test_chat_tools_stay_rejected_for_a_doubled_prefix_id_that_routes_to_a_chat_row(
+def test_chat_tools_reach_an_agent_model_whose_stripped_id_matches_a_chat_row(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "drop_params", False)
     monkeypatch.setitem(
         litellm.model_cost,
@@ -1132,19 +1133,21 @@ def test_chat_tools_stay_rejected_for_a_doubled_prefix_id_that_routes_to_a_chat_
             "supports_function_calling": True,
         },
     )
+    litellm.in_memory_llm_clients_cache.flush_cache()
     chat_upstream: Final = respx_mock.post("https://api.perplexity.ai/chat/completions")
-    agent_upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/responses")
+    agent_upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/responses").mock(
+        return_value=httpx.Response(200, json=_AGENT_FUNCTION_CALL_RESPONSE)
+    )
 
-    with pytest.raises(litellm.UnsupportedParamsError):
-        litellm.completion(
-            model="perplexity/perplexity/example-shadowed",
-            api_key="fake-api-key",
-            messages=[{"role": "user", "content": "What time is it in Vienna?"}],
-            tools=[_GET_TIME_TOOL],
-        )
+    litellm.completion(
+        model="perplexity/perplexity/example-shadowed",
+        api_key="fake-api-key",
+        messages=[{"role": "user", "content": "What time is it in Vienna?"}],
+        tools=[_GET_TIME_TOOL],
+    )
 
     assert chat_upstream.call_count == 0
-    assert agent_upstream.call_count == 0
+    assert [tool["name"] for tool in json.loads(agent_upstream.calls.last.request.content)["tools"]] == ["get_time"]
 
 
 @pytest.mark.parametrize("model", [_OWN_AGENT_MODEL, "perplexity/perplexity/example-shadowed"])
