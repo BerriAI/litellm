@@ -229,10 +229,16 @@ def test_managed_agent_registration_and_edit(
         )
         assert rejected.status_code == 400 and "inline-secret" not in rejected.text, rejected.text
     assert proxy.request("PATCH", url, {"agent_card_params": {"url": "https://example.org"}}).status_code == 400
-    switch: Final = proxy.request(replacement, url, {**edited, "litellm_params": {"custom_llm_provider": "langgraph"}})
+    switch: Final = proxy.request(
+        replacement, url, {**edited, "litellm_params": {"custom_llm_provider": "langgraph", "api_key": "previous-key"}}
+    )
     assert switch.status_code == 200, switch.text
     switched: Final = object_value(proxy.get(url)["litellm_params"])
     assert "agent_id" not in switched and "litellm_credential_name" not in switched
+    assert switched["api_key"] == "REDACTED_BY_LITELM"
+    restored: Final = proxy.request(replacement, url, {**edited, "litellm_params": _settings()})
+    assert restored.status_code == 200, restored.text
+    assert "api_key" not in object_value(proxy.get(url)["litellm_params"])
     assert peer.drain() == ()
 
 

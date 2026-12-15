@@ -71,6 +71,10 @@ class ManagedAgentError(Exception):
     pass
 
 
+class RequestRejected(ManagedAgentError):
+    pass
+
+
 _HEADERS: Final = TypeAdapter(dict[str, str])
 
 
@@ -137,12 +141,16 @@ class BedrockSessions:
             "Content-Type": "application/json",
             "Accept": "text/event-stream" if stream else "application/json",
         }
-        signed: Final = await run_aws_signing(self._sign, method, url, body, headers)
-        request: Final = self.client.build_request(method, url, headers=signed, content=body)
+        try:
+            signed: Final = await run_aws_signing(self._sign, method, url, body, headers)
+            request: Final = self.client.build_request(method, url, headers=signed, content=body)
+        except Exception:  # noqa: BLE001  # Signing and request errors may contain credentials or private URLs.
+            raise RequestRejected("Could not prepare the Bedrock request") from None
         response: Final = await self.client.send(request, follow_redirects=False, stream=stream)
         if not response.is_success:
             await response.aclose()
-            raise ManagedAgentError(f"Bedrock managed agent request failed (HTTP {response.status_code})")
+            error: Final = RequestRejected if response.status_code in (401, 403) else ManagedAgentError
+            raise error(f"Bedrock managed agent request failed (HTTP {response.status_code})")
         return response
 
     async def create(self) -> str:
@@ -158,7 +166,10 @@ class BedrockSessions:
 
     async def send(self, session: str, text: str) -> str:
         event: Final = {"type": "user.message", "content": [{"type": "text", "text": text}]}
-        response: Final = await self._request(f"/{session}/events", {"events": [event]})
+        try:
+            response: Final = await self._request(f"/{session}/events", {"events": [event]})
+        except (httpx.PoolTimeout, httpx.ConnectTimeout, httpx.ConnectError):
+            raise RequestRejected("Bedrock connection failed before sending the message") from None
         match _Events.model_validate_json(response.content).data:
             case (Event(id=str(event_id), type="user.message"),) if event_id:
                 return event_id

@@ -9,7 +9,12 @@ from typing import Final, Protocol
 import httpx
 from pydantic import TypeAdapter
 
-from litellm.a2a_protocol.providers.claude_managed_agents.client import BedrockSessions, Event, ManagedAgentError
+from litellm.a2a_protocol.providers.claude_managed_agents.client import (
+    BedrockSessions,
+    Event,
+    ManagedAgentError,
+    RequestRejected,
+)
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 
@@ -89,20 +94,30 @@ async def _reconnect(client: BedrockSessions, session: str, accepted: str) -> As
                 yield current
 
 
+async def _release(store: TurnStore, *, submitted: bool) -> None:
+    with suppress(Exception):
+        await asyncio.wait_for(store.complete(submitted=submitted), timeout=2)
+
+
 async def _events(client: BedrockSessions, store: TurnStore, text: str) -> AsyncGenerator[Event | Started, None]:
-    await store.reserve()
     async with AsyncExitStack() as streams:
         try:
+            await store.reserve()
             session: Final = await client.create() if store.session is None else store.session
             if store.session is not None:
                 await client.require_idle(session)
             started: Final = Started(store.context_id(session))
             live: Final = await streams.enter_async_context(client.stream(session))
-        except BaseException:
-            with suppress(Exception):
-                await asyncio.wait_for(store.complete(submitted=False), timeout=2)
+        except BadRequestError:
             raise
-        accepted: Final = await client.send(session, text)
+        except BaseException:
+            await _release(store, submitted=False)
+            raise
+        try:
+            accepted: Final = await client.send(session, text)
+        except RequestRejected:
+            await _release(store, submitted=False)
+            raise
         yield started
         try:
             async for event in _after_input(live, accepted, live=True):
@@ -139,9 +154,9 @@ async def run_turn(client: BedrockSessions, store: TurnStore, text: str) -> Asyn
                     continue
                 if event.id:
                     seen.add(event.id)
+                if event.type == "session.status_idle":
+                    await _release(store, submitted=True)
                 if _ended(event):
-                    with suppress(Exception):
-                        await asyncio.wait_for(store.complete(), timeout=2)
                     return
                 if event.type == "agent.message":
                     if not event.id:

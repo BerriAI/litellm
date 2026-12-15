@@ -452,7 +452,9 @@ def _resolved_agent_param_value(
     return _MISSING_AGENT_PARAM
 
 
-def _validate_managed_agent(params: Mapping[str, object], agent: Mapping[str, object]) -> None:
+def _validate_managed_agent(
+    params: Mapping[str, object], agent: Mapping[str, object], *, validate_credential: bool = True
+) -> None:
     if params.get("custom_llm_provider") != "bedrock_claude_managed_agents":
         return
     from litellm.a2a_protocol.providers.claude_managed_agents.client import (
@@ -464,6 +466,8 @@ def _validate_managed_agent(params: Mapping[str, object], agent: Mapping[str, ob
     card: Final = parse_agent_litellm_params(agent.get("agent_card_params"))
     if card.get("url") or agent.get("static_headers") or agent.get("extra_headers"):
         raise HTTPException(400, "Bedrock Claude Managed Agents cannot use an upstream URL or custom headers")
+    if not validate_credential:
+        return
     try:
         credential_for(Registration.model_validate(params))
     except (ValidationError, ManagedAgentError):
@@ -476,10 +480,11 @@ def _updated_agent_params(
     incoming: Mapping[str, object], existing: Mapping[str, object], *, partial: bool
 ) -> Mapping[str, object]:
     provider: Final = existing.get("custom_llm_provider")
+    target: Final = incoming.get("custom_llm_provider", provider if partial else None)
+    if provider != target and "bedrock_claude_managed_agents" in (provider, target):
+        return _restore_redacted_litellm_params(incoming, _EMPTY_LITELLM_PARAMS)
     if provider != "bedrock_claude_managed_agents":
         return _restore_redacted_litellm_params(incoming, existing)
-    if incoming.get("custom_llm_provider", provider if partial else None) != provider:
-        return _restore_redacted_litellm_params(incoming, _EMPTY_LITELLM_PARAMS)
     return _restore_redacted_litellm_params({**existing, **incoming} if partial else incoming, existing)
 
 
@@ -874,7 +879,7 @@ class AgentRegistry:
                 if "litellm_params" in agent
                 else existing_litellm_params
             )
-            _validate_managed_agent(effective, augment_agent)
+            _validate_managed_agent(effective, augment_agent, validate_credential=effective != existing_litellm_params)
             if "litellm_params" in agent:
                 update_data["litellm_params"] = safe_dumps(effective)
             if augment_agent.get("agent_card_params"):

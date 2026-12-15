@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import aclosing
@@ -8,7 +9,12 @@ from typing import Final
 import httpx
 import pytest
 
-from litellm.a2a_protocol.providers.claude_managed_agents.client import BedrockSessions, ManagedAgentError, Registration
+from litellm.a2a_protocol.providers.claude_managed_agents.client import (
+    BedrockSessions,
+    ManagedAgentError,
+    Registration,
+    RequestRejected,
+)
 from litellm.a2a_protocol.providers.claude_managed_agents.handler import Started, run_turn
 from litellm.types.llms.bedrock import AwsAuthParams
 
@@ -130,7 +136,8 @@ async def test_incomplete_turn_is_never_marked_successful(failure: Mapping[str, 
     with pytest.raises(ManagedAgentError, match=expected) as caught:
         await _reply(respond, journal)
     assert "private" not in str(caught.value)
-    assert tuple(journal.entries.get_nowait() for _ in range(journal.entries.qsize())) == ("reserve",)
+    expected_entries: Final = ("reserve", "done") if failure["type"] == "session.status_idle" else ("reserve",)
+    assert tuple(journal.entries.get_nowait() for _ in range(journal.entries.qsize())) == expected_entries
 
 
 @pytest.mark.parametrize("ambiguous", ("sessions", "events"))
@@ -308,6 +315,25 @@ async def test_live_conflict_before_accepted_input_never_returns_a_foreign_reply
 
     with pytest.raises(ManagedAgentError, match="interrupted"):
         await _reply(respond, _Journal())
+
+
+async def test_signing_failure_reports_an_unsent_message() -> None:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: pytest.fail("unexpected POST"))) as http:
+        client: Final = BedrockSessions(_CONFIG, AwsAuthParams(), http)
+        with pytest.raises(RequestRejected, match="prepare"):
+            await client.send("sesn_private", "question")
+
+
+async def test_lost_reservation_reply_rolls_back_without_contacting_bedrock() -> None:
+    class InterruptedReservation(_Journal):
+        async def reserve(self) -> None:
+            await super().reserve()
+            raise asyncio.TimeoutError
+
+    journal: Final = InterruptedReservation()
+    with pytest.raises(ManagedAgentError, match="timed out"):
+        await _reply(lambda _: pytest.fail("unexpected request"), journal)
+    assert tuple(journal.entries.get_nowait() for _ in range(journal.entries.qsize())) == ("reserve", "rolled back")
 
 
 async def test_release_error_does_not_replace_confirmed_success() -> None:

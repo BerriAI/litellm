@@ -1371,6 +1371,32 @@ async def test_add_agent_to_db_rejects_a_kill_switch_with_a_non_http_url():
 
 
 @pytest.mark.asyncio
+async def test_patch_managed_agent_rate_limit_after_credential_is_removed() -> None:
+    database: Final = MagicMock()
+    database.db.litellm_agentstable.find_unique = AsyncMock(
+        return_value=_stored_agent_row(
+            {
+                "litellm_params": {
+                    "custom_llm_provider": "bedrock_claude_managed_agents",
+                    "aws_region_name": "us-east-1",
+                    "agent_id": "agent_research",
+                    "environment_id": "arn:aws:bedrock:us-east-1:123456789012:project/default/anthropic-self-hosted",
+                    "litellm_credential_name": "removed-credential",
+                }
+            }
+        )
+    )
+    update: Final = AsyncMock(return_value=_agent_row_mock([]))
+    database.db.litellm_agentstable.update = update
+    await AgentRegistry().patch_agent_in_db(
+        agent_id="agent-123", agent={"enabled": False, "rpm_limit": 10}, prisma_client=database, updated_by="admin"
+    )
+    assert update.call_args.kwargs["data"]["enabled"] is False
+    assert update.call_args.kwargs["data"]["rpm_limit"] == 10
+    assert "litellm_params" not in update.call_args.kwargs["data"]
+
+
+@pytest.mark.asyncio
 async def test_patch_agent_in_db_keeps_kill_switch_when_omitted_and_clears_it_on_null():
     registry: Final = AgentRegistry()
     mock_prisma: Final = MagicMock()

@@ -173,6 +173,11 @@ export const mapAgentEdit = (
     : buildAgentDataFromForm(values, agent);
 
   if (dynamicInfo?.agent_type === "bedrock_claude_managed_agents") {
+    built.agent_card_params = {
+      ...agent.agent_card_params,
+      url: "",
+      ...(isDirty("description") ? { description: values.description ?? "" } : {}),
+    };
     const editedCosts = AGENT_FORM_CONFIG.cost.fields
       .filter(({ name }) => isDirty(name))
       .map(({ name }) => [name, values[name] === "" || values[name] == null ? null : Number(values[name])]);

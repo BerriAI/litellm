@@ -1,4 +1,5 @@
 from dataclasses import replace
+from queue import SimpleQueue
 from typing import Final
 from uuid import uuid4
 
@@ -88,9 +89,26 @@ async def test_encrypted_context_works_without_redis_and_rejects_foreign_reuse(m
                 managed_turn(principal, context, "third", changed, None)
 
 
-@pytest.mark.parametrize("blocked", ("create", "status", "stream"))
-async def test_rejected_before_send_allows_retry_with_same_message_id(
-    monkeypatch: pytest.MonkeyPatch, blocked: str
+@pytest.mark.parametrize(
+    ("failure", "expected", "retryable"),
+    (
+        ("create", "403", True),
+        ("status", "busy", True),
+        ("stream", "403", True),
+        (httpx.PoolTimeout, "connection", True),
+        (httpx.ConnectTimeout, "connection", True),
+        (httpx.ConnectError, "connection", True),
+        (401, "401", True),
+        (403, "403", True),
+        (503, "503", False),
+        (httpx.ReadError, "unknown", False),
+        (httpx.ReadTimeout, "timed out", False),
+        (httpx.WriteError, "unknown", False),
+        (httpx.WriteTimeout, "timed out", False),
+    ),
+)
+async def test_failed_turn_allows_retry_only_when_message_was_not_submitted(
+    monkeypatch: pytest.MonkeyPatch, failure: str | int | type[httpx.TransportError], expected: str, retryable: bool
 ) -> None:
     from litellm.a2a_protocol.providers.claude_managed_agents.handler import run_turn
 
@@ -103,14 +121,21 @@ async def test_rejected_before_send_allows_retry_with_same_message_id(
         aws_region_name="us-east-1",
     )
 
+    attempts: Final = SimpleQueue[str]()
+
     def refuse(request: httpx.Request) -> httpx.Response:
-        if blocked == "create":
+        if failure == "create":
             assert request.method == "POST" and request.url.path.endswith("/sessions")
             return httpx.Response(403)
-        assert request.method == "GET"
+        if request.method == "POST":
+            attempts.put(request.url.path)
+            if isinstance(failure, int):
+                return httpx.Response(failure)
+            assert isinstance(failure, type)
+            raise failure("private")
         if request.url.path.endswith("stream"):
-            return httpx.Response(403)
-        return httpx.Response(200, json={"status": "running" if blocked == "status" else "idle"})
+            return httpx.Response(403 if failure == "stream" else 200, headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json={"status": "running" if failure == "status" else "idle"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(refuse)) as http:
         auth: Final = AwsAuthParams(aws_access_key_id="key", aws_secret_access_key="secret", aws_session_token="token")
@@ -118,12 +143,20 @@ async def test_rejected_before_send_allows_retry_with_same_message_id(
         caller: Final = uuid4().hex
         context: Final = (
             None
-            if blocked == "create"
+            if failure == "create"
             else managed_turn(caller, None, "first", client, None).context_id("sesn_private")
         )
         failed: Final = managed_turn(caller, context, "next", client, None)
-        with pytest.raises(ManagedAgentError, match=r"busy|403"):
+        with pytest.raises(ManagedAgentError, match=expected) as caught:
             await anext(run_turn(client, failed, "question"))
+        assert "private" not in str(caught.value)
+        assert attempts.qsize() == (0 if isinstance(failure, str) else 1)
         retry: Final = managed_turn(caller, context, "next", client, None)
+        if not retryable:
+            with pytest.raises(BadRequestError, match="already submitted"):
+                await retry.reserve()
+            with pytest.raises(BadRequestError, match="in progress"):
+                await managed_turn(caller, context, "fresh", client, None).reserve()
+            return
         await retry.reserve()
         await retry.complete()
