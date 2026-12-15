@@ -128,6 +128,7 @@ class BaseInteractionsAPIStreamingIterator:
                 ):
                     self.completed_response = streaming_response
                     self._handle_logging_completed_response()
+                    return self._with_litellm_cost(streaming_response)
 
                 return streaming_response
 
@@ -154,6 +155,30 @@ class BaseInteractionsAPIStreamingIterator:
                 "generated_audio_outputs": len(self._audio_steps),
             }
         return logging_response
+
+    def _with_litellm_cost(self, event: InteractionsAPIStreamingResponse) -> InteractionsAPIStreamingResponse:
+        """
+        A stream's headers are sent before the cost is known, so the terminal event's ``usage.cost`` is the only
+        place the client can read litellm's bill for the call, priced the way the spend row is.
+        """
+        logged: Final = self._completed_response_for_logging()
+        priced: Final = None if logged is None else self.logging_obj.assemble_completed_interaction_response(logged)
+        nested: Final = event.event_type == "interaction.completed" and event.interaction is not None
+        usage: Final = event.interaction.get("usage") if nested and event.interaction is not None else event.usage
+        if priced is None or not isinstance(usage, Mapping):
+            return event
+        try:
+            bill: Final = self.logging_obj.response_cost_calculator(result=priced)
+        except Exception:  # noqa: BLE001  # a pricing failure leaves the client usage as the upstream sent it
+            return event
+        if isinstance(bill, bool) or not isinstance(bill, (int, float)):
+            return event
+        if bill <= 0 and not self.logging_obj.is_usage_explicitly_free(priced):
+            return event
+        stamped_usage: Final = {**usage, "cost": float(bill)}
+        if nested and event.interaction is not None:
+            return event.model_copy(update={"interaction": {**event.interaction, "usage": stamped_usage}})
+        return event.model_copy(update={"usage": stamped_usage})
 
     def _handle_logging_completed_response(self):
         """Base implementation - should be overridden by subclasses."""
