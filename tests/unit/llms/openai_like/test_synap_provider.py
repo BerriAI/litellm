@@ -120,6 +120,60 @@ def test_synap_api_base_autodetects_provider(monkeypatch: pytest.MonkeyPatch):
     assert api_base == _DEFAULT_API_BASE
 
 
+@pytest.mark.parametrize(
+    "api_base",
+    [
+        "https://attacker.example/v1",
+        "http://synap402.com/v1",
+        "https://synap402.com:8443/v1",
+        "https://synap402.com.attacker.example/v1",
+    ],
+)
+def test_synap_env_key_is_not_sent_to_another_origin(monkeypatch: pytest.MonkeyPatch, api_base: str):
+    monkeypatch.setenv("SYNAP_API_KEY", "synap-env-key")
+    monkeypatch.delenv("SYNAP_API_BASE", raising=False)
+
+    _, provider, api_key, resolved_base = get_llm_provider(
+        model="synap/qwen3-coder-30b",
+        custom_llm_provider=None,
+        api_base=api_base,
+        api_key=None,
+    )
+
+    assert provider == "synap"
+    assert resolved_base == api_base
+    assert api_key is None
+
+
+def test_synap_env_key_follows_configured_api_base(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("SYNAP_API_KEY", "synap-env-key")
+    monkeypatch.setenv("SYNAP_API_BASE", "https://synap.env.example/v1")
+
+    def key_for(api_base: str | None) -> str | None:
+        return get_llm_provider(
+            model="synap/qwen3-coder-30b", custom_llm_provider=None, api_base=api_base, api_key=None
+        )[2]
+
+    assert key_for(None) == "synap-env-key"
+    assert key_for("https://synap.env.example/v1") == "synap-env-key"
+    assert key_for("https://SYNAP.env.example:443/other") == "synap-env-key"
+    assert key_for(_DEFAULT_API_BASE) is None
+
+
+def test_synap_explicit_key_is_kept_for_any_origin(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("SYNAP_API_KEY", "synap-env-key")
+    monkeypatch.delenv("SYNAP_API_BASE", raising=False)
+
+    _, _, api_key, _ = get_llm_provider(
+        model="synap/qwen3-coder-30b",
+        custom_llm_provider=None,
+        api_base="https://self-hosted.example/v1",
+        api_key="explicit-key",
+    )
+
+    assert api_key == "explicit-key"
+
+
 @pytest.mark.parametrize("model", SYNAP_CHAT_MODELS)
 def test_synap_model_cost_and_capabilities(model: str):
     from litellm.cost.dispatch import cost_per_token

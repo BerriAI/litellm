@@ -9,6 +9,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Final, Protocol, TypeAlias
+from urllib.parse import urlsplit
 
 from pydantic import Field, TypeAdapter
 
@@ -43,6 +44,19 @@ def _matching_model_key(keys: Collection[str], name: str) -> str | None:
     return next((key for key in keys if key.endswith("/*") and name.startswith(key.removesuffix("*"))), None)
 
 
+def _https_origin(url: str | None) -> tuple[str, int] | None:
+    if not url:
+        return None
+    try:
+        parts: Final = urlsplit(url.strip())
+        port: Final = parts.port or 443
+    except ValueError:
+        return None
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        return None
+    return parts.hostname.lower(), port
+
+
 class _ProviderEntries(Protocol):
     def items(self) -> Iterable[tuple[str, object]]: ...
 
@@ -57,6 +71,7 @@ class SimpleProviderConfig:
         self.api_key_envs: Final[tuple[str, ...]] = (api_key_env,) if isinstance(api_key_env, str) else api_key_env
         self.api_key_env: str = self.api_key_envs[0]
         self.api_base_env: str | None = data.get("api_base_env")
+        self.env_key_origin_lock: Final[bool] = bool(data.get("env_key_origin_lock", False))
         self.base_class = data.get("base_class", "openai_gpt")
         self.user_agent: str | None = _STR_ADAPTER.validate_python(data["user_agent"]) if "user_agent" in data else None
         self.param_mappings = data.get("param_mappings", {})
@@ -107,6 +122,28 @@ class SimpleProviderConfig:
 
     def api_key_from(self, lookup: Callable[[str], str | None]) -> str | None:
         return next(filter(None, map(lookup, self.api_key_envs)), None)
+
+    def env_key_allowed_for(self, api_base: str | None, lookup: Callable[[str], str | None]) -> bool:
+        """With ``env_key_origin_lock``, the environment key is only sent to the configured HTTPS origin.
+
+        The trusted origin is the one from ``api_base_env`` when set, else the default ``base_url``
+        (plus any ``model_base_urls``). Any other ``api_base`` - another host, port, or plain HTTP -
+        must carry an explicit ``api_key``.
+        """
+        if not self.env_key_origin_lock or not api_base:
+            return True
+        configured: Final = lookup(self.api_base_env) if self.api_base_env else None
+        trusted: Final = {
+            origin
+            for origin in map(_https_origin, (configured,) if configured else (self.base_url, *self.model_base_urls.values()))
+            if origin is not None
+        }
+        requested: Final = _https_origin(api_base)
+        return requested is not None and requested in trusted
+
+    def api_key_for(self, api_base: str | None, lookup: Callable[[str], str | None]) -> str | None:
+        """Environment key for a request to ``api_base``; None when the origin lock refuses that base."""
+        return self.api_key_from(lookup) if self.env_key_allowed_for(api_base, lookup) else None
 
     def default_base_url(self, model: str | None) -> str:
         if model is None:

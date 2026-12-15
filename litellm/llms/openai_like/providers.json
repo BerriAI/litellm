@@ -399,6 +399,7 @@
     "base_url": "https://synap402.com/v1",
     "api_key_env": "SYNAP_API_KEY",
     "api_base_env": "SYNAP_API_BASE",
+    "env_key_origin_lock": true,
     "provider_info": {
       "supports_function_calling": true
     },

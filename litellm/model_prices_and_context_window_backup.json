@@ -94810,30 +94810,6 @@
         "supports_tool_choice": true,
         "supports_vision": false
     },
-    "synap/gemma-4-26b-a4b-it": {
-        "input_cost_per_token": 4e-08,
-        "input_cost_per_token_batches": 2e-08,
-        "litellm_provider": "synap",
-        "max_input_tokens": 131072,
-        "max_output_tokens": 131072,
-        "mode": "chat",
-        "output_cost_per_token": 2.1e-07,
-        "output_cost_per_token_batches": 1.05e-07,
-        "source": "https://synap402.com/v1/models",
-        "supported_modalities": [
-            "text"
-        ],
-        "supported_output_modalities": [
-            "text"
-        ],
-        "supports_function_calling": true,
-        "supports_prompt_caching": false,
-        "supports_reasoning": true,
-        "supports_response_schema": true,
-        "supports_system_messages": true,
-        "supports_tool_choice": true,
-        "supports_vision": false
-    },
     "synap/qwen/qwen3-vl-30b-a3b-instruct": {
         "cache_read_input_token_cost": 7e-08,
         "input_cost_per_token": 1.4e-07,
@@ -94905,12 +94881,12 @@
         "supports_vision": false
     },
     "synap/z-ai/glm-5.3-flash": {
-        "input_cost_per_token": 3.916e-08,
+        "input_cost_per_token": 4.62e-08,
         "litellm_provider": "synap",
         "max_input_tokens": 1048576,
         "max_output_tokens": 131072,
         "mode": "chat",
-        "output_cost_per_token": 8.965e-08,
+        "output_cost_per_token": 2.024e-07,
         "source": "https://synap402.com/v1/models",
         "supported_modalities": [
             "text",
@@ -94933,7 +94909,7 @@
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
         "mode": "chat",
-        "output_cost_per_token": 1.66606e-06,
+        "output_cost_per_token": 1.7358e-06,
         "source": "https://synap402.com/v1/models",
         "supported_modalities": [
             "text"
