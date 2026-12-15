@@ -1363,6 +1363,8 @@ class TestContentFilterGuardrail:
             ("alpha beta gamma", False),
             ("zetadelta one", True),
             ("delta onezeta", True),
+            ("abxcd", False),
+            ("abcd", True),
         ],
     )
     @pytest.mark.asyncio
@@ -1379,8 +1381,9 @@ class TestContentFilterGuardrail:
                     "keywords": [
                         {"keyword": "gamma", "severity": "high"},
                         {"keyword": "delta one", "severity": "high"},
+                        {"keyword": "ab*cd", "severity": "high"},
                     ],
-                    "exceptions": ["alpha beta", "beta gamma", "zeta"],
+                    "exceptions": ["alpha beta", "beta gamma", "zeta", "x"],
                 }
             )
         )

@@ -1232,8 +1232,8 @@ class ContentFilterGuardrail(CustomGuardrail):
 
     def _without_exceptions(self, text: str, category: str) -> str:
         """
-        The text with the category's exception phrases blanked out, keeping its length,
-        so a keyword an exception phrase overlaps is no longer found.
+        The text with the category's exception phrases blanked out with newlines, keeping its length,
+        so a keyword an exception phrase overlaps is no longer found, even through a "*" wildcard.
         """
         category_obj: Final = self.loaded_categories.get(category)
         if category_obj is None or not category_obj.exceptions:
@@ -1246,7 +1246,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                 range(*found.span(1)) for found in re.finditer(f"(?=({phrases}))", text, flags=re.IGNORECASE)
             )
         )
-        return "".join(" " if index in covered else char for index, char in enumerate(text))
+        return "".join("\n" if index in covered else char for index, char in enumerate(text))
 
     def _check_category_keywords(self, text: str) -> tuple[str, str, str, ContentFilterAction] | None:
         """
