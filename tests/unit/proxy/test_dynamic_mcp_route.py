@@ -624,6 +624,7 @@ async def test_dynamic_route_observes_committed_peer_catalog_changes(monkeypatch
     from litellm.proxy import proxy_server
     from litellm.proxy._types import LiteLLM_MCPServerTable
     from litellm.proxy.mcp_server import mcp_server_manager
+    from tests.unit.proxy.mcp_server.conftest import stub_mcp_catalog_transaction
 
     old_row = LiteLLM_MCPServerTable(
         server_id="catalog-route", server_name="previous", alias="previous", transport="http",
@@ -646,6 +647,7 @@ async def test_dynamic_route_observes_committed_peer_catalog_changes(monkeypatch
         litellm_config=SimpleNamespace(find_unique=AsyncMock(return_value=None)),
     ))
     prisma.writer_db = prisma.db
+    stub_mcp_catalog_transaction(prisma.writer_db)
     manager = mcp_server_manager.MCPServerManager()
     if change != "create":
         manager.registry = {old_row.server_id: await manager.build_mcp_server_from_table(old_row)}
