@@ -1249,6 +1249,7 @@ async def list_gateway_catalog(
     from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
     from litellm.proxy.mcp_server.auth_profile_selection import (
+        ProfileTokenError,
         ProfileUnavailable,
         raise_unusable_profile,
         resolve_effective_servers,
@@ -1282,7 +1283,7 @@ async def list_gateway_catalog(
         allowed: Final = resolutions.usable
         servers: Final = {server.server_id: server for server in allowed}
         rejections: Final[list[ProxyRateLimitError]] = []  # mutable-ok: concurrent fetches share first-page errors
-        token_failures: Final[list[ProfileUnavailable]] = []  # mutable-ok: concurrent fetches share first-page errors
+        token_failures: Final[list[ProfileUnavailable | ProfileTokenError]] = []  # mutable-ok: shared by page fetches
 
         async def fetch(server_id: str, cursor: str | None) -> CatalogListResult:
             server: Final = servers[server_id]
@@ -1319,8 +1320,10 @@ async def list_gateway_catalog(
                 return page.model_copy(
                     update={"meta": {key: value for key, value in page_meta.items() if key != SERVER_OUTCOMES_META_KEY}}
                 )
-            except ProfileUnavailable as profile_error:
+            except (ProfileUnavailable, ProfileTokenError) as profile_error:
                 token_failures.append(profile_error)
+                if len(token_failures) == len(servers):
+                    raise token_failures[0]
                 token_outcome: Final = ServerListFault(tag="internal", status_code=profile_error.status_code)
                 return combine_optional_catalog(
                     request,
@@ -1349,8 +1352,6 @@ async def list_gateway_catalog(
         )
         if params.cursor is None and servers and len(rejections) == len(servers):
             raise rejections[0]
-        if params.cursor is None and servers and len(token_failures) == len(servers):
-            raise token_failures[0]
         from litellm.proxy.mcp_server.faults.list_outcomes import (
             SERVER_OUTCOMES_META_KEY,
             ServerOutcome,
