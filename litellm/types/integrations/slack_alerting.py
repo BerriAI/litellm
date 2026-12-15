@@ -10,7 +10,7 @@ from pydantic import Field
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.proxy.model_deprecation import DEFAULT_DEPRECATION_CHECK_INTERVAL_SECONDS
+from litellm.types.proxy import model_deprecation as _model_deprecation
 from litellm.types.utils import LiteLLMPydanticObjectBase
 
 DEFAULT_DIGEST_INTERVAL: Final = 86400  # 24 hours in seconds
@@ -80,7 +80,7 @@ class SlackAlertingArgs(LiteLLMPydanticObjectBase):
         description="Cache ttl for provider-region based outage alerts. Alert sent if 2+ models in same region report errors. Sets time-window for errors. Default is 1 minute. Value is in seconds.",
     )  # 1 minute ttl
     model_deprecation_alert_ttl: int = Field(
-        default=DEFAULT_DEPRECATION_CHECK_INTERVAL_SECONDS,
+        default=_model_deprecation.DEFAULT_DEPRECATION_CHECK_INTERVAL_SECONDS,
         gt=0,
         description="How long to wait before repeating the model deprecation alert. Default is 24 hours. Value is in seconds.",
     )

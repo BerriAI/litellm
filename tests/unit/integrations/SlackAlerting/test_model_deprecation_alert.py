@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import litellm
+from litellm.caching.dual_cache import DualCache
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import SLACK_MODEL_DEPRECATION_LOCK_ID
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.proxy._types import AlertType
@@ -413,26 +415,29 @@ async def test_should_back_off_a_full_day_after_a_pass_raises(monkeypatch):
     ids=["default one day", "configured one week"],
 )
 @pytest.mark.asyncio
-async def test_should_repeat_the_alert_on_the_configured_ttl(monkeypatch, alerting_args, expected_ttl):
+async def test_should_repeat_the_alert_on_the_configured_ttl(
+    monkeypatch: pytest.MonkeyPatch, alerting_args: dict[str, int], expected_ttl: int
+) -> None:
     """The pod lock and the sent stamp share one window, so a fleet repeats the alert once per configured ttl"""
     monkeypatch.setattr(litellm, "model_cost", DEAD_MODEL_COST)
-    alerting = SlackAlerting(
+    clock: Final = MagicMock(return_value=1000.0)
+    alerting: Final = SlackAlerting(
         alerting=["slack"],
         alert_types=[AlertType.model_deprecation_warnings],
         alerting_args=alerting_args,
+        internal_usage_cache=DualCache(in_memory_cache=InMemoryCache(clock=clock)),
     )
-    pod_lock_manager = MagicMock()
+    pod_lock_manager: Final = MagicMock()
     pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
 
-    with (
-        patch.object(alerting, "send_alert", new_callable=AsyncMock),
-        patch.object(alerting.internal_usage_cache, "async_set_cache", new_callable=AsyncMock) as mock_set_cache,
-    ):
-        sent = await alerting.send_model_deprecation_alert(
+    with patch.object(alerting, "send_alert", new_callable=AsyncMock):
+        assert await alerting.send_model_deprecation_alert(
             llm_router=_make_router([DEAD_ALIAS_DEPLOYMENT]), pod_lock_manager=pod_lock_manager
         )
 
-    assert sent is True
     assert pod_lock_manager.acquire_lock.await_args.kwargs["ttl"] == expected_ttl
-    assert mock_set_cache.await_args.kwargs["key"] == SlackAlertingCacheKeys.deprecation_alert_sent_key.value
-    assert mock_set_cache.await_args.kwargs["ttl"] == expected_ttl
+    sent_key: Final = SlackAlertingCacheKeys.deprecation_alert_sent_key.value
+    clock.return_value = 1000.0 + expected_ttl - 1
+    assert await alerting.internal_usage_cache.async_get_cache(key=sent_key) is not None
+    clock.return_value = 1000.0 + expected_ttl + 1
+    assert await alerting.internal_usage_cache.async_get_cache(key=sent_key) is None
