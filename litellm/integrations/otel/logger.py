@@ -906,13 +906,14 @@ class OpenTelemetryV2(CustomLogger):
     def stamp_server_span_metadata(self, request_data: object) -> None:
         """Put the ``server_span_metadata_keys`` values ``request_data`` holds now on the request's server span.
 
-        The span takes attributes only until the response's last byte is sent, so this
-        runs on the request's own task: when the model call returns, after the post-call
-        guardrails of a non-streaming response, and when a request that passed auth fails.
+        An attribute can't be removed once set, so the proxy calls this once the values are final:
+        after the post-call guardrails of a non-streaming response, when a stream starts and again
+        after its last chunk, once the guardrails ran on a route with no post-call step, and
+        when a request that passed auth fails. An MCP tool call stamps the POST that carries it.
         Each key is read by walking its dotted path through the nested values.
         """
         keys: Final = self.config.server_span_metadata_keys
-        span: Final = request_root_span()
+        span: Final = mcp_message_transport_span() or request_root_span()
         if not keys or span is None or not span.is_recording():
             return
         data: Final = as_str_mapping(request_data) or {}

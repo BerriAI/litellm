@@ -60,6 +60,7 @@ from litellm.constants import (
 )
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
+from litellm.integrations.otel.runtime import stamp_server_span_metadata
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import (
     UserAPIKeyAuth,
@@ -3160,6 +3161,8 @@ async def _log_mcp_tool_result(
     error_message: Final = extract_mcp_tool_result_error_message(result)
     if error_message is None:
         await logging_obj.async_success_handler(result=result, start_time=start_time, end_time=end_time)
+        if user_api_key_auth is not None:
+            stamp_server_span_metadata(request_data)
         return result
 
     logging_obj.mark_logging_complete(event_type="sync_success")

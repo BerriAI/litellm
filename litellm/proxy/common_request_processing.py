@@ -4664,9 +4664,6 @@ class ProxyBaseLLMRequestProcessing:
             del tasks
 
         response = responses[1]
-        stamp_server_span_metadata(
-            self.data  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
-        )
         reads_on: Final = read_stream_on_after_disconnect and general_settings.get("cancel_on_disconnect") is not True
         if reads_on and isinstance(responses[1], OutlivesItsConsumer):
             responses[1].outlive_consumer_until_settled()
@@ -4696,6 +4693,10 @@ class ProxyBaseLLMRequestProcessing:
                 )
             )
             if streams or self._is_streaming_response(response):  # use generate_responses to stream responses
+                if self._is_streaming_response(response):  # pyright: ignore[reportUnknownArgumentType]  # response is the untyped router result
+                    stamp_server_span_metadata(
+                        self.data  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
+                    )
                 selected_data_generator: AsyncGenerator[str, None] | None = None
                 # Call response headers hook for streaming success
                 stream_callback_headers: Final = await proxy_logging_obj.post_call_response_headers_hook(
@@ -4814,6 +4815,9 @@ class ProxyBaseLLMRequestProcessing:
                             request_headers=dict(request.headers),
                             logging_obj=logging_obj,
                         )
+                        stamp_server_span_metadata(
+                            self.data  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
+                        )
                         if _early is not None:
                             return _early
                         return StreamingResponse(
@@ -4909,6 +4913,9 @@ class ProxyBaseLLMRequestProcessing:
                     logging_obj=logging_obj,
                 )
                 if _early is not None:
+                    stamp_server_span_metadata(
+                        self.data  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
+                    )
                     return _early
 
             prepare_response_cost(logging_obj, response, datetime.now(timezone.utc))
@@ -4916,9 +4923,6 @@ class ProxyBaseLLMRequestProcessing:
                 data=self.data,
                 user_api_key_dict=user_api_key_dict,
                 response=response,
-            )
-            stamp_server_span_metadata(
-                self.data  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
             )
             record_served_output_texts(logging_obj.model_call_details, served_output_texts(response))
             request_metadata_bucket: Final[object] = get_or_create_metadata_bucket(self.data)[1]  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # self.data is an untyped dict
@@ -6273,6 +6277,9 @@ class ProxyBaseLLMRequestProcessing:
         before the failure hook records it.
         """
         verbose_proxy_logger.debug("inside generator")
+        stamp_server_span_metadata(
+            request_data  # pyright: ignore[reportUnknownArgumentType]  # request_data is the untyped proxy request dict
+        )
         # Resolve per-stream (not per-chunk) whether the heavy per-chunk path
         # is needed. When no callback overrides ``async_post_call_streaming_hook``,
         # no CustomGuardrail is active, and cost injection is disabled, the

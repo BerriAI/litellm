@@ -49,6 +49,7 @@ from litellm.integrations.otel import (  # noqa: E402
     LiteLLM,
     OpenTelemetryV2Config,
 )
+from litellm.integrations.custom_logger import CustomLogger  # noqa: E402
 from litellm.integrations.otel.logger import OpenTelemetryV2  # noqa: E402
 from litellm.integrations.otel.model.config import CaptureMessageContent, ExporterOwner, ExporterSpec  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
 from litellm.integrations.otel.model.destination import OtelDestination  # noqa: E402
@@ -4492,6 +4493,21 @@ def test_server_span_metadata_values_that_are_stamped(
     assert _stamped_spend_logs_metadata(span) == stamped
 
 
+def test_an_escaped_dot_reads_the_key_that_holds_the_dot(monkeypatch: pytest.MonkeyPatch):
+    from litellm.integrations.otel import runtime
+
+    logger, exporter = _registered_logger_listing(monkeypatch, ("spend_logs_metadata.detail\\.rule",))
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    runtime.stamp_server_span_metadata(
+        {"metadata": {"spend_logs_metadata": {"detail.rule": "literal", "detail": {"rule": "nested"}}}}
+    )
+    server.end()
+
+    (span,) = exporter.get_finished_spans()
+    assert _stamped_spend_logs_metadata(span) == {_STAMPED_PREFIX + "detail\\.rule": "literal"}
+
+
 def test_no_listed_key_stamps_nothing(monkeypatch: pytest.MonkeyPatch):
     from litellm.integrations.otel import runtime
 
@@ -4550,3 +4566,148 @@ def test_failed_request_carries_the_listed_spend_logs_metadata_only_once_auth_pa
     (span,) = exporter.get_finished_spans()
     assert _stamped_spend_logs_metadata(span) == stamped
     assert span.attributes["litellm.provider.error.code"] == "400"
+
+
+class _RewritesAfterTheCall(CustomLogger):
+    async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        logged = data["metadata"]["spend_logs_metadata"]
+        logged["decision"] = "block"
+        del logged["detail"]
+
+
+class _WritesAtStreamEnd(CustomLogger):
+    async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+        async for chunk in response:
+            yield chunk
+        request_data["metadata"]["spend_logs_metadata"]["decision"] = "block"
+
+
+async def _two_chunks() -> AsyncIterator[str]:
+    yield "first"
+    yield "second"
+
+
+def _request_writing_allow() -> dict[str, dict[str, dict[str, object]]]:
+    return {"metadata": {"spend_logs_metadata": {"decision": "allow", "detail": {"rule": "pii"}}}}
+
+
+def _stamped_after(
+    monkeypatch: pytest.MonkeyPatch, callbacks: list[CustomLogger], drive: Callable[[], object]
+) -> dict[str, object]:
+    import litellm
+    from litellm.proxy.utils import ProxyLogging
+
+    logger, exporter = _registered_logger_listing(monkeypatch, _SERVER_SPAN_KEYS)
+    monkeypatch.setattr(litellm, "callbacks", callbacks)
+    ProxyLogging._callback_capabilities_cache.clear()
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    asyncio.run(drive())
+    server.end()
+    ProxyLogging._callback_capabilities_cache.clear()
+    (span,) = exporter.get_finished_spans()
+    return _stamped_spend_logs_metadata(span)
+
+
+def test_post_call_success_hook_stamps_what_the_post_call_callbacks_leave(monkeypatch: pytest.MonkeyPatch):
+    from litellm.caching.caching import DualCache
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.types.utils import ModelResponse
+
+    async def drive() -> None:
+        await ProxyLogging(user_api_key_cache=DualCache()).post_call_success_hook(
+            data=_request_writing_allow(), response=ModelResponse(), user_api_key_dict=UserAPIKeyAuth()
+        )
+
+    assert _stamped_after(monkeypatch, [_RewritesAfterTheCall()], drive) == {_STAMPED_PREFIX + "decision": "block"}
+
+
+@pytest.mark.parametrize(
+    "callbacks,stamped",
+    [
+        ([], {_STAMPED_PREFIX + "decision": "allow", _STAMPED_PREFIX + "detail.rule": "pii"}),
+        ([_WritesAtStreamEnd()], {_STAMPED_PREFIX + "decision": "block", _STAMPED_PREFIX + "detail.rule": "pii"}),
+    ],
+    ids=["no stream hook", "hook writes at stream end"],
+)
+def test_stream_end_stamps_what_the_stream_hooks_leave(
+    monkeypatch: pytest.MonkeyPatch, callbacks: list[CustomLogger], stamped: dict[str, object]
+):
+    from litellm.caching.caching import DualCache
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.utils import ProxyLogging
+
+    async def drive() -> None:
+        async for _ in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(), response=_two_chunks(), request_data=_request_writing_allow()
+        ):
+            pass
+
+    assert _stamped_after(monkeypatch, callbacks, drive) == stamped
+
+
+async def _two_chat_chunks() -> AsyncIterator[dict[str, object]]:
+    yield {"choices": [{"index": 0, "delta": {"content": "Hello"}}]}
+    yield {"choices": [{"index": 0, "delta": {"content": " world"}}]}
+
+
+def test_a_chat_stream_no_hook_wraps_stamps_at_its_end(monkeypatch: pytest.MonkeyPatch):
+    from litellm.caching.caching import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+
+    async def drive() -> None:
+        async for _ in proxy_server.async_data_generator(_two_chat_chunks(), UserAPIKeyAuth(), _request_writing_allow()):
+            pass
+
+    assert _stamped_after(monkeypatch, [], drive) == {
+        _STAMPED_PREFIX + "decision": "allow",
+        _STAMPED_PREFIX + "detail.rule": "pii",
+    }
+
+
+def test_relayed_event_stream_stamps_at_its_end(monkeypatch: pytest.MonkeyPatch):
+    from litellm.caching.caching import DualCache
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.utils import ProxyLogging
+
+    async def drive() -> None:
+        async for _ in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_event_stream_iterator_hook(
+            response=_two_chunks(), user_api_key_dict=UserAPIKeyAuth(), request_data=_request_writing_allow(), guardrails=()
+        ):
+            pass
+
+    assert _stamped_after(monkeypatch, [], drive) == {
+        _STAMPED_PREFIX + "decision": "allow",
+        _STAMPED_PREFIX + "detail.rule": "pii",
+    }
+
+
+def test_a_stream_the_client_leaves_after_its_first_chunk_carries_the_values_it_started_with(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.caching.caching import DualCache
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.utils import ProxyLogging
+
+    async def drive() -> None:
+        stream: Final = ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
+            response=_two_chunks(),
+            user_api_key_dict=UserAPIKeyAuth(),
+            request_data=_request_writing_allow(),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+            serialize_chunk=str,
+            serialize_error=str,
+        )
+        await stream.__anext__()
+        await stream.aclose()
+
+    assert _stamped_after(monkeypatch, [], drive) == {
+        _STAMPED_PREFIX + "decision": "allow",
+        _STAMPED_PREFIX + "detail.rule": "pii",
+    }
