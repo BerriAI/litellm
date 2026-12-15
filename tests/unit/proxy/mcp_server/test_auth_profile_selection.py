@@ -192,8 +192,32 @@ def test_unreadable_stored_profiles_make_a_named_grant_unusable_and_leave_other_
 _UNSUPPORTED_HOSTS: Final = {
     "stdio": {"transport": MCPTransport.stdio, "url": None, "command": "run-tickets"},
     "bring your own key": {"is_byok": True},
+    "legacy passthrough": {"auth_type": MCPAuth.none, "oauth_passthrough": True, "extra_headers": ["Authorization"]},
+    "interactive delegate": {
+        "auth_type": MCPAuth.oauth2,
+        "oauth2_flow": "authorization_code",
+        "delegate_auth_to_upstream": True,
+    },
     "openapi": {"spec_path": "https://tickets.example.com/openapi.json"},
 }
+
+
+@pytest.mark.parametrize(
+    "host",
+    (
+        {"auth_type": MCPAuth.oauth_delegate},
+        {"auth_type": MCPAuth.true_passthrough},
+        _UNSUPPORTED_HOSTS["legacy passthrough"],
+        _UNSUPPORTED_HOSTS["interactive delegate"],
+    ),
+)
+def test_an_omitted_profile_list_preserves_the_missing_profile_error(host: Mapping[str, object]) -> None:
+    server: Final = _server(profiles=()).model_copy(update=host)
+    grants: Final = (_grants({"tickets": "Build"}),)
+    assert select_auth_profile(server, grants) == MissingProfile("tickets", "Build")
+    assert select_auth_profile(server, ()) is None
+    unreadable: Final = server.model_copy(update={"auth_profiles_unreadable": True})
+    assert select_auth_profile(unreadable, grants) == UnreadableProfiles("tickets", "Build")
 
 
 @pytest.mark.parametrize("host", _UNSUPPORTED_HOSTS.values(), ids=_UNSUPPORTED_HOSTS.keys())
