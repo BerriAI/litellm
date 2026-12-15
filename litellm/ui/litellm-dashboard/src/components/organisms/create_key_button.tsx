@@ -120,7 +120,6 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 
 const GENERATE_KEY_EXCLUDED_FIELDS = [
   "key_alias",
-  "key_type",
   "team_id",
   "organization_id",
   "models",
