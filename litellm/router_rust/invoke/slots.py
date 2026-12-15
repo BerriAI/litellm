@@ -69,12 +69,15 @@ def max_parallel_requests_limit(
     )
     retained: Final = core.router._max_parallel_requests_limits.get(key)  # pyright: ignore[reportPrivateUsage]  # the core's own slot-limit registry, read through its port
     if isinstance(retained, MaxParallelRequestsLimit):
-        if calculated is not None and calculated != retained.max_parallel_requests:
+        # Reconcile on every lookup, including calculated=None: removing the cap (no explicit
+        # limit, rpm/tpm, or router default) uncaps the retained limiter instead of leaving
+        # the old ceiling rejecting calls, and its in-flight count survives for a later cap.
+        if calculated != retained.max_parallel_requests:
             retained.update_max_parallel_requests(calculated)
         return retained
     cached: Final[object] = cache.get_cache(key=key, local_only=True, parent_otel_span=span)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportArgumentType]  # the cache holds untyped values
     if isinstance(cached, MaxParallelRequestsLimit):
-        if calculated is not None and calculated != cached.max_parallel_requests:
+        if calculated != cached.max_parallel_requests:
             cached.update_max_parallel_requests(calculated)
         core.router._max_parallel_requests_limits[key] = cached  # pyright: ignore[reportPrivateUsage]  # see above
         return cached
