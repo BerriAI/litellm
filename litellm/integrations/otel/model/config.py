@@ -368,10 +368,11 @@ class OpenTelemetryV2Config(BaseSettings):
         description=(
             "Keys of the request's ``spend_logs_metadata``, written ``spend_logs_metadata.<key>``, "
             "stamped on the request's server span as ``litellm.metadata.spend_logs_metadata.<key>`` "
-            "read after the guardrails ran, so a value a guardrail wrote is included, except one a "
-            "post-call guardrail writes on a streaming response. A dotted key reads a nested value, "
-            "never a key that itself holds a dot. A request refused at auth gets none of them. Empty "
-            "by default. A value over 128 characters is dropped. Configure via the "
+            "once the guardrails ran, on every route that runs them, so a value a guardrail wrote is "
+            "included. A dotted key reads a nested value, and an escaped dot (``a\\.b``) reads a key "
+            "that holds the dot. Numbers and booleans are stamped as text. A request refused at auth "
+            "gets none of them. An entry in another form is logged and ignored. Empty by default. "
+            "Configure via the "
             "``LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS`` env var (comma-separated) or "
             "``callback_settings.otel.server_span_metadata_keys`` in config.yaml."
         ),

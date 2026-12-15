@@ -412,11 +412,18 @@ lives in [`plumbing/`](./plumbing):
   operator lists it. `baggage_metadata_keys` reads a listed `requester_metadata.<key>`
   at auth and puts it on every span. `server_span_metadata_keys`
   (`LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS`) puts a listed `spend_logs_metadata.<key>`
-  on the server span alone, as `litellm.metadata.spend_logs_metadata.<key>`, read
-  after the guardrails ran, so a value a guardrail wrote after auth is included. A post-call
-  guardrail on a streaming response runs after that span ended, so its value is not. A dotted
-  key reads a nested value, never a key that itself holds a dot, and a request refused at auth
-  gets none of them. Values over 128 characters are dropped. The one
+  on the server span alone, as `litellm.metadata.spend_logs_metadata.<key>`, stamped
+  once the request's guardrails ran: after the post-call guardrails of a non-streaming
+  response, when a stream starts and again after its last chunk, after the model call on
+  moderations, speech, transcription, rerank and the realtime routes, after the pre-call
+  guardrails of a pass-through route, after an MCP tool call, and when a request that passed auth fails.
+  Every route that runs the guardrails is covered, embeddings, images, files, batches and
+  A2A included. A span attribute can't be removed, so a value a guardrail removes during a
+  stream, or after a pass-through's pre-call guardrails, stays. A dotted key reads a nested
+  value, an escaped dot (`a\.b`) reads a key that holds the dot and keeps the backslash in
+  the attribute name, numbers and booleans are stamped as text, and a request refused at
+  auth gets none of them. An entry not written `spend_logs_metadata.<key>` is logged and
+  ignored, and so is a setting that is not a list. The one
   way onto metrics is a `requester_metadata.<key>` the operator lists in
   `metric_metadata_keys` (`LITELLM_OTEL_METRIC_METADATA_KEYS`). Each listed key is added on top of the
   ceiling, after the filter, as `litellm.metadata.<key>`. A worker keeps the first 100
