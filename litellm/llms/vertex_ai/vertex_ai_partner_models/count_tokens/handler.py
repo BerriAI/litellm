@@ -6,12 +6,17 @@ Unlike Gemini models which use Google's token counting API, partner models use
 their respective publisher-specific count-tokens endpoints.
 """
 
+import asyncio
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Final, Protocol
 
-from pydantic import JsonValue, TypeAdapter
+import httpx
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 from litellm.anthropic_beta_headers_manager import aload_beta_headers_config, filter_and_transform_beta_headers
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.litellm_core_utils.core_helpers import (
     decoded_json_object,
     drops_unsupported_params,
@@ -35,6 +40,7 @@ from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.llms.vertex_ai.common_utils import get_vertex_base_url
 from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+from litellm.types.llms.vertex_ai import VertexPartnerProvider
 
 _COUNT_TOKENS_PUBLISHERS: Final = (
     ("claude", "anthropic"),
@@ -47,6 +53,16 @@ _REQUEST_MESSAGES: Final = TypeAdapter(Sequence[object])
 _JSON_LIST: Final = TypeAdapter(list[JsonValue])
 _CONTEXT_MANAGEMENT: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _DECODED_JSON: Final = TypeAdapter(object)
+_JSON_OBJECT: Final = TypeAdapter(dict[str, object])
+_INPUT_TOKENS: Final = TypeAdapter(int)
+
+_SERVER_TOOL_TYPE_PREFIX: Final = "web_search_"
+_STAND_IN_NAME_PREFIX: Final = "litellm_stand_in_"
+_VERTEX_ANTHROPIC_VERSION: Final = "vertex-2023-10-16"
+_OVERHEAD_PROBE_MESSAGES: Final = ({"role": "user", "content": "hi"},)
+_NO_TOOL_CHOICE: Final = MappingProxyType({"type": "none"})
+_SERVER_TOOL_OVERHEAD_TTL_SECONDS: Final = 24 * 60 * 60
+_COUNT_TOKENS_TIMEOUT_SECONDS: Final = 30.0
 
 
 def count_tokens_request_body(
@@ -102,8 +118,12 @@ def count_tokens_publisher(model: str) -> str | None:
     return next((publisher for marker, publisher in _COUNT_TOKENS_PUBLISHERS if marker in model), None)
 
 
+def _authorization(access_token: str) -> Mapping[str, str]:
+    return {"Authorization": f"Bearer {access_token}"}
+
+
 def count_tokens_headers(access_token: str, request_data: Mapping[str, object]) -> Mapping[str, str]:
-    authorization: Final = {"Authorization": f"Bearer {access_token}"}
+    authorization: Final = _authorization(access_token)
     betas: Final = (
         *count_tokens_feature_betas(
             "vertex_ai", request_data, _REQUEST_MESSAGES.validate_python(request_data["messages"])
@@ -117,6 +137,186 @@ def count_tokens_headers(access_token: str, request_data: Mapping[str, object]) 
         ),
     )
     return {**authorization, "anthropic-beta": ",".join(betas)} if betas else authorization
+
+
+class ServerToolOverheads(Protocol):
+    def get_cache(self, key: str) -> object: ...
+
+    def set_cache(self, key: str, value: object) -> None: ...
+
+
+_SERVER_TOOL_OVERHEADS: Final[ServerToolOverheads] = InMemoryCache(default_ttl=_SERVER_TOOL_OVERHEAD_TTL_SECONDS)
+
+
+class JsonPoster(Protocol):
+    async def post(self, url: str, *, json: object, headers: Mapping[str, str], timeout: float) -> httpx.Response: ...
+
+
+@dataclass(frozen=True, slots=True)
+class CountTokensEndpoints:
+    count_url: str
+    inference_url: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ServerTool:
+    type: str
+    name: str
+
+    @property
+    def stand_in_name(self) -> str:
+        return f"{_STAND_IN_NAME_PREFIX}{self.name}"
+
+    @property
+    def stand_in(self) -> Mapping[str, object]:
+        return {"name": self.stand_in_name, "input_schema": {"type": "object"}}
+
+
+class _CountTokensResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    input_tokens: int
+
+
+class _InferenceUsage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    input_tokens: int
+
+
+class _InferenceResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    usage: _InferenceUsage
+
+
+def _server_tool(tool: object) -> _ServerTool | None:
+    if not isinstance(tool, dict):
+        return None
+    fields: Final = _JSON_OBJECT.validate_python(tool)
+    tool_type: Final = fields.get("type")
+    name: Final = fields.get("name")
+    if isinstance(tool_type, str) and isinstance(name, str) and tool_type.startswith(_SERVER_TOOL_TYPE_PREFIX):
+        return _ServerTool(type=tool_type, name=name)
+    return None
+
+
+def _stand_in_or_tool(tool: object) -> object:
+    server_tool: Final = _server_tool(tool)
+    return tool if server_tool is None else server_tool.stand_in
+
+
+def _tool_choice_with_stand_in(tool_choice: object, server_tools: Sequence[_ServerTool]) -> object:
+    if not isinstance(tool_choice, dict):
+        return tool_choice
+    fields: Final = _JSON_OBJECT.validate_python(tool_choice)
+    chosen: Final = next(
+        (tool for tool in server_tools if fields.get("type") == "tool" and fields.get("name") == tool.name), None
+    )
+    return fields if chosen is None else {**fields, "name": chosen.stand_in_name}
+
+
+def _with_server_tool_stand_ins(
+    request_data: Mapping[str, object],
+) -> tuple[Mapping[str, object], tuple[_ServerTool, ...]]:
+    tools: Final = request_data.get("tools")
+    if not isinstance(tools, list):
+        return request_data, ()
+    tool_list: Final = OBJECT_LIST_ADAPTER.validate_python(tools)
+    server_tools: Final = tuple(tool for tool in map(_server_tool, tool_list) if tool is not None)
+    if not server_tools:
+        return request_data, ()
+    return (
+        {
+            **request_data,
+            "tools": [_stand_in_or_tool(tool) for tool in tool_list],
+            **(
+                {"tool_choice": _tool_choice_with_stand_in(request_data["tool_choice"], server_tools)}
+                if "tool_choice" in request_data
+                else {}
+            ),
+        },
+        server_tools,
+    )
+
+
+async def _posted_json(client: JsonPoster, url: str, headers: Mapping[str, str], body: Mapping[str, object]) -> object:
+    response: Final = await client.post(url, json=dict(body), headers=headers, timeout=_COUNT_TOKENS_TIMEOUT_SECONDS)
+    if response.status_code != 200:
+        raise ValueError(f"Token counting request failed with status {response.status_code}: {response.text}")
+    return _DECODED_JSON.validate_python(response.json())
+
+
+async def _server_tool_overhead(
+    client: JsonPoster,
+    endpoints: CountTokensEndpoints,
+    headers: Mapping[str, str],
+    model: str,
+    tool: _ServerTool,
+    overheads: ServerToolOverheads,
+) -> int:
+    cache_key: Final = f"{endpoints.inference_url}|{tool.type}|{tool.name}"
+    cached: Final = overheads.get_cache(cache_key)
+    if cached is not None:
+        return _INPUT_TOKENS.validate_python(cached)
+    billed, counted = await asyncio.gather(
+        _posted_json(
+            client,
+            endpoints.inference_url,
+            headers,
+            {
+                "anthropic_version": _VERTEX_ANTHROPIC_VERSION,
+                "messages": list(_OVERHEAD_PROBE_MESSAGES),
+                "tools": [{"type": tool.type, "name": tool.name}],
+                "tool_choice": dict(_NO_TOOL_CHOICE),
+                "max_tokens": 1,
+            },
+        ),
+        _posted_json(
+            client,
+            endpoints.count_url,
+            headers,
+            {
+                "model": model,
+                "messages": list(_OVERHEAD_PROBE_MESSAGES),
+                "tools": [tool.stand_in],
+                "tool_choice": dict(_NO_TOOL_CHOICE),
+            },
+        ),
+    )
+    overhead: Final = (
+        _InferenceResponse.model_validate(billed).usage.input_tokens
+        - _CountTokensResponse.model_validate(counted).input_tokens
+    )
+    overheads.set_cache(cache_key, overhead)
+    return overhead
+
+
+async def count_input_tokens(
+    client: JsonPoster,
+    endpoints: CountTokensEndpoints,
+    access_token: str,
+    request_data: Mapping[str, object],
+    model: str,
+    drop_params: object,
+    server_tool_overheads: ServerToolOverheads = _SERVER_TOOL_OVERHEADS,
+) -> int:
+    counted_request, server_tools = _with_server_tool_stand_ins(request_data)
+    counted: Final = decoded_json_object(
+        await _posted_json(
+            client,
+            endpoints.count_url,
+            count_tokens_headers(access_token, request_data),
+            count_tokens_request_body(counted_request, model, drop_params),
+        )
+    )
+    overheads: Final = await asyncio.gather(
+        *(
+            _server_tool_overhead(client, endpoints, _authorization(access_token), model, tool, server_tool_overheads)
+            for tool in server_tools
+        )
+    )
+    return _INPUT_TOKENS.validate_python(counted.get("input_tokens", 0)) + sum(overheads)
 
 
 class VertexAIPartnerModelsTokenCounter(VertexBase):
@@ -258,33 +458,25 @@ class VertexAIPartnerModelsTokenCounter(VertexBase):
 
         if request_data.get("context_management") is not None:
             await aload_beta_headers_config()
-        headers: Final = dict(count_tokens_headers(access_token, request_data))
 
-        # Get async HTTP client
         from litellm import LlmProviders
 
-        async_client: Final = get_async_httpx_client(llm_provider=LlmProviders.VERTEX_AI)
-
-        # Make the request
-        # Note: Partner models (especially Claude) accept Anthropic Messages API format directly
-        response: Final = await async_client.post(
-            endpoint_url,
-            headers=headers,
-            json=dict(count_tokens_request_body(request_data, model, litellm_params.get("drop_params"))),
-            timeout=30.0,
+        input_tokens: Final = await count_input_tokens(
+            client=get_async_httpx_client(llm_provider=LlmProviders.VERTEX_AI),
+            endpoints=CountTokensEndpoints(
+                count_url=endpoint_url,
+                inference_url=self.create_vertex_url(
+                    vertex_location=self.get_vertex_region(vertex_location_raw, model),
+                    vertex_project=project_id,
+                    partner=VertexPartnerProvider.claude,
+                    stream=False,
+                    model=model,
+                    api_base=litellm_params.get("api_base"),
+                ),
+            ),
+            access_token=access_token,
+            request_data=request_data,
+            model=model,
+            drop_params=litellm_params.get("drop_params"),
         )
-
-        # Check for errors
-        if response.status_code != 200:
-            error_text: Final = response.text
-            raise ValueError(f"Token counting request failed with status {response.status_code}: {error_text}")
-
-        # Parse response
-        result: Final = decoded_json_object(_DECODED_JSON.validate_python(response.json()))
-
-        # Return token count
-        # Vertex AI Anthropic returns: {"input_tokens": 123}
-        return {
-            "input_tokens": result.get("input_tokens", 0),
-            "tokenizer_used": "vertex_ai_partner_models",
-        }
+        return {"input_tokens": input_tokens, "tokenizer_used": "vertex_ai_partner_models"}
