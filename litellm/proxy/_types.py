@@ -2500,6 +2500,13 @@ class ConfigFieldUpdateResponse(LiteLLMPydanticObjectBase):
     reload_revision: int
 
 
+class ConfigFieldStatusResponse(LiteLLMPydanticObjectBase):
+    model_config = ConfigDict(frozen=True)
+
+    message: str
+    status: Literal["success"]
+
+
 class ConfigFieldDelete(LiteLLMPydanticObjectBase):
     config_type: Literal["general_settings"]
     field_name: str

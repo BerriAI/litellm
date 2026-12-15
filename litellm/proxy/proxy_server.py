@@ -154,6 +154,7 @@ from litellm.proxy._types import (
     CommonProxyErrors,
     ConfigFieldDelete,
     ConfigFieldInfo,
+    ConfigFieldStatusResponse,
     ConfigFieldUpdate,
     ConfigFieldUpdateResponse,
     ConfigGeneralSettings,
@@ -22101,7 +22102,7 @@ def _requested_field_value(update: _FieldValueUpdate) -> object:
     openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
-    responses={200: {"model": ConfigFieldUpdateResponse}},
+    responses={200: {"model": ConfigFieldUpdateResponse | ConfigFieldStatusResponse}},
 )
 async def update_config_general_settings(
     data: Annotated[

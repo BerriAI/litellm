@@ -34138,6 +34138,16 @@ export interface components {
              */
             source: "config" | "db" | "env" | "default" | "unset";
         };
+        /** ConfigFieldStatusResponse */
+        ConfigFieldStatusResponse: {
+            /** Message */
+            message: string;
+            /**
+             * Status
+             * @constant
+             */
+            status: "success";
+        };
         /** ConfigFieldUpdate */
         ConfigFieldUpdate: {
             /**
@@ -64882,7 +64892,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ConfigFieldUpdateResponse"];
+                    "application/json": components["schemas"]["ConfigFieldUpdateResponse"] | components["schemas"]["ConfigFieldStatusResponse"];
                 };
             };
             /** @description Validation Error */
