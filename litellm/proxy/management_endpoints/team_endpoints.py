@@ -14,6 +14,7 @@ import copy
 import itertools
 import json
 import math
+import re
 import traceback
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -113,6 +114,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     await_inflight_team_membership_load,
     cache_team_object,
     can_org_access_model,
+    check_model_access_helper,
     delete_cache_key_objects,
     delete_cache_team_object,
     evict_budget_windows_absent_marker,
@@ -1374,6 +1376,7 @@ async def _check_org_team_limits(
     org_table: LiteLLM_OrganizationTable,
     data: NewTeamRequest | UpdateTeamRequest,
     prisma_client: PrismaClient,
+    llm_router: Router | None = None,
 ) -> None:
     """
     Check organization team limits including:
@@ -1403,7 +1406,19 @@ async def _check_org_team_limits(
             pass
         else:
             for m in data.models:
-                if m not in org_table.models:
+                if isinstance(m, str) and m in org_table.models:
+                    continue
+                is_allowed = False
+                if isinstance(m, str) and "*" not in m:
+                    try:
+                        is_allowed = check_model_access_helper(
+                            model=m,
+                            llm_router=llm_router,
+                            models=org_table.models,
+                        )
+                    except re.error:
+                        is_allowed = False
+                if not is_allowed:
                     raise HTTPException(
                         status_code=400,
                         detail={
@@ -2084,6 +2099,7 @@ async def new_team(
                 org_table=org_table,
                 data=data,
                 prisma_client=prisma_client,
+                llm_router=llm_router,
             )
 
         if (
@@ -2677,7 +2693,7 @@ async def update_team(
     - team_id: str - The team id of the user. Required param.
     - team_alias: Optional[str] - User defined team alias
     - team_member_permissions: Optional[List[str]] - A list of routes that non-admin team members can access. example: ["/key/generate", "/key/update", "/key/delete"]
-    - metadata: Optional[dict] - Metadata for team, store information for team. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }
+    - metadata: Optional[dict] - Metadata for team, store information for team. Example metadata = {"team": "core-infra", "app": "app2", "email": "bob@example.com" }
     - tpm_limit: Optional[int] - The TPM (Tokens Per Minute) limit for this team - all keys with this team_id will have at max this TPM limit
     - rpm_limit: Optional[int] - The RPM (Requests Per Minute) limit for this team - all keys associated with this team_id will have at max this RPM limit
     - tpd_limit: Optional[int] - The TPD (Tokens Per Day) limit for this team. Batch submissions are charged against it instead of tpm_limit/rpm_limit
@@ -3015,6 +3031,7 @@ async def update_team(
                     org_table=org_table,
                     data=data,
                     prisma_client=prisma_client,
+                    llm_router=llm_router,
                 )
 
         # A team admin grows its own team's spend ceiling only when granted raise_max_budget, and then
@@ -4086,7 +4103,7 @@ async def team_member_add(
     curl -X POST 'http://0.0.0.0:4000/team/member_add' \
     -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
     -H 'Content-Type: application/json' \
-    -d '{"team_id": "45e3e396-ee08-4a61-a88e-16b3ce7e0849", "member": {"role": "user", "user_id": "krrish247652@berri.ai"}}'
+    -d '{"team_id": "45e3e396-ee08-4a61-a88e-16b3ce7e0849", "member": {"role": "user", "user_id": "alice@example.com"}}'
 
     ```
     """
@@ -4279,7 +4296,7 @@ async def team_member_delete(
 
     -d '{
         "team_id": "45e3e396-ee08-4a61-a88e-16b3ce7e0849",
-        "user_id": "krrish247652@berri.ai"
+        "user_id": "alice@example.com"
     }'
     ```
     """
