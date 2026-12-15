@@ -11,7 +11,7 @@ from integration._support.database import scratch_database
 from integration._support.database_relay import database_relay, held_statement_relay, plaintext_database_url
 from integration._support.process import owned_proxy
 
-_READINESS_PROBE_QUERY: Final = b"SELECT 1"
+_READINESS_PROBE_QUERY: Final = b"SELECT 1\x00"
 
 
 def _health_routing_config(directory: Path, general_settings: dict[str, object]) -> Path:

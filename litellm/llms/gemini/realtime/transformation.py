@@ -1869,7 +1869,6 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         return openai_event
 
     def _consume_input_transcription_usage_estimate(self, model: str) -> RealtimeInputAudioTranscriptionUsage | None:
-        """Gemini Live sends no usageMetadata for transcribe sessions; estimate billing from streamed audio duration."""
         if self._unbilled_input_audio_bytes <= 0 or not self._is_transcription_live_model(model):
             return None
         audio_seconds: Final = self._unbilled_input_audio_bytes / PCM16_INPUT_AUDIO_BYTES_PER_SECOND
@@ -1882,6 +1881,27 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             "output_tokens": output_tokens,
             "total_tokens": audio_tokens + output_tokens,
             "input_token_details": {"text_tokens": 0, "audio_tokens": audio_tokens},
+        }
+        return usage
+
+    def _consume_input_transcription_usage(
+        self, model: str, usage_metadata: object
+    ) -> RealtimeInputAudioTranscriptionUsage | None:
+        reported: Final = as_str_mapping(usage_metadata)
+        prompt_tokens: Final = None if reported is None else reported.get("promptTokenCount")
+        if not isinstance(prompt_tokens, int) or reported is None or not self._is_transcription_live_model(model):
+            return self._consume_input_transcription_usage_estimate(model)
+        self._unbilled_input_audio_bytes = 0
+        candidate_tokens: Final = reported.get("candidatesTokenCount")
+        output_tokens: Final = candidate_tokens if isinstance(candidate_tokens, int) else 0
+        prompt_counts: Final = _modality_token_counts(reported.get("promptTokensDetails"))
+        audio_tokens: Final = prompt_tokens if prompt_counts is None else prompt_counts.get("AUDIO", 0)
+        usage: Final[RealtimeInputAudioTranscriptionUsage] = {
+            "type": "tokens",
+            "input_tokens": prompt_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": prompt_tokens + output_tokens,
+            "input_token_details": {"text_tokens": prompt_tokens - audio_tokens, "audio_tokens": audio_tokens},
         }
         return usage
 
@@ -1978,7 +1998,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 del server_content["modelTurn"]
             input_tx: Final = server_content.get("inputTranscription")
             if isinstance(input_tx, dict) and input_tx.get("text"):
-                transcription_usage: Final = self._consume_input_transcription_usage_estimate(model)
+                transcription_usage: Final = self._consume_input_transcription_usage(
+                    model, server_frame.get("usageMetadata")
+                )
                 returned_message.append(
                     cast(
                         OpenAIRealtimeEvents,

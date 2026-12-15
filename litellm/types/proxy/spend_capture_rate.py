@@ -18,7 +18,7 @@ from litellm.constants import (
 )
 from litellm.types.llms.base import LiteLLMBaseModel
 
-SpendCaptureProvider = Literal["openai", "bedrock", "azure", "vertex_ai"]
+SpendCaptureProvider = Literal["openai", "bedrock", "azure", "vertex_ai", "anthropic"]
 
 
 class SpendCaptureRateCheckSettings(LiteLLMBaseModel):
@@ -43,6 +43,13 @@ class SpendCaptureRateCheckSettings(LiteLLMBaseModel):
         description=(
             "Scope the OpenAI bill to these project ids; empty compares against the whole organization. Captured "
             "spend is never scoped, so list every project LiteLLM's OpenAI keys belong to"
+        ),
+    )
+    anthropic_workspace_ids: tuple[str, ...] = Field(
+        (),
+        description=(
+            "Scope the Anthropic bill to these workspace ids; empty compares against the whole organization. Captured "
+            "spend is never scoped, so list every workspace LiteLLM's Anthropic keys belong to"
         ),
     )
     bedrock_cost_explorer_services: tuple[str, ...] = Field(
