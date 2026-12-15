@@ -380,6 +380,35 @@ async def test_legacy_resource_cannot_miss_initialization_completion() -> None:
 
 
 @pytest.mark.asyncio
+async def test_cancelled_legacy_initialization_completes_cleanup() -> None:
+    import anyio
+
+    service: Final = subscriptions.GatewaySubscriptions()
+    ctx: Final = context(Mock(spec=ServerSession), "2025-11-25")
+    initialized: Final = asyncio.Event()
+    scope_ready: Final[asyncio.Future[anyio.CancelScope]] = asyncio.Future()
+
+    async def initialize() -> None:
+        with anyio.CancelScope() as scope:
+            scope_ready.set_result(scope)
+            async with service.initializing(ctx):
+                initialized.set()
+                await anyio.sleep_forever()
+
+    initializer: Final = asyncio.create_task(initialize())
+    scope: Final = await scope_ready
+    await initialized.wait()
+    waiter: Final = asyncio.create_task(service.wait_initialized(ctx))
+    async with service._legacy_changed:
+        scope.cancel()
+        await asyncio.sleep(0)
+    with anyio.fail_after(1):
+        await initializer
+        await waiter
+    assert not service._initializing
+
+
+@pytest.mark.asyncio
 async def test_sessionless_legacy_resource_subscription_is_rejected() -> None:
     session = Mock(spec=ServerSession)
     session.client_params = None
