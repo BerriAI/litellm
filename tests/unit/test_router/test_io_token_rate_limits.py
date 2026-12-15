@@ -8,7 +8,7 @@ import contextvars
 import random
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Final, Literal
 from unittest.mock import AsyncMock
@@ -2164,8 +2164,21 @@ def _async_invoke(bedrock_model: str) -> str:
             _mp4_data_uri(60_000),
             {"input_type": "video"},
         ),
+        (_media_embedding_model("oci", "image"), _png_data_uri(512, 512, 60_000), {"input_type": "image"}),
+        (_media_embedding_model("empiriolabs"), _png_data_uri(512, 512, 60_000), {}),
+        (_media_embedding_model("nvidia_nim"), _png_data_uri(512, 512, 60_000), {}),
     ],
-    ids=["gemini_image", "jina_clip_image", "jina_omni_image", "marengo_image", "marengo_video", "marengo_2_video"],
+    ids=[
+        "gemini_image",
+        "jina_clip_image",
+        "jina_omni_image",
+        "marengo_image",
+        "marengo_video",
+        "marengo_2_video",
+        "oci_image",
+        "empiriolabs_image",
+        "nvidia_nim_image",
+    ],
 )
 async def test_media_in_an_embedding_counts_as_media_only_on_a_deployment_whose_model_embeds_it(
     model: str, media: str, request_fields: Mapping[str, object]
@@ -2281,6 +2294,101 @@ async def test_a_jina_image_whose_size_its_header_does_not_give_counts_as_its_te
         await async_io_token_pre_call_check(_memory_usage(), deployment)
 
 
+@pytest.mark.asyncio
+async def test_an_oci_data_uri_sent_without_the_image_input_type_counts_as_the_text_oci_reads_it_as() -> None:
+    set_io_token_rate_limit_request_kwargs(
+        {"input": [_png_data_uri(512, 512, 60_000)], "input_type": "search_document", "metadata": {}},
+        opens_responses_socket=False,
+        metadata_channel="metadata",
+    )
+    deployment: Final = {
+        "litellm_params": {"model": _media_embedding_model("oci", "image"), "itpm": 10_000},
+        "model_info": {"id": f"oci-itpm-{uuid4().hex}"},
+    }
+
+    with pytest.raises(litellm.RateLimitError, match="ITPM limit=10000"):
+        await async_io_token_pre_call_check(_memory_usage(), deployment)
+
+
+_IMAGE_URL: Final = "https://example.com/cat.jpg"
+
+
+def _jina_deployment(name_part: str) -> dict[str, object]:
+    return {
+        "litellm_params": {"model": _media_embedding_model("jina_ai", name_part), "itpm": 1_000_000},
+        "model_info": {"id": f"jina-itpm-{uuid4().hex}"},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name_part", ["clip", "omni"])
+async def test_a_jina_image_url_object_counts_at_least_as_much_as_the_smallest_image_toward_itpm(
+    name_part: str,
+) -> None:
+    deployment: Final = _jina_deployment(name_part)
+
+    assert await _itpm_reserved([{"image": _IMAGE_URL}], deployment) >= await _itpm_reserved(
+        [_png_data_uri(100, 100)], deployment
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "photo",
+    [_png_data_uri(512, 512, 60_000), {"image": _png_data_uri(512, 512, 60_000)}],
+    ids=["string", "object"],
+)
+async def test_each_image_in_a_jina_batch_beside_an_image_url_counts_toward_itpm_as_it_would_alone(
+    photo: object,
+) -> None:
+    deployment: Final = _jina_deployment("clip")
+    url_item: Final = {"image": _IMAGE_URL}
+
+    batch_reserved: Final = await _itpm_reserved([url_item, photo], deployment)
+
+    assert batch_reserved == await _itpm_reserved([url_item], deployment) + await _itpm_reserved([photo], deployment)
+
+
+def _voyage_deployment(itpm: int) -> dict[str, object]:
+    return {
+        "litellm_params": {"model": _media_embedding_model("voyage", "3.5"), "itpm": itpm},
+        "model_info": {"id": f"voyage-itpm-{uuid4().hex}"},
+    }
+
+
+_VOYAGE_IMAGE: Final = _png_data_uri(1280, 960)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"type": "image_base64", "image_base64": _VOYAGE_IMAGE},
+        {"type": "image_url", "image_url": _VOYAGE_IMAGE},
+        {"type": "image_url", "image_url": {"url": _VOYAGE_IMAGE}},
+    ],
+    ids=["image_base64", "image_url", "openai_image_url"],
+)
+async def test_a_voyage_image_in_a_content_block_counts_its_pixels_toward_itpm(block: Mapping[str, object]) -> None:
+    reserved: Final = await _itpm_reserved([{"content": [block]}], _voyage_deployment(100_000))
+
+    # Voyage billed voyage-multimodal-3.5 2,194 tokens for a 1280x960 image (live API, 2026-12-14)
+    assert reserved in range(2_194, 2_300)
+
+
+@pytest.mark.asyncio
+async def test_a_data_uri_voyage_reads_as_a_plain_string_counts_as_text_toward_itpm() -> None:
+    set_io_token_rate_limit_request_kwargs(
+        {"input": [_png_data_uri(1280, 960, 200_000)], "metadata": {}},
+        opens_responses_socket=False,
+        metadata_channel="metadata",
+    )
+
+    # Voyage billed voyage-multimodal-3.5 32,000 text tokens for a data URI sent as text (live API, 2026-12-14)
+    with pytest.raises(litellm.RateLimitError, match="ITPM limit=30000"):
+        await async_io_token_pre_call_check(_memory_usage(), _voyage_deployment(30_000))
+
+
 def _router_with_itpm_100() -> Router:
     return Router(
         model_list=[
@@ -2317,6 +2425,34 @@ async def test_a_routed_embedding_or_text_completion_past_the_deployment_itpm_is
         await call(router, "word " * 400)
 
     assert await call(router, "hi") is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", [_aembedding, _embedding], ids=lambda call: call.__name__)
+async def test_a_routed_embedding_is_admitted_on_a_deployment_whose_otpm_is_spent(
+    call: Callable[[Router, str], Awaitable[object]],
+) -> None:
+    deployment_id: Final = f"otpm-100-{uuid4().hex}"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {"model": UNMAPPED_MODEL, "api_key": "<API_KEY>", "otpm": 100},
+                "model_info": {"id": deployment_id},
+            }
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+    usage: Final = router._core._usage  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # the store the router counts io tokens in
+    now: Final = get_utc_datetime()
+    for minute in (now, now + timedelta(minutes=1)):
+        usage.increment_local(
+            CounterIncrement(_io(deployment_id, UNMAPPED_MODEL, "otpm", minute.strftime("%H-%M")), 100, 60)
+        )
+
+    assert await call(router, "hi") is not None
+    with pytest.raises(litellm.RateLimitError, match="OTPM limit=100"):
+        await router.acompletion(model="limited", messages=[{"role": "user", "content": "hi"}], mock_response="hi")
 
 
 _TURN_WITH_A_LARGE_INPUT_AND_OUTPUT_CAP: Final[Mapping[str, object]] = MappingProxyType(

@@ -1094,7 +1094,12 @@ def _attempt_call(
         case "text" | "embedding" | "image" | "transcription" | "rerank" | "adapter":
             kwargs.update(plan.itpm_estimated(named))
             update_kwargs_with_deployment(
-                shaping, deployment, kwargs, usage=core.router_usage, splits_stream_timeout=plan.splits_stream_timeout
+                shaping,
+                deployment,
+                kwargs,
+                usage=core.router_usage,
+                splits_stream_timeout=plan.splits_stream_timeout,
+                produces_output_tokens=plan.kind != "embedding",
             )
             refused: Final = embedding_batch_refusal(plan, deployment, named.get("input"), kwargs, requested)
             if refused is not None:

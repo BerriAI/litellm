@@ -93,6 +93,7 @@ class _IoTokenRateLimitRequest:
     kwargs: dict[str, object] | None
     opens_responses_socket: bool
     metadata_channel: str
+    produces_output_tokens: bool = True
 
 
 _io_token_rate_limit_request: Final[contextvars.ContextVar[_IoTokenRateLimitRequest | None]] = contextvars.ContextVar(
@@ -107,6 +108,7 @@ def set_io_token_rate_limit_request_kwargs(
     *,
     opens_responses_socket: bool = False,
     metadata_channel: str,
+    produces_output_tokens: bool = True,
 ) -> None:
     # The reservation sentinels are server-only, but `metadata` is caller
     # controlled on proxy requests. Strip any client-supplied copies here (this
@@ -122,7 +124,9 @@ def set_io_token_rate_limit_request_kwargs(
     # kwargs; overwriting (rather than skipping) also releases a previous
     # request's kwargs when a context is reused.
     _io_token_rate_limit_request.set(
-        _IoTokenRateLimitRequest(kwargs, opens_responses_socket, metadata_channel) if store_in_context else None
+        _IoTokenRateLimitRequest(kwargs, opens_responses_socket, metadata_channel, produces_output_tokens)
+        if store_in_context
+        else None
     )
 
 
@@ -718,16 +722,21 @@ async def _increment_with_rollback(
         raise _rate_limit_error(limit_label, limit, current)
 
 
+def _reserves_output_tokens(request: _IoTokenRateLimitRequest | None) -> bool:
+    return request is None or request.produces_output_tokens
+
+
 @with_service_target(ROUTER_USAGE_TARGET)
 def io_token_pre_call_check(
     usage: RouterUsage,
     deployment: dict[str, object],
 ) -> dict[str, object] | None:
-    itpm_limit, otpm_limit = get_deployment_io_token_limits(deployment)
+    request: Final = _io_token_rate_limit_request.get()
+    itpm_limit, deployment_otpm_limit = get_deployment_io_token_limits(deployment)
+    otpm_limit: Final = deployment_otpm_limit if _reserves_output_tokens(request) else None
     if itpm_limit is None and otpm_limit is None:
         return deployment
 
-    request: Final = _io_token_rate_limit_request.get()
     request_kwargs: Final = None if request is None else request.kwargs
     _model, served_model = _tokenizer_and_served_models(deployment)
     estimated_input: Final = _estimate_input_tokens(request_kwargs, deployment, model=_model)
@@ -787,11 +796,12 @@ async def async_io_token_pre_call_check(
     usage: RouterUsage,
     deployment: dict[str, object],
 ) -> dict[str, object] | None:
-    itpm_limit, otpm_limit = get_deployment_io_token_limits(deployment)
+    request: Final = _io_token_rate_limit_request.get()
+    itpm_limit, deployment_otpm_limit = get_deployment_io_token_limits(deployment)
+    otpm_limit: Final = deployment_otpm_limit if _reserves_output_tokens(request) else None
     if itpm_limit is None and otpm_limit is None:
         return deployment
 
-    request: Final = _io_token_rate_limit_request.get()
     request_kwargs: Final = None if request is None else request.kwargs
     if request is not None and request.opens_responses_socket:
         _stash_reservation_in_metadata(

@@ -444,6 +444,12 @@ _PATCH_IMAGE_MULTIPLIERS: Final = MappingProxyType(
     }
 )
 _GRID_IMAGE_TOKEN_COSTS: Final = MappingProxyType({"jina-clip-v2": (512, 4000)})
+_PIXEL_IMAGE_TOKEN_COSTS: Final = MappingProxyType(
+    {
+        "voyage-multimodal-3": (560, 16_000_000),
+        "voyage-multimodal-3.5": (560, 16_000_000),
+    }
+)
 _BOUNDED_PATCH_IMAGE_TOKENS: Final = MappingProxyType(
     {
         "jina-embeddings-v5-omni-small": (256, 1280),
@@ -542,7 +548,7 @@ def _image_policy_model_name(model: str) -> str | None:
     provider, separator, provider_model = model.partition("/")
     if not separator:
         return model
-    if provider in ("openai", "jina_ai"):
+    if provider in ("openai", "jina_ai", "voyage"):
         return provider_model
     if provider == "openrouter":
         return provider_model.removeprefix("openai/") if provider_model.startswith("openai/") else None
@@ -615,17 +621,24 @@ def _image_model_family(model: str) -> str | None:
         _TILE_IMAGE_TOKEN_COSTS,
         _PATCH_IMAGE_MULTIPLIERS,
         _GRID_IMAGE_TOKEN_COSTS,
+        _PIXEL_IMAGE_TOKEN_COSTS,
         _BOUNDED_PATCH_IMAGE_TOKENS,
     )
     return canonical if any(canonical in families for families in known_families) else _anthropic_image_family(model)
 
 
 def _grid_image_tokens(grid: tuple[int, int], dimensions: tuple[int, int] | None, data: str) -> int:
-    if dimensions is None:
-        return len(data) // _MEDIA_FILE_CHARS_PER_TOKEN
     cell_edge, cell_tokens = grid
+    if dimensions is None:
+        return max(cell_tokens, len(data) // _MEDIA_FILE_CHARS_PER_TOKEN)
     width, height = dimensions
     return math.ceil(width / cell_edge) * math.ceil(height / cell_edge) * cell_tokens
+
+
+def _pixel_image_tokens(costs: tuple[int, int], dimensions: tuple[int, int] | None) -> int:
+    pixels_per_token, max_pixels = costs
+    pixels: Final = max_pixels if dimensions is None else min(dimensions[0] * dimensions[1], max_pixels)
+    return math.ceil(pixels / pixels_per_token)
 
 
 def _bounded_patch_image_tokens(bounds: tuple[int, int], dimensions: tuple[int, int] | None) -> int:
@@ -647,6 +660,9 @@ def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None,
     grid: Final = _GRID_IMAGE_TOKEN_COSTS.get(family)
     if grid is not None:
         return _grid_image_tokens(grid, dimensions, data)
+    pixel_costs: Final = _PIXEL_IMAGE_TOKEN_COSTS.get(family)
+    if pixel_costs is not None:
+        return _pixel_image_tokens(pixel_costs, dimensions)
     patch_bounds: Final = _BOUNDED_PATCH_IMAGE_TOKENS.get(family)
     if patch_bounds is not None:
         return _bounded_patch_image_tokens(patch_bounds, dimensions)
@@ -748,9 +764,11 @@ def estimate_media_block_tokens(block: Mapping[str, object], models: Sequence[st
             )
 
 
-_PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS: Final = frozenset({"vertex_ai", "gemini", "azure_ai", "jina_ai"})
+_PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS: Final = frozenset(
+    {"vertex_ai", "gemini", "azure_ai", "jina_ai", "empiriolabs", "nvidia_nim"}
+)
 
-_DataUriMediaScope: TypeAlias = Literal["per_item", "whole_batch"]
+_DataUriMediaScope: TypeAlias = Literal["per_item", "whole_batch", "content_blocks"]
 
 
 def _is_pdf_block(block: Mapping[str, object]) -> bool:
@@ -792,9 +810,15 @@ def _data_uri_media_scope(
         return _bedrock_data_uri_media_scope(resolved_model, media, input_type)
     if not supports_embedding_image_input(model):
         return None
-    if provider == "cohere":
-        return "whole_batch"
-    return "per_item" if provider in _PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS else None
+    match provider:
+        case "cohere":
+            return "whole_batch"
+        case "voyage":
+            return "content_blocks"
+        case "oci":
+            return "per_item" if input_type is not None and input_type.lower() == "image" else None
+        case _:
+            return "per_item" if provider in _PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS else None
 
 
 def count_embedding_input_tokens(
@@ -810,16 +834,15 @@ def count_embedding_input_tokens(
         split_embedding_media_for_tpm,
     )
 
-    if embedding_input_holds_media_read_as_text(value, input_type):
-        return value, 0, True
+    read_as_text: Final = embedding_input_holds_media_read_as_text(value, input_type)
     text, media = split_embedding_media_for_tpm(value)
     if not media:
-        return value, 0, False
+        return value, 0, read_as_text
     models: Final = tuple(media_models())
     if not _prices_embedding_media(value, media, models, input_type):
         return value, 0, True
     media_tokens: Final = sum(estimate_media_block_tokens(block, models, fallback_model) for block in media)
-    return cast(_EmbeddingInputT, text), media_tokens, False  # cast-ok: the projection keeps the input's shape
+    return cast(_EmbeddingInputT, text), media_tokens, read_as_text  # cast-ok: the projection keeps the input's shape
 
 
 def count_pretokenized_input(value: object) -> int | None:
@@ -845,10 +868,18 @@ def split_embedding_input_tokens(
 def _prices_embedding_media(
     value: object, media: Sequence[Mapping[str, object]], models: Sequence[str], input_type: str | None
 ) -> bool:
-    from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_input_is_all_media
+    from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
+        embedding_input_holds_data_uri_text,
+        embedding_input_is_all_media,
+    )
 
     scopes: Final = frozenset(_data_uri_media_scope(model, media, input_type) for model in models)
-    return bool(models) and None not in scopes and ("whole_batch" not in scopes or embedding_input_is_all_media(value))
+    return (
+        bool(models)
+        and None not in scopes
+        and ("whole_batch" not in scopes or embedding_input_is_all_media(value))
+        and ("content_blocks" not in scopes or not embedding_input_holds_data_uri_text(value))
+    )
 
 
 def deployment_input_tokens(

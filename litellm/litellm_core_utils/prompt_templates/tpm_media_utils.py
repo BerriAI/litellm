@@ -198,18 +198,31 @@ def _tpm_embedding_file_block(part: Mapping[str, object]) -> _TPMMediaProjection
     return _TPMMediaProjection({**part, "file": _tpm_blank_fields(fields, ("file_data",))} if media else part, media)
 
 
-def _inline_image_data_uri(value: object) -> str | None:
+def _inline_image_url(value: object) -> str | None:
     if not isinstance(value, str) or not value:
         return None
+    if value.startswith(("https://", "http://")):
+        return value
     data_uri: Final = value if value.startswith("data:") else f"data:application/octet-stream;base64,{value}"
     return data_uri if _is_base64_data_uri(data_uri) else None
 
 
-def _tpm_inline_image_instance(part: Mapping[str, object]) -> _TPMMediaProjection:
-    data_uri: Final = _inline_image_data_uri(part.get("image"))
-    if data_uri is None:
+def _tpm_inline_image_field(part: Mapping[str, object], field: str) -> _TPMMediaProjection:
+    url: Final = _inline_image_url(part.get(field))
+    if url is None:
         return _TPMMediaProjection(part)
-    return _TPMMediaProjection(_tpm_blank_fields(part, ("image",)), (_tpm_image_part(data_uri),))
+    return _TPMMediaProjection(_tpm_blank_fields(part, (field,)), (_tpm_image_part(url),))
+
+
+def _tpm_embedding_content_block(value: object) -> _TPMMediaProjection:
+    part: Final = as_str_mapping(value)
+    if part is None or part.get("type") != "image_base64":
+        return _tpm_media_leaf(value)
+    return _tpm_inline_image_field(part, "image_base64")
+
+
+def _is_content_blocks_input(part: Mapping[str, object]) -> bool:
+    return "content" in part and "type" not in part and "role" not in part
 
 
 def _tpm_embedding_leaf(value: object) -> _TPMMediaProjection:
@@ -217,7 +230,9 @@ def _tpm_embedding_leaf(value: object) -> _TPMMediaProjection:
     if part is not None and part.get("type") == "file":
         return _tpm_embedding_file_block(part)
     if part is not None and _is_media_instance(part):
-        return _tpm_inline_image_instance(part)
+        return _tpm_inline_image_field(part, "image")
+    if part is not None and _is_content_blocks_input(part):
+        return _tpm_replace_field(part, "content", _tpm_media_list(part.get("content"), _tpm_embedding_content_block))
     if not isinstance(value, str) or is_plain_embedding_text(value):
         return _tpm_media_leaf(value)
     if not _is_base64_data_uri(value):
@@ -282,6 +297,11 @@ def split_embedding_media_for_tpm(value: object) -> tuple[object, tuple[Mapping[
         _tpm_media_list(value, _tpm_embedding_item) if _is_json_array(value) else _tpm_embedding_leaf(value)
     )
     return projection.content, projection.media
+
+
+def embedding_input_holds_data_uri_text(value: object) -> bool:
+    items: Final = cast(Sequence[object], value) if _is_json_array(value) else (value,)  # cast-ok: JSON input array
+    return any(isinstance(item, str) and not is_plain_embedding_text(item) for item in items)
 
 
 def embedding_input_is_all_media(value: object) -> bool:
