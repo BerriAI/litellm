@@ -7218,8 +7218,11 @@ class Logging(LiteLLMLoggingBaseClass):
             if result.status == "completed"
             else None
         )
-        if completed is not None:
-            completed.hidden_params = {**completed.hidden_params, **result.hidden_params}
+        if completed is not None and "generated_audio_outputs" in result.hidden_params:
+            completed.hidden_params = {
+                **completed.hidden_params,
+                "generated_audio_outputs": result.hidden_params["generated_audio_outputs"],
+            }
         return completed
 
     def record_streamed_anthropic_message_id(self, message_id: str) -> None:
