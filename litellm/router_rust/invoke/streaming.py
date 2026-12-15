@@ -99,6 +99,7 @@ from litellm.llms.anthropic.chat.handler import ModelResponseIterator as Anthrop
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, is_signed_or_visible_thinking_block
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
+from litellm.llms.custom_httpx.first_output_deadline import call_due_by
 from litellm.llms.custom_httpx.stream_close import (
     AsyncStreamCleanup,
     AsyncStreamCloser,
@@ -714,7 +715,7 @@ def _call_before(
 
     threading.Thread(target=contextvars.copy_context().run, args=(read,), daemon=True).start()
     _ = concurrent.futures.wait((answer,), timeout=max(0.0, deadline - time.monotonic()))
-    if answer.cancel():
+    if answer.cancel() or (answer.exception() is not None and time.monotonic() >= deadline):
         cut()
         raise _FirstOutputReadAbandoned
     return answer.result()
@@ -771,7 +772,7 @@ class _FirstOutputGate:
 
 def _read_through_gate(stream: CustomStreamWrapper, deadline: float) -> _FirstChunk[Iterator[object]]:
     def fetch() -> None:
-        stream.fetch_sync_stream()
+        call_due_by(deadline, stream.fetch_sync_stream)
 
     if stream.completion_stream is None and stream.make_call is not None:  # pyright: ignore[reportUnknownMemberType]  # untyped attributes
         _call_before(fetch, deadline, _nothing_to_cut, lambda _late: stream.close())
@@ -3123,7 +3124,7 @@ def answered_before_sync(
     if deadline is None:
         return call()
     try:
-        return _call_before(call, deadline.at, _nothing_to_cut, close_if_supported)
+        return _call_before(lambda: call_due_by(deadline.at, call), deadline.at, _nothing_to_cut, close_if_supported)
     except _FirstOutputReadAbandoned:
         return FirstOutputMissed(deadline)
 
@@ -3181,16 +3182,24 @@ def _log_first_output_miss(attempt: StreamAttempt, timeout: Exception, cut_strea
     before it fails, so nothing else logs this attempt's failure."""
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 
-    logging_obj: Final = attempt.kwargs.get("litellm_logging_obj")
-    if not isinstance(logging_obj, LiteLLMLogging):
-        return
+    shared_logging: Final = attempt.kwargs.get("litellm_logging_obj")
     chat_stream: Final = _cut_chat_stream(cut_stream)
+    logging_obj: Final = (
+        shared_logging
+        if isinstance(shared_logging, LiteLLMLogging)
+        else _stream_logging(cut_stream) or _stream_logging(chat_stream)
+    )
+    if logging_obj is None:
+        return
     partial: Final = chat_stream.partial_response() if chat_stream is not None else None
     if isinstance(partial, ModelResponse):
         logging_obj.record_assembled_response_for_failure(partial)
     logging_obj.clear_completion_start_time()
+    traceback_text: Final = "".join(traceback.format_exception_only(timeout))
     _ = _record_in_background(
-        logging_obj.dispatch_attempt_failure_handlers(timeout, "".join(traceback.format_exception_only(timeout)))
+        logging_obj.dispatch_attempt_failure_handlers(timeout, traceback_text)
+        if logging_obj is shared_logging
+        else logging_obj.dispatch_failure_handlers(timeout, traceback_text, prefer_async_handlers=True)
     )
 
 
@@ -3350,9 +3359,10 @@ async def _open_text_completion_stream(
         return _reported_text_completion_stream(attempt, response)
     chunks: Final = cast("AsyncIterable[object]", response.completion_stream)  # cast-ok: an untyped attribute
     source: Final = chunks.source_stream if isinstance(chunks, _ReadsSourceStream) else None
+    cut_stream: Final = source if isinstance(source, CustomStreamWrapper) else chunks
 
     def expired() -> MidStreamFallbackError:
-        return _first_output_expired(attempt, first_output.seconds, source)
+        return _first_output_expired(attempt, first_output.seconds, cut_stream)
 
     try:
         first_chunk: Final = await _aread_first_chunk(chunks, first_output.at, expired)

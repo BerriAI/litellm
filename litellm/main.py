@@ -1201,6 +1201,10 @@ class _AsyncTextCompletionStream:
     def source_stream(self) -> object | None:
         return self._resolved if self._resolved is not None else self._response
 
+    @property
+    def logging_obj(self) -> object:
+        return self._litellm_params.get("litellm_logging_obj")
+
     async def _resolve_source(self, source: object) -> object:
         if not asyncio.iscoroutine(source):
             return source

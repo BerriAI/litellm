@@ -1,25 +1,29 @@
+import asyncio
 import itertools
 import json
 import queue
 import select
 import threading
 import time
-from collections.abc import Generator, Mapping
+from collections.abc import AsyncIterable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Final
+from typing import Final, cast
 
+import httpx
 import pytest
+from pydantic import TypeAdapter
 
 import litellm
 from litellm import Router
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from integration._support.timing import assert_cut_short, assert_enforced_within
-from litellm.types.utils import ModelResponseStream
+from litellm.types.utils import ModelResponseStream, TextCompletionResponse
 from tests.test_litellm_rust.support.recording_server import ResponseSpec, recording_service
 from tests.unit.test_router.core.streaming_helpers import request_logging
 
@@ -51,7 +55,9 @@ class _SyncAttemptLog(CustomLogger):
         super().__init__()
         self.successes: tuple[object, ...] = ()
         self.failures: tuple[tuple[object, str], ...] = ()
+        self.failed_at: tuple[float, ...] = ()
         self.served: Final = threading.Event()
+        self._failed: Final = threading.Condition()
 
     def log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
@@ -64,7 +70,15 @@ class _SyncAttemptLog(CustomLogger):
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
         payload: Final = as_str_mapping(kwargs.get("standard_logging_object")) or {}
-        self.failures = (*self.failures, (payload.get("model_id"), type(kwargs.get("exception")).__name__))
+        with self._failed:
+            self.failures = (*self.failures, (payload.get("model_id"), type(kwargs.get("exception")).__name__))
+            self.failed_at = (*self.failed_at, time.monotonic())
+            self._failed.notify_all()
+
+    def failure_times(self, count: int, within: float) -> tuple[float, ...]:
+        with self._failed:
+            _ = self._failed.wait_for(lambda: len(self.failed_at) >= count, timeout=within)
+            return self.failed_at
 
 
 def _messages_answer(text: str, input_tokens: int) -> tuple[tuple[str, Mapping[str, object]], ...]:
@@ -265,7 +279,9 @@ def test_a_sync_chat_stream_whose_headers_come_after_its_first_output_deadline_i
 
 
 _SILENCE: Final = 4.0
-_DEADLINE: Final = 0.5
+_DEADLINE: Final = 1.0
+_SETTLE: Final = 1.0
+_TEXT: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,7 +292,7 @@ class _SilentRequest:
 
 def _assert_closed_at_the_deadline(request: _SilentRequest, started: float) -> None:
     assert request.client_closed_at is not None, (
-        f"the upstream went silent after its headers and saw no close from the client in {_SILENCE}s"
+        f"the upstream went silent and saw no close from the client in {_SILENCE}s"
     )
     assert_enforced_within(
         request.client_closed_at - started, configured=_DEADLINE, slack=1.5, not_before=_DEADLINE - 0.05
@@ -288,6 +304,7 @@ class _SilentUpstream:
     api_base: str
     silent: "queue.SimpleQueue[_SilentRequest]"
     answered_ports: "queue.SimpleQueue[int]"
+    stalled_arrivals: "queue.SimpleQueue[float]"
 
     def silent_requests(self, count: int) -> tuple[_SilentRequest, ...]:
         return tuple(self.silent.get(timeout=_SILENCE + 1) for _ in range(count))
@@ -295,8 +312,11 @@ class _SilentUpstream:
     def ports_answered(self) -> frozenset[int]:
         return frozenset(self.answered_ports.get_nowait() for _ in range(self.answered_ports.qsize()))
 
+    def stalled_arrival_times(self) -> tuple[float, ...]:
+        return tuple(self.stalled_arrivals.get_nowait() for _ in range(self.stalled_arrivals.qsize()))
 
-def _openai_answer(text: str) -> bytes:
+
+def _openai_answer(text: str) -> tuple[bytes, bytes]:
     choices: Final[tuple[Mapping[str, object], ...]] = (
         {"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None},
         {"index": 0, "delta": {}, "finish_reason": "stop"},
@@ -305,19 +325,43 @@ def _openai_answer(text: str) -> bytes:
         json.dumps({"id": "c-1", "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": [choice]})
         for choice in choices
     )
-    return b"".join(f"data: {frame}\n\n".encode() for frame in (*frames, "[DONE]"))
+    events: Final = tuple(f"data: {frame}\n\n".encode() for frame in (*frames, "[DONE]"))
+    return events[0], b"".join(events[1:])
 
 
-def _anthropic_answer(text: str) -> bytes:
-    return b"".join(
+def _openai_text_answer(text: str) -> tuple[bytes, bytes]:
+    choices: Final[tuple[Mapping[str, object], ...]] = (
+        {"index": 0, "text": text, "logprobs": None, "finish_reason": None},
+        {"index": 0, "text": "", "logprobs": None, "finish_reason": "stop"},
+    )
+    frames: Final = tuple(
+        json.dumps({"id": "c-1", "object": "text_completion", "created": 1, "model": "m", "choices": [choice]})
+        for choice in choices
+    )
+    events: Final = tuple(f"data: {frame}\n\n".encode() for frame in (*frames, "[DONE]"))
+    return events[0], b"".join(events[1:])
+
+
+def _answer_for(path: str, text: str) -> tuple[bytes, bytes]:
+    if path.endswith("/messages"):
+        return _anthropic_answer(text)
+    if path.endswith("/chat/completions"):
+        return _openai_answer(text)
+    return _openai_text_answer(text)
+
+
+def _anthropic_answer(text: str) -> tuple[bytes, bytes]:
+    events: Final = tuple(
         f"event: {kind}\ndata: {json.dumps(fields)}\n\n".encode() for kind, fields in _messages_answer(text, 5)
     )
+    return b"".join(events[:3]), b"".join(events[3:])
 
 
 @contextmanager
-def _upstream_silent_after_headers(silent_requests: int) -> Generator[_SilentUpstream]:
+def _upstream_silent(silent_requests: int, *, before_headers: bool = False) -> Generator[_SilentUpstream]:
     silent: Final = queue.SimpleQueue[_SilentRequest]()
     answered_ports: Final = queue.SimpleQueue[int]()
+    stalled_arrivals: Final = queue.SimpleQueue[float]()
     silent_turns: Final = itertools.count()
 
     class Handler(BaseHTTPRequestHandler):
@@ -325,20 +369,31 @@ def _upstream_silent_after_headers(silent_requests: int) -> Generator[_SilentUps
 
         def do_POST(self) -> None:
             _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Transfer-Encoding", "chunked")
-            self.end_headers()
-            self.wfile.flush()
-            answers_at_once: Final = self.path.startswith("/answer/")
-            if not answers_at_once and next(silent_turns) < silent_requests:
+            answers_at_once: Final = self.path.startswith(("/answer/", "/paused/"))
+            stalls: Final = not answers_at_once and next(silent_turns) < silent_requests
+            if stalls:
+                stalled_arrivals.put(time.monotonic())
+            if not (stalls and before_headers):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.flush()
+            if stalls:
                 silent.put(_SilentRequest(self.client_address[1], self._client_closed_at()))
                 self.close_connection = True
                 return
             answered_ports.put(self.client_address[1])
-            text: Final = "ttft-fallback" if answers_at_once else "ttft-primary"
-            answer: Final = (_anthropic_answer if self.path.endswith("/messages") else _openai_answer)(text)
-            _ = self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(answer), answer))
+            text: Final = "ttft-fallback" if self.path.startswith("/answer/") else "ttft-primary"
+            first_output, rest = _answer_for(self.path, text)
+            self._write_chunk(first_output)
+            if self.path.startswith("/paused/"):
+                time.sleep(_DEADLINE * 3)
+            self._write_chunk(rest)
+            self._write_chunk(b"")
+
+        def _write_chunk(self, data: bytes) -> None:
+            _ = self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
             self.wfile.flush()
 
         def _client_closed_at(self) -> float | None:
@@ -354,7 +409,9 @@ def _upstream_silent_after_headers(silent_requests: int) -> Generator[_SilentUps
     serving: Final = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     serving.start()
     try:
-        yield _SilentUpstream(f"http://127.0.0.1:{server.server_address[1]}", silent, answered_ports)
+        yield _SilentUpstream(
+            f"http://127.0.0.1:{server.server_address[1]}", silent, answered_ports, stalled_arrivals
+        )
     finally:
         server.shutdown()
         server.server_close()
@@ -371,6 +428,8 @@ def _silent_primary(provider: str, api_base: str) -> Mapping[str, object]:
             "aws_secret_access_key": "fake",
             "aws_region_name": "us-east-1",
         },
+        "gemini": {"model": "gemini/gemini-3.8-flash", "api_key": "fake"},
+        "openai-text": {"model": "text-completion-openai/ttft-primary", "api_key": "fake"},
     }
     return {
         "model_name": "primary",
@@ -379,10 +438,10 @@ def _silent_primary(provider: str, api_base: str) -> Mapping[str, object]:
     }
 
 
-def _router_over_silent_primary(provider: str, upstream: _SilentUpstream) -> Router:
+def _router_over_silent_primary(provider: str, upstream: _SilentUpstream, primary_path: str = "") -> Router:
     return Router(
         model_list=[
-            _silent_primary(provider, upstream.api_base),
+            _silent_primary(provider, f"{upstream.api_base}{primary_path}"),
             {
                 "model_name": "fallback",
                 "litellm_params": {
@@ -406,11 +465,122 @@ def _served(router: Router) -> str:
     return "".join(_chunk_text(chunk) for chunk in stream)
 
 
+def _text_of(chunk: object) -> str:
+    assert isinstance(chunk, TextCompletionResponse), chunk
+    return _TEXT.validate_python(chunk.choices[0].model_dump().get("text")) or ""
+
+
+async def _served_async(router: Router, call: str) -> str:
+    if call == "atext_completion":
+        text_stream: Final = await router.atext_completion(model="primary", prompt="hi", max_tokens=10, stream=True)
+        assert isinstance(text_stream, AsyncIterable), text_stream
+        chunks: Final = cast("AsyncIterable[object]", text_stream)  # cast-ok: the router's text stream wrapper is untyped
+        return "".join([_text_of(chunk) async for chunk in chunks])
+    chat_stream: Final = await router.acompletion(
+        model="primary", messages=[{"role": "user", "content": "hi"}], max_tokens=10, stream=True
+    )
+    return "".join([_chunk_text(chunk) async for chunk in chat_stream])
+
+
+@pytest.mark.parametrize("provider", ("openai", "anthropic", "bedrock", "gemini"))
+def test_a_sync_chat_stream_whose_headers_are_held_past_its_first_output_deadline_closes_its_connection_then(
+    provider: str,
+) -> None:
+    with _upstream_silent(silent_requests=1, before_headers=True) as upstream:
+        router: Final = _router_over_silent_primary(provider, upstream)
+        started: Final = time.monotonic()
+        served: Final = _served(router)
+        held: Final = upstream.silent_requests(len(upstream.stalled_arrival_times()))
+    assert served == "ttft-fallback"
+    for request in held:
+        _assert_closed_at_the_deadline(request, started)
+
+
+def test_sync_chat_streams_queued_behind_held_headers_send_nothing_once_their_first_output_deadline_passes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool_size: Final = 2
+    callers: Final = 4
+    attempt_log: Final = _SyncAttemptLog()
+    monkeypatch.setattr(litellm, "failure_callback", [attempt_log])
+    monkeypatch.setattr(
+        litellm, "sync_transport", httpx.HTTPTransport(limits=httpx.Limits(max_connections=pool_size)), raising=False
+    )
+    monkeypatch.setattr(litellm, "module_level_client", HTTPHandler())
+    with _upstream_silent(silent_requests=callers, before_headers=True) as upstream:
+        router: Final = _router_over_silent_primary("anthropic", upstream)
+        started: Final = time.monotonic()
+        with ThreadPoolExecutor(max_workers=callers) as pool:
+            served: Final = tuple(pool.map(_served, itertools.repeat(router, callers)))
+        ended: Final = attempt_log.failure_times(callers, within=_SILENCE)
+        arrivals: Final = upstream.stalled_arrival_times()
+        held: Final = upstream.silent_requests(len(arrivals))
+    assert served == ("ttft-fallback",) * callers
+    assert len(ended) == callers, f"{len(ended)} of the {callers} abandoned primary calls ended within {_SILENCE}s"
+    assert attempt_log.failures == (("ttft-primary", "Timeout"),) * callers
+    assert_enforced_within(max(ended) - started, configured=_DEADLINE, slack=1.5)
+    assert_enforced_within(max(arrivals, default=started) - started, configured=_DEADLINE, slack=0.25)
+    for request in held:
+        _assert_closed_at_the_deadline(request, started)
+
+
+@pytest.mark.parametrize("shared_logging", (False, True), ids=("own-logging", "shared-logging"))
+@pytest.mark.parametrize("provider", ("openai", "anthropic", "gemini"))
+def test_a_sync_chat_stream_whose_headers_are_held_past_its_first_output_deadline_logs_one_primary_timeout(
+    provider: str, shared_logging: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt_log: Final = _SyncAttemptLog()
+    monkeypatch.setattr(litellm, "success_callback", [attempt_log])
+    monkeypatch.setattr(litellm, "failure_callback", [attempt_log])
+    logging_kwargs: Final = {"litellm_logging_obj": request_logging("primary")} if shared_logging else {}
+    with _upstream_silent(silent_requests=1, before_headers=True) as upstream:
+        router: Final = _router_over_silent_primary(provider, upstream)
+        stream: Final = router.completion(
+            model="primary", messages=[{"role": "user", "content": "hi"}], max_tokens=10, stream=True, **logging_kwargs
+        )
+        text: Final = "".join(_chunk_text(chunk) for chunk in stream)
+        assert attempt_log.served.wait(timeout=_SILENCE)
+        _ = attempt_log.failure_times(1, within=_SILENCE)
+        _ = attempt_log.failure_times(2, within=_SETTLE)
+    assert text == "ttft-fallback"
+    assert attempt_log.successes == ("ttft-fallback",)
+    assert attempt_log.failures == (("ttft-primary", "Timeout"),)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("call", "provider"), (("acompletion", "openai"), ("atext_completion", "openai-text")))
+async def test_an_async_stream_cut_at_its_first_output_deadline_without_shared_logging_logs_one_primary_timeout(
+    call: str, provider: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await GLOBAL_LOGGING_WORKER.flush()
+    attempt_log: Final = _AttemptLog()
+    monkeypatch.setattr(litellm, "_async_success_callback", [attempt_log])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [attempt_log])
+    with _upstream_silent(silent_requests=1) as upstream:
+        router: Final = _router_over_silent_primary(provider, upstream)
+        text: Final = await _served_async(router, call)
+        await asyncio.sleep(_SETTLE)
+        await GLOBAL_LOGGING_WORKER.flush()
+    assert text == "ttft-fallback"
+    assert tuple(model_id for model_id, _, _ in attempt_log.successes) == ("ttft-fallback",)
+    assert attempt_log.failures == (("ttft-primary", "Timeout"),)
+
+
+@pytest.mark.parametrize("provider", ("openai", "anthropic"))
+def test_a_sync_chat_stream_that_pauses_past_its_first_output_deadline_after_its_first_output_is_served_whole(
+    provider: str,
+) -> None:
+    with _upstream_silent(silent_requests=0) as upstream:
+        router: Final = _router_over_silent_primary(provider, upstream, primary_path="/paused")
+        served: Final = _served(router)
+    assert served == "ttft-primary"
+
+
 @pytest.mark.parametrize("provider", ("openai", "anthropic", "bedrock"))
 def test_a_sync_chat_stream_whose_upstream_goes_silent_after_its_headers_closes_its_connection_at_the_deadline(
     provider: str,
 ) -> None:
-    with _upstream_silent_after_headers(silent_requests=1) as upstream:
+    with _upstream_silent(silent_requests=1) as upstream:
         router: Final = _router_over_silent_primary(provider, upstream)
         started: Final = time.monotonic()
         served: Final = _served(router)
@@ -423,7 +593,7 @@ def test_concurrent_sync_chat_streams_whose_upstream_goes_silent_after_their_hea
     None
 ):
     callers: Final = 8
-    with _upstream_silent_after_headers(silent_requests=callers) as upstream:
+    with _upstream_silent(silent_requests=callers) as upstream:
         router: Final = _router_over_silent_primary("openai", upstream)
         started: Final = time.monotonic()
         with ThreadPoolExecutor(max_workers=callers) as pool:
@@ -436,7 +606,7 @@ def test_concurrent_sync_chat_streams_whose_upstream_goes_silent_after_their_hea
 
 @pytest.mark.parametrize("provider", ("openai", "anthropic"))
 def test_a_connection_shut_down_at_the_first_output_deadline_is_not_reused_by_the_next_call(provider: str) -> None:
-    with _upstream_silent_after_headers(silent_requests=1) as upstream:
+    with _upstream_silent(silent_requests=1) as upstream:
         router: Final = _router_over_silent_primary(provider, upstream)
         started: Final = time.monotonic()
         served: Final = (_served(router), _served(router))
