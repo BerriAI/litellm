@@ -327,6 +327,39 @@ def test_a_jsonrpc_refusal_answers_its_status_without_the_headers_http_cannot_ca
     assert response.json()["error"]["code"] == -32000
 
 
+def test_a_jsonrpc_refusal_raised_without_a_status_answers_500() -> None:
+    from fastapi import APIRouter, FastAPI
+
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.agent_endpoints.a2a_endpoints import (
+        _JsonRpcRefusalRoute,  # pyright: ignore[reportPrivateUsage]  # the JSON-RPC refusal shape is only reachable through this route class
+    )
+
+    router: Final = APIRouter(route_class=_JsonRpcRefusalRoute)
+
+    @router.post("/a2a/guarded")
+    async def guarded() -> None:
+        raise ProxyException(message="guardrail backend unavailable", type="guardrail_error", param=None)
+
+    app: Final = FastAPI()
+    app.include_router(router)
+
+    response: Final = TestClient(app).post(
+        "/a2a/guarded", json={"jsonrpc": "2.0", "id": "req-1", "method": "message/send"}
+    )
+
+    assert response.status_code == 500
+    assert response.json() == {
+        "jsonrpc": "2.0",
+        "id": "req-1",
+        "error": {
+            "code": -32000,
+            "message": "guardrail backend unavailable",
+            "data": {"type": "guardrail_error", "param": None, "code": "500"},
+        },
+    }
+
+
 @pytest.mark.parametrize(
     "provider, model, key, subject, verified, expected_prefix",
     [

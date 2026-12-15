@@ -5411,9 +5411,10 @@ class TestHandleLLMApiExceptionDictDetail:
         assert "/etc/litellm/secrets/db.yaml" not in proxy_exc.message
         assert "REDACTED" in proxy_exc.message
 
-    async def test_attribute_error_redacts_internal_details_from_client_message(self) -> None:
+    async def test_attribute_error_answers_a_redacted_message_without_the_bug_report_notice(self) -> None:
+        notice: Final = bug_report_notice(build_bug_report(RuntimeError("boom"), surface="sdk"))
         exc: Final = AttributeError(
-            "'NoneType' object has no attribute 'get' at http://10.12.0.7:8443 in /srv/app/handler.py"
+            f"'NoneType' object has no attribute 'get' at http://10.12.0.7:8443 in /srv/app/handler.py\n{notice}"
         )
         proxy_exc: Final = await self._invoke(exc)
         assert proxy_exc.code == "400"
@@ -5421,6 +5422,7 @@ class TestHandleLLMApiExceptionDictDetail:
         assert "10.12.0.7" not in proxy_exc.message
         assert "/srv/app/handler.py" not in proxy_exc.message
         assert "REDACTED" in proxy_exc.message
+        assert ISSUE_URL_BASE not in proxy_exc.message
 
     async def test_already_normalized_proxy_exception_is_honored(self):
         """A ProxyException raised mid-request (e.g. a guardrail block) is already
@@ -17294,6 +17296,33 @@ async def test_handle_llm_api_exception_forwards_provider_headers_on_http_status
 
     assert exc_info.value.headers is not None
     assert exc_info.value.headers["llm_provider-x-amzn-requestid"] == "req-passthrough-500"
+
+
+@pytest.mark.asyncio
+async def test_an_http_status_errors_body_reaches_the_client_without_internal_addresses():
+    import httpx
+
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    request: Final = httpx.Request("POST", "https://guardrail.example.com/v1/scan")
+    response: Final = httpx.Response(
+        status_code=503,
+        content=b'{"vendor_error": "backend 10.9.8.7 down, see /srv/guard/app.py"}',
+        request=request,
+    )
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+
+    with pytest.raises(HTTPException) as exc_info:
+        await ProxyBaseLLMRequestProcessing(data={})._handle_llm_api_exception(
+            e=httpx.HTTPStatusError("down", request=request, response=response),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+            proxy_logging_obj=proxy_logging_obj,
+        )
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == {"error": '{"vendor_error": "backend REDACTED down, see REDACTED"}'}
 
 
 @pytest.mark.asyncio

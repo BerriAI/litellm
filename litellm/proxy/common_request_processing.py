@@ -6032,7 +6032,7 @@ class ProxyBaseLLMRequestProcessing:
 
             raise ProxyHeadersHTTPException(
                 status_code=http_status_error.response.status_code,
-                detail={"error": error_text},
+                detail={"error": redact_internal_details_from_client_message(error_text)},
                 headers=safe_headers,
             )
         error_msg: Final = f"{failure}"
@@ -6044,7 +6044,8 @@ class ProxyBaseLLMRequestProcessing:
 
         if has_attribute_error:
             raise ProxyException(
-                message=f"Invalid request format: {redact_internal_details_from_client_message(error_msg)}",
+                message="Invalid request format: "
+                + redact_internal_details_from_client_message(strip_bug_report_notice(error_msg)),
                 type="invalid_request_error",
                 param=None,
                 code=status.HTTP_400_BAD_REQUEST,
