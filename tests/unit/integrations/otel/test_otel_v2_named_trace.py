@@ -458,8 +458,8 @@ def test_traceparent_wins_over_a_named_trace(proxy):
 
 @pytest.mark.parametrize("setting, ignored", [("true", True), ("false", False)])
 def test_a_callers_traceparent_parents_the_request_unless_the_proxy_ignores_context_propagation(
-    monkeypatch, setting, ignored
-):
+    monkeypatch: pytest.MonkeyPatch, setting: str, ignored: bool
+) -> None:
     monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
     proxy: Final = _instrumented(monkeypatch)
 
