@@ -20,7 +20,7 @@ from collections.abc import (
 from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass
 from datetime import datetime
-from functools import reduce
+from functools import cache, reduce
 from itertools import chain, count, groupby, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeAlias, TypedDict, TypeVar, cast
@@ -1576,24 +1576,29 @@ _LITELLM_PARAM_NAMES: Final = frozenset(types_utils.all_litellm_params) | {PRICI
 _BOOL_SETTING: Final = TypeAdapter(bool)
 
 
+@cache
+def _log_invalid_strip_litellm_params(path: str, value_repr: str) -> None:
+    verbose_proxy_logger.error(
+        "Pass-through endpoint %s has strip_litellm_params=%s, which is not true or false, so it keeps the default",
+        path,
+        value_repr,
+    )
+
+
 def _strip_litellm_params_setting(path: str, value: object) -> bool:
     if value is None:
         return True
     try:
         return _BOOL_SETTING.validate_python(value)
     except ValidationError:
-        verbose_proxy_logger.error(
-            "Pass-through endpoint %s has strip_litellm_params=%r, which is not true or false, so it keeps the default",
-            path,
-            value,
-        )
+        _log_invalid_strip_litellm_params(path, repr(value))
         return True
 
 
 def _litellm_params_to_forward(body: Mapping[str, object], strip_litellm_params: bool) -> Mapping[str, object]:
     if strip_litellm_params:
-        return MappingProxyType({})
-    return MappingProxyType(copy.deepcopy({k: v for k, v in body.items() if k in _LITELLM_PARAM_NAMES}))
+        return {}
+    return copy.deepcopy({k: v for k, v in body.items() if k in _LITELLM_PARAM_NAMES})
 
 
 _LITELLM_OWNED_BODY_KEYS: Final = frozenset({"litellm_logging_obj"})
@@ -1603,9 +1608,7 @@ _ABSENT: Final = object()
 def _client_params_before_hooks(
     body: Mapping[str, object], client_params: Mapping[str, object]
 ) -> Mapping[str, object]:
-    return MappingProxyType(
-        copy.deepcopy({k: body[k] for k in client_params if k in body and k not in _LITELLM_OWNED_BODY_KEYS})
-    )
+    return copy.deepcopy({k: body[k] for k in client_params if k in body and k not in _LITELLM_OWNED_BODY_KEYS})
 
 
 def _json_object_or_none(value: object) -> Mapping[str, object] | None:

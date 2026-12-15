@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import contextvars
+import copy
 import gzip
 import json
 import logging
@@ -7410,6 +7411,30 @@ async def test_opted_out_pass_through_forwards_a_pre_call_hook_edit_to_the_clien
     assert list(relayed) == list(expected)
 
 
+class _DeepCopyingPreCallHook(CustomLogger):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict,
+        call_type: str,
+    ) -> dict:
+        copy.deepcopy(data)
+        return data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strip_litellm_params", [True, False], ids=["default", "opted-out"])
+async def test_pass_through_forwards_when_a_pre_call_hook_deep_copies_its_data(strip_litellm_params: bool) -> None:
+    with patch.object(litellm, "callbacks", [_DeepCopyingPreCallHook()]):
+        relayed: Final = await _relay_through_pass_through(
+            _SERVICE_BODY, _SERVICE_TARGET, guardrails_config=None, strip_litellm_params=strip_litellm_params
+        )
+
+    stripped: Final = {k: v for k, v in _SERVICE_BODY.items() if k not in types_utils.all_litellm_params}
+    assert relayed == (stripped if strip_litellm_params else _SERVICE_BODY)
+
+
 class _TaggingPreCallHook(CustomLogger):
     async def async_pre_call_hook(
         self,
@@ -7540,6 +7565,29 @@ async def test_config_strip_litellm_params_typo_keeps_the_default_and_the_other_
         }
 
     assert strips_by_path == {"/typo": True, "/orders": False}
+
+
+@pytest.mark.asyncio
+async def test_config_strip_litellm_params_typo_is_logged_once_across_config_syncs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    path: Final = f"/typo-{uuid.uuid4().hex}"
+    endpoint: Final = MappingProxyType(
+        {"id": "typo-route", "path": path, "target": "http://typo.test", "strip_litellm_params": "flase"}
+    )
+    with (
+        patch.dict(_registered_pass_through_routes, clear=True),
+        patch("litellm.proxy.proxy_server.app", FastAPI()),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        patch("litellm.proxy.proxy_server.config_passthrough_endpoints", None),
+        caplog.at_level(logging.ERROR, logger=verbose_proxy_logger.name),
+    ):
+        for _ in range(3):
+            await initialize_pass_through_endpoints([dict(endpoint)])
+
+    typo_errors: Final = [r for r in caplog.records if r.levelno == logging.ERROR and path in r.getMessage()]
+    assert len(typo_errors) == 1
+    assert "flase" in typo_errors[0].getMessage()
 
 
 _MISTRAL_CHAT_BODY: Final = MappingProxyType(
