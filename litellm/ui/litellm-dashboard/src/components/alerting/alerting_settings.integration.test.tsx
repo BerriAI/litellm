@@ -1,6 +1,7 @@
 import React from "react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { renderWithProviders } from "@/../tests/test-utils";
 import AlertingSettings from "./alerting_settings";
 
@@ -11,75 +12,158 @@ const { alertingSettingsCall, updateConfigFieldSetting } = vi.hoisted(() => ({
 
 vi.mock("../networking", () => ({ alertingSettingsCall, updateConfigFieldSetting }));
 
-const setting = (field_name: string, field_type: string, field_value: unknown) => ({
-  field_name,
-  field_type,
-  field_value,
-  field_default_value: field_value,
-  field_description: `${field_name} description`,
-  stored_in_db: true,
-  premium_field: false,
-});
+vi.mock("@/lib/toast", () => ({
+  toast: { error: vi.fn(), success: vi.fn() },
+}));
 
-const renderSettings = async (slackAlerting: boolean) => {
-  alertingSettingsCall.mockResolvedValue([
-    setting("daily_report_frequency", "Integer", 43200),
-    setting("budget_alert_ttl", "Integer", 86400),
-    setting("outage_alert_ttl", "Integer", null),
-    setting("slack_alerting", "Boolean", slackAlerting),
-  ]);
+const settingsResponse = [
+  {
+    field_name: "slack_alerting",
+    field_type: "Boolean",
+    field_value: false,
+    field_default_value: null,
+    field_description: "Enable Slack alerting",
+    stored_in_db: null,
+    premium_field: false,
+  },
+  {
+    field_name: "budget_alert_ttl",
+    field_type: "Integer",
+    field_value: 60,
+    field_default_value: 30,
+    field_description: "Configured threshold",
+    stored_in_db: true,
+    premium_field: false,
+  },
+  {
+    field_name: "outage_alert_ttl",
+    field_type: "Integer",
+    field_value: null,
+    field_default_value: 10,
+    field_description: "Unset threshold",
+    stored_in_db: null,
+    premium_field: false,
+  },
+];
+
+const renderSettings = (accessToken: string) =>
   renderWithProviders(
     <table>
       <tbody>
-        <AlertingSettings accessToken="sk-test" premiumUser={false} />
+        <AlertingSettings accessToken={accessToken} premiumUser={false} />
       </tbody>
     </table>,
   );
-  return screen.findByDisplayValue("43200");
-};
 
-describe("AlertingSettings save", () => {
+describe("AlertingSettings", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    alertingSettingsCall.mockResolvedValue(settingsResponse);
     updateConfigFieldSetting.mockResolvedValue({});
   });
 
-  it("sends every alerting argument with the edited value as a number, then the slack destination", async () => {
-    const frequency = await renderSettings(true);
+  it("does not submit unset fields when updating another alerting setting", async () => {
+    const user = userEvent.setup();
+    renderSettings("sk-test");
 
-    fireEvent.change(frequency, { target: { value: "7200" } });
-    fireEvent.click(screen.getByRole("button", { name: "Update Settings" }));
+    await screen.findByDisplayValue("60");
+    const numberInputs = screen.getAllByRole("spinbutton");
+    fireEvent.change(numberInputs[1], { target: { value: "5" } });
+    fireEvent.change(numberInputs[1], { target: { value: "" } });
+    await user.click(screen.getByRole("switch", { name: "slack_alerting" }));
+    await user.click(screen.getByRole("button", { name: "Update Settings" }));
 
-    await waitFor(() => expect(updateConfigFieldSetting).toHaveBeenCalledTimes(2));
-    expect(updateConfigFieldSetting).toHaveBeenNthCalledWith(1, "sk-test", "alerting_args", {
-      daily_report_frequency: 7200,
-      budget_alert_ttl: 86400,
+    await waitFor(() => {
+      expect(updateConfigFieldSetting).toHaveBeenNthCalledWith(1, "sk-test", "alerting_args", {
+        budget_alert_ttl: 60,
+      });
     });
     expect(updateConfigFieldSetting).toHaveBeenNthCalledWith(2, "sk-test", "alerting", ["slack"]);
   });
 
-  it("omits unset and reset fields when saving", async () => {
-    await renderSettings(true);
+  it("does not restore a stale typed value after reset", async () => {
+    const user = userEvent.setup();
+    renderSettings("sk-test");
 
-    const budget = screen.getByDisplayValue("86400");
-    fireEvent.change(budget, { target: { value: "90000" } });
-    fireEvent.click(screen.getByRole("button", { name: "Reset budget_alert_ttl" }));
-    fireEvent.click(screen.getByRole("button", { name: "Update Settings" }));
+    const budgetInput = await screen.findByDisplayValue("60");
+    fireEvent.change(budgetInput, { target: { value: "75" } });
 
-    await waitFor(() => expect(updateConfigFieldSetting).toHaveBeenCalledTimes(2));
-    expect(updateConfigFieldSetting).toHaveBeenNthCalledWith(1, "sk-test", "alerting_args", {
-      daily_report_frequency: 43200,
+    await user.click(screen.getByRole("button", { name: "Reset budget_alert_ttl" }));
+    await user.click(screen.getByRole("button", { name: "Update Settings" }));
+
+    await waitFor(() => {
+      expect(updateConfigFieldSetting).toHaveBeenCalledWith("sk-test", "alerting_args", {});
     });
-    expect(updateConfigFieldSetting).toHaveBeenNthCalledWith(2, "sk-test", "alerting", ["slack"]);
   });
 
-  it("clears the alerting destinations when slack alerting is off", async () => {
-    const frequency = await renderSettings(false);
+  it("clears reset and form state when the access token changes", async () => {
+    const refreshedSettings = settingsResponse.map((setting) =>
+      setting.field_name === "budget_alert_ttl" ? { ...setting, field_value: 90 } : setting,
+    );
 
-    fireEvent.change(frequency, { target: { value: "7200" } });
-    fireEvent.click(screen.getByRole("button", { name: "Update Settings" }));
+    alertingSettingsCall.mockImplementation((token: string) =>
+      Promise.resolve(token === "sk-new" ? refreshedSettings : settingsResponse),
+    );
 
-    await waitFor(() => expect(updateConfigFieldSetting).toHaveBeenCalledTimes(2));
-    expect(updateConfigFieldSetting).toHaveBeenNthCalledWith(2, "sk-test", "alerting", []);
+    const user = userEvent.setup();
+    const { rerender } = renderSettings("sk-old");
+
+    const budgetInput = await screen.findByDisplayValue("60");
+    fireEvent.change(budgetInput, { target: { value: "75" } });
+    await user.click(screen.getByRole("button", { name: "Reset budget_alert_ttl" }));
+
+    rerender(
+      <table>
+        <tbody>
+          <AlertingSettings accessToken="sk-new" premiumUser={false} />
+        </tbody>
+      </table>,
+    );
+    await screen.findByDisplayValue("90");
+
+    await user.click(screen.getByRole("switch", { name: "slack_alerting" }));
+    await user.click(screen.getByRole("button", { name: "Update Settings" }));
+
+    await waitFor(() => {
+      expect(updateConfigFieldSetting).toHaveBeenNthCalledWith(1, "sk-new", "alerting_args", {
+        budget_alert_ttl: 90,
+      });
+    });
+    expect(updateConfigFieldSetting).toHaveBeenNthCalledWith(2, "sk-new", "alerting", ["slack"]);
+  });
+
+  it("ignores an older settings response after the access token changes", async () => {
+    const oldRequest = Promise.withResolvers<typeof settingsResponse>();
+    const newRequest = Promise.withResolvers<typeof settingsResponse>();
+    const refreshedSettings = settingsResponse.map((setting) =>
+      setting.field_name === "budget_alert_ttl" ? { ...setting, field_value: 90 } : setting,
+    );
+
+    alertingSettingsCall.mockImplementation((token: string) =>
+      token === "sk-new" ? newRequest.promise : oldRequest.promise,
+    );
+
+    const { rerender } = renderSettings("sk-old");
+    rerender(
+      <table>
+        <tbody>
+          <AlertingSettings accessToken="sk-new" premiumUser={false} />
+        </tbody>
+      </table>,
+    );
+
+    await act(async () => {
+      newRequest.resolve(refreshedSettings);
+      await newRequest.promise;
+    });
+    await screen.findByDisplayValue("90");
+
+    await act(async () => {
+      oldRequest.resolve(settingsResponse);
+      await oldRequest.promise;
+    });
+
+    expect(screen.getByDisplayValue("90")).toBeInTheDocument();
+    expect(screen.queryByDisplayValue("60")).not.toBeInTheDocument();
   });
 });
