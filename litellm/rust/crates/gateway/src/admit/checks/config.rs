@@ -26,7 +26,11 @@ const STORE_MODEL_IN_DB: &str = "store_model_in_db";
 /// The `LiteLLM_UISettings` row, named when it could not be read.
 const UI_SETTINGS: &str = "ui_settings";
 /// The `general_settings` keys the config types do not name that the native app honors.
-const HONORED_GENERAL_SETTINGS: [&str; 2] = ["supported_db_objects", "encryption_algorithm"];
+const HONORED_GENERAL_SETTINGS: [&str; 3] = [
+    "supported_db_objects",
+    "encryption_algorithm",
+    "use_spend_logs_ledger",
+];
 
 /// The `litellm_settings` keys a variable can fill, as `Config::with_environment` layers them.
 /// `reasoning_auto_summary` and `request_timeout` read their variables as Python does, so neither
@@ -783,6 +787,18 @@ mod tests {
         assert_eq!(
             written(&format!(
                 "general_settings:\n  encryption_algorithm: {algorithm}\n"
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[rstest]
+    #[case::on("true")]
+    #[case::off("false")]
+    fn the_spend_logs_ledger_setting_is_honored_whatever_it_says(#[case] ledger: &str) {
+        assert_eq!(
+            written(&format!(
+                "general_settings:\n  use_spend_logs_ledger: {ledger}\n"
             )),
             Vec::<String>::new()
         );
