@@ -429,14 +429,11 @@ def drop_params_from_unprocessable_entity_error(
                 message = {"detail": message}
         detail: Final = decoded_json_object(message).get("detail")
 
-        if isinstance(detail, list) and len(detail) > 0 and isinstance(detail[0], dict):
-            for error_dict in detail:
-                if (
-                    error_dict.get("loc")
-                    and isinstance(error_dict.get("loc"), list)
-                    and len(error_dict.get("loc")) == 2
-                ):
-                    invalid_params.append(error_dict["loc"][1])
+        if isinstance(detail, list):
+            for entry in detail:
+                loc = (as_str_mapping(entry) or {}).get("loc")
+                if isinstance(loc, list) and len(loc) == 2:
+                    invalid_params.append(loc[1])
 
     dropped_params: Final = [param for param in invalid_params if isinstance(param, str) and param in data]
     new_data: Final = {k: v for k, v in data.items() if k not in invalid_params}

@@ -745,6 +745,29 @@ def test_drop_params_from_422_warns_on_non_reasoning_params(caplog: pytest.LogCa
     )
 
 
+@pytest.mark.parametrize(
+    "detail",
+    [
+        [{"loc": ["body", "temperature"], "msg": "Extra inputs"}, "plain string entry", 7, None],
+        ["plain string entry", {"loc": ["body", "temperature"], "msg": "Extra inputs"}],
+    ],
+    ids=["dict_first", "non_dict_first"],
+)
+def test_drop_params_from_422_skips_non_dict_detail_entries(detail: list[object]) -> None:
+    error: Final = httpx.HTTPStatusError(
+        message="422",
+        request=httpx.Request("POST", "https://example.invalid/v1/chat/completions"),
+        response=httpx.Response(422, json={"error": {"message": json.dumps({"detail": detail})}}),
+    )
+    data: Final[dict[str, object]] = {"model": "gpt-6.1-sol", "messages": [], "temperature": 0.2}
+
+    retried: Final = drop_params_from_unprocessable_entity_error(
+        error, data, model="gpt-6.1-sol", drop_params_gated=True
+    )
+
+    assert retried == {"model": "gpt-6.1-sol", "messages": []}
+
+
 @pytest.mark.parametrize("upstream_body", ["upstream is down", "<html>bad gateway</html>", "[1, 2]", "12345"])
 @respx.mock
 def test_an_error_body_that_is_not_a_json_object_keeps_the_upstream_status(upstream_body: str) -> None:
