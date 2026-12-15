@@ -5437,6 +5437,16 @@ class TestHandleLLMApiExceptionDictDetail:
         proxy_exc: Final = await self._invoke(exc)
         assert proxy_exc.code == "429"
 
+    async def test_a_status_the_response_cannot_use_keeps_the_attribute_error_400(self) -> None:
+        class StringStatusError(Exception):
+            status_code: Final = "429"
+
+        exc: Final = StringStatusError("boom")
+        exc.__context__ = AttributeError("'str' object has no attribute 'get'")
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "400"
+        assert proxy_exc.message.startswith("Invalid request format: ")
+
     async def test_a_refusal_raised_while_handling_an_attribute_error_keeps_its_provider_fields(self) -> None:
         exc: Final = litellm.ContentPolicyViolationError(
             message="refused",

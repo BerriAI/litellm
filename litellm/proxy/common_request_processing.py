@@ -6037,14 +6037,16 @@ class ProxyBaseLLMRequestProcessing:
                 headers=safe_headers,
             )
         error_msg: Final = f"{failure}"
+        # Extract status_code from the exception if it carries one.
+        # Provider exceptions (NotFoundError, BadRequestError, GeminiError,
+        # VertexAIError, etc.) all have a status_code attribute reflecting
+        # the upstream API response. Use it to return the correct HTTP code
+        # instead of defaulting to 500.
+        _exc_status_code: Final = getattr(failure, "status_code", None)
+        own_status: Final = http_error_status(_exc_status_code) if isinstance(_exc_status_code, int) else None
         # An AttributeError anywhere in the chain (e.g. AttributeError -> OpenAIException -> APIConnectionError)
         # means a malformed request, unless the failure already carries a specific status of its own.
-        carries_its_own_status: Final = http_error_status(getattr(failure, "status_code", None)) not in (
-            None,
-            status.HTTP_500_INTERNAL_SERVER_ERROR,
-        )
-
-        if not carries_its_own_status and _has_attribute_error_in_chain(failure):
+        if own_status in (None, status.HTTP_500_INTERNAL_SERVER_ERROR) and _has_attribute_error_in_chain(failure):
             raise ProxyException(
                 message="Invalid request format: "
                 + redact_internal_details_from_client_message(strip_bug_report_notice(error_msg)),
@@ -6053,14 +6055,8 @@ class ProxyBaseLLMRequestProcessing:
                 code=status.HTTP_400_BAD_REQUEST,
                 headers=safe_headers,
             )
-        # Extract status_code from the exception if it carries one.
-        # Provider exceptions (NotFoundError, BadRequestError, GeminiError,
-        # VertexAIError, etc.) all have a status_code attribute reflecting
-        # the upstream API response. Use it to return the correct HTTP code
-        # instead of defaulting to 500.
-        _exc_status_code: Final = getattr(failure, "status_code", None)
-        if _exc_status_code is not None and isinstance(_exc_status_code, int) and 400 <= _exc_status_code <= 599:
-            _code = _exc_status_code
+        if own_status is not None:
+            _code = own_status
         else:
             _code = status.HTTP_500_INTERNAL_SERVER_ERROR
             if should_report_bug(failure):
