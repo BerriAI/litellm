@@ -4053,7 +4053,7 @@ class MCPServerManager:
         resource_server_ids: Final = user_api_key_auth.mcp_session_resource_server_ids
         return None if resource_server_ids is None else frozenset(resource_server_ids)
 
-    def _filter_builtin_artifacts_for_caller(
+    def filter_builtin_artifacts_for_caller(
         self,
         server_ids: Sequence[str],
         user_api_key_auth: UserAPIKeyAuth | None,
@@ -4087,7 +4087,7 @@ class MCPServerManager:
             access=access,
             general_settings=general_settings,
         )
-        return list(self._filter_builtin_artifacts_for_caller(allowed, user_api_key_auth))
+        return list(self.filter_builtin_artifacts_for_caller(allowed, user_api_key_auth))
 
     async def _get_allowed_mcp_servers_unfiltered(
         self,
