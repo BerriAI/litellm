@@ -88,7 +88,7 @@ async def test_encrypted_context_works_without_redis_and_rejects_foreign_reuse(m
                 managed_turn(principal, context, "third", changed, None)
 
 
-@pytest.mark.parametrize("blocked", ("status", "stream"))
+@pytest.mark.parametrize("blocked", ("create", "status", "stream"))
 async def test_rejected_before_send_allows_retry_with_same_message_id(
     monkeypatch: pytest.MonkeyPatch, blocked: str
 ) -> None:
@@ -104,6 +104,9 @@ async def test_rejected_before_send_allows_retry_with_same_message_id(
     )
 
     def refuse(request: httpx.Request) -> httpx.Response:
+        if blocked == "create":
+            assert request.method == "POST" and request.url.path.endswith("/sessions")
+            return httpx.Response(403)
         assert request.method == "GET"
         if request.url.path.endswith("stream"):
             return httpx.Response(403)
@@ -113,7 +116,11 @@ async def test_rejected_before_send_allows_retry_with_same_message_id(
         auth: Final = AwsAuthParams(aws_access_key_id="key", aws_secret_access_key="secret", aws_session_token="token")
         client: Final = BedrockSessions(registration, auth, http)
         caller: Final = uuid4().hex
-        context: Final = managed_turn(caller, None, "first", client, None).context_id("sesn_private")
+        context: Final = (
+            None
+            if blocked == "create"
+            else managed_turn(caller, None, "first", client, None).context_id("sesn_private")
+        )
         failed: Final = managed_turn(caller, context, "next", client, None)
         with pytest.raises(ManagedAgentError, match=r"busy|403"):
             await anext(run_turn(client, failed, "question"))

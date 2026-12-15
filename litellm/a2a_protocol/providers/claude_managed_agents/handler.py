@@ -91,9 +91,9 @@ async def _reconnect(client: BedrockSessions, session: str, accepted: str) -> As
 
 async def _events(client: BedrockSessions, store: TurnStore, text: str) -> AsyncGenerator[Event | Started, None]:
     await store.reserve()
-    session: Final = await client.create() if store.session is None else store.session
     async with AsyncExitStack() as streams:
         try:
+            session: Final = await client.create() if store.session is None else store.session
             if store.session is not None:
                 await client.require_idle(session)
             started: Final = Started(store.context_id(session))
@@ -115,13 +115,23 @@ async def _events(client: BedrockSessions, store: TurnStore, text: str) -> Async
     raise ManagedAgentError("Bedrock disconnected before confirming the end of the turn")
 
 
+def _text_block(block: Mapping[str, object]) -> str | None:
+    value: Final = block.get("text")
+    return value if block.get("type") == "text" and isinstance(value, str) else None
+
+
+async def _timed_events(events: AsyncIterator[Event | Started]) -> AsyncIterator[Event | Started]:
+    loop: Final = asyncio.get_running_loop()
+    deadline: Final = loop.time() + TURN_SECONDS
+    while True:
+        yield await asyncio.wait_for(anext(events), timeout=deadline - loop.time())
+
+
 async def run_turn(client: BedrockSessions, store: TurnStore, text: str) -> AsyncGenerator[str | Started, None]:
-    deadline: Final = asyncio.get_running_loop().time() + TURN_SECONDS
     seen: Final[set[str]] = set()  # mutable-ok: discard duplicate persisted events across the live stream and replay
     try:
         async with aclosing(_events(client, store, text)) as events:
-            while True:
-                event = await asyncio.wait_for(anext(events), timeout=deadline - asyncio.get_running_loop().time())
+            async for event in _timed_events(events):
                 if isinstance(event, Started):
                     yield event
                     continue
@@ -137,13 +147,13 @@ async def run_turn(client: BedrockSessions, store: TurnStore, text: str) -> Asyn
                     if not event.id:
                         raise ManagedAgentError("Bedrock returned an agent message without an event ID")
                     for block in _BLOCKS.validate_python(event.content):
-                        value = block.get("text")
-                        if block.get("type") == "text" and isinstance(value, str) and value:
-                            yield value
+                        if part := _text_block(block):
+                            yield part
     except (ManagedAgentError, BadRequestError):
         raise
     except (asyncio.TimeoutError, httpx.TimeoutException):
         raise ManagedAgentError("Bedrock managed agent timed out. The turn may still be running") from None
     except Exception:  # noqa: BLE001  # provider, signing and store exceptions may contain private URLs or credentials
-        failure: Final = "Bedrock managed agent turn failed. Its outcome is unknown, do not resubmit it"
-    raise ManagedAgentError(failure)
+        raise ManagedAgentError(
+            "Bedrock managed agent turn failed. Its outcome is unknown, do not resubmit it"
+        ) from None

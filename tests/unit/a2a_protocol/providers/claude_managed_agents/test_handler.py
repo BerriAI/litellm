@@ -145,10 +145,13 @@ async def test_unknown_write_outcome_never_retries_or_exposes_the_session(ambigu
             raise httpx.ReadError("sesn_private")
         return httpx.Response(200, json={"id": "sesn_private"})
 
+    journal: Final = _Journal()
     with pytest.raises(ManagedAgentError, match="unknown") as caught:
-        await _reply(respond, _Journal())
+        await _reply(respond, journal)
     assert "private" not in str(caught.value)
     assert attempted.qsize() == 1
+    expected: Final = ("reserve", "rolled back") if ambiguous == "sessions" else ("reserve",)
+    assert tuple(journal.entries.get_nowait() for _ in range(journal.entries.qsize())) == expected
 
 
 async def test_disconnect_closes_the_live_response_without_another_request() -> None:

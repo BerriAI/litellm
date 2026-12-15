@@ -11,6 +11,7 @@ import httpx
 from openai._streaming import SSEDecoder
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
+from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, run_aws_signing, sign_aws_request
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
@@ -126,7 +127,8 @@ class BedrockSessions:
         self, path: str, payload: Mapping[str, object] | None = None, *, stream: bool = False
     ) -> httpx.Response:
         method: Final = "POST" if payload is not None else "GET"
-        url: Final = f"https://bedrock.{self.config.aws_region_name}.amazonaws.com/anthropic/v1/sessions{path}"
+        region: Final = self.config.aws_region_name
+        url: Final = f"https://bedrock.{region}.{get_aws_dns_suffix(region)}/anthropic/v1/sessions{path}"
         body: Final = json.dumps(payload).encode() if payload is not None else b""
         headers: Final = {
             "anthropic-beta": "managed-agents-2026-04-01",
