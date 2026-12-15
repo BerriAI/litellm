@@ -5,7 +5,7 @@
 use axum::http::request::Parts;
 use litellm_config::{
     CacheSettings, Config, Environment, GeneralSettings, IsTrueFlag, LiteLlmSettings,
-    PriorityReservationSettings, RouterSettings, Unread,
+    PriorityReservationSettings, RouterSettings, Unread, Value,
     db::switches::{DbObject, SupportedDbObjects},
 };
 
@@ -26,6 +26,7 @@ use crate::{
 const STORE_MODEL_IN_DB: &str = "store_model_in_db";
 /// The `LiteLLM_UISettings` row, named when it could not be read.
 const UI_SETTINGS: &str = "ui_settings";
+const USE_SPEND_LOGS_LEDGER: &str = "use_spend_logs_ledger";
 /// The `general_settings` keys the config types do not name that the Rust app honors.
 /// `require_key_mcp_access_defined` only shapes which MCP servers a key reaches, which `admit` never admits.
 /// The spend log cleanup keys only tune the jobs a `PythonEnforced` setting starts.
@@ -362,10 +363,19 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     )
     .chain(other(
         "general_settings.",
-        additional_fields.keys(),
+        additional_fields
+            .iter()
+            .filter(|(key, written)| !ledger_written_off(key, written))
+            .map(|(key, _)| key),
         &HONORED_GENERAL_SETTINGS,
     ))
     .map(|key| to_origin_name(config, key))
+}
+
+/// `use_spend_logs_ledger: false` reads as unset: the gateway settles what it serves from deliveries either way,
+/// and the flag only decides whether the Python proxy's own requests use deliveries too.
+fn ledger_written_off(key: &str, written: &Value) -> bool {
+    key == USE_SPEND_LOGS_LEDGER && written.as_bool() == Some(false)
 }
 
 /// The settings only the Python proxy enforces, which nothing enforces without it.
@@ -830,6 +840,23 @@ mod tests {
     )]
     fn a_setting_the_rust_app_does_not_honor_is_named(#[case] yaml: &str, #[case] setting: &str) {
         assert_eq!(written(yaml), [setting]);
+    }
+
+    #[rstest]
+    #[case::written_off("false", &[])]
+    #[case::written_on("true", &["general_settings.use_spend_logs_ledger"])]
+    #[case::written_off_as_text("'false'", &["general_settings.use_spend_logs_ledger"])]
+    #[case::written_as_null("null", &["general_settings.use_spend_logs_ledger"])]
+    fn only_a_ledger_flag_written_off_reads_as_unset(
+        #[case] value: &str,
+        #[case] refused: &[&str],
+    ) {
+        assert_eq!(
+            written(&format!(
+                "general_settings:\n  use_spend_logs_ledger: {value}\n"
+            )),
+            refused
+        );
     }
 
     #[rstest]
