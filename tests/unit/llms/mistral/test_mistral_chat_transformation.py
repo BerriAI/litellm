@@ -11,8 +11,10 @@ import pytest
 import respx
 from openai import AsyncOpenAI
 
+import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.prompt_templates.common_utils import TOOL_RESULT_IMAGE_BOUNDARY
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.mistral.chat.transformation import (
     MistralChatResponseIterator,
     MistralConfig,
@@ -2498,3 +2500,53 @@ def test_mistral_cited_answer_keeps_the_text_on_both_sides_of_a_reference_chunk(
     )
 
     assert response.choices[0].message.content == "The sky is blue during the day. It turns red at sunset."
+
+
+@pytest.mark.parametrize(
+    ("chunks", "content", "reasoning"),
+    [
+        ([], "", None),
+        (["Paris", {"type": "text", "text": "."}], "Paris.", None),
+        ([{"type": "text", "text": None}, {"type": "text", "text": "Paris."}], "Paris.", None),
+        (
+            [{"type": "thinking", "thinking": "Recall capitals."}, {"type": "text", "text": "Paris."}],
+            "Paris.",
+            "Recall capitals.",
+        ),
+        (
+            [
+                {"type": "thinking", "thinking": [{"type": "text", "text": "Recall capitals."}]},
+                {"type": "thinking", "thinking": [{"type": "text", "text": "France is in Europe."}]},
+                {"type": "text", "text": "Paris."},
+            ],
+            "Paris.",
+            "Recall capitals.\nFrance is in Europe.",
+        ),
+    ],
+    ids=["empty-list", "plain-string-chunk", "null-text-chunk", "string-thinking-chunk", "two-thinking-chunks"],
+)
+def test_mistral_returns_an_answer_for_a_chunk_list_with_an_unusual_shape(
+    chunks: list[object], content: str, reasoning: str | None
+):
+    def reply(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "cmpl-1",
+                "object": "chat.completion",
+                "created": 1754654178,
+                "model": "mistral-medium-latest",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": chunks}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+            },
+        )
+
+    response: Final = litellm.completion(
+        model="mistral/mistral-medium-latest",
+        messages=[{"role": "user", "content": "What is the capital of France?"}],
+        api_key="unused",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(reply))),
+    )
+
+    message: Final = response.choices[0].message
+    assert (message.content, getattr(message, "reasoning_content", None)) == (content, reasoning)

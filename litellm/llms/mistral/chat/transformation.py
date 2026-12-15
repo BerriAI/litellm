@@ -19,7 +19,7 @@ from typing_extensions import TypeIs, assert_never  # noqa: TID251  # these are 
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
@@ -993,16 +993,34 @@ class MistralConfig(OpenAIGPTConfig):
         return "\n".join([block.get("text", "") for block in thinking_blocks["thinking"]])
 
     @staticmethod
-    def _thinking_chunk_text(thinking: object) -> str:
+    def _text_chunk_text(block: object) -> str:
+        if isinstance(block, str):
+            return block
+        if not is_str_keyed_dict(block) or block.get("type") != "text":
+            return ""
+        text: Final = block.get("text")
+        return text if isinstance(text, str) else ""
+
+    @staticmethod
+    def _thinking_chunk_text(block: object) -> str:
+        if not is_str_keyed_dict(block) or block.get("type") != "thinking":
+            return ""
+        thinking: Final = block.get("thinking")
         if isinstance(thinking, str):
             return thinking
-        if not isinstance(thinking, list):
-            return ""
         return "\n".join(
-            part["text"]
-            for part in thinking
-            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+            MistralConfig._text_chunk_text(part) for part in object_items(thinking) if is_str_keyed_dict(part)
         )
+
+    @staticmethod
+    def _message_with_text_content(message: Mapping[str, object]) -> Mapping[str, object]:
+        chunks: Final = object_items(message.get("content"))
+        reasoning: Final = "\n".join(filter(None, map(MistralConfig._thinking_chunk_text, chunks)))
+        return {
+            **message,
+            "content": "".join(map(MistralConfig._text_chunk_text, chunks)),
+            **({"reasoning_content": reasoning} if reasoning else {}),
+        }
 
     @staticmethod
     def _handle_content_list_to_str_conversion(response_data: dict) -> dict[str, object]:
@@ -1014,25 +1032,10 @@ class MistralConfig(OpenAIGPTConfig):
         - Text block -> content field
         """
 
-        for choice in response_data.get("choices") or []:
-            message = choice.get("message")
-            if not message or not isinstance(message.get("content"), list):
-                continue
-            thinking_content = ""
-            text_content = ""
-            for block in message["content"]:
-                if isinstance(block, str):
-                    text_content += block
-                elif not isinstance(block, dict):
-                    continue
-                elif block.get("type") == "thinking":
-                    thinking_content = MistralConfig._thinking_chunk_text(block.get("thinking"))
-                elif block.get("type") == "text" and isinstance(block.get("text"), str):
-                    text_content += block["text"]
-
-            message["content"] = text_content
-            if thinking_content:
-                message["reasoning_content"] = thinking_content
+        for choice in object_items(response_data.get("choices")):
+            message = choice.get("message") if is_str_keyed_dict(choice) else None
+            if is_str_keyed_dict(choice) and is_str_keyed_dict(message) and isinstance(message.get("content"), list):
+                choice["message"] = MistralConfig._message_with_text_content(message)
 
         return response_data
 

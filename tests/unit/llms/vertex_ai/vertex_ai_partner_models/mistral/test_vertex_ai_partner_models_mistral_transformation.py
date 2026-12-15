@@ -480,8 +480,17 @@ async def test_mistral_chat_returns_the_joined_text_of_a_cited_answer_on_async_r
             "Paris.",
             "Recall capitals.",
         ),
+        (
+            [
+                {"type": "thinking", "thinking": [{"type": "text", "text": "Recall capitals."}]},
+                {"type": "thinking", "thinking": [{"type": "text", "text": "France is in Europe."}]},
+                {"type": "text", "text": "Paris."},
+            ],
+            "Paris.",
+            "Recall capitals.\nFrance is in Europe.",
+        ),
     ],
-    ids=["empty-list", "plain-string-chunk", "null-text-chunk", "string-thinking-chunk"],
+    ids=["empty-list", "plain-string-chunk", "null-text-chunk", "string-thinking-chunk", "two-thinking-chunks"],
 )
 def test_mistral_chat_returns_an_answer_for_a_chunk_list_with_an_unusual_shape(
     chunks: list[object], content: str, reasoning: str | None
