@@ -54592,6 +54592,21 @@
         ],
         "supports_logprobs": false
     },
+    "nvidia_nim/qwen/qwen4-35b-a3b": {
+        "litellm_provider": "nvidia_nim",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "source": "https://build.nvidia.com/qwen/qwen4-35b-a3b.md",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
     "nvidia_nim/snowflake/arctic-embed-l": {
         "litellm_provider": "nvidia_nim",
         "mode": "embedding",
