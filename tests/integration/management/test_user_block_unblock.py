@@ -78,14 +78,9 @@ def test_disabling_a_user_denies_their_keys_and_reenabling_restores_only_the_key
         listed: Final = object_value(gateway.get("/user/info", {"user_id": user_id})["user_info"])
         assert listed["user_id"] == user_id
 
-        metadata_edit: Final = _update(gateway, {"user_id": user_id, "metadata": {"team": "core-infra"}})
-        assert metadata_edit.status_code == 200, metadata_edit.text
-        assert _user_metadata(user_id) == {"team": "core-infra", "scim_active": False}
-        assert _chat(gateway, model, key).status_code == 401
-
         enabled: Final = _update(gateway, {"user_id": user_id, "blocked": False})
         assert enabled.status_code == 200, enabled.text
-        assert _user_metadata(user_id) == {"team": "core-infra", "scim_active": True}
+        assert _user_metadata(user_id) == {"scim_active": True}
         assert _chat(gateway, model, key).status_code == 200
         assert _key_row(key) == {"blocked": False, "metadata": {}}
         assert _key_row(hand_blocked_key)["blocked"] is True
@@ -309,7 +304,7 @@ def test_an_unauthenticated_or_unknown_caller_cannot_block_a_user(gateway: Gatew
         assert _chat(gateway, model, key).status_code == 200
 
 
-def test_edits_without_blocked_keep_a_disabled_user_disabled(gateway: Gateway) -> None:
+def test_edits_without_blocked_write_metadata_as_on_main_and_keep_keys_blocked(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         model: Final = scenario.model()
         user_id, key = _user_with_key(scenario, model)
@@ -317,21 +312,40 @@ def test_edits_without_blocked_keep_a_disabled_user_disabled(gateway: Gateway) -
 
         edits: Final[tuple[tuple[dict[str, JsonValue], dict[str, JsonValue]], ...]] = (
             ({"max_budget": 12.5}, {"scim_active": False}),
-            ({"metadata": {}}, {"scim_active": False}),
-            ({"metadata": {"team": "core-infra"}}, {"team": "core-infra", "scim_active": False}),
+            ({"metadata": {"team": "core-infra"}}, {"team": "core-infra"}),
         )
         for fields, stored in edits:
             single = _update(gateway, {"user_id": user_id, **fields})
             assert single.status_code == 200, single.text
             assert _user_metadata(user_id) == stored, fields
+            assert _key_row(key) == {"blocked": True, "metadata": {"scim_blocked": True}}, fields
             assert _chat(gateway, model, key).status_code == 401, fields
+
+        assert _update(gateway, {"user_id": user_id, "blocked": True}).status_code == 200
+        assert _user_metadata(user_id) == {"team": "core-infra", "scim_active": False}
         bulk: Final = gateway.post(
             "/user/bulk_update", {"users": [{"user_id": user_id, "metadata": {"cost_center": "42"}}]}
         )
         assert bulk["successful_updates"] == 1, bulk
-        assert _user_metadata(user_id) == {"cost_center": "42", "scim_active": False}
-        assert _key_row(key) == {"blocked": True, "metadata": {"scim_blocked": True}}
+        assert _user_metadata(user_id) == {"cost_center": "42"}
         assert _chat(gateway, model, key).status_code == 401
+
+
+def test_blocked_with_metadata_writes_the_new_metadata_and_the_requested_state(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        user_id, key = _user_with_key(scenario, model)
+
+        disabled: Final = _update(gateway, {"user_id": user_id, "blocked": True, "metadata": {"team": "core-infra"}})
+        assert disabled.status_code == 200, disabled.text
+        assert _user_metadata(user_id) == {"team": "core-infra", "scim_active": False}
+        assert _chat(gateway, model, key).status_code == 401
+
+        enabled: Final = _update(gateway, {"user_id": user_id, "blocked": False, "metadata": {"cost_center": "42"}})
+        assert enabled.status_code == 200, enabled.text
+        assert _user_metadata(user_id) == {"cost_center": "42", "scim_active": True}
+        assert _key_row(key) == {"blocked": False, "metadata": {}}
+        assert _chat(gateway, model, key).status_code == 200
 
 
 def test_bulk_update_disables_only_the_entries_that_ask_for_it(gateway: Gateway) -> None:

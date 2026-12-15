@@ -1698,13 +1698,6 @@ def _scim_active_after(blocked: bool | None, was_deactivated: bool) -> bool | No
     return not blocked
 
 
-def _with_scim_active(
-    metadata: Mapping[str, object], existing_metadata: Mapping[str, object], scim_active: bool | None
-) -> Mapping[str, object]:
-    carried: Final = {"scim_active": existing_metadata["scim_active"]} if "scim_active" in existing_metadata else {}
-    return {**carried, **metadata, **({} if scim_active is None else {"scim_active": scim_active})}
-
-
 def _check_user_update_authz(
     user_request: UpdateUserRequest,
     user_api_key_dict: UserAPIKeyAuth,
@@ -1957,11 +1950,12 @@ async def _update_single_user_helper(
     was_deactivated: Final = isinstance(existing_user_row, LiteLLM_UserTable) and deactivated(existing_user_row)
     if user_request.blocked is False and was_deactivated:
         await _raise_if_over_seat_limit(prisma_client, added_users=1)
-    non_default_values["metadata"] = _with_scim_active(
-        _ADMIN_USER_ROW_ADAPTER.validate_python(non_default_values["metadata"]),
-        _ADMIN_USER_ROW_ADAPTER.validate_python(existing_metadata),
-        _scim_active_after(user_request.blocked, was_deactivated),
-    )
+    scim_active: Final = _scim_active_after(user_request.blocked, was_deactivated)
+    if scim_active is not None:
+        non_default_values["metadata"] = {
+            **_ADMIN_USER_ROW_ADAPTER.validate_python(non_default_values["metadata"]),
+            "scim_active": scim_active,
+        }
 
     # Reject NaN/±inf spend before it can reach the DB / spend counter.
     validate_finite_spend(non_default_values.get("spend"))

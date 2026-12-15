@@ -2803,7 +2803,7 @@ async def test_user_status_update_refreshes_cached_user(
 
     assert prisma_client.update_data.call_args.kwargs["user_id"] == saved_user.user_id
     assert prisma_client.update_data.call_args.kwargs["data"]["metadata"] == (
-        {"department": "engineering", "scim_active": False} if active is None else {"scim_active": active}
+        {"department": "engineering"} if active is None else {"scim_active": active}
     )
     assert await cache.async_get_cache(key=AuthObject.user(saved_user.user_id), model_type=LiteLLM_UserTable) is None
     broadcast.assert_awaited_once_with(cache_key=saved_user.user_id)
