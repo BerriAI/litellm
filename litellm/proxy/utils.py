@@ -4128,7 +4128,7 @@ class ProxyLogging:
             raise ValueError("guardrails_only and skip_guardrails are mutually exclusive")
 
         if not guardrails_only:
-            self._init_response_taking_too_long_task(data=data)
+            self._init_response_taking_too_long_task(data=data, user_api_key_dict=user_api_key_dict)
 
         if data is None:
             return None
@@ -6947,7 +6947,9 @@ class ProxyLogging:
             return
         await _enforce_mcp_server_rate_limits(limiter, user_api_key_dict, server)
 
-    def _init_response_taking_too_long_task(self, data: dict[str, object] | None = None):
+    def _init_response_taking_too_long_task(
+        self, data: dict[str, object] | None = None, user_api_key_dict: UserAPIKeyAuth | None = None
+    ):
         """
         Initialize the response taking too long task if user is using slack alerting
 
@@ -6957,7 +6959,11 @@ class ProxyLogging:
         """
         ## ALERTING ###
         if self.slack_alerting_instance and self.slack_alerting_instance.alerting is not None:
-            asyncio.create_task(self.slack_alerting_instance.response_taking_too_long(request_data=data))
+            asyncio.create_task(
+                self.slack_alerting_instance.response_taking_too_long(
+                    request_data=data, user_api_key_dict=user_api_key_dict
+                )
+            )
 
 
 ### DB CONNECTOR ###

@@ -13512,7 +13512,7 @@
       },
       "categoryConfiguration": {
         "title": "Blocked topics",
-        "subtitle": "Select topics to block using keyword and semantic analysis",
+        "subtitle": "Select topics to block. Topics match keyword and phrase lists, not meaning, so paraphrases and translations may get through",
         "placeholder": "Select a content category",
         "noMatches": "No matching categories",
         "add": "Add",

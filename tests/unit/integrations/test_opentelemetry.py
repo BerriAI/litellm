@@ -54,6 +54,7 @@ from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, G
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy import proxy_server
 from litellm.proxy._types import ManagementEndpointLoggingPayload, ProxyException, SpanAttributes
+from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.services import ServiceLoggerPayload, ServiceTypes
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
@@ -693,6 +694,62 @@ def test_v1_malformed_routing_metadata_preserves_inference_attributes(decision: 
     (finished,) = exporter.get_finished_spans()
     assert finished.attributes["gen_ai.request.model"] == "answer"
     assert not any(key.startswith("litellm.routing.") for key in finished.attributes)
+
+
+def _a2a_span_attributes(call_type: str, response_obj: object) -> Mapping[str, object]:
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel: Final = OpenTelemetry(tracer_provider=provider)
+    with provider.get_tracer(__name__).start_as_current_span("inference") as span:
+        otel.set_attributes(
+            span,
+            {
+                "model": "a2a_agent/echo",
+                "call_type": call_type,
+                "messages": "default-message-value",
+                "standard_logging_object": {"id": "a2a-call", "call_type": call_type, "metadata": {}},
+            },
+            response_obj,
+        )
+    (finished,) = exporter.get_finished_spans()
+    return finished.attributes or {}
+
+
+_FAILED_A2A_RESULT: Final = {"kind": "task", "id": "task-1", "status": {"state": "failed"}}
+
+
+def test_v1_a2a_send_message_span_reports_failed_task_state() -> None:
+    response: Final = LiteLLMSendMessageResponse.from_dict({"id": "1", "jsonrpc": "2.0", "result": _FAILED_A2A_RESULT})
+
+    attributes: Final = _a2a_span_attributes("asend_message", response)
+
+    assert attributes["a2a.task.state"] == "failed"
+    assert attributes[SpanAttributes.GEN_AI_OPERATION_NAME.value] == "asend_message"
+    assert SpanAttributes.GEN_AI_INPUT_MESSAGES.value not in attributes
+
+
+def test_v1_a2a_streaming_span_reports_failed_task_state() -> None:
+    final_event: Final = {"kind": "status-update", "taskId": "task-1", "status": {"state": "failed"}, "final": True}
+
+    attributes: Final = _a2a_span_attributes(
+        "asend_message_streaming", {"id": "1", "jsonrpc": "2.0", "usage": {}, "result": final_event}
+    )
+
+    assert attributes["a2a.task.state"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("call_type", "result"),
+    [
+        ("asend_message", {"kind": "message", "role": "agent", "parts": []}),
+        ("acompletion", _FAILED_A2A_RESULT),
+    ],
+)
+def test_v1_span_omits_a2a_task_state_without_an_a2a_task(call_type: str, result: Mapping[str, object]) -> None:
+    attributes: Final = _a2a_span_attributes(call_type, {"id": "1", "result": result})
+
+    assert "a2a.task.state" not in attributes
 
 
 class TestOpenTelemetryCostBreakdown(unittest.TestCase):
