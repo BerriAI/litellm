@@ -925,6 +925,7 @@ _REDACTED_REQUEST_FIELDS: Final = (
     *RETRIEVAL_QUERY_PARAMS,
 )
 _NESTED_REQUEST_FIELDS: Final = ("extra_body", "additional_args", "complete_input_dict")
+_PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG: Final = ("model", "tools", "toolConfig")
 
 
 def _redacted_recovered_provider_errors(entries: object, redacted_str: str) -> Sequence[object] | None:
@@ -1150,6 +1151,7 @@ def perform_redaction(
                 **({"optional_params": _with_redacted_request_fields(optional_params)} if optional_params else {}),
             }
         )
+        model_call_details.update(_no_log_request_redactions(model_call_details))
     model_call_details.pop(SERVED_OUTPUT_TEXTS_KEY, None)
     standard_logging_object: Final = model_call_details.get("standard_logging_object")
     if isinstance(standard_logging_object, Mapping):
@@ -1217,6 +1219,36 @@ def perform_redaction(
         else:
             return {"text": REDACTED_BY_LITELLM}
         return _result
+
+
+def _no_log_request_redactions(model_call_details: Mapping[str, object]) -> Mapping[str, object]:
+    """The raw provider request and response of a ``"no-log": true`` request that ``no_log_mode: redact`` logs."""
+    if not is_redacted_no_log_call(model_call_details.get("litellm_params")):
+        return {}
+    additional_args: Final = _as_mapping(model_call_details.get("additional_args"))
+    provider_request: Final = (additional_args or {}).get("complete_input_dict")
+    provider_request_fields: Final = _as_mapping(provider_request) or {}
+    return {
+        **(
+            {"original_response": REDACTED_BY_LITELLM}
+            if model_call_details.get("original_response") is not None
+            else {}
+        ),
+        **(
+            {
+                "additional_args": {
+                    **additional_args,
+                    "complete_input_dict": {
+                        field: provider_request_fields[field]
+                        for field in _PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG
+                        if field in provider_request_fields
+                    },
+                }
+            }
+            if additional_args is not None and provider_request is not None
+            else {}
+        ),
+    }
 
 
 def redacts_no_log_request(request: Mapping[str, object] | None) -> bool:

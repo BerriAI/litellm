@@ -206,6 +206,7 @@ from litellm.litellm_core_utils.logging_utils import (
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
+    is_redacted_no_log_call,
     logged_content_fingerprint,
     logs_without_prompt_fields_once_masked,
     recovered_provider_errors_for_logging,
@@ -4391,7 +4392,9 @@ class Logging(LiteLLMLoggingBaseClass):
         if self.v2_scope is not None or litellm.global_disable_no_log_param:
             return self.v2_scope
         litellm_params: Final[object] = self._model_call_details_view.get("litellm_params", {})
-        no_log: Final = require_attributes(litellm_params, _ParamsLookup, "get").get("no-log", False) is True
+        no_log: Final = require_attributes(litellm_params, _ParamsLookup, "get").get(
+            "no-log", False
+        ) is True or is_redacted_no_log_call(litellm_params)
         opt_outs: Final = self._v2_caller_opt_outs(litellm_params)
         if not (no_log or opt_outs):
             return None

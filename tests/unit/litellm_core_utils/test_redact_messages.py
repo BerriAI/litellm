@@ -1836,6 +1836,62 @@ def test_perform_redaction_drops_the_served_output_texts_from_the_callback_kwarg
     assert SERVED_OUTPUT_TEXTS_KEY not in details
 
 
+_PROVIDER_REQUEST: Final = {
+    "model": "gpt-4o",
+    "messages": [{"role": "user", "content": "secret prompt"}],
+    "tools": [{"type": "function", "function": {"name": "lookup"}}],
+    "max_tokens": 5,
+}
+_PROVIDER_REQUEST_WITHOUT_CONTENT: Final = {
+    "model": "gpt-4o",
+    "tools": [{"type": "function", "function": {"name": "lookup"}}],
+}
+_RAW_RESPONSE: Final = '{"choices": [{"message": {"content": "secret answer"}}]}'
+
+
+@pytest.mark.parametrize(
+    ("no_log_mode", "client_body", "provider_request", "logged"),
+    [
+        pytest.param(
+            "redact",
+            {"no-log": True},
+            _PROVIDER_REQUEST,
+            (_PROVIDER_REQUEST_WITHOUT_CONTENT, REDACTED_BY_LITELLM),
+            id="redacted-no-log-request",
+        ),
+        pytest.param(
+            "redact",
+            {"no-log": True},
+            json.dumps(_PROVIDER_REQUEST),
+            ({}, REDACTED_BY_LITELLM),
+            id="redacted-no-log-request-with-a-text-provider-request",
+        ),
+        pytest.param("redact", {}, _PROVIDER_REQUEST, (_PROVIDER_REQUEST, _RAW_RESPONSE), id="request-without-no-log"),
+        pytest.param("skip", {"no-log": True}, _PROVIDER_REQUEST, (_PROVIDER_REQUEST, _RAW_RESPONSE), id="skip-mode"),
+    ],
+)
+def test_redaction_drops_the_raw_provider_request_and_response_of_a_no_log_request_that_redact_mode_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    no_log_mode: str,
+    client_body: Mapping[str, object],
+    provider_request: object,
+    logged: tuple[object, str],
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    details: Final[dict[str, object]] = {
+        "litellm_params": {"no-log": False, "proxy_server_request": {"body": {"model": "gpt-4o", **client_body}}},
+        "additional_args": {"api_base": "https://api.openai.com/v1", "complete_input_dict": provider_request},
+        "original_response": _RAW_RESPONSE,
+    }
+
+    perform_redaction(details, None)
+
+    assert (details["additional_args"], details["original_response"]) == (
+        {"api_base": "https://api.openai.com/v1", "complete_input_dict": logged[0]},
+        logged[1],
+    )
+
+
 @pytest.mark.parametrize("callback_only", (False, True))
 @pytest.mark.parametrize("with_standard_payload", (False, True))
 def test_baseline_snapshots_are_redacted_without_mutating_request_state(

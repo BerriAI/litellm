@@ -19308,8 +19308,9 @@ async def test_a_no_log_request_skips_a_v2_observer_that_honors_no_log(
     assert "v2" not in journal
 
 
+@pytest.mark.parametrize("scope_bound_by_the_proxy", [True, False], ids=["proxy-route", "route-without-a-v2-scope"])
 async def test_redact_mode_still_skips_a_v2_observer_that_honors_no_log_for_a_no_log_request(
-    logging_obj: LitellmLogging, monkeypatch: pytest.MonkeyPatch
+    logging_obj: LitellmLogging, monkeypatch: pytest.MonkeyPatch, scope_bound_by_the_proxy: bool
 ) -> None:
     from litellm.proxy.litellm_pre_call_utils import bind_v2_request_scope
 
@@ -19326,9 +19327,10 @@ async def test_redact_mode_still_skips_a_v2_observer_that_honors_no_log_for_a_no
     logging_obj.update_environment_variables(litellm_params={"acompletion": True, **rewritten}, optional_params={})
     now: Final = datetime.datetime.now(datetime.timezone.utc)
     logging_obj.start_time = now
-    _ = contextvars.copy_context().run(
-        bind_v2_request_scope, {**rewritten, "litellm_logging_obj": logging_obj}, UserAPIKeyAuth(), {}
-    )
+    if scope_bound_by_the_proxy:
+        _ = contextvars.copy_context().run(
+            bind_v2_request_scope, {**rewritten, "litellm_logging_obj": logging_obj}, UserAPIKeyAuth(), {}
+        )
 
     await logging_obj.async_success_handler(result=ModelResponse(id="served"), start_time=now, end_time=now)
 
