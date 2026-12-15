@@ -6,6 +6,7 @@ import type { DailyActivityAggregatedResponse } from "@/components/UsagePage/dai
 import { EMPTY_DAILY_ACTIVITY_METADATA } from "@/components/UsagePage/dailyActivityApi";
 import { all_admin_roles } from "@/utils/roles";
 import { LiteAdminFrame } from "@/components/liteadmin/LiteAdmin";
+import { WrappedProvider } from "@/components/Wrapped/Wrapped";
 import HomePage from "./HomePage";
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
 
@@ -143,6 +144,37 @@ describe("HomePage", () => {
     auth.isViewOnly = true;
     renderHome();
     expect(screen.queryByRole("link", { name: /create new virtual key/i })).not.toBeInTheDocument();
+  });
+
+  it("marks Wrapped as new and opens the recap for a proxy admin from Home", async () => {
+    vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
+      const path = new URL(requestUrl(input), "http://proxy.test").pathname;
+      if (path === "/management/v1/users/me") {
+        return Promise.resolve(Response.json({ user_id: "u1", user_role: "proxy_admin" }));
+      }
+      if (path === "/health/readiness/details") {
+        return Promise.resolve(Response.json({ db: "connected", litellm_version: "1.103.0" }));
+      }
+      if (path === "/wrapped/summary") {
+        return Promise.resolve(Response.json(null));
+      }
+      return fakeFetch(input);
+    });
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <WrappedProvider accessToken="<API_KEY>">
+          <HomePage />
+        </WrappedProvider>
+      </QueryClientProvider>,
+    );
+
+    const card = within(await screen.findByRole("region", { name: "LiteLLM Wrapped" }));
+    expect(card.getByText("New")).toBeVisible();
+    const open = card.getByRole("button", { name: "Open Wrapped" });
+    expect(open).toBeEnabled();
+    await userEvent.click(open);
+    const recap = within(await screen.findByRole("dialog", { name: /^Your gateway’s \d{4}, wrapped\.$/ }));
+    expect(await recap.findByText("No usage recorded for this year yet.")).toBeVisible();
   });
 
   it("keeps Home focused on usage without an embedded Aria composer", async () => {

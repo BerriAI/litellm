@@ -1,40 +1,39 @@
 //! A callback's turn when the proxy answers its host calls, as `callbacks-python` runs one with
 //! Python behind it: the callback's hosted handler runs as a coroutine, and each host call it
-//! yields is answered by the gateway's [`Answers`] for it before the handler resumes.
+//! yields is answered by the gateway's [`HostCallHandler`] for it before the handler resumes.
 
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use litellm_callbacks::{
     CallbackError, ErasedCallback, HookInput, HookOutput, HostReply, HostRequest, RequestState,
-    hosted,
+    hosted_coroutine,
 };
 use litellm_coroutine::CoroutineState;
 use serde_json::Value;
 
 /// What answers a callback's host calls, by the call's name and its request.
-pub trait Answers: Send + Sync + 'static {
-    fn answer(&self, call: &'static str, request: Value) -> BoxFuture<'_, HostReply>;
+pub trait HostCallHandler: Send + Sync + 'static {
+    fn handle(&self, call: &'static str, request: Value) -> BoxFuture<'_, HostReply>;
 }
 
-/// `callback`'s handler on `input`, each host call it makes answered by `answers`.
+/// `callback`'s handler on `input`, each host call it makes answered by `handler`.
 pub(crate) async fn turn(
     callback: Arc<dyn ErasedCallback>,
     input: HookInput,
     state: Option<RequestState>,
-    answers: &dyn Answers,
+    handler: &dyn HostCallHandler,
 ) -> HookOutput {
-    let mut body =
-        hosted(
-            move |host| async move { callback.handle_hosted(&input, state.as_ref(), host).await },
-        );
+    let mut body = hosted_coroutine(move |host| async move {
+        callback.handle_hosted(&input, state.as_ref(), host).await
+    });
     loop {
         match body.resume().await {
             Ok(CoroutineState::Yielded(HostRequest {
                 call,
                 request,
                 reply,
-            })) => reply.send(answers.answer(call, request).await),
+            })) => reply.send(handler.handle(call, request).await),
             Ok(CoroutineState::Complete(output)) => return output,
             Err(error) => return Err(CallbackError::Failed(error.to_string())),
         }
@@ -64,9 +63,9 @@ mod tests {
     }
 
     /// Asks its host for a key's spend twice and publishes the sum as response headers.
-    struct Asking(Manifest);
+    struct SpendSumming(Manifest);
 
-    impl Callback for Asking {
+    impl Callback for SpendSumming {
         type State = ();
 
         fn manifest(&self) -> &Manifest {
@@ -104,8 +103,8 @@ mod tests {
 
     struct ByKey;
 
-    impl Answers for ByKey {
-        fn answer(&self, call: &'static str, request: Value) -> BoxFuture<'_, HostReply> {
+    impl HostCallHandler for ByKey {
+        fn handle(&self, call: &'static str, request: Value) -> BoxFuture<'_, HostReply> {
             Box::pin(async move {
                 match (call, request["key"].as_str()) {
                     ("spend", Some("a")) => Ok(json!(1.5)),
@@ -118,8 +117,8 @@ mod tests {
 
     struct Refusing;
 
-    impl Answers for Refusing {
-        fn answer(&self, call: &'static str, _: Value) -> BoxFuture<'_, HostReply> {
+    impl HostCallHandler for Refusing {
+        fn handle(&self, call: &'static str, _: Value) -> BoxFuture<'_, HostReply> {
             Box::pin(async move { Err(HostFault::Malformed(format!("no {call}"))) })
         }
     }
@@ -132,9 +131,9 @@ mod tests {
         }
     }
 
-    fn asking() -> Arc<dyn ErasedCallback> {
-        Arc::new(Asking(Manifest {
-            selection: Selection::named("asking"),
+    fn spend_summing() -> Arc<dyn ErasedCallback> {
+        Arc::new(SpendSumming(Manifest {
+            selection: Selection::with_name("spend_summing"),
             subscriptions: vec![Subscription::on(Hook::AttemptEnded)],
             has_request_state: false,
         }))
@@ -143,7 +142,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn each_host_call_is_answered_before_the_callback_goes_on() {
-        let verdict = turn(asking(), input(), None, &ByKey).await.unwrap();
+        let verdict = turn(spend_summing(), input(), None, &ByKey).await.unwrap();
         assert_eq!(
             verdict,
             Some(Verdict::Patch(
@@ -155,7 +154,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn a_host_call_the_gateway_does_not_answer_fails_the_callback() {
-        let failed = turn(asking(), input(), None, &Refusing).await;
+        let failed = turn(spend_summing(), input(), None, &Refusing).await;
         assert!(matches!(failed, Err(CallbackError::Host(_))), "{failed:?}");
     }
 }

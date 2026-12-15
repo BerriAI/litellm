@@ -15,6 +15,9 @@
 //!   reads from the `LiteLLM_UISettings` table instead. Those keys come from the `ui_settings` column
 //!   of that table, which the file still wins over
 //! - `litellm_settings` takes only the keys a stored row changes in the proxy
+//! - `general_settings.coordination_redis` is the stored block when it names a connection target,
+//!   over the file's, as `init_coordination_redis_from_db` applies it after the file's. A stored
+//!   block that names none is dropped
 //! - `general_settings.pass_through_endpoints` is the stored endpoints followed by each file
 //!   endpoint whose `path` no stored endpoint has
 //! - `environment_variables` drops `LITELLM_ENABLE_MCP_STDIO` in any case, and adds each stored
@@ -34,6 +37,9 @@ use crate::{Object, Value};
 /// `MCP_STDIO_ENABLED_ENV_VAR` in `litellm/proxy/mcp_server/stdio_gate.py`.
 const MCP_STDIO_ENABLED: &str = "LITELLM_ENABLE_MCP_STDIO";
 const PASS_THROUGH_ENDPOINTS: &str = "pass_through_endpoints";
+const COORDINATION_REDIS: &str = "coordination_redis";
+/// `CoordinationRedisParams.has_connection_target` in `litellm/proxy/_types.py`.
+const REDIS_TARGETS: [&str; 4] = ["host", "url", "startup_nodes", "sentinel_nodes"];
 
 /// A section of the config a `LiteLLM_Config` row of the same name layers over.
 #[derive(
@@ -142,7 +148,7 @@ pub fn overlay(document: Value, rows: &SettingsRows) -> Overlaid {
     for &section in <Section as strum::VariantArray>::VARIANTS {
         let name = Value::String(<&str>::from(section).to_owned());
         let file = document.remove(&name);
-        let (merged, keys) = layered(section, file, rows.stored(section));
+        let (merged, keys) = merge_stored_section(section, file, rows.section_values(section));
         shadowed.extend(keys.into_iter().map(|key| Shadowed { section, key }));
         if let Some(merged) = merged {
             document.insert(name, merged);
@@ -156,19 +162,36 @@ pub fn overlay(document: Value, rows: &SettingsRows) -> Overlaid {
 }
 
 impl SettingsRows {
+    /// The rows the proxy reads whenever it has a database, `store_model_in_db` or not: the UI
+    /// settings (`sync_ui_settings_to_general_settings`) and the saved `coordination_redis` block
+    /// (`init_coordination_redis_from_db`).
+    #[must_use]
+    pub fn always_read(self) -> Self {
+        Self {
+            general_settings: self
+                .general_settings
+                .iter()
+                .filter(|(key, _)| *key == COORDINATION_REDIS)
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+            ui_settings: self.ui_settings,
+            ..Self::default()
+        }
+    }
+
     /// The non-null stored values the proxy applies to `section`.
-    fn stored(&self, section: Section) -> Mapping {
+    fn section_values(&self, section: Section) -> Mapping {
         match section {
             Section::GeneralSettings => {
                 let ui = |key: &str| keys::UI_SETTINGS.binary_search(&key).is_ok();
-                let mut stored = applied(&self.general_settings, |key| {
+                let mut stored = to_applied_mapping(&self.general_settings, |key| {
                     keys::MANAGED_GENERAL_SETTINGS.binary_search(&key).is_ok() && !ui(key)
                 });
-                stored.extend(applied(&self.ui_settings.0, ui));
+                stored.extend(to_applied_mapping(&self.ui_settings.0, ui));
                 stored
             }
-            Section::RouterSettings => applied(&self.router_settings, |_| true),
-            Section::LitellmSettings => applied(&self.litellm_settings, |key| {
+            Section::RouterSettings => to_applied_mapping(&self.router_settings, |_| true),
+            Section::LitellmSettings => to_applied_mapping(&self.litellm_settings, |key| {
                 keys::STORED_LITELLM_SETTINGS.binary_search(&key).is_ok()
             }),
             Section::EnvironmentVariables => self.environment(),
@@ -196,7 +219,7 @@ impl SettingsRows {
     }
 }
 
-fn applied(row: &Object, applies: impl Fn(&str) -> bool) -> Mapping {
+fn to_applied_mapping(row: &Object, applies: impl Fn(&str) -> bool) -> Mapping {
     row.iter()
         .filter(|(key, value)| !value.is_null() && applies(key))
         .map(|(key, value)| (Value::String(key.clone()), value.clone()))
@@ -205,7 +228,7 @@ fn applied(row: &Object, applies: impl Fn(&str) -> bool) -> Mapping {
 
 /// The file's `section` with `stored` under it, `None` when the document should not have the
 /// section, and the keys the file shadows.
-fn layered(
+fn merge_stored_section(
     section: Section,
     file: Option<Value>,
     mut stored: Mapping,
@@ -223,6 +246,12 @@ fn layered(
             merged.insert(key, pass_through_endpoints(endpoints, declared));
         }
     }
+    if section == Section::GeneralSettings {
+        let key = Value::String(COORDINATION_REDIS.into());
+        if let Some(saved) = stored.remove(&key).filter(names_redis_target) {
+            merged.insert(key, saved);
+        }
+    }
     let mut shadowed = Vec::new();
     for (key, value) in stored {
         match merged.get(&key) {
@@ -234,6 +263,12 @@ fn layered(
         }
     }
     (Some(Value::Mapping(merged)), shadowed)
+}
+
+fn names_redis_target(block: &Value) -> bool {
+    REDIS_TARGETS
+        .iter()
+        .any(|target| block.get(target).is_some_and(|value| !value.is_null()))
 }
 
 /// `_pass_through_endpoints_beside_db`: every stored endpoint, then each file endpoint whose
@@ -326,6 +361,24 @@ mod tests {
         r#"{"general_settings": {"completion_model": "db-model"}}"#,
         "general_settings: {completion_model: null}",
         &[(Section::GeneralSettings, "completion_model")]
+    )]
+    #[case::a_saved_coordination_redis_wins_over_the_file(
+        "general_settings: {coordination_redis: {host: file}}",
+        r#"{"general_settings": {"coordination_redis": {"host": "saved"}}}"#,
+        "general_settings: {coordination_redis: {host: saved}}",
+        &[]
+    )]
+    #[case::a_saved_coordination_redis_without_a_target_is_dropped(
+        "general_settings: {coordination_redis: {host: file}}",
+        r#"{"general_settings": {"coordination_redis": {"port": 6379, "host": null}}}"#,
+        "general_settings: {coordination_redis: {host: file}}",
+        &[]
+    )]
+    #[case::a_saved_coordination_redis_without_a_target_fills_nothing(
+        "general_settings: {completion_model: file-model}",
+        r#"{"general_settings": {"coordination_redis": {"port": 6379}}}"#,
+        "general_settings: {completion_model: file-model}",
+        &[]
     )]
     #[case::stored_null_counts_as_absent(
         "general_settings: {}",

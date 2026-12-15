@@ -119,7 +119,7 @@ fn stringified(
 fn values_python_derives_reach_rust_as_their_str_text_truthiness_and_iteration() {
     let recorder = Arc::new(Recorder {
         manifest: Manifest {
-            selection: Selection::named("stringified_recorder"),
+            selection: Selection::with_name("stringified_recorder"),
             subscriptions: vec![Subscription {
                 reads: FieldSet::of(&[
                     Field::LoggedKeyIdentity,

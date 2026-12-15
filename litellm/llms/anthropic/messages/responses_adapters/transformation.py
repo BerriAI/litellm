@@ -29,8 +29,9 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     responses_reasoning_items_from_thinking_blocks,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import (
+    ANTHROPIC_DEFAULT_EFFORT,
     reasoning_effort_from_thinking,
-    reasoning_effort_within_thinking_budget,
+    requested_reasoning_effort_or,
 )
 from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
 from litellm.llms.anthropic.messages.convertible_blocks import tool_result_text_parts
@@ -471,6 +472,10 @@ class ToolSearchReplay:
                 if name in self.loadable
             ],
         }
+
+
+def _default_request_effort(deployment_effort: str | None, unset_effort: str) -> str | None:
+    return unset_effort if deployment_effort is None else requested_reasoning_effort_or(None, deployment_effort)
 
 
 class LiteLLMAnthropicToResponsesAPIAdapter:
@@ -1077,6 +1082,28 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         return result if result else None
 
     @staticmethod
+    def _takes_deployment_effort(
+        thinking: Mapping[str, object], configured_effort: object, *, between_tool_calls: bool
+    ) -> bool:
+        thinking_type: Final = thinking.get("type")
+        return not configured_effort and (
+            thinking_type == "adaptive" or (thinking_type == "between_tools" and between_tool_calls)
+        )
+
+    @classmethod
+    def withholds_deployment_effort(cls, anthropic_request: Mapping[str, object], default_effort: str | None) -> bool:
+        output_params: Final = as_str_mapping(anthropic_request.get("output_config"))
+        return (
+            default_effort is not None
+            and requested_reasoning_effort_or(None, default_effort) is None
+            and cls._takes_deployment_effort(
+                as_str_mapping(anthropic_request.get("thinking")) or {},
+                output_params.get("effort") if output_params is not None else None,
+                between_tool_calls=is_between_tool_calls(anthropic_request),
+            )
+        )
+
+    @staticmethod
     def _requested_effort(
         thinking: Mapping[str, object],
         configured_effort: object,
@@ -1084,18 +1111,24 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         model: str,
         drop_params: bool,
         between_tool_calls: bool,
+        default_effort: str | None,
+        unset_effort: str,
     ) -> object:
         match thinking.get("type"):
             case "adaptive":
-                return configured_effort or "medium"
+                return configured_effort or _default_request_effort(default_effort, unset_effort)
             case "enabled":
-                return reasoning_effort_within_thinking_budget(
-                    configured_effort, reasoning_effort_from_thinking(thinking, model=model, drop_params=drop_params)
+                return requested_reasoning_effort_or(
+                    reasoning_effort_from_thinking(thinking, model=model, drop_params=drop_params), configured_effort
                 )
             case "disabled":
                 return REASONING_EFFORT_OFF
             case "between_tools":
-                return (configured_effort or "medium") if between_tool_calls else REASONING_EFFORT_OFF
+                return (
+                    (configured_effort or _default_request_effort(default_effort, unset_effort))
+                    if between_tool_calls
+                    else REASONING_EFFORT_OFF
+                )
             case _:
                 return configured_effort or None
 
@@ -1118,6 +1151,8 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         model: str,
         drop_params: bool = True,
         between_tool_calls: bool = False,
+        default_effort: str | None = None,
+        unset_effort: str = ANTHROPIC_DEFAULT_EFFORT,
     ) -> dict[str, object] | None:
         """
         Convert Anthropic thinking and ``output_config.effort`` to the Responses API reasoning param.
@@ -1127,19 +1162,31 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         """
         thinking_params: Final[Mapping[str, object]] = as_str_mapping(thinking) or {}
         output_params: Final = as_str_mapping(output_config)
+        configured_effort: Final = output_params.get("effort") if output_params is not None else None
         effort: Final = cls._requested_effort(
             thinking_params,
-            output_params.get("effort") if output_params is not None else None,
+            configured_effort,
             model=model,
             drop_params=drop_params,
             between_tool_calls=between_tool_calls,
+            default_effort=default_effort,
+            unset_effort=unset_effort,
         )
-        if effort is None:
-            return None
         if effort == REASONING_EFFORT_OFF:
             return {"effort": effort}
-        summary: Final = cls._reasoning_summary(thinking_params, auto_summary_level)
-        return {"effort": effort} if summary is None else {"effort": effort, "summary": summary}
+        if effort is None and not cls._takes_deployment_effort(
+            thinking_params, configured_effort, between_tool_calls=between_tool_calls
+        ):
+            return None
+        fields: Final = {
+            key: value
+            for key, value in (
+                ("effort", effort),
+                ("summary", cls._reasoning_summary(thinking_params, auto_summary_level)),
+            )
+            if value is not None
+        }
+        return fields or None
 
     @classmethod
     def system_blocks_to_instructions(cls, system: object) -> str:
@@ -1164,6 +1211,8 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         drop_params: bool = True,
         preserve_system_instructions: bool = False,
         deferred_tools: DeferredToolsMode = "drop",
+        default_effort: str | None = None,
+        unset_effort: str = ANTHROPIC_DEFAULT_EFFORT,
     ) -> dict[str, object]:
         """
         Translate a full Anthropic /v1/messages request dict to
@@ -1265,6 +1314,8 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
             model=model,
             drop_params=drop_params,
             between_tool_calls=is_between_tool_calls(anthropic_request),
+            default_effort=default_effort,
+            unset_effort=unset_effort,
         )
         if reasoning:
             responses_kwargs["reasoning"] = reasoning

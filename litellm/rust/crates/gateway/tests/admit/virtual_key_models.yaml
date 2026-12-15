@@ -1,4 +1,4 @@
-# A virtual key with a model list is served natively for a model the proxy lets it call, and a
+# A virtual key with a model list is served in Rust for a model the proxy lets it call, and a
 # model it may not call goes to Python, which answers it 403 key_model_access_denied. A key that
 # names an access group goes to Python, which checks the budget its database may hold for the group.
 config:
