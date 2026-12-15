@@ -157,6 +157,7 @@ GET /config/cost_discount_config                  # known gap: proxy config reso
 PATCH /config/cost_discount_config                # known gap: proxy config resource
 GET /config/cost_margin_config                    # known gap: proxy config resource
 PATCH /config/cost_margin_config                  # known gap: proxy config resource
+POST /config/field/update                         # known gap: proxy config resource
 GET /config/pass_through_endpoint                 # known gap: pass-through endpoint resource
 POST /config/pass_through_endpoint                # known gap: pass-through endpoint resource
 DELETE /config/pass_through_endpoint              # known gap: pass-through endpoint resource
