@@ -43,6 +43,7 @@ def _precise_minute(now: datetime) -> str:
 
 
 SLOT_RELEASED_BEFORE_LOGGING: Final = "parallel_request_slot_released_before_logging"
+SLOT_RELEASED_BY_SUCCESS_LOG: Final = "parallel_request_slot_released_by_success_log"
 
 
 def _response_total_tokens(kwargs: Mapping[str, object], response_obj: object) -> int:
@@ -68,6 +69,10 @@ def _slots_released(kwargs: Mapping[str, object]) -> int:
     if kwargs.get("call_type") in _CONNECTION_SCOPED_CALL_TYPES or kwargs.get(SLOT_RELEASED_BEFORE_LOGGING) is True:
         return 0
     return 1
+
+
+def _failure_slots_released(kwargs: Mapping[str, object]) -> int:
+    return 0 if kwargs.get(SLOT_RELEASED_BY_SUCCESS_LOG) is True else _slots_released(kwargs)
 
 
 class CacheObject(TypedDict):
@@ -729,7 +734,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             self.print_verbose("Inside Max Parallel Request Failure Hook")
             litellm_parent_otel_span: Final[Span | None] = get_parent_otel_span_from_kwargs(kwargs=kwargs)
             _metadata: Final = kwargs["litellm_params"].get("metadata", {}) or {}
-            released: Final = _slots_released(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
+            released: Final = _failure_slots_released(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
             global_max_parallel_requests: Final = _metadata.get("global_max_parallel_requests", None)
             user_api_key: Final = _metadata.get("user_api_key", None)
             self.print_verbose(f"user_api_key: [set={user_api_key is not None}]")

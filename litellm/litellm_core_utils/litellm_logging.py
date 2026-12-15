@@ -887,8 +887,8 @@ class Logging(LiteLLMLoggingBaseClass):
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
 
     def refuse_stream_success(self) -> None:
-        """A post-call hook refused this stream, so its failure log is its only spend row and a success log the
-        stream bills later, at teardown, is dropped."""
+        """A post-call hook refused this stream, so a success log the stream has not claimed yet is dropped, leaving the
+        failure log to bill it, and a client that leaves afterwards does not replace the refusal's error."""
         self._stream_success_refused = True
 
     @property
