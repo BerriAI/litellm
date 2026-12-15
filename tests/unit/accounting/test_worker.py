@@ -107,7 +107,7 @@ class _Ledger:
 
 
 def _deferred_total() -> float:
-    instruments: Final = metrics._INSTRUMENTS
+    instruments: Final = metrics._instruments()
     assert instruments is not None
     family: Final = instruments.deferred.collect()[0]
     return next(sample.value for sample in family.samples if sample.name == family.name + "_total")
