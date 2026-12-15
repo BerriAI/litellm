@@ -1439,19 +1439,42 @@ class _ProviderAnswering(litellm.CustomLLM):
         yield GenericStreamingChunk(text="fallback", is_finished=True, finish_reason="stop", index=0)
 
 
-class _FailureLog(CustomLogger):
+_WAIT_AT_MOST: Final = 10.0
+
+
+def _logged_model_id(kwargs: object) -> object:
+    details: Final = cast(dict[str, object], kwargs)  # cast-ok: litellm's model_call_details
+    return cast(dict[str, object], details.get("standard_logging_object") or {}).get("model_id")  # cast-ok: see above
+
+
+class _OutcomeLog(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.failures: tuple[tuple[object, object], ...] = ()
+        self.successes: tuple[object, ...] = ()
+        self._logged: Final = threading.Condition()
+
+    def log_success_event(self, kwargs: object, response_obj: object, start_time: object, end_time: object) -> None:
+        with self._logged:
+            self.successes = (*self.successes, _logged_model_id(kwargs))
+            self._logged.notify_all()
 
     def log_failure_event(self, kwargs: object, response_obj: object, start_time: object, end_time: object) -> None:
-        details: Final = cast(dict[str, object], kwargs)  # cast-ok: litellm's model_call_details
-        payload: Final = cast(dict[str, object], details.get("standard_logging_object") or {})  # cast-ok: see above
-        self.failures = (*self.failures, (payload.get("model_id"), details.get("exception")))
+        exception: Final = cast(dict[str, object], kwargs).get("exception")  # cast-ok: litellm's model_call_details
+        with self._logged:
+            self.failures = (*self.failures, (_logged_model_id(kwargs), exception))
+            self._logged.notify_all()
+
+    def wait_for(self, *, failures: int, successes: int = 0) -> None:
+        with self._logged:
+            _ = self._logged.wait_for(
+                lambda: len(self.failures) >= failures and len(self.successes) >= successes,
+                timeout=_WAIT_AT_MOST,
+            )
 
 
 def _router_falling_back_from(
-    monkeypatch: pytest.MonkeyPatch, primary: litellm.CustomLLM, failure_log: CustomLogger, seconds: float
+    monkeypatch: pytest.MonkeyPatch, primary: litellm.CustomLLM, outcome_log: CustomLogger, seconds: float
 ) -> litellm.Router:
     monkeypatch.setattr(
         litellm,
@@ -1463,7 +1486,8 @@ def _router_falling_back_from(
     )
     monkeypatch.setattr(litellm, "provider_list", list(litellm.provider_list))
     monkeypatch.setattr(litellm, "_custom_providers", list(litellm._custom_providers))
-    monkeypatch.setattr(litellm, "failure_callback", [failure_log])
+    monkeypatch.setattr(litellm, "failure_callback", [outcome_log])
+    monkeypatch.setattr(litellm, "success_callback", [outcome_log])
     custom_llm_setup()
     return litellm.Router(
         model_list=[
@@ -1508,25 +1532,26 @@ def test_a_sync_router_stream_past_its_first_output_deadline_is_logged_and_count
 ) -> None:
     release: Final = threading.Event()
     closed: Final = threading.Event()
-    failure_log: Final = _FailureLog()
+    outcome_log: Final = _OutcomeLog()
     router: Final = _router_falling_back_from(
-        monkeypatch, _ProviderHeldUntilReleased(release, closed), failure_log, 0.5
+        monkeypatch, _ProviderHeldUntilReleased(release, closed), outcome_log, 0.5
     )
 
     stream: Final = router.completion(
         model="primary", messages=[{"role": "user", "content": "hi"}], stream=True, **_request_logging(shared_logging)
     )
     text: Final = _streamed_text(stream)
+    outcome_log.wait_for(failures=1)
 
     assert text == "fallback"
-    assert tuple((model_id, type(error)) for model_id, error in failure_log.failures) == (
+    assert tuple((model_id, type(error)) for model_id, error in outcome_log.failures) == (
         ("ttft-primary", litellm.Timeout),
     )
-    assert is_stream_ttft_expiry(cast(BaseException, failure_log.failures[0][1]))  # cast-ok: checked above
+    assert is_stream_ttft_expiry(cast(BaseException, outcome_log.failures[0][1]))  # cast-ok: checked above
     assert router.health().failures_this_minute("ttft-primary") == 1
     release.set()
-    assert closed.wait(timeout=5)
-    assert len(failure_log.failures) == 1
+    assert closed.wait(timeout=_WAIT_AT_MOST)
+    assert len(outcome_log.failures) == 1
 
 
 class _ProviderHoldingItsAnswer(litellm.CustomLLM):
@@ -1535,11 +1560,13 @@ class _ProviderHoldingItsAnswer(litellm.CustomLLM):
         self._release: Final = release
         self._fails_late: Final = fails_late
         self.closed: Final = threading.Event()
+        self.answered: Final = threading.Event()
         self.callers: Final = queue.SimpleQueue[threading.Thread]()
 
     def streaming(self, *args: object, **kwargs: object) -> Iterator[GenericStreamingChunk]:
         self.callers.put(threading.current_thread())
-        _ = self._release.wait(timeout=3)
+        _ = self._release.wait(timeout=_WAIT_AT_MOST)
+        self.answered.set()
         if self._fails_late:
             raise RuntimeError("upstream broke after the deadline")
         return _ChunksHeldUntilReleased(self._release, self.closed)
@@ -1547,33 +1574,38 @@ class _ProviderHoldingItsAnswer(litellm.CustomLLM):
 
 @pytest.mark.parametrize("fails_late", (False, True), ids=("late-answer", "late-error"))
 @pytest.mark.parametrize("shared_logging", (False, True), ids=("own-logging", "shared-logging"))
-def test_a_sync_router_call_holding_its_answer_past_the_first_output_deadline_is_cut_then_and_closes_what_comes_late(
+def test_a_sync_router_call_answering_after_its_first_output_deadline_logs_one_primary_failure_and_closes_it(
     monkeypatch: pytest.MonkeyPatch, shared_logging: bool, fails_late: bool
 ) -> None:
     release: Final = threading.Event()
     held: Final = _ProviderHoldingItsAnswer(release, fails_late)
-    failure_log: Final = _FailureLog()
-    router: Final = _router_falling_back_from(monkeypatch, held, failure_log, 0.2)
-    started: Final = time.monotonic()
+    outcome_log: Final = _OutcomeLog()
+    router: Final = _router_falling_back_from(monkeypatch, held, outcome_log, 0.2)
+    request_logging: Final = _request_logging(shared_logging)
 
     stream: Final = router.completion(
-        model="primary", messages=[{"role": "user", "content": "hi"}], stream=True, **_request_logging(shared_logging)
+        model="primary", messages=[{"role": "user", "content": "hi"}], stream=True, **request_logging
     )
     text: Final = _streamed_text(stream)
-    took: Final = time.monotonic() - started
-    logged_by_then: Final = tuple((model_id, type(error)) for model_id, error in failure_log.failures)
+    answered_by_then: Final = held.answered.is_set()
+    logged_by_then: Final = tuple((model_id, type(error)) for model_id, error in outcome_log.failures)
+    fallback_first_output_at: Final = tuple(logging.completion_start_time for logging in request_logging.values())
     release.set()
-    held_call: Final = held.callers.get(timeout=5)
+    held_call: Final = held.callers.get(timeout=_WAIT_AT_MOST)
+    held_call.join(timeout=_WAIT_AT_MOST)
+    outcome_log.wait_for(failures=1, successes=1)
+    logged_miss: Final = shared_logging or not fails_late
 
     assert text == "fallback"
-    assert took < 1.5, f"the primary holds its answer 3s past its 0.2s stream_ttft_timeout, served after {took:.1f}s"
+    assert not answered_by_then, "the fallback was served only after the held primary answered"
     assert logged_by_then == ((("ttft-primary", litellm.Timeout),) if shared_logging else ())
     assert router.health().failures_this_minute("ttft-primary") == 1
-    held_call.join(timeout=5)
     assert not held_call.is_alive()
     assert held.closed.is_set() is not fails_late
-    if shared_logging:
-        assert len(failure_log.failures) == 1
+    assert tuple(model_id for model_id, _ in outcome_log.failures) == ("ttft-primary",)
+    assert is_stream_ttft_expiry(cast(BaseException, outcome_log.failures[0][1])) is logged_miss  # cast-ok: see above
+    assert outcome_log.successes == ("ttft-fallback",)
+    assert tuple(logging.completion_start_time for logging in request_logging.values()) == fallback_first_output_at
 
 
 class _AsyncFailureLog(CustomLogger):

@@ -6142,9 +6142,10 @@ class _Driver:
             in_call = True  # rebind-ok: see attempt
             first_output: Final = first_output_deadline_sync(self._op, self._request, call.kwargs)
             invoke: Final = self._core._host.invoke(call.host_op)  # pyright: ignore[reportPrivateUsage]  # a sync endpoint
-            answered: Final = answered_before_sync(lambda: invoke(**bounded), first_output)
+            first_output_attempt: Final = self._stream_attempt(step, call.kwargs)
+            answered: Final = answered_before_sync(lambda: invoke(**bounded), first_output, first_output_attempt)
             if isinstance(answered, FirstOutputMissed):
-                raise first_output_expiry_sync(self._stream_attempt(step, call.kwargs), answered)
+                raise first_output_expiry_sync(first_output_attempt, answered)
             logs_failure = False  # rebind-ok: see attempt
             in_call = False  # rebind-ok: see attempt
             if inspect.isawaitable(answered):

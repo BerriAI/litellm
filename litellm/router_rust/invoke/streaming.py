@@ -3119,14 +3119,27 @@ def first_output_deadline_sync(
 
 
 def answered_before_sync(
-    call: Callable[[], _ItemT], deadline: FirstOutputDeadline | None
+    call: Callable[[], _ItemT], deadline: FirstOutputDeadline | None, attempt: StreamAttempt
 ) -> "_ItemT | FirstOutputMissed":
     if deadline is None:
         return call()
     try:
-        return _call_before(lambda: call_due_by(deadline.at, call), deadline.at, _nothing_to_cut, close_if_supported)
+        return _call_before(
+            lambda: call_due_by(deadline.at, call),
+            deadline.at,
+            _nothing_to_cut,
+            lambda late: _log_late_answer_miss_then_close(attempt, deadline.seconds, late),
+        )
     except _FirstOutputReadAbandoned:
         return FirstOutputMissed(deadline)
+
+
+def _log_late_answer_miss_then_close(attempt: StreamAttempt, seconds: float, late: object) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+
+    if not isinstance(attempt.kwargs.get("litellm_logging_obj"), LiteLLMLogging):
+        _log_first_output_miss_sync(_stream_logging(late), None, _first_output_timeout(attempt, seconds))
+    close_if_supported(late)
 
 
 async def answered_before(
@@ -3147,9 +3160,7 @@ def _first_output_expired(attempt: StreamAttempt, seconds: float | None, cut_str
     )
 
 
-def _first_output_expiry_logged(
-    attempt: StreamAttempt, seconds: float | None, log_miss: Callable[[Exception], None]
-) -> MidStreamFallbackError:
+def _first_output_timeout(attempt: StreamAttempt, seconds: float | None) -> litellm_exceptions.Timeout:
     from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 
     model: Final = str(attempt.kwargs.get("model", attempt.group))
@@ -3159,8 +3170,15 @@ def _first_output_expiry_logged(
     )
     timeout.stream_ttft_expired = True  # pyright: ignore[reportAttributeAccessIssue]  # router-owned expiry marker
     timeout.stream_ttft_client_side = attempt.kwargs.get("client_side_stream_ttft_timeout") is True  # pyright: ignore[reportAttributeAccessIssue]  # who chose the deadline that fired
+    return timeout
+
+
+def _first_output_expiry_logged(
+    attempt: StreamAttempt, seconds: float | None, log_miss: Callable[[Exception], None]
+) -> MidStreamFallbackError:
+    timeout: Final = _first_output_timeout(attempt, seconds)
     log_miss(timeout)
-    return _stream_pre_content_error(timeout, model, provider)
+    return _stream_pre_content_error(timeout, timeout.model or "", timeout.llm_provider or "")
 
 
 def _cut_chat_stream(cut_stream: object) -> CustomStreamWrapper | None:
