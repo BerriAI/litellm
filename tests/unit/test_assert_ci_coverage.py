@@ -410,13 +410,36 @@ def test_deselect_removes_a_file_a_glob_passes_to_pytest() -> None:
     assert coverage._tests_run_by_several_shards(shards, ("tests/unit/proxy/test_a.py",)) == ()
 
 
-def test_deselecting_one_test_leaves_the_rest_of_the_file_running() -> None:
-    shards: Final = (
-        _shard("named", "tests/unit/proxy/test_a.py"),
-        _shard("directory", "tests/unit/proxy\n--deselect=tests/unit/proxy/test_a.py::test_one"),
-    )
+@pytest.mark.parametrize(
+    "part",
+    [
+        "tests/unit/proxy/test_a.py::TestOne",
+        "tests/unit/proxy/test_a.py\n-k one",
+        "tests/unit/proxy/test_a.py\n-m slow",
+        "tests/unit/proxy\n--deselect=tests/unit/proxy/test_a.py::TestTwo",
+    ],
+)
+def test_part_of_a_file_repeats_a_shard_that_runs_all_of_it(part: str) -> None:
+    shards: Final = (_shard("whole", "tests/unit/proxy/test_a.py"), _shard("part", part))
     findings: Final = coverage._tests_run_by_several_shards(shards, ("tests/unit/proxy/test_a.py",))
-    assert [finding.detail for finding in findings] == ["runs in named, directory"]
+    assert [finding.detail for finding in findings] == ["runs in whole, part"]
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("tests/unit/proxy/test_a.py::TestOne", "tests/unit/proxy/test_a.py::TestTwo"),
+        ("tests/unit/proxy/test_a.py\n-k one", "tests/unit/proxy/test_a.py\n-k two"),
+        ("tests/unit/proxy/test_a.py\n-m slow", "tests/unit/proxy/test_a.py\n-m 'not slow'"),
+        (
+            "tests/unit/proxy/test_a.py::TestTwo",
+            "tests/unit/proxy/test_a.py\n--deselect=tests/unit/proxy/test_a.py::TestTwo",
+        ),
+    ],
+)
+def test_two_shards_that_split_one_file_between_them_are_not_reported(first: str, second: str) -> None:
+    shards: Final = (_shard("first", first), _shard("second", second))
+    assert coverage._tests_run_by_several_shards(shards, ("tests/unit/proxy/test_a.py",)) == ()
 
 
 def test_the_same_file_on_another_python_version_is_not_a_repeat() -> None:

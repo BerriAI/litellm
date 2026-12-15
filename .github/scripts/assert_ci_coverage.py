@@ -31,6 +31,8 @@ TEST_TOKEN_RE = re.compile(r"tests/[A-Za-z0-9_./*?\[\]-]+")
 IGNORE_ARG_RE: Final = re.compile(r"--(?:ignore(?:-glob)?|deselect)[= ](\S+)")
 IGNORE_ONLY_ARG_RE: Final = re.compile(r"--ignore(?:-glob)?[= ](\S+)")
 DESELECT_ARG_RE: Final = re.compile(r"--deselect[= ](\S+)")
+NODE_ID_FILE_RE: Final = re.compile(r"(tests/[A-Za-z0-9_./-]+\.py)::")
+NARROWING_FLAG_RE: Final = re.compile(r"(?:^|\s)-[km](?:[= ]|$)", re.MULTILINE)
 DOCKERFILE_TOKEN_RE = re.compile(r"[A-Za-z0-9_./-]*Dockerfile[A-Za-z0-9_.-]*")
 COMMENT_RE = re.compile(r"^\s*#.*$", re.MULTILINE)
 GLOB_CHARS = frozenset("*?[")
@@ -422,9 +424,11 @@ class Shard:
     included: frozenset[str]
     ignored: frozenset[str]
     deselected: frozenset[str]
+    split: frozenset[str]
+    narrowed: bool
 
     def runs(self, relative_path: str) -> bool:
-        """Whether pytest runs this file in the shard.
+        """Whether pytest runs any of this file in the shard.
 
         The runner lets the shell expand globs, so a file reached by a glob or by its own
         name is an explicit pytest argument, which `--ignore` does not drop. Only
@@ -437,6 +441,9 @@ class Shard:
             and not any(_token_covers(token, relative_path) for token in self.ignored)
         )
 
+    def runs_all_of(self, relative_path: str) -> bool:
+        return self.runs(relative_path) and not self.narrowed and relative_path not in self.split
+
 
 def _shard(name: str, matrix: str, test_path: str) -> Shard:
     text: Final = _uncommented(test_path)
@@ -448,6 +455,8 @@ def _shard(name: str, matrix: str, test_path: str) -> Shard:
         deselected=frozenset(
             argument.rstrip("/") for argument in DESELECT_ARG_RE.findall(text) if "::" not in argument
         ),
+        split=frozenset(NODE_ID_FILE_RE.findall(text)),
+        narrowed=NARROWING_FLAG_RE.search(text) is not None,
     )
 
 
@@ -486,7 +495,8 @@ def _shards(workflows: Iterable[pathlib.Path]) -> tuple[Shard, ...]:
 
 def _repeats_in_matrix(siblings: tuple[Shard, ...], relative_path: str) -> tuple[Finding, ...]:
     owners: Final = tuple(shard.name for shard in siblings if shard.runs(relative_path))
-    return (Finding(subject=relative_path, detail=f"runs in {', '.join(owners)}"),) if len(owners) > 1 else ()
+    repeated: Final = len(owners) > 1 and any(shard.runs_all_of(relative_path) for shard in siblings)
+    return (Finding(subject=relative_path, detail=f"runs in {', '.join(owners)}"),) if repeated else ()
 
 
 def _repeats_of_file(matrices: tuple[tuple[Shard, ...], ...], relative_path: str) -> tuple[Finding, ...]:
@@ -616,7 +626,8 @@ def _check_shards() -> int:
             "test files that several shards of one matrix run on the same Python version",
             repeated,
             "Keep each in one shard. Drop it from the others, or exclude it there with --ignore "
-            "for a directory selection and --deselect for a shell glob.",
+            "when a directory reaches it and --deselect when a shell glob or its own name does. "
+            "Shards that each run only part of a file, by test id, -k, or -m, are not compared.",
         )
         return 1
 
