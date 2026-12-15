@@ -39,7 +39,7 @@ from litellm.proxy.change_requests.agent_config import (
 from litellm.proxy.change_requests.types import Refusal, SnapshotConfig, ToDeploy
 from litellm.proxy.change_requests.versions import DeployFailed, Version
 from litellm.proxy.common_utils.json_merge_patch import apply_json_merge_patch
-from litellm.proxy.utils import PrismaClient
+from litellm.proxy.utils import PrismaClient, get_custom_url
 from litellm.repositories.table_repositories import ResourceVersionRepository
 from litellm.types.agents import AgentCard, AgentConfig, AgentResponse, PatchAgentRequest
 from litellm.types.proxy.agent_identity import AGENT_IDENTITY_CONFIG
@@ -135,7 +135,7 @@ class AgentResource:
         proposed: Final = _proposed_fields(change, live_config, shown)
         if isinstance(proposed, Refusal):
             return proposed
-        card: Final = _merged_card(proposed, agent_id, live_config, _card_url(shown), request_base_url)
+        card: Final = _merged_card(proposed, agent_id, live_config, request_base_url)
         if isinstance(card, Refusal):
             return card
         params: Final = proposed.get("litellm_params")
@@ -277,8 +277,14 @@ class AgentResource:
         if agent is None:
             return {}
         shown: Final = redact_sensitive_agent_fields((agent,), is_admin=is_admin, request_base_url=request_base_url)[0]
+        redacted: Final = shown.model_dump(mode="json", include=config.keys() & (PROPOSABLE_FIELDS | ADMIN_ONLY_FIELDS))
+        card: Final = redacted.get("agent_card_params")
+        # An empty destination identifies a custom agent. A proxy URL would prompt the author to replace it.
         return {
-            **shown.model_dump(mode="json", include=config.keys() & (PROPOSABLE_FIELDS | ADMIN_ONLY_FIELDS)),
+            **redacted,
+            **(
+                {"agent_card_params": {**card, "url": ""}} if isinstance(card, dict) and _card_url(config) == "" else {}
+            ),
             "static_headers": None,
             "identity": config.get("identity") if is_admin else None,
             **(
@@ -376,12 +382,12 @@ def _merged_param_patch(change: SnapshotConfig, live: SnapshotConfig) -> Snapsho
     return {"litellm_params": _JSON_OBJECT.validate_python(merged)}
 
 
-def _patch_card(live: JsonValue, edits: JsonValue, shown_url: str | None) -> JsonValue:
+def _patch_card(live: JsonValue, edits: JsonValue, gateway_url: str) -> JsonValue:
     if not isinstance(live, dict) or not isinstance(edits, dict):
         return edits
     # The restricted view can show a gateway URL even on a card with no upstream URL.
     patch: Final = {
-        key: value for key, value in edits.items() if key != "url" or (value is not None and value != shown_url)
+        key: value for key, value in edits.items() if key != "url" or (value is not None and value != gateway_url)
     }
     capabilities: Final = live.get("capabilities")
     toggles: Final = patch.get("capabilities")
@@ -394,14 +400,17 @@ def _merged_card(
     change: Mapping[str, JsonValue],
     agent_id: str,
     live: SnapshotConfig,
-    shown_url: str | None,
     request_base_url: str,
 ) -> Mapping[str, JsonValue] | Refusal:
     if "agent_card_params" not in change:
         return {}
     submitted: Final = change["agent_card_params"]
     upstream: Final = (
-        submitted if live is NEW_AGENT_CONFIG else _patch_card(live.get("agent_card_params"), submitted, shown_url)
+        submitted
+        if live is NEW_AGENT_CONFIG
+        else _patch_card(
+            live.get("agent_card_params"), submitted, get_custom_url(request_base_url, route=f"a2a/{agent_id}")
+        )
     )
     try:
         merged: Final = merged_agent_card(
