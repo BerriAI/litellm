@@ -729,6 +729,102 @@ async def test_latest_health_checks_endpoint_serialises_raw_rows(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("new_status", ["healthy", "unhealthy"])
+async def test_latest_health_returns_newest_check_across_deployment_aliases(monkeypatch, mock_prisma, new_status):
+    old_at = datetime(2026, 8, 25, 12, tzinfo=timezone.utc)
+    new_at = old_at + timedelta(minutes=1)
+    old_status = "unhealthy" if new_status == "healthy" else "healthy"
+    mock_prisma.db.query_raw = AsyncMock(
+        return_value=[
+            {**_raw_latest_row("first-alias", "deployment-a", new_at), "status": new_status},
+            {**_raw_latest_row("last-alias", "deployment-a", old_at), "status": old_status},
+            _raw_latest_row("first-alias", "deployment-b", old_at),
+            _raw_latest_row("legacy-name", None, old_at),
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", mock_prisma)
+
+    response = await latest_health_checks_endpoint(user_api_key_dict=UserAPIKeyAuth())
+
+    assert response["total_models"] == 3
+    assert response["latest_health_checks"]["deployment-a"]["status"] == new_status
+    assert response["latest_health_checks"]["deployment-a"]["checked_at"] == new_at.isoformat()
+    assert response["latest_health_checks"]["deployment-a"]["model_name"] == "first-alias"
+    assert response["latest_health_checks"]["deployment-b"]["model_id"] == "deployment-b"
+    assert response["latest_health_checks"]["legacy-name"]["model_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_latest_health_breaks_timestamp_ties_by_creation_time_then_id(monkeypatch, mock_prisma):
+    checked_at = datetime(2026, 8, 25, 12, tzinfo=timezone.utc)
+    created_at = checked_at + timedelta(seconds=1)
+    mock_prisma.db.query_raw = AsyncMock(
+        return_value=[
+            {
+                **_raw_latest_row("first-alias", "deployment", checked_at),
+                "health_check_id": "check-2",
+                "created_at": created_at.isoformat(),
+            },
+            {
+                **_raw_latest_row("middle-alias", "deployment", checked_at),
+                "health_check_id": "check-1",
+                "created_at": created_at.isoformat(),
+            },
+            {**_raw_latest_row("last-alias", "deployment", checked_at), "health_check_id": "check-3"},
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", mock_prisma)
+
+    response = await latest_health_checks_endpoint(user_api_key_dict=UserAPIKeyAuth())
+
+    assert response["latest_health_checks"]["deployment"]["health_check_id"] == "check-2"
+
+
+@pytest.mark.asyncio
+async def test_targeted_health_persists_configured_alias_and_status_for_each_deployment(mock_prisma):
+    provider_model = "openai/gpt-4o-mini"
+    good_base = "https://healthy.invalid"
+    bad_base = "https://unhealthy.invalid"
+    model_list = [
+        {
+            "model_name": "configured-alias",
+            "model_info": {"id": deployment_id},
+            "litellm_params": {"model": provider_model, "api_base": api_base},
+        }
+        for deployment_id, api_base in (("deployment-a", good_base), ("deployment-b", bad_base))
+    ]
+
+    async def provider_probe(params, **_):
+        return {"error": "Failed health probe"} if params["api_base"] == bad_base else {}
+
+    with (
+        patch.object(litellm, "ahealth_check", side_effect=provider_probe),
+        patch("litellm.proxy.health_endpoints._health_endpoints.asyncio", wraps=asyncio) as event_loop,
+    ):
+        event_loop.create_task.return_value = None
+        response = await _perform_health_check_and_save(
+            model_list=model_list,
+            target_model=provider_model,
+            recorded_model_name=provider_model,
+            cli_model=None,
+            details=False,
+            prisma_client=mock_prisma,
+            start_time=time.time(),
+            user_id="test-user",
+        )
+        await asyncio.gather(*(call.args[0] for call in event_loop.create_task.call_args_list))
+
+    assert response["healthy_count"] == response["unhealthy_count"] == 1
+    assert {
+        (call.kwargs["data"].get("model_id"), call.kwargs["data"]["model_name"], call.kwargs["data"]["status"])
+        for call in mock_prisma.db.litellm_healthchecktable.create.await_args_list
+    } == {
+        ("deployment-a", "configured-alias", "healthy"),
+        ("deployment-b", "configured-alias", "unhealthy"),
+    }
+
+
+@pytest.mark.asyncio
 async def test_perform_health_check_and_save_passes_model_id_to_perform_health_check():
     """Test that _perform_health_check_and_save passes model_id to perform_health_check so health checks run by model id."""
     model_list = [
