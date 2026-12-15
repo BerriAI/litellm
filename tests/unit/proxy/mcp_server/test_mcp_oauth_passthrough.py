@@ -1011,23 +1011,38 @@ async def test_dashboard_uses_first_usable_issuer(config_only_mcp_manager_factor
     else:
         assert result.registration_url == (manual_registration or registration)
     assert result.token_url == origin + "/token"
-    expected: Final = ["/metadata", "/.well-known/oauth-authorization-server/first"]
+    initial_requests: Final = ["/metadata", "/.well-known/oauth-authorization-server/first"]
     if manual_registration or first == "valid_with_client":
         dns.assert_not_called()
     elif first == "unused_registration":
         dns.assert_called_once_with("identity.example.com", 80, proto=6)
-    else:
-        expected.append("/.well-known/oauth-authorization-server")
-    assert requests == expected
+    fallback_requests: Final = [
+        "/.well-known/openid-configuration/first",
+        "/first/.well-known/openid-configuration",
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/openid-configuration",
+        "/first",
+        "/.well-known/oauth-authorization-server",
+    ]
+    first_usable: Final = manual_registration or first in ("valid_with_client", "unused_registration")
+    assert requests == (initial_requests if first_usable else initial_requests + fallback_requests)
 
 
-@pytest.mark.parametrize("tenant_oidc", [False, True])
+@pytest.mark.parametrize(("tenant_oidc", "second_issuer"), [(False, True), (True, True), (True, False)])
 @pytest.mark.parametrize(
-    "fallback", [[], {"authorization_endpoint": "https://tools.example.com/invalid", "token_endpoint": []}]
+    "fallback",
+    [
+        [],
+        {"authorization_endpoint": "https://tools.example.com/invalid", "token_endpoint": []},
+        {"authorization_endpoint": "https://tools.example.com/incomplete"},
+        {"token_endpoint": "https://tools.example.com/incomplete"},
+        {"registration_endpoint": "https://tools.example.com/register"},
+        {"scopes_supported": ["read"]},
+    ],
 )
 @pytest.mark.asyncio
 async def test_dashboard_skips_default_issuer_and_tries_tenant_oidc_before_next_issuer(
-    config_only_mcp_manager_factory, delegate_upstream, tenant_oidc, fallback
+    config_only_mcp_manager_factory, delegate_upstream, tenant_oidc, second_issuer, fallback
 ):
     origin: Final = "https://tools.example.com"
     server: Final = MCPServer(
@@ -1039,8 +1054,9 @@ async def test_dashboard_skips_default_issuer_and_tries_tenant_oidc_before_next_
         client_id="docs",
         upstream_resource_metadata_url=origin + "/metadata",
     )
+    issuers: Final = [origin + "/first", origin + "/second"] if second_issuer else [origin + "/first"]
     delegate_upstream.get(origin + "/metadata").respond(
-        200, json={"resource": server.url, "authorization_servers": [origin + "/first", origin + "/second"]}
+        200, json={"resource": server.url, "authorization_servers": issuers}
     )
     discovery: Final = origin + "/.well-known/oauth-authorization-server"
     delegate_upstream.get(origin + "/.well-known/openid-configuration/first").respond(200, json=fallback)

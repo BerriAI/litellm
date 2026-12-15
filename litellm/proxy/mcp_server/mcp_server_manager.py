@@ -2426,23 +2426,23 @@ class MCPServerManager:
         origin: Final = anchor or server.url or ""
         trusted_url: Final = server.authorization_url
         for issuer in issuers:
-            oauth = await self._fetch_single_authorization_server_metadata(
+            async for oauth in self._iter_authorization_server_metadata(
                 issuer, origin, require_issuer=anchor, match_if_present=anchor is None
-            )
-            if not oauth or not _endpoints_corroborate_authorization_url(oauth.authorization_url, trusted_url):
-                continue
-            merged = self._merge_discovered_oauth_metadata(server, oauth)
-            if oauth_endpoints_unresolved(merged):
-                continue
-            if not await self._delegate_endpoint_allowed(merged.authorization_url, origin):
-                continue
-            if not await self._delegate_endpoint_allowed(merged.token_url, origin):
-                continue
-            allowed = await self._delegate_endpoint_allowed(merged.registration_url, origin)
-            if not allowed and (server.registration_url or not server.client_id):
-                continue
-            selected = oauth if allowed else oauth.model_copy(update={"registration_url": None})
-            return selected.model_copy(update={"scopes": scopes}) if anchor or scopes else selected
+            ):
+                if not _endpoints_corroborate_authorization_url(oauth.authorization_url, trusted_url):
+                    continue
+                merged = self._merge_discovered_oauth_metadata(server, oauth)
+                if oauth_endpoints_unresolved(merged):
+                    continue
+                if not await self._delegate_endpoint_allowed(merged.authorization_url, origin):
+                    continue
+                if not await self._delegate_endpoint_allowed(merged.token_url, origin):
+                    continue
+                allowed = await self._delegate_endpoint_allowed(merged.registration_url, origin)
+                if not allowed and (server.registration_url or not server.client_id):
+                    continue
+                selected = oauth if allowed else oauth.model_copy(update={"registration_url": None})
+                return selected.model_copy(update={"scopes": scopes}) if anchor or scopes else selected
         return None
 
     async def _discover_oauth_metadata_for_server(self, server: MCPServer) -> MCPOAuthMetadata | None:
@@ -6124,15 +6124,22 @@ class MCPServerManager:
         return metadata.model_copy(update={"scopes": resource_scopes})
 
     async def _fetch_single_authorization_server_metadata(
-        self, issuer_url: str, server_url: str, require_issuer: str | None = None, *, match_if_present: bool = False
+        self, issuer_url: str, server_url: str, require_issuer: str | None = None
     ) -> MCPOAuthMetadata | None:
+        candidates: Final = self._iter_authorization_server_metadata(issuer_url, server_url, require_issuer)
+        return await anext(candidates, None)
+
+    async def _iter_authorization_server_metadata(
+        self, issuer_url: str, server_url: str, require_issuer: str | None = None, *, match_if_present: bool = False
+    ) -> AsyncIterator[MCPOAuthMetadata]:
+        """Yield one issuer's documents in discovery order so callers can check each against their configuration."""
         try:
             parsed: Final = urlparse(issuer_url)
         except Exception:
-            return None
+            return
 
         if not parsed.scheme or not parsed.netloc:
-            return None
+            return
 
         base: Final = f"{parsed.scheme}://{parsed.netloc}"
         path: Final = (parsed.path or "").strip("/")
@@ -6232,9 +6239,11 @@ class MCPServerManager:
                     metadata.registration_url,
                 ]
             ):
-                return metadata
+                yield metadata
 
-        return self._build_azure_authorization_server_metadata(parsed)
+        azure: Final = self._build_azure_authorization_server_metadata(parsed)
+        if azure is not None:
+            yield azure
 
     @staticmethod
     def _build_azure_authorization_server_metadata(
