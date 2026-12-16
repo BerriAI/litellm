@@ -353,7 +353,9 @@ def test_count_tokens_endpoint_encodes_model_id(monkeypatch):
     ],
 )
 def test_count_tokens_request_problem_leaves_bodies_bedrock_can_judge_to_bedrock(request_data):
-    assert BedrockCountTokensConfig().count_tokens_request_problem(request_data, request_data["model"]) is None
+    model: Final = request_data["model"]
+
+    assert BedrockCountTokensConfig().count_tokens_request_problem(request_data, model, model) is None
 
 
 def test_count_tokens_request_problem_names_tool_calls_instead_of_asking_for_content():
@@ -369,6 +371,7 @@ def test_count_tokens_request_problem_names_tool_calls_instead_of_asking_for_con
             ],
         },
         "us.amazon.nova-pro-v1:0",
+        "bedrock/us.amazon.nova-pro-v1:0",
     )
 
     assert problem is not None

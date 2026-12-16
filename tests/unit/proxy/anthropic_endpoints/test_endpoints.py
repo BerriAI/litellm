@@ -1572,6 +1572,50 @@ def test_count_tokens_on_a_non_claude_bedrock_model_estimates_bodies_its_chat_ac
     assert response.json()["input_tokens"] > 3
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"system": ["Be brief"], "messages": [{"role": "user", "content": "Hello"}]},
+        {"system": [None], "messages": [{"role": "user", "content": "Hello"}]},
+        {
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": ["Hi there"]},
+                {"role": "user", "content": "Again"},
+            ]
+        },
+        {
+            "messages": [
+                {"role": "user", "content": "Weather?"},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "toolu_1", "name": "weather", "input": {}}],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": ["18C, cloudy"]}],
+                },
+            ]
+        },
+    ],
+    ids=["system_string_item", "system_null_item", "assistant_string_block", "tool_result_string_block"],
+)
+def test_count_tokens_on_a_bedrock_converse_claude_deployment_counts_bodies_its_chat_accepts(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    body: dict[str, object],
+) -> None:
+    respx_mock.post(url__regex=r".*/count-tokens$").mock(return_value=httpx.Response(200, json={"inputTokens": 12}))
+    client: Final = _bedrock_count_client(monkeypatch, "bedrock/converse/us.anthropic.claude-zeta-9", {})
+
+    response: Final = client.post("/v1/messages/count_tokens", json={"model": "count-bedrock", **body})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["input_tokens"] == 12
+    assert len(respx_mock.calls) == 1
+
+
 def _claude_count_reply(status_code: int) -> Callable[[httpx.Request], httpx.Response]:
     reply: Final = (
         {"input_tokens": 77}

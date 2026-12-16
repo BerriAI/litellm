@@ -116,6 +116,15 @@ def _content_blocks_problem(messages: Sequence[JsonValue]) -> str | None:
     return next((problem for problem in problems if problem is not None), None)
 
 
+def _inference_validates_anthropic_blocks(resolved_model: str, deployment_model: str) -> bool:
+    from litellm.llms.bedrock.common_utils import BedrockModelInfo
+
+    return (
+        is_claude_model_target("bedrock", resolved_model)
+        and BedrockModelInfo.get_bedrock_provider_config_for_messages_api(deployment_model) is not None
+    )
+
+
 def _sanitized_bedrock_tool_name(raw_name: JsonValue) -> str:
     name: Final = re.sub(r"[^a-zA-Z0-9_]", "_", raw_name if isinstance(raw_name, str) else "")
     prefixed: Final = name if not name or name[0].isalpha() else f"t_{name}"
@@ -357,13 +366,15 @@ class BedrockCountTokensConfig(BaseAWSLLM):
 
         return {"input_tokens": input_tokens}
 
-    def count_tokens_request_problem(self, request_data: Mapping[str, JsonValue], resolved_model: str) -> str | None:
+    def count_tokens_request_problem(
+        self, request_data: Mapping[str, JsonValue], resolved_model: str, deployment_model: str
+    ) -> str | None:
         if not request_data.get("model"):
             return "model parameter is required"
         messages: Final = _json_list(request_data.get("messages"))
         block_problem: Final = (
             _system_block_problem(request_data.get("system")) or _content_blocks_problem(messages)
-            if is_claude_model_target("bedrock", resolved_model)
+            if _inference_validates_anthropic_blocks(resolved_model, deployment_model)
             else None
         )
         if block_problem is not None:
