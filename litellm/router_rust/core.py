@@ -5785,13 +5785,21 @@ class _Driver:
         return {**self._failed(step, deployment, call, error), "recorded": True}
 
     def _pick_kwargs(self, step: Mapping[str, object]) -> Mapping[str, object]:
-        """The request kwargs the pick sees: the request with its level's retry count."""
+        """The request kwargs the pick sees: the request with its level's retry count and failures."""
         count: Final = self._walk.request_retry_count(step)
         if count is None:
             return self._request
         field: Final = self._plan.metadata_field
         metadata: Final = as_str_mapping(self._request.get(field)) or {}
-        return {**self._request, field: {**metadata, "request_retry_count": count}}
+        failures: Final = self._walk.previous_models(step)
+        return {
+            **self._request,
+            field: {
+                **metadata,
+                "request_retry_count": count,
+                **({} if failures is None else {"previous_models": failures}),
+            },
+        }
 
     def _with_deployment(self, step: Mapping[str, object], resolved: object) -> Mapping[str, object]:
         return step if resolved is step.get("deployment") else {**step, "deployment": resolved}

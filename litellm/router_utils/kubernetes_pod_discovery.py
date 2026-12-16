@@ -24,7 +24,7 @@ from typing import (
 )
 
 import httpx
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_router_logger
@@ -86,6 +86,8 @@ class _CallParams(TypedDict, total=False):
 
 
 _CALL_PARAMS_ADAPTER: Final = TypeAdapter(_CallParams)
+_FAILURES_ADAPTER: Final = TypeAdapter(tuple[object, ...])
+_NO_METADATA: Final[Mapping[str, object]] = MappingProxyType({})
 
 
 class PodScope(TypedDict, total=False):
@@ -115,6 +117,16 @@ def _retry_count_from_metadata(metadata: object) -> int | None:
     if type(retry_count) is int and retry_count >= 0:
         return retry_count
     return None
+
+
+def _last_failed_deployment_id(metadata: Mapping[str, object]) -> str | None:
+    try:
+        failures: Final = _FAILURES_ADAPTER.validate_python(metadata.get("previous_models", ()))
+    except ValidationError:
+        return None
+    last: Final = as_str_mapping(failures[-1]) if failures else None
+    deployment_id: Final = None if last is None else last.get("deployment_id")
+    return deployment_id if isinstance(deployment_id, str) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -348,7 +360,14 @@ class KubernetesPodDiscovery:
             return None
         caller: Final = DeploymentAffinityCheck.get_user_key_from_request_kwargs(request)
         scoped_session: Final = f"{len(caller or '')}:{caller or ''}{session}"
-        return url, key, mapping, scoped_session, _rank_ips(reachable_ips, session), self._request_retry_count(request)
+        return (
+            url,
+            key,
+            mapping,
+            scoped_session,
+            _rank_ips(reachable_ips, session),
+            self._session_retry_count(request, _deployment_id(mapping)),
+        )
 
     def resolve_attempt(
         self, deployment: _DeploymentT, request: Mapping[str, object], attempt: str, redis: "RedisCache | None"
@@ -462,14 +481,27 @@ class KubernetesPodDiscovery:
         return None
 
     @staticmethod
-    def _request_retry_count(request_kwargs: Mapping[str, object] | None) -> int:
-        if request_kwargs is None:
-            return 0
-        retry_counts: Final = tuple(
-            _retry_count_from_metadata(request_kwargs.get(metadata_key))
-            for metadata_key in ("litellm_metadata", "metadata")
+    def _retry_metadata(request_kwargs: Mapping[str, object] | None) -> tuple[int, Mapping[str, object]]:
+        buckets: Final = (
+            ()
+            if request_kwargs is None
+            else tuple(
+                as_str_mapping(request_kwargs.get(key)) or _NO_METADATA for key in ("litellm_metadata", "metadata")
+            )
         )
-        return next((retry_count for retry_count in retry_counts if retry_count is not None), 0)
+        return next(
+            ((count, bucket) for bucket in buckets if (count := _retry_count_from_metadata(bucket)) is not None),
+            (0, _NO_METADATA),
+        )
+
+    @classmethod
+    def _request_retry_count(cls, request_kwargs: Mapping[str, object] | None) -> int:
+        return cls._retry_metadata(request_kwargs)[0]
+
+    @classmethod
+    def _session_retry_count(cls, request_kwargs: Mapping[str, object] | None, deployment_id: str | None) -> int:
+        count, metadata = cls._retry_metadata(request_kwargs)
+        return count if deployment_id is not None and _last_failed_deployment_id(metadata) == deployment_id else 0
 
     def _eligible(self, deployment: object) -> tuple[httpx.URL, _CacheKey, Mapping[str, object]] | None:
         if not isinstance(deployment, Mapping):

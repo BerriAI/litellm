@@ -3875,6 +3875,98 @@ async def test_a_session_whose_pod_keeps_failing_moves_to_the_pod_its_retry_answ
     assert len(set(hosts[1:])) == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "session",
+    ({"metadata": {"session_id": "chat-1"}}, {"litellm_session_id": "chat-1"}),
+    ids=("metadata-session", "top-level-session"),
+)
+async def test_a_session_retried_onto_the_pods_after_another_deployment_fails_stays_on_its_pod(
+    monkeypatch: pytest.MonkeyPatch, session: Mapping[str, object]
+) -> None:
+    _stub_async_three_pod_dns(monkeypatch)
+    _clear_proxy_environment(monkeypatch)
+    with respx.mock(assert_all_called=True) as respx_mock:
+        pod_route: Final = respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(side_effect=_failing_pods(429))
+        respx_mock.post(f"{_PLAIN_URL}/chat/completions").mock(
+            side_effect=_failing_pods(429, httpx.URL(_PLAIN_URL).host)
+        )
+        router: Final = Router(
+            model_list=[
+                _deployment_with(_deployment(_PLAIN_URL, kubernetes_pod_discovery=None), "plain", order=1),
+                _deployment_with(_deployment(), "pods", order=2),
+            ],
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+        for _ in range(3):
+            _ = await router.acompletion(model="gpu-model", messages=[{"role": "user", "content": "hello"}], **session)
+
+    assert len(_hosts(pod_route)) == 3
+    assert len(set(_hosts(pod_route))) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_session_whose_pod_fails_in_a_fallback_retries_on_another_pod(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_async_three_pod_dns(monkeypatch)
+    _clear_proxy_environment(monkeypatch)
+    hosts: Final[list[str]] = []  # mutable-ok: records each pod call in order
+
+    def response_for(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if request.url.host == hosts[0]:
+            return httpx.Response(500, json={"error": {"message": "pod failed", "type": "error"}}, request=request)
+        return httpx.Response(200, json=_CHAT_RESPONSE, request=request)
+
+    with respx.mock(assert_all_called=True) as respx_mock:
+        respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(side_effect=response_for)
+        respx_mock.post(f"{_PLAIN_URL}/chat/completions").mock(
+            return_value=httpx.Response(500, json={"error": {"message": "primary failed", "type": "error"}})
+        )
+        primary: Final = {
+            "model_name": "primary-model",
+            "litellm_params": {"model": "openai/primary", "api_base": _PLAIN_URL, "api_key": "fake"},
+            "model_info": {"id": "primary"},
+        }
+        router: Final = Router(
+            model_list=[primary, _deployment()], fallbacks=[{"primary-model": ["gpu-model"]}], num_retries=1
+        )
+        response: Final = await router.acompletion(
+            model="primary-model", messages=[{"role": "user", "content": "hello"}], metadata={"session_id": "chat-1"}
+        )
+
+    assert response.id == _CHAT_RESPONSE["id"]
+    assert len(hosts) == 2
+    assert hosts[0] != hosts[1]
+
+
+@pytest.mark.parametrize(
+    ("previous_models", "moves"),
+    (
+        ([{"deployment_id": "registered-id"}, {"deployment_id": "other"}], False),
+        ([{"deployment_id": "other"}, {"deployment_id": "registered-id"}], True),
+        ("registered-id", False),
+    ),
+    ids=("another-deployment-failed-last", "its-own-deployment-failed-last", "malformed-failures"),
+)
+def test_a_session_attempt_moves_off_its_pod_only_when_its_own_deployment_failed_last(
+    monkeypatch: pytest.MonkeyPatch, previous_models: object, moves: bool
+) -> None:
+    _stub_sync_dns(monkeypatch, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+    discovery: Final = KubernetesPodDiscovery(proxy_environment=_empty_proxy_environment)
+
+    def attempt(attempt_id: str, retry: Mapping[str, object]) -> object:
+        request: Final = {"metadata": {"session_id": "s1", **retry}}
+        resolved, reservation = discovery.resolve_attempt(_deployment(), request, attempt_id, None)
+        assert reservation is not None
+        return _pod_routing(resolved)["pod_ip"]
+
+    pinned: Final = attempt("first", {})
+    retried: Final = attempt("retry", {"request_retry_count": 1, "previous_models": previous_models})
+
+    assert (retried != pinned) is moves
+
+
 def test_a_session_retry_off_its_cooling_pod_lands_where_its_later_requests_go(monkeypatch: pytest.MonkeyPatch) -> None:
     _stub_sync_dns(monkeypatch, "10.0.0.1", "10.0.0.2", "10.0.0.3")
     cooldowns: Final = _shared_cooldowns()
