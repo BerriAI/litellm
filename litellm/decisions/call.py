@@ -43,11 +43,13 @@ from litellm.llms.base_llm.decisions.transformation import (
     without_raw_prompt_cache_breakpoints,
 )
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+from litellm.llms.gemini.decisions.transformation import GeminiDecisionsConfig
 from litellm.llms.openai.decisions.transformation import (
     ir_to_openai_response,
     openai_input_to_ir,
     openai_request_to_ir,
 )
+from litellm.llms.vertex_ai.decisions.transformation import VertexAIDecisionsConfig
 from litellm.types.decisions import (
     DecisionQuestion,
     DecisionsAsset,
@@ -314,10 +316,14 @@ def supported_decisions_providers() -> tuple[str, ...]:
     )
 
 
-def get_decisions_provider_config(model: str, custom_llm_provider: str) -> BaseDecisionsConfig:
+def get_decisions_provider_config(
+    model: str, custom_llm_provider: str, litellm_params: Mapping[str, object] | None = None
+) -> BaseDecisionsConfig:
     provider: Final = next((member for member in LlmProviders if member.value == custom_llm_provider), None)
     provider_config: Final = (
-        None if provider is None else ProviderConfigManager.get_provider_decisions_config(model, provider)
+        None
+        if provider is None
+        else ProviderConfigManager.get_provider_decisions_config(model, provider, litellm_params)
     )
     if provider_config is None:
         supported: Final = ", ".join(supported_decisions_providers())
@@ -782,7 +788,7 @@ def prepare_call(
         api_key=api_key,
         litellm_params=GenericLiteLLMParams(use_litellm_proxy=kwargs.get("use_litellm_proxy") is True),
     )
-    provider_config: Final = _config_for_shape(get_decisions_provider_config(upstream_model, provider), fields)
+    provider_config: Final = _config_for_shape(get_decisions_provider_config(upstream_model, provider, kwargs), fields)
     if not upstream_model:
         raise litellm.BadRequestError(
             message="A model name is required for the Decisions API",
@@ -872,6 +878,11 @@ def prepare_call(
             litellm_params={
                 "litellm_call_id": kwargs.get("litellm_call_id"),
                 "api_base": provider_config.get_complete_url(resolved_api_base, canonical_model),
+                **(
+                    {"vertex_location": provider_config.location}
+                    if isinstance(provider_config, VertexAIDecisionsConfig)
+                    else {}
+                ),
                 "input_cost_per_query": (
                     kwargs.get("input_cost_per_query") if provider in QUERY_PRICED_DECISIONS_PROVIDERS else None
                 ),
@@ -909,7 +920,7 @@ def _with_data_urls(call: DecisionsCall, data_urls: Mapping[str, str]) -> Decisi
 
 def _remaining_image_bytes(call: DecisionsCall) -> int | None:
     total: Final = call.provider_config.max_total_image_bytes
-    if call.custom_llm_provider != "gemini" or total is None:
+    if not isinstance(call.provider_config, GeminiDecisionsConfig) or total is None:
         return None
     _checked_image_sizes(call)
     return total - sum(_decoded_image_bytes(image) for image in input_images(call.ir_request.input))
@@ -1066,7 +1077,7 @@ def _request_body(call: DecisionsCall) -> Mapping[str, object]:
 
 
 def _logged_request_body(call: DecisionsCall) -> Mapping[str, object]:
-    if call.custom_llm_provider == "gemini":
+    if isinstance(call.provider_config, GeminiDecisionsConfig):
         return ir_to_systemone_request(call.model, call.ir_request)
     return _request_body(call)
 
