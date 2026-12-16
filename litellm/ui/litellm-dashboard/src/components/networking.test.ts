@@ -188,6 +188,35 @@ describe("modelInfoCall", () => {
     expect(parsed.searchParams.has("search")).toBe(false);
     expect(parsed.searchParams.get("page")).toBe("2");
     expect(parsed.searchParams.get("exclude_auto_routers")).toBe("true");
+    expect(parsed.searchParams.get("include_team_models")).toBe("true");
+  });
+
+  it("sends include_team_models=false when includeTeamModels option is false", async () => {
+    const mockFetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: [] }), { status: 200 }));
+    global.fetch = mockFetch as any;
+
+    await Networking.modelInfoCall(
+      "token",
+      "user",
+      "Admin",
+      1,
+      1000,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { includeTeamModels: false, suppressToast: true },
+    );
+
+    const parsed = new URL(mockFetch.mock.calls[0][0] as string, "http://example.com");
+    expect(parsed.pathname).toBe("/v2/model/info");
+    expect(parsed.searchParams.get("include_team_models")).toBe("false");
   });
 });
 

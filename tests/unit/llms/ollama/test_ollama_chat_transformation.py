@@ -351,6 +351,34 @@ class TestOllamaChatConfigResponseFormat:
         assert result["messages"][0]["images"] == []
 
 
+class TestOllamaChatPenaltyParams:
+    @pytest.mark.parametrize(
+        "sampling_params",
+        [
+            {"frequency_penalty": 0},
+            {"frequency_penalty": 0.5},
+            {"presence_penalty": 0},
+            {"presence_penalty": 0.5},
+            {"frequency_penalty": 0.5, "presence_penalty": 0.2, "repeat_penalty": 1.3},
+        ],
+    )
+    def test_penalties_reach_ollama_under_their_own_names(self, sampling_params: dict[str, float]):
+        optional_params: Final = get_optional_params(
+            model="test-model",
+            custom_llm_provider="ollama_chat",
+            **sampling_params,
+        )
+        request: Final = OllamaChatConfig().transform_request(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            optional_params=optional_params,
+            litellm_params={},
+            headers={},
+        )
+
+        assert request["options"] == sampling_params
+
+
 class TestOllamaToolCalling:
     """Tests for Ollama tool calling fixes.
 
