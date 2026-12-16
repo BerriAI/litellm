@@ -225,6 +225,12 @@ def _without_referrals(items: tuple[_Entry, ...] | DirectoryError) -> tuple[_Ent
     return DirectoryError("LDAP search returned a referral or incomplete entry")
 
 
+def _skipping_references(items: tuple[_Entry, ...] | DirectoryError) -> tuple[_Entry, ...] | DirectoryError:
+    if isinstance(items, DirectoryError):
+        return items
+    return _without_referrals(tuple(item for item in items if item.type != "searchResRef"))
+
+
 def _entries(raw: object) -> tuple[_Entry, ...] | DirectoryError:
     return _without_referrals(_ENTRIES.validate_python(raw))
 
@@ -703,7 +709,7 @@ def _read_group(
 
 
 def _read(client: LDAPConnection, settings: LDAPSyncSettings, stop: Event) -> DirectoryResult:
-    selected: Final = _without_referrals(
+    selected: Final = _skipping_references(
         _search_pages(
             client,
             settings,

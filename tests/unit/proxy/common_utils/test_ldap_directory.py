@@ -449,11 +449,12 @@ def test_partial_directory_results_are_rejected(code: int):
     assert result == DirectoryError("LDAP group search did not complete successfully")
 
 
-def test_referrals_are_not_treated_as_groups():
-    result: Final = read_directory(
-        SETTINGS, Connection([{"type": "searchResRef", "uri": ["ldap://other.example.org"]}])
+def test_continuation_reference_in_the_group_search_is_skipped_and_returned_groups_still_sync():
+    connection: Final = Connection(
+        [group(member=[ALICE]), {"type": "searchResRef", "uri": ["ldap://other.example.org/dc=other,dc=org"]}],
+        [person("alice")],
     )
-    assert isinstance(result, DirectoryError)
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice"),)
 
 
 def test_missing_group_preserves_absence_in_snapshot():

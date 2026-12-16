@@ -168,10 +168,10 @@ class LDAPSync:
     async def sync_group(self, group: DirectoryGroup, deadline: float) -> None:
         if group.ignored_members:
             verbose_proxy_logger.info(
-                "LDAP sync group_dn=%s ignored_members=%d examples=%s",
-                group.group_dn,
-                len(group.ignored_members),
-                list(group.ignored_members[:3]),
+                "LDAP sync group_dn=%s ignored_members=%d", group.group_dn, len(group.ignored_members)
+            )
+            verbose_proxy_logger.debug(
+                "LDAP sync group_dn=%s ignored_member_examples=%s", group.group_dn, list(group.ignored_members[:3])
             )
         member_ids: Final = await resolve_user_ids(self.users, group, self.settings)
         if isinstance(member_ids, DirectoryError):
@@ -262,6 +262,20 @@ class LDAPSync:
             return None
         return tuple(user for user in candidates if user.dn in matched)
 
+    async def _without_conflicts(self, items: Sequence[BulkNewUserItem]) -> tuple[BulkNewUserItem, ...]:
+        user_ids: Final = tuple(item.user_id for item in items if item.user_id is not None)
+        emails: Final = tuple(item.user_email for item in items if item.user_email is not None)
+        taken_ids: Final = frozenset(row.user_id for row in await self.users.find_many_in("user_id", user_ids))
+        taken_emails: Final = frozenset(
+            row.user_email.casefold() for row in await self.users.find_by_emails(emails) if row.user_email is not None
+        )
+        return tuple(
+            item
+            for item in items
+            if item.user_id not in taken_ids
+            and (item.user_email is None or item.user_email.casefold() not in taken_emails)
+        )
+
     async def _create_users(
         self, items: Sequence[BulkNewUserItem], deadline: float
     ) -> AsyncIterator[BulkNewUserResponse]:
@@ -306,7 +320,8 @@ class LDAPSync:
         if not allowed:
             return
         role: Final = _default_internal_user_params().get("user_role") or LitellmUserRoles.INTERNAL_USER
-        items: Final = tuple(new for user in allowed if (new := _new_user(self.settings, user, role)) is not None)
+        valid: Final = tuple(new for user in allowed if (new := _new_user(self.settings, user, role)) is not None)
+        items: Final = await self._without_conflicts(valid)
         if items and await self._over_seat_limit(len(items)):
             verbose_proxy_logger.warning(
                 "LDAP sync skipped provisioning: %d new users would exceed the license seat limit; "

@@ -752,6 +752,35 @@ async def test_rows_that_conflict_with_existing_users_are_skipped_and_counted(in
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("updates", "owner"),
+    [
+        (
+            {"litellm_match_field": "user_id", "user_match_attribute": "uid", "user_email_attribute": "mail"},
+            _UserRow(user_id="carol-old", user_email="Carol@example.org"),
+        ),
+        ({}, _UserRow(user_id="carol", user_email="someone-else@example.org")),
+    ],
+    ids=["email_taken", "user_id_taken"],
+)
+async def test_candidate_that_conflicts_with_another_user_does_not_count_toward_the_seat_limit(
+    updates: Mapping[str, object], owner: _UserRow, info_logs: pytest.LogCaptureFixture
+):
+    settings: Final = PROVISIONING.model_copy(update=dict(updates))
+    prisma: Final = ProvisioningPrisma(existing("alice", TEAM), owner)
+    dave: Final = f"uid=dave,{PEOPLE}"
+    erin: Final = f"uid=erin,{PEOPLE}"
+    connection: Final = Connection(
+        [group(TEAM, member=[ALICE, CAROL, dave, erin])],
+        [person("alice"), person("carol"), person("dave"), person("erin")],
+    )
+    await job_for(prisma, connection, settings, seats=Seats(limit=4)).run()
+    assert set(prisma.created()) == {"dave", "erin"}
+    assert provisioning_logs(info_logs) == ["LDAP sync provisioning created=2 skipped=1"]
+    assert set(prisma.roster()) == {"alice", "dave", "erin"}
+
+
+@pytest.mark.asyncio
 async def test_candidates_that_cannot_form_a_valid_user_are_skipped_and_counted(
     monkeypatch: pytest.MonkeyPatch, info_logs: pytest.LogCaptureFixture
 ):
@@ -854,16 +883,23 @@ async def test_user_in_two_selected_groups_is_created_once(info_logs: pytest.Log
 
 
 @pytest.mark.asyncio
-async def test_group_that_ignored_member_values_logs_their_count_and_three_sorted_examples(
-    info_logs: pytest.LogCaptureFixture,
+async def test_group_that_ignored_member_values_logs_their_count_and_three_sorted_examples_only_at_debug(
+    caplog: pytest.LogCaptureFixture,
 ):
+    caplog.set_level(logging.DEBUG, logger=verbose_proxy_logger.name)
     ghosts: Final = [f"uid={uid},{PEOPLE}" for uid in ("zed", "dave", "frank", "erin")]
     prisma: Final = _FakePrisma(users=[_user("alice")], teams=[_team()])
     connection: Final = Connection([group(TEAM, member=[ALICE, *ghosts])], [person("alice")])
     await job_for(prisma, connection, BY_USER_ID).run()
-    assert [record.getMessage() for record in info_logs.records if "ignored_members" in record.getMessage()] == [
-        "LDAP sync group_dn=cn=t1,ou=groups,dc=example,dc=org ignored_members=4 examples="
-        "['uid=dave,ou=people,dc=example,dc=org', 'uid=erin,ou=people,dc=example,dc=org', "
-        "'uid=frank,ou=people,dc=example,dc=org']"
+    assert [
+        (record.levelname, record.getMessage()) for record in caplog.records if "ignored_member" in record.getMessage()
+    ] == [
+        ("INFO", "LDAP sync group_dn=cn=t1,ou=groups,dc=example,dc=org ignored_members=4"),
+        (
+            "DEBUG",
+            "LDAP sync group_dn=cn=t1,ou=groups,dc=example,dc=org ignored_member_examples="
+            "['uid=dave,ou=people,dc=example,dc=org', 'uid=erin,ou=people,dc=example,dc=org', "
+            "'uid=frank,ou=people,dc=example,dc=org']",
+        ),
     ]
     assert [member.user_id for member in prisma.writer_db.litellm_teamtable.rows[TEAM].members_with_roles] == ["alice"]
