@@ -5206,6 +5206,30 @@ def _chat_text_chunk(text: str | None, finish_reason: str | None = None, **delta
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last_chunks", [[("<PERSON", "length")], [("<PERSON", None)]])
+async def test_output_parse_pii_streaming_restores_a_cut_off_placeholder_to_the_name_not_streamed_yet(
+    last_chunks: list[tuple[str, str | None]],
+):
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
+
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        yield _chat_text_chunk("<PERSON_2> met ")
+        for text, finish_reason in last_chunks:
+            yield _chat_text_chunk(text, finish_reason=finish_reason)
+
+    chunks: Final = [
+        chunk
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+            response=upstream(),
+            request_data={"metadata": {"pii_tokens": {"<PERSON_2>": "Bob Stone", "<PERSON_1>": "Alice Brenner"}}},
+        )
+    ]
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "Bob Stone met Alice Brenner"
+
+
 async def _unmasked_stream_text(upstream_chunks: Sequence[ModelResponseStream]) -> list[str | None]:
     guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
 

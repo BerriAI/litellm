@@ -210,6 +210,14 @@ def _string_pii_tokens(pii_tokens: object) -> Mapping[str, str]:
     }
 
 
+def _last_text_pii_tokens(text: str, pii_tokens: Mapping[str, str], streamed: frozenset[str]) -> Mapping[str, str]:
+    """
+    The placeholders to restore in a choice's last text. A placeholder the choice already streamed in full is left
+    out unless the text holds it again, so an ending cut off by ``max_tokens`` is not restored to its value.
+    """
+    return {token: original for token, original in pii_tokens.items() if token in text or token not in streamed}
+
+
 def _streams_only_text(chunk: ModelResponseStream) -> bool:
     return all(
         not choice.delta.tool_calls
@@ -2077,28 +2085,37 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     content_block.text = self._unmask_pii_text(content_block.text, pii_tokens)
 
     def _unmasked_text_chunk(
-        self, chunk: ModelResponseStream, held_text: Mapping[int, str], pii_tokens: Mapping[str, str]
-    ) -> tuple[ModelResponseStream, Mapping[int, str]]:
+        self,
+        chunk: ModelResponseStream,
+        held_text: Mapping[int, str],
+        streamed_tokens: Mapping[int, frozenset[str]],
+        pii_tokens: Mapping[str, str],
+    ) -> tuple[ModelResponseStream, Mapping[int, str], Mapping[int, frozenset[str]]]:
         """Restore the chunk's finished placeholders and hold back an ending that may be the start of one."""
         if not any(choice.delta.content or held_text.get(choice.index) for choice in chunk.choices):
-            return chunk, held_text
+            return chunk, held_text, streamed_tokens
         unmasked: Final = chunk.model_copy(deep=True)
         still_held: Final[dict[int, str]] = {}  # mutable-ok: filled per choice of this chunk, then returned read-only
+        now_streamed: Final[dict[int, frozenset[str]]] = {}  # mutable-ok: filled per choice, returned read-only
         for choice in unmasked.choices:
             text = held_text.get(choice.index, "") + (choice.delta.content or "")
+            streamed = streamed_tokens.get(choice.index, frozenset())
             if choice.finish_reason is not None:
-                choice.delta.content = self._unmask_pii_text(text, dict(pii_tokens)) or choice.delta.content
+                last_tokens = _last_text_pii_tokens(text, pii_tokens, streamed)
+                choice.delta.content = self._unmask_pii_text(text, dict(last_tokens)) or choice.delta.content
                 still_held[choice.index] = ""
                 continue
             ready = text[: len(text) - _unfinished_placeholder_length(text, pii_tokens)]
             still_held[choice.index] = text[len(ready) :]
+            now_streamed[choice.index] = streamed | {token for token in pii_tokens if token in ready}
             choice.delta.content = reduce(lambda done, token: done.replace(token, pii_tokens[token]), pii_tokens, ready)
-        return unmasked, {**held_text, **still_held}
+        return unmasked, {**held_text, **still_held}, {**streamed_tokens, **now_streamed}
 
     async def _unmasked_buffered_chunks(
         self,
         buffered_chunks: Sequence[ModelResponseStream],
         held_text: Mapping[int, str],
+        streamed_tokens: Mapping[int, frozenset[str]],
         last_text_chunk: ModelResponseStream | None,
         request_data: dict[str, object],  # mutable-ok: _process_response_for_pii takes the request dict itself
         pii_tokens: Mapping[str, str],
@@ -2109,11 +2126,14 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         from litellm.main import stream_chunk_builder
         from litellm.types.utils import ModelResponse
 
+        unmasked_held_text: Final = {
+            index: self._unmask_pii_text(
+                text, dict(_last_text_pii_tokens(text, pii_tokens, streamed_tokens.get(index, frozenset())))
+            )
+            for index, text in held_text.items()
+        }
         if not buffered_chunks:
-            for held_chunk in _held_text_chunk(
-                last_text_chunk,
-                {index: self._unmask_pii_text(text, dict(pii_tokens)) for index, text in held_text.items()},
-            ):
+            for held_chunk in _held_text_chunk(last_text_chunk, unmasked_held_text):
                 yield held_chunk
             return
 
@@ -2145,11 +2165,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         mock_response_stream: Final = convert_model_response_to_streaming(assembled_model_response)
         for held_chunk in _held_text_chunk(
             last_text_chunk,
-            {
-                index: self._unmask_pii_text(text, dict(pii_tokens))
-                for index, text in held_text.items()
-                if index not in buffered_indexes
-            },
+            {index: text for index, text in unmasked_held_text.items() if index not in buffered_indexes},
         ):
             yield held_chunk
         yield mock_response_stream
@@ -2166,6 +2182,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
 
         remaining_chunks: list[ModelResponseStream] = []
         held_text: Mapping[int, str] = {}  # rebind-ok: each text chunk hands its unfinished placeholder to the next
+        streamed_tokens: Mapping[int, frozenset[str]] = {}  # rebind-ok: grows as each choice streams a placeholder
         last_text_chunk: ModelResponseStream | None = None  # rebind-ok: the latest text chunk shapes a flush chunk
         saw_non_chat_chunk = False
         try:
@@ -2177,7 +2194,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                         remaining_chunks.append(chunk)
                     else:
                         last_text_chunk = chunk
-                        unmasked_chunk, held_text = self._unmasked_text_chunk(chunk, held_text, pii_tokens)
+                        unmasked_chunk, held_text, streamed_tokens = self._unmasked_text_chunk(
+                            chunk, held_text, streamed_tokens, pii_tokens
+                        )
                         yield unmasked_chunk
                 elif isinstance(chunk, bytes):
                     if pii_tokens:
@@ -2201,7 +2220,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 return
 
             async for unmasked_chunk in self._unmasked_buffered_chunks(
-                remaining_chunks, held_text, last_text_chunk, request_data, pii_tokens
+                remaining_chunks, held_text, streamed_tokens, last_text_chunk, request_data, pii_tokens
             ):
                 yield unmasked_chunk
 
