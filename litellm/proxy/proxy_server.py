@@ -19782,7 +19782,7 @@ async def async_queue_request(
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get(LITELLM_CALL_ID_HEADER))
     request_body = {}
     try:
-        request_body = await request.json()
+        request_body = json.loads(await read_json_route_body(request))
         queued_body: Final = _UNTYPED_VALUE.validate_python(request_body)
         require_attributes(queued_body, _SupportsPop, "pop").pop("_litellm_strip_stream_usage", None)
         str_keyed_body: Final = as_str_mapping(queued_body)
