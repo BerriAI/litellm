@@ -962,6 +962,7 @@ async def test_get_prompts_from_mcp_servers_success():
     server_a.server_id = "a"
     server_a.auth_type = None
     server_a.extra_headers = None
+    server_a.disabled = False
 
     server_b = MagicMock(name="server_b_obj")
     server_b.name = "server_b"
@@ -970,6 +971,7 @@ async def test_get_prompts_from_mcp_servers_success():
     server_b.server_id = "b"
     server_b.auth_type = None
     server_b.extra_headers = None
+    server_b.disabled = False
 
     with (
         patch(
@@ -1022,6 +1024,7 @@ async def test_get_resources_from_mcp_servers_success():
     server_a.server_id = "a"
     server_a.auth_type = None
     server_a.extra_headers = None
+    server_a.disabled = False
 
     server_b = MagicMock(name="server_b_obj")
     server_b.name = "server_b"
@@ -1030,6 +1033,7 @@ async def test_get_resources_from_mcp_servers_success():
     server_b.server_id = "b"
     server_b.auth_type = None
     server_b.extra_headers = None
+    server_b.disabled = False
 
     with (
         patch(
@@ -1095,6 +1099,7 @@ async def test_get_resource_templates_from_mcp_servers_success():
     server.server_id = "server-id"
     server.auth_type = None
     server.extra_headers = None
+    server.disabled = False
 
     with (
         patch(
@@ -1556,7 +1561,7 @@ def _denied_scope_manager(known_server_names_to_ids: dict[str, str]) -> MagicMoc
 
 
 def _scope_resolver(resolved_without_agent: dict[str, str], access_groups: tuple[str, ...] = ()) -> AsyncMock:
-    async def resolve(user_api_key_auth, mcp_servers, client_ip=None):
+    async def resolve(user_api_key_auth, mcp_servers, client_ip=None, *, include_disabled: bool = False):
         if user_api_key_auth is not None and user_api_key_auth.agent_id:
             return []
         return [
@@ -1566,6 +1571,7 @@ def _scope_resolver(resolved_without_agent: dict[str, str], access_groups: tuple
                 alias=None,
                 short_prefix=None,
                 access_groups=list(access_groups),
+                disabled=False,
             )
             for server_name, server_id in resolved_without_agent.items()
         ]
@@ -5989,6 +5995,7 @@ async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enab
     server_a.server_id = "a"
     server_a.auth_type = None
     server_a.extra_headers = None
+    server_a.disabled = False
 
     tool_1 = MCPTool(
         name="server_a-tool_1",
@@ -6203,6 +6210,7 @@ async def test_get_tools_from_mcp_servers_returns_tools_when_success_logging_fai
     server_a.server_id = "a"
     server_a.auth_type = None
     server_a.extra_headers = None
+    server_a.disabled = False
 
     tool_1 = Tool(name="placeholder", inputSchema={})
     tool_1.name = "server_a-tool_1"
@@ -6527,6 +6535,7 @@ async def test_get_tools_from_mcp_servers_injects_stored_oauth2_token():
     oauth2_server.server_id = SERVER_ID
     oauth2_server.auth_type = MCPAuth.oauth2
     oauth2_server.extra_headers = None
+    oauth2_server.disabled = False
 
     # Simulate the DB returning a valid credential for this user+server
     prefetched_creds = {SERVER_ID: {"access_token": STORED_TOKEN, "server_id": SERVER_ID}}
