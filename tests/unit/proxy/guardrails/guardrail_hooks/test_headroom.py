@@ -21,6 +21,7 @@ Tests cover:
   loop resolves the retrieve tool call, then fake-streamed back to the client
 """
 
+import asyncio
 import datetime
 import json
 from typing import Final, Optional
@@ -3488,6 +3489,80 @@ async def test_gateway_turn_failure_forwards_a_request_with_nothing_to_compress_
     assert result is inputs
     assert request_data["messages"] is one_line
     assert [sent["config"]["mode"] for sent in received] == ["lossless"] * len(answers)
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+async def _compress_conversation(guardrail: HeadroomGuardrail) -> None:
+    _ = await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
+        request_data={"messages": ORIGINAL_MESSAGES, **_caller()},
+        input_type="request",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answers", _HEADROOM_DOWN.values(), ids=_HEADROOM_DOWN.keys())
+async def test_gateway_turn_failure_uses_row_compression_until_the_pause_ends(answers):
+    clock: Final = _Clock()
+    compressed: Final = [COMPRESSED_MESSAGES[0], *ORIGINAL_MESSAGES[1:]]
+    guardrail, received = _headroom(
+        *answers,
+        _row_answer(),
+        _gateway_answer({"messages": compressed}),
+        unreachable_fallback="fail_open",
+        clock=clock,
+    )
+
+    await _compress_conversation(guardrail)
+    clock.now += 299
+    await _compress_conversation(guardrail)
+    clock.now += 2
+    await _compress_conversation(guardrail)
+
+    assert [sent["config"]["mode"] for sent in received] == ["lossless"] * len(answers) + ["ccr", "lossless"]
+
+
+@pytest.mark.asyncio
+async def test_only_one_request_tries_the_gateway_turn_again_when_the_pause_ends():
+    clock: Final = _Clock()
+    compressed: Final = [COMPRESSED_MESSAGES[0], *ORIGINAL_MESSAGES[1:]]
+    probing: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    received: Final[list[dict]] = []
+
+    async def reply(request: httpx.Request) -> httpx.Response:
+        sent = json.loads(request.content)
+        received.append(sent)
+        if len(received) == 1:
+            raise httpx.ReadError("connection reset")
+        if len(received) == 2:
+            probing.set()
+            await release.wait()
+        return _row_answer() if sent["config"]["mode"] == "ccr" else _gateway_answer({"messages": compressed})
+
+    guardrail: Final = _make_guardrail(
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(reply)),
+        unreachable_fallback="fail_open",
+        clock=clock,
+    )
+
+    await _compress_conversation(guardrail)
+    clock.now += 301
+    probe: Final = asyncio.create_task(_compress_conversation(guardrail))
+    await asyncio.wait_for(probing.wait(), timeout=5)
+    await _compress_conversation(guardrail)
+    release.set()
+    await asyncio.wait_for(probe, timeout=5)
+    await _compress_conversation(guardrail)
+
+    assert [sent["config"]["mode"] for sent in received] == ["lossless", "lossless", "ccr", "lossless"]
 
 
 @pytest.mark.asyncio

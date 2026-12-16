@@ -5,7 +5,7 @@ import json
 import math
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, TypeGuard
 
@@ -579,6 +579,7 @@ class HeadroomGuardrail(CustomGuardrail):
         gateway_turn: bool = True,
         compression_mode: HeadroomCompressionMode = "lossless",
         async_handler: AsyncHTTPHandler | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self.headroom_api_base = (api_base or get_secret_str("HEADROOM_API_BASE") or "").rstrip("/")
         if not self.headroom_api_base:
@@ -595,6 +596,7 @@ class HeadroomGuardrail(CustomGuardrail):
         self.gateway_turn = gateway_turn
         self.compression_mode: HeadroomCompressionMode = compression_mode
         self._gateway_turn_retry_at = 0.0
+        self._clock = clock
         self.async_handler = async_handler or get_async_httpx_client(
             llm_provider=httpxSpecialProvider.GuardrailCallback,
         )
@@ -798,9 +800,11 @@ class HeadroomGuardrail(CustomGuardrail):
         None sends the request down the row path: a request with no caller is the auto-router's scratch
         request, a Headroom that 4xxs the turn predates it, and a guardrail scoped away from system or tool
         rows, or a tool carrying credentials, must not reach Headroom whole. A failed turn goes to the row path
-        too, which blocks or forwards it as a failed row call would, without calling Headroom again. The inputs
-        returned keep the same structured_messages object and carry no texts or tools, so no translation
-        handler writes over the rewritten request.
+        too, which blocks or forwards it as a failed row call would, without calling Headroom again. A 4xx or a
+        failed turn sends later requests down the row path for a while, so a hung Headroom stalls one request
+        per pause instead of every one, and when the pause ends one request tries the turn while the rest wait
+        for its answer on the row path. The inputs returned keep the same structured_messages object and carry
+        no texts or tools, so no translation handler writes over the rewritten request.
         """
         tenant: Final = _request_tenant(request_data)
         row_key: Final = next((key for key in ROW_KEYS if key in request_data), None)
@@ -821,12 +825,14 @@ class HeadroomGuardrail(CustomGuardrail):
             gateway_session_id(request_data, rows, model, tenant),
             client_anthropic_beta(request_data),
         )
+        if self._gateway_turn_retry_at:
+            self._gateway_turn_retry_at = self._clock() + _GATEWAY_TURN_RETRY_SECONDS
         start_time: Final = time.time()
         outcome: Final = await self._gateway_turn(payload, _session_affinity(request_data), row_key)
         end_time: Final = time.time()
         match outcome:
             case Unsupported(status_code=status_code):
-                self._gateway_turn_retry_at = time.monotonic() + _GATEWAY_TURN_RETRY_SECONDS
+                self._gateway_turn_retry_at = self._clock() + _GATEWAY_TURN_RETRY_SECONDS
                 verbose_proxy_logger.warning(
                     "Headroom at %s answered the gateway turn with HTTP %s, so requests use row compression "
                     "for the next %d seconds. headroom-ai 0.44.0 or later serves the gateway turn.",
@@ -835,9 +841,18 @@ class HeadroomGuardrail(CustomGuardrail):
                     _GATEWAY_TURN_RETRY_SECONDS,
                 )
                 return None
-            case Failed():
+            case Failed(error=error):
+                self._gateway_turn_retry_at = self._clock() + _GATEWAY_TURN_RETRY_SECONDS
+                verbose_proxy_logger.warning(
+                    "Headroom at %s failed the gateway turn (%s), so requests use row compression "
+                    "for the next %d seconds.",
+                    self.headroom_api_base,
+                    error,
+                    _GATEWAY_TURN_RETRY_SECONDS,
+                )
                 return _GatewayTurnFailed(outcome, start_time, end_time)
             case Rewritten(body=body, anthropic_beta=anthropic_beta, stats=stats):
+                self._gateway_turn_retry_at = 0.0
                 rewrites, dropped = request_rewrites(payload, body)
                 extra_headers: Final = extra_headers_with_beta(request_data.get("extra_headers"), anthropic_beta)
                 for key in dropped:
@@ -955,7 +970,7 @@ class HeadroomGuardrail(CustomGuardrail):
 
         turned: Final = (
             await self._apply_gateway_turn(inputs, request_data)
-            if self.gateway_turn and time.monotonic() >= self._gateway_turn_retry_at
+            if self.gateway_turn and self._clock() >= self._gateway_turn_retry_at
             else None
         )
         if turned is not None and not isinstance(turned, _GatewayTurnFailed):
