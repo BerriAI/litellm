@@ -10680,14 +10680,20 @@ async def test_messages_count_on_a_bedrock_mantle_claude_deployment_is_one_count
 @pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failed_status", [400, 401, 403, 404, 429, 500, 503])
+@pytest.mark.parametrize(
+    "model_info",
+    [None, {"token_count_model": {"model": "anthropic.claude-opus-5-5", "litellm_provider": "bedrock_mantle"}}],
+    ids=["no-count-model", "configured-count-model"],
+)
 async def test_a_bedrock_mantle_claude_count_mantle_cannot_answer_falls_back_to_the_local_estimate_it_answered_before(
-    monkeypatch: pytest.MonkeyPatch, failed_status: int
+    monkeypatch: pytest.MonkeyPatch, failed_status: int, model_info: Mapping[str, JsonValue] | None
 ) -> None:
     response, sent = await _count_on_one_bedrock_deployment(
         monkeypatch,
         {**_AWS_TEST_CREDENTIALS, "model": "bedrock_mantle/anthropic.claude-opus-5-5", "aws_region_name": "us-east-1"},
         {"messages": [_PARIS_WEATHER_TURN]},
         {"message": "Mantle could not count"},
+        model_info=model_info,
         peer_status=failed_status,
     )
 
@@ -10695,26 +10701,6 @@ async def test_a_bedrock_mantle_claude_count_mantle_cannot_answer_falls_back_to_
     assert isinstance(response, dict)
     assert response["litellm_count_source"] == "local_estimate"
     assert response["input_tokens"] > 0
-
-
-@pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
-@pytest.mark.asyncio
-@pytest.mark.parametrize("peer_status", [403, 503])
-async def test_a_bedrock_mantle_claude_count_with_a_configured_count_model_answers_mantle_failures(
-    monkeypatch: pytest.MonkeyPatch, peer_status: int
-) -> None:
-    response, sent = await _count_on_one_bedrock_deployment(
-        monkeypatch,
-        {**_AWS_TEST_CREDENTIALS, "model": "bedrock_mantle/anthropic.claude-opus-5-5", "aws_region_name": "us-east-1"},
-        {"messages": [_PARIS_WEATHER_TURN]},
-        {"message": "Mantle refused the count"},
-        model_info={"token_count_model": {"model": "anthropic.claude-opus-5-5", "litellm_provider": "bedrock_mantle"}},
-        peer_status=peer_status,
-    )
-
-    assert len(sent) == 1
-    assert isinstance(response, JSONResponse)
-    assert response.status_code == peer_status
 
 
 @pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")

@@ -310,3 +310,24 @@ async def test_bedrock_deployments_mantle_count_keeps_the_public_host_and_its_si
     posted: Final = mantle.only_request()
     assert str(posted.url) == MANTLE_COUNT_URL
     assert "/us-east-1/bedrock/aws4_request" in posted.headers["Authorization"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("timeout_params", "expected_read_timeout"),
+    [({}, 30.0), ({"timeout": 20}, 20.0), ({"timeout": 120.5}, 120.5)],
+    ids=["no-deployment-timeout", "shorter-deployment-timeout", "longer-deployment-timeout"],
+)
+async def test_a_mantle_count_waits_as_long_as_the_deployment_timeout_allows(
+    timeout_params: dict[str, object], expected_read_timeout: float
+) -> None:
+    mantle: Final = _MantleEndpoint(200, {"input_tokens": 27})
+
+    await BedrockMantleCountTokensHandler().handle_count_tokens_request(
+        request_data=dict(REQUEST),
+        litellm_params={**LITELLM_PARAMS, **timeout_params},
+        resolved_model="anthropic.claude-opus-4-8",
+        client=_client(mantle),
+    )
+
+    assert mantle.only_request().extensions["timeout"]["read"] == expected_read_timeout

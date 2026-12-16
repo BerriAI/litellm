@@ -11,7 +11,7 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.common_utils import AnthropicModelInfo, context_management_betas, tools_without_custom_field
 from litellm.llms.anthropic.count_tokens.transformation import COUNT_TOKEN_OPTION_NAMES, AnthropicCountTokensConfig
-from litellm.llms.base_llm.base_utils import optional_str
+from litellm.llms.base_llm.base_utils import deployment_timeout, optional_str
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, run_aws_signing
 from litellm.llms.bedrock.common_utils import BedrockError, build_mantle_messages_url
 from litellm.llms.bedrock.count_tokens.handler import BedrockCountTokensRequestError, aws_credentials_error
@@ -24,6 +24,7 @@ from litellm.llms.bedrock_mantle.common_utils import (
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, get_async_httpx_client
 
 MANTLE_COUNT_TOKENS_SUFFIX: Final = "/count_tokens"
+MANTLE_COUNT_TOKENS_DEFAULT_TIMEOUT_SECONDS: Final = 30.0
 MANTLE_ANTHROPIC_VERSION: Final = "2023-06-01"
 
 
@@ -160,8 +161,14 @@ class BedrockMantleCountTokensHandler(BaseAWSLLM):
                 api_key=target.bearer,
             )
             async_client: Final = client or get_async_httpx_client(llm_provider=litellm.LlmProviders.BEDROCK)
+            configured_timeout: Final = deployment_timeout(litellm_params)
             response: Final = await async_client.post(
-                endpoint_url, headers=signed_headers, data=signed_body, timeout=30.0
+                endpoint_url,
+                headers=signed_headers,
+                data=signed_body,
+                timeout=MANTLE_COUNT_TOKENS_DEFAULT_TIMEOUT_SECONDS
+                if configured_timeout is None
+                else configured_timeout,
             )
             if response.status_code != 200:
                 raise BedrockError(

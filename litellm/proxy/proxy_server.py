@@ -15179,7 +15179,7 @@ async def _provider_token_count(
         or (pinned_count_model is not None and failure.denied_in_region)
     )
     estimate_stands_in: Final = local_estimate_allowed and (
-        (framing_can_stand_in and settings.frames_counts) or (falls_back_to_estimate and count_model_unconfigured)
+        (framing_can_stand_in and settings.frames_counts) or falls_back_to_estimate
     )
     if not estimate_stands_in:
         raise failure.to_proxy_exception()
