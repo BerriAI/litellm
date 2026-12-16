@@ -1,7 +1,10 @@
 import asyncio
+import atexit
 import os
 import posixpath
-from collections.abc import Awaitable, Mapping
+import shutil
+import tempfile
+from collections.abc import Awaitable, Mapping, MutableMapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Protocol
 
@@ -19,6 +22,8 @@ if TYPE_CHECKING:
 
 _BUCKET_CONFIG_ADAPTER: Final = TypeAdapter(dict[str, object])
 _DECODED_YAML: Final = TypeAdapter(object)
+LAST_GOOD_CONFIG_DIR_ENV: Final = "LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR"
+_LAST_GOOD_CONFIG_FILE: Final = "config.yaml"
 
 
 class _ConfigBucketAWS(BaseAWSLLM):
@@ -203,6 +208,106 @@ async def get_config_from_bucket(
         return None
 
     return await resolve_bucket_includes(config=config, object_key=object_key, fetch=fetch)
+
+
+def _remove_directory_created_by(creator_pid: int, directory: str) -> None:
+    if os.getpid() == creator_pid:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def export_last_good_config_directory(
+    environ: MutableMapping[str, str],  # mutable-ok: the directory is exported to every worker started after this
+) -> str | None:
+    """
+    Each boot gets a new directory, removed when the process that created it exits, so a cold boot never starts
+    from a config an earlier instance left behind.
+    """
+    if environ.get("LITELLM_CONFIG_BUCKET_NAME") is None:
+        return None
+    try:
+        directory: Final = tempfile.mkdtemp(prefix="litellm_bucket_config_")
+    except OSError as e:
+        verbose_proxy_logger.warning(
+            "Could not create a directory for the last good bucket config, so a worker restarted while the bucket "
+            "is unreadable will fail to start: %s",
+            e,
+        )
+        return None
+    atexit.register(_remove_directory_created_by, os.getpid(), directory)
+    environ[LAST_GOOD_CONFIG_DIR_ENV] = directory  # rebind-ok: exported to every worker started after this
+    return directory
+
+
+def _save_last_good_config(directory: str, config: Mapping[str, object]) -> None:
+    try:
+        descriptor, temporary_path = tempfile.mkstemp(dir=directory, suffix=".tmp")
+        with os.fdopen(descriptor, "w", encoding="utf-8") as temporary_file:
+            yaml.safe_dump(dict(config), temporary_file)
+        os.replace(temporary_path, os.path.join(directory, _LAST_GOOD_CONFIG_FILE))
+    except (OSError, yaml.YAMLError) as e:
+        verbose_proxy_logger.warning("Could not save the last good bucket config in %s: %s", directory, e)
+
+
+def _saved_last_good_config(directory: str) -> Mapping[str, object] | None:
+    try:
+        with open(os.path.join(directory, _LAST_GOOD_CONFIG_FILE), encoding="utf-8") as saved_file:
+            return _BUCKET_CONFIG_ADAPTER.validate_python(yaml.safe_load(saved_file))
+    except FileNotFoundError:
+        return None
+    except (OSError, yaml.YAMLError, ValidationError) as e:
+        verbose_proxy_logger.warning("Could not read the last good bucket config in %s: %s", directory, e)
+        return None
+
+
+def _last_good_config_after_failed_read(
+    *,
+    directory: str | None,
+    bucket_name: str,
+    object_key: str,
+    reason: str,
+) -> Mapping[str, object] | None:
+    last_good: Final = None if directory is None else _saved_last_good_config(directory)
+    if last_good is not None:
+        verbose_proxy_logger.warning(
+            "Could not load config object %s from bucket %s (%s), so this worker starts from the config this proxy "
+            "instance last loaded from the bucket.",
+            object_key,
+            bucket_name,
+            reason,
+        )
+    return last_good
+
+
+async def get_config_from_bucket_or_last_good(
+    *,
+    bucket_type: str | None,
+    bucket_name: str,
+    object_key: str,
+    last_good_directory: str | None,
+) -> Mapping[str, object] | None:
+    try:
+        config: Final = await get_config_from_bucket(
+            bucket_type=bucket_type,
+            bucket_name=bucket_name,
+            object_key=object_key,
+        )
+    except (FileNotFoundError, ValueError) as e:
+        last_good_after_error: Final = _last_good_config_after_failed_read(
+            directory=last_good_directory, bucket_name=bucket_name, object_key=object_key, reason=str(e)
+        )
+        if last_good_after_error is None:
+            raise
+        return last_good_after_error
+    if config is None:
+        return _last_good_config_after_failed_read(
+            directory=last_good_directory,
+            bucket_name=bucket_name,
+            object_key=object_key,
+            reason="the object is missing, empty or unreadable, see the error above",
+        )
+    if last_good_directory is not None:
+        _save_last_good_config(last_good_directory, config)
+    return config
 
 
 def download_python_file_from_s3(

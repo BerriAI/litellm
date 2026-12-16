@@ -1,6 +1,8 @@
 import asyncio
 import logging
+import os
 import re
+import stat
 import threading
 from unittest.mock import MagicMock, mock_open, patch
 
@@ -8,12 +10,17 @@ import pytest
 import yaml
 
 from litellm.proxy.common_utils.load_config_utils import (
+    _remove_directory_created_by,
+    LAST_GOOD_CONFIG_DIR_ENV,
+    export_last_good_config_directory,
     gcs_config_bucket,
     get_config_from_bucket,
+    get_config_from_bucket_or_last_good,
     get_file_contents_from_s3,
     resolve_bucket_includes,
 )
 from tests._master_key import MASTER_KEY
+from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
 
 
 class TestGetFileContentsFromS3:
@@ -451,6 +458,149 @@ class TestBucketConfigIncludes:
             for record in caplog.records
             if "not valid YAML" in record.getMessage() and "lit6982/config.yaml" in record.getMessage()
         ]
+
+
+class TestLastGoodBucketConfig:
+    @staticmethod
+    def _serve(monkeypatch, objects):
+        monkeypatch.setattr(
+            "litellm.proxy.common_utils.load_config_utils.s3_object_reader",
+            lambda bucket_name: (lambda object_key: objects.get(object_key)),
+        )
+
+    @staticmethod
+    async def _read(last_good_directory):
+        return await get_config_from_bucket_or_last_good(
+            bucket_type="s3",
+            bucket_name="litellm-configs",
+            object_key="configs/config.yaml",
+            last_good_directory=last_good_directory,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "outage",
+        [
+            pytest.param({}, id="root-object-deleted"),
+            pytest.param({"configs/config.yaml": {"include": ["models.yaml"]}}, id="included-object-deleted"),
+            pytest.param({"configs/config.yaml": ["not", "a", "mapping"]}, id="root-object-not-a-mapping"),
+            pytest.param({"configs/config.yaml": {}}, id="root-object-emptied"),
+        ],
+    )
+    async def test_a_failed_read_starts_from_the_config_the_instance_last_loaded(self, monkeypatch, tmp_path, outage):
+        objects = {
+            "configs/config.yaml": {"include": ["models.yaml"], "general_settings": {"master_key": MASTER_KEY}},
+            "configs/models.yaml": {"model_list": [{"model_name": "included-model"}]},
+        }
+        self._serve(monkeypatch, objects)
+        loaded = await self._read(str(tmp_path))
+        objects.clear()
+        objects.update(outage)
+
+        assert await self._read(str(tmp_path)) == loaded == {
+            "general_settings": {"master_key": MASTER_KEY},
+            "model_list": [{"model_name": "included-model"}],
+        }
+
+    @pytest.mark.asyncio
+    async def test_the_saved_config_follows_the_latest_good_read(self, monkeypatch, tmp_path):
+        objects = {"configs/config.yaml": {"model_list": [{"model_name": "first"}]}}
+        self._serve(monkeypatch, objects)
+        await self._read(str(tmp_path))
+        objects["configs/config.yaml"] = {"model_list": [{"model_name": "second"}]}
+        await self._read(str(tmp_path))
+        objects.clear()
+
+        assert await self._read(str(tmp_path)) == {"model_list": [{"model_name": "second"}]}
+
+    @pytest.mark.asyncio
+    async def test_a_cold_boot_with_nothing_saved_still_fails(self, monkeypatch, tmp_path):
+        self._serve(monkeypatch, {"configs/config.yaml": ["not", "a", "mapping"]})
+
+        assert await get_config_from_bucket_or_last_good(
+            bucket_type="s3", bucket_name="litellm-configs", object_key="missing.yaml", last_good_directory=str(tmp_path)
+        ) is None
+        with pytest.raises(ValueError, match="not a YAML mapping"):
+            await self._read(str(tmp_path))
+
+    @pytest.mark.asyncio
+    async def test_without_a_last_good_directory_a_failed_read_still_fails(self, monkeypatch):
+        objects = {"configs/config.yaml": {"model_list": [{"model_name": "a-model"}]}}
+        self._serve(monkeypatch, objects)
+        await self._read(None)
+        objects.clear()
+
+        assert await self._read(None) is None
+
+    @pytest.mark.asyncio
+    async def test_a_config_that_cannot_be_saved_is_still_served(self, monkeypatch, tmp_path):
+        self._serve(monkeypatch, {"configs/config.yaml": {"model_list": [{"model_name": "a-model"}]}})
+
+        assert await self._read(str(tmp_path / "removed")) == {"model_list": [{"model_name": "a-model"}]}
+
+    @pytest.mark.asyncio
+    async def test_a_corrupted_saved_config_reads_as_nothing_saved(self, monkeypatch, tmp_path):
+        objects = {"configs/config.yaml": {"model_list": [{"model_name": "a-model"}]}}
+        self._serve(monkeypatch, objects)
+        await self._read(str(tmp_path))
+        for saved in tmp_path.iterdir():
+            saved.write_text("- not\n- a mapping\n")
+        objects.clear()
+
+        assert await self._read(str(tmp_path)) is None
+
+    def test_each_boot_exports_its_own_private_directory(self):
+        first = {"LITELLM_CONFIG_BUCKET_NAME": "litellm-configs"}
+        second = {"LITELLM_CONFIG_BUCKET_NAME": "litellm-configs", LAST_GOOD_CONFIG_DIR_ENV: "/tmp/left-behind"}
+
+        exported = (export_last_good_config_directory(first), export_last_good_config_directory(second))
+
+        assert (first[LAST_GOOD_CONFIG_DIR_ENV], second[LAST_GOOD_CONFIG_DIR_ENV]) == exported
+        assert exported[0] != exported[1] and "/tmp/left-behind" not in exported
+        assert all(stat.S_IMODE(os.stat(directory).st_mode) == 0o700 for directory in exported)
+
+    def test_a_proxy_without_a_bucket_config_exports_no_directory(self):
+        environ = {"LITELLM_CONFIG_BUCKET_OBJECT_KEY": "config.yaml"}
+
+        assert export_last_good_config_directory(environ) is None
+        assert environ == {"LITELLM_CONFIG_BUCKET_OBJECT_KEY": "config.yaml"}
+
+    def test_a_host_without_a_usable_temp_directory_still_boots(self, monkeypatch):
+        def no_temp_directory(prefix):
+            raise PermissionError("read-only file system")
+
+        monkeypatch.setattr("tempfile.mkdtemp", no_temp_directory)
+        environ = {"LITELLM_CONFIG_BUCKET_NAME": "litellm-configs"}
+
+        assert export_last_good_config_directory(environ) is None
+        assert environ == {"LITELLM_CONFIG_BUCKET_NAME": "litellm-configs"}
+
+    def test_only_the_process_that_created_the_directory_removes_it(self, tmp_path):
+        directory = tmp_path / "last-good"
+        directory.mkdir()
+
+        _remove_directory_created_by(os.getpid() + 1, str(directory))
+        assert directory.is_dir()
+
+        _remove_directory_created_by(os.getpid(), str(directory))
+        assert not directory.exists()
+
+    def test_the_directory_outlives_a_forked_worker_and_goes_away_with_its_creator(self):
+        script = """
+import os, sys
+from litellm.proxy.common_utils.load_config_utils import export_last_good_config_directory
+directory = export_last_good_config_directory({"LITELLM_CONFIG_BUCKET_NAME": "litellm-configs"})
+worker = os.fork()
+if worker == 0:
+    sys.exit(0)
+os.waitpid(worker, 0)
+print(directory, os.path.isdir(directory))
+"""
+        result = run_child_interpreter(script, timeout=120)
+        directory, present_after_worker_exit = result.stdout.split()
+
+        assert present_after_worker_exit == "True"
+        assert not os.path.exists(directory)
 
 
 class TestGCSConfigBucketClient:

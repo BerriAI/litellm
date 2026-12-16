@@ -633,7 +633,10 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF10
 from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
 )
-from litellm.proxy.common_utils.load_config_utils import get_config_from_bucket
+from litellm.proxy.common_utils.load_config_utils import (
+    LAST_GOOD_CONFIG_DIR_ENV,
+    get_config_from_bucket_or_last_good,
+)
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.model_deprecation import collect_model_deprecations
 from litellm.proxy.common_utils.model_listing_utils import (
@@ -6544,14 +6547,16 @@ class ProxyConfig:
             if object_key is None:
                 raise Exception("LITELLM_CONFIG_BUCKET_OBJECT_KEY must be set to load the config from a bucket.")
 
-            config = await get_config_from_bucket(
+            bucket_config: Final = await get_config_from_bucket_or_last_good(
                 bucket_type=bucket_type,
                 bucket_name=bucket_name,
                 object_key=object_key,
+                last_good_directory=os.environ.get(LAST_GOOD_CONFIG_DIR_ENV),
             )
 
-            if config is None:
+            if bucket_config is None:
                 raise Exception("Unable to load config from given source.")
+            config = dict(bucket_config)
         else:
             # default to file
 

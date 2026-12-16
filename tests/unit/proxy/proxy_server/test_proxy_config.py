@@ -1932,6 +1932,49 @@ async def test_ProxyConfig_get_config_from_a_bucket_merges_includes(monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_a_worker_restarted_during_a_bucket_outage_loads_the_config_its_instance_already_loaded(
+    monkeypatch, tmp_path
+):
+    objects = {
+        "configs/config.yaml": {"include": ["models.yaml"], "general_settings": {"master_key": MASTER_KEY}},
+        "configs/models.yaml": {"model_list": [{"model_name": "included-model"}]},
+    }
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.setattr(
+        "litellm.proxy.common_utils.load_config_utils.s3_object_reader",
+        lambda bucket_name: (lambda object_key: objects.get(object_key)),
+    )
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "litellm-configs")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "configs/config.yaml")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_TYPE", "s3")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR", str(tmp_path))
+    first_worker = await ProxyConfig().get_config()
+    objects.clear()
+
+    restarted_worker = await ProxyConfig().get_config()
+
+    assert restarted_worker["model_list"] == first_worker["model_list"] == [{"model_name": "included-model"}]
+
+
+@pytest.mark.asyncio
+async def test_a_cold_boot_during_a_bucket_outage_still_fails(monkeypatch, tmp_path):
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.setattr(
+        "litellm.proxy.common_utils.load_config_utils.s3_object_reader",
+        lambda bucket_name: (lambda object_key: None),
+    )
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "litellm-configs")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "configs/config.yaml")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_TYPE", "s3")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR", str(tmp_path))
+
+    with pytest.raises(Exception, match="Unable to load config from given source"):
+        await ProxyConfig().get_config()
+
+
+@pytest.mark.asyncio
 async def test_ProxyConfig_get_config_missing_file_raises(monkeypatch):
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
