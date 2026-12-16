@@ -6,6 +6,7 @@ IGNORE_FUNCTIONS = [
     "_json_cost",  # bounded at depth 32 and consumed under byte/node limits.
     "partial_usage_recorder",  # one call per stream wrapper on the response, each built around an older stream.
     "stream_served_from_cache",  # one call per stream wrapper on the response, each built around an older stream.
+    "_without_path",  # depth is len(loc) of a ResponseAPIUsage validation error, at most its three nesting levels.
     "_format_type",
     "remove_additional_properties",
     "remove_strict_from_schema",

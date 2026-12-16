@@ -5,7 +5,7 @@ import json
 import posixpath
 import traceback
 from base64 import b64encode
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain, count, groupby
@@ -51,6 +51,7 @@ from litellm.constants import (
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     guardrail_request_data_with_streaming,
+    stamp_request_team_id,
     without_server_streaming_classification,
 )
 from litellm.integrations.custom_logger import CustomLogger
@@ -66,6 +67,7 @@ from litellm.litellm_core_utils.litellm_logging import get_masked_values
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_send
 from litellm.llms.anthropic.common_utils import is_anthropic_messages_url
 from litellm.llms.base_llm.managed_resources.utils import (
     resolve_passthrough_managed_id_provider,
@@ -86,6 +88,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_utils import (
     get_model_from_request,
     get_request_route,
+    pass_through_auth_enabled,
     request_dispatched_to_pass_through_endpoint,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -373,6 +376,20 @@ async def chat_completion_pass_through_endpoint(
         )
 
 
+async def _send_with_redirect_check(
+    async_client: httpx.AsyncClient, request: httpx.Request, *, stream: bool, validate_redirects: bool
+) -> httpx.Response:
+    if not validate_redirects:
+        return await async_client.send(request, stream=stream)
+    try:
+        return await async_safe_send(async_client, request, stream=stream)
+    except SSRFError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": f"Invalid redirect target: {e}"},
+        )
+
+
 class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
     @staticmethod
     def get_response_headers(
@@ -473,6 +490,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         requested_query_params: dict | None = None,
         _parsed_body: Mapping[str, object] | None = None,
         forward_multipart: bool = False,
+        validate_redirects: bool = False,
     ) -> httpx.Response:
         """
         Handle non-SSE HTTP requests
@@ -491,7 +509,9 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                 headers=headers,
                 params=requested_query_params,
             )
-            return await async_client.send(get_request, stream=True)
+            return await _send_with_redirect_check(
+                async_client, get_request, stream=True, validate_redirects=validate_redirects
+            )
         if HttpPassThroughEndpointHelpers.is_multipart(request) is True and forward_multipart:
             # Forward multipart via make_multipart_http_request even when _parsed_body is
             # non-empty (pass_through_request always injects litellm_logging_obj, etc.).
@@ -503,6 +523,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                 url=url,
                 headers=headers,
                 requested_query_params=requested_query_params,
+                validate_redirects=validate_redirects,
             )
         generic_request: Final = async_client.build_request(
             request.method,
@@ -511,7 +532,9 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
             params=requested_query_params,
             json=_parsed_body,
         )
-        return await async_client.send(generic_request, stream=True)
+        return await _send_with_redirect_check(
+            async_client, generic_request, stream=True, validate_redirects=validate_redirects
+        )
 
     @staticmethod
     def is_multipart(request: Request) -> bool:
@@ -534,6 +557,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         headers: dict,
         requested_query_params: dict | None = None,
         stream: bool = False,
+        validate_redirects: bool = False,
     ) -> httpx.Response:
         """Process multipart/form-data requests, handling both files and form fields.
 
@@ -586,7 +610,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         headers_copy.pop("content-type", None)
 
         # httpx.AsyncClient.request() does not accept stream=; use send() for streaming.
-        if stream:
+        if stream or validate_redirects:
             req: Final = async_client.build_request(
                 request.method,
                 url,
@@ -595,7 +619,9 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                 files=multipart_files,
                 data=multipart_data,
             )
-            return await async_client.send(req, stream=True)
+            return await _send_with_redirect_check(
+                async_client, req, stream=stream, validate_redirects=validate_redirects
+            )
 
         return await async_client.request(
             method=request.method,
@@ -1132,6 +1158,7 @@ async def pass_through_request(
     guardrails_config: dict | None = None,
     timeout: float | None = None,
     upstream_request_filter: UpstreamRequestFilter = _unfiltered_request,
+    validate_redirects: bool = False,
 ):
     """
     Pass through endpoint handler, makes the httpx request for pass-through endpoints and ensures logging hooks are called
@@ -1294,6 +1321,7 @@ async def pass_through_request(
         )
         typed_body: Final[Mapping[str, object]] = cast(Mapping[str, object], _parsed_body)  # cast-ok: json
         _parsed_body = guardrail_request_data_with_streaming(typed_body, is_streaming=is_streaming_pass_through)
+        stamp_request_team_id(_parsed_body, user_api_key_dict.team_id)
 
         ### CALL HOOKS ### - modify incoming data / reject request before calling the model
         _parsed_body = await proxy_logging_obj.pre_call_hook(
@@ -1525,6 +1553,7 @@ async def pass_through_request(
                     headers=outbound_headers,
                     requested_query_params=requested_query_params,
                     stream=True,
+                    validate_redirects=validate_redirects,
                 )
             else:
                 # SigV4-signed callers (Bedrock) supply the exact pre-signed bytes;
@@ -1547,7 +1576,9 @@ async def pass_through_request(
                     )
                 )
 
-                response = await async_client.send(req, stream=stream)
+                response = await _send_with_redirect_check(  # rebind-ok: pre-existing rebinding on a changed line
+                    async_client, req, stream=stream, validate_redirects=validate_redirects
+                )
 
             upstream_usage = apply_upstream_reported_usage(
                 logging_obj=logging_obj,
@@ -1624,7 +1655,9 @@ async def pass_through_request(
                 params=requested_query_params,
                 content=state_raw_body,
             )
-            response = await async_client.send(raw_body_request, stream=True)
+            response = await _send_with_redirect_check(  # rebind-ok: pre-existing rebinding on a changed line
+                async_client, raw_body_request, stream=True, validate_redirects=validate_redirects
+            )
         else:
             response = await HttpPassThroughEndpointHelpers.non_streaming_http_request_handler(
                 request=request,
@@ -1634,6 +1667,7 @@ async def pass_through_request(
                 requested_query_params=requested_query_params,
                 _parsed_body=upstream_body,
                 forward_multipart=is_multipart,
+                validate_redirects=validate_redirects,
             )
         verbose_proxy_logger.debug("response.headers= %s", response.headers)
 
@@ -1776,6 +1810,7 @@ async def pass_through_request(
             hook_data["metadata"] = {
                 **existing_metadata,
                 "guardrails": guardrails_to_run,
+                "user_api_key_team_id": user_api_key_dict.team_id or None,
             }
             post_call_guardrail_data = hook_data
             response_body = await proxy_logging_obj.post_call_success_hook(
@@ -2153,6 +2188,7 @@ def create_pass_through_route(
     config_file_path: str | None = None,
     timeout: float | None = None,
     upstream_request_filter: UpstreamRequestFilter = _unfiltered_request,
+    validate_redirects: bool = False,
 ):
     # check if target is an adapter.py or a url
     from litellm._uuid import uuid
@@ -2293,6 +2329,7 @@ def create_pass_through_route(
                         guardrails_config=cast(dict | None, param_guardrails),
                         timeout=cast(float | None, param_timeout),
                         upstream_request_filter=upstream_request_filter,
+                        validate_redirects=validate_redirects,
                     )
                 finally:
                     if hasattr(request.state, LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY):
@@ -2599,6 +2636,7 @@ async def websocket_passthrough_request(
 
     ### CALL HOOKS ### - modify incoming data / reject request before calling the model
     websocket_hook_data: Final = guardrail_request_data_with_streaming(MappingProxyType({}), is_streaming=True)
+    stamp_request_team_id(websocket_hook_data, user_api_key_dict.team_id)
     await proxy_logging_obj.pre_call_hook(
         user_api_key_dict=user_api_key_dict,
         data=websocket_hook_data,
@@ -2834,8 +2872,9 @@ async def websocket_passthrough_request(
 
             # Call the proxy logging success hook
             if proxy_logging_obj:
+                success_hook_data: Final = {"metadata": {"user_api_key_team_id": user_api_key_dict.team_id}}
                 await proxy_logging_obj.post_call_success_hook(
-                    data={},
+                    data=success_hook_data,
                     user_api_key_dict=user_api_key_dict,
                     response={"status": "websocket_connection_successful"},
                 )
@@ -3444,6 +3483,13 @@ class InitPassThroughEndpointHelpers:
     @staticmethod
     def get_registered_pass_through_route(route: str, method: str | None = None) -> dict[str, Any] | None:
         """Get passthrough params for a given route and optionally filter by HTTP method"""
+        return next(InitPassThroughEndpointHelpers.registered_pass_through_routes(route=route, method=method), None)
+
+    @staticmethod
+    def registered_pass_through_routes(
+        route: str, method: str | None = None
+    ) -> Iterator[dict[str, Any]]:  # mutable-ok: callers share the registry's live rows
+        """Preserve registration order for callers that take the first match."""
         comparison_route: Final = InitPassThroughEndpointHelpers._route_for_registry_lookup(route)
         for key in _registered_pass_through_routes:
             parts = key.split(":", 3)  # Split into [endpoint_id, type, path, methods?]
@@ -3469,10 +3515,8 @@ class InitPassThroughEndpointHelpers:
 
                 # If path matches and method filter is provided, check if method is allowed
                 if path_matches:
-                    if method is None or not route_methods or method in route_methods:
-                        return _registered_pass_through_routes[key]
-
-        return None
+                    if method is None or not route_methods or method.upper() in (str(m).upper() for m in route_methods):
+                        yield _registered_pass_through_routes[key]
 
 
 def _get_combined_pass_through_endpoints(
@@ -3509,9 +3553,11 @@ async def _register_pass_through_endpoint(
     forward_headers: Final = endpoint_data.get("forward_headers")
     merge_query_params: Final = endpoint_data.get("merge_query_params")
     default_query_params: Final = endpoint_data.get("default_query_params")
-    auth: Final[bool | str | None] = endpoint_data.get("auth")
     dependencies = None
-    auth_enforced: Final = auth is not None and str(auth).lower() == "true"
+    auth_enforced: Final = pass_through_auth_enabled(
+        cast(dict[str, object], endpoint_data),  # cast-ok: raw config dict
+        default=False,
+    )
 
     if auth_enforced:
         # Authentication on a pass-through endpoint used to be enterprise-only.
@@ -3554,7 +3600,7 @@ async def _register_pass_through_endpoint(
     visited_endpoints.add(f"{endpoint_id}:exact:{path}:{methods_str}")
 
     if endpoint_data.get("include_subpath", False) is True:
-        if auth is not None and str(auth).lower() == "true":
+        if auth_enforced:
             wildcard_path: Final = path.rstrip("/") + "/*"
             if wildcard_path not in LiteLLMRoutes.openai_routes.value:
                 LiteLLMRoutes.openai_routes.value.append(wildcard_path)

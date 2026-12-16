@@ -270,6 +270,7 @@ if MCP_AVAILABLE:
         validate_mcp_protocol_transport,
     )
     from litellm.types.mcp_server.mcp_server_manager import MCPServer, PinnedMCPTool
+    from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 
     @dataclass
     class _TemporaryMCPServerEntry:
@@ -2364,13 +2365,13 @@ if MCP_AVAILABLE:
                             # no key supplied).
                             pass
                         else:
-                            return UserAPIKeyAuth()
+                            return MCPUnsignedCaller()
                     else:
                         # /authorize and other PKCE-flow GETs are safe to
                         # bypass: PKCE binds the upstream issuer's ``code``
                         # to the original ``code_challenge`` so no anonymous
                         # token can be minted via the redirect alone.
-                        return UserAPIKeyAuth()
+                        return MCPUnsignedCaller()
 
         request_data = await read_request_body(  # rebind-ok: pre-existing rebinding on a rename-only line
             request=request

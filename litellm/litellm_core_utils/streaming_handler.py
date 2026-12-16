@@ -366,6 +366,7 @@ class CustomStreamWrapper:
         self.replayed_service_tier = replayed_service_tier
         self.custom_llm_provider = custom_llm_provider
         self.logging_obj: LiteLLMLoggingObject = logging_obj
+        self._usage_recorded_before_this_stream: object = logging_obj.model_call_details.get("combined_usage_object")
         self.completion_stream = completion_stream
         self._source_streamed_from_cache = _iterates_a_cached_stream(completion_stream)
         self.sent_first_chunk = False
@@ -2610,6 +2611,12 @@ class CustomStreamWrapper:
     def _replays_a_cached_reply(self) -> bool:
         return self.custom_llm_provider == "cached_response" or self._source_streamed_from_cache
 
+    def _wrapped_stream_recorded_its_failure_usage(self) -> bool:
+        """A Responses API stream bridged to chat records the usage its provider reported for a failed response, and
+        its failure callback logs that usage, so a rebuild from the chunks seen here must not replace it."""
+        recorded: Final[object] = self.logging_obj.model_call_details.get("combined_usage_object")
+        return recorded is not None and recorded is not self._usage_recorded_before_this_stream
+
     def _record_partial_usage_for_failure(self) -> bool:
         """
         A stream that breaks mid-flight still billed the provider for the chunks
@@ -2624,6 +2631,8 @@ class CustomStreamWrapper:
         )
         if self.logging_obj is None or not streamed:
             return False
+        if self._wrapped_stream_recorded_its_failure_usage():
+            return True
         try:
             partial_response: Final = litellm.stream_chunk_builder(
                 chunks=(

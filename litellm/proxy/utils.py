@@ -1781,6 +1781,12 @@ def _attribution_to_the_attempt_that_answered_without_an_image(
     )
 
 
+STREAM_SUCCESS_BILLS_THE_FAILURE_KEY: Final = "litellm_stream_success_bills_the_failure"
+STREAM_SUCCESS_BILLS_THE_FAILURE: Final = object()
+"""Lifted onto a failed stream's request data when the stream's own success row bills the request. An object
+rather than ``True`` because ``request_data`` is the client body, and JSON cannot forge this identity."""
+
+
 def _failure_fields_to_lift(
     request_data: Mapping[str, object], provider_billed: bool = False, answered_without_an_image: bool = False
 ) -> Mapping[str, object]:
@@ -1839,6 +1845,12 @@ def _failure_fields_to_lift(
         ),
         ("agent_id", _logging_obj.a2a_agent_id if isinstance(_logging_obj, Logging) else None),
         ("billed_failed_attempts", _earlier_attempts or None),
+        (
+            STREAM_SUCCESS_BILLS_THE_FAILURE_KEY,
+            STREAM_SUCCESS_BILLS_THE_FAILURE
+            if isinstance(_logging_obj, Logging) and _logging_obj.stream_success_bills_the_failure
+            else None,
+        ),
         (
             "standard_callback_dynamic_params",
             {"turn_off_message_logging": True}
@@ -4942,6 +4954,10 @@ class ProxyLogging:
         # its end-of-stream block (inside current_response), so by the time
         # we reach this point the metadata is fully populated.
         await ProxyLogging._record_served_stream_output(request_data, served_chunks)
+        ProxyLogging.drop_unfinished_chat_stream_dispatch(
+            request_data,  # pyright: ignore[reportUnknownArgumentType]  # the hook's request_data parameter is untyped on this line
+            upstream,
+        )
         ProxyLogging.fire_deferred_stream_logging(request_data)
 
     async def async_post_call_event_stream_iterator_hook(
@@ -5229,6 +5245,14 @@ class ProxyLogging:
     _fire_deferred_stream_logging = fire_deferred_stream_logging
 
     @staticmethod
+    def _bill_failure_on_parked_stream_success(request_data: Mapping[str, object]) -> None:
+        match request_data.get("litellm_logging_obj"):
+            case Logging(_deferred_stream_complete_args=tuple()) as logging_obj:
+                logging_obj.bill_failure_on_stream_success()
+            case _:
+                return
+
+    @staticmethod
     async def bill_stream_ended_by_chunk_hook_error(request_data: Mapping[str, object], stream: object) -> bool:
         if ProxyLogging._bill_parked_stream_on_failure_row(request_data, stream):
             return True
@@ -5328,6 +5352,8 @@ class ProxyLogging:
             or ProxyLogging._refusable_stream_recorder(request_data, upstream) is None
         ):
             await ProxyLogging._record_served_stream_output(request_data, served_chunks)
+            ProxyLogging.drop_unfinished_chat_stream_dispatch(request_data, upstream)
+            ProxyLogging._bill_failure_on_parked_stream_success(request_data)
             ProxyLogging.fire_deferred_stream_logging(request_data)
             return
         ProxyLogging._refuse_stream_its_failure_log_billed(request_data)
@@ -5338,6 +5364,19 @@ class ProxyLogging:
         logging_obj: Final = request_data.get("litellm_logging_obj")
         if isinstance(logging_obj, Logging) and logging_obj.failure_dispatched_for_current_attempt:
             logging_obj.refuse_stream_success()
+
+    @staticmethod
+    def drop_unfinished_chat_stream_dispatch(request_data: Mapping[str, object], provider_stream: object) -> None:
+        """A chat stream bridged to the Responses API parks its inner stream's dispatch before the chat wrapper
+        finishes, where a plain chat stream parks nothing, so a stream cut off there ends as a plain one would."""
+        if not isinstance(getattr(provider_stream, "chunks", None), list):
+            return
+        match request_data.get("litellm_logging_obj"):
+            case Logging(_deferred_stream_complete_args=(BilledRoundsDispatch() as billed,)) as logging_obj:
+                billed.dispatch.close()
+                logging_obj._deferred_stream_complete_args = None  # pyright: ignore[reportAttributeAccessIssue]  # slot parked by the stream iterators
+            case _:
+                return
 
     @staticmethod
     def _refuse_unparked_stream(
@@ -10198,6 +10237,8 @@ async def get_available_models_for_user(
         List of model names available to the user
     """
     from litellm.proxy.auth.auth_checks import (
+        personal_key_owner_model_access_applies,
+        personal_key_owner_visible_models,
         personal_key_team_model_access_applies,
         personal_key_team_visible_models,
     )
@@ -10268,9 +10309,7 @@ async def get_available_models_for_user(
     )
 
     key_model_names: Final = cast("list[str]", user_api_key_dict.models)  # cast-ok: key models are a string array
-    key_model_check_skipped: Final = (
-        bool(user_api_key_dict.config) or SpecialModelNames.all_team_models.value in key_model_names
-    )
+    key_model_check_skipped: Final = SpecialModelNames.all_team_models.value in key_model_names
     granted_key_models: Final = (
         (
             *key_models,
@@ -10298,9 +10337,9 @@ async def get_available_models_for_user(
         only_model_access_groups=only_model_access_groups,
         team_id=effective_team_id,
     )
-    all_models: Final = (
+    owner_filtered_models: Final = (
         list(
-            await personal_key_team_visible_models(
+            await personal_key_owner_visible_models(
                 models=complete_models,
                 user_api_key_dict=user_api_key_dict,
                 llm_router=llm_router,
@@ -10309,8 +10348,27 @@ async def get_available_models_for_user(
                 proxy_logging_obj=proxy_logging_obj,
             )
         )
-        if personal_key_team_model_access_applies(user_api_key_dict)
+        if personal_key_owner_model_access_applies(
+            user_api_key_dict=user_api_key_dict,
+            requested_team_object=requested_team_object,
+            key_models=key_models,
+            team_models=team_models,
+        )
         else complete_models
+    )
+    all_models: Final = (
+        list(
+            await personal_key_team_visible_models(
+                models=owner_filtered_models,
+                user_api_key_dict=user_api_key_dict,
+                llm_router=llm_router,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+            )
+        )
+        if personal_key_team_model_access_applies(user_api_key_dict)
+        else owner_filtered_models
     )
 
     agent_visible: Final = await _agent_access_group_visible_models(
