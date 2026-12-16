@@ -281,9 +281,7 @@ def _boot(stack: ExitStack, gateway: Gateway, directory: Path, config: Path) -> 
     results: Final = Path(os.environ.get("INTEGRATION_RESULTS_DIR", str(directory)))
     earlier: Final = frozenset(results.glob("owned-proxy-*.log"))
     try:
-        return Booted(
-            stack.enter_context(owned_proxy(gateway, directory, {}, config=config, state=OwnedState.PRIVATE))
-        )
+        return Booted(stack.enter_context(owned_proxy(gateway, directory, {}, config=config, state=OwnedState.PRIVATE)))
     except AssertionError:
         return BootFailed(_boot_failure(frozenset(results.glob("owned-proxy-*.log")) - earlier))
 

@@ -233,15 +233,19 @@ def _encoded(message_id: int, operation: str, payload: object, controls: object 
     return bytes(encode(message))
 
 
+def _partial_attribute(name: str, values: tuple[str, ...]) -> PartialAttribute:
+    attribute: Final = PartialAttribute()
+    attribute["type"] = AttributeDescription(name)
+    encoded_values: Final = Vals()
+    encoded_values.extend(AttributeValue(value.encode()) for value in values)
+    attribute["vals"] = encoded_values
+    return attribute
+
+
 def _entry_message(message_id: int, dn: str, attributes: tuple[tuple[str, tuple[str, ...]], ...]) -> bytes:
     listed: Final = PartialAttributeList()
     for position, (name, values) in enumerate(attributes):
-        attribute = PartialAttribute()
-        attribute["type"] = AttributeDescription(name)
-        encoded_values = Vals()
-        encoded_values.extend(AttributeValue(value.encode()) for value in values)
-        attribute["vals"] = encoded_values
-        listed.setComponentByPosition(position, attribute)
+        listed.setComponentByPosition(position, _partial_attribute(name, values))
     entry: Final = SearchResultEntry()
     entry["object"] = LDAPDN(dn)
     entry["attributes"] = listed
@@ -257,12 +261,12 @@ def _done(message_id: int, code: int, controls: object = None) -> bytes:
 
 
 def _paging(controls: tuple[object, ...]) -> tuple[int, int] | None:
-    for control in controls:
-        if str(control["controlType"]) == PAGED_RESULTS:
-            value, _ = decoder.decode(bytes(control["controlValue"]), asn1Spec=RealSearchControlValue())
-            cookie = bytes(value["cookie"])
-            return max(1, int(value["size"])), int(cookie) if cookie else 0
-    return None
+    paged: Final = next((control for control in controls if str(control["controlType"]) == PAGED_RESULTS), None)
+    if paged is None:
+        return None
+    value, _ = decoder.decode(bytes(paged["controlValue"]), asn1Spec=RealSearchControlValue())
+    cookie: Final = bytes(value["cookie"])
+    return max(1, int(value["size"])), int(cookie) if cookie else 0
 
 
 async def _read_message(reader: asyncio.StreamReader) -> bytes | None:
@@ -339,23 +343,25 @@ class LDAPPeer:
             raise
 
     async def _converse(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        while (data := await _read_message(reader)) is not None:
-            message, _ = decoder.decode(data, asn1Spec=REQUEST_SPEC)
-            message_id = int(message["messageID"])
-            operation = message["protocolOp"].getName()
-            component = message["protocolOp"].getComponent()
-            controls = tuple(message["controls"]) if message["controls"].isValue else ()
-            match operation:
-                case "bindRequest":
-                    answer = self._answer_bind(message_id, component)
-                case "searchRequest":
-                    answer = await self._answer_search(message_id, component, controls)
-                case _:
-                    self._record(LDAPRequest(operation, "", "", "", ()))
-                    return
+        while (data := await _read_message(reader)) is not None and (answer := await self._respond(data)) is not None:
             await asyncio.sleep(self._latency_seconds)
             writer.write(answer)
             await writer.drain()
+
+    async def _respond(self, data: bytes) -> bytes | None:
+        message, _ = decoder.decode(data, asn1Spec=REQUEST_SPEC)
+        message_id: Final = int(message["messageID"])
+        operation: Final = message["protocolOp"].getName()
+        component: Final = message["protocolOp"].getComponent()
+        controls: Final = tuple(message["controls"]) if message["controls"].isValue else ()
+        match operation:
+            case "bindRequest":
+                return self._answer_bind(message_id, component)
+            case "searchRequest":
+                return await self._answer_search(message_id, component, controls)
+            case _:
+                self._record(LDAPRequest(operation, "", "", "", ()))
+                return None
 
     def _answer_bind(self, message_id: int, component: object) -> bytes:
         request: Final = bind_request_to_dict(component)
