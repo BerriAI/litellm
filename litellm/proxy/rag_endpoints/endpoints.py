@@ -377,7 +377,7 @@ def _forwarded_store_credentials(
 
 
 def _with_body_drop_params(request_data: Mapping[str, object], body: Mapping[str, object]) -> Mapping[str, object]:
-    if body.get("drop_params") is not True:
+    if body.get("drop_params", body.get("best_effort")) is not True:
         return request_data
     return MappingProxyType({**request_data, "drop_params": True})
 

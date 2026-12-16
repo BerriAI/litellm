@@ -399,8 +399,8 @@ async def _count_tokens(
     from litellm.proxy.proxy_server import count_request_tokens, general_settings_view, llm_router, proxy_config
 
     try:
-        request_data: Final = await read_request_body(request=request)
-        data: Final[dict[str, JsonValue]] = {**request_data}
+        request_data: Final[Mapping[str, JsonValue]] = await read_request_body(request=request)
+        data: Final = {**request_data}
         apply_best_effort_alias(data)
 
         # Extract required fields
