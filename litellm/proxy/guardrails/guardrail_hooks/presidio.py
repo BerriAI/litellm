@@ -100,7 +100,7 @@ from litellm.types.proxy.guardrails.guardrail_hooks.presidio import (
     PresidioAnalyzeRequest,
     PresidioAnalyzeResponseItem,
 )
-from litellm.types.utils import ChatCompletionMessageToolCall, Delta, GuardrailStatus, Message, StreamingChoices
+from litellm.types.utils import ChatCompletionMessageToolCall, Choices, Delta, GuardrailStatus, Message, StreamingChoices
 from litellm.utils import (
     EmbeddingResponse,
     ImageResponse,
@@ -2155,12 +2155,27 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             message: Message | None = getattr(choice, "message", None)
             if message is not None and held_text.get(choice.index):
                 message.content = held_text[choice.index] + (message.content or "")
+        last_text: Final = {
+            choice.index: self._unmask_pii_text(
+                choice.message.content,
+                dict(
+                    _last_text_pii_tokens(
+                        choice.message.content, pii_tokens, streamed_tokens.get(choice.index, frozenset())
+                    )
+                ),
+            )
+            for choice in assembled_model_response.choices
+            if isinstance(choice, Choices) and isinstance(choice.message.content, str)
+        }
 
         await self._process_response_for_pii(
             response=assembled_model_response,
             request_data=request_data,
             mode="unmask",
         )
+        for choice in assembled_model_response.choices:
+            if isinstance(choice, Choices) and choice.index in last_text:
+                choice.message.content = last_text[choice.index]
 
         mock_response_stream: Final = convert_model_response_to_streaming(assembled_model_response)
         for held_chunk in _held_text_chunk(

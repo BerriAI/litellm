@@ -5230,6 +5230,31 @@ async def test_output_parse_pii_streaming_restores_a_cut_off_placeholder_to_the_
     assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "Bob Stone met Alice Brenner"
 
 
+@pytest.mark.asyncio
+async def test_output_parse_pii_streaming_restores_a_cut_off_placeholder_before_a_tool_call_to_the_name_not_streamed_yet():
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
+    tool_call: Final = ChatCompletionDeltaToolCall(
+        id="call_1", type="function", index=0, function=Function(name="save_contact", arguments="{}")
+    )
+
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        yield _chat_text_chunk("<PERSON_2> met ")
+        yield _chat_text_chunk("<PERSON")
+        yield _chat_text_chunk(None, tool_calls=[tool_call])
+        yield _chat_text_chunk(None, finish_reason="tool_calls")
+
+    chunks: Final = [
+        chunk
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+            response=upstream(),
+            request_data={"metadata": {"pii_tokens": {"<PERSON_2>": "Bob Stone", "<PERSON_1>": "Alice Brenner"}}},
+        )
+    ]
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "Bob Stone met Alice Brenner"
+
+
 async def _unmasked_stream_text(upstream_chunks: Sequence[ModelResponseStream]) -> list[str | None]:
     guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
 
