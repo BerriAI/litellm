@@ -2696,6 +2696,16 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         ),
     )
 
+    team_guardrails_resolve_os_environ: bool = Field(
+        False,
+        strict=True,
+        description="Resolve os.environ/ references in the api_key and api_base of team-submitted guardrails, as config guardrails do. When false, those values stay as submitted.",
+    )
+    team_guardrails_apply_to_all_teams: bool = Field(
+        False,
+        strict=True,
+        description="Run a team-submitted guardrail on every team's requests. When false, it runs only on requests whose key belongs to the submitting team. A change applies to loaded guardrails at their next sync from the database.",
+    )
     ldap_sync: LDAPSyncSettings | None = Field(
         None,
         description="Periodically synchronize LDAP groups to teams and existing users' memberships. Requires Redis.",
@@ -4287,6 +4297,7 @@ class ProxyException(Exception):
         headers: dict[str, str] | None = None,
         openai_code: str | None = None,  # maps to 'code'  in openai
         provider_specific_fields: dict[str, object] | None = None,
+        keep_status: bool = False,
     ):
         self.message = str(message)
         super().__init__(self.message)
@@ -4303,7 +4314,7 @@ class ProxyException(Exception):
                     headers[k] = str(v)
         self.headers = headers or {}
         self.provider_specific_fields = provider_specific_fields
-        self.code = proxy_exception_status_code(self.message, self.code)
+        self.code = self.code if keep_status else proxy_exception_status_code(self.message, self.code)
 
     def to_dict(self) -> dict:
         """Converts the ProxyException instance to a dictionary."""

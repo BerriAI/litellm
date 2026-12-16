@@ -3378,6 +3378,10 @@
       "createUser": "创建用户",
       "searchHelp": "通过邮箱或用户 ID 搜索用户"
     },
+    "sendInviteEmail": {
+      "label": "将密钥通过邮件发送给其所有者",
+      "tooltip": "将新密钥发送到所有者的邮箱地址。需要在代理上配置邮件通知，并且该用户已设置邮箱"
+    },
     "agent": {
       "label": "选择智能体",
       "placeholder": "选择智能体",

@@ -10,8 +10,9 @@ import sys
 import threading
 import time
 import wave
-from collections.abc import Callable, Collection, Mapping, Set
+from collections.abc import Callable, Collection, Iterator, Mapping, Set
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from itertools import chain
 from queue import SimpleQueue
 from typing import Final, Literal, cast
@@ -43,7 +44,9 @@ from litellm.litellm_core_utils.token_counter import (
     _get_extrapolating_count_function,
     _get_tiktoken_count_function,
     _resolve_exact_count,
+    _stated_capability,
     calculate_img_tokens,
+    deployment_input_tokens,
     estimate_image_tokens,
     estimate_media_block_tokens,
     has_only_text_content,
@@ -3639,6 +3642,115 @@ def test_non_openai_models_keep_pricing_pdf_pages_as_claude_renders_them(model: 
     assert _pdf_cost(model, _pdf_base64((_REVENUE_LINE,))) == _text_cost(model, _REVENUE_LINE) + 1534
 
 
+_BEDROCK_DEEPSEEK_R1_MODELS: Final = ("bedrock/us.deepseek.r1-v1:0", "bedrock/converse/deepseek.r1-v1:0")
+
+
+@pytest.mark.parametrize(
+    "wrap", [_as_pdf_document, _as_pdf_file, _as_pdf_tool_result], ids=["document", "file", "tool_result"]
+)
+@pytest.mark.parametrize("model", _BEDROCK_DEEPSEEK_R1_MODELS)
+def test_a_text_only_model_that_reads_pdfs_prices_each_page_as_its_text_with_no_page_image(
+    model: str, wrap: Callable[[str], Mapping[str, object]]
+):
+    """Bedrock DeepSeek R1 reads a PDF as its page text and bills no page image: on 2026-12-08 Converse billed
+    us.deepseek.r1-v1:0 125 for one sparse text page and 59 for one scanned page, against 13 for the bare prompt.
+
+    Before the fix R1 got Claude's pricing, about 1600 tokens for the sparse page.
+    """
+    assert _pdf_cost(model, _pdf_base64((_REVENUE_LINE,)), wrap) == _text_cost(model, _REVENUE_LINE)
+    assert _pdf_cost(model, _pdf_base64((_REVENUE_LINE, _HEADCOUNT_LINE)), wrap) == _text_cost(
+        model, _REVENUE_LINE, _HEADCOUNT_LINE
+    )
+    assert _pdf_cost(model, _pdf_base64(("",)), wrap) == 0
+    scanned_page: Final = _pdf_base64(("",), xobjects=(_ONE_PIXEL_IMAGE,), drawing=_DRAW_X0)
+    assert _pdf_cost(model, scanned_page, wrap) == 0
+
+
+@pytest.mark.parametrize("model", _BEDROCK_DEEPSEEK_R1_MODELS)
+def test_a_text_only_model_that_reads_pdfs_adds_the_document_wrapper_once_per_pdf(model: str):
+    """Bedrock wraps each PDF R1 reads in about 46 tokens: on 2026-12-08 Converse billed us.deepseek.r1-v1:0 59 for
+    a prompt with one scanned page and 13 for the same prompt with no document."""
+    prompt: Final = {"type": "text", "text": "Summarize this document in one word."}
+    without_pdf: Final = _count_user_content([prompt], model)
+    blank_pdf: Final = _as_pdf_document(_pdf_base64(("",)))
+
+    assert _count_user_content([prompt, blank_pdf], model) - without_pdf == 46
+    assert _count_user_content([prompt, blank_pdf, blank_pdf], model) - without_pdf == 92
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "blank_page_cost"),
+    [
+        ({"supports_pdf_input": True, "supports_vision": False}, 0),
+        ({"supports_pdf_input": True}, 1534),
+        ({"supports_pdf_input": True, "supports_vision": True}, 1534),
+        ({"supports_vision": False}, 1534),
+        ({"supports_pdf_input": False, "supports_vision": False}, 1534),
+    ],
+    ids=["reads-pdfs-sees-no-images", "reads-pdfs", "reads-pdfs-and-images", "sees-no-images", "reads-neither"],
+)
+def test_only_a_model_stated_to_read_pdfs_but_see_no_images_prices_pages_as_text(
+    monkeypatch: pytest.MonkeyPatch, capabilities: Mapping[str, bool], blank_page_cost: int
+):
+    monkeypatch.setitem(litellm.model_cost, "my-pdf-model", {"litellm_provider": "bedrock", **capabilities})
+
+    assert _pdf_cost("bedrock/my-pdf-model", _pdf_base64(("",))) == blank_page_cost
+
+
+@dataclass(frozen=True, slots=True)
+class _ReadCountingCostMap(Mapping[str, object]):
+    rows: Mapping[str, object]
+    reads: SimpleQueue[str]
+
+    def __getitem__(self, key: str) -> object:
+        self.reads.put(key)
+        return self.rows[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.rows)
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+
+_HI: Final = ({"role": "user", "content": [{"type": "text", "text": "hi"}]},)
+
+
+def _counts_and_cost_map_reads_behind(monkeypatch: pytest.MonkeyPatch, prefix: str) -> tuple[tuple[int, int], int]:
+    reads: Final = SimpleQueue[str]()
+    with monkeypatch.context() as patched:
+        patched.setattr(litellm, "model_cost", _ReadCountingCostMap(litellm.model_cost, reads))
+        counts: Final = (
+            token_counter_new(model=f"{prefix}gpt-4o", messages=list(_HI)),
+            _pdf_cost(prefix + _BEDROCK_DEEPSEEK_R1_MODELS[0], _pdf_base64((_REVENUE_LINE,))),
+        )
+    return counts, reads.qsize()
+
+
+def test_a_model_name_with_thousands_of_leading_segments_reads_no_more_cost_map_rows_than_a_shorter_one(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    expected: Final = (
+        token_counter_new(model="gpt-4o", messages=list(_HI)),
+        _text_cost(_BEDROCK_DEEPSEEK_R1_MODELS[0], _REVENUE_LINE),
+    )
+    shorter_counts, shorter_reads = _counts_and_cost_map_reads_behind(monkeypatch, "a/" * 1_024)
+    longer_counts, longer_reads = _counts_and_cost_map_reads_behind(monkeypatch, "a/" * 32_768)
+
+    assert shorter_counts == longer_counts == expected
+    assert longer_reads <= shorter_reads
+
+
+def test_every_cost_map_row_is_still_found_behind_a_routing_prefix():
+    missed: Final = tuple(
+        key
+        for key, entry in litellm.model_cost.items()
+        if _stated_capability(f"router/{key}", "litellm_provider") != entry.get("litellm_provider")
+    )
+
+    assert missed == ()
+
+
 def test_messages_reach_token_count_prices_pdf_pages_like_token_counter():
     from litellm.litellm_core_utils.token_counter import messages_reach_token_count
 
@@ -3794,6 +3906,16 @@ def test_repricing_inline_pdfs_for_openai_moves_each_occurrence_by_its_page_pric
 
     assert inline_pdf_token_delta("", once, "openai") == 13 - 2 * 1534
     assert inline_pdf_token_delta("", twice, "openai") == 2 * (13 - 2 * 1534)
+
+
+def test_repricing_inline_pdfs_as_text_drops_each_page_image_and_adds_the_document_wrapper():
+    document: Final = _document(_pdf_base64((_REVENUE_LINE, "")))
+    once: Final = [{"role": "user", "content": [document]}]
+    twice: Final = [{"role": "user", "content": [document, document]}]
+
+    assert inline_pdf_token_delta("", once, "text") == 46 - 2 * 1534
+    assert inline_pdf_token_delta("", twice, "text") == 2 * (46 - 2 * 1534)
+    assert inline_pdf_token_delta(_BEDROCK_DEEPSEEK_R1_MODELS[0], once, "claude") == 2 * 1534 - 46
 
 
 def _web_fetch_of(document: Mapping[str, object]) -> dict[str, object]:
@@ -4025,6 +4147,87 @@ def test_image_estimate_uses_model_resolution_and_detail(
     model: str, width: int, height: int, detail: str, expected: int
 ) -> None:
     assert estimate_image_tokens(model, _png_data_url(width, height), detail) == expected
+
+
+# Voyage bills one token per 560 pixels and each image as 50,000 to 2,000,000 pixels, verified 2026-12-12:
+# https://docs.voyageai.com/docs/multimodal-embeddings and https://docs.voyageai.com/docs/pricing
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (_png_data_url(1024, 768), 1405),
+        (_png_data_url(100, 100), 90),
+        (_png_data_url(4000, 4000), 3572),
+        ("https://example.com/photo.png", 90),
+        ("data:image/png;base64,AAAA", 3572),
+    ],
+    ids=["mid_size", "below_billed_minimum", "above_billed_maximum", "remote_url", "unreadable_inline"],
+)
+def test_voyage_image_estimate_follows_voyage_pixel_billing(data: str, expected: int) -> None:
+    assert estimate_image_tokens(("voyage/voyage-multimodal-3.5",), data) == expected
+
+
+def _jpeg_data_url_behind_metadata(width: int, height: int, segments: int, segment_bytes: int = 65_533) -> str:
+    output: Final = io.BytesIO()
+    Image.new("RGB", (width, height)).save(output, format="JPEG")
+    jpeg: Final = output.getvalue()
+    decoy_frame: Final = b"\xff\xc0\x00\x11\x08\x00\x10\x00\x10"
+    payload: Final = (decoy_frame + b"\0" * segment_bytes)[:segment_bytes]
+    metadata: Final = (b"\xff\xe1" + (segment_bytes + 2).to_bytes(2, "big") + payload) * segments
+    return "data:image/jpeg;base64," + base64.b64encode(jpeg[:2] + metadata + jpeg[2:]).decode()
+
+
+@pytest.mark.parametrize("model", ["voyage/voyage-multimodal-3.5", "gpt-6-astra", "claude-haiku-5-5"])
+def test_image_estimate_reads_a_jpeg_size_behind_large_metadata(model: str) -> None:
+    behind_metadata: Final = _jpeg_data_url_behind_metadata(1024, 768, segments=16)
+    assert estimate_image_tokens(model, behind_metadata) == estimate_image_tokens(model, _png_data_url(1024, 768))
+
+
+@pytest.mark.parametrize("model", ["voyage/voyage-multimodal-3.5", "gpt-6-astra", "claude-haiku-5-5"])
+@pytest.mark.parametrize("length", [3, 21], ids=["after_start_marker", "after_second_marker"])
+def test_image_estimate_treats_a_jpeg_cut_off_at_a_marker_as_unreadable(model: str, length: int) -> None:
+    output: Final = io.BytesIO()
+    Image.new("RGB", (1024, 768)).save(output, format="JPEG")
+    truncated: Final = "data:image/jpeg;base64," + base64.b64encode(output.getvalue()[:length]).decode()
+    assert estimate_image_tokens(model, truncated) == estimate_image_tokens(model, "data:image/png;base64,AAAA")
+
+
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        {"model": "voyage/voyage-multimodal-3.5"},
+        {"model": "voyage-multimodal-3.5", "custom_llm_provider": "voyage"},
+    ],
+    ids=["prefixed_model", "bare_model_with_provider"],
+)
+def test_routing_counts_a_voyage_photo_by_its_pixels_however_the_deployment_names_its_provider(
+    litellm_params: dict[str, str],
+) -> None:
+    deployment: Final = {"model_name": "photos", "litellm_params": {**litellm_params, "api_key": "k"}}
+    photo: Final = [{"content": [{"type": "image_base64", "image_base64": _png_data_url(1024, 768)}]}]
+    counted: Final = deployment_input_tokens(None, photo, (deployment,))(deployment)
+    assert 1405 <= counted < 1405 + 50
+
+
+def test_routing_admits_a_remote_voyage_image_under_a_deployment_tpm_main_admitted() -> None:
+    deployment: Final = {
+        "model_name": "photos",
+        "litellm_params": {"model": "voyage/voyage-multimodal-3.5", "api_key": "k", "tpm": 2000},
+    }
+    remote: Final = [{"content": [{"type": "image_url", "image_url": "https://example.com/photo.png"}]}]
+    counted: Final = deployment_input_tokens(None, remote, (deployment,))(deployment)
+    assert 90 <= counted < 90 + 50
+
+
+def test_routing_counts_a_voyage_content_photo_by_its_pixels_beside_a_text_that_starts_with_data() -> None:
+    deployment: Final = {
+        "model_name": "photos",
+        "litellm_params": {"model": "voyage/voyage-multimodal-3.5", "api_key": "k"},
+    }
+    label: Final = "data: a label"
+    photo: Final = {"content": [{"type": "image_base64", "image_base64": _png_data_url(1024, 768)}]}
+    label_only: Final = deployment_input_tokens(None, [label], (deployment,))(deployment)
+    counted: Final = deployment_input_tokens(None, [label, photo], (deployment,))(deployment)
+    assert 1405 <= counted - label_only < 1405 + 50
 
 
 # Billed tokens measured 2026-12-11: api.cohere.com /v2/embed meta.billed_units.image_tokens, Bedrock
