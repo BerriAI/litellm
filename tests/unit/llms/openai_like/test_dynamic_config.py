@@ -255,6 +255,20 @@ class TestToolParamsFollowTheModelMap:
 
         assert not self._model_group_supports_function_calling("embed-model", "tools_map")
 
+    def test_an_unlisted_model_deployment_takes_only_the_tool_flag_from_a_routed_provider(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        provider: Final = _provider("tools_map", provider_info={"supports_reasoning": True})
+        monkeypatch.setitem(JSONProviderRegistry._providers, "tools_map", provider)
+        router: Final = Router(
+            model_list=[{"model_name": "group", "litellm_params": {"model": "tools_map/new-model", "api_key": "fake"}}]
+        )
+
+        (model_info,) = router.registry().group("group", field="deployment_model_info")
+
+        assert model_info["supports_function_calling"] is True
+        assert model_info.get("supports_reasoning") is not True
+
     def test_a_row_the_map_cannot_read_drops_tools(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setitem(litellm.model_cost, "tools_map/unreadable-model", "not a model row")
         config: Final = self._registered_config("tools_map", monkeypatch)

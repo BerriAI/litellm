@@ -8543,12 +8543,12 @@ def _build_model_info(
     )
     _model_info: Final = looked_up.value if isinstance(looked_up, FailedLookup) else looked_up
 
-    from litellm.llms.openai_like.dynamic_config import unlisted_chat_model_provider
+    from litellm.llms.openai_like.dynamic_config import unlisted_chat_model_tool_info
 
-    provider_info: Final = get_provider_info(
-        model=model,
-        custom_llm_provider=custom_llm_provider
-        or unlisted_chat_model_provider(model, _model_info.get("litellm_provider")),
+    provider_info: Final = (
+        get_provider_info(model=model, custom_llm_provider=custom_llm_provider)
+        if custom_llm_provider
+        else unlisted_chat_model_tool_info(model, _model_info.get("litellm_provider"))
     )
     if provider_info:
         for key, value in provider_info.items():

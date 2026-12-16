@@ -75,11 +75,11 @@ def provider_info_for_model(model: str, provider: SimpleProviderConfig) -> Provi
     return {**provider.provider_info, "supports_function_calling": True}
 
 
-def unlisted_chat_model_provider(model: str, provider: str | None) -> str | None:
+def unlisted_chat_model_tool_info(model: str, provider: str | None) -> ProviderSpecificModelInfo | None:
     json_provider: Final = JSONProviderRegistry.get(provider) if provider else None
     if json_provider is None or _listed_or_not_chat(model, json_provider.slug):
         return None
-    return json_provider.slug
+    return {"supports_function_calling": json_provider.provider_info.get("supports_function_calling", True)}
 
 
 def _flattened_messages(
