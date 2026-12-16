@@ -21767,6 +21767,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/agents/identity/providers/spiffe": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Spiffe Agent Identity Providers */
+        get: operations["get_spiffe_agent_identity_providers_v1_agents_identity_providers_spiffe_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/agents/make_public": {
         parameters: {
             query?: never;
@@ -28495,7 +28512,7 @@ export interface components {
             /** Extra Headers */
             extra_headers?: string[] | null;
             /** Identity */
-            identity?: components["schemas"]["EntraIdentityConfig"] | components["schemas"]["OktaIdentityConfig"] | null;
+            identity?: components["schemas"]["EntraIdentityConfig"] | components["schemas"]["OktaIdentityConfig"] | components["schemas"]["SpiffeIdentityConfig"] | null;
             kill_switch?: components["schemas"]["AgentKillSwitchConfig"] | null;
             /** Litellm Params */
             litellm_params?: {
@@ -28601,7 +28618,7 @@ export interface components {
              * Provider
              * @enum {string}
              */
-            provider: "microsoft_entra" | "okta";
+            provider: "microsoft_entra" | "okta" | "spiffe";
             /**
              * Required Roles
              * @default []
@@ -46244,7 +46261,7 @@ export interface components {
             /** Extra Headers */
             extra_headers?: string[] | null;
             /** Identity */
-            identity?: components["schemas"]["EntraIdentityConfig"] | components["schemas"]["OktaIdentityConfig"] | null;
+            identity?: components["schemas"]["EntraIdentityConfig"] | components["schemas"]["OktaIdentityConfig"] | components["schemas"]["SpiffeIdentityConfig"] | null;
             kill_switch?: components["schemas"]["AgentKillSwitchConfig"] | null;
             /** Litellm Params */
             litellm_params?: {
@@ -52733,6 +52750,25 @@ export interface components {
              * @default 0
              */
             total_tokens: number;
+        };
+        /** SpiffeAgentIssuer */
+        SpiffeAgentIssuer: {
+            /** Issuer */
+            issuer: string;
+            /** Trust Domain */
+            trust_domain: string;
+        };
+        /** SpiffeIdentityConfig */
+        SpiffeIdentityConfig: {
+            /** Issuer */
+            issuer: string;
+            /**
+             * Provider
+             * @constant
+             */
+            provider: "spiffe";
+            /** Spiffe Id */
+            spiffe_id: string;
         };
         /** StandardLoggingHeuristicV2Forecast */
         StandardLoggingHeuristicV2Forecast: {
@@ -90408,6 +90444,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": string[];
+                };
+            };
+        };
+    };
+    get_spiffe_agent_identity_providers_v1_agents_identity_providers_spiffe_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpiffeAgentIssuer"][];
                 };
             };
         };

@@ -149,6 +149,71 @@ def test_a_jwt_issuer_must_name_an_audience_or_opt_out_of_one_but_never_both(
         JWTIssuerConfig(**fields)
 
 
+@pytest.mark.parametrize("trust_domain", ("example.org", "a-b_c.0-9"))
+def test_a_spiffe_issuer_loads_with_a_bare_lowercase_trust_domain(trust_domain):
+    from litellm.proxy._types import JWTIssuerConfig
+
+    config = JWTIssuerConfig(issuer="https://spire.example", audience="litellm", spiffe_trust_domain=trust_domain)
+
+    assert config.spiffe_trust_domain == trust_domain
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    (
+        pytest.param({"spiffe_trust_domain": "spiffe://example.org"}, "lowercase SPIFFE trust domain", id="spiffe_id"),
+        pytest.param({"spiffe_trust_domain": "Example.org"}, "lowercase SPIFFE trust domain", id="uppercase"),
+        pytest.param({"spiffe_trust_domain": ""}, "lowercase SPIFFE trust domain", id="empty"),
+        pytest.param({"spiffe_trust_domain": "example.org:8443"}, "lowercase SPIFFE trust domain", id="port"),
+        pytest.param({"spiffe_trust_domain": "example.org\n"}, "lowercase SPIFFE trust domain", id="newline"),
+        pytest.param({"spiffe_trust_domain": "a" * 256}, "lowercase SPIFFE trust domain", id="too_long"),
+        pytest.param(
+            {"spiffe_trust_domain": "example.org", "audience": None, "disable_audience_validation": True},
+            "needs audience validation",
+            id="audience_validation_off",
+        ),
+    ),
+)
+def test_a_spiffe_issuer_that_cannot_be_trusted_fails_to_load(fields, message):
+    from litellm.proxy._types import JWTIssuerConfig
+
+    with pytest.raises(ValidationError, match=message):
+        JWTIssuerConfig(**{"issuer": "https://spire.example", "audience": "litellm", **fields})
+
+
+def test_a_spiffe_agent_issuer_loads_with_its_trust_domain():
+    from litellm.proxy._types import JWTIssuerConfig
+
+    config = JWTIssuerConfig(
+        issuer="https://spire.example",
+        audience="litellm",
+        spiffe_trust_domain="example.org",
+        agent_identity_provider="spiffe",
+    )
+
+    assert (config.agent_identity_provider, config.spiffe_trust_domain) == ("spiffe", "example.org")
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    (
+        pytest.param({}, "agent_identity_provider: spiffe needs spiffe_trust_domain", id="no_trust_domain"),
+        pytest.param(
+            {"spiffe_trust_domain": "example.org", "okta_org": "acme"},
+            "okta_org needs agent_identity_provider: okta",
+            id="okta_org",
+        ),
+    ),
+)
+def test_a_spiffe_agent_issuer_that_cannot_bind_agents_fails_to_load(fields, message):
+    from litellm.proxy._types import JWTIssuerConfig
+
+    with pytest.raises(ValidationError, match=message):
+        JWTIssuerConfig(
+            **{"issuer": "https://spire.example", "audience": "litellm", "agent_identity_provider": "spiffe", **fields}
+        )
+
+
 @pytest.mark.parametrize("sent", (True, False))
 def test_a_boolean_spend_reset_is_refused_rather_than_read_as_a_number(sent):
     with pytest.raises(ValidationError):
@@ -286,13 +351,16 @@ def test_management_requests_leave_omitted_rate_limits_unset(
     assert request.model_dump(include={"rpm_limit", "tpm_limit"}, exclude_unset=True) == {}
 
 
-@pytest.mark.parametrize(("response_model", "identifiers"), (
-    (GenerateKeyResponse, {"key": "sk-test"}),
-    (NewUserResponse, {"key": "sk-test"}),
-    (LiteLLM_TeamTable, {"team_id": "team-test"}),
-    (LiteLLM_UserTable, {"user_id": "user-test"}),
-    (LiteLLM_BudgetTable, {"budget_id": "budget-test"}),
-))
+@pytest.mark.parametrize(
+    ("response_model", "identifiers"),
+    (
+        (GenerateKeyResponse, {"key": "sk-test"}),
+        (NewUserResponse, {"key": "sk-test"}),
+        (LiteLLM_TeamTable, {"team_id": "team-test"}),
+        (LiteLLM_UserTable, {"user_id": "user-test"}),
+        (LiteLLM_BudgetTable, {"budget_id": "budget-test"}),
+    ),
+)
 def test_existing_negative_rate_limits_remain_readable(
     response_model: type[BaseModel], identifiers: dict[str, str]
 ) -> None:
@@ -302,10 +370,13 @@ def test_existing_negative_rate_limits_remain_readable(
 
 
 def test_existing_customer_negative_rate_limits_remain_readable() -> None:
-    customer: Final = LiteLLM_EndUserTable.model_validate({
-        "user_id": "customer-test", "blocked": False,
-        "litellm_budget_table": {"rpm_limit": -1, "tpm_limit": -100},
-    })
+    customer: Final = LiteLLM_EndUserTable.model_validate(
+        {
+            "user_id": "customer-test",
+            "blocked": False,
+            "litellm_budget_table": {"rpm_limit": -1, "tpm_limit": -100},
+        }
+    )
     assert customer.litellm_budget_table is not None
     assert customer.litellm_budget_table.rpm_limit == -1
     assert customer.litellm_budget_table.tpm_limit == -100
@@ -560,6 +631,8 @@ def test_change_password_request_passwords_hidden_from_repr():
     for rendered in (repr(request), str(request)):
         assert "hunter2hunter2" not in rendered
         assert "NewP@ssw0rd-2026" not in rendered
+
+
 @pytest.mark.parametrize("versions", [[], ["2099-01-01"]])
 def test_mcp_advertised_versions_reject_unavailable_revisions(versions):
     from pydantic import ValidationError
@@ -574,7 +647,12 @@ def test_mcp_advertised_versions_reject_unavailable_revisions(versions):
 def test_mcp_metadata_rejects_unavailable_upstream_protocol(revision):
     from litellm.proxy._types import NewMCPServerRequest, UpdateMCPServerRequest
 
-    payload = {"server_id": "test", "transport": "http", "url": "https://example.com/mcp", "mcp_info": {"protocol_version": revision}}
+    payload = {
+        "server_id": "test",
+        "transport": "http",
+        "url": "https://example.com/mcp",
+        "mcp_info": {"protocol_version": revision},
+    }
     for model in (NewMCPServerRequest, UpdateMCPServerRequest):
         with pytest.raises(ValidationError):
             model.model_validate(payload)
@@ -696,7 +774,10 @@ def test_an_enabled_stdio_mcp_server_still_needs_a_command_and_args(monkeypatch,
 def test_an_http_mcp_server_is_unaffected_by_the_stdio_flag(monkeypatch, request_model):
     monkeypatch.delenv("LITELLM_ENABLE_MCP_STDIO", raising=False)
 
-    assert request_model(server_id="http-1", transport="http", url="https://mcp.example.com").url == "https://mcp.example.com"
+    assert (
+        request_model(server_id="http-1", transport="http", url="https://mcp.example.com").url
+        == "https://mcp.example.com"
+    )
     with pytest.raises(ValidationError, match="url or spec_path is required"):
         request_model(server_id="http-1", transport="http")
 
@@ -709,10 +790,14 @@ def test_a_non_mapping_mcp_server_payload_gets_a_validation_error(request_model)
 
 @pytest.mark.parametrize("request_model", MCP_SERVER_REQUESTS)
 def test_modern_http_upstream_protocol_is_available(request_model):
-    parsed = request_model.model_validate({
-        "server_id": "modern", "transport": "http", "url": "https://example.com/mcp",
-        "mcp_info": {"protocol_version": "2026-07-28"},
-    })
+    parsed = request_model.model_validate(
+        {
+            "server_id": "modern",
+            "transport": "http",
+            "url": "https://example.com/mcp",
+            "mcp_info": {"protocol_version": "2026-07-28"},
+        }
+    )
     assert parsed.mcp_info["protocol_version"] == "2026-07-28"
     assert parsed.transport == "http"
 

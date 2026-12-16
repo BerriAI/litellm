@@ -1778,6 +1778,63 @@ def test_okta_identity_providers_list_only_opted_in_issuers_with_audience(monkey
     assert "/v1/agents/identity/providers/okta" in LiteLLMRoutes.agent_routes.value
 
 
+def test_spiffe_identity_providers_list_opted_in_issuers_with_their_trust_domain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import JWTIssuerConfig, LiteLLM_JWTAuth, LiteLLMRoutes
+
+    issuers: Final = [
+        JWTIssuerConfig(
+            issuer="https://spire-b.example",
+            audience="api",
+            spiffe_trust_domain="b.example",
+            agent_identity_provider="spiffe",
+        ),
+        JWTIssuerConfig(
+            issuer="https://spire-a.example",
+            audience="api",
+            spiffe_trust_domain="a.example",
+            agent_identity_provider="spiffe",
+        ),
+        JWTIssuerConfig(issuer="https://spire-plain.example", audience="api", spiffe_trust_domain="plain.example"),
+        JWTIssuerConfig(
+            issuer="https://a.okta.example/oauth2/aus1", audience="api", agent_identity_provider="okta", okta_org="a"
+        ),
+    ]
+    monkeypatch.setattr(proxy_server, "litellm_jwtauth", LiteLLM_JWTAuth(issuers=issuers))
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_jwt_auth": True})
+
+    response: Final = client.get("/v1/agents/identity/providers/spiffe")
+
+    assert response.status_code == 200
+    assert response.json() == [
+        {"issuer": "https://spire-a.example", "trust_domain": "a.example"},
+        {"issuer": "https://spire-b.example", "trust_domain": "b.example"},
+    ]
+    assert (
+        _make_app_with_role(LitellmUserRoles.INTERNAL_USER).get("/v1/agents/identity/providers/spiffe").status_code
+        == 403
+    )
+    assert "/v1/agents/identity/providers/spiffe" in LiteLLMRoutes.agent_management_routes.value
+
+
+def test_spiffe_identity_providers_are_empty_when_jwt_auth_is_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import JWTIssuerConfig, LiteLLM_JWTAuth
+
+    issuer: Final = JWTIssuerConfig(
+        issuer="https://spire.example",
+        audience="api",
+        spiffe_trust_domain="a.example",
+        agent_identity_provider="spiffe",
+    )
+    monkeypatch.setattr(proxy_server, "litellm_jwtauth", LiteLLM_JWTAuth(issuers=[issuer]))
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+
+    assert client.get("/v1/agents/identity/providers/spiffe").json() == []
+
+
 @pytest.mark.parametrize(
     ("issuer", "status", "message"),
     [

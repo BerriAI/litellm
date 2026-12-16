@@ -90,6 +90,8 @@ from litellm.types.proxy.agent_identity import (
     AgentIdentityFailure,
     ManagedAgentIdentityStatus,
     OktaIdentityConfig,
+    SpiffeAgentIssuer,
+    SpiffeIdentityConfig,
     identity_config_model,
 )
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
@@ -553,6 +555,7 @@ from litellm.proxy.agent_endpoints.agent_registry import (
     global_agent_registry as AGENT_REGISTRY,
 )
 from litellm.proxy.agent_endpoints.okta_identity import okta_issuers
+from litellm.proxy.agent_endpoints.spiffe_identity import spiffe_issuers
 
 
 def _trusted_agent_issuers() -> tuple[str, ...]:
@@ -579,6 +582,17 @@ def _okta_agent_issuers() -> tuple[str, ...]:
     return tuple(sorted(issuer for issuer in okta_issuers(litellm_jwtauth) if issuer in trusted))
 
 
+def _spiffe_agent_issuers() -> tuple[SpiffeAgentIssuer, ...]:
+    from litellm.proxy.proxy_server import litellm_jwtauth
+
+    trusted: Final = _trusted_agent_issuers()
+    return tuple(
+        SpiffeAgentIssuer(issuer=issuer, trust_domain=trust_domain)
+        for issuer, trust_domain in sorted(spiffe_issuers(litellm_jwtauth).items())
+        if issuer in trusted
+    )
+
+
 def _validate_managed_identity_request(
     request: AgentConfig | PatchAgentRequest, existing: AgentResponse | None = None
 ) -> None:
@@ -588,13 +602,22 @@ def _validate_managed_identity_request(
     try:
         identity: Final = raw if isinstance(raw, AgentIdentityBinding) else AGENT_IDENTITY_CONFIG.validate_python(raw)
     except ValidationError as exc:
-        name: Final = "Okta" if identity_config_model(raw) is OktaIdentityConfig else "Entra"
+        model: Final = identity_config_model(raw)
+        name: Final = "Okta" if model is OktaIdentityConfig else "SPIFFE" if model is SpiffeIdentityConfig else "Entra"
         raise HTTPException(400, f"Invalid {name} identity configuration") from exc
     if identity.provider == "okta":
         if identity.issuer not in _okta_agent_issuers():
             raise HTTPException(
                 400,
                 "Add this issuer to litellm_jwtauth.issuers with an audience and agent_identity_provider: okta first",
+            )
+        return
+    if identity.provider == "spiffe":
+        if all(item.issuer != identity.issuer for item in _spiffe_agent_issuers()):
+            raise HTTPException(
+                400,
+                "Add this issuer to litellm_jwtauth.issuers with an audience, spiffe_trust_domain, "
+                "and agent_identity_provider: spiffe first",
             )
         return
     if identity.issuer not in _trusted_agent_issuers():
@@ -619,6 +642,18 @@ async def get_okta_agent_identity_providers(
 ) -> tuple[str, ...]:
     _check_agent_management_permission(user_api_key_dict)
     return _okta_agent_issuers()
+
+
+@router.get(
+    "/v1/agents/identity/providers/spiffe",
+    response_model=tuple[SpiffeAgentIssuer, ...],
+    tags=["[beta] A2A Agents"],
+)
+async def get_spiffe_agent_identity_providers(
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+) -> tuple[SpiffeAgentIssuer, ...]:
+    _check_agent_management_permission(user_api_key_dict)
+    return _spiffe_agent_issuers()
 
 
 @router.get("/v1/agents/{agent_id}/identity", response_model=ManagedAgentIdentityStatus, tags=("[beta] A2A Agents",))

@@ -85,6 +85,7 @@ tower-http = { version = "0.6.11", features = ["catch-panic", "cors", "decompres
 uuid.workspace = true
 
 [dev-dependencies]
+spiffe.workspace = true
 chrono.workspace = true
 jsonwebtoken = { workspace = true, features = ["rust_crypto", "use_pem"] }
 litellm-gateway = { workspace = true, features = ["test-support"] }

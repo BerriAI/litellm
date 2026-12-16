@@ -2830,6 +2830,9 @@
                   "$ref": "#/components/schemas/OktaIdentityConfig"
                 },
                 {
+                  "$ref": "#/components/schemas/SpiffeIdentityConfig"
+                },
+                {
                   "type": "null"
                 }
               ],
@@ -2997,7 +3000,8 @@
             "provider": {
               "enum": [
                 "microsoft_entra",
-                "okta"
+                "okta",
+                "spiffe"
               ],
               "title": "Provider",
               "type": "string"
@@ -4864,6 +4868,9 @@
                   "$ref": "#/components/schemas/OktaIdentityConfig"
                 },
                 {
+                  "$ref": "#/components/schemas/SpiffeIdentityConfig"
+                },
+                {
                   "type": "null"
                 }
               ],
@@ -5086,6 +5093,50 @@
             }
           },
           "title": "SpendMetrics",
+          "type": "object"
+        },
+        "SpiffeAgentIssuer": {
+          "properties": {
+            "issuer": {
+              "title": "Issuer",
+              "type": "string"
+            },
+            "trust_domain": {
+              "title": "Trust Domain",
+              "type": "string"
+            }
+          },
+          "required": [
+            "issuer",
+            "trust_domain"
+          ],
+          "title": "SpiffeAgentIssuer",
+          "type": "object"
+        },
+        "SpiffeIdentityConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "issuer": {
+              "title": "Issuer",
+              "type": "string"
+            },
+            "provider": {
+              "const": "spiffe",
+              "title": "Provider",
+              "type": "string"
+            },
+            "spiffe_id": {
+              "maxLength": 2048,
+              "title": "Spiffe Id",
+              "type": "string"
+            }
+          },
+          "required": [
+            "provider",
+            "issuer",
+            "spiffe_id"
+          ],
+          "title": "SpiffeIdentityConfig",
           "type": "object"
         },
         "ValidationError": {
@@ -6406,6 +6457,36 @@
             }
           ],
           "summary": "Get Okta Agent Identity Providers",
+          "tags": [
+            "agents"
+          ]
+        }
+      },
+      "/v1/agents/identity/providers/spiffe": {
+        "get": {
+          "operationId": "get_spiffe_agent_identity_providers_v1_agents_identity_providers_spiffe_get",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "items": {
+                      "$ref": "#/components/schemas/SpiffeAgentIssuer"
+                    },
+                    "title": "Response Get Spiffe Agent Identity Providers V1 Agents Identity Providers Spiffe Get",
+                    "type": "array"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Get Spiffe Agent Identity Providers",
           "tags": [
             "agents"
           ]

@@ -14,9 +14,11 @@ from litellm.types.proxy.agent_identity import (
     AgentExecutionMode,
     AgentIdentityBinding,
     AgentIdentityFailure,
+    AgentIdentityProviderConfig,
     AgentSubject,
     EntraIdentityConfig,
     OktaIdentityConfig,
+    SpiffeIdentityConfig,
 )
 
 _MODE: Final = TypeAdapter(AgentExecutionMode)
@@ -74,7 +76,7 @@ def raise_identity_failure(failure: AgentIdentityFailure, status_code: int = 403
 
 
 def _configuration_failure(
-    identity: EntraIdentityConfig | OktaIdentityConfig | AgentIdentityBinding | None,
+    identity: AgentIdentityProviderConfig | AgentIdentityBinding | None,
     mode: AgentExecutionMode,
     enabling_without_binding: bool,
 ) -> AgentIdentityFailure | None:
@@ -86,6 +88,8 @@ def _configuration_failure(
         return AgentIdentityFailure(
             message="Autonomous mode requires the Enterprise application service-principal object ID"
         )
+    if provider == "spiffe" and mode == "delegated":
+        return AgentIdentityFailure(message="A SPIFFE workload identity can only run an autonomous agent")
     if enabling_without_binding and (
         identity is None or isinstance(identity, AgentIdentityBinding) and not identity.active
     ):
@@ -98,6 +102,7 @@ def managed_write_fields(
     existing: AgentResponse | None,
     updated_by: str,
     okta_orgs: Mapping[str, str] = MappingProxyType({}),
+    spiffe_trust_domains: Mapping[str, str] = MappingProxyType({}),
 ) -> ManagedWriteFields | AgentIdentityFailure:
     try:
         identity: Final = (
@@ -119,7 +124,9 @@ def managed_write_fields(
         if failure is not None:
             return failure
         empty: Final[ManagedWriteFields] = {}
-        identity_fields: Final = _identity_write(identity, existing, okta_orgs) if "identity" in incoming else empty
+        identity_fields: Final = (
+            _identity_write(identity, existing, okta_orgs, spiffe_trust_domains) if "identity" in incoming else empty
+        )
         if isinstance(identity_fields, AgentIdentityFailure):
             return identity_fields
         result: Final[ManagedWriteFields] = {
@@ -133,10 +140,27 @@ def managed_write_fields(
 
 
 def _tenant(
-    identity: EntraIdentityConfig | OktaIdentityConfig, okta_orgs: Mapping[str, str]
+    identity: AgentIdentityProviderConfig, okta_orgs: Mapping[str, str], spiffe_trust_domains: Mapping[str, str]
 ) -> str | AgentIdentityFailure:
     if isinstance(identity, EntraIdentityConfig):
         return identity.tenant_id
+    if isinstance(identity, SpiffeIdentityConfig):
+        trust_domain: Final = spiffe_trust_domains.get(identity.issuer)
+        if trust_domain is None:
+            return AgentIdentityFailure(
+                message=(
+                    f"Invalid agent identity configuration: issuer {identity.issuer} "
+                    "is not opted in with agent_identity_provider: spiffe"
+                )
+            )
+        if identity.trust_domain != trust_domain:
+            return AgentIdentityFailure(
+                message=(
+                    f"Invalid agent identity configuration: {identity.spiffe_id} is not in issuer "
+                    f"{identity.issuer}'s trust domain {trust_domain}"
+                )
+            )
+        return trust_domain
     org: Final = okta_orgs.get(identity.issuer)
     if org is None:
         return AgentIdentityFailure(
@@ -148,10 +172,22 @@ def _tenant(
     return org
 
 
+def _comparable_identity(identity: AgentIdentityProviderConfig, tenant: str) -> Mapping[str, object]:
+    if isinstance(identity, SpiffeIdentityConfig):
+        return {
+            "provider": identity.provider,
+            "issuer": identity.issuer,
+            "tenant_id": tenant,
+            "client_id": identity.spiffe_id,
+        }
+    return {**identity.model_dump(), "tenant_id": tenant}
+
+
 def _identity_write(
-    identity: EntraIdentityConfig | OktaIdentityConfig | None,
+    identity: AgentIdentityProviderConfig | None,
     existing: AgentResponse | None,
     okta_orgs: Mapping[str, str],
+    spiffe_trust_domains: Mapping[str, str],
 ) -> ManagedWriteFields | AgentIdentityFailure:
     if identity is None:
         unbind: Final[ManagedWriteFields] = {
@@ -163,7 +199,7 @@ def _identity_write(
             **({"identity_managed": True, "enabled": False} if existing and existing.identity_managed else {}),
         }
         return unbind
-    tenant: Final = _tenant(identity, okta_orgs)
+    tenant: Final = _tenant(identity, okta_orgs, spiffe_trust_domains)
     if isinstance(tenant, AgentIdentityFailure):
         return tenant
     if (
@@ -171,27 +207,27 @@ def _identity_write(
         and existing.identity
         and existing.identity.active
         and all(
-            getattr(existing.identity, name) == value
-            for name, value in {**identity.model_dump(), "tenant_id": tenant}.items()
+            getattr(existing.identity, name) == value for name, value in _comparable_identity(identity, tenant).items()
         )
     ):
         unchanged: Final[ManagedWriteFields] = {}
         return unchanged
     entra: Final = identity if isinstance(identity, EntraIdentityConfig) else None
     okta: Final = identity if isinstance(identity, OktaIdentityConfig) else None
+    client_id: Final = identity.spiffe_id if isinstance(identity, SpiffeIdentityConfig) else identity.client_id
     client_ids: Final = (
-        tuple(dict.fromkeys((identity.client_id, okta.workload_principal_id)))
+        tuple(dict.fromkeys((client_id, okta.workload_principal_id)))
         if okta is not None and okta.workload_principal_id is not None
-        else (identity.client_id,)
+        else (client_id,)
     )
     binding: Final[IdentityFields] = {
         "provider": identity.provider,
         "tenant_id": tenant,
-        "client_id": identity.client_id,
+        "client_id": client_id,
         "service_principal_id": entra.service_principal_id if entra else None,
         "workload_principal_id": okta.workload_principal_id if okta else None,
         "required_roles": entra.required_roles if entra else (),
-        "required_scopes": identity.required_scopes,
+        "required_scopes": () if isinstance(identity, SpiffeIdentityConfig) else identity.required_scopes,
         "issuer": identity.issuer,
         "active": True,
         "revision": str(uuid4()),

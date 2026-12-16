@@ -853,6 +853,7 @@
 {"path": "/v1/agents", "methods": ["POST"], "category": "management"},
 {"path": "/v1/agents/identity/providers", "methods": ["GET"], "category": "management"},
 {"path": "/v1/agents/identity/providers/okta", "methods": ["GET"], "category": "management"},
+{"path": "/v1/agents/identity/providers/spiffe", "methods": ["GET"], "category": "management"},
 {"path": "/v1/agents/make_public", "methods": ["POST"], "category": "management"},
 {"path": "/v1/agents/{agent_id}", "methods": ["DELETE"], "category": "management"},
 {"path": "/v1/agents/{agent_id}", "methods": ["GET"], "category": "management"},
