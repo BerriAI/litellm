@@ -588,6 +588,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     wasModalVisibleRef.current = isModalVisible;
     if (!isModalVisible && wasVisible) {
       form.reset(CREATE_DEFAULTS);
+      setLogoUrl(undefined);
       setFormValues({});
       setOauthAccessToken(null);
       clearTools();
@@ -743,7 +744,9 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                     )}
                   </MountedFormField>
 
-                  <MCPLogoSelector value={logoUrl} onChange={setLogoUrl} onPendingChange={setLogoPending} />
+                  {isModalVisible && (
+                    <MCPLogoSelector value={logoUrl} onChange={setLogoUrl} onPendingChange={setLogoPending} />
+                  )}
 
                   <MountedFormField
                     label={

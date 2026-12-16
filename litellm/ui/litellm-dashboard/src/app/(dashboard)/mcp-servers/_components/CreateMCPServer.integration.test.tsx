@@ -1833,6 +1833,26 @@ describe("CreateMCPServer", () => {
   });
 
   describe("when modal is cancelled", () => {
+    it("discards a pending logo upload when the dialog closes and reopens", async () => {
+      const user = userEvent.setup();
+      const decode = Promise.withResolvers<ImageBitmap>();
+      vi.stubGlobal("createImageBitmap", () => decode.promise);
+      try {
+        const { rerender } = render(<CreateMCPServer {...defaultProps} />);
+        await user.click(screen.getByRole("button", { name: "GitHub" }));
+        await user.upload(screen.getByLabelText("Upload image"), new File(["logo"], "icon.png", { type: "image/png" }));
+        expect(screen.getByRole("button", { name: "Add MCP Server" })).toBeDisabled();
+        rerender(<CreateMCPServer {...defaultProps} isModalVisible={false} />);
+        rerender(<CreateMCPServer {...defaultProps} />);
+        await act(async () => decode.reject(new Error("Cancelled image")));
+        expect(screen.queryByAltText("Selected logo")).not.toBeInTheDocument();
+        expect(screen.queryByText(/Couldn’t load this image/)).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Add MCP Server" })).toBeEnabled();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
     it("should call setModalVisible(false) when cancel is clicked", async () => {
       render(<CreateMCPServer {...defaultProps} />);
 
