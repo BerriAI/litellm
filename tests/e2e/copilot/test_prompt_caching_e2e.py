@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from itertools import chain
 from typing import Final
 
 import pytest
@@ -17,21 +18,25 @@ SETUPS_WITHOUT_PROMPT_CACHING: Final = with_expected_failures(
     {
         "claude_bedrock-chat": NO_CLAUDE_CACHE_MARKS,
         "claude_azure_ai-chat": NO_CLAUDE_CACHE_MARKS,
-        "vertex_ai-messages": (
-            "Vertex reports the cached prefix on chat completions, but the gateway's /v1/messages answer for Gemini"
-            " carries no cache_read_input_tokens, so Copilot sees no cached tokens."
-        ),
     }
 )
 
 
 @pytest.mark.parametrize("deployment", SETUPS_WITHOUT_PROMPT_CACHING)
 class TestCopilotPromptCaching:
-    def test_reads_the_repeated_prefix_from_the_cache_on_the_next_request(self, copilot: CopilotHarness) -> None:
+    def test_reads_the_repeated_prefix_from_the_cache_on_a_later_request(self, copilot: CopilotHarness) -> None:
         marker: Final = unique_marker()
         workspace: Final = copilot.new_workspace(files={"code.txt": marker})
-        run: Final = copilot.exec("Run `cat code.txt`, then reply with exactly what it printed.", cwd=workspace)
-        assert run.exit_code == 0, run
-        assert marker in run.answer, run
-        assert run.model_calls >= 2, run
-        require_feature(any(usage.cache_read_tokens > 0 for usage in run.usage.values()), run)
+        first: Final = copilot.exec("Run `cat code.txt`, then reply with exactly what it printed.", cwd=workspace)
+        assert first.exit_code == 0, first
+        assert first.session_id is not None, first
+        assert marker in first.answer, first
+        second: Final = copilot.resume(
+            first.session_id, "Without running any command, reply with that value again.", cwd=workspace
+        )
+        assert second.exit_code == 0, second
+        assert marker in second.answer, second
+        cache_reads: Final = tuple(
+            usage.cache_read_tokens for usage in chain(first.usage.values(), second.usage.values())
+        )
+        require_feature(any(tokens > 0 for tokens in cache_reads), (first, second))
