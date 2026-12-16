@@ -525,6 +525,8 @@ enum Held {
 }
 
 /// A refreshing request reads the stale copy only after its fetch fails, as before the grace existed.
+/// The marker and the copy are read as shared, so a peer serves the keys of the refresh written last, keeps no copy
+/// of the marker past the refresh, and checks refusals against the time the shared copy was taken.
 async fn held_copy(
     host: &impl AuthHost,
     cache_key: &str,
@@ -542,13 +544,14 @@ async fn held_copy(
         return Ok(Held::Missing { refreshing: false });
     }
     let refreshing = host
-        .cached_document(&format!("{REFRESHING_CACHE_KEY_PREFIX}{cache_key}"))
+        .shared_document(&format!("{REFRESHING_CACHE_KEY_PREFIX}{cache_key}"))
         .await?
         == Some(Value::Bool(true));
     if !refreshing {
         return Ok(Held::Missing { refreshing });
     }
-    let Some((stale, written_at)) = usable_stale_copy(host, cache_key, ttl, stale_ttl, now).await?
+    let Some((stale, written_at)) =
+        usable_stale_copy(host, CacheRead::Shared, cache_key, ttl, stale_ttl, now).await?
     else {
         return Ok(Held::Missing { refreshing });
     };
@@ -641,8 +644,8 @@ impl<H: AuthHost> Drop for RefreshMarker<'_, H> {
     }
 }
 
-/// Stamped no earlier than the newest copy any process cached when the refusal came back, so the refusal also ends
-/// the grace of a copy that a refresh started after this request wrote first.
+/// Stamped no earlier than the newest copy time this process or the shared cache holds when the refusal came back, so
+/// the refusal also ends the grace of a copy that a refresh started after this request wrote first.
 async fn record_refusal(
     host: &impl AuthHost,
     cache_key: &str,
@@ -678,14 +681,32 @@ async fn stale_or_unreachable(
     now: Timestamp,
     error: String,
 ) -> Lookup<Value> {
-    Ok(usable_stale_copy(host, cache_key, ttl, stale_ttl, now)
-        .await?
-        .map(|(copy, _)| copy)
-        .ok_or(KeyFailure::Unreachable { error }))
+    Ok(
+        usable_stale_copy(host, CacheRead::Nearest, cache_key, ttl, stale_ttl, now)
+            .await?
+            .map(|(copy, _)| copy)
+            .ok_or(KeyFailure::Unreachable { error }),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum CacheRead {
+    Nearest,
+    Shared,
+}
+
+impl CacheRead {
+    async fn document(self, host: &impl AuthHost, key: &str) -> Result<Option<Value>, Error> {
+        match self {
+            Self::Nearest => host.cached_document(key).await,
+            Self::Shared => host.shared_document(key).await,
+        }
+    }
 }
 
 async fn usable_stale_copy(
     host: &impl AuthHost,
+    read: CacheRead,
     cache_key: &str,
     ttl: f64,
     stale_ttl: f64,
@@ -694,11 +715,14 @@ async fn usable_stale_copy(
     if stale_ttl <= 0.0 {
         return Ok(None);
     }
-    let stale = host
-        .cached_document(&format!("{STALE_CACHE_KEY_PREFIX}{cache_key}"))
+    let stale = read
+        .document(host, &format!("{STALE_CACHE_KEY_PREFIX}{cache_key}"))
         .await?;
-    let written_at = host
-        .cached_document(&format!("{STALE_WRITTEN_AT_CACHE_KEY_PREFIX}{cache_key}"))
+    let written_at = read
+        .document(
+            host,
+            &format!("{STALE_WRITTEN_AT_CACHE_KEY_PREFIX}{cache_key}"),
+        )
         .await?;
     Ok(match (stale, written_at.as_ref().and_then(Value::as_f64)) {
         (Some(stale), Some(written_at)) if epoch_seconds(now) - written_at <= ttl + stale_ttl => {
@@ -1819,7 +1843,7 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             host.calls(),
             [
                 format!("get {discovery_key}"),
-                format!("get litellm_jwks_refreshing_{discovery_key}"),
+                format!("shared get litellm_jwks_refreshing_{discovery_key}"),
                 format!("get litellm_jwks_unreachable_{discovery_key}"),
                 format!("set litellm_jwks_refreshing_{discovery_key} 30"),
                 format!("fetch {DISCOVERY}"),
@@ -1827,7 +1851,7 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
                 format!("set litellm_stale_{discovery_key} 4200"),
                 format!("set litellm_stale_written_at_{discovery_key} 4200"),
                 format!("get {keys_key}"),
-                format!("get litellm_jwks_refreshing_{keys_key}"),
+                format!("shared get litellm_jwks_refreshing_{keys_key}"),
                 format!("get litellm_jwks_unreachable_{keys_key}"),
                 format!("set litellm_jwks_refreshing_{keys_key} 30"),
                 format!("fetch {JWKS}"),

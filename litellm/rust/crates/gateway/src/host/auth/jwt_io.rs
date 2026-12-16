@@ -1,7 +1,8 @@
 //! The JWKS, OIDC discovery and UserInfo documents JWT verification fetches, and the cache that keeps each
 //! one for its own TTL. It is kept apart from `AuthStore`'s key cache, so a JWT document
 //! never shares keyspace or eviction with a virtual key, and concurrent fetches of one URL share a
-//! single request.
+//! single request. UserInfo, kept per token, has a cache of its own, so many callers never evict a provider's keys
+//! or the refresh and refusal state kept beside them.
 
 use std::{
     collections::HashMap,
@@ -9,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use litellm_gateway_auth_core::JsonFetch;
+use litellm_gateway_auth_core::{JsonFetch, USERINFO_DOCUMENT_PREFIX};
 use litellm_http::{HttpClientConfig, Verify};
 use moka::{Expiry, future::Cache};
 use serde_json::Value;
@@ -72,18 +73,32 @@ pub fn client_config(config: &HttpClientConfig) -> HttpClientConfig {
 pub struct JwtIo {
     client: litellm_http::Client,
     documents: Cache<String, CachedDocument>,
+    userinfo: Cache<String, CachedDocument>,
     in_flight: Mutex<HashMap<String, Arc<OnceCell<Fetched>>>>,
+}
+
+fn document_cache() -> Cache<String, CachedDocument> {
+    Cache::builder()
+        .max_capacity(MAX_CACHED_DOCUMENTS)
+        .expire_after(DocumentTtl)
+        .build()
 }
 
 impl JwtIo {
     pub fn new(client: litellm_http::Client) -> Self {
         Self {
             client,
-            documents: Cache::builder()
-                .max_capacity(MAX_CACHED_DOCUMENTS)
-                .expire_after(DocumentTtl)
-                .build(),
+            documents: document_cache(),
+            userinfo: document_cache(),
             in_flight: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn cache_of(&self, key: &str) -> &Cache<String, CachedDocument> {
+        if key.starts_with(USERINFO_DOCUMENT_PREFIX) {
+            &self.userinfo
+        } else {
+            &self.documents
         }
     }
 
@@ -166,19 +181,23 @@ impl JwtIo {
     }
 
     pub async fn cached_document(&self, key: &str) -> Option<Value> {
-        self.documents.get(key).await.map(|document| document.value)
+        self.cache_of(key)
+            .get(key)
+            .await
+            .map(|document| document.value)
     }
 
     pub async fn cache_document(&self, key: &str, value: &Value, ttl: Duration) {
+        let cache = self.cache_of(key);
         if ttl.is_zero() {
-            self.documents.invalidate(key).await;
+            cache.invalidate(key).await;
             return;
         }
         let document = CachedDocument {
             value: value.clone(),
             ttl,
         };
-        self.documents.insert(key.to_owned(), document).await;
+        cache.insert(key.to_owned(), document).await;
     }
 }
 

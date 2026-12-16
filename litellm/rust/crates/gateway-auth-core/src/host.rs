@@ -20,6 +20,10 @@ use crate::{
     },
 };
 
+/// The start of every `cached_document` key that holds one token's UserInfo, so a host can tell those keys, one per
+/// caller, from the few each identity provider has.
+pub const USERINFO_DOCUMENT_PREFIX: &str = "oidc_userinfo_";
+
 pub trait Row: Clone + Debug + PartialEq + Send + Sync + 'static {}
 
 impl<T: Clone + Debug + PartialEq + Send + Sync + 'static> Row for T {}
