@@ -1337,6 +1337,58 @@ async def test_a_request_cancelled_mid_scan_is_redacted_before_the_cancellation_
     assert data["messages"][0]["content"] == "my key is [REDACTED]"
 
 
+@pytest.mark.asyncio
+async def test_a_short_scan_finishes_while_a_long_scan_is_still_running(monkeypatch: pytest.MonkeyPatch):
+    long_scan_started: Final = threading.Event()
+    short_scan_finished: Final = threading.Event()
+    short_finished_during_long_scan: Final[list[bool]] = []
+
+    def scan(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        if "long" in lines[0]:
+            long_scan_started.set()
+            short_finished_during_long_scan.append(short_scan_finished.wait(timeout=2))
+        return frozenset({(AWS_KEY, "AWS Access Key")})
+
+    monkeypatch.setattr(secret_detection, "_scan_lines", scan)
+    guardrail: Final = _guardrail()
+
+    def request(text: str) -> tuple[dict[str, object], asyncio.Task[None]]:
+        data: Final = {"messages": [{"role": "user", "content": text}], "metadata": {}}
+        return data, asyncio.create_task(
+            guardrail.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type="completion"
+            )
+        )
+
+    _, long_request = request(f"long {AWS_KEY}")
+    await asyncio.to_thread(long_scan_started.wait, 2)
+    short_data, short_request = request(f"short {AWS_KEY}")
+    await short_request
+    short_scan_finished.set()
+    await long_request
+
+    assert short_finished_during_long_scan == [True]
+    assert short_data["messages"] == [{"role": "user", "content": "short [REDACTED]"}]
+
+
+@pytest.mark.asyncio
+async def test_a_parallel_guardrail_never_reads_the_secret_hide_secrets_is_redacting():
+    data: Final = {"messages": [{"role": "user", "content": f"my key is {AWS_KEY}"}], "metadata": {}}
+    read_by_other_guardrail: Final[list[str]] = []
+
+    async def other_guardrail() -> None:
+        read_by_other_guardrail.append(data["messages"][0]["content"])
+
+    _ = await asyncio.gather(
+        _ENTERPRISE_SecretDetection(
+            guardrail_name="hide-secrets", event_hook="pre_call", default_on=True, run_in_parallel=True
+        ).async_pre_call_hook(user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type="completion"),
+        other_guardrail(),
+    )
+
+    assert read_by_other_guardrail == ["my key is [REDACTED]"]
+
+
 def test_proxied_traffic_stays_on_native_hooks():
     """Implementing apply_guardrail must not reroute proxied requests onto the
     unified path: that path skips ``should_run_check`` (per-key opt-out) and

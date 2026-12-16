@@ -20,6 +20,7 @@ import itertools
 import json
 import re
 import tempfile
+import threading
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -59,9 +60,44 @@ _masked_entity_count: ContextVar[Optional[dict[str, int]]] = ContextVar(
     "hide_secrets_masked_entity_count", default=None
 )
 
-# detect-secrets keeps the active plugins in process-wide settings that every scan rewrites, so scans run one at
-# a time on this thread, off the event loop.
-_scan_executor: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hide-secrets-scan")
+# Scans run off the event loop. A few threads let short scans finish beside a long one, and more would take the
+# interpreter from the event loop for longer.
+_scan_executor: Final = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hide-secrets-scan")
+
+
+class _SharedScanSettings:
+    """detect-secrets keeps the active plugins in process-wide settings, so scans that use one config share them
+    and take turns on the interpreter, which lets a short scan finish beside a long one. A scan with another
+    config waits until the settings are free."""
+
+    def __init__(self) -> None:
+        self._free: Final = threading.Condition()
+        self._config: Mapping[str, object] | None = None
+        self._scans = 0
+        self._installed = contextlib.ExitStack()
+
+    @contextlib.contextmanager
+    def __call__(self, config: Mapping[str, object]) -> Generator[None, None, None]:
+        from detect_secrets.settings import transient_settings
+
+        with self._free:
+            _ = self._free.wait_for(lambda: self._scans == 0 or self._config is config)
+            if self._scans == 0:
+                _ = self._installed.enter_context(transient_settings(dict(config)))
+                self._config = config
+            self._scans += 1
+        try:
+            yield
+        finally:
+            with self._free:
+                self._scans -= 1
+                if self._scans == 0:
+                    self._installed.close()
+                    self._config = None
+                    self._free.notify_all()
+
+
+_scan_settings: Final = _SharedScanSettings()
 
 _T = TypeVar("_T")
 
@@ -643,27 +679,25 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
     def __init__(self, detect_secrets_config: Optional[Mapping[str, object]] = None, **kwargs):
         self.user_defined_detect_secrets_config = detect_secrets_config
         self._clean_scans: OrderedDict[bytes, None] = OrderedDict()
+        self._clean_scans_lock: Final = threading.Lock()
         super().__init__(**kwargs)
 
     def scan_message_for_secrets(self, message_content: str) -> list[dict[str, str]]:
-        from detect_secrets.settings import transient_settings
-
         digest: Final = hashlib.sha256(message_content.encode()).digest()
-        if digest in self._clean_scans:
-            self._clean_scans.move_to_end(digest)
-            return []
-        detect_secrets_config = (
-            self.user_defined_detect_secrets_config or _default_detect_secrets_config
-        )
-        with transient_settings(detect_secrets_config):
+        with self._clean_scans_lock:
+            if digest in self._clean_scans:
+                self._clean_scans.move_to_end(digest)
+                return []
+        with _scan_settings(self.user_defined_detect_secrets_config or _default_detect_secrets_config):
             found: Final = _scan_lines(
                 (*message_content.splitlines(), *_quoted_assignments(message_content))
             )
 
         if not found:
-            self._clean_scans[digest] = None
-            if len(self._clean_scans) > _CLEAN_SCAN_CACHE_SIZE:
-                self._clean_scans.popitem(last=False)
+            with self._clean_scans_lock:
+                self._clean_scans[digest] = None
+                if len(self._clean_scans) > _CLEAN_SCAN_CACHE_SIZE:
+                    self._clean_scans.popitem(last=False)
         return [
             {"type": secret_type, "value": value}
             for value, secret_type in sorted(
@@ -799,9 +833,11 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         _masked_entity_count.set({})
 
         # Covers multimodal list content + Responses-API input.
-        inspected: Final = await _run_scan(
-            partial(self._redact_request, data, skip_tool_message=effective_skip_tool_message_for_guardrail(self))
+        redact: Final = partial(
+            self._redact_request, data, skip_tool_message=effective_skip_tool_message_for_guardrail(self)
         )
+        # Guardrails running in parallel read the request as soon as this hook yields, so it is redacted first.
+        inspected: Final = redact() if self.run_in_parallel else await _run_scan(redact)
 
         if inspected == 0:
             # Image-only, empty-text, and unsupported payloads inspected
