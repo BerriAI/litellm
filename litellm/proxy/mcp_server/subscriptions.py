@@ -683,6 +683,8 @@ class GatewaySubscriptions:
         )
         targets: Final = await resolve(context)
         _validate_listen_targets(ctx, params, targets)
+        for target in targets:
+            await admit(context, target.server)
         bus: Final = _ListenerBus()
         handler: Final = ListenHandler(bus, max_subscriptions=1, max_buffered_events=128)
 
@@ -696,8 +698,6 @@ class GatewaySubscriptions:
             return fresh
 
         async def relay(target: SubscriptionTarget, *, task_status: TaskStatus[SubscriptionFilter]) -> None:
-            await admit(context, target.server)
-
             legacy: Final = LegacyNotifications()
 
             async def connected(session: ClientSession) -> None:

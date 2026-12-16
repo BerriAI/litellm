@@ -1,4 +1,5 @@
 import asyncio
+import secrets
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, Mock
@@ -28,16 +29,16 @@ from tests._support.mcp_auth_profiles import (
 )
 
 
-def allow_one_request(monkeypatch: pytest.MonkeyPatch, user_id: str, server_id: str) -> None:
+def allow_one_request(monkeypatch: pytest.MonkeyPatch, user_id: str, *server_ids: str) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 
-    windows: Final = {(user_id, server_id): asyncio.Semaphore(1)}
+    windows: Final = {(user_id, server_id): asyncio.Semaphore(1) for server_id in server_ids}
 
     async def enforce(user: UserAPIKeyAuth | None, server: MCPServer) -> None:
         window: Final = windows[(user.user_id if user is not None else None, server.server_id)]
         if window.locked():
-            raise ProxyRateLimitError(detail=f"{server_id} RPM exceeded")
+            raise ProxyRateLimitError(detail=f"{server.server_id} RPM exceeded")
         await window.acquire()
 
     monkeypatch.setattr(proxy_server, "proxy_logging_obj", SimpleNamespace(enforce_mcp_server_rate_limits=enforce))
@@ -582,7 +583,7 @@ async def test_upstream_targets_started_concurrently(monkeypatch: pytest.MonkeyP
 
     from litellm.proxy.mcp_server import operations
 
-    caller: Final = UserAPIKeyAuth(api_key="concurrent-key", user_id="alice")
+    caller: Final = UserAPIKeyAuth(user_id="alice")
     servers: Final = tuple(
         MCPServer(
             server_id=f"target-{i}",
@@ -664,7 +665,7 @@ async def test_upstream_target_startup_failure_cancels_peers_and_releases_slots(
 
     from litellm.proxy.mcp_server import operations
 
-    caller: Final = UserAPIKeyAuth(api_key="failure-key", user_id="alice")
+    caller: Final = UserAPIKeyAuth(user_id="alice")
     servers: Final = tuple(
         MCPServer(
             server_id=f"fail-target-{i}",
@@ -737,6 +738,46 @@ async def test_upstream_target_startup_failure_cancels_peers_and_releases_slots(
     assert service._upstream_slots.borrowed_tokens == initial_upstream_borrowed
     assert service._slots.borrowed_tokens == initial_listener_borrowed
 
+
+
+@pytest.mark.asyncio
+async def test_listen_rejected_by_one_server_rate_limit_leaves_later_servers_uncharged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+    from litellm.proxy.mcp_server import operations
+
+    servers: Final = tuple(
+        MCPServer(server_id=f"metered-{i}", name=f"metered-{i}", url=f"http://localhost/{i}", transport="http")
+        for i in range(4)
+    )
+    allow_one_request(monkeypatch, "alice", *(server.server_id for server in servers))
+    caller: Final = OperationContext(_caller=UserAPIKeyAuth(user_id="alice"))
+    assert await operations._mcp_server_rate_limit_rejection(servers[1], caller.user_api_key_auth) is None
+
+    async def hold_upstream(*_: object, **__: object) -> None:
+        await asyncio.Event().wait()
+
+    client: Final = Mock(spec=MCPClient)
+    client.run_with_session = AsyncMock(side_effect=hold_upstream)
+    targets: Final = tuple(subscriptions.SubscriptionTarget(server, client, server.server_id) for server in servers)
+
+    async def resolve(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return targets
+
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=resolve)
+    with pytest.raises(ProxyRateLimitError, match="metered-1 RPM exceeded"):
+        await service.listen(
+            context(Mock(spec=ServerSession)),
+            SubscriptionsListenRequestParams(notifications=SubscriptionFilter(tools_list_changed=True)),
+            AsyncMock(return_value=caller),
+            "alice",
+        )
+
+    later_rejections: Final = [
+        await operations._mcp_server_rate_limit_rejection(server, caller.user_api_key_auth) for server in servers[2:]
+    ]
+    assert later_rejections == [None, None]
 
 async def test_concurrent_relay_startup_scopes_listing_snapshots_per_server(monkeypatch: pytest.MonkeyPatch) -> None:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -978,10 +1019,12 @@ async def test_relay_scoped_listing_withholds_request_wide_bearer_across_targets
     async def resolve_targets(_context: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
         return targets
 
+    api_key: Final = secrets.token_hex(8)
+    bearer: Final = f"Bearer {secrets.token_urlsafe(16)}"
     caller_context: Final = OperationContext(
-        _caller=UserAPIKeyAuth(api_key="sk-admission", user_id="alice"),
-        oauth2_headers={"Authorization": "Bearer victim-secret"},
-        raw_headers={"x-litellm-api-key": "sk-admission", "authorization": "Bearer victim-secret"},
+        _caller=UserAPIKeyAuth(api_key=api_key, user_id="alice"),
+        oauth2_headers={"Authorization": bearer},
+        raw_headers={"x-litellm-api-key": api_key, "authorization": bearer},
     )
 
     async def authorize() -> OperationContext:
