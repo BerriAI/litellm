@@ -22,6 +22,7 @@ from tests.unit.litellm_core_utils.fake_secret_vault import FakeSecretVault
 
 GATEWAY: Final = "https://gateway.example.com"
 VIRTUAL_KEY: Final = "virtual-key-under-test"
+ROTATED_KEY: Final = "rotated-key-under-test"
 LOGIN_KEY: Final = "login-session-key-under-test"
 HEADER: Final = "x-litellm-api-key"
 LITE: Final = "/opt/tools/lite"
@@ -194,29 +195,67 @@ def test_a_rerun_adds_a_server_granted_since_and_moves_its_own_entries_to_the_ne
     )
 
     configure_mcp_servers(
-        _context(base_url_explicit=False),
-        _logged_in(),
+        _context(api_key=ROTATED_KEY),
+        FakeSecretVault(),
         get=_serving("github", "jira"),
-        helper=_lite_helper,
         codex_version=_codex_with_helpers,
         codex_login=_login_readable,
     )
 
-    assert sorted(tools.claude_servers()) == sorted(tools.codex_servers()) == ["github", "jira"]
-    assert VIRTUAL_KEY not in tools.claude.read_text() and VIRTUAL_KEY not in tools.codex.read_text()
+    rotated: Final = {HEADER: f"Bearer {ROTATED_KEY}"}
+    assert tools.claude_servers() == {
+        name: {"type": "http", "url": f"{GATEWAY}/{name}/mcp", "headers": rotated} for name in ("github", "jira")
+    }
+    assert tools.codex_servers() == {
+        name: {"url": f"{GATEWAY}/{name}/mcp", "http_headers": rotated} for name in ("github", "jira")
+    }
 
 
-def test_a_refresh_keeps_the_users_own_settings_and_headers_and_drops_only_the_old_credential(tools: _Tools) -> None:
+_BYOK: Final = {"x-mcp-github-authorization": "Bearer user-github-token"}
+
+
+def test_a_key_refresh_keeps_the_users_own_settings_and_headers_and_drops_only_the_old_credential(
+    tools: _Tools,
+) -> None:
     url: Final = f"{GATEWAY}/github/mcp"
-    byok: Final = {"x-mcp-github-authorization": "Bearer user-github-token"}
     stale: Final = {"X-LiteLLM-API-Key": f"Bearer {VIRTUAL_KEY}"}
-    claude_entry: Final = {**_static("github"), "headers": {**stale, **byok}, "timeout": 30}
+    claude_entry: Final = {**_static("github"), "headers": {**stale, **_BYOK}, "timeout": 30}
     tools.claude.write_text(json.dumps({"mcpServers": {"github": claude_entry}}))
     tools.codex.parent.mkdir()
     tools.codex.write_text(
         f'[mcp_servers.github]\nurl = "{url}"\nenabled = false\ntool_timeout_sec = 99\n'
         f'http_headers = {{ "X-LiteLLM-API-Key" = "Bearer {VIRTUAL_KEY}", '
-        f'x-mcp-github-authorization = "{byok["x-mcp-github-authorization"]}" }}\n'
+        f'x-mcp-github-authorization = "{_BYOK["x-mcp-github-authorization"]}" }}\n'
+    )
+
+    configure_mcp_servers(
+        _context(api_key=ROTATED_KEY),
+        FakeSecretVault(),
+        get=_serving("github"),
+        codex_version=_codex_with_helpers,
+        codex_login=_login_readable,
+    )
+
+    headers: Final = {**_BYOK, HEADER: f"Bearer {ROTATED_KEY}"}
+    assert tools.claude_servers() == {"github": {"type": "http", "url": url, "headers": headers, "timeout": 30}}
+    assert tools.codex_servers() == {
+        "github": {"url": url, "http_headers": headers, "enabled": False, "tool_timeout_sec": 99}
+    }
+    assert VIRTUAL_KEY not in tools.claude.read_text() and VIRTUAL_KEY not in tools.codex.read_text()
+
+
+def test_a_login_refresh_keeps_the_users_own_settings_and_headers_and_replaces_only_the_old_helper(
+    tools: _Tools,
+) -> None:
+    url: Final = f"{GATEWAY}/github/mcp"
+    old_helper: Final = "/old/lite auth print-token --mcp-headers"
+    claude_entry: Final = {"type": "http", "url": url, "headersHelper": old_helper, "headers": _BYOK, "timeout": 30}
+    tools.claude.write_text(json.dumps({"mcpServers": {"github": claude_entry}}))
+    tools.codex.parent.mkdir()
+    tools.codex.write_text(
+        f'[mcp_servers.github]\nurl = "{url}"\nenabled = false\ntool_timeout_sec = 99\n'
+        f'http_headers_helper = "{old_helper}"\n'
+        f'http_headers = {{ x-mcp-github-authorization = "{_BYOK["x-mcp-github-authorization"]}" }}\n'
     )
 
     configure_mcp_servers(
@@ -230,18 +269,59 @@ def test_a_refresh_keeps_the_users_own_settings_and_headers_and_drops_only_the_o
 
     command: Final = f"{LITE} --base-url {GATEWAY} auth print-token --mcp-headers"
     assert tools.claude_servers() == {
-        "github": {"type": "http", "url": url, "headersHelper": command, "headers": byok, "timeout": 30}
+        "github": {"type": "http", "url": url, "headersHelper": command, "headers": _BYOK, "timeout": 30}
     }
     assert tools.codex_servers() == {
         "github": {
             "url": url,
             "http_headers_helper": command,
-            "http_headers": byok,
+            "http_headers": _BYOK,
             "enabled": False,
             "tool_timeout_sec": 99,
         }
     }
-    assert VIRTUAL_KEY not in tools.claude.read_text() and VIRTUAL_KEY not in tools.codex.read_text()
+
+
+@pytest.mark.parametrize(
+    ("claude_headers", "codex_credential"),
+    [
+        ({HEADER: f"Bearer {VIRTUAL_KEY}"}, f'http_headers = {{ {HEADER} = "Bearer {VIRTUAL_KEY}" }}'),
+        ({"Authorization": f"Bearer {VIRTUAL_KEY}"}, f'http_headers = {{ Authorization = "Bearer {VIRTUAL_KEY}" }}'),
+        ({"X-LiteLLM-API-Key": "Bearer ${GATEWAY_KEY}"}, 'env_http_headers = { "X-LiteLLM-API-Key" = "GATEWAY_KEY" }'),
+        ({"authorization": "Bearer ${GATEWAY_KEY}"}, 'bearer_token_env_var = "GATEWAY_KEY"'),
+    ],
+)
+def test_a_login_rerun_keeps_an_entry_holding_a_static_key_and_says_how_to_change_it(
+    tools: _Tools, capsys: pytest.CaptureFixture[str], claude_headers: dict[str, str], codex_credential: str
+) -> None:
+    url: Final = f"{GATEWAY}/github/mcp"
+    claude_entry: Final = {"type": "http", "url": url, "headers": {**claude_headers, **_BYOK}}
+    tools.claude.write_text(json.dumps({"mcpServers": {"github": claude_entry}}))
+    tools.codex.parent.mkdir()
+    codex_entry: Final = f'[mcp_servers.github]\nurl = "{url}"\n{codex_credential}\n'
+    tools.codex.write_text(codex_entry)
+
+    configure_mcp_servers(
+        _context(base_url_explicit=False),
+        _logged_in(),
+        get=_serving("github", "jira"),
+        helper=_lite_helper,
+        codex_version=_codex_with_helpers,
+        codex_login=_login_readable,
+    )
+
+    command: Final = f"{LITE} --base-url {GATEWAY} auth print-token --mcp-headers"
+    jira: Final = f"{GATEWAY}/jira/mcp"
+    assert tools.claude_servers() == {
+        "github": claude_entry,
+        "jira": {"type": "http", "url": jira, "headersHelper": command},
+    }
+    assert tools.codex.read_text().startswith(codex_entry)
+    assert tools.codex_servers()["jira"] == {"url": jira, "http_headers_helper": command}
+    output: Final = capsys.readouterr().out
+    kept: Final = "since your entry holds a static key: github. Remove the entry, or rerun with --api-key, to change it"
+    assert output.count(kept) == 2, output
+    assert "refreshed" not in output
 
 
 def test_a_rerun_never_removes_a_server_the_gateway_stopped_listing(tools: _Tools) -> None:
@@ -360,14 +440,6 @@ def test_codex_entries_are_added_as_one_block_each_and_a_refresh_replaces_the_bl
     before_profiles, profiles = _CODEX_BEFORE.split("[profiles.work]")
 
     configure_mcp_servers(
-        _context(api_key=VIRTUAL_KEY),
-        FakeSecretVault(),
-        get=_serving("github", "docs.internal"),
-        codex_version=_codex_with_wide_names,
-        codex_login=_login_readable,
-    )
-    static: Final = tools.codex.read_text()
-    configure_mcp_servers(
         _context(base_url_explicit=False),
         _logged_in(),
         get=_serving("github", "docs.internal"),
@@ -375,21 +447,29 @@ def test_codex_entries_are_added_as_one_block_each_and_a_refresh_replaces_the_bl
         codex_version=_codex_with_wide_names,
         codex_login=_login_readable,
     )
+    helpers: Final = tools.codex.read_text()
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_serving("github", "docs.internal"),
+        codex_version=_codex_with_wide_names,
+        codex_login=_login_readable,
+    )
 
     command: Final = f"{LITE} --base-url {GATEWAY} auth print-token --mcp-headers"
-    assert static == (
+    assert helpers == (
         before_profiles
-        + f'[mcp_servers.github]\nurl = "{GATEWAY}/github/mcp"\n'
-        + f'http_headers = {{{HEADER} = "Bearer {VIRTUAL_KEY}"}}\n\n'
-        + f'[mcp_servers."docs.internal"]\nurl = "{GATEWAY}/docs.internal/mcp"\n'
-        + f'http_headers = {{{HEADER} = "Bearer {VIRTUAL_KEY}"}}\n\n'
+        + f'[mcp_servers.github]\nurl = "{GATEWAY}/github/mcp"\nhttp_headers_helper = "{command}"\n\n'
+        + f'[mcp_servers."docs.internal"]\nurl = "{GATEWAY}/docs.internal/mcp"\nhttp_headers_helper = "{command}"\n\n'
         + "[profiles.work]"
         + profiles
     )
     assert tools.codex.read_text() == (
         before_profiles
-        + f'[mcp_servers.github]\nurl = "{GATEWAY}/github/mcp"\nhttp_headers_helper = "{command}"\n\n'
-        + f'[mcp_servers."docs.internal"]\nurl = "{GATEWAY}/docs.internal/mcp"\nhttp_headers_helper = "{command}"\n\n'
+        + f'[mcp_servers.github]\nurl = "{GATEWAY}/github/mcp"\n'
+        + f'http_headers = {{{HEADER} = "Bearer {VIRTUAL_KEY}"}}\n\n'
+        + f'[mcp_servers."docs.internal"]\nurl = "{GATEWAY}/docs.internal/mcp"\n'
+        + f'http_headers = {{{HEADER} = "Bearer {VIRTUAL_KEY}"}}\n\n'
         + "[profiles.work]"
         + profiles
     )

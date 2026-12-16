@@ -240,3 +240,41 @@ def test_a_server_open_to_every_key_is_written_and_connects_for_callers_with_no_
                 )
                 assert f"{open_alias}-{tool}" in _tools_served_at(claude[open_alias].url, claude_headers)
                 assert f"{open_alias}-{tool}" in _tools_served_at(codex[open_alias].url, codex_headers)
+
+
+def test_a_rerun_after_lite_login_keeps_the_static_key_an_earlier_key_run_wrote_and_adds_the_team_server(
+    gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", _DEFAULT_SALT))
+    tool: Final = "echo" + uuid.uuid4().hex[:8]
+    with scripted_peer(echo_tool(tool)) as open_peer, scripted_peer(echo_tool(tool)) as team_peer:
+        with gateway.scenario() as scenario:
+            open_alias: Final = "all" + uuid.uuid4().hex[:8]
+            team_alias: Final = "cfg" + uuid.uuid4().hex[:8]
+            register_mcp(scenario, open_peer, open_alias, allow_all_keys=True)
+            team_server: Final = register_mcp(scenario, team_peer, team_alias)
+            user_id, session_token = _team_login(scenario, object_permission={"mcp_servers": [team_server]})
+            long_lived: Final = scenario.key()
+            workstation: Final = _workstation(tmp_path)
+            first: Final = workstation.lite(
+                "configure", "mcp", "--api-key", long_lived, "--gateway-url", _gateway_url(gateway)
+            )
+            assert first.returncode == 0, first.stdout + first.stderr
+            workstation.log_in(_gateway_url(gateway), session_token, user_id)
+
+            rerun: Final = workstation.lite("configure", "mcp")
+
+            assert rerun.returncode == 0, rerun.stdout + rerun.stderr
+            assert rerun.stdout.count(f"since your entry holds a static key: {open_alias}.") == 2, rerun.stdout
+            claude: Final = workstation.claude_servers()
+            codex: Final = workstation.codex_servers()
+            static: Final = {"x-litellm-api-key": f"Bearer {long_lived}"}
+            assert (claude[open_alias].headers, claude[open_alias].headersHelper) == (static, None)
+            assert (codex[open_alias].http_headers, codex[open_alias].http_headers_helper) == (static, None)
+            assert f"{open_alias}-{tool}" in _tools_served_at(claude[open_alias].url, static)
+            assert f"{open_alias}-{tool}" in _tools_served_at(codex[open_alias].url, static)
+            claude_helper: Final = claude[team_alias].headersHelper
+            codex_helper: Final = codex[team_alias].http_headers_helper
+            assert claude_helper is not None and codex_helper is not None
+            for url, helper in ((claude[team_alias].url, claude_helper), (codex[team_alias].url, codex_helper)):
+                assert f"{team_alias}-{tool}" in _tools_served_at(url, workstation.helper_headers(helper))

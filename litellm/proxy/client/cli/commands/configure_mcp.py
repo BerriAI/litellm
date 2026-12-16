@@ -54,6 +54,7 @@ _HELPER_MIN_CODEX: Final = (0, 148, 0)
 _WIDE_NAMES_MIN_CODEX: Final = (0, 152, 0)
 _MISROUTED_NAMES: Final = frozenset((".", "..", "sse"))
 _MISROUTED_CHARACTERS: Final = frozenset(",?#")
+_STATIC_KEY_HEADERS: Final = frozenset((MCP_API_KEY_HEADER, "authorization"))
 _GET_WITHOUT_REDIRECTS: Final = partial(requests.get, allow_redirects=False)
 
 
@@ -91,6 +92,7 @@ class McpSync:
     added: tuple[str, ...]
     refreshed: tuple[str, ...]
     kept: tuple[str, ...]
+    kept_static: tuple[str, ...]
     elsewhere: tuple[tuple[str, str], ...]
 
     @property
@@ -235,16 +237,43 @@ def _existing_url(entry: object) -> str | None:
         return None
 
 
-def _sync(urls: Mapping[str, str], existing: Mapping[str, object], owners: Mapping[str, object]) -> McpSync:
-    """An entry is ours to refresh only while it points at the URL this run writes, and then only its url and
-    `x-litellm-api-key` credential are. Every other entry, field and header stays the user's."""
+def _names_a_key(headers: object) -> bool:
+    return any(name.lower() in _STATIC_KEY_HEADERS for name in _table_fields(headers))
+
+
+def _claude_holds_key(entry: object) -> bool:
+    return _names_a_key(_table_fields(entry).get("headers"))
+
+
+def _codex_holds_key(entry: object) -> bool:
+    fields: Final = _table_fields(entry)
+    return "bearer_token_env_var" in fields or any(
+        _names_a_key(fields.get(table)) for table in ("http_headers", "env_http_headers")
+    )
+
+
+def _holds_nothing(_entry: object) -> bool:
+    return False
+
+
+def _sync(
+    urls: Mapping[str, str],
+    existing: Mapping[str, object],
+    owners: Mapping[str, object],
+    holds_static_key: Callable[[object], bool],
+) -> McpSync:
+    """An entry is ours to refresh only while it points at the URL this run writes and holds no static key this run
+    must keep, and then only its url and `x-litellm-api-key` credential are. Every other entry, field and header
+    stays the user's."""
     current: Final = {name: _existing_url(entry) for name, entry in existing.items()}
     owner_of_url: Final = {_existing_url(entry): name for name, entry in owners.items()}
     missing: Final = tuple(name for name in urls if name not in current)
+    at_url: Final = tuple(name for name, url in urls.items() if name in current and current[name] == url)
     return McpSync(
         added=tuple(name for name in missing if urls[name] not in owner_of_url),
-        refreshed=tuple(name for name, url in urls.items() if name in current and current[name] == url),
+        refreshed=tuple(name for name in at_url if not holds_static_key(existing[name])),
         kept=tuple(name for name, url in urls.items() if name in current and current[name] != url),
+        kept_static=tuple(name for name in at_url if holds_static_key(existing[name])),
         elsewhere=tuple((name, owner_of_url[urls[name]]) for name in missing if urls[name] in owner_of_url),
     )
 
@@ -257,7 +286,9 @@ def _plan_claude(path: Path, urls: Mapping[str, str], credential: ClaudeCredenti
             f'{path} has a non-object "{_CLAUDE_SERVERS_KEY}" value, which this would discard. Fix or remove it, '
             "then retry."
         )
-    sync: Final = _sync(urls, servers, servers)
+    sync: Final = _sync(
+        urls, servers, servers, _claude_holds_key if isinstance(credential, ApiKeyHelper) else _holds_nothing
+    )
     entries: Final = {name: _claude_entry(urls[name], credential, servers.get(name)) for name in sync.written}
     merged: Final = {**settings, _CLAUDE_SERVERS_KEY: {**servers, **entries}}
     return _Plan("Claude Code", path, sync, partial(write_claude_settings, path, merged))
@@ -266,7 +297,9 @@ def _plan_claude(path: Path, urls: Mapping[str, str], credential: ClaudeCredenti
 def _plan_codex(path: Path, urls: Mapping[str, str], credential: ClaudeCredential, names: _CodexNames) -> _Plan:
     document, servers = read_codex_section(path, _CODEX_SERVERS_KEY)
     loaded: Final = {name: entry for name, entry in servers.items() if names.pattern.fullmatch(name)}
-    sync: Final = _sync(urls, servers, loaded)
+    sync: Final = _sync(
+        urls, servers, loaded, _codex_holds_key if isinstance(credential, ApiKeyHelper) else _holds_nothing
+    )
     tables: Final = {name: _codex_entry(urls[name], credential, servers.get(name)) for name in sync.written}
     updated: Final = with_codex_tables(document, _CODEX_SERVERS_KEY, tables)
     return _Plan("Codex", path, sync, partial(write_codex_settings, path, updated))
@@ -365,6 +398,11 @@ def _report(plan: _Plan) -> None:
     ):
         if names:
             click.echo(f"  {outcome}: {', '.join(names)}")
+    if plan.sync.kept_static:
+        click.echo(
+            f"  kept as it is, since your entry holds a static key: {', '.join(plan.sync.kept_static)}. "
+            "Remove the entry, or rerun with --api-key, to change it."
+        )
     if plan.sync.elsewhere:
         present: Final = ", ".join(f"{name} (as {owner})" for name, owner in plan.sync.elsewhere)
         click.echo(f"  not added, since another entry already points at its URL: {present}")
