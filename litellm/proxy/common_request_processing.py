@@ -2858,11 +2858,17 @@ def _anthropic_messages_provider_headers(response: object, logging_obj: LiteLLML
     if not isinstance(response, dict) or logging_obj.call_type not in _ANTHROPIC_MESSAGES_CALL_TYPES:
         return {}
     recorded: Final = logging_obj.model_call_details.get("response_headers")
-    if not isinstance(recorded, Mapping):
+    bridged: Final = get_hidden_params_dict(logging_obj.bridged_model_response).get("additional_headers")
+    if not isinstance(recorded, Mapping) and not isinstance(bridged, Mapping):
         return {}
+    provider_headers: Final[Mapping[str, object]] = (
+        process_response_headers(_RESPONSE_HEADERS.validate_python(recorded))
+        if isinstance(recorded, Mapping)
+        else _RESPONSE_HEADERS.validate_python(bridged)
+    )
     return {
         name: sendable
-        for name, value in process_response_headers(_RESPONSE_HEADERS.validate_python(recorded)).items()
+        for name, value in provider_headers.items()
         if (sendable := _sendable_header_value(str(value))) is not None
     }
 

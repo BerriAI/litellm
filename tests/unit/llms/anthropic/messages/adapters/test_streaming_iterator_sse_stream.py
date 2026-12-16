@@ -152,3 +152,21 @@ async def test_sse_stream_releases_upstream_once_after_content(finish_stream: bo
     await stream.aclose()
 
     assert upstream.close_calls == 1
+
+
+def test_bridged_stream_carries_the_chat_streams_provider_headers_to_the_proxy():
+    from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
+    from litellm.llms.anthropic.messages.adapters.handler import ANTHROPIC_ADAPTER
+
+    provider_headers: Final = {"llm_provider-x-served-model": "served-model-1"}
+    upstream: Final = _AsyncStream([_make_chunk(Delta(content="hi"), finish_reason="stop")])
+    upstream._hidden_params = {"additional_headers": provider_headers, "model_id": "chat-deployment"}
+
+    stream: Final = ANTHROPIC_ADAPTER.translate_completion_output_params_streaming(upstream, model="test-model")
+
+    assert get_hidden_params_dict(stream) == {"additional_headers": provider_headers}
+    assert get_hidden_params_dict(
+        ANTHROPIC_ADAPTER.translate_completion_output_params_streaming(
+            _AsyncStream([_make_chunk(Delta(content="hi"), finish_reason="stop")]), model="test-model"
+        )
+    ) == {}

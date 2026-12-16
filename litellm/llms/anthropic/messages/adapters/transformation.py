@@ -540,8 +540,16 @@ class AnthropicAdapter:
         )
         # Return the SSE-wrapped version for proper event formatting.
         if is_async:
-            return AnthropicSSEStream(anthropic_wrapper)
+            return AnthropicSSEStream(anthropic_wrapper, provider_headers=_provider_response_headers(completion_stream))
         return anthropic_wrapper.anthropic_sse_wrapper()
+
+
+_PROVIDER_HEADERS: Final = TypeAdapter(Mapping[str, object])
+
+
+def _provider_response_headers(completion_stream: object) -> Mapping[str, object] | None:
+    headers: Final = (get_hidden_params(completion_stream) or {}).get("additional_headers")
+    return _PROVIDER_HEADERS.validate_python(headers) if isinstance(headers, Mapping) else None
 
 
 _BlockT = TypeVar("_BlockT", bound=Mapping[str, object])
