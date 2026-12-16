@@ -1,6 +1,7 @@
 import os
 import re
 import shutil
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial, reduce
@@ -15,7 +16,8 @@ import tomlkit
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
 from tomlkit.items import InlineTable
 
-from litellm.litellm_core_utils.cli_keyring import SecretVault
+from litellm.litellm_core_utils.cli_keyring import SecretVault, keyring_disabled
+from litellm.litellm_core_utils.cli_token_utils import cli_token_file_holds_secret
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
 from .auth import MCP_API_KEY_HEADER, MCP_HEADERS_FLAG, get_stored_api_key, load_token
@@ -252,16 +254,40 @@ def _plan_codex(path: Path, urls: Mapping[str, str], credential: ClaudeCredentia
     return _Plan("Codex", path, sync, partial(write_codex_settings, path, updated))
 
 
-def _codex_refusal(credential: ClaudeCredential, codex_version: Callable[[], str | None]) -> str | None:
+def codex_login_refusal(
+    *,
+    platform: str = sys.platform,
+    secret_in_file: Callable[[], bool] = cli_token_file_holds_secret,
+    opted_out: Callable[[], bool] = keyring_disabled,
+) -> str | None:
+    """Codex runs `http_headers_helper` with a cleared environment, so the `lite` it starts reaches neither a
+    D-Bus keyring nor LITELLM_CLI_DISABLE_KEYRING."""
+    native_keychain: Final = platform.startswith(("darwin", "win"))
+    if not native_keychain and not secret_in_file():
+        return (
+            "Codex starts `lite` without your desktop session, so it cannot read a login kept in the system "
+            "keyring. Pass --api-key, or run `lite login` again with LITELLM_CLI_DISABLE_KEYRING=1."
+        )
+    if native_keychain and opted_out():
+        return (
+            "Codex starts `lite` without LITELLM_CLI_DISABLE_KEYRING, so it would move your login into the "
+            "keychain. Pass --api-key to write Codex."
+        )
+    return None
+
+
+def _codex_refusal(
+    credential: ClaudeCredential, codex_version: Callable[[], str | None], codex_login: Callable[[], str | None]
+) -> str | None:
     match credential:
         case ApiKeyHelper():
-            if codex_is_at_least(_HELPER_MIN_CODEX, version=codex_version):
-                return None
-            return (
-                "Codex 0.148.0 or newer (stable) must be installed for an MCP entry that follows your `lite login`, "
-                "since older versions ignore `http_headers_helper`. Update Codex and check `codex --version`, or "
-                "pass --api-key."
-            )
+            if not codex_is_at_least(_HELPER_MIN_CODEX, version=codex_version):
+                return (
+                    "Codex 0.148.0 or newer (stable) must be installed for an MCP entry that follows your "
+                    "`lite login`, since older versions ignore `http_headers_helper`. Update Codex and check "
+                    "`codex --version`, or pass --api-key."
+                )
+            return codex_login()
         case StaticToken():
             try:
                 require_safe_codex(version=codex_version)
@@ -275,13 +301,16 @@ def _installed(executable: str, config_dir: Path) -> bool:
 
 
 def _plans(
-    urls: Mapping[str, str], credential: ClaudeCredential, codex_version: Callable[[], str | None]
+    urls: Mapping[str, str],
+    credential: ClaudeCredential,
+    codex_version: Callable[[], str | None],
+    codex_login: Callable[[], str | None],
 ) -> tuple[_Plan, ...]:
     claude_dir: Final = settings_path_for("claude").parent
     codex_path: Final = settings_path_for("codex")
     claude: Final = _installed("claude", claude_dir)
     codex_skipped: Final = (
-        _codex_refusal(credential, codex_version)
+        _codex_refusal(credential, codex_version, codex_login)
         if _installed("codex", codex_path.parent)
         else "Codex is not installed."
     )
@@ -320,6 +349,7 @@ def configure_mcp_servers(
     get: Callable[..., requests.Response] = _GET_WITHOUT_REDIRECTS,
     helper: Callable[[str], ApiKeyHelper | None] = lite_api_key_helper,
     codex_version: Callable[[], str | None] = installed_codex_version,
+    codex_login: Callable[[], str | None] = codex_login_refusal,
 ) -> None:
     settings: Final = ConnectionSettings.model_validate(ctx.find_object(object))
     explicit: Final = None if settings.api_key_from_token_file else settings.api_key
@@ -337,7 +367,7 @@ def configure_mcp_servers(
     if unroutable:
         click.echo(f"Skipped {', '.join(unroutable)}, since the gateway rejects non-admin keys on MCP names with '/'.")
     urls: Final = {name: f"{gateway}/{quote(name, safe='')}/mcp" for name in listed if "/" not in name}
-    plans: Final = _plans(urls, credential, codex_version) if urls else ()
+    plans: Final = _plans(urls, credential, codex_version, codex_login) if urls else ()
     for plan in plans:
         if plan.sync.written:
             plan.write()
