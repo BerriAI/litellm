@@ -1242,7 +1242,12 @@ def test_default_user_settings_save_rate_limits_for_new_users(gateway: Gateway, 
     config: Final = _default_settings_config(tmp_path)
     limits: Final = {"max_parallel_requests": 5, "tpm_limit": 2400, "rpm_limit": 60}
     defaults: Final = {"user_role": "internal_user", "max_budget": 25, **limits}
-    out_of_range: Final = (("max_parallel_requests", -1), ("tpm_limit", -1), ("tpm_limit", 2**63))
+    out_of_range: Final = (
+        ("max_parallel_requests", -1),
+        ("tpm_limit", -1),
+        ("tpm_limit", 2**53),
+        ("rpm_limit", 2**53),
+    )
     with scratch_database("default_user_rate_limits") as database_url, wire_server(_idp_reply) as idp:
         environment: Final = {
             "DATABASE_URL": database_url,

@@ -3616,7 +3616,7 @@ def test_update_internal_user_settings_keeps_rate_limits(mock_proxy_config, mock
 
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
     monkeypatch.setattr(litellm, "default_internal_user_params", {})
-    limits: Final = {"max_parallel_requests": 5, "tpm_limit": 2**63 - 1, "rpm_limit": 3_000_000_000}
+    limits: Final = {"max_parallel_requests": 5, "tpm_limit": 2**53 - 1, "rpm_limit": 3_000_000_000}
 
     saved = client.patch("/update/internal_user_settings", json=limits)
 
@@ -3637,7 +3637,7 @@ def test_update_internal_user_settings_keeps_rate_limits(mock_proxy_config, mock
         ("max_parallel_requests", 1.5),
         ("max_parallel_requests", "unlimited"),
         ("tpm_limit", -1),
-        ("tpm_limit", 2**63),
+        ("tpm_limit", 2**53),
         ("tpm_limit", 1.5),
         ("rpm_limit", -1),
         ("rpm_limit", "unlimited"),
@@ -3663,9 +3663,9 @@ def test_get_internal_user_settings_with_invalid_stored_rate_limit(
         ("max_parallel_requests", -1),
         ("max_parallel_requests", 2_147_483_648),
         ("tpm_limit", -1),
-        ("tpm_limit", 2**63),
+        ("tpm_limit", 2**53),
         ("rpm_limit", -1),
-        ("rpm_limit", 2**63),
+        ("rpm_limit", 2**53),
     ],
 )
 def test_update_internal_user_settings_rejects_out_of_range_rate_limit(
