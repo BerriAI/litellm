@@ -1,14 +1,18 @@
 import json
 import uuid
+from collections.abc import Iterator
 from contextlib import ExitStack
 from datetime import datetime
 from hashlib import sha256
+from pathlib import Path
 from typing import Final
 
 import httpx
 import pytest
-from integration._support.client import Gateway, object_value
+import yaml
+from integration._support.client import JSON_OBJECT, Gateway, gateway_from_environment, object_value
 from integration._support.database import read_rows
+from integration._support.process import OwnedState, owned_proxy
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
@@ -101,6 +105,29 @@ class _SubmissionItem(BaseModel):
 class _SubmissionsResponse(BaseModel):
     submissions: list[_SubmissionItem]
     summary: dict[str, int]
+
+
+@pytest.fixture(scope="module", name="gateway")
+def _gateway_allowing_loopback_guardrails(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    directory: Final = tmp_path_factory.mktemp("guardrail-submissions")
+    config: Final = JSON_OBJECT.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
+    config_path: Final = directory / "loopback-guardrails.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                **config,
+                "litellm_settings": {
+                    **object_value(config.get("litellm_settings") or {}),
+                    "user_url_allowed_hosts": ["127.0.0.1"],
+                },
+            }
+        )
+    )
+    with (
+        gateway_from_environment() as shared,
+        owned_proxy(shared, directory, {}, config=config_path, state=OwnedState.SHARED_WITH_WORKER) as owned,
+    ):
+        yield owned
 
 
 def _delete_guardrail(gateway: Gateway, guardrail_id: str) -> None:
