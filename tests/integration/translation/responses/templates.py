@@ -235,7 +235,7 @@ RESPONSES_RESPONSE: Final[Mapping[str, JsonValue]] = {
     "top_p": None,
     "max_output_tokens": 1024,
     "previous_response_id": None,
-    "reasoning": {"effort": "high"},
+    "reasoning": {"effort": "high", "summary": None},
     "status": "completed",
     "text": {},
     "truncation": None,

@@ -2,6 +2,7 @@
 //! `get_team_membership` misses the auth cache, and the write that adds a user to a team.
 
 use super::queries::{self, TeamMembership};
+use crate::database::DefaultSchema;
 use crate::{Database, MappedClaim, RawJson, Side, database::Connections};
 use jiff::Timestamp;
 use litellm_db::Call;
@@ -135,9 +136,11 @@ impl TeamMembershipRepository {
         side: Side,
     ) -> Result<Option<TeamMembership>, litellm_db::Error> {
         self.database
-            .run(FIND_TEAM_MEMBERSHIP, || async {
-                let mut session = self.database.open_session(side).await?;
-                queries::find_team_membership(session.executor(), user_id, team_id).await
+            .run(FIND_TEAM_MEMBERSHIP, || {
+                self.database
+                    .query(side, DefaultSchema::Public, async |db| {
+                        queries::find_team_membership(db, user_id, team_id).await
+                    })
             })
             .await
     }

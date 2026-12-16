@@ -800,10 +800,23 @@ def _content_events_before_upstream_error(
     """
     if not _error_events(sse_stream):
         return events
-    cut_off: Final = frozenset(
-        index for index, block in _unfinished_blocks(events).items() if block.get("type") != "text"
+    cut_off: Final = _cut_off_blocks(events)
+    return tuple(event for event in events if _is_read_before_upstream_error(event, cut_off))
+
+
+def _cut_off_blocks(events: Sequence[Mapping[str, object]]) -> frozenset[int]:
+    return frozenset(index for index, block in _unfinished_blocks(events).items() if block.get("type") != "text")
+
+
+def _is_read_before_upstream_error(event: Mapping[str, object], cut_off: frozenset[int]) -> bool:
+    return event.get("type") != "error" and _block_index(event) not in cut_off
+
+
+def _content_items_before_upstream_error(items: Sequence[_StreamItem]) -> tuple[_StreamItem, ...]:
+    cut_off: Final = _cut_off_blocks(tuple(item for item in items if isinstance(item, Mapping)))
+    return tuple(
+        item for item in items if isinstance(item, _UnappliedFrame) or _is_read_before_upstream_error(item, cut_off)
     )
-    return tuple(event for event in events if event.get("type") != "error" and _block_index(event) not in cut_off)
 
 
 def _streamed_input_index(event: Mapping[str, object]) -> int | None:
@@ -960,12 +973,20 @@ def anthropic_sse_frames_as_read(all_chunks: Sequence[object]) -> tuple[bytes, .
     """The stream as assembly reads it, one ``event:`` and one ``data:`` line a frame, each block's events together.
 
     Every field the upstream sent stays except a ``__json_buf`` the TypeScript SDK would read as tool input, and a
-    frame no client applies, like an unknown event or ``[DONE]``, stays as sent.
+    frame no client applies, like an unknown event or ``[DONE]``, stays as sent. A stream an upstream ``error`` event
+    ended keeps what assembly reads through the failure and then ends with that error, as
+    ``anthropic_sse_error_events`` gives it.
     """
     sse_stream: Final = _joined_sse_stream(all_chunks)
     if sse_stream is None:
         return ()
-    return tuple(frame.encode() for frame in _canonical_sse_frames(_stream_items(sse_stream)))
+    error_events: Final = _error_events(sse_stream)
+    items: Final = _stream_items(sse_stream)
+    read_items: Final = _content_items_before_upstream_error(items) if error_events else items
+    return (
+        *(frame.encode() for frame in _canonical_sse_frames(read_items)),
+        *(f"{_plain_error_event(event)}\n\n".encode() for event in error_events),
+    )
 
 
 def assemble_anthropic_sse_stream(

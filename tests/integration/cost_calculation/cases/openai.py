@@ -8177,7 +8177,7 @@ TTS_NEXT_SPEECH_PER_CHARACTER: Final = CostTrackingTestCase(
     endpoint="/v1/audio/speech",
     request={"input": "hello world", "voice": "alloy", "response_format": "mp3"},
     response=BinaryResponse(content_type="audio/mpeg", length=2048),
-    expected=ExactExpected(spend=0.0001, input_cost=0.0001, output_cost=0, prompt_tokens=0, completion_tokens=0),
+    expected=ExactExpected(spend=0.00011, input_cost=0.00011, output_cost=0, prompt_tokens=0, completion_tokens=0),
 )
 
 
@@ -8189,7 +8189,7 @@ TTS_NEXT_HD_SPEECH_PER_CHARACTER: Final = CostTrackingTestCase(
     endpoint="/v1/audio/speech",
     request={"input": "hello world", "voice": "alloy", "response_format": "mp3"},
     response=BinaryResponse(content_type="audio/mpeg", length=2048),
-    expected=ExactExpected(spend=0.0002, input_cost=0.0002, output_cost=0, prompt_tokens=0, completion_tokens=0),
+    expected=ExactExpected(spend=0.00022, input_cost=0.00022, output_cost=0, prompt_tokens=0, completion_tokens=0),
 )
 
 
@@ -8714,7 +8714,7 @@ _OPENAI_GPT_6_LUNA_DECISIONS_RESPONSE: Final = JsonResponse(
 )
 
 OPENAI_GPT_6_LUNA_DECISIONS: Final = CostTrackingTestCase(
-    name="openai-gpt-6-luna-decisions-evaluation-pricing",
+    name="openai-gpt-6-luna-decisions-pricing",
     covers="quota_management.spend_tracking.decisions_costs",
     model="gpt-6-luna",
     endpoint="/v1/decisions",

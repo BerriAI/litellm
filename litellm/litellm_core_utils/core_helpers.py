@@ -26,7 +26,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import KUBERNETES_POD_ROUTING_KEY
+from litellm.constants import AGENT_ATTRIBUTION_METADATA_KEYS, KUBERNETES_POD_ROUTING_KEY
 from litellm.litellm_core_utils.attribute_shapes import has_attributes, require_attributes
 from litellm.litellm_core_utils.hidden_params import set_extra_attribute
 from litellm.litellm_core_utils.llm_response_utils.get_headers import get_provider_request_id
@@ -69,6 +69,11 @@ def is_codex_user_agent(user_agent: str) -> bool:
 
 def is_github_copilot_chat_user_agent(user_agent: str) -> bool:
     return user_agent.startswith("GitHubCopilotChat/")
+
+
+def is_opencode_user_agent(user_agent: str) -> bool:
+    """The opencode 1.x user agent is `opencode/<version> ai-sdk/...` and 2.x is `opencode/<channel>/<version>/<client>`"""
+    return user_agent.startswith("opencode/")
 
 
 def qualify_provider_stripped_model(model: str, custom_llm_provider: str) -> str:
@@ -270,12 +275,33 @@ def error_status_code(exc: object, default: int) -> int:
 
 
 def http_error_status(value: object) -> int | None:
+    return _status_within(value, _HTTP_ERROR_STATUSES)
+
+
+def http_response_status(value: object) -> int | None:
+    parsed: Final = _parsed_int(value) if isinstance(value, str) else value
+    status: Final = _status_within(parsed, _HTTP_RESPONSE_STATUSES)
+    return None if status in _BODILESS_STATUSES else status
+
+
+def _parsed_int(value: str) -> int | None:
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+_HTTP_RESPONSE_STATUSES: Final = range(HTTPStatus.OK, 600)
+_BODILESS_STATUSES: Final = frozenset((HTTPStatus.NO_CONTENT, HTTPStatus.RESET_CONTENT, HTTPStatus.NOT_MODIFIED))
+
+
+def _status_within(value: object, statuses: range) -> int | None:
     match value:
         case bool():
             return None
-        case int() if value in _HTTP_ERROR_STATUSES:
+        case int() if value in statuses:
             return value
-        case str() if len(value) == 3 and value.isascii() and value.isdigit() and int(value) in _HTTP_ERROR_STATUSES:
+        case str() if len(value) == 3 and value.isascii() and value.isdigit() and int(value) in statuses:
             return int(value)
         case _:
             return None
@@ -594,6 +620,8 @@ _FINISH_REASON_MAP: Final[Mapping[str, OpenAIChatCompletionFinishReason]] = {
     "ESCALATION": "content_filter",
     "UNEXPECTED_TOOL_CALL": "stop",
     "MISSING_THOUGHT_SIGNATURE": "stop",
+    # Mistral
+    "model_length": "length",
     # Zhipu GLM
     "network_error": "stop",
     "sensitive": "content_filter",
@@ -655,16 +683,30 @@ def add_missing_spend_metadata_to_litellm_metadata(
     Helper to get litellm metadata for spend tracking
 
     PATCH for issue where both `litellm_metadata` and `metadata` are present in the kwargs
-    and user_api_key values are in 'metadata'. The proxy receive stamp rides along for the same
-    reason: a guardrail hook can plant `litellm_metadata` on a chat request after the proxy stamped
-    `metadata`, and the response timing headers anchor on that stamp.
+    and user_api_key values are in 'metadata'. The proxy receive stamp and agent attribution ride
+    along for the same reason: a guardrail hook can plant `litellm_metadata` on a chat request after
+    the proxy stamped `metadata`, and the response timing headers and agent spend read those stamps.
     """
     potential_spend_tracking_metadata_substring: Final = "user_api_key"
+    carried_agent_keys: Final = _agent_attribution_keys_to_carry(litellm_metadata, metadata)
     for key, value in dict(metadata).items():
         carry_receive_stamp = key == "litellm_received_at" and key not in litellm_metadata
-        if potential_spend_tracking_metadata_substring in key or carry_receive_stamp:
+        if potential_spend_tracking_metadata_substring in key or carry_receive_stamp or key in carried_agent_keys:
             litellm_metadata[key] = value
     return litellm_metadata
+
+
+def _agent_attribution_keys_to_carry(
+    litellm_metadata: Mapping[str, object], metadata: Mapping[str, object]
+) -> frozenset[str]:
+    stamped_by_proxy: Final = "user_api_key_auth" in metadata
+    if not stamped_by_proxy:
+        return frozenset()
+    agent_id_is_not_a_caller_label: Final = metadata.get("billing_agent_id") is not None
+    trusted_keys: Final = (
+        key for key in AGENT_ATTRIBUTION_METADATA_KEYS if key != "agent_id" or agent_id_is_not_a_caller_label
+    )
+    return frozenset(key for key in trusted_keys if key not in litellm_metadata)
 
 
 def get_metadata_variable_name_from_kwargs(
@@ -711,6 +753,10 @@ def get_or_create_metadata_bucket(
         metadata_bucket = {}
         request_data[metadata_key] = metadata_bucket
     return metadata_key, metadata_bucket
+
+
+def claude_subscription_covers_cost(usage: "ClaudeSubscriptionUsage | None") -> bool:
+    return usage is not None and not usage["is_overage"] and not litellm.price_subscriptions_at_api_rates
 
 
 def proxy_stamped_used_client_oauth_token(metadata: object, litellm_params: Mapping[str, object] | None) -> object:
@@ -1244,6 +1290,9 @@ RESPONSE_COST_HEADER: Final = "llm_provider-x-litellm-response-cost"
 _NO_HEADERS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
+UPSTREAM_BILLS_REFUSALS_HIDDEN_PARAM: Final = "upstream_bills_refusals"
+
+
 class _CarriesHiddenParams(Protocol):
     _hidden_params: dict[str, object]  # mutable-ok: the responses billed here keep hidden params in a plain dict
 
@@ -1302,6 +1351,11 @@ def override_stamped_response_cost(response: _CarriesHiddenParams, cost: float) 
     hidden_params["response_cost"] = cost
 
 
+def mark_upstream_bills_refusals(response: _CarriesHiddenParams) -> None:
+    hidden_params: Final = response.hidden_params
+    hidden_params[UPSTREAM_BILLS_REFUSALS_HIDDEN_PARAM] = True
+
+
 def chunk_usage(chunk: object) -> object:
     """Stream chunks reach the builders both as mappings and as ModelResponseStream objects."""
     if isinstance(chunk, Mapping):
@@ -1319,16 +1373,20 @@ def _numeric(value: object) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
-def stamp_litellm_bill_on_usage(response: object, usage: object, bill: float) -> None:
-    """Writes litellm's bill into ``usage.cost`` and the hidden ``response_cost`` cache, keeping the upstream's own
-    ``usage.cost`` under ``upstream_usage_cost`` so a later pricing pass still bills the upstream's charge instead of
-    reading litellm's bill back as if the upstream had reported it."""
+def stamp_litellm_bill_on_usage(
+    response: object, usage: object, bill: float, custom_llm_provider: str | None = None
+) -> None:
+    """Writes litellm's bill into ``usage.cost`` and the hidden ``response_cost`` cache, keeping the charge the
+    upstream reported under ``upstream_usage_cost`` so a later pricing pass still bills the upstream's charge instead
+    of reading litellm's bill back as if the upstream had reported it."""
     hidden: Final[object] = getattr(response, "_hidden_params", None)
     if isinstance(hidden, dict):
         hidden_params: Final = cast(dict[str, object], hidden)  # cast-ok: hidden params ride on the response as a dict
         upstream: Final = (
             hidden_params[UPSTREAM_USAGE_COST]
             if UPSTREAM_USAGE_COST in hidden_params
+            else provider_reported_usage_cost(usage, custom_llm_provider)
+            if custom_llm_provider == "empiriolabs"
             else _numeric(getattr(usage, "cost", None))
         )
         hidden_params.update({"response_cost": bill, UPSTREAM_USAGE_COST: upstream})
@@ -1374,9 +1432,13 @@ def provider_reported_usage_cost(usage: object, custom_llm_provider: str | None)
 
     OpenCode Go reports the model's list price (peak hours and long-context tiers included) under
     ``usage.opencode.list_cost``, while its ``usage.cost`` is what hit the prepaid balance, 0 inside the plan.
+    EmpirioLabs reports the charge under ``usage.cost_usd``, fees for its built-in tools included, even where it
+    sends no ``usage.tool_usage`` count for them (a Linkup web search).
     """
     if custom_llm_provider == "opencode_go":
         return _reported_cost_value(_usage_field(_usage_field(usage, "opencode"), "list_cost"))
+    if custom_llm_provider == "empiriolabs":
+        return _reported_cost_value(_usage_field(usage, "cost_usd"))
     return _reported_cost_value(_usage_field(usage, "cost"))
 
 

@@ -3,7 +3,7 @@ from enum import Enum
 from typing import Final, Literal, TypeAlias
 
 from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
-from pydantic import ConfigDict
+from pydantic import ConfigDict, NonNegativeInt, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -141,6 +141,35 @@ class AnthropicToolSearchToolBM25(TypedDict, total=False):
 ANTHROPIC_ADVISOR_TOOL_TYPE: Final = "advisor_20260301"
 
 
+class AnthropicAdvisorCacheCreation(TypedDict):
+    ephemeral_5m_input_tokens: ReadOnly[NotRequired[NonNegativeInt | None]]
+    ephemeral_1h_input_tokens: ReadOnly[NotRequired[NonNegativeInt | None]]
+
+
+class AnthropicAdvisorIteration(TypedDict):
+    type: ReadOnly[Literal["advisor_message"]]
+    model: ReadOnly[str]
+    input_tokens: ReadOnly[NotRequired[NonNegativeInt | None]]
+    output_tokens: ReadOnly[NotRequired[NonNegativeInt | None]]
+    cache_creation_input_tokens: ReadOnly[NotRequired[NonNegativeInt | None]]
+    cache_read_input_tokens: ReadOnly[NotRequired[NonNegativeInt | None]]
+    cache_creation: ReadOnly[NotRequired[AnthropicAdvisorCacheCreation | None]]
+
+
+_ADVISOR_ITERATION: Final[TypeAdapter[AnthropicAdvisorIteration]] = TypeAdapter(AnthropicAdvisorIteration)
+
+
+def advisor_iteration(iteration: object) -> AnthropicAdvisorIteration | None:
+    """A ``usage.iterations`` entry read as an advisor sub-inference, the model that ran it and its token counts.
+
+    None for any other entry, and for an advisor entry that names no model or reports counts that are not whole
+    non-negative numbers: such an entry stays in the executor's counts, so its tokens are still billed."""
+    try:
+        return _ADVISOR_ITERATION.validate_python(iteration)
+    except ValidationError:
+        return None
+
+
 class AnthropicAdvisorTool(TypedDict, total=False):
     """Advisor tool — pairs a fast executor model with a high-intelligence advisor model."""
 
@@ -261,6 +290,8 @@ class AnthropicSearchResultParam(TypedDict, total=False):
     source: Required[ReadOnly[str]]
     title: Required[ReadOnly[str]]
     content: Required[ReadOnly[Iterable[AnthropicMessagesTextParam]]]
+    citations: ReadOnly["CitationsObject"]
+    cache_control: ReadOnly[ChatCompletionCachedContent]
 
 
 class AnthropicMessagesToolUseParam(TypedDict, total=False):
@@ -881,7 +912,9 @@ class AnthropicThinkingParam(TypedDict, total=False):
     block_binding: ReadOnly[AnthropicThinkingBlockBinding]
 
 
-LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS: Final = frozenset(("anthropic", "azure_ai", "vertex_ai"))
+FIRST_PARTY_ANTHROPIC_API_PROVIDERS: Final = frozenset({"anthropic", "anthropic_google_cloud"})
+
+LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS: Final = FIRST_PARTY_ANTHROPIC_API_PROVIDERS | {"azure_ai", "vertex_ai"}
 
 
 class ANTHROPIC_HOSTED_TOOLS(str, Enum):

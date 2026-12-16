@@ -246,6 +246,9 @@ class BaseConfig(ABC):
         """
         return False
 
+    def get_http_error_retry_trigger(self, e: httpx.HTTPStatusError) -> str:
+        return "http_error_retry"
+
     def transform_request_on_unprocessable_entity_error(
         self, e: httpx.HTTPStatusError, request_data: dict[str, object]
     ) -> dict[str, object]:
@@ -469,6 +472,7 @@ class BaseConfig(ABC):
         json_mode: bool | None,
         optional_params: Mapping[str, object],
         logging_obj: LiteLLMLoggingObj | None = None,
+        litellm_params: Mapping[str, object] | None = None,
     ) -> object:
         if sync_stream:
             return self.get_model_response_iterator(
