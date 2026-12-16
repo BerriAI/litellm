@@ -882,7 +882,7 @@ async def _stream_through_ai_guard(
     before_verdict: Callable[[int], Awaitable[None]] | None = None,
     on_piece: Callable[[int], None] | None = None,
 ) -> _Streamed:
-    """Stream `_PIECES` through a post_call guardrail built from config litellm_params, against an in-process AI Guard."""
+    """Stream `_PIECES` through a post_call guardrail built from config litellm_params against an in-process AI Guard."""
     scans: Final[list[str]] = []
 
     async def execute_policy(request: httpx.Request) -> httpx.Response:
@@ -978,8 +978,10 @@ async def test_end_of_stream_only_from_config_scans_the_finished_stream_once() -
         {"streaming_sampling_rate": "1"},
         {"optional_params": {"streaming_sampling_rate": 1}},
         {"optional_params": {"streaming_sampling_rate": 5}, "streaming_sampling_rate": 1},
+        {"optional_params": {"streaming_sampling_rate": 1}, "streaming_sampling_rate": "abc"},
+        {"optional_params": {"streaming_sampling_rate": 1}, "streaming_sampling_rate": None},
     ],
-    ids=["int", "string", "nested", "flat_wins_over_nested"],
+    ids=["int", "string", "nested", "flat_wins_over_nested", "invalid_flat_keeps_nested", "null_flat_keeps_nested"],
 )
 async def test_sampling_rate_from_config_stops_the_stream_before_the_flagged_piece(
     settings: Mapping[str, object],
@@ -1031,6 +1033,7 @@ async def test_scan_in_background_from_config_streams_while_the_first_scan_is_pe
     assert every_piece_read_before_first_verdict == [True]
     assert streamed.text == "".join(_PIECES)
     assert streamed.raised is None and streamed.error_frames == 0
+    assert streamed.scans == ("".join(_PIECES[:5]), "".join(_PIECES))
 
 
 @pytest.mark.asyncio

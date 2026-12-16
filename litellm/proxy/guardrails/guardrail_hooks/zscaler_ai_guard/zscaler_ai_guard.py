@@ -355,8 +355,10 @@ class ZscalerAIGuard(CustomGuardrail):
         return extra_headers
 
     async def _send_request(self, url: str, headers: dict[str, str], data: dict[str, object]):
-        async_client: Final = self.async_handler or get_async_httpx_client(
-            llm_provider=httpxSpecialProvider.LoggingCallback
+        async_client: Final = (
+            self.async_handler
+            if self.async_handler is not None
+            else get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)
         )
 
         response: Final = await async_client.post(

@@ -16,11 +16,14 @@ def initialize_guardrail(
     import litellm
 
     guardrail_name: Final = guardrail.get("guardrail_name", "")
+    validation_context: Final = {"guardrail_name": guardrail_name}
     nested: Final = litellm_params.optional_params
-    streaming_settings: Final = {
-        **({} if nested is None else nested.model_dump(exclude_unset=True)),
-        **(litellm_params.model_extra or {}),
-    }
+    nested_settings: Final = ZscalerAIGuardStreamingParams.model_validate(
+        {} if nested is None else nested.model_dump(exclude_unset=True), context=validation_context
+    )
+    flat_settings: Final = ZscalerAIGuardStreamingParams.model_validate(
+        litellm_params.model_extra or {}, context=validation_context
+    )
     _zscaler_ai_guard_callback: Final = ZscalerAIGuard(
         api_base=litellm_params.api_base,
         api_key=litellm_params.api_key,
@@ -29,9 +32,7 @@ def initialize_guardrail(
         send_user_api_key_user_id=litellm_params.send_user_api_key_user_id,
         send_user_api_key_team_id=litellm_params.send_user_api_key_team_id,
         timeout=litellm_params.timeout,
-        streaming=ZscalerAIGuardStreamingParams.model_validate(
-            streaming_settings, context={"guardrail_name": guardrail_name}
-        ),
+        streaming=nested_settings.model_copy(update=flat_settings.model_dump(exclude_none=True)),
         async_handler=async_handler,
         guardrail_name=guardrail_name,
         event_hook=litellm_params.mode,
