@@ -610,6 +610,22 @@ class AmazonConverseConfig(BaseConfig):
     def has_custom_stream_wrapper(self) -> bool:
         return True
 
+    def get_complete_url(
+        self,
+        api_base: str | None,
+        api_key: str | None,
+        model: str,
+        optional_params: dict[str, object],  # mutable-ok: BaseConfig.get_complete_url takes dict
+        litellm_params: dict[str, object],  # mutable-ok: BaseConfig.get_complete_url takes dict
+        stream: bool | None = None,
+    ) -> str:
+        if api_base is None:
+            raise ValueError("api_base is required")
+        base, _, action = api_base.rpartition("/")
+        if action not in ("converse", "converse-stream"):
+            return api_base
+        return f"{base}/converse-stream" if stream else f"{base}/converse"
+
     async def get_async_custom_stream_wrapper(
         self,
         model: str,

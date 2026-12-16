@@ -1358,6 +1358,57 @@ async def test_bedrock_converse_like_async_stream_decodes_the_aws_event_stream()
     assert _streamed_text_finish_reasons_and_token_counts(chunks) == ("Hello there", ["stop"], [(3, 2, 5)])
 
 
+_CONVERSE_LIKE_CONVERSE_URL: Final = "https://some-api-url/model/nova/converse"
+
+
+@pytest.mark.parametrize("api_base", [_CONVERSE_LIKE_CONVERSE_URL, _CONVERSE_LIKE_STREAM_URL])
+@pytest.mark.respx(assert_all_called=True)
+def test_bedrock_converse_like_stream_calls_converse_stream_for_either_bedrock_url(
+    respx_mock: respx.Router, api_base: str
+) -> None:
+    respx_mock.post(_CONVERSE_LIKE_STREAM_URL).mock(return_value=_converse_event_stream_response())
+
+    chunks: Final = list(
+        litellm.completion(
+            model="bedrock/converse_like/us.amazon.nova-pro-v1:0",
+            messages=[{"role": "user", "content": "Say hi"}],
+            api_key="Token",
+            api_base=api_base,
+            stream=True,
+            client=HTTPHandler(),
+        )
+    )
+
+    assert _streamed_text_finish_reasons_and_token_counts(chunks)[0] == "Hello there"
+
+
+@pytest.mark.parametrize("api_base", [_CONVERSE_LIKE_CONVERSE_URL, _CONVERSE_LIKE_STREAM_URL])
+@pytest.mark.respx(assert_all_called=True)
+def test_bedrock_converse_like_non_stream_calls_converse_for_either_bedrock_url(
+    respx_mock: respx.Router, api_base: str
+) -> None:
+    respx_mock.post(_CONVERSE_LIKE_CONVERSE_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model="bedrock/converse_like/us.amazon.nova-pro-v1:0",
+        messages=[{"role": "user", "content": "Say hi"}],
+        api_key="Token",
+        api_base=api_base,
+        client=HTTPHandler(),
+    )
+
+    assert response.choices[0].message.content == "ok"
+
+
 def test_transform_thinking_blocks_unwraps_redacted_content_to_claude_native_data():
     """Converse returns Claude's redacted data base64-wrapped. Handing it out as is made the Anthropic API and
     Bedrock Invoke 400 with "Invalid `data` in `redacted_thinking` block" when the history was replayed there."""
