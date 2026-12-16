@@ -20650,7 +20650,7 @@
     "accessGroupBudgetColumns": {
       "blocked": {
         "notAdmin": "仅代理管理员可修改访问组预算",
-        "slashInName": "名称含斜杠的访问组无法设置预算"
+        "unsafePathSegment": "名称含不安全路径段的访问组无法设置预算"
       },
       "actions": {
         "open": "打开 {{accessGroup}} 的预算操作",

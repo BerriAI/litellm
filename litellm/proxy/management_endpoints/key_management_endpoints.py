@@ -19,6 +19,7 @@ import re
 import secrets
 import traceback
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import chain, groupby
@@ -7253,26 +7254,39 @@ async def get_new_token(data: RegenerateKeyRequest | None) -> str:
     return new_token
 
 
+@dataclass(frozen=True, slots=True)
+class _InvalidGracePeriod:
+    requested: str
+
+
+def _grace_period_seconds(requested: str | None) -> int | _InvalidGracePeriod:
+    """How long the rotated-away key stays valid, 0 when the old key is revoked at once."""
+    env_default: Final = os.getenv("LITELLM_KEY_ROTATION_GRACE_PERIOD", "")
+    if requested and requested != env_default:
+        try:
+            return duration_in_seconds(requested)
+        except ValueError:
+            return _InvalidGracePeriod(requested)
+    if not env_default:
+        return 0
+    try:
+        return duration_in_seconds(env_default)
+    except ValueError:
+        verbose_proxy_logger.warning(
+            "Invalid LITELLM_KEY_ROTATION_GRACE_PERIOD: %s. Expected a duration like '24h' or '2d'. "
+            "Rotated keys are revoked at once until it is fixed.",
+            env_default,
+        )
+        return 0
+
+
 async def _insert_deprecated_key(
     tx: _KeyUpdateTx,
     old_token_hash: str,
     new_token_hash: str,
-    grace_period: str | None,
+    grace_seconds: int,
 ) -> None:
     """Keep the old key valid for the grace period, on the transaction that rotates it."""
-    grace_period_value: Final = grace_period or os.getenv("LITELLM_KEY_ROTATION_GRACE_PERIOD", "")
-    if not grace_period_value:
-        return
-
-    try:
-        grace_seconds: Final = duration_in_seconds(grace_period_value)
-    except ValueError:
-        verbose_proxy_logger.warning(
-            "Invalid grace_period format: %s. Expected format like '24h', '2d'.",
-            grace_period_value,
-        )
-        return
-
     if grace_seconds <= 0:
         return
 
@@ -7291,11 +7305,7 @@ async def _insert_deprecated_key(
             },
         },
     )
-    verbose_proxy_logger.debug(
-        "Deprecated key retained for %s (revoke_at: %s)",
-        grace_period_value,
-        revoke_at,
-    )
+    verbose_proxy_logger.debug("Deprecated key retained until %s", revoke_at)
 
 
 async def _execute_virtual_key_regeneration(
@@ -7317,6 +7327,16 @@ async def _execute_virtual_key_regeneration(
 
     if user_api_key_dict.allowed_ips and (data is None or data.allowed_ips is None):
         resolve_key_allowed_ips(key_in_db.allowed_ips or [], user_api_key_dict)
+
+    grace_seconds: Final = _grace_period_seconds(data.grace_period if data else None)
+    if isinstance(grace_seconds, _InvalidGracePeriod):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": f"Invalid grace_period: '{grace_seconds.requested}'. "
+                "Expected a duration like '30s', '24h', or '2d'. The key was not regenerated."
+            },
+        )
 
     # Mirror the /key/update ownership rebind guard. See helper docstring.
     _validate_caller_can_change_key_ownership(
@@ -7500,7 +7520,7 @@ async def _execute_virtual_key_regeneration(
             tx=key_tx,
             old_token_hash=hashed_api_key,
             new_token_hash=new_token_hash,
-            grace_period=data.grace_period if data else None,
+            grace_seconds=grace_seconds,
         )
     updated_token_dict: Final[dict[str, object]] = dict(updated_token)
     updated_token_dict["key"] = new_token

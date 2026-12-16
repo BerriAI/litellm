@@ -1,7 +1,7 @@
 import json
 import re
 import sys
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType, UnionType
 from typing import (
@@ -57,6 +57,10 @@ _ANNOTATION_QUALIFIERS: Final[frozenset[object]] = frozenset({Annotated, NotRequ
 _DECODED_JSON: Final = TypeAdapter(object)
 _JSON_REQUEST_BODY: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_PATH_PARAMS: Final = TypeAdapter(Mapping[str, object])
+_FORM_FALLBACK_FIELDS: Final[frozenset[str]] = frozenset(
+    {"fallbacks", "context_window_fallbacks", "content_policy_fallbacks"}
+)
+_FORM_FALLBACK_LIST: Final = TypeAdapter(list[object])
 _URL_MODEL_DISPATCH_MARKER: Final = "__litellm_url_model_dispatch__"
 
 
@@ -442,6 +446,30 @@ def parse_form_metadata(raw_metadata: str) -> object:
     return parsed
 
 
+def parse_form_fallbacks(raw_fallbacks: str) -> Sequence[object] | str:
+    try:
+        return _FORM_FALLBACK_LIST.validate_json(raw_fallbacks)
+    except ValidationError:
+        return raw_fallbacks
+
+
+def decode_form_fallbacks(form: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        field: parse_form_fallbacks(value) if field in _FORM_FALLBACK_FIELDS and isinstance(value, str) else value
+        for field, value in form.items()
+    }
+
+
+def _parse_form_field(field: str, value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    if field == "metadata":
+        return parse_form_metadata(value)
+    if field in _FORM_FALLBACK_FIELDS:
+        return parse_form_fallbacks(value)
+    return value
+
+
 def _reraise_request_size_error(error: Exception) -> None:
     if isinstance(error, HTTPException) and error.status_code == status.HTTP_413_CONTENT_TOO_LARGE:
         raise error
@@ -512,12 +540,7 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
             parsed_body = _parse_binary_body(binary_body)
         elif kind == "form":
             form_body: Final[dict[str, object]] = dict(await _read_form_data(request, uncapped_form_fields))
-            raw_metadata: Final = form_body.get("metadata")
-            parsed_body = (
-                {**form_body, "metadata": parse_form_metadata(raw_metadata)}
-                if isinstance(raw_metadata, str)
-                else form_body
-            )
+            parsed_body = {field: _parse_form_field(field, value) for field, value in form_body.items()}
         else:
             # Read the request body
             body: Final = await _receive_body(request)

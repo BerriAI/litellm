@@ -773,6 +773,13 @@ perplexity_orchestrator_models: Final[set[str]] = set()  # mutable-ok: populated
 aiand_models: Set[str] = set()
 reducto_models: Set[str] = set()
 nace_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+typesafe_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+bespoke_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+laya_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+eu_jev_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+strands_decider_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+parallel_ai_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+empiriolabs_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 bedrock_mantle_models: Set[str] = set()
 
 
@@ -957,6 +964,13 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "aiand": aiand_models,
             "reducto": reducto_models,
             "nace": nace_models,
+            "typesafe": typesafe_models,
+            "bespoke": bespoke_models,
+            "laya": laya_models,
+            "eu_jev": eu_jev_models,
+            "strands_decider": strands_decider_models,
+            "parallel_ai": parallel_ai_models,
+            "empiriolabs": empiriolabs_models,
             "bedrock_mantle": bedrock_mantle_models,
         }
     )
@@ -1006,8 +1020,8 @@ def _is_a_model_of(listing: str, key: str, value: Mapping[str, object]) -> bool:
             return "-to-" not in key
         case "together_ai":
             return not key.startswith("together-ai-")
-        case "nace":
-            return value.get("mode") == "ocr"
+        case "parallel_ai":
+            return value.get("mode") != "search"
         case _:
             return True
 
@@ -1284,6 +1298,13 @@ def _known_models() -> frozenset[str]:
         | docker_model_runner_models
         | reducto_models
         | nace_models
+        | typesafe_models
+        | bespoke_models
+        | laya_models
+        | eu_jev_models
+        | strands_decider_models
+        | parallel_ai_models
+        | empiriolabs_models
         | bedrock_mantle_models
         | coralbricks_models
         | perplexity_orchestrator_models
@@ -1439,6 +1460,13 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "aiand": aiand_models,
         "reducto": reducto_models,
         "nace": nace_models,
+        "typesafe": typesafe_models,
+        "bespoke": bespoke_models,
+        "laya": laya_models,
+        "eu_jev": eu_jev_models,
+        "strands_decider": strands_decider_models,
+        "parallel_ai": parallel_ai_models,
+        "empiriolabs": empiriolabs_models,
         "bedrock_mantle": bedrock_mantle_models,
     }
 
