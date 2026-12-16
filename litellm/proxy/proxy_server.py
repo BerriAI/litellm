@@ -958,7 +958,14 @@ from litellm.proxy.middleware.billable_request_metrics_middleware import (
 from litellm.proxy.middleware.budget_reservation_release_middleware import (
     BudgetReservationReleaseMiddleware,
 )
-from litellm.proxy.middleware.litellm_response_headers_middleware import LiteLLMResponseHeadersMiddleware
+from litellm.proxy.middleware.litellm_response_headers_middleware import (
+    HEADER_KEEP_LISTS,
+    IncludeHeaders,
+    LiteLLMResponseHeadersMiddleware,
+    include_headers_setting,
+    kept_headers,
+    response_header_filters,
+)
 from litellm.proxy.middleware.redis_request_batch_middleware import RedisRequestBatchMiddleware
 from litellm.proxy.plugin_routes import (
     register_plugins_from_config,
@@ -2886,8 +2893,12 @@ async def otel_request_validation_exception_handler(request: Request, exc: Reque
     return JSONResponse(status_code=422, content={"detail": public_errors})
 
 
-def _include_litellm_headers() -> bool:
-    return litellm.include_litellm_headers is not False
+def _include_litellm_headers() -> IncludeHeaders:
+    return litellm.include_litellm_headers
+
+
+def _include_llm_provider_headers() -> IncludeHeaders:
+    return litellm.include_llm_provider_headers
 
 
 @app.exception_handler(Exception)
@@ -2899,10 +2910,9 @@ async def otel_unhandled_exception_handler(request: Request, exc: Exception):
     litellm_call_id: Final = attribute_of(request.state, "litellm_call_id")
     if isinstance(litellm_call_id, str):
         response.headers.setdefault(LITELLM_CALL_ID_HEADER, litellm_call_id)
-    if not _include_litellm_headers():
-        response.raw_headers[:] = [
-            (name, value) for name, value in response.raw_headers if not name.lower().startswith(b"x-litellm-")
-        ]
+    header_filters: Final = response_header_filters(_include_litellm_headers(), _include_llm_provider_headers())
+    if header_filters:
+        response.raw_headers[:] = kept_headers(response.raw_headers, header_filters)
     return response
 
 
@@ -5659,15 +5669,22 @@ def _db_managed_general_settings_keys() -> frozenset[str]:
     return frozenset((*ConfigGeneralSettings.model_fields, *_CLEANUP_SCHEDULE_KEYS, "allowed_ips", "email_settings"))
 
 
-def _reject_yaml_only_general_settings_update(fields: Iterable[str]) -> None:
+_YAML_ONLY_SETTINGS: Final = MappingProxyType(
+    {
+        "general_settings": frozenset(
+            (REQUIRED_CUSTOMER_HEADERS_SETTING, "agentcore_caller_token_runtime_arns", CLAUDE_CODE_GATEWAY_SETTING)
+        ),
+        "litellm_settings": frozenset(HEADER_KEEP_LISTS),
+    }
+)
+
+
+def _reject_yaml_only_settings_update(section_name: str, fields: Iterable[str]) -> None:
+    yaml_only: Final = _YAML_ONLY_SETTINGS.get(section_name, frozenset())
     for name in fields:
-        if name in (
-            REQUIRED_CUSTOMER_HEADERS_SETTING,
-            "agentcore_caller_token_runtime_arns",
-            CLAUDE_CODE_GATEWAY_SETTING,
-        ):
+        if name in yaml_only:
             raise HTTPException(
-                status_code=400, detail={"error": f"general_settings.{name} can only be set in the YAML config file."}
+                status_code=400, detail={"error": f"{section_name}.{name} can only be set in the YAML config file."}
             )
 
 
@@ -6116,8 +6133,7 @@ class ProxyConfig:
 
     def reject_config_owned_writes(self, *, section_name: str, changed_keys: Mapping[str, JsonValue]) -> None:
         """Refuse a write to a setting the config file owns, rather than storing a value that never applies."""
-        if section_name == "general_settings":
-            _reject_yaml_only_general_settings_update(changed_keys)
+        _reject_yaml_only_settings_update(section_name, changed_keys)
         store: Final = self._settings_stores.get(cast(Section, section_name))
         if store is None:
             return
@@ -7145,6 +7161,8 @@ class ProxyConfig:
 
                     parse_budget_reset_time(value)
                     setattr(litellm, key, value)
+                elif isinstance(key, str) and key in HEADER_KEEP_LISTS:
+                    setattr(litellm, key, include_headers_setting(key, _UNTYPED_VALUE.validate_python(value)))
                 elif key == "drop_params":
                     litellm.drop_params = parse_litellm_settings_drop_params(value)
                 elif key == "suppress_startup_output":
@@ -21074,7 +21092,7 @@ async def update_config(
             await request.json()
         )
         raw_general_settings: Final = as_str_mapping(request_body.get("general_settings"))
-        _reject_yaml_only_general_settings_update(raw_general_settings or ())
+        _reject_yaml_only_settings_update("general_settings", raw_general_settings or ())
         raw_router_settings: Final = request_body.get("router_settings")
         if isinstance(raw_router_settings, dict):
             supported_router_settings: Final = RUNTIME_UPDATABLE_ROUTER_SETTINGS | (
@@ -21398,7 +21416,7 @@ async def update_config_general_settings(
             detail={"error": CommonProxyErrors.not_allowed_access.value},
         )
 
-    _reject_yaml_only_general_settings_update((data.field_name,))
+    _reject_yaml_only_settings_update("general_settings", (data.field_name,))
     requested_value: Final = _requested_field_value(data)
     if data.field_name in _GENERAL_SETTINGS_UI_LITELLM_FIELDS:
         return await _persist_general_settings_ui_litellm_field(data.field_name, requested_value, user_api_key_dict)
@@ -23276,7 +23294,11 @@ app.add_middleware(
     get_settings=lambda: get_admission_control_settings(general_settings),
     state=admission_control_state,
 )
-app.add_middleware(LiteLLMResponseHeadersMiddleware, include_litellm_headers=_include_litellm_headers)
+app.add_middleware(
+    LiteLLMResponseHeadersMiddleware,
+    include_litellm_headers=_include_litellm_headers,
+    include_llm_provider_headers=_include_llm_provider_headers,
+)
 
 # Added last on purpose - last-added is outermost, and the client-visible URL
 # prefix must be resolved into scope["root_path"] before any inner middleware
