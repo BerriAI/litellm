@@ -90,6 +90,10 @@ def _codex_with_helpers() -> str | None:
     return "codex-cli 0.148.0\n"
 
 
+def _codex_with_wide_names() -> str | None:
+    return "codex-cli 0.152.0\n"
+
+
 def _login_readable() -> str | None:
     return None
 
@@ -359,7 +363,7 @@ def test_codex_entries_are_added_as_one_block_each_and_a_refresh_replaces_the_bl
         _context(api_key=VIRTUAL_KEY),
         FakeSecretVault(),
         get=_serving("github", "docs.internal"),
-        codex_version=_codex_with_helpers,
+        codex_version=_codex_with_wide_names,
         codex_login=_login_readable,
     )
     static: Final = tools.codex.read_text()
@@ -368,7 +372,7 @@ def test_codex_entries_are_added_as_one_block_each_and_a_refresh_replaces_the_bl
         _logged_in(),
         get=_serving("github", "docs.internal"),
         helper=_lite_helper,
-        codex_version=_codex_with_helpers,
+        codex_version=_codex_with_wide_names,
         codex_login=_login_readable,
     )
 
@@ -472,7 +476,7 @@ def test_a_server_is_named_by_its_alias_then_its_name_then_its_id_and_one_with_a
         _context(api_key=VIRTUAL_KEY),
         FakeSecretVault(),
         get=_Gateway(_Answer(200, rows)),
-        codex_version=_codex_with_helpers,
+        codex_version=_codex_with_wide_names,
         codex_login=_login_readable,
     )
 
@@ -537,7 +541,58 @@ def test_a_name_codex_would_not_load_is_written_for_claude_code_only_and_named_i
         "team wiki": f"{GATEWAY}/team%20wiki/mcp",
     }
     assert list(tools.codex_servers()) == ["docs"]
-    assert "Codex: skipped team wiki, since Codex only loads server names" in capsys.readouterr().out
+    assert "Codex: skipped team wiki, since the installed Codex only loads server names" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("codex_version", "codex_names", "skipped"),
+    [
+        ("codex-cli 0.151.0\n", ["docs"], "Codex: skipped docs.wiki, team:wiki, me@wiki, since"),
+        ("codex-cli 0.152.0\n", ["docs", "docs.wiki", "team:wiki", "me@wiki"], None),
+    ],
+)
+def test_codex_gets_names_with_dots_colons_or_ats_only_from_the_release_that_loads_them(
+    tools: _Tools, capsys: pytest.CaptureFixture[str], codex_version: str, codex_names: list[str], skipped: str | None
+) -> None:
+    names: Final = ("docs", "docs.wiki", "team:wiki", "me@wiki")
+
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_serving(*names),
+        codex_version=lambda: codex_version,
+        codex_login=_login_readable,
+    )
+
+    output: Final = capsys.readouterr().out
+    assert list(tools.claude_servers()) == list(names)
+    assert list(tools.codex_servers()) == codex_names
+    assert (skipped in output) if skipped else ("Codex: skipped" not in output)
+
+
+def test_a_server_another_entry_already_points_at_is_not_added_again_under_its_gateway_name(
+    tools: _Tools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    url: Final = f"{GATEWAY}/atlassian_mcp/mcp"
+    hand_made: Final = {"type": "http", "url": url, "headers": {HEADER: "Bearer the-users-own-key"}}
+    tools.claude.write_text(json.dumps({"mcpServers": {"atlassian": hand_made}}))
+    tools.codex.parent.mkdir()
+    tools.codex.write_text(f'[mcp_servers.atlassian]\nurl = "{url}"\n')
+
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_serving("atlassian_mcp", "docs"),
+        codex_version=_codex_with_helpers,
+        codex_login=_login_readable,
+    )
+
+    assert tools.claude_servers() == {"atlassian": hand_made, "docs": _static("docs")}
+    assert tools.codex_servers() == {
+        "atlassian": {"url": url},
+        "docs": {"url": f"{GATEWAY}/docs/mcp", "http_headers": {HEADER: f"Bearer {VIRTUAL_KEY}"}},
+    }
+    assert capsys.readouterr().out.count("already points at its URL: atlassian_mcp (as atlassian)") == 2
 
 
 def test_when_codex_would_load_none_of_the_names_its_file_is_neither_read_nor_reported(

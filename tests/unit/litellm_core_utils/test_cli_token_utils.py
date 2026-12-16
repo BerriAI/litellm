@@ -1457,7 +1457,7 @@ def test_the_token_file_holds_the_login_secret_only_when_no_keychain_took_it(
     assert cli_token_file_holds_secret() is False
 
     save_cli_token(
-        CliTokenRecord(base_url=SERVER, key="sk-login", user_id="u-1", timestamp=1.0),
+        CliTokenRecord(base_url=SERVER, key="login-under-test", user_id="u-1", timestamp=1.0),
         vault=FakeSecretVault(available=keychain_takes_it),
     )
 

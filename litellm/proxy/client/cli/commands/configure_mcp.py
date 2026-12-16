@@ -51,7 +51,7 @@ _CODEX_SERVERS_KEY: Final = "mcp_servers"
 _CLAUDE_OWNED: Final = frozenset(("type", "url", "headers", "headersHelper"))
 _CODEX_OWNED: Final = frozenset(("url", "http_headers", "http_headers_helper"))
 _HELPER_MIN_CODEX: Final = (0, 148, 0)
-_CODEX_SERVER_NAME: Final = re.compile(r"[a-zA-Z0-9_:@/.-]+")
+_WIDE_NAMES_MIN_CODEX: Final = (0, 152, 0)
 _DOT_SEGMENTS: Final = frozenset((".", ".."))
 _GET_WITHOUT_REDIRECTS: Final = partial(requests.get, allow_redirects=False)
 
@@ -70,6 +70,17 @@ class _ExistingEntry(LiteLLMBaseModel):
     url: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _CodexNames:
+    pattern: re.Pattern[str]
+    loads: str
+
+
+_CODEX_NAMES: Final = _CodexNames(
+    re.compile(r"[a-zA-Z0-9_-]+"), "letters, digits, _ and - (0.152.0 and newer also load . : @ /)"
+)
+_CODEX_WIDE_NAMES: Final = _CodexNames(re.compile(r"[a-zA-Z0-9_:@/.-]+"), "letters, digits and _ - . : @ /")
+
 _SERVER_LIST: Final = TypeAdapter(tuple[_ListedServer, ...])
 _TABLE_FIELDS: Final = TypeAdapter(dict[str, object])
 
@@ -79,6 +90,7 @@ class McpSync:
     added: tuple[str, ...]
     refreshed: tuple[str, ...]
     kept: tuple[str, ...]
+    elsewhere: tuple[tuple[str, str], ...]
 
     @property
     def written(self) -> tuple[str, ...]:
@@ -226,10 +238,13 @@ def _sync(urls: Mapping[str, str], existing: Mapping[str, object]) -> McpSync:
     """An entry is ours to refresh only while it points at the URL this run writes, and then only its url and
     `x-litellm-api-key` credential are. Every other entry, field and header stays the user's."""
     current: Final = {name: _existing_url(entry) for name, entry in existing.items()}
+    owner_of_url: Final = {url: name for name, url in current.items()}
+    missing: Final = tuple(name for name in urls if name not in current)
     return McpSync(
-        added=tuple(name for name in urls if name not in current),
+        added=tuple(name for name in missing if urls[name] not in owner_of_url),
         refreshed=tuple(name for name, url in urls.items() if name in current and current[name] == url),
         kept=tuple(name for name, url in urls.items() if name in current and current[name] != url),
+        elsewhere=tuple((name, owner_of_url[urls[name]]) for name in missing if urls[name] in owner_of_url),
     )
 
 
@@ -313,7 +328,12 @@ def _plans(
         if _installed("codex", codex_path.parent)
         else "Codex is not installed."
     )
-    codex_urls: Final = {name: url for name, url in urls.items() if _CODEX_SERVER_NAME.fullmatch(name)}
+    codex_names: Final = (
+        _CODEX_WIDE_NAMES
+        if codex_skipped is None and codex_is_at_least(_WIDE_NAMES_MIN_CODEX, version=codex_version)
+        else _CODEX_NAMES
+    )
+    codex_urls: Final = {name: url for name, url in urls.items() if codex_names.pattern.fullmatch(name)}
     codex_refused: Final = tuple(name for name in urls if name not in codex_urls)
     if not claude:
         click.echo("Claude Code: skipped. Claude Code is not installed.")
@@ -321,8 +341,8 @@ def _plans(
         click.echo(f"Codex: skipped. {codex_skipped}")
     if codex_skipped is None and codex_refused:
         click.echo(
-            f"Codex: skipped {', '.join(codex_refused)}, since Codex only loads server names made of letters, "
-            "digits and _ - . : @ /."
+            f"Codex: skipped {', '.join(codex_refused)}, since the installed Codex only loads server names made of "
+            f"{codex_names.loads}."
         )
     return (
         *((_plan_claude(claude_mcp_path(os.environ), urls, credential),) if claude else ()),
@@ -339,6 +359,9 @@ def _report(plan: _Plan) -> None:
     ):
         if names:
             click.echo(f"  {outcome}: {', '.join(names)}")
+    if plan.sync.elsewhere:
+        present: Final = ", ".join(f"{name} (as {owner})" for name, owner in plan.sync.elsewhere)
+        click.echo(f"  not added, since another entry already points at its URL: {present}")
 
 
 def configure_mcp_servers(
