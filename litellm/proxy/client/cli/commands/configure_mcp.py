@@ -52,6 +52,7 @@ _CLAUDE_OWNED: Final = frozenset(("type", "url", "headers", "headersHelper"))
 _CODEX_OWNED: Final = frozenset(("url", "http_headers", "http_headers_helper"))
 _HELPER_MIN_CODEX: Final = (0, 148, 0)
 _CODEX_SERVER_NAME: Final = re.compile(r"[a-zA-Z0-9_:@/.-]+")
+_DOT_SEGMENTS: Final = frozenset((".", ".."))
 _GET_WITHOUT_REDIRECTS: Final = partial(requests.get, allow_redirects=False)
 
 
@@ -260,8 +261,6 @@ def codex_login_refusal(
     secret_in_file: Callable[[], bool] = cli_token_file_holds_secret,
     opted_out: Callable[[], bool] = keyring_disabled,
 ) -> str | None:
-    """Codex runs `http_headers_helper` with a cleared environment, so the `lite` it starts reaches neither a
-    D-Bus keyring nor LITELLM_CLI_DISABLE_KEYRING."""
     native_keychain: Final = platform.startswith(("darwin", "win"))
     if not native_keychain and not secret_in_file():
         return (
@@ -364,9 +363,16 @@ def configure_mcp_servers(
         click.echo(f"{gateway} lists no MCP servers this credential can reach. Nothing was written.")
         return
     unroutable: Final = tuple(name for name in listed if "/" in name)
+    dot_segments: Final = tuple(name for name in listed if name in _DOT_SEGMENTS)
     if unroutable:
         click.echo(f"Skipped {', '.join(unroutable)}, since the gateway rejects non-admin keys on MCP names with '/'.")
-    urls: Final = {name: f"{gateway}/{quote(name, safe='')}/mcp" for name in listed if "/" not in name}
+    if dot_segments:
+        click.echo(f"Skipped {', '.join(dot_segments)}, since a URL segment of '.' or '..' reaches another route.")
+    urls: Final = {
+        name: f"{gateway}/{quote(name, safe='')}/mcp"
+        for name in listed
+        if name not in unroutable and name not in dot_segments
+    }
     plans: Final = _plans(urls, credential, codex_version, codex_login) if urls else ()
     for plan in plans:
         if plan.sync.written:

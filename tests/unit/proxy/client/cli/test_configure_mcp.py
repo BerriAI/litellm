@@ -504,6 +504,23 @@ def test_a_gateway_that_lists_only_names_with_a_slash_writes_nothing_and_reports
     assert "Skipped team/wiki" in output and "Credential" not in output
 
 
+@pytest.mark.parametrize("name", [".", ".."])
+def test_a_name_of_dots_is_skipped_since_its_url_would_reach_another_gateway_route(
+    tools: _Tools, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_serving(name, "docs"),
+        codex_version=_codex_with_helpers,
+        codex_login=_login_readable,
+    )
+
+    assert list(tools.claude_servers()) == ["docs"]
+    assert list(tools.codex_servers()) == ["docs"]
+    assert f"Skipped {name}, since a URL segment of '.' or '..' reaches another route." in capsys.readouterr().out
+
+
 def test_a_name_codex_would_not_load_is_written_for_claude_code_only_and_named_in_the_output(
     tools: _Tools, capsys: pytest.CaptureFixture[str]
 ) -> None:
