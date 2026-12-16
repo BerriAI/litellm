@@ -7256,22 +7256,28 @@ async def get_new_token(data: RegenerateKeyRequest | None) -> str:
 def _grace_period_seconds(requested: str | None) -> int:
     """How long the rotated-away key stays valid, 0 when the old key is revoked at once."""
     env_default: Final = os.getenv("LITELLM_KEY_ROTATION_GRACE_PERIOD", "")
-    grace_period: Final = requested or env_default
-    if not grace_period:
+    if requested and requested != env_default:
+        try:
+            return duration_in_seconds(requested)
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": f"Invalid grace_period: '{requested}'. Expected a duration like '30s', '24h', or '2d'. "
+                    "The key was not regenerated."
+                },
+            ) from None
+    if not env_default:
         return 0
     try:
-        return duration_in_seconds(grace_period)
+        return duration_in_seconds(env_default)
     except ValueError:
-        source: Final = (
-            "grace_period" if requested and requested != env_default else "LITELLM_KEY_ROTATION_GRACE_PERIOD"
+        verbose_proxy_logger.warning(
+            "Invalid LITELLM_KEY_ROTATION_GRACE_PERIOD: %s. Expected a duration like '24h' or '2d'. "
+            "Rotated keys are revoked at once until it is fixed.",
+            env_default,
         )
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={
-                "error": f"Invalid {source}: '{grace_period}'. Expected a duration like '30s', '24h', or '2d'. "
-                "The key was not regenerated."
-            },
-        ) from None
+        return 0
 
 
 async def _insert_deprecated_key(
