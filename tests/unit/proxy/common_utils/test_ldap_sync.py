@@ -748,6 +748,24 @@ async def test_provision_filter_keeps_only_entries_the_directory_matches():
 
 
 @pytest.mark.asyncio
+async def test_provision_filter_with_a_referral_in_the_people_base_creates_only_the_users_it_matches(
+    info_logs: pytest.LogCaptureFixture,
+):
+    dave: Final = f"uid=dave,{PEOPLE}"
+    prisma: Final = ProvisioningPrisma(existing("alice", TEAM))
+    connection: Final = Connection(
+        [group(TEAM, member=[ALICE, CAROL, dave])],
+        [person("alice"), person("carol"), person("dave", description=["disabled"])],
+        references=["ldap://partner.invalid/ou=partner,dc=partner,dc=invalid"],
+    )
+    settings: Final = PROVISIONING.model_copy(update={"provision_filter": "(!(description=disabled))"})
+    await job_for(prisma, connection, settings).run()
+    assert set(prisma.created()) == {"carol"}
+    assert prisma.roster() == ["alice", "carol"]
+    assert provisioning_logs(info_logs) == ["LDAP sync provisioning created=1 skipped=0"]
+
+
+@pytest.mark.asyncio
 async def test_failed_provision_filter_search_skips_provisioning_and_existing_users_still_sync(
     caplog: pytest.LogCaptureFixture,
 ):

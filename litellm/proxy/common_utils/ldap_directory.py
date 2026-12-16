@@ -789,10 +789,12 @@ def _matching_dns(
     matches: Final = _lookup(
         client, settings, settings.user_search_base, required_filter, tuple(parsed.values()), ("objectClass",), stop
     )
-    failure: Final = next((match for match in matches.values() if isinstance(match, DirectoryError)), None)
+    failure: Final = next(
+        (match for match in matches.values() if isinstance(match, DirectoryError) and match != _REFERRED), None
+    )
     if failure is not None:
         return failure
-    return frozenset(dn for dn, user in parsed.items() if user.key in matches)
+    return frozenset(dn for dn, user in parsed.items() if isinstance(matches.get(user.key), _Entry))
 
 
 def users_matching(
