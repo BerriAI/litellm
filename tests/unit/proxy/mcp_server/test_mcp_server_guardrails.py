@@ -1082,15 +1082,6 @@ def test_only_the_spend_logs_metadata_a_guardrail_wrote_is_carried_to_the_server
 
 
 @pytest.mark.usefixtures("listed_server_span_keys")
-def test_a_value_a_guardrail_removed_is_carried_as_empty_so_the_span_leaves_it_off() -> None:
-    logging_obj: Final = _mcp_logging_obj(())
-
-    _guardrail_pass(logging_obj, {"owner": "key", "decision": "forged"}, lambda values: values.pop("decision"))
-
-    assert _server_span_overlay(logging_obj) == {"decision": ""}
-
-
-@pytest.mark.usefixtures("listed_server_span_keys")
 @pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
 def test_a_gateway_native_call_carries_its_own_spend_logs_metadata_under_the_guardrail_values(field: str) -> None:
     logging_obj: Final = _mcp_logging_obj(())

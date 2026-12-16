@@ -450,10 +450,9 @@ def carry_guardrail_spend_logs_metadata(
     synthetic_llm_data: Mapping[str, object],
     litellm_logging_obj: LiteLLMLoggingObj | None,
 ) -> None:
-    """Put the ``spend_logs_metadata`` changes a guardrail pass made on an MCP synthetic request on the server span.
+    """Put the ``spend_logs_metadata`` values a guardrail pass wrote on an MCP synthetic request on the server span.
 
-    No log reads the synthetic request, so without this the span shows only what the request brought. A key the
-    pass removed is kept as an empty value, which the span leaves off.
+    No log reads the synthetic request, so without this the span shows only what the request brought.
     """
     if litellm_logging_obj is None or not server_span_metadata_keys_listed():
         return
@@ -462,9 +461,8 @@ def carry_guardrail_spend_logs_metadata(
             as_str_mapping((as_str_mapping(synthetic_llm_data.get("metadata")) or {}).get("spend_logs_metadata")) or {}
         )
         written: Final = {key: value for key, value in after.items() if key not in before or before[key] != value}
-        removed: Final = {key: "" for key in before if key not in after}
-        if written or removed:
-            litellm_logging_obj.overlay_server_span_spend_logs_metadata({**removed, **written})
+        if written:
+            litellm_logging_obj.overlay_server_span_spend_logs_metadata(written)
     except Exception as e:  # noqa: BLE001  # callers run this from a `finally` on the block path
         verbose_logger.warning("Failed to keep MCP guardrail spend_logs_metadata for the server span: %s", e)
 

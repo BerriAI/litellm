@@ -60,7 +60,7 @@ from litellm.constants import (
 )
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
-from litellm.integrations.otel.runtime import stamp_server_span_metadata
+from litellm.integrations.otel.runtime import server_span_overlay_from, stamp_server_span_metadata
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import (
     UserAPIKeyAuth,
@@ -3182,12 +3182,13 @@ async def _log_mcp_tool_result(
         sanitized_request_data: Final = {
             key: value for key, value in (request_data or {}).items() if key not in _MCP_CREDENTIAL_REQUEST_FIELDS
         }
-        await proxy_logging_obj.post_call_failure_hook(
-            request_data=sanitized_request_data,
-            original_exception=tool_error,
-            user_api_key_dict=user_api_key_auth,
-            route="/mcp/call_tool",
-        )
+        with server_span_overlay_from(logging_obj):
+            await proxy_logging_obj.post_call_failure_hook(
+                request_data=sanitized_request_data,
+                original_exception=tool_error,
+                user_api_key_dict=user_api_key_auth,
+                route="/mcp/call_tool",
+            )
     return result
 
 
@@ -3409,13 +3410,14 @@ async def fire_mcp_tool_call_failure_logging(
     sanitized_request_data: Final = {
         key: value for key, value in request_data.items() if key not in _MCP_CREDENTIAL_REQUEST_FIELDS
     }
-    await proxy_logging_obj.post_call_failure_hook(
-        request_data=sanitized_request_data,
-        original_exception=exception,
-        user_api_key_dict=user_api_key_auth,
-        route="/mcp/call_tool",
-        traceback_str=traceback_str,
-    )
+    with server_span_overlay_from(logging_obj):
+        await proxy_logging_obj.post_call_failure_hook(
+            request_data=sanitized_request_data,
+            original_exception=exception,
+            user_api_key_dict=user_api_key_auth,
+            route="/mcp/call_tool",
+            traceback_str=traceback_str,
+        )
 
 
 def _single_scoped_server(

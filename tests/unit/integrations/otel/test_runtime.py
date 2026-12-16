@@ -87,7 +87,8 @@ def test_stamp_server_span_metadata_no_ops_when_the_otel_sdk_is_absent(monkeypat
     try:
         assert runtime.stamp_server_span_metadata({"metadata": {"spend_logs_metadata": {"decision": "allow"}}}) is None
         assert runtime.server_span_metadata_keys_listed() is False
-        assert runtime._otel_runtime() is None
+        with runtime.server_span_overlay_from(object()):
+            assert runtime._otel_runtime() is None
     finally:
         runtime._otel_runtime.cache_clear()
 

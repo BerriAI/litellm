@@ -55,7 +55,6 @@ BLOCK: Final = "block-"
 CLEAR: Final = "clear-"
 STREAM_END: Final = "stream-end-"
 RETURNED: Final = "returned-"
-STRIP: Final = "strip-"
 BLANK: Final = "blank-"
 FAIL_UPSTREAM: Final = "fail-upstream-"
 STALL: Final = "stall-"
@@ -143,13 +142,8 @@ class McpDecisionGuardrail(CustomGuardrail):
         if call_type != "call_mcp_tool":
             return data
         text = str((data.get("mcp_arguments") or {{}}).get("text", ""))
-        if text.startswith(("{STRIP}", "{BLANK}")):
-            values = _spend_logs_metadata(data)
-            if text.startswith("{STRIP}"):
-                values.pop("gr_decision", None)
-            else:
-                values["gr_decision"] = ""
-            values["gr_detail"] = {{"rule": "mcp"}}
+        if text.startswith("{BLANK}"):
+            _spend_logs_metadata(data).update({{"gr_decision": "", "gr_detail": {{"rule": "mcp"}}}})
             return data
         blocked = text.startswith("{BLOCK}")
         decided = {{"gr_decision": ("block:" if blocked else "allow:") + text, "gr_detail": {{"rule": "mcp"}}}}
@@ -1030,8 +1024,8 @@ def _refusing_tool(params: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
 
 @pytest.mark.parametrize(
     ("tool", "tag_prefix"),
-    [("echo", "tag-"), ("refuse", "tag-"), ("echo", BLOCK), ("echo", RETURNED), ("echo", STRIP), ("echo", BLANK)],
-    ids=["echo", "refuse", "blocked", "returned", "stripped", "blanked"],
+    [("echo", "tag-"), ("refuse", "tag-"), ("echo", BLOCK), ("echo", RETURNED), ("echo", BLANK)],
+    ids=["echo", "refuse", "blocked", "returned", "blanked"],
 )
 def test_mcp_tool_call_stamps_the_values_on_the_post_that_carries_it(rig: Rig, tool: str, tag_prefix: str) -> None:
     alias: Final = "spanmeta" + uuid.uuid4().hex[:8]
@@ -1075,7 +1069,7 @@ def test_mcp_tool_call_stamps_the_values_on_the_post_that_carries_it(rig: Rig, t
     assert carrier is not None
     decided: Final = (
         {CALLER_TAG: tag, RULE: "mcp"}
-        if tag_prefix in (STRIP, BLANK)
+        if tag_prefix == BLANK
         else {CALLER_TAG: tag, DECISION: ("block:" if tag_prefix == BLOCK else "allow:") + tag, RULE: "mcp"}
     )
     stamps: Final = {span["span_id"]: _stamped(span) for span in _server_spans(spans)}

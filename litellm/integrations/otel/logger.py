@@ -4,6 +4,7 @@ import sys
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
 from types import MappingProxyType
@@ -910,8 +911,9 @@ class OpenTelemetryV2(CustomLogger):
         after the post-call guardrails of a non-streaming response, when a stream starts and again
         after its last chunk, once the guardrails ran on a route with no post-call step, and
         when a request that passed auth fails. An MCP tool call stamps the POST that carries it, with
-        the values its logging object holds in place of the request's. Each key is read by walking its
-        dotted path through the nested values.
+        the values its logging object holds in place of the request's, read from ``server_span_overlay_from``
+        when the request data no longer carries that object. Each key is read by walking its dotted path
+        through the nested values.
         """
         keys: Final = self.config.server_span_metadata_keys
         span: Final = mcp_message_transport_span() or request_root_span()
@@ -919,7 +921,7 @@ class OpenTelemetryV2(CustomLogger):
             return
         data: Final = as_str_mapping(request_data) or {}
         logged: Final = as_str_mapping(data.get(get_metadata_variable_name_from_kwargs(data))) or {}
-        overlay: Final = _server_span_overlay(data.get("litellm_logging_obj"))
+        overlay: Final = _server_span_overlay(data.get("litellm_logging_obj") or _OVERLAY_SOURCE.get())
         spend_logs_metadata: Final = logged.get("spend_logs_metadata")
         scope: Final[Mapping[str, object]] = {
             "spend_logs_metadata": {**(as_str_mapping(spend_logs_metadata) or {}), **overlay}
@@ -1265,6 +1267,19 @@ def stamp_server_span_metadata(request_data: object) -> None:
 def server_span_metadata_keys_listed() -> bool:
     logger: Final = _registered_v2_logger()
     return logger is not None and bool(logger.config.server_span_metadata_keys)
+
+
+_OVERLAY_SOURCE: Final[ContextVar[object]] = ContextVar("server_span_overlay_source", default=None)
+
+
+@contextmanager
+def server_span_overlay_from(logging_obj: object) -> Generator[None]:
+    """Stamps made inside read ``logging_obj``'s overlay when their request data does not carry a logging object."""
+    token: Final = _OVERLAY_SOURCE.set(logging_obj)
+    try:
+        yield
+    finally:
+        _OVERLAY_SOURCE.reset(token)
 
 
 def _server_span_overlay(logging_obj: object) -> Mapping[str, object]:
