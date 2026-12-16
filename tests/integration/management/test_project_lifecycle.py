@@ -1240,6 +1240,37 @@ def test_project_save_with_quota_requires_concrete_granted_models(
         assert _project_rows(saved)[0]["models"] == [model]
 
 
+@pytest.mark.parametrize("operation", ["new", "update"])
+@pytest.mark.parametrize("team_models", [(), ("all-proxy-models",)], ids=["empty", "all-proxy"])
+def test_unrestricted_team_can_save_inherited_project_with_sentinel_quotas(
+    quota_gateway: Gateway, operation: str, team_models: tuple[str, ...]
+) -> None:
+    with quota_gateway.scenario() as scenario:
+        team: Final = scenario.team(models=list(team_models))
+        project: Final = scenario.project(team) if operation == "update" else None
+        models: Final = ["all-team-models"]
+        rpm: Final = {"all-team-models": 20}
+        tpm: Final = {"all-team-models": 2000}
+        params: Final[dict[str, JsonValue]] = {
+            "team_id": team,
+            "models": models,
+            "model_rpm_limit": rpm,
+            "model_tpm_limit": tpm,
+            **({"project_id": project} if project is not None else {}),
+        }
+        response: Final = quota_gateway.request("POST", f"/project/{operation}", params)
+        assert response.status_code == 200, response.text
+        project_id: Final = string_value(JSON_OBJECT.validate_json(response.content)["project_id"])
+        if project is None:
+            scenario.cleanups.callback(scenario.delete_project, project_id)
+        saved: Final = quota_gateway.get("/project/info", params={"project_id": project_id})
+        assert saved["models"] == models
+        metadata: Final = saved["metadata"]
+        assert isinstance(metadata, dict)
+        assert metadata["model_rpm_limit"] == rpm
+        assert metadata["model_tpm_limit"] == tpm
+
+
 def test_project_create_rejects_non_admin_before_model_validation(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         team: Final = scenario.team(models=["no-default-models"])

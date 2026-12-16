@@ -372,8 +372,12 @@ def _router_access_group_names(llm_router: "Router | None") -> frozenset[str]:
     return frozenset(llm_router.registry().access_groups()) if llm_router is not None else frozenset()
 
 
+def _allow_legacy_team_model_quota(team: LiteLLM_TeamTable | None) -> bool:
+    return team is not None and (not team.models or SpecialModelNames.all_proxy_models.value in team.models)
+
+
 def _project_models_expanding_at_request_time(
-    models: Sequence[str] | None, access_group_names: frozenset[str]
+    models: Sequence[str] | None, access_group_names: frozenset[str], *, allow_team_model_quota: bool
 ) -> tuple[str, ...]:
     """Entries project auth expands to many concrete models (inheritance sentinels, `*` patterns,
     access groups). The rate limiter looks quotas up by the exact requested model name, so a
@@ -381,16 +385,19 @@ def _project_models_expanding_at_request_time(
     return tuple(
         model
         for model in (models or ())
-        if model in (SpecialModelNames.all_proxy_models.value, SpecialModelNames.all_team_models.value)
+        if model == SpecialModelNames.all_proxy_models.value
+        or (model == SpecialModelNames.all_team_models.value and not allow_team_model_quota)
         or "*" in model
         or model in access_group_names
     )
 
 
 def _raise_on_project_models_expanding_at_request_time(
-    models: Sequence[str] | None, access_group_names: frozenset[str]
+    models: Sequence[str] | None, access_group_names: frozenset[str], *, allow_team_model_quota: bool
 ) -> None:
-    expanding: Final = _project_models_expanding_at_request_time(models, access_group_names)
+    expanding: Final = _project_models_expanding_at_request_time(
+        models, access_group_names, allow_team_model_quota=allow_team_model_quota
+    )
     if not expanding:
         return
     raise HTTPException(
@@ -416,13 +423,17 @@ def _raise_on_missing_project_model_quota(
     access_group_names: frozenset[str] = frozenset(),
     policy: ModelQuotaPolicy = REQUIRE_BOTH_LIMITS,
     route_of: RouteOf = no_route,
+    *,
+    allow_team_model_quota: bool = False,
 ) -> None:
     """Require the positive `rpm`/`tpm` quotas the policy asks of each model on project CREATE.
 
     `model_rpm_limit`/`model_tpm_limit` are relocated into `metadata` by the request
     model's `set_model_info` validator, so they are read from there.
     """
-    _raise_on_project_models_expanding_at_request_time(data.models, access_group_names)
+    _raise_on_project_models_expanding_at_request_time(
+        data.models, access_group_names, allow_team_model_quota=allow_team_model_quota
+    )
     metadata = data.metadata or {}
     missing: Final = missing_project_model_quota(
         data.models or (), metadata.get("model_rpm_limit"), metadata.get("model_tpm_limit"), policy, route_of
@@ -443,6 +454,8 @@ def _raise_on_missing_project_model_quota_on_update(
     access_group_names: frozenset[str] = frozenset(),
     policy: ModelQuotaPolicy = REQUIRE_BOTH_LIMITS,
     route_of: RouteOf = no_route,
+    *,
+    allow_team_model_quota: bool = False,
 ) -> None:
     """Require the positive `rpm`/`tpm` quotas the policy asks of each model over the RESULTING state on project UPDATE.
 
@@ -455,7 +468,9 @@ def _raise_on_missing_project_model_quota_on_update(
     resulting_metadata = (
         data.metadata if data.metadata is not None else (getattr(existing_project, "metadata", None) or {})
     )
-    _raise_on_project_models_expanding_at_request_time(resulting_models, access_group_names)
+    _raise_on_project_models_expanding_at_request_time(
+        resulting_models, access_group_names, allow_team_model_quota=allow_team_model_quota
+    )
     missing: Final = missing_project_model_quota(
         resulting_models,
         resulting_metadata.get("model_rpm_limit"),
@@ -836,6 +851,7 @@ async def new_project(
                 _router_access_group_names(llm_router),
                 quota_policy,
                 router_model_routes(llm_router, data.team_id),
+                allow_team_model_quota=_allow_legacy_team_model_quota(team_object),
             )
 
         # Generate project_id if not provided
@@ -1085,8 +1101,10 @@ async def update_project(
         )
 
         # Validate project limits against team limits
-        if target_team_obj is not None:
-            target_team: Final = LiteLLM_TeamTable.model_validate(target_team_obj.model_dump())
+        target_team: Final = (
+            LiteLLM_TeamTable.model_validate(target_team_obj.model_dump()) if target_team_obj is not None else None
+        )
+        if target_team is not None:
             _check_team_project_limits(
                 team_object=target_team,
                 data=data,
@@ -1101,6 +1119,7 @@ async def update_project(
                 _router_access_group_names(llm_router),
                 quota_policy,
                 router_model_routes(llm_router, target_team_id),
+                allow_team_model_quota=_allow_legacy_team_model_quota(target_team),
             )
 
         # Prepare update data
