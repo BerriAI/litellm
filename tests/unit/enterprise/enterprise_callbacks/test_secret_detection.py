@@ -1370,10 +1370,17 @@ def test_guardrail_whose_plugin_file_for_a_bundled_name_raises_on_import_fails_i
         guardrail.redact_text("oaix_12345678")
 
 
-def test_guardrail_whose_plugin_file_exits_on_import_builds_and_fails_its_scan(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "exit_statement",
+    ["import sys\n\nsys.exit('plugin settings are not set')\n", "raise KeyboardInterrupt\n"],
+    ids=["sys_exit", "keyboard_interrupt"],
+)
+def test_guardrail_whose_plugin_file_exits_on_import_builds_and_fails_its_scan(
+    tmp_path: Path, exit_statement: str
+) -> None:
     get_mapping_from_secret_type_to_class.cache_clear()
     plugin_file: Final = tmp_path / "exiting_plugins.py"
-    plugin_file.write_text("import sys\n\nsys.exit('plugin settings are not set')\n")
+    plugin_file.write_text(exit_statement)
     guardrail: Final = _ENTERPRISE_SecretDetection(
         guardrail_name="exiting-own-file",
         event_hook="pre_call",
@@ -1383,7 +1390,7 @@ def test_guardrail_whose_plugin_file_exits_on_import_builds_and_fails_its_scan(t
         },
     )
 
-    with pytest.raises(SystemExit, match="plugin settings are not set"):
+    with pytest.raises(ImportError, match="exited on import"):
         guardrail.redact_text("nothing sensitive here")
 
 

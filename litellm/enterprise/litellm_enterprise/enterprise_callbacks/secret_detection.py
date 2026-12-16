@@ -679,12 +679,17 @@ def _plugin_classes(paths: tuple[str, ...]) -> Mapping[object, object]:
 @cache
 def _plugin_module(file: str) -> ModuleType:
     """The module of the plugin file at the real path ``file``, imported once per worker however a plugin path
-    spells it, as detect-secrets imports it once when it first builds its lookup."""
+    spells it, as detect-secrets imports it once when it first builds its lookup; ImportError when the file
+    exits on import, so a scan that imports it fails instead of stopping the worker."""
     from detect_secrets.util.importlib import (
         import_file_as_module,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
     )
 
-    return import_file_as_module(file)  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    try:
+        module: Final = import_file_as_module(file)  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    except (SystemExit, KeyboardInterrupt) as exc:
+        raise ImportError("a hide-secrets plugin file exited on import") from exc  # noqa: TRY003  # the one place this is raised; a failed scan reports this message
+    return module  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
 
 
 def _scan_lines(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
