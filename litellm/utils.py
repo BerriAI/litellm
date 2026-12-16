@@ -288,6 +288,7 @@ from litellm.types.utils import (
     CredentialItem,
     CustomHuggingfaceTokenizer,
     Delta,
+    DeploymentExtraBody,
     Embedding,
     EmbeddingResponse,
     Function,
@@ -7072,7 +7073,10 @@ def get_optional_params(
             litellm.verbose_logger.warning(_DROP_UNREAD_OUTPUT_CONFIG_WARNING, model, custom_llm_provider)
             passed_params.pop("output_config")
     request_fields_guarded_here: Final = (
-        frozenset[str]() if _guards_its_own_extra_body(provider_config) else CHAT_EXTRA_BODY_REQUEST_FIELDS
+        frozenset[str]()
+        if _guards_its_own_extra_body(provider_config)
+        or isinstance(passed_params.get("extra_body"), DeploymentExtraBody)
+        else CHAT_EXTRA_BODY_REQUEST_FIELDS
     )
     extra_body_request_fields: Final = _request_fields_in_extra_body(
         passed_params.get("extra_body"), request_fields_guarded_here, additional_drop_params

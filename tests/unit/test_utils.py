@@ -120,6 +120,7 @@ from litellm.utils import (
     get_applied_guardrails,
     get_llm_provider,
     get_non_default_completion_params,
+    get_optional_params,
     get_optional_params_embeddings,
     get_optional_params_image_gen,
     get_optional_params_transcription,
@@ -4075,6 +4076,72 @@ def test_completion_sends_the_scanned_messages_when_extra_body_chat_fields_are_d
         "messages": [{"role": "user", "content": "scanned"}],
         **kept_extra_body,
     }
+
+
+@pytest.mark.parametrize("extra_body", ("raw text", ["messages"]), ids=("string", "list"))
+def test_chat_field_check_leaves_an_extra_body_that_is_not_an_object_unchanged(extra_body: object) -> None:
+    optional_params: Final = get_optional_params(
+        model="served-model", custom_llm_provider="custom_openai", extra_body=extra_body
+    )
+
+    assert optional_params["extra_body"] == extra_body
+
+
+_ROUTES_THAT_SEND_EXTRA_BODY_MODEL: Final = frozenset({"custom_openai", "mistral"})
+
+
+def _configured_router(model: str, api_base: str | None, drop_params: bool) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "configured",
+                "litellm_params": {
+                    "model": model,
+                    "api_key": "test-key",
+                    "api_base": api_base,
+                    "drop_params": drop_params,
+                    "extra_body": {"model": "configured-model", "top_k": 5},
+                },
+            }
+        ]
+    )
+
+
+@pytest.mark.parametrize(("model", "url", "api_base"), _EXTRA_BODY_CHAT_ROUTES)
+@pytest.mark.parametrize("drop_params", (False, True), ids=("no_drop_params", "drop_params"))
+def test_router_sends_the_extra_body_model_a_deployment_configures(
+    model: str, url: str, api_base: str | None, drop_params: bool, respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post(url).respond(200, json=dict(_CHAT_REPLY))
+    provider, served_model = model.split("/", 1)
+
+    response: Final = _configured_router(model, api_base, drop_params).completion(
+        model="configured", messages=[{"role": "user", "content": "scanned"}]
+    )
+
+    assert response.choices[0].message.content == "ok"
+    assert json.loads(upstream.calls.last.request.content) == {
+        "model": "configured-model" if provider in _ROUTES_THAT_SEND_EXTRA_BODY_MODEL else served_model,
+        "messages": [{"role": "user", "content": "scanned"}],
+        "top_k": 5,
+    }
+
+
+@pytest.mark.parametrize(("model", "url", "api_base"), _EXTRA_BODY_CHAT_ROUTES)
+def test_router_answers_400_when_the_callers_extra_body_sets_a_chat_request_field(
+    model: str, url: str, api_base: str | None, respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post(url).respond(200, json=dict(_CHAT_REPLY))
+
+    with pytest.raises(litellm.BadRequestError) as rejected:
+        _configured_router(model, api_base, drop_params=False).completion(
+            model="configured",
+            messages=[{"role": "user", "content": "scanned"}],
+            extra_body={"messages": [{"role": "user", "content": "unscanned"}], "model": "other-model"},
+        )
+
+    assert rejected.value.status_code == 400
+    assert not upstream.called
 
 
 class TestDropParamsWithPromptCacheKey:

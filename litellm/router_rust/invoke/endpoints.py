@@ -34,6 +34,7 @@ from litellm.litellm_core_utils.attempt_settlement import RoutedAttempt
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
 from litellm.litellm_core_utils.clientside_credential_handler import UPSTREAM_BOUND_PARAMS
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     independent_snapshot,  # pyright: ignore[reportUnknownVariableType]  # the shared helper uses untyped dicts
     without,
 )
@@ -66,6 +67,7 @@ from litellm.router_strategy.complexity_router.context_compaction import (
 from litellm.router_utils.dynamic_queue_router import DynamicQueueRouter, bound_request_queue
 from litellm.router_utils.endpoint_eligibility import endpoint_for_call, endpoint_selection
 from litellm.types.llms.anthropic import ANTHROPIC_API_HEADERS
+from litellm.types.utils import DeploymentExtraBody
 from litellm.vector_stores.search_query import store_search_params
 
 if TYPE_CHECKING:
@@ -1078,7 +1080,9 @@ def _attempt_call(
                     **kwargs,
                 }
             )
-            return AttemptCall(plan.host_op, final, kwargs, str(params.get("model")), group)
+            return AttemptCall(
+                plan.host_op, _with_deployment_extra_body(final, kwargs), kwargs, str(params.get("model")), group
+            )
         case "text" | "embedding" | "image" | "transcription" | "rerank" | "adapter":
             update_kwargs_with_deployment(
                 shaping, deployment, kwargs, usage=core.router_usage, splits_stream_timeout=plan.splits_stream_timeout
@@ -1093,7 +1097,13 @@ def _attempt_call(
                 "client": model_client(core, plan, deployment, kwargs),
                 **kwargs,
             }
-            return AttemptCall(plan.host_op, without_router_only_kwargs(final), kwargs, model_name, group)
+            return AttemptCall(
+                plan.host_op,
+                _with_deployment_extra_body(without_router_only_kwargs(final), kwargs),
+                kwargs,
+                model_name,
+                group,
+            )
         case "speech":
             update_kwargs_with_deployment(shaping, deployment, kwargs, usage=core.router_usage)
             voice = kwargs.pop("voice", None)  # rebind-ok: rebound as the Python router rebinds it
@@ -1292,7 +1302,18 @@ def _generic_attempt(
     }
     if provider is not None:
         final["custom_llm_provider"] = provider
-    return AttemptCall(plan.host_op, without(final, "silent_model"), kwargs, model_name, group)
+    return AttemptCall(
+        plan.host_op, _with_deployment_extra_body(without(final, "silent_model"), kwargs), kwargs, model_name, group
+    )
+
+
+def _with_deployment_extra_body(
+    call: Mapping[str, object], request_kwargs: Mapping[str, object]
+) -> Mapping[str, object]:
+    extra_body: Final = as_str_mapping(call.get("extra_body"))
+    if extra_body is None or "extra_body" in request_kwargs:
+        return call
+    return {**call, "extra_body": DeploymentExtraBody(extra_body)}
 
 
 _SEARCH_PROTECTED_PARAMS: Final = frozenset({"search_provider", "api_key", "api_base", "search_tool_name"})

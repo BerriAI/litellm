@@ -5624,3 +5624,7 @@ class ProviderRoutingHints(TypedDict, total=False):
 
 class BaseUrlRoutingHint(TypedDict, total=False):
     base_url: ReadOnly[str | None]
+
+
+class DeploymentExtraBody(dict[str, object]):
+    pass
