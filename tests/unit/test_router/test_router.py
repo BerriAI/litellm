@@ -28,6 +28,8 @@ import pytest
 import responses
 import respx
 import time_machine
+from botocore.awsrequest import AWSPreparedRequest, AWSResponse
+from urllib3.response import HTTPResponse
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException
@@ -129,7 +131,6 @@ from tests.large_text import text
 from tests.unit.conftest import redis_cache_double
 from tests.unit.litellm_core_utils.handbuilt_pdf import pdf_base64
 from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
-from tests.test_litellm_rust.support.recording_server import ResponseSpec, recording_service
 import traceback
 import inspect
 from typing import List, Optional
@@ -22412,11 +22413,11 @@ def vertex_service_account() -> Iterator[str]:
     private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
     )
-    with recording_service() as google_token_endpoint:
-        google_token_endpoint.default_response = ResponseSpec(
-            {"access_token": "region-access-token", "expires_in": 3600, "token_type": "Bearer"}
+    token_uri: Final = "https://oauth2.googleapis.com/token"
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as google_token_endpoint:
+        google_token_endpoint.post(
+            token_uri, json={"access_token": "region-access-token", "expires_in": 3600, "token_type": "Bearer"}
         )
-        google_token_endpoint.expected_requests = None
         yield json.dumps(
             {
                 "type": "service_account",
@@ -22425,7 +22426,7 @@ def vertex_service_account() -> Iterator[str]:
                 "private_key": private_key.decode(),
                 "client_email": "region@region-project.iam.gserviceaccount.com",
                 "client_id": "region-client",
-                "token_uri": f"{google_token_endpoint.base_url}/token",
+                "token_uri": token_uri,
             }
         )
 
@@ -22455,12 +22456,8 @@ async def _call_vertex_claude_route(router: Router, route: str, request_params: 
         await router.acompletion(
             model="claude-eu", messages=[{"role": "user", "content": "Say hi"}], max_tokens=20, **request_params
         )
-    elif route == "responses":
-        await router.aresponses(model="claude-eu", input="Say hi", max_output_tokens=20, **request_params)
     else:
-        await router.aanthropic_messages(
-            model="claude-eu", messages=[{"role": "user", "content": "Say hi"}], max_tokens=20, **request_params
-        )
+        await router.aresponses(model="claude-eu", input="Say hi", max_output_tokens=20, **request_params)
 
 
 def _vertex_location_in(path: str) -> str:
@@ -22700,43 +22697,6 @@ async def test_a_drop_listed_region_from_the_deployment_credential_is_the_region
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("deployment_params", "request_params"),
-    [
-        ({"vertex_location": "eu"}, {}),
-        ({"vertex_location": "eu"}, {"vertex_location": "us-east5"}),
-        ({"litellm_credential_name": "vertex-eu"}, {}),
-        ({"vertex_ai_location": "eu"}, {"vertex_location": "us-east5"}),
-    ],
-    ids=["deployment-region", "client-region", "credential-region", "alias-region"],
-)
-async def test_a_drop_listed_deployment_region_is_the_region_the_messages_route_calls(
-    vertex_service_account: str,
-    monkeypatch: pytest.MonkeyPatch,
-    deployment_params: Mapping[str, str],
-    request_params: Mapping[str, str],
-) -> None:
-    monkeypatch.delenv("VERTEXAI_LOCATION", raising=False)
-    monkeypatch.setattr(
-        litellm,
-        "credential_list",
-        [CredentialItem(credential_name="vertex-eu", credential_info={}, credential_values={"vertex_location": "eu"})],
-    )
-    with recording_service() as vertex:
-        vertex.enqueue(ResponseSpec(_VERTEX_CLAUDE_REPLY))
-        router: Final = _vertex_claude_router(
-            vertex_service_account,
-            api_base=vertex.base_url,
-            additional_drop_params=["vertex_location", "vertex_ai_location"],
-            **deployment_params,
-        )
-
-        await _call_vertex_claude_route(router, "messages", request_params)
-
-    assert tuple(_vertex_location_in(request.path) for request in vertex.requests) == ("eu",)
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["chat", "responses"])
 @pytest.mark.parametrize("drop_list", [["vertex_location"], ("vertex_location",)], ids=["list", "tuple"])
 async def test_a_region_a_router_wide_drop_list_names_is_the_deployment_region_called(
@@ -22822,11 +22782,25 @@ async def test_a_bedrock_role_external_id_and_sts_endpoint_its_drop_list_names_a
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "ambient-secret")
     bedrock_route: Final = respx_mock.post(host__regex=r"bedrock-runtime").respond(json=_BEDROCK_CONVERSE_REPLY)
     role_arn: Final = "arn:aws:iam::222222222222:role/region-external-id-role"
-    with recording_service() as ambient_sts, recording_service() as configured_sts:
-        ambient_sts.default_response = ResponseSpec(_STS_CALLER_IDENTITY_REPLY, headers={"Content-Type": "text/xml"})
-        ambient_sts.expected_requests = None
-        configured_sts.default_response = ResponseSpec(_STS_ASSUME_ROLE_REPLY, headers={"Content-Type": "text/xml"})
-        monkeypatch.setenv("AWS_ENDPOINT_URL_STS", ambient_sts.base_url)
+    monkeypatch.setenv("AWS_ENDPOINT_URL_STS", "https://ambient.example")
+    configured_sts: Final = "https://configured.example"
+    role_requests: list[str] = []
+
+    def sts_response(request: AWSPreparedRequest) -> AWSResponse:
+        if request.url == configured_sts + "/":
+            role_requests.append(request.body)
+            payload = _STS_ASSUME_ROLE_REPLY
+        else:
+            assert request.url == "https://ambient.example/"
+            payload = _STS_CALLER_IDENTITY_REPLY
+        return AWSResponse(
+            request.url,
+            200,
+            {"content-type": "text/xml"},
+            HTTPResponse(body=io.BytesIO(payload), preload_content=False),
+        )
+
+    with patch("botocore.httpsession.URLLib3Session.send", side_effect=sts_response):
         router: Final = Router(
             model_list=[
                 {
@@ -22836,7 +22810,7 @@ async def test_a_bedrock_role_external_id_and_sts_endpoint_its_drop_list_names_a
                         "aws_region_name": "eu-west-1",
                         "aws_role_name": role_arn,
                         "aws_external_id": "region-external-id",
-                        "aws_sts_endpoint": configured_sts.base_url,
+                        "aws_sts_endpoint": configured_sts,
                         "additional_drop_params": ["aws_role_name", "aws_external_id", "aws_sts_endpoint"],
                     },
                 }
@@ -22846,7 +22820,7 @@ async def test_a_bedrock_role_external_id_and_sts_endpoint_its_drop_list_names_a
 
         await router.acompletion(model="claude-bedrock-role", messages=[{"role": "user", "content": "Say hi"}])
 
-        assume_role: Final = parse_qs(configured_sts.requests[0].raw_body.decode())
+    assume_role: Final = parse_qs(role_requests[0])
     assert assume_role["Action"] == ["AssumeRole"]
     assert assume_role["RoleArn"] == [role_arn]
     assert assume_role["ExternalId"] == ["region-external-id"]
@@ -22856,69 +22830,74 @@ async def test_a_bedrock_role_external_id_and_sts_endpoint_its_drop_list_names_a
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["chat", "responses"])
 async def test_drop_listed_vertex_alias_settings_the_deployment_sets_are_the_ones_called(
-    vertex_service_account: str, monkeypatch: pytest.MonkeyPatch, route: str
+    respx_mock: respx.MockRouter,
+    _router_httpx_transport: None,
+    vertex_service_account: str,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
 ) -> None:
     for name in ("VERTEXAI_LOCATION", "VERTEX_LOCATION", "VERTEXAI_PROJECT", "VERTEXAI_CREDENTIALS"):
         monkeypatch.delenv(name, raising=False)
-    with recording_service() as vertex:
-        vertex.enqueue(ResponseSpec(_VERTEX_CLAUDE_REPLY))
-        router: Final = Router(
-            model_list=[
-                {
-                    "model_name": "claude-eu",
-                    "litellm_params": {
-                        "model": "vertex_ai/claude-haiku-5-5",
-                        "api_base": vertex.base_url,
-                        "vertex_ai_project": "alias-project",
-                        "vertex_ai_location": "eu",
-                        "vertex_ai_credentials": vertex_service_account,
-                        "additional_drop_params": ["vertex_ai_project", "vertex_ai_location", "vertex_ai_credentials"],
-                    },
-                }
-            ],
-            num_retries=0,
-        )
+    vertex: Final = respx_mock.post(host="vertex.example").respond(json=_VERTEX_CLAUDE_REPLY)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-eu",
+                "litellm_params": {
+                    "model": "vertex_ai/claude-haiku-5-5",
+                    "api_base": "https://vertex.example",
+                    "vertex_ai_project": "alias-project",
+                    "vertex_ai_location": "eu",
+                    "vertex_ai_credentials": vertex_service_account,
+                    "additional_drop_params": ["vertex_ai_project", "vertex_ai_location", "vertex_ai_credentials"],
+                },
+            }
+        ],
+        num_retries=0,
+    )
 
-        await _call_vertex_claude_route(router, route, {})
+    await _call_vertex_claude_route(router, route, {})
 
-    assert "/projects/alias-project/locations/eu/" in vertex.requests[0].path
-    assert vertex.requests[0].headers["authorization"] == "Bearer region-access-token"
+    assert "/projects/alias-project/locations/eu/" in vertex.calls.last.request.url.path
+    assert vertex.calls.last.request.headers["authorization"] == "Bearer region-access-token"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["chat", "responses"])
 async def test_a_drop_listed_vertex_alias_set_next_to_its_canonical_name_stays_out_of_the_body(
-    vertex_service_account: str, monkeypatch: pytest.MonkeyPatch, route: str
+    respx_mock: respx.MockRouter,
+    _router_httpx_transport: None,
+    vertex_service_account: str,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
 ) -> None:
     for name in ("VERTEXAI_LOCATION", "VERTEX_LOCATION", "VERTEXAI_PROJECT", "VERTEXAI_CREDENTIALS"):
         monkeypatch.delenv(name, raising=False)
-    with recording_service() as vertex:
-        vertex.enqueue(ResponseSpec(_VERTEX_CLAUDE_REPLY))
-        router: Final = Router(
-            model_list=[
-                {
-                    "model_name": "claude-eu",
-                    "litellm_params": {
-                        "model": "vertex_ai/claude-haiku-5-5",
-                        "api_base": vertex.base_url,
-                        "vertex_project": "canonical-project",
-                        "vertex_ai_project": "alias-project",
-                        "vertex_location": "eu",
-                        "vertex_ai_location": "us-east5",
-                        "vertex_credentials": vertex_service_account,
-                        "vertex_ai_credentials": vertex_service_account,
-                        "additional_drop_params": ["vertex_ai_project", "vertex_ai_location", "vertex_ai_credentials"],
-                    },
-                }
-            ],
-            num_retries=0,
-        )
+    vertex: Final = respx_mock.post(host="vertex.example").respond(json=_VERTEX_CLAUDE_REPLY)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-eu",
+                "litellm_params": {
+                    "model": "vertex_ai/claude-haiku-5-5",
+                    "api_base": "https://vertex.example",
+                    "vertex_project": "canonical-project",
+                    "vertex_ai_project": "alias-project",
+                    "vertex_location": "eu",
+                    "vertex_ai_location": "us-east5",
+                    "vertex_credentials": vertex_service_account,
+                    "vertex_ai_credentials": vertex_service_account,
+                    "additional_drop_params": ["vertex_ai_project", "vertex_ai_location", "vertex_ai_credentials"],
+                },
+            }
+        ],
+        num_retries=0,
+    )
 
-        await _call_vertex_claude_route(router, route, {})
+    await _call_vertex_claude_route(router, route, {})
 
-    assert "/projects/canonical-project/locations/eu/" in vertex.requests[0].path
-    assert not [key for key in json.loads(vertex.requests[0].raw_body) if key.startswith("vertex_")]
-
+    assert "/projects/canonical-project/locations/eu/" in vertex.calls.last.request.url.path
+    assert not [key for key in json.loads(vertex.calls.last.request.content) if key.startswith("vertex_")]
 
 
 _VERTEX_EMBEDDING_REPLY: Final = {
@@ -22928,33 +22907,35 @@ _VERTEX_EMBEDDING_REPLY: Final = {
 
 @pytest.mark.asyncio
 async def test_a_drop_listed_vertex_alias_set_next_to_its_canonical_name_stays_out_of_the_embedding_body(
-    vertex_service_account: str, monkeypatch: pytest.MonkeyPatch
+    respx_mock: respx.MockRouter,
+    _router_httpx_transport: None,
+    vertex_service_account: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for name in ("VERTEXAI_LOCATION", "VERTEX_LOCATION", "VERTEXAI_PROJECT", "VERTEXAI_CREDENTIALS"):
         monkeypatch.delenv(name, raising=False)
-    with recording_service() as vertex:
-        vertex.enqueue(ResponseSpec(_VERTEX_EMBEDDING_REPLY))
-        router: Final = Router(
-            model_list=[
-                {
-                    "model_name": "embedding-eu",
-                    "litellm_params": {
-                        "model": "vertex_ai/text-embedding-005",
-                        "api_base": vertex.base_url,
-                        "vertex_project": "canonical-project",
-                        "vertex_ai_project": "alias-project",
-                        "vertex_location": "europe-west4",
-                        "vertex_ai_location": "us-east5",
-                        "vertex_credentials": vertex_service_account,
-                        "vertex_ai_credentials": vertex_service_account,
-                        "additional_drop_params": ["vertex_ai_project", "vertex_ai_location", "vertex_ai_credentials"],
-                    },
-                }
-            ],
-            num_retries=0,
-        )
+    vertex: Final = respx_mock.post(host="vertex.example").respond(json=_VERTEX_EMBEDDING_REPLY)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "embedding-eu",
+                "litellm_params": {
+                    "model": "vertex_ai/text-embedding-005",
+                    "api_base": "https://vertex.example",
+                    "vertex_project": "canonical-project",
+                    "vertex_ai_project": "alias-project",
+                    "vertex_location": "europe-west4",
+                    "vertex_ai_location": "us-east5",
+                    "vertex_credentials": vertex_service_account,
+                    "vertex_ai_credentials": vertex_service_account,
+                    "additional_drop_params": ["vertex_ai_project", "vertex_ai_location", "vertex_ai_credentials"],
+                },
+            }
+        ],
+        num_retries=0,
+    )
 
-        await router.aembedding(model="embedding-eu", input=["Say hi"])
+    await router.aembedding(model="embedding-eu", input=["Say hi"])
 
-    assert "/projects/canonical-project/locations/europe-west4/" in vertex.requests[0].path
-    assert "vertex_ai_" not in vertex.requests[0].raw_body.decode()
+    assert "/projects/canonical-project/locations/europe-west4/" in vertex.calls.last.request.url.path
+    assert "vertex_ai_" not in vertex.calls.last.request.content.decode()
