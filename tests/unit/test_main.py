@@ -16453,8 +16453,3 @@ def test_failure_callbacks_get_no_upstream_error_for_providers_that_never_logged
     api_key: Final = "-".join(["caller", "key"])
 
     assert _logged_failures(monkeypatch, model, api_key) == ((api_key, None),)
-||||||| 39dcb8631e9
-    assert (None, None) in pairings
-    assert (len(set(branches)), len(set(routes))) == (len(pairings), len(pairings)), sorted(
-        (str(branch), getattr(route, "__name__", None)) for branch, route in pairings
-    )
