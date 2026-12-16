@@ -10,12 +10,9 @@ import httpx
 import pytest
 from pydantic import TypeAdapter
 
-sys.path.insert(
-    0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../.."))
-)
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../..")))
 
 from datetime import datetime
-from unittest.mock import AsyncMock
 
 from openai.types.chat import ChatCompletionMessage
 from openai.types.chat.chat_completion import ChatCompletion, Choice
@@ -24,13 +21,13 @@ from respx import MockRouter
 
 import litellm
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.litellm_core_utils.prompt_templates.common_utils import TOOL_RESULT_IMAGE_BOUNDARY
 from litellm.llms.azure.chat.gpt_reasoning_transformation import AzureOpenAIGPT5Config
 from litellm.llms.azure.chat.gpt_transformation import AzureOpenAIConfig
 from litellm.router import Router
 from litellm.types.llms.openai import AllMessageValues
 from litellm.utils import get_optional_params
-from litellm.litellm_core_utils.model_cost_table import publish
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 _MAPPED_PARAMS: Final = TypeAdapter(dict[str, object])
@@ -80,9 +77,99 @@ def test_map_openai_params_with_preview_api_version():
     model = "azure/gpt-4-1"
     drop_params = False
     api_version = "preview"
-    assert config.map_openai_params(
-        non_default_params, optional_params, model, drop_params, api_version
+    assert config.map_openai_params(non_default_params, optional_params, model, drop_params, api_version)
+
+
+@pytest.mark.parametrize(
+    "requested, seeded, expected",
+    [
+        pytest.param({"max_tokens": 50}, {}, {"max_tokens": 50}, id="legacy-only"),
+        pytest.param({"max_completion_tokens": 100}, {}, {"max_completion_tokens": 100}, id="completion-only"),
+        pytest.param({"max_tokens": 150, "max_completion_tokens": 100}, {}, {"max_completion_tokens": 100}, id="both"),
+        pytest.param(
+            {"max_completion_tokens": 100}, {"max_tokens": 50}, {"max_completion_tokens": 100}, id="seeded-legacy"
+        ),
+    ],
+)
+def test_azure_chat_maps_one_token_limit(
+    requested: dict[str, int], seeded: dict[str, int], expected: dict[str, int]
+) -> None:
+    mapped: Final = _MAPPED_PARAMS.validate_python(
+        AzureOpenAIConfig().map_openai_params(
+            non_default_params=dict(requested), optional_params=dict(seeded), model="gpt-4.1", drop_params=False
+        )
     )
+    assert mapped == expected
+
+
+def test_azure_chat_allowlisted_max_tokens_does_not_restore_conflicting_limit() -> None:
+    mapped: Final = _MAPPED_PARAMS.validate_python(
+        get_optional_params(
+            model="gpt-4.1",
+            custom_llm_provider="azure",
+            max_tokens=50,
+            max_completion_tokens=100,
+            allowed_openai_params=["max_tokens"],
+        )
+    )
+    assert mapped["max_completion_tokens"] == 100
+    assert "max_tokens" not in mapped
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    "source", [pytest.param("sdk", id="sdk-allowlisted"), pytest.param("deployment", id="deployment-default")]
+)
+def test_azure_chat_sends_only_the_client_completion_token_limit(respx_mock: MockRouter, source: str) -> None:
+    api_base: Final = "https://azure-token-limit.example"
+    route: Final = respx_mock.post(url__startswith=f"{api_base}/openai/deployments/gpt-4.1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-token-limit",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "gpt-4.1",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "Hello"}, "finish_reason": "stop"}
+                ],
+            },
+        )
+    )
+    messages: Final[list[AllMessageValues]] = [{"role": "user", "content": "Hello"}]
+    if source == "deployment":
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "azure-token-limit-test",
+                    "litellm_params": {
+                        "model": "azure/gpt-4.1",
+                        "api_base": api_base,
+                        "api_key": "<API_KEY>",
+                        "api_version": "2024-12-01-preview",
+                        "max_tokens": 50,
+                    },
+                }
+            ],
+            num_retries=0,
+        )
+        router.completion(model="azure-token-limit-test", messages=messages, max_completion_tokens=100)
+    else:
+        litellm.completion(
+            model="azure/gpt-4.1",
+            messages=messages,
+            api_base=api_base,
+            api_key="<API_KEY>",
+            api_version="2024-12-01-preview",
+            max_tokens=50,
+            max_completion_tokens=100,
+            allowed_openai_params=["max_tokens"],
+        )
+
+    assert route.call_count == 1
+    sent: Final = _MAPPED_PARAMS.validate_json(route.calls.last.request.content)
+    assert sent["max_completion_tokens"] == 100
+    assert "max_tokens" not in sent
 
 
 def _map_tool_choice_on_pre_tool_choice_api_version(tool_choice: dict[str, object]) -> dict[str, object]:
@@ -112,7 +199,12 @@ def test_map_openai_params_drop_params_drops_allowed_tools_on_old_api_version():
 def test_map_openai_params_allowed_tools_on_old_api_version_is_a_400_without_drop_params():
     with pytest.raises(litellm.UnsupportedParamsError, match="2023-12-01-preview") as exc:
         AzureOpenAIConfig().map_openai_params(
-            {"tool_choice": {"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools": [{"type": "function"}]}}},
+            {
+                "tool_choice": {
+                    "type": "allowed_tools",
+                    "allowed_tools": {"mode": "auto", "tools": [{"type": "function"}]},
+                }
+            },
             {},
             "gpt-4o",
             drop_params=False,
@@ -620,6 +712,7 @@ def _vcr_outcome_gate(request, vcr):
     yield
     record_vcr_outcome(request, vcr)
 
+
 @pytest.fixture(scope="function")
 def isolate_litellm_state():
     """
@@ -672,6 +765,7 @@ def isolate_litellm_state():
             setattr(litellm, attr, original_value)
     publish(litellm.model_cost)
 
+
 _SCALAR_DEFAULTS = {
     "num_retries": getattr(litellm, "num_retries", None),
     "num_retries_per_request": getattr(litellm, "num_retries_per_request", None),
@@ -691,6 +785,7 @@ _SCALAR_DEFAULTS = {
     "api_base": getattr(litellm, "api_base", None),
     "api_key": getattr(litellm, "api_key", None),
 }
+
 
 @pytest.fixture(scope="module")
 def setup_and_teardown():
@@ -714,6 +809,7 @@ def setup_and_teardown():
             litellm.in_memory_llm_clients_cache.flush_cache()
     yield
 
+
 @pytest.fixture
 def _pr4_azure_openai_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AZURE_AUTHORITY_HOST", raising=False)
@@ -722,6 +818,7 @@ def _pr4_azure_openai_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AZURE_TENANT_ID", "pr4-test-tenant-id")
     monkeypatch.setenv("AZURE_CLIENT_ID", "pr4-test-client-id")
     monkeypatch.setenv("AZURE_CLIENT_SECRET", "pr4-test-client-secret")
+
 
 @pytest.mark.usefixtures(
     "_pr4_azure_openai_env",
@@ -760,7 +857,6 @@ async def test_aaaaazure_tenant_id_auth(respx_mock: MockRouter, requests_mock: M
         ],
     )
 
-    mock_response = AsyncMock()
     obj = ChatCompletion(
         id="foo",
         model="gpt-4",
@@ -804,11 +900,7 @@ async def test_aaaaazure_tenant_id_auth(respx_mock: MockRouter, requests_mock: M
     assert token_route.call_count == 1
 
     for call in mock_request.calls:
-        print(call)
-        print(call.request.content)
-
         json_body = json.loads(call.request.content)
-        print(json_body)
 
         assert json_body == {
             "messages": [{"role": "user", "content": "Hello world!"}],
@@ -962,9 +1054,7 @@ def registered_azure_breakpoint_reader(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def _azure_request_parts(
-    config: AzureOpenAIConfig, model: str, litellm_params: dict[str, object]
-) -> object:
+def _azure_request_parts(config: AzureOpenAIConfig, model: str, litellm_params: dict[str, object]) -> object:
     request: Final = config.transform_request(
         model=model,
         messages=[{"role": "user", "content": list(_MARKED_AZURE_PARTS)}],
