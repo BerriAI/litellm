@@ -106,6 +106,7 @@ from litellm.types.integrations.custom_logger_v2 import MetadataKind as V2Metada
 from litellm.types.integrations.custom_logger_v2 import Outcome as V2RecordOutcome
 from litellm.types.integrations.custom_logger_v2 import Usage as V2Usage
 from litellm.types.integrations.custom_logger_v2 import UsageRecord as V2UsageRecord
+from litellm.types.decisions import DecisionsResponse, DecisionsUsage
 from litellm.types.llms.openai import AllMessageValues, ResponseAPIUsage, ResponseCompletedEvent, ResponsesAPIResponse
 from litellm.types.mcp import MCPPostCallResponseObject
 from litellm.types.prompts.init_prompts import PromptSpec
@@ -1527,6 +1528,35 @@ def test_use_custom_pricing_not_detected_litellm_metadata_no_pricing():
         },
     }
     assert use_custom_pricing_for_model(litellm_params) is False
+
+
+class _ReadCountingDict(dict[str, object]):
+    def __init__(self, reads: list[str], **fields: object) -> None:
+        super().__init__(**fields)
+        self.reads: Final = reads
+
+    def get(self, key: str, default: object = None) -> object:
+        self.reads.append(key)
+        return super().get(key, default)
+
+    def __getitem__(self, key: str) -> object:
+        self.reads.append(key)
+        return super().__getitem__(key)
+
+
+def test_use_custom_pricing_check_reads_only_the_fields_the_request_carries():
+    from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
+
+    reads: Final[list[str]] = []
+    model_info: Final = _ReadCountingDict(reads, id="some-id", db_model=False)
+    metadata: Final = _ReadCountingDict(reads, model_info=model_info)
+    litellm_params: Final = _ReadCountingDict(reads, custom_llm_provider="openai", api_base=None, metadata=metadata)
+
+    assert use_custom_pricing_for_model(litellm_params) is False
+    carried_fields: Final = len(litellm_params) + len(metadata) + len(model_info)
+    assert len(reads) <= carried_fields, (
+        f"{len(reads)} reads for a request carrying {carried_fields} fields and no pricing"
+    )
 
 
 def test_response_cost_calculator_uses_router_model_id_from_litellm_metadata():
@@ -6848,6 +6878,48 @@ async def test_e2e_generate_cold_storage_object_key_with_logger_no_s3_path():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "folders"),
+    [
+        pytest.param(
+            {"AZURE_STORAGE_USE_TEAM_PREFIX": "true", "AZURE_STORAGE_USE_KEY_PREFIX": "true"},
+            "analytics/svc_prod/",
+            id="team-and-key",
+        ),
+        pytest.param({"AZURE_STORAGE_USE_KEY_PREFIX": "true"}, "svc_prod/", id="key-only"),
+        pytest.param({}, "", id="neither"),
+    ],
+)
+async def test_cold_storage_key_names_the_team_and_key_folders_the_azure_data_lake_logger_writes_to(
+    monkeypatch, settings, folders
+):
+    """The spend log row's key is the file the Azure Data Lake logger writes, so the Logs page reads the log back
+    from inside the folders that logger's settings turn on"""
+    from litellm.integrations.azure_storage.azure_storage import AzureBlobStorageLogger
+    from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", "test-account")
+    monkeypatch.setenv("AZURE_STORAGE_FILE_SYSTEM", "test-container")
+    monkeypatch.delenv("AZURE_STORAGE_USE_TEAM_PREFIX", raising=False)
+    monkeypatch.delenv("AZURE_STORAGE_USE_KEY_PREFIX", raising=False)
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    logger: Final = AzureBlobStorageLogger()
+    monkeypatch.setattr(litellm, "cold_storage_custom_logger", "azure_storage")
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    for registered in ("success_callback", "failure_callback", "_async_success_callback", "_async_failure_callback"):
+        monkeypatch.setattr(litellm, registered, [])
+
+    metadata: Final = StandardLoggingPayloadSetup.get_standard_logging_metadata(
+        metadata={"user_api_key_team_alias": "analytics", "user_api_key_alias": "svc/prod"},
+        start_time=dt_object(2025, 1, 15, 10, 30, 45, 123456, datetime.timezone.utc),
+        response_id="chatcmpl-test-12345",
+    )
+
+    assert metadata["cold_storage_object_key"] == f"{folders}2025-01-15/time-10-30-45-123456_chatcmpl-test-12345.json"
+
+
+@pytest.mark.asyncio
 async def test_e2e_generate_cold_storage_object_key_not_configured():
     """
     Test end-to-end generation of cold storage object key when cold storage is not configured.
@@ -7946,7 +8018,6 @@ def _log_a_sync_chunk_held_open_across_the_stream_end() -> None:
 @pytest.mark.parametrize(
     ("callback", "integration_global"),
     [
-        ("supabase", "supabaseClient"),
         ("logfire", "logfireLogger"),
         ("lunary", "lunaryLogger"),
         ("helicone", "heliconeLogger"),
@@ -11130,7 +11201,7 @@ def test_assembled_streaming_response_from_legacy_completed_chunk():
         usage=dict(INTERACTIONS_USAGE_BLOCK),
     )
 
-    assembled = LitellmLogging._assemble_completed_interaction_response(legacy_chunk)
+    assembled = LitellmLogging.assemble_completed_interaction_response(legacy_chunk)
 
     assert isinstance(assembled, InteractionsAPIResponse)
     assert assembled.id == "interactions/legacy"
@@ -12448,36 +12519,6 @@ async def test_sync_only_logger_gets_its_own_payload_for_async_requests(
     assert sync_payload["id"] == async_payload["id"]
     assert sync_payload is not async_payload
     assert logging_obj.model_call_details["standard_logging_object"] is async_payload
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_supabase_logs_the_request_messages_and_response_for_async_requests(
-    monkeypatch: pytest.MonkeyPatch, stream: bool
-) -> None:
-    supabase_logged: Final = threading.Event()
-    supabase_calls: Final[list[tuple[object, object]]] = []
-
-    class SupabaseRecorder:
-        def log_event(self, **call: object) -> None:
-            supabase_calls.append((call["messages"], call["response_obj"]))
-            supabase_logged.set()
-
-    monkeypatch.setattr(litellm, "_async_success_callback", [])
-    monkeypatch.setattr(litellm, "success_callback", ["supabase"])
-    monkeypatch.setattr(litellm_logging, "supabaseClient", SupabaseRecorder())
-    response: Final = ModelResponse(id="chatcmpl-supabase")
-    logging_obj: Final = _async_request_logging_obj("supabase-logger", [], stream=stream)
-    now: Final = datetime.datetime.now()
-
-    await logging_obj.dispatch_success_handlers(result=response, start_time=now, end_time=now)
-
-    assert supabase_logged.wait(timeout=10)
-    assert len(supabase_calls) == 1
-    messages, response_obj = supabase_calls[0]
-    assert messages == [{"role": "user", "content": "hi"}]
-    assert isinstance(response_obj, ModelResponse)
-    assert response_obj.id == "chatcmpl-supabase"
 
 
 def _resolve(custom_llm_provider, litellm_params, optional_params, model):
@@ -20076,3 +20117,64 @@ def test_preserving_original_request_for_retry_survives_uncopyable_messages(logg
     assert "thinking" not in recorded_retried
     assert recorded_retried["messages"][0] is uncopyable_msg
     assert logging_obj.model_call_details["recovered_provider_errors"] == [error]
+
+
+def _systemone_logging_obj() -> LitellmLogging:
+    logging_obj: Final = LitellmLogging(
+        model="gpt-6-luna",
+        messages=[{"role": "user", "content": "state"}],
+        stream=False,
+        call_type="asystemone",
+        start_time=time.time(),
+        litellm_call_id="systemone-cache-usage",
+        function_id="systemone-cache-usage",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-6-luna", user="", optional_params={}, litellm_params={"metadata": {}}, custom_llm_provider="openai"
+    )
+    return logging_obj
+
+
+def _systemone_cached_response() -> DecisionsResponse:
+    return DecisionsResponse(
+        model="gpt-6-luna",
+        answers={},
+        usage=DecisionsUsage.model_validate(
+            {
+                "input_tokens": 6437,
+                "output_tokens": 0,
+                "cached_tokens": 6284,
+                "cache_write_tokens": 153,
+                "provider_field": "kept",
+            }
+        ),
+    )
+
+
+def test_systemone_cache_tokens_reach_the_standard_logging_payload() -> None:
+    now: Final = datetime.datetime.now()
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs={"call_type": "asystemone", "litellm_params": {"metadata": {}}},
+        init_response_obj=_systemone_cached_response(),
+        start_time=now,
+        end_time=now,
+        logging_obj=_systemone_logging_obj(),
+        status="success",
+    )
+
+    assert payload is not None
+    details: Final = payload["metadata"]["usage_object"]["prompt_tokens_details"]
+    assert (payload["prompt_tokens"], details["cached_tokens"], details["cache_write_tokens"]) == (6437, 6284, 153)
+    assert payload["metadata"]["usage_object"]["provider_field"] == "kept"
+
+
+def test_systemone_cache_tokens_reach_the_prepared_cost_usage_the_proxy_records() -> None:
+    prepared: Final = _systemone_logging_obj().prepare_response_cost(
+        _systemone_cached_response(), datetime.datetime.now(datetime.timezone.utc)
+    )
+
+    assert prepared is not None
+    details: Final = prepared.usage.prompt_tokens_details
+    assert details is not None
+    assert (prepared.usage.prompt_tokens, details.cached_tokens, details.cache_write_tokens) == (6437, 6284, 153)

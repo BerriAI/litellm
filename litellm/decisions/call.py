@@ -79,7 +79,12 @@ from litellm.types.decisions import (
 )
 from litellm.types.llms.openai import ChatCompletionUserMessage
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.utils import LlmProviders, ProviderSpecificHeader, is_decisions_model_mode
+from litellm.types.utils import (
+    LlmProviders,
+    ProviderSpecificHeader,
+    is_decisions_model_mode,
+    normalize_legacy_decisions_mode,
+)
 from litellm.utils import ProviderConfigManager, get_model_cost_key
 
 SystemOneQuestions: TypeAlias = Mapping[str, DecisionQuestion | Mapping[str, object]]
@@ -396,7 +401,7 @@ class _DeploymentCapabilities(BaseModel):
         if flag is None:
             return None
         mode: Final = self.mode if self.mode is not None else catalog_mode(model, custom_llm_provider)
-        return flag if mode is None or is_decisions_model_mode(mode) else None
+        return flag if mode is None or is_decisions_model_mode(normalize_legacy_decisions_mode(mode)) else None
 
 
 @dataclass(frozen=True, slots=True)

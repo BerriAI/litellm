@@ -423,6 +423,30 @@ async def test_a_monthly_router_budget_ends_a_calendar_month_after_it_opens(
 
 
 @pytest.mark.asyncio
+async def test_provider_budget_without_redis_resets_when_its_window_closes(disable_budget_sync):
+    """
+    Regression for #37261: the reset was reported about 57 years ahead, because the
+    in-memory expiry timestamp was added to the current time as if it were seconds left.
+    """
+    opened_at: Final = datetime(2026, 12, 14, 12, tzinfo=timezone.utc)
+    now: Final = {"t": opened_at.timestamp()}
+
+    def clock() -> float:
+        return now["t"]
+
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(in_memory_cache=InMemoryCache(clock=clock)),
+        provider_budget_config={"openai": {"budget_limit": 100, "time_period": "1d"}},
+        clock=clock,
+    )
+    await _log_success(limiter, _success_kwargs(provider_in_litellm_params="openai", provider_in_payload="openai"))
+
+    now["t"] += 3600
+
+    assert await limiter._get_current_provider_budget_reset_at("openai") == "2026-12-15T12:00:00+00:00"
+
+
+@pytest.mark.asyncio
 async def test_get_budget_config_for_provider():
     """
     Test the _get_budget_config_for_provider helper method

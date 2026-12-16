@@ -10,7 +10,7 @@ from litellm.constants import MAX_IMAGE_FAN_OUT_REQUESTS
 from litellm.exceptions import BadRequestError, ContentPolicyViolationError
 from litellm.litellm_core_utils.agentic_followup_failure import ServedRound
 from litellm.responses.utils import ResponseAPILoggingUtils
-from litellm.types.utils import ImageResponse, ImageUsage, Usage
+from litellm.types.utils import CostBreakdown, ImageResponse, ImageUsage, Usage
 
 _T = TypeVar("_T")
 _REQUEST_COUNT: Final = TypeAdapter(int)
@@ -20,6 +20,9 @@ _USAGE: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, obje
 class _Price(Protocol):
     @property
     def cost(self) -> float | None: ...
+
+    @property
+    def cost_breakdown(self) -> CostBreakdown | None: ...
 
 
 @runtime_checkable
@@ -133,10 +136,20 @@ def billed_answers(answers: Sequence[ImageResponse], failures: Sequence[Exceptio
     return (*answers, *(answer for answer in charged if answer is not None))
 
 
+def _fixed_margin(price: _Price) -> float:
+    return (price.cost_breakdown or {}).get("margin_fixed_amount") or 0.0
+
+
 def _summed_cost(logging_obj: _SpendLog, responses: Sequence[ImageResponse]) -> float | None:
-    """Each upstream call is priced on its own usage, so summed tokens never cross a pricing tier no call reached."""
-    costs: Final = tuple(logging_obj.uncached_price(response).cost for response in responses)
-    return None if None in costs else sum(cost for cost in costs if cost is not None)
+    """Each upstream call is priced on its own usage, so summed tokens never cross a pricing tier no call reached.
+
+    The fixed margin is a per-request charge, so the caller's one request pays it once however many calls served it.
+    """
+    prices: Final = tuple(logging_obj.uncached_price(response) for response in responses)
+    costs: Final = tuple(price.cost for price in prices)
+    if None in costs:
+        return None
+    return sum(cost for cost in costs if cost is not None) - sum(_fixed_margin(price) for price in prices[1:])
 
 
 def merge_billed_image_responses(logging_obj: _SpendLog, responses: Sequence[ImageResponse]) -> ImageResponse:
