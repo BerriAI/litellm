@@ -414,6 +414,10 @@ def committed_budget_spend_of_row(
     return carried if isinstance(carried, CommittedBudgetSpend) else None
 
 
+class MCPUnsignedCaller(UserAPIKeyAuth):
+    """An MCP request admitted without a LiteLLM sign-in. Every such admission must return this type."""
+
+
 def user_api_key_has_admin_view(user_api_key_dict: UserAPIKeyAuth) -> bool:
     """Return True if the caller's role grants unscoped read access to all
     tenant resources (managed files, batches, vector stores, spend rows, etc).

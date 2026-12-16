@@ -160,7 +160,7 @@ def _build_litellm_metadata(kwargs: Mapping[str, object]) -> dict[str, object]:
     return {
         **caller_identity,
         **policy_pipeline_state,
-        **internal_metadata,
+        **{key: value for key, value in internal_metadata.items() if key != "user_api_key_team_id"},
         **({"guardrails": guardrails} if guardrails else {}),
     }
 

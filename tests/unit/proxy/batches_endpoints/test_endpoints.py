@@ -969,6 +969,54 @@ async def test_create__unified_executed_provider_runs_inside_litellm(harness, ex
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("response_cache_enabled", [True, False], ids=["cache-on", "cache-enabled-after-create"])
+async def test_create__executed_batch_carries_the_callers_resolved_cache_partition(
+    harness, executed_runner, monkeypatch: pytest.MonkeyPatch, response_cache_enabled: bool
+):
+    from litellm.caching.caching import Cache
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, add_litellm_data_to_request
+    from litellm.types.caching import ExactCacheScope
+
+    async def _real_request_setup(**kwargs: Any) -> tuple[dict, MagicMock]:
+        batches_request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/batches",
+                "headers": [(b"content-type", b"application/json")],
+                "query_string": b"",
+                "client": ("127.0.0.1", 1234),
+            }
+        )
+        setup = await add_litellm_data_to_request(
+            data=dict(harness.body["body"]),
+            request=batches_request,
+            general_settings={},
+            **{name: kwargs[name] for name in ("user_api_key_dict", "proxy_config", "version")},
+        )
+        return setup, MagicMock()
+
+    monkeypatch.setattr(litellm, "cache", Cache() if response_cache_enabled else None)
+    harness.pre_call.side_effect = _real_request_setup
+    runner, _ = executed_runner
+    caller: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="user-a", team_id="team-vllm")
+    set_body(
+        harness,
+        {
+            "input_file_id": _managed_input_file_id("my-vllm"),
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "litellm_metadata": {"user_api_key_exact_cache_partition": "claimed-partition"},
+        },
+    )
+    await call_create(harness, user=caller)
+
+    expected: Final = LiteLLMProxyRequestSetup.get_exact_cache_partition(caller, ExactCacheScope.KEY)
+    assert expected not in ("", "claimed-partition")
+    assert runner.create.call_args.kwargs["cache_partition"] == expected
+
+
+@pytest.mark.asyncio
 async def test_create__unified_executed_provider_without_database_400(harness):
     set_body(
         harness,

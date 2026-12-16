@@ -193,8 +193,29 @@ def guardrail_from_db_row(row: Iterable[tuple[str, object]]) -> Guardrail:
     fields: Final = dict(row)
     stored_params: Final = _as_json_object(fields.get("litellm_params"))
     if stored_params is None:
-        return Guardrail(**fields)
-    return Guardrail(**{**fields, "litellm_params": decrypt_guardrail_litellm_params(stored_params)})
+        return Guardrail(**fields)  # pyright: ignore[reportArgumentType]  # row values arrive untyped from the database
+    decrypted: Final = {**fields, "litellm_params": decrypt_guardrail_litellm_params(stored_params)}
+    return Guardrail(**decrypted)  # pyright: ignore[reportArgumentType]  # row values arrive untyped from the database
+
+
+def _team_guardrails_resolve_env_references() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("team_guardrails_resolve_os_environ") is True
+
+
+def _team_scope(team_id: object) -> str | None:
+    if not team_id:
+        return None
+    from litellm.proxy.proxy_server import general_settings_view
+
+    applies_to_all_teams: Final = general_settings_view().get("team_guardrails_apply_to_all_teams") is True
+    return None if applies_to_all_teams else str(team_id)
+
+
+def _apply_team_origin(callback: CustomGuardrail, team_id: object) -> None:
+    callback.team_id = _team_scope(team_id)  # rebind-ok: records the team on the guardrail being loaded
+    callback.team_submitted = bool(team_id)  # rebind-ok: records the team on the guardrail being loaded
 
 
 async def _rotate_guardrail_row(
@@ -829,8 +850,10 @@ class InMemoryGuardrailHandler:
             )
             litellm_params.category_thresholds = lakera_category_thresholds
 
-        litellm_params.api_key = resolve_secret_reference(litellm_params.api_key)
-        litellm_params.api_base = resolve_secret_reference(litellm_params.api_base)
+        team_id: Final = guardrail.get("team_id") if source == "db" else None
+        if not team_id or _team_guardrails_resolve_env_references():
+            litellm_params.api_key = resolve_secret_reference(litellm_params.api_key)
+            litellm_params.api_base = resolve_secret_reference(litellm_params.api_base)
 
         guardrail_type: Final = litellm_params.guardrail
 
@@ -846,6 +869,7 @@ class InMemoryGuardrailHandler:
         )
         try:
             for custom_guardrail_callback in created_callbacks:
+                _apply_team_origin(custom_guardrail_callback, team_id)
                 _configure_callback_scoping(
                     custom_guardrail_callback,
                     guardrail["guardrail_name"],
@@ -862,6 +886,7 @@ class InMemoryGuardrailHandler:
             guardrail_name=guardrail["guardrail_name"],
             litellm_params=litellm_params,
             guardrail_info=guardrail.get("guardrail_info"),
+            team_id=team_id,
         )
 
         # store references to the guardrail in memory
@@ -1092,6 +1117,8 @@ class InMemoryGuardrailHandler:
     def _normalize_litellm_params_for_comparison(
         params: LitellmParams | Mapping[str, object] | None,
         guardrail_name: str,
+        *,
+        resolve_references: bool = True,
     ) -> Mapping[str, object] | None:
         """
         Render litellm_params to a canonical dict so an in-memory LitellmParams and
@@ -1108,9 +1135,10 @@ class InMemoryGuardrailHandler:
             return params.model_dump()
         if isinstance(params, dict):
             try:
-                return _with_resolved_secret_references(
-                    parse_tolerant_litellm_params(with_tolerated_stream_scope(params), guardrail_name).model_dump()
-                )
+                normalized: Final = parse_tolerant_litellm_params(
+                    with_tolerated_stream_scope(params), guardrail_name
+                ).model_dump()
+                return _with_resolved_secret_references(normalized) if resolve_references else normalized
             except ValidationError as e:
                 verbose_proxy_logger.warning(
                     "Could not normalize guardrail litellm_params for comparison; treating the guardrail as changed. Error: %s",
@@ -1137,7 +1165,9 @@ class InMemoryGuardrailHandler:
             existing.get("litellm_params"), existing.get("guardrail_name", "Unknown")
         )
         new_dict: Final = self._normalize_litellm_params_for_comparison(
-            new_guardrail.get("litellm_params"), new_guardrail.get("guardrail_name", "Unknown")
+            new_guardrail.get("litellm_params"),
+            new_guardrail.get("guardrail_name", "Unknown"),
+            resolve_references=not new_guardrail.get("team_id") or _team_guardrails_resolve_env_references(),
         )
 
         # Compare and identify specific differences
@@ -1238,7 +1268,7 @@ class InMemoryGuardrailHandler:
         ):
             return existing
         return Guardrail(
-            **{
+            **{  # pyright: ignore[reportArgumentType]  # row values arrive untyped from the database
                 **guardrail,
                 "litellm_params": {
                     key: loaded_params.get(key) if contains_encrypted_marker(value) else value
@@ -1284,6 +1314,8 @@ class InMemoryGuardrailHandler:
         # source marker reflects that even if it was previously set differently
         # (e.g. a config entry whose UUID later collided with a DB row).
         self._sources[guardrail_id] = "db"
+        for tracked_callback in self._tracked_callbacks(guardrail_id):
+            _apply_team_origin(tracked_callback, synced.get("team_id"))
         return self.IN_MEMORY_GUARDRAILS.get(guardrail_id)
 
 
