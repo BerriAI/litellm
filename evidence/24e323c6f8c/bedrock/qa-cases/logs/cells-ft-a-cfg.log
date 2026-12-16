@@ -1,0 +1,2 @@
+{"cell": "chat_ft", "status": 200, "exception": null}
+{"cell": "chat_ft", "status": 200, "server_trace": "new trace", "server_span": [{"span": "POST /v1/chat/completions", "parent": "ROOT"}], "model_span_in_server_trace": true, "spend_log": {"session_id": "caller trace ID", "end_user": "end-user"}, "mixpanel_user_id": ["end-user"], "upstream_tp": [["caller verbatim"]], "upstream_ts": [["none"]], "upstream_bag": [["none"]]}
