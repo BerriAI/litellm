@@ -212,6 +212,7 @@ class AmazonBedrockOpenAIConfig(OpenAIGPTConfig, BaseAWSLLM):
         signed_json_body: bytes | None = None,
         *,
         litellm_params: Mapping[str, object],
+        optional_params: Mapping[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
     ) -> CustomStreamWrapper:
         completion_stream, response_headers = await make_call(
@@ -226,6 +227,7 @@ class AmazonBedrockOpenAIConfig(OpenAIGPTConfig, BaseAWSLLM):
             bedrock_invoke_provider="openai",
             stream_chunk_size=stored_control_options(litellm_params).stream_chunk_size,
             timeout=timeout,
+            optional_params=optional_params,
         )
         return CustomStreamWrapper(
             completion_stream=completion_stream,
@@ -250,6 +252,7 @@ class AmazonBedrockOpenAIConfig(OpenAIGPTConfig, BaseAWSLLM):
         signed_json_body: bytes | None = None,
         *,
         litellm_params: Mapping[str, object],
+        optional_params: Mapping[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
     ) -> CustomStreamWrapper:
         completion_stream, response_headers = make_sync_call(
@@ -264,6 +267,7 @@ class AmazonBedrockOpenAIConfig(OpenAIGPTConfig, BaseAWSLLM):
             bedrock_invoke_provider="openai",
             stream_chunk_size=stored_control_options(litellm_params).stream_chunk_size,
             timeout=timeout,
+            optional_params=optional_params,
         )
         return CustomStreamWrapper(
             completion_stream=completion_stream,

@@ -494,6 +494,7 @@ class BaseConfig(ABC):
         signed_json_body: bytes | None = None,
         *,
         litellm_params: Mapping[str, object],
+        optional_params: Mapping[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
     ) -> "CustomStreamWrapper":
         raise NotImplementedError
@@ -512,6 +513,7 @@ class BaseConfig(ABC):
         signed_json_body: bytes | None = None,
         *,
         litellm_params: Mapping[str, object],
+        optional_params: Mapping[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
     ) -> "CustomStreamWrapper":
         raise NotImplementedError

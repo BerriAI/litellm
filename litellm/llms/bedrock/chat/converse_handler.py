@@ -32,6 +32,7 @@ from ..common_utils import (
     get_all_bedrock_regions,
     strip_bedrock_runtime_route_suffix,
 )
+from .converse_transformation import converse_original_tool_names
 from .invoke_handler import AWSEventStreamDecoder, make_call
 
 if TYPE_CHECKING:
@@ -100,7 +101,11 @@ def make_sync_call(
             base_model_iterator.MockResponseIterator(model_response=model_response)
         )
     else:
-        decoder: Final = AWSEventStreamDecoder(model=model, json_mode=json_mode)
+        decoder: Final = AWSEventStreamDecoder(
+            model=model,
+            json_mode=json_mode,
+            original_tool_names=converse_original_tool_names(optional_params or {}, messages),
+        )
         completion_stream = decoder.iter_bytes(
             response.iter_bytes(chunk_size=stream_chunk_size), response_headers=response.headers
         )
