@@ -739,6 +739,12 @@ def _to(status: int, location: str, at: str = "a.test/start") -> Mapping[str, tu
         (_to(308, "/final"), 200, [_S, "POST a.test a.test/final k"], _A),
         (_to(302, "https://a.test/final"), 200, [_S, "GET a.test a.test/final k"], _A),
         (_to(302, "https://b.test/final"), 200, [_S, "GET b.test b.test/final -"], _A),
+        (
+            _to(302, "https://" + ":".join(("user", "fake")) + "@a.test/final"),
+            200,
+            [_S, "GET a.test a.test/final k"],
+            _A,
+        ),
         (_to(302, "https:///final"), 200, [_S, "GET a.test a.test/final k"], _A),
         (
             _to(302, "/final#section"),

@@ -557,6 +557,8 @@ async def async_safe_get(client: _AsyncUrlFetcher, url: str, **kwargs: Unpack[_A
         # relative Location headers keep the original hostname.
         url = _extract_redirect_url(response, url)
     raise SSRFError("Too many redirects")
+
+
 _DEFAULT_PORTS: Final = MappingProxyType({"http": 80, "https": 443})
 
 
@@ -617,8 +619,6 @@ def _origin_of(url: str, *, allow_userinfo: bool = False) -> tuple[str, str, int
     if not allow_userinfo and parsed.userinfo:
         return None
     return parsed.scheme, host, parsed.port if parsed.port is not None else _DEFAULT_PORTS[parsed.scheme]
-
-
 
 
 _Origin: TypeAlias = tuple[str, str | None, int | None]
@@ -698,6 +698,7 @@ async def _checked_next_hop(
         httpx.URL(validated_url).copy_with(userinfo=b""),
         headers=hop_headers,
         stream=next_request.stream,
+        extensions=dict(hop_extensions) if hop_extensions else None,
     )
 
 

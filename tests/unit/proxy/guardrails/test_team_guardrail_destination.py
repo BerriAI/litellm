@@ -129,9 +129,7 @@ def _guardrail_row(team_id: str | None, api_base: str = CALLBACK_URL, **params: 
 
 def _callback_calling(handler: InMemoryGuardrailHandler, respond):
     callback = handler.guardrail_id_to_custom_guardrail["g-1"]
-    callback.async_handler = AsyncHTTPHandler(
-        client=httpx.AsyncClient(transport=httpx.MockTransport(respond), follow_redirects=True)
-    )
+    callback.async_handler = AsyncHTTPHandler(transport=httpx.MockTransport(respond), follow_redirects=True)
     return callback
 
 
@@ -281,6 +279,7 @@ async def test_a_team_guardrail_whose_name_does_not_resolve_follows_its_unreacha
 @pytest.mark.asyncio
 async def test_a_team_guardrail_over_unverified_https_keeps_its_server_name(monkeypatch, dns):
     monkeypatch.setattr("litellm.llms.custom_httpx.http_handler.get_ssl_verify", lambda ssl_verify=None: False)
+    monkeypatch.setattr("litellm.ssl_verify", False)
     handler = InMemoryGuardrailHandler()
     handler.initialize_guardrail(guardrail=_guardrail_row("team-a"), source="db")
     seen: list[httpx.Request] = []

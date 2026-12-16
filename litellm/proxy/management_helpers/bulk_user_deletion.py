@@ -31,7 +31,6 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_checks import delete_cache_key_objects, get_jwt_key_mapping_cache_keys_for_tokens
-from litellm.proxy.chat_store import PrismaChatStore
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
@@ -645,9 +644,8 @@ async def delete_users_from_current_teams(
 ) -> int | str:
     """Deletes the users and the rows referencing them after taking them off every team they are on once
     their rows are locked, so a group push that added them while the caller cleaned up cannot leave them
-    listed. When ``user_keys`` is ``"delete"`` their keys go in the same transaction, then the chats of the users
-    and of the keys it deleted, else the keys are left for the caller. Returns how many users were deleted, or
-    why none were."""
+    listed. When ``user_keys`` is ``"delete"`` their keys go in the same transaction. Otherwise the caller handles the keys.
+    Returns how many users were deleted, or why none were."""
     unique_ids: Final = frozenset(user_ids)
     users: Final = await UserRepository(prisma_client).table.find_many(where=_in_filter("user_id", unique_ids))
     if not users:
@@ -663,10 +661,6 @@ async def delete_users_from_current_teams(
     await _after_users_deleted(
         deletion, unique_ids, user_api_key_dict, user_api_key_cache, proxy_logging_obj, litellm_changed_by
     )
-    if user_keys == "delete":
-        await PrismaChatStore(prisma_client).delete_for_principals(
-            user_ids=sorted(unique_ids), key_hashes=deletion.deleted_key_tokens
-        )
     return deletion.deleted_users
 
 

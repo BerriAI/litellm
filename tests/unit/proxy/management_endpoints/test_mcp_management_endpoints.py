@@ -44,6 +44,7 @@ from litellm.proxy.management_endpoints import (
     mcp_management_endpoints as mgmt_endpoints,
 )
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerConfig, MCPServerManager
+from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 from litellm.proxy.utils import ProxyLogging
 from litellm.rust_bridge._native import RustOrganizationRepository, RustTeamRepository, RustUserRepository
 from litellm.types.mcp import MCPAuth, MCPCredentials

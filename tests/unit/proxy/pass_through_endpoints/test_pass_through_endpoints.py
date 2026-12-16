@@ -2440,7 +2440,7 @@ async def test_streaming_pass_through_drops_marker_after_hook_rebuilds_body_from
                     request=mock_request,
                     target="https://api.openai.com/v1/chat/completions",
                     custom_headers={},
-                    user_api_key_dict=MagicMock(),
+                    user_api_key_dict=UserAPIKeyAuth(),
                 )
 
                 upstream_json = async_client.build_request.call_args.kwargs["json"]
@@ -7637,6 +7637,7 @@ async def test_websocket_passthrough_team_guardrail_follows_the_key_team(key_tea
         mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=_pre_call)
         mock_proxy_logging.post_call_success_hook = AsyncMock(side_effect=_post_call)
         mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        mock_proxy_logging.arelease_responses_websocket_slot = AsyncMock()
         mock_worker.ensure_initialized_and_enqueue = MagicMock(
             side_effect=lambda async_coroutine: async_coroutine.close()
         )
@@ -14130,8 +14131,13 @@ async def test_langfuse_route_checks_redirect_hops_only_for_a_key_or_team_host(
     callback_vars: Final = {"langfuse_public_key": "pk", "langfuse_secret_key": "sk", "langfuse_host": "http://a.test"}
     callback: Final = {"callback_name": "langfuse", "callback_type": "success", "callback_vars": callback_vars}
     user_api_key_cache.set_cache(
+        key=AuthObject.virtual_key(hash_token(key)),
         value=UserAPIKeyAuth(
             token=hash_token(key),
+            metadata={
+                "allowed_passthrough_routes": ["/langfuse"],
+                **({"logging": [callback]} if dynamic_host and metadata_source == "key" else {}),
+            },
             team_metadata={"logging": [callback]} if dynamic_host and metadata_source == "team" else {},
         ),
     )

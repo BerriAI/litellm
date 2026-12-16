@@ -20,9 +20,8 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth import auth_checks
 from litellm.proxy.auth.auth_checks import can_key_call_resolved_model, common_checks
-from litellm.proxy.auth.user_api_key_auth import _authorize_authenticated_request
 from litellm.proxy.auth.fallback_model_access import RouterFallbackAccessCheck
-from litellm.proxy.auth.user_api_key_auth import _authorize_authenticated_request, reserve_chat_turn_budget
+from litellm.proxy.auth.user_api_key_auth import _authorize_authenticated_request
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
     _check_dashboard_request_billing,

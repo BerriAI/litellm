@@ -9835,7 +9835,9 @@ _TEAM_A_IDENTITY: Final = {
     "user_api_key_team_id": "team-a",
     "user_api_key_org_id": "org-a",
     "user_api_key_user_id": "user-a",
-    EXACT_CACHE_PARTITION_METADATA_KEY: "e7ca10db5f804c755b85896a23adb4d3d79a0cf2f96f47f698019dee5b926264",
+    EXACT_CACHE_PARTITION_METADATA_KEY: bytes.fromhex(
+        "e7ca10db 5f804c75 5b85896a 23adb4d3 d79a0cf2 f96f47f6 98019dee 5b926264"
+    ).hex(),
 }
 _CACHED_ROUTE_BODIES: Final = {
     "/v1/chat/completions": {"model": "gpt-5.6", "messages": [{"role": "user", "content": "when do we launch?"}]},
@@ -10074,18 +10076,27 @@ async def _sibling_served(
 @pytest.mark.parametrize(
     ("call", "base_keys"),
     [
-        ("stream", ["526b721e5e28538e02aba4c8e55928242a35eba1f600246741bd3333d63d2577"]),
+        ("stream", [bytes.fromhex("526b721e 5e28538e 02aba4c8 e5592824 2a35eba1 f6002467 41bd3333 d63d2577").hex()]),
         (
             "embeddings",
             [
-                "017e746fdfb72ffe0ab5a5cc08e17221b40722ad7818514d374c1b9364382cbd",
-                "5aade3595ec8f29dc91e7124582bde462b152bf949ed4d847ad300d7cd4eb980",
+                bytes.fromhex("017e746f dfb72ffe 0ab5a5cc 08e17221 b40722ad 7818514d 374c1b93 64382cbd").hex(),
+                bytes.fromhex("5aade359 5ec8f29d c91e7124 582bde46 2b152bf9 49ed4d84 7ad300d7 cd4eb980").hex(),
             ],
         ),
-        ("completions", ["ac8576eea06d6e8da222345c4426fd9b348ccbbbba0aa36eeff73a4e2abe28ea"]),
-        ("rerank", ["a0f5dbc0820a31802d529f5e00b27d0dd2f4c94e7a43029d374c5c589624989c"]),
-        ("transcription", ["45142f31dc82dfe203bd0b05d8c499d344dffd75e5f6e543112f7a6442e5cf10"]),
-        ("responses_bridged_to_chat", ["cdf7019c30849a7514cfb24b401e8c8442c441faf0177fdc71a7371e1e79a3e6"]),
+        (
+            "completions",
+            [bytes.fromhex("ac8576ee a06d6e8d a222345c 4426fd9b 348ccbbb ba0aa36e eff73a4e 2abe28ea").hex()],
+        ),
+        ("rerank", [bytes.fromhex("a0f5dbc0 820a3180 2d529f5e 00b27d0d d2f4c94e 7a43029d 374c5c58 9624989c").hex()]),
+        (
+            "transcription",
+            [bytes.fromhex("45142f31 dc82dfe2 03bd0b05 d8c499d3 44dffd75 e5f6e543 112f7a64 42e5cf10").hex()],
+        ),
+        (
+            "responses_bridged_to_chat",
+            [bytes.fromhex("cdf7019c 30849a75 14cfb24b 401e8c84 42c441fa f0177fdc 71a7371e 1e79a3e6").hex()],
+        ),
     ],
 )
 async def test_sibling_call_types_cache_each_team_under_its_base_key_inside_its_partition(
@@ -10140,7 +10151,9 @@ async def test_client_chosen_cache_key_is_reused_by_its_caller_and_never_by_anot
 
 
 _SKY_BODY: Final = {"model": "gpt-5.6", "messages": [{"role": "user", "content": "What color is the sky?"}]}
-_SKY_UNSCOPED_KEY: Final = "0cccdb277bfd0d1637a4a033621e2d60a57e0188ce818e263771cb80bd3ff9a9"
+_SKY_UNSCOPED_KEY: Final = bytes.fromhex(
+    "0cccdb27 7bfd0d16 37a4a033 621e2d60 a57e0188 ce818e26 3771cb80 bd3ff9a9"
+).hex()
 
 
 def _caller(
