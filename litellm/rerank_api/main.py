@@ -9,7 +9,7 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of
 from litellm.litellm_core_utils.core_helpers import require_attributes, str_param, unpackable_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
-from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
+from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, mask_credentials_in_payload
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
 from litellm.llms.bedrock.rerank.handler import BedrockRerankHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
@@ -28,17 +28,23 @@ _PROVIDERS_RESOLVING_THEIR_OWN_RERANK_BASE: Final = (
     litellm.LlmProviders.QWEN_AI_PLATFORM,
 )
 
-_NOT_RERANK_REQUEST_PARAMS: Final = frozenset(
-    (*all_litellm_params, *GenericLiteLLMParams.model_fields, "headers", "extra_headers", "extra_body")
+_LOGGED_AS_PASSED: Final = frozenset((*all_litellm_params, *GenericLiteLLMParams.model_fields, "query", "documents"))
+_REQUEST_HEADERS: Final = frozenset(("headers", "extra_headers"))
+_CREDENTIAL_NAMES: Final = SensitiveDataMasker(
+    extra_sensitive_patterns=frozenset(
+        ("apikey", "passwd", "pwd", "passphrase", "jwt", "bearer", "signature", "pat", "dsn", "sas")
+    ),
+    split_camel_case=True,
+    visible_prefix=0,
+    visible_suffix=0,
 )
-_CREDENTIAL_NAMES: Final = SensitiveDataMasker(extra_sensitive_patterns=frozenset(("apikey",)), split_camel_case=True)
 
 
 def _params_safe_to_log(optional_rerank_params: Mapping[str, object]) -> Mapping[str, object]:
     return {
-        name: value
+        name: value if name in _LOGGED_AS_PASSED else mask_credentials_in_payload(value, _CREDENTIAL_NAMES)
         for name, value in optional_rerank_params.items()
-        if name not in _NOT_RERANK_REQUEST_PARAMS and not _CREDENTIAL_NAMES.is_sensitive_key(name)
+        if name not in _REQUEST_HEADERS and not _CREDENTIAL_NAMES.is_sensitive_key(name)
     }
 
 

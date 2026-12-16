@@ -16,6 +16,7 @@ import respx
 import litellm
 from litellm.caching.caching import Cache
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.secret_redaction import REDACTED
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.rerank import RerankResponse
 from litellm.utils import ProviderConfigManager
@@ -742,6 +743,13 @@ async def test_arerank_resolves_provider_without_api_base_that_is_not_a_string(
     assert resolved_api_bases[0] is None, resolved_api_bases
 
 
+_PER_CALL_IDENTIFIERS: Final = frozenset(("litellm_call_id", "litellm_logging_obj"))
+
+
+def _without_per_call_identifiers(optional_params: object) -> dict[str, object]:
+    return {name: value for name, value in dict(optional_params).items() if name not in _PER_CALL_IDENTIFIERS}
+
+
 class _RerankCallbackParamsRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
@@ -749,18 +757,18 @@ class _RerankCallbackParamsRecorder(CustomLogger):
         self.outcome_logged: Final = threading.Event()
 
     def log_pre_api_call(self, model: str, messages: object, kwargs: dict[str, object]) -> None:
-        self.optional_params["pre_call"] = dict(kwargs["optional_params"])
+        self.optional_params["pre_call"] = _without_per_call_identifiers(kwargs["optional_params"])
 
     def log_success_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
-        self.optional_params["success"] = dict(kwargs["optional_params"])
+        self.optional_params["success"] = _without_per_call_identifiers(kwargs["optional_params"])
         self.outcome_logged.set()
 
     def log_failure_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
-        self.optional_params["failure"] = dict(kwargs["optional_params"])
+        self.optional_params["failure"] = _without_per_call_identifiers(kwargs["optional_params"])
         self.outcome_logged.set()
 
 
@@ -777,6 +785,7 @@ def _runtime_built_credential(provider: str) -> str:
             {
                 "query": "hello",
                 "documents": ["hello", "world"],
+                "api_base": "https://nim.example",
                 "return_documents": True,
                 "top_k": 1,
                 "top_n": 1,
@@ -789,6 +798,7 @@ def _runtime_built_credential(provider: str) -> str:
             {
                 "query": "hello",
                 "documents": ["hello", "world"],
+                "api_base": "https://nim.example",
                 "return_documents": True,
                 "top_n": 1,
                 "truncate": "END",
@@ -835,7 +845,7 @@ def test_nvidia_nim_rerank_callbacks_receive_request_params_without_the_provider
     assert recorder.optional_params == {"pre_call": expected_params, event: expected_params}, recorder.optional_params
 
 
-def test_nvidia_nim_rerank_callbacks_receive_no_headers_and_no_extra_body(
+def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentials_masked(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     recorder: Final = _RerankCallbackParamsRecorder()
@@ -844,7 +854,9 @@ def test_nvidia_nim_rerank_callbacks_receive_no_headers_and_no_extra_body(
         200, json={"rankings": [{"index": 0, "logit": 1.0}]}
     )
     credential: Final = _runtime_built_credential("nvidia_nim")
+    masked: Final = "*" * len(credential)
     documents: Final = [{"text": "hello", "key": "doc-1"}, {"text": "world", "key": "doc-2"}]
+    metadata: Final = {"session_id": "thread-1", "display_name": "rerank"}
 
     litellm.rerank(
         model="nvidia_nim/ranking/nvidia/llama-3.2-nv-rerankqa-1b-v2",
@@ -852,17 +864,21 @@ def test_nvidia_nim_rerank_callbacks_receive_no_headers_and_no_extra_body(
         documents=documents,
         api_key=credential,
         api_base="https://nim.example",
+        metadata=metadata,
         extra_headers={"x-gateway-auth": credential},
         extra_body={"priority": "high", "apiKey": credential, "upstreams": [{"name": "a", "access_token": credential}]},
+        routing_hints={"jwt": credential, "region": "us"},
         apikey=credential,
+        pwd=credential,
     )
 
-    deadline: Final = datetime.now().timestamp() + 10
-    while "success" not in recorder.optional_params and datetime.now().timestamp() < deadline:
-        threading.Event().wait(0.01)
     expected_params: Final = {
         "query": "hello",
         "documents": documents,
+        "api_base": "https://nim.example",
+        "metadata": metadata,
+        "extra_body": {"priority": "high", "apiKey": masked, "upstreams": [{"name": "a", "access_token": masked}]},
+        "routing_hints": {"jwt": masked, "region": "us"},
         "return_documents": True,
     }
     assert recorder.outcome_logged.wait(_CALLBACK_DEADLOCK_GUARD_SECONDS)
@@ -905,7 +921,13 @@ def test_vertex_ai_rerank_callbacks_receive_request_params_without_vertex_creden
             **{credentials_param: vertex_credentials},
         )
 
-    expected_params: Final = {"query": "hello", "documents": ["hello", "world"], "top_n": 1, "return_documents": True}
+    expected_params: Final = {
+        "query": "hello",
+        "documents": ["hello", "world"],
+        "top_n": 1,
+        "return_documents": True,
+        "vertex_project": "rerank-project",
+    }
     assert set(credentials_seen_by_google_auth) == {vertex_credentials}, "the provider call must still authenticate"
     assert recorder.outcome_logged.wait(_CALLBACK_DEADLOCK_GUARD_SECONDS)
     assert recorder.optional_params == {"pre_call": expected_params, "failure": expected_params}, (
@@ -913,7 +935,7 @@ def test_vertex_ai_rerank_callbacks_receive_request_params_without_vertex_creden
     )
 
 
-def test_nvidia_nim_rerank_logs_a_param_that_holds_itself_twice_without_walking_it(
+def test_nvidia_nim_rerank_returns_when_a_param_holds_itself_twice(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     recorder: Final = _RerankCallbackParamsRecorder()
@@ -921,7 +943,7 @@ def test_nvidia_nim_rerank_logs_a_param_that_holds_itself_twice_without_walking_
     respx_mock.post("https://nim.example/v1/ranking").return_value = httpx.Response(
         200, json={"rankings": [{"index": 0, "logit": 1.0}]}
     )
-    routing_hints: Final[dict[str, object]] = {}
+    routing_hints: Final[dict[str, object]] = {"region": "us"}
     routing_hints.update(first=routing_hints, second=routing_hints)
 
     response: Final = litellm.rerank(
@@ -933,12 +955,15 @@ def test_nvidia_nim_rerank_logs_a_param_that_holds_itself_twice_without_walking_
         routing_hints=routing_hints,
     )
 
-    assert [result["index"] for result in response.results or []] == [0], response
-    assert recorder.outcome_logged.wait(_CALLBACK_DEADLOCK_GUARD_SECONDS)
-    logged: Final = recorder.optional_params["success"]
-    assert logged["routing_hints"] is routing_hints
-    assert {name: value for name, value in logged.items() if name != "routing_hints"} == {
+    expected_params: Final = {
         "query": "hello",
         "documents": ["hello"],
+        "api_base": "https://nim.example",
         "return_documents": True,
-    }, logged
+        "routing_hints": {"region": "us", "first": REDACTED, "second": REDACTED},
+    }
+    assert [result["index"] for result in response.results or []] == [0], response
+    assert recorder.outcome_logged.wait(_CALLBACK_DEADLOCK_GUARD_SECONDS)
+    assert recorder.optional_params == {"pre_call": expected_params, "success": expected_params}, (
+        recorder.optional_params
+    )
