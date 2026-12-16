@@ -26,7 +26,7 @@ from litellm.types.utils import LlmProviders, TranscriptionResponse, Transcripti
 from litellm.utils import ProviderConfigManager, get_optional_params_transcription
 
 AUDIO_BYTES = b"fake-audio-bytes"
-MALFORMED_DIARIZE_VALUES = ["", "maybe", "2", 2, 1.5, ["true"]]
+MALFORMED_DIARIZE_VALUES = ["maybe", "2", 2, 1.5, ["true"], " "]
 TRANSCRIPT_TEXT = (
     "Four score and seven years ago our fathers brought forth on this continent, a new nation, "
     "conceived in Liberty, and dedicated to the proposition that all men are created equal. "
@@ -239,6 +239,13 @@ class TestTransformRequest:
             ({"diarize": "false"}, {}),
             ({"timestamp_granularities": ["word"], "diarize": "0"}, {"wordTimestamp": True}),
             ({"diarize": "no"}, {}),
+            ({"timestamp_granularities": ["word"], "diarize": ""}, {"wordTimestamp": True}),
+            ({"response_format": "text", "diarize": True}, {}),
+            ({"response_format": "text", "timestamp_granularities": ["word"], "diarize": "1"}, {"wordTimestamp": True}),
+            (
+                {"response_format": "json", "diarize": True},
+                {"wordTimestamp": True, "diarization": True},
+            ),
         ],
     )
     def test_word_timestamps_request_diarization_only_when_diarize_is_on(
