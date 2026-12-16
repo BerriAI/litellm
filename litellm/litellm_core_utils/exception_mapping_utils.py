@@ -34,6 +34,7 @@ from litellm.litellm_core_utils.core_helpers import (
     json_contains,
     subscript,
 )
+from litellm.litellm_core_utils.rate_limit_wording import mentions_rate_limit
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.secret_redaction import redact_string as redact_secret_string
 from litellm.llms.base_llm.chat.transformation import RelayOnlyBodyLLMException
@@ -92,19 +93,7 @@ class ExceptionCheckers:
         if re.search(r"\b429\b", error_str) and (not isinstance(status_code, int) or status_code == 429):
             return True
 
-        _error_str_lower: Final = error_str.lower()
-
-        # Match "rate limit" (including variations like rate-limit / rate_limit)
-        if re.search(r"rate[\s_\-]*limit", _error_str_lower):
-            return True
-
-        #######################################
-        # Mistral API returns this error string
-        #########################################
-        if "service tier capacity exceeded" in _error_str_lower:
-            return True
-
-        return False
+        return mentions_rate_limit(error_str)
 
     @staticmethod
     def is_error_str_context_window_exceeded(error_str: str) -> bool:

@@ -62,7 +62,7 @@ from litellm.litellm_core_utils.recovered_provider_errors import (
 )
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, MockResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
-from litellm.llms.base_llm.unparseable_response import parse_failure_reason
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason, rate_limit_note
 from litellm.llms.custom_httpx.http_handler import normalize_keepalive_timeout
 from litellm.types.utils import (
     EmbeddingResponse,
@@ -713,7 +713,8 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     status_code=500,
                     message=(
                         f"Empty or invalid response from LLM endpoint. Received {type(response).__name__} instead of "
-                        "a chat completion. Check the reverse proxy or model server configuration."
+                        f"a chat completion{rate_limit_note(response)}. Check the reverse proxy or model server "
+                        "configuration."
                     ),
                 ) from None
             return headers, response
@@ -771,7 +772,8 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     status_code=500,
                     message=(
                         f"Empty or invalid response from LLM endpoint. Received {type(response).__name__} instead of "
-                        "a chat completion. Check the reverse proxy or model server configuration."
+                        f"a chat completion{rate_limit_note(response)}. Check the reverse proxy or model server "
+                        "configuration."
                     ),
                 ) from None
             return headers, response

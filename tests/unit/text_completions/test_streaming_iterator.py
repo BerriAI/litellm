@@ -260,7 +260,11 @@ def test_text_completion_conversion_rejects_non_streaming_choices_without_echoin
     chunk: Final = Choices(message={"role": "assistant", "content": "CANARY-REPLY-TEXT"})
     wrapper: Final = TextCompletionStreamWrapper(completion_stream=None, model="test-model")
 
-    with pytest.raises(Exception, match=r"^Error occurred converting to text completion object: Exception$") as error:
+    with pytest.raises(
+        Exception,
+        match=r"^Error occurred converting to text completion object: "
+        r"Exception in convert_to_text_completion_object \(streaming_iterator\.py\)$",
+    ) as error:
         wrapper.convert_to_text_completion_object(chunk)
 
     assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(error.value))

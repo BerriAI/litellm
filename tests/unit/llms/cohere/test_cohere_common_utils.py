@@ -72,7 +72,7 @@ async def test_stream_line_that_fails_to_parse_keeps_the_line_out_of_the_error(
 @pytest.mark.parametrize(
     ("line", "reason"),
     [
-        (json.dumps({"type": "content-delta", "index": _REPLY_TEXT}), "ValueError"),
+        (json.dumps({"type": "content-delta", "index": _REPLY_TEXT}), "ValueError in chunk_parser (common_utils.py)"),
         (json.dumps([_REPLY_TEXT]), "'list' object has no attribute 'get'"),
     ],
     ids=["unreadable-index", "not-an-object"],
@@ -84,4 +84,22 @@ def test_v2_chunk_that_fails_to_parse_keeps_the_chunk_out_of_the_error(line: str
         iterator.convert_str_chunk_to_generic_chunk(line)
 
     assert _REPLY_TEXT not in str(raised.value)
+    assert _REPLY_TEXT not in "".join(traceback.format_exception(raised.value))
+
+
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_v2_stream_chunk_that_fails_to_parse_names_why_without_the_chunk(sync_stream: bool) -> None:
+    line: Final = json.dumps({"type": "content-delta", "index": 0, "delta": {"message": _REPLY_TEXT}})
+    stream: Final = (
+        CohereV2ModelResponseIterator(streaming_response=iter([line]), sync_stream=True)
+        if sync_stream
+        else CohereV2ModelResponseIterator(streaming_response=_lines_async(line), sync_stream=False)
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        _ = next(stream) if sync_stream else await anext(aiter(stream))
+
+    assert str(raised.value) == (
+        "Error parsing chunk: Failed to parse v2 chunk: AttributeError in _parse_content_delta (common_utils.py)"
+    )
     assert _REPLY_TEXT not in "".join(traceback.format_exception(raised.value))

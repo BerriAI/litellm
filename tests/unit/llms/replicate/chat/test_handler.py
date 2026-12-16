@@ -47,7 +47,7 @@ async def _apoll(*bodies: object) -> list[dict[str, object]]:
             POLL_URL,
             "replicate-test-key",
             lambda _message: None,
-            headers={"Authorization": "Bearer replicate-test-key"},
+            headers={"Authorization": "Bearer <API_KEY>"},
             http_client=AsyncHTTPHandler(
                 transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=next(replies)))
             ),

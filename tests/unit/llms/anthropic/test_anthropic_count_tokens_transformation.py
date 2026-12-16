@@ -1633,7 +1633,7 @@ async def test_handler_keeps_an_unparseable_count_reply_out_of_the_error(body: b
             await AnthropicCountTokensHandler().handle_count_tokens_request(
                 model="claude-sonnet-4-5",
                 messages=[{"role": "user", "content": "hi"}],
-                auth_header={"x-api-key": "sk-ant-api03-test-key"},
+                auth_header={"x-api-key": "<API_KEY>"},
                 api_base="https://gateway.example",
             )
 

@@ -11,7 +11,7 @@ from litellm.constants import DEFAULT_GOOGLE_VIDEO_DURATION_SECONDS
 from litellm.images.utils import ImageEditRequestUtils
 from litellm.litellm_core_utils.core_helpers import has_attributes, require_attributes
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.llms.base_llm.unparseable_response import parse_failure_reason
+from litellm.llms.base_llm.unparseable_response import UnparseableReplyError, parse_failure_reason
 from litellm.llms.base_llm.videos.async_task_utils import unsupported_video_fields
 from litellm.llms.base_llm.videos.transformation import BaseVideoConfig
 from litellm.llms.vertex_ai.videos.transformation import veo_video_count_from_parameters
@@ -81,7 +81,7 @@ def _operation_response(response_data: object) -> GeminiLongRunningOperationResp
     try:
         return GeminiLongRunningOperationResponse.model_validate(response_data)
     except ValidationError as e:
-        raise ValueError(f"Failed to parse operation response: {parse_failure_reason(e)}") from None
+        raise UnparseableReplyError(f"Failed to parse operation response: {parse_failure_reason(e)}") from None
 
 
 def _usage_video_resolution_from_parameters(

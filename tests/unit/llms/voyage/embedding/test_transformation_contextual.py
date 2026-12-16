@@ -609,7 +609,7 @@ def test_transform_embedding_response_keeps_an_unparseable_reply_out_of_the_erro
             raw_response=truncated,
             model_response=EmbeddingResponse(),
             logging_obj=logging_obj,
-            api_key="sk-test",
+            api_key="<API_KEY>",
             request_data={},
             optional_params={},
             litellm_params={},

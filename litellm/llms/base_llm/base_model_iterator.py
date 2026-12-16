@@ -10,7 +10,7 @@ from litellm.constants import STREAM_SSE_DONE_STRING, VLLM_STREAM_PROMPT_FIELDS
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, loads_json_object
 from litellm.litellm_core_utils.hidden_params import set_extra_attribute, stored_attribute
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.base_llm.unparseable_response import parse_failure_reason
+from litellm.llms.base_llm.unparseable_response import UnparseableReplyError, parse_failure_reason
 from litellm.llms.custom_httpx.sse_lines import is_sse_payload_line
 
 if TYPE_CHECKING:
@@ -108,7 +108,9 @@ def convert_model_response_to_streaming(
             setattr(processed_chunk, "usage", usage)
         return processed_chunk
     except Exception as e:
-        raise ValueError(f"Failed to convert ModelResponse to ModelResponseStream: {parse_failure_reason(e)}") from None
+        raise UnparseableReplyError(
+            f"Failed to convert ModelResponse to ModelResponseStream: {parse_failure_reason(e)}"
+        ) from None
 
 
 UPSTREAM_ABORT_MESSAGE: Final = "Upstream generation aborted (finish_reason=abort)"

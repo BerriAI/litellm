@@ -1,14 +1,22 @@
 import json
 import re
+import traceback
 from collections.abc import Sequence
+from pathlib import PurePath
 from typing import Final
 
 import httpx
 from pydantic import ValidationError
 from pydantic_core import InitErrorDetails
 
+from litellm.litellm_core_utils.rate_limit_wording import mentions_rate_limit
+
 _FIELD_NAME: Final = re.compile(r"[A-Za-z_][\w\-\[\],]{0,63}")
 _MAX_LISTED_PROBLEMS: Final = 5
+
+
+class UnparseableReplyError(ValueError):
+    pass
 
 
 def _safe_location(location: Sequence[int | str]) -> tuple[int | str, ...]:
@@ -46,6 +54,8 @@ def without_reply_content(error: ValidationError) -> ValidationError:
 
 def parse_failure_reason(error: Exception) -> str:
     match error:
+        case UnparseableReplyError():
+            return str(error)
         case json.JSONDecodeError():
             return f"JSONDecodeError: {error}"
         case ValidationError():
@@ -55,15 +65,30 @@ def parse_failure_reason(error: Exception) -> str:
         case httpx.HTTPError():
             return f"{type(error).__name__}: {error}"
         case _:
-            return type(error).__name__
+            return f"{type(error).__name__}{_raised_at(error)}"
+
+
+def _raised_at(error: Exception) -> str:
+    frames: Final = traceback.extract_tb(error.__traceback__)
+    if not frames:
+        return ""
+    return f" in {frames[-1].name} ({PurePath(frames[-1].filename).name})"
+
+
+def rate_limit_note(reply: object) -> str:
+    match reply:
+        case str() as text if not text.lstrip().startswith(("{", "[")) and mentions_rate_limit(text):
+            return "; the reply text reads as a rate limit"
+        case _:
+            return ""
 
 
 def unparseable_response_message(response: httpx.Response, reason: Exception | str) -> str:
     if response.is_error:
         return response.text
-    content_type: Final = ", ".join(response.headers.get_list("content-type")) or "no content-type"
+    details: Final = ", ".join((*response.headers.get_list("content-type"), f"{len(response.content)} bytes"))
     reason_text: Final = reason if isinstance(reason, str) else parse_failure_reason(reason)
     return (
-        f"The provider's {response.status_code} response could not be parsed "
-        f"({content_type}, {len(response.content)} bytes): {reason_text}"
+        f"The provider's {response.status_code} response could not be parsed ({details}): "
+        f"{reason_text}{rate_limit_note(response.text)}"
     )

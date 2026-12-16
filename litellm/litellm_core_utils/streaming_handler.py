@@ -78,7 +78,7 @@ from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tie
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.base_llm.unparseable_response import parse_failure_reason
+from litellm.llms.base_llm.unparseable_response import UnparseableReplyError, parse_failure_reason
 from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -1124,7 +1124,7 @@ class CustomStreamWrapper:
                 "finish_reason": finish_reason,
             }
         except Exception as e:
-            raise ValueError(f"Unable to parse response. {parse_failure_reason(e)}") from None
+            raise UnparseableReplyError(f"Unable to parse response. {parse_failure_reason(e)}") from None
 
     def handle_aleph_alpha_chunk(self, chunk):
         chunk = chunk.decode("utf-8")
@@ -1139,7 +1139,7 @@ class CustomStreamWrapper:
                 "finish_reason": finish_reason,
             }
         except Exception as e:
-            raise ValueError(f"Unable to parse response. {parse_failure_reason(e)}") from None
+            raise UnparseableReplyError(f"Unable to parse response. {parse_failure_reason(e)}") from None
 
     def handle_replicate_chunk(self, chunk):
         try:
@@ -1160,7 +1160,7 @@ class CustomStreamWrapper:
                 "finish_reason": finish_reason,
             }
         except Exception as e:
-            raise ValueError(f"Unable to parse response. {parse_failure_reason(e)}") from None
+            raise UnparseableReplyError(f"Unable to parse response. {parse_failure_reason(e)}") from None
 
     def handle_openai_chat_completion_chunk(self, chunk):
         try:

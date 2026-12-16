@@ -6,7 +6,7 @@ from pydantic import TypeAdapter
 
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.base_llm.unparseable_response import parse_failure_reason
+from litellm.llms.base_llm.unparseable_response import UnparseableReplyError, parse_failure_reason
 from litellm.types.llms.cohere import CohereV2StreamedToolCall
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import (
@@ -365,7 +365,7 @@ class CohereV2ModelResponseIterator:
             )
 
         except Exception as e:
-            raise ValueError(f"Failed to parse v2 chunk: {parse_failure_reason(e)}") from None
+            raise UnparseableReplyError(f"Failed to parse v2 chunk: {parse_failure_reason(e)}") from None
 
     # Sync iterator
     def __iter__(self) -> "CohereV2ModelResponseIterator":
@@ -402,7 +402,7 @@ class CohereV2ModelResponseIterator:
         data_json: Final = _DECODED_JSON.validate_python(json.loads(str_line))
         if isinstance(data_json, dict):
             return self.chunk_parser(chunk=data_json)
-        raise ValueError(
+        raise UnparseableReplyError(
             f"Failed to parse v2 chunk: {type(data_json).__name__!r} object has no attribute 'get'"
         ) from None
 

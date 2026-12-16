@@ -14,6 +14,7 @@ import pytest
 from openai import AsyncOpenAI, OpenAI
 from openai._legacy_response import LegacyAPIResponse
 
+from litellm.litellm_core_utils.exception_mapping_utils import ExceptionCheckers
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.openai.common_utils import OpenAIError
 from litellm.llms.openai.openai import OpenAIChatCompletion
@@ -51,6 +52,25 @@ class TestEmptyResponseHandling:
         assert "Check the reverse proxy or model server configuration" in str(
             exc_info.value
         )
+
+    def test_sync_rate_limit_page_is_classified_as_a_rate_limit_without_its_text(self):
+        page: Final = "Rate limit reached for requests. Please try again in 20s."
+        mock_raw_response = MagicMock(spec=LegacyAPIResponse)
+        mock_raw_response.headers = {}
+        mock_raw_response.parse.return_value = page
+        mock_client = MagicMock()
+        mock_client.post.return_value = mock_raw_response
+
+        with pytest.raises(OpenAIError) as exc_info:
+            OpenAIChatCompletion().make_sync_openai_chat_completion_request(
+                openai_client=mock_client,
+                data={"messages": [{"role": "user", "content": "test"}]},
+                timeout=30,
+                logging_obj=MagicMock(),
+            )
+
+        assert ExceptionCheckers.is_error_str_rate_limit(str(exc_info.value), status_code=200)
+        assert page not in str(exc_info.value)
 
     def test_sync_none_response_raises_clear_error(self):
         """Test that None response also produces a clear error"""

@@ -5,7 +5,13 @@ import httpx
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
-from litellm.llms.base_llm.unparseable_response import unparseable_response_message, without_reply_content
+from litellm.litellm_core_utils.exception_mapping_utils import ExceptionCheckers
+from litellm.llms.base_llm.unparseable_response import (
+    UnparseableReplyError,
+    parse_failure_reason,
+    unparseable_response_message,
+    without_reply_content,
+)
 
 _REPLY_TEXT: Final = "CANARY-REPLY-TEXT"
 _CUT_REPLY: Final = f'{{"choices":[{{"message":{{"content":"My account number is {_REPLY_TEXT} and'.encode()
@@ -73,6 +79,11 @@ def _invalid(adapter: TypeAdapter[object], reply: object) -> ValidationError:
         pytest.param(KeyError(f"my account number is {_REPLY_TEXT}"), "KeyError", id="key-that-is-not-a-field-name"),
         pytest.param(ValueError(f"bad value {_REPLY_TEXT}"), "ValueError", id="other-error"),
         pytest.param(
+            UnparseableReplyError("Failed to parse chunk: KeyError: 'id'"),
+            "Failed to parse chunk: KeyError: 'id'",
+            id="already-described-without-the-reply",
+        ),
+        pytest.param(
             httpx.ConnectError("Connection refused"), "ConnectError: Connection refused", id="network-error"
         ),
         pytest.param("no image in the response", "no image in the response", id="literal-reason"),
@@ -88,6 +99,47 @@ def test_a_2xx_reply_that_fails_to_parse_is_described_without_its_body(
         f"{expected_reason}"
     )
     assert _REPLY_TEXT not in message
+
+
+def _raised_by_the_parser(error: Exception) -> Exception:
+    try:
+        raise error
+    except Exception as raised:
+        return raised
+
+
+def test_an_unrecognized_error_names_where_it_was_raised_without_its_message() -> None:
+    reason: Final = parse_failure_reason(_raised_by_the_parser(TypeError(f"bad chunk {_REPLY_TEXT}")))
+
+    assert reason == "TypeError in _raised_by_the_parser (test_unparseable_response.py)"
+
+
+@pytest.mark.parametrize(
+    ("content", "reads_as_rate_limit"),
+    [
+        pytest.param(b"Rate limit reached for requests. Please try again in 20s.", True, id="rate-limit-page"),
+        pytest.param(b"  service tier capacity exceeded for this model", True, id="capacity-page"),
+        pytest.param(
+            b'{"choices":[{"message":{"content":"You hit the rate limit because', False, id="cut-reply-about-limits"
+        ),
+        pytest.param(b"<html>Service Unavailable</html>", False, id="other-page"),
+    ],
+)
+def test_a_2xx_text_page_reporting_a_rate_limit_is_still_classified_as_one(
+    content: bytes, reads_as_rate_limit: bool
+) -> None:
+    message: Final = unparseable_response_message(_reply(200, content), _json_decode_error(content))
+
+    assert ExceptionCheckers.is_error_str_rate_limit(message, status_code=200) is reads_as_rate_limit
+    assert content.decode().strip() not in message
+
+
+def test_a_reply_without_a_content_type_is_described_by_its_size_alone() -> None:
+    reply: Final = httpx.Response(200, content=_CUT_REPLY, request=httpx.Request("POST", "https://example.invalid"))
+
+    message: Final = unparseable_response_message(reply, _json_decode_error(_CUT_REPLY))
+
+    assert message.startswith(f"The provider's 200 response could not be parsed ({len(_CUT_REPLY)} bytes): ")
 
 
 def test_a_non_2xx_reply_keeps_the_providers_error_text() -> None:

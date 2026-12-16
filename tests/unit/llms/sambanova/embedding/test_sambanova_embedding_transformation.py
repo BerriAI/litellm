@@ -106,7 +106,7 @@ def test_unparseable_reply_is_left_out_of_the_error() -> None:
             raw_response=reply,
             model_response=EmbeddingResponse(),
             logging_obj=None,
-            api_key="sk-test",
+            api_key="<API_KEY>",
             request_data={},
             optional_params={},
             litellm_params={},

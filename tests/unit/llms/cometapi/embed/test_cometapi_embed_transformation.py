@@ -104,7 +104,7 @@ def test_cometapi_embedding_truncated_reply_stays_out_of_the_error():
             ),
             model_response=EmbeddingResponse(),
             logging_obj=Mock(),
-            api_key="sk-test",
+            api_key="<API_KEY>",
             request_data={},
             optional_params={},
             litellm_params={},
