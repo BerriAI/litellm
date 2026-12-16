@@ -1943,7 +1943,7 @@ async def test_apply_guardrail_sends_aidr_a_nul_free_copy_and_returns_the_origin
         guardrail: Final = CrowdStrikeAIDRHandler(
             mode="pre_call",
             guardrail_name="crowdstrike-aidr-guard",
-            api_key="pts_crowdstrike_tokenid",
+            api_key="<API_KEY>",
             api_base="https://api.crowdstrike.com/aidr/aiguard",
             async_handler=handler,
         )
