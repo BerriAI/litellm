@@ -179,7 +179,7 @@ export default function TopAgents({
 }) {
   const { t, i18n } = useTranslation();
   const [metric, setMetric] = useState<UsageMetric>("tokens");
-  const allAgents = useMemo(() => topAgents(rows ?? []), [rows]);
+  const allAgents = useMemo(() => topAgents(rows ?? [], metric), [rows, metric]);
   const agents = useMemo(
     () =>
       [
@@ -199,7 +199,7 @@ export default function TopAgents({
     return index === -1 ? undefined : series.colors[index];
   };
 
-  const totalShare = agents.reduce((sum, agent) => sum + agent.tokens, 0);
+  const totalShare = agents.reduce((sum, agent) => sum + agent[metric], 0);
   const attributedTokens = allAgents.reduce((sum, agent) => sum + agent.tokens, 0);
   const coverage = totalTokens > 0 ? Math.min(attributedTokens / totalTokens, 1) : 1;
   const subtitle =
@@ -246,7 +246,7 @@ export default function TopAgents({
                   key={agent.id}
                   agent={agent}
                   rank={columnIndex * half + index + 1}
-                  share={totalShare > 0 ? (agent.tokens / totalShare) * 100 : 0}
+                  share={totalShare > 0 ? (agent[metric] / totalShare) * 100 : 0}
                   color={colorOf(agent.label)}
                   onOpen={onOpenAgent}
                 />

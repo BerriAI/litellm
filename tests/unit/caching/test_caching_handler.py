@@ -2297,6 +2297,66 @@ def test_convert_cached_responses_legacy_stream_path():
     assert isinstance(result, CachedResponsesAPIStreamingIterator)
 
 
+@pytest.mark.parametrize(
+    "call_type, cached_result",
+    [
+        pytest.param(
+            CallTypes.responses.value,
+            {
+                "id": "resp_prefixed_stream",
+                "created_at": 1,
+                "status": "completed",
+                "model": "databricks/dbx-endpoint",
+                "object": "response",
+                "output": [],
+            },
+            id="responses",
+        ),
+        pytest.param(
+            CallTypes.completion.value,
+            {
+                "id": "chatcmpl-prefixed-stream",
+                "created": 1,
+                "model": "databricks/dbx-endpoint",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+            },
+            id="chat",
+        ),
+    ],
+)
+def test_raw_model_name_strips_the_recorded_prefix_from_every_replayed_stream_model(
+    call_type: str, cached_result: dict[str, object]
+) -> None:
+    from litellm.proxy.proxy_server import _restamp_streaming_chunk_model
+
+    caching_handler = LLMCachingHandler(original_function=responses, request_kwargs={}, start_time=datetime.now())
+    replayed = caching_handler._convert_cached_result_to_model_response(
+        cached_result=cached_result,
+        call_type=call_type,
+        kwargs={"model": "databricks/dbx-endpoint", "stream": True},
+        logging_obj=_build_logging_obj(call_type, stream=True),
+        model="databricks/dbx-endpoint",
+        args=(),
+        stored_model_prefix="databricks/",
+    )
+    served_models = [
+        getattr(getattr(restamped, "response", restamped), "model", None)
+        for restamped, _ in (
+            _restamp_streaming_chunk_model(
+                chunk=chunk,
+                requested_model_from_client="public-alias",
+                request_data={},
+                model_mismatch_logged=False,
+                response_model_settings={"return_raw_model_name": True},
+            )
+            for chunk in replayed
+        )
+    ]
+
+    assert {model for model in served_models if model is not None} == {"dbx-endpoint"}
+
+
 @pytest.mark.asyncio
 async def test_embedding_cache_restores_stored_prompt_tokens_for_image_input():
     """Image-embedding cache hit restores prompt_tokens=0 from the stored value

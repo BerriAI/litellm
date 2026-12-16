@@ -35,6 +35,9 @@ pub struct MessagesShapeOptions {
 pub struct MessagesModelCapabilities {
     #[serde(default)]
     pub supports_reasoning: bool,
+    /// Mirrors Python's `is_known_non_reasoning_model`, which an unlisted model never is
+    #[serde(default)]
+    pub known_non_reasoning: bool,
     #[serde(default)]
     pub supports_adaptive_thinking: bool,
     #[serde(default)]
@@ -117,6 +120,7 @@ impl Default for MessagesModelCapabilities {
     fn default() -> Self {
         Self {
             supports_reasoning: false,
+            known_non_reasoning: false,
             supports_adaptive_thinking: false,
             thinking_always_on: false,
             supports_between_tools_thinking: false,
@@ -191,6 +195,7 @@ pub struct ThinkingContext {
     /// Python's Mantle and Vertex AI routes log why they drop `thinking: {"type": "disabled"}` on
     /// a model that always thinks.
     pub warns_dropped_disabled_thinking: bool,
+    pub keeps_clear_thinking_edits: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MessagesTransformContext {
@@ -200,6 +205,7 @@ pub struct MessagesTransformContext {
     pub global_drop_params: bool,
     pub claude_base_model: bool,
     pub keeps_unsigned_thinking: bool,
+    pub caller_final_turn_opens_with_unsigned_thinking: bool,
 }
 impl MessagesTransformContext {
     pub fn new(capabilities: MessagesModelCapabilities, drop_params: bool) -> Self {
@@ -218,12 +224,14 @@ impl MessagesTransformContext {
                 drop_params,
                 keeps_display_updates: false,
                 warns_dropped_disabled_thinking: false,
+                keeps_clear_thinking_edits: false,
             },
             drop_params,
             drops_unsupported_params: false,
             global_drop_params: false,
             claude_base_model: false,
             keeps_unsigned_thinking: false,
+            caller_final_turn_opens_with_unsigned_thinking: false,
         }
     }
 
@@ -233,6 +241,17 @@ impl MessagesTransformContext {
         Self {
             thinking: ThinkingContext {
                 warns_dropped_disabled_thinking: true,
+                ..self.thinking
+            },
+            ..*self
+        }
+    }
+
+    #[must_use]
+    pub fn keeping_clear_thinking_edits(&self) -> Self {
+        Self {
+            thinking: ThinkingContext {
+                keeps_clear_thinking_edits: true,
                 ..self.thinking
             },
             ..*self
