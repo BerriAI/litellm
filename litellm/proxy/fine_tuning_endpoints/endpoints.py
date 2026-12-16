@@ -237,6 +237,20 @@ async def create_fine_tuning_job(
         raise handle_exception_on_proxy(e)
 
 
+def _require_proxy_admin_for_raw_job_id(fine_tuning_job_id: str, user_api_key_dict: UserAPIKeyAuth) -> None:
+    if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    if is_base64_encoded_unified_file_id(fine_tuning_job_id):
+        return
+    raise HTTPException(
+        status_code=403,
+        detail=(
+            "Only a proxy admin can retrieve a fine-tuning job by its raw provider id. "
+            "Use the LiteLLM managed job id returned when the job was created."
+        ),
+    )
+
+
 @router.get(
     "/v1/fine_tuning/jobs/{fine_tuning_job_id:path}",
     dependencies=[Depends(user_api_key_auth)],
@@ -283,6 +297,7 @@ async def retrieve_fine_tuning_job(
             user_api_key_dict=user_api_key_dict,
             managed_files_obj=proxy_logging_obj.get_proxy_hook("managed_files"),
         )
+        _require_proxy_admin_for_raw_job_id(fine_tuning_job_id, user_api_key_dict)
         # Include original request and headers in the data
         base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
         (
