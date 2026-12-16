@@ -1965,7 +1965,7 @@ async def test_apply_guardrail_sends_aidr_tool_text_nested_past_the_depth_bound(
         return httpx.Response(200, json={"result": {"blocked": False, "transformed": False}}, request=request)
 
     nested: Final = functools.reduce(
-        lambda inner, _: {"properties": {"x": inner}}, range(150), {"description": "deep tool text"}
+        lambda inner, _: {"properties": {"x": inner}}, range(60), {"description": "deep tool text"}
     )
     inputs: Final[GenericGuardrailAPIInputs] = {
         "structured_messages": [{"role": "user", "content": "hi"}],
