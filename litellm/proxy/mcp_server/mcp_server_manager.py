@@ -6520,7 +6520,7 @@ class MCPServerManager:
         caller: ListedToolsCaller,
         context: OperationContext,
         served: MCPTool | None | EllipsisType,
-        client_auth_header: str | Mapping[str, str] | None,
+        proxy_logging_obj: ProxyLogging | None,
     ) -> MCPTool | None:
         """A call without the MCP Apps UI capability (REST, chat, responses, a plain MCP session) reaches the
         upstream as a plain client, so a tool only the caller's MCP Apps sessions were listed is refused."""
@@ -6531,7 +6531,9 @@ class MCPServerManager:
             or not self._was_listed_to_an_mcp_apps_session(server, name, caller)
         ):
             return listed
-        await self._list_tools_for_call(server, context, record_listing=True, listed_under=client_auth_header)
+        await self._list_tools_for_call(
+            server, context, listed_as=caller.mcp_auth_header, proxy_logging_obj=proxy_logging_obj
+        )
         listed_to_plain_client: Final = self.get_listed_tool(server, name, caller)
         if listed_to_plain_client is None:
             raise ValueError(f"Tool {name} not found")
@@ -6763,9 +6765,11 @@ class MCPServerManager:
         server: MCPServer,
         context: OperationContext,
         *,
-        record_listing: bool,
-        listed_under: str | Mapping[str, str] | None | EllipsisType = ...,
+        listed_as: str | Mapping[str, str] | None | EllipsisType = ...,
+        proxy_logging_obj: ProxyLogging | None = None,
     ) -> Sequence[MCPTool]:
+        """Lists the upstream for a tools/call. ``listed_as`` puts the listing on record in that caller's slot,
+        after the listing guardrails in ``proxy_logging_obj``, the way the caller's own tools/list would."""
         from litellm.proxy.mcp_server.catalog import prepare_tool_listing_headers
 
         server_auth_header, extra_headers, catalog_auth_header = await prepare_tool_listing_headers(
@@ -6782,11 +6786,12 @@ class MCPServerManager:
             client_ip=context.client_ip,
             catalog_auth_header=(
                 (dict(catalog_auth_header) if isinstance(catalog_auth_header, Mapping) else catalog_auth_header)
-                if listed_under is ...
-                else (dict(listed_under) if isinstance(listed_under, Mapping) else listed_under)
+                if listed_as is ...
+                else (dict(listed_as) if isinstance(listed_as, Mapping) else listed_as)
             ),
-            record_listing=record_listing,
-            use_tool_list_cache=record_listing,
+            proxy_logging_obj=proxy_logging_obj,
+            record_listing=listed_as is not ...,
+            use_tool_list_cache=listed_as is not ...,
         )
 
     async def _resolve_guarded_tool_for_call(
@@ -6799,7 +6804,7 @@ class MCPServerManager:
         guardrail_context: Mapping[str, object] | None,
         litellm_logging_obj: "LiteLLMLoggingObj | None",
     ) -> MCPTool | BlockedTool:
-        upstream: Final = await self._list_tools_for_call(server, context, record_listing=False)
+        upstream: Final = await self._list_tools_for_call(server, context)
         selected: Final = tuple(tool for tool in upstream if tool.name == name)
         scan: Final = await scan_tool_descriptions(
             selected,
@@ -7910,7 +7915,7 @@ class MCPServerManager:
                 client_ip=client_ip,
             ),
             listed_tool,
-            client_auth_header,
+            proxy_logging_obj,
         )
 
         #########################################################
