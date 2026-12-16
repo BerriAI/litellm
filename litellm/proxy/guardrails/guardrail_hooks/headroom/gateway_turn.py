@@ -86,6 +86,7 @@ def gateway_session_id(
     request: Mapping[str, object],
     rows: Sequence[object],
     model: str | None,
+    mode: HeadroomCompressionMode,
     tenant: tuple[object, ...],
 ) -> str | None:
     """Only the caller's own session id opens a Headroom session, since one key can serve many end users
@@ -102,6 +103,7 @@ def gateway_session_id(
             request.get("user"),
             caller_session,
             model,
+            mode,
             _conversation_key(next(user_rows, None)),
         ],
         sort_keys=True,

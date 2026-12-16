@@ -112,6 +112,9 @@ def _body_level_request_data(
     return {**body, **proxy_keys}
 
 
+_GUARDRAIL_REWRITABLE_BODY_KEYS: Final = frozenset(("messages", "system", "tools", "tool_choice"))
+
+
 def _request_data_rewrites(
     sent: Mapping[str, object], request_data: Mapping[str, object]
 ) -> tuple[Mapping[str, object], tuple[str, ...]]:
@@ -1429,7 +1432,9 @@ class BedrockPassthroughGuardrailHandler(BaseTranslation):
             if anthropic_body is not None:
                 request_data: Final = _body_level_request_data(passthrough_request)
                 body_as_sent: Final = {
-                    key: value for key, value in anthropic_body.items() if request_data.get(key) is value
+                    key: value
+                    for key, value in anthropic_body.items()
+                    if key in _GUARDRAIL_REWRITABLE_BODY_KEYS and request_data.get(key) is value
                 }
                 headers_as_sent: Final = request_data.get("extra_headers")
                 await AnthropicMessagesHandler().process_input_messages(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict

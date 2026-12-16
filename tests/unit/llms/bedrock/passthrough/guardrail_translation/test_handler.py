@@ -4214,3 +4214,31 @@ async def test_headroom_gateway_turn_betas_reach_the_invoke_body() -> None:
 
     assert result["data"]["messages"] == compressed
     assert result["data"]["anthropic_beta"] == ["client-beta", "headroom-beta"]
+
+
+class _ProxyMetadataGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        request_data["metadata"] = {  # rebind-ok: guardrails enrich the proxy metadata in place
+            **request_data["metadata"],
+            "user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key"),
+        }
+        return inputs
+
+
+@pytest.mark.asyncio
+async def test_guardrail_proxy_metadata_stays_out_of_the_invoke_body() -> None:
+    data: Final = _anthropic_invoke_data()
+    data["data"]["metadata"] = {"user_id": "end-user-1"}
+
+    result = await BedrockPassthroughGuardrailHandler().process_input_messages(
+        data, _ProxyMetadataGuardrail(guardrail_name="metadata-enricher")
+    )
+
+    assert result["data"]["metadata"] == {"user_id": "end-user-1"}
+    assert json.loads(json.dumps(result["data"]))["metadata"] == {"user_id": "end-user-1"}

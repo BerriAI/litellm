@@ -823,7 +823,7 @@ class HeadroomGuardrail(CustomGuardrail):
             request_data,
             model,
             self.compression_mode,
-            gateway_session_id(request_data, rows, model, tenant),
+            gateway_session_id(request_data, rows, model, self.compression_mode, tenant),
             client_anthropic_beta(request_data),
         )
         if self._gateway_turn_retry_at:

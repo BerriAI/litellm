@@ -49,6 +49,7 @@ from litellm.types.integrations.custom_logger import HEADROOM_CONVERTED_STREAM_K
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.guardrails.guardrail_hooks.headroom import (
     HEADROOM_REQUEST_CONTEXT_KEY,
+    HeadroomCompressionMode,
     HeadroomRequestContext,
 )
 from litellm.types.utils import (
@@ -3728,10 +3729,15 @@ async def test_gateway_turn_never_sends_headroom_tool_credentials(credential: st
 def test_gateway_session_follows_the_conversation_not_its_cache_markers() -> None:
     from litellm.proxy.guardrails.guardrail_hooks.headroom.gateway_turn import gateway_session_id
 
-    def session(request: dict[str, object], first_text: str = "Fix the bug", cache_control: bool = False) -> str | None:
+    def session(
+        request: dict[str, object],
+        first_text: str = "Fix the bug",
+        cache_control: bool = False,
+        mode: HeadroomCompressionMode = "lossless",
+    ) -> str | None:
         part: Final = {"type": "text", "text": first_text}
         rows: Final = [{"role": "user", "content": [{**part, "cache_control": {"type": "ephemeral"}}] if cache_control else [part]}]
-        return gateway_session_id(request, rows, "claude-sonnet-4-5", ("key", "hashed-key"))
+        return gateway_session_id(request, rows, "claude-sonnet-4-5", mode, ("key", "hashed-key"))
 
     turn: Final = session({"session_id": "conversation-1"})
 
@@ -3740,6 +3746,7 @@ def test_gateway_session_follows_the_conversation_not_its_cache_markers() -> Non
     assert session({"session_id": "conversation-1"}, first_text="Explore the repo") != turn
     assert session({"session_id": "conversation-2"}) != turn
     assert session({"session_id": "conversation-1", "user": "end-user-2"}) != turn
+    assert session({"session_id": "conversation-1"}, mode="lossy_inline") != turn
     assert session({}) is None
 
 
