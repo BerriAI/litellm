@@ -33,10 +33,12 @@ from litellm.integrations.custom_logger_v2.patches import LiveFields, apply_patc
 from litellm.litellm_core_utils.classifier_logging import without_classifier_audit
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
+    as_str_mapping,
     attribute_or_none,
     get_metadata_variable_name_from_kwargs,
     has_attributes,
 )
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
 from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, keeps_original_output
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
 from litellm.llms.vertex_ai.common_utils import (
@@ -50,6 +52,7 @@ from litellm.types.router import BaselineRouteStamp
 from litellm.types.utils import (
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
     StandardCallbackDynamicParams,
+    StandardLoggingHiddenParams,
     StandardLoggingRecoveredProviderError,
 )
 from litellm.types.vector_stores import RETRIEVAL_QUERY_PARAMS
@@ -924,6 +927,10 @@ _REDACTED_REQUEST_FIELDS: Final = (
     *RETRIEVAL_QUERY_PARAMS,
 )
 _NESTED_REQUEST_FIELDS: Final = ("extra_body", "additional_args", "complete_input_dict")
+_PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG: Final = ("model", "tools", "toolConfig", "tool_choice")
+_HIDDEN_PARAMS_KEPT_FOR_NO_LOG: Final = frozenset(StandardLoggingHiddenParams.__annotations__)
+_RAW_PROVIDER_PAYLOAD_HIDDEN_PARAMS: Final = ("original_response", "scaledown_response", "provider_native_response")
+_REQUEST_BODY_FIELDS_REDACTED_FOR_NO_LOG: Final = ("document", "contents", "systemInstruction", "system_instruction")
 
 
 def _redacted_recovered_provider_errors(entries: object, redacted_str: str) -> Sequence[object] | None:
@@ -1093,6 +1100,31 @@ def _redact_hidden_provider_specific_fields(params: Mapping[str, object]) -> Non
             }
 
 
+def _hidden_params_without_content(metadata: object) -> Mapping[str, object] | None:
+    hidden_params: Final = _as_mapping((_as_mapping(metadata) or {}).get("hidden_params"))
+    if hidden_params is None:
+        return None
+    return {
+        field: value if field in _HIDDEN_PARAMS_KEPT_FOR_NO_LOG or value is None else REDACTED_BY_LITELLM
+        for field, value in hidden_params.items()
+    }
+
+
+def _redact_hidden_params_content(params: Mapping[str, object]) -> None:
+    """Redact the metadata hidden_params values the standard logging payload leaves out, keeping each dict."""
+    for metadata in (params.get("metadata"), params.get("litellm_metadata")):
+        if (redacted := _hidden_params_without_content(metadata)) is not None and isinstance(metadata, dict):
+            metadata["hidden_params"] = redacted
+
+
+def _redact_raw_provider_payloads_in_hidden_params(response: object) -> None:
+    """Redact the raw provider payloads a logged response copy keeps in its own hidden params."""
+    hidden_params: Final = get_hidden_params(response) or {}
+    for field in _RAW_PROVIDER_PAYLOAD_HIDDEN_PARAMS:
+        if hidden_params.get(field) is not None:
+            set_hidden_param(response, field, REDACTED_BY_LITELLM)
+
+
 def redacted_litellm_params(params: Mapping[str, object], *, redact_request_body: bool = True) -> dict[str, object]:
     """
     Copy of litellm_params without classifier audit fields or baseline route request parameters.
@@ -1131,6 +1163,8 @@ def perform_redaction(
     if params is not None:
         if redact_streaming_responses:
             _redact_hidden_provider_specific_fields(params)
+            if is_redacted_no_log_call(params):
+                _redact_hidden_params_content(params)
         model_call_details["litellm_params"] = redacted_litellm_params(
             params, redact_request_body=redact_streaming_responses
         )
@@ -1149,6 +1183,15 @@ def perform_redaction(
                 **({"optional_params": _with_redacted_request_fields(optional_params)} if optional_params else {}),
             }
         )
+        model_call_details.update(_no_log_request_redactions(model_call_details))
+        if redacts_no_log_request(model_call_details):
+            model_call_details.update(
+                {
+                    field: REDACTED_BY_LITELLM
+                    for field in _REQUEST_BODY_FIELDS_REDACTED_FOR_NO_LOG
+                    if model_call_details.get(field) is not None
+                }
+            )
     model_call_details.pop(SERVED_OUTPUT_TEXTS_KEY, None)
     standard_logging_object: Final = model_call_details.get("standard_logging_object")
     if isinstance(standard_logging_object, Mapping):
@@ -1189,6 +1232,8 @@ def perform_redaction(
                     _redact_choice_content(choice)
             _redact_prompt_derived_fields(_result)
             _redact_bedrock_guardrail_trace(_result)
+            if params is not None and is_redacted_no_log_call(params):
+                _redact_raw_provider_payloads_in_hidden_params(_result)
         elif isinstance(_result, dict) and "choices" in _result:
             # Handle dict representation of ModelResponse (e.g., from model_dump())
             if _result.get("choices") is not None:
@@ -1216,6 +1261,97 @@ def perform_redaction(
         else:
             return {"text": REDACTED_BY_LITELLM}
         return _result
+
+
+def _provider_request_without_content(provider_request: Mapping[str, object]) -> Mapping[str, object]:
+    """The provider request with every field but the model and the tool fields replaced by the redaction marker."""
+    extra_body: Final = _as_mapping(provider_request.get("extra_body"))
+    return {
+        **{
+            field: value if field in _PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG else REDACTED_BY_LITELLM
+            for field, value in provider_request.items()
+        },
+        **(
+            {
+                "extra_body": {
+                    field: value if field in _PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG else REDACTED_BY_LITELLM
+                    for field, value in extra_body.items()
+                }
+            }
+            if extra_body is not None
+            else {}
+        ),
+    }
+
+
+def _no_log_request_redactions(model_call_details: Mapping[str, object]) -> Mapping[str, object]:
+    """The raw provider request and response of a ``"no-log": true`` request that ``no_log_mode: redact`` logs."""
+    if not is_redacted_no_log_call(model_call_details.get("litellm_params")):
+        return {}
+    additional_args: Final = _as_mapping(model_call_details.get("additional_args"))
+    provider_request: Final = (additional_args or {}).get("complete_input_dict")
+    raw_request: Final = _as_mapping(model_call_details.get("raw_request_typed_dict"))
+    raw_request_body: Final = (raw_request or {}).get("raw_request_body")
+    return {
+        **(
+            {"original_response": REDACTED_BY_LITELLM}
+            if model_call_details.get("original_response") is not None
+            else {}
+        ),
+        **(
+            {
+                "additional_args": {
+                    **additional_args,
+                    **(
+                        {"complete_input_dict": _provider_request_without_content(_as_mapping(provider_request) or {})}
+                        if provider_request is not None
+                        else {}
+                    ),
+                    **({"request_str": REDACTED_BY_LITELLM} if additional_args.get("request_str") is not None else {}),
+                }
+            }
+            if additional_args is not None
+            else {}
+        ),
+        **(
+            {
+                "raw_request_typed_dict": {
+                    **raw_request,
+                    "raw_request_body": _provider_request_without_content(_as_mapping(raw_request_body) or {}),
+                }
+            }
+            if raw_request is not None and raw_request_body is not None
+            else {}
+        ),
+    }
+
+
+def redacts_no_log_request(request: Mapping[str, object] | None) -> bool:
+    """Whether ``no_log_mode: redact`` turns this ``"no-log": true`` client request into message redaction."""
+    return (
+        litellm.no_log_mode == "redact"
+        and not litellm.global_disable_no_log_param
+        and request is not None
+        and request.get("no-log") is True
+    )
+
+
+def is_redacted_no_log_call(fields: object) -> bool:
+    """Whether this proxy call is a ``"no-log": true`` request that ``no_log_mode: redact`` logs redacted.
+
+    ``fields`` is the proxy's request data or a call's ``litellm_params``. Both keep the client's request body,
+    with its own ``no-log`` value, under ``proxy_server_request``.
+    """
+    proxy_server_request: Final = as_str_mapping((as_str_mapping(fields) or {}).get("proxy_server_request"))
+    return redacts_no_log_request(as_str_mapping((proxy_server_request or {}).get("body")))
+
+
+def litellm_params_with_redacted_request_body(params: Mapping[str, object]) -> Mapping[str, object]:
+    """Copy of ``litellm_params`` whose ``proxy_server_request`` body is redacted like a logged call's."""
+    request: Final = as_str_mapping(params.get("proxy_server_request"))
+    if request is None:
+        return params
+    return {**params, "proxy_server_request": _redacted_proxy_server_request(request, redact_body=True)}
 
 
 def should_redact_message_logging(model_call_details: dict) -> bool:

@@ -49,6 +49,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.dot_notation_indexing import get_nested_value
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
+from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.secret_redaction import redact_string
 from litellm.litellm_core_utils.service_tier_utils import (
@@ -1694,6 +1695,8 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             return
 
         litellm_params: Final = kwargs.get("litellm_params", {})
+        if is_redacted_no_log_call(litellm_params):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is untyped
+            return
         metadata: Final = litellm_params.get("metadata") or {}
         generation_name: Final = metadata.get("generation_name")
 

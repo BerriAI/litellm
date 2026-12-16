@@ -3847,6 +3847,40 @@ async def test_record_served_stream_output_lets_the_event_loop_run_while_assembl
     assert turns_during > 0
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("no_log_mode", "client_body", "recorded"),
+    [
+        ("redact", {"no-log": True}, False),
+        ("redact", {}, True),
+        ("skip", {"no-log": True}, True),
+    ],
+    ids=["redacted-no-log-request", "request-without-no-log", "skip-mode"],
+)
+async def test_served_stream_output_of_a_no_log_request_that_redact_mode_logs_never_reaches_callbacks(
+    monkeypatch: pytest.MonkeyPatch, no_log_mode: str, client_body: dict[str, object], recorded: bool
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    logging_obj: Final = Logging(
+        model="claude-sonnet-4-5",
+        messages=[],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="served-output-no-log",
+        function_id="served-output-no-log",
+    )
+    request_data: Final = {"litellm_logging_obj": logging_obj, "proxy_server_request": {"body": client_body}}
+
+    await ProxyLogging._record_served_stream_output(request_data, _anthropic_thinking_sse(2))
+
+    assert (SERVED_OUTPUT_TEXTS_KEY in logging_obj.model_call_details) is recorded
+
+
 class _RedisDown:
     async def async_delete_cache(self, key: str) -> None:
         raise ConnectionError("redis is down")
