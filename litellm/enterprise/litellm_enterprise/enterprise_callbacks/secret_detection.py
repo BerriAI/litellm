@@ -666,7 +666,7 @@ def _register_plugin_classes() -> None:
 def _plugin_classes(paths: tuple[str, ...]) -> Mapping[object, object]:
     """detect-secrets' plugin class lookup for the active settings, whose file plugins are `paths` in order, built
     as detect-secrets builds it, once per ordered list of paths, from each plugin file imported once per worker."""
-    from detect_secrets import plugins
+    from detect_secrets import plugins  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
     from detect_secrets.core.plugins.util import (
         get_plugins_from_module,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
     )
@@ -678,7 +678,7 @@ def _plugin_classes(paths: tuple[str, ...]) -> Mapping[object, object]:
     files: Final = (os.path.realpath(path[len("file://") :]) for path in paths)
     modules: Final = itertools.chain(bundled, map(_plugin_module, files))
     classes: Final = itertools.chain.from_iterable(map(get_plugins_from_module, modules))  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
-    return MappingProxyType({plugin.secret_type: plugin for plugin in classes})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    return MappingProxyType({plugin.secret_type: plugin for plugin in classes})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
 
 
 @cache
@@ -689,7 +689,7 @@ def _plugin_module(file: str) -> ModuleType:
         import_file_as_module,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
     )
 
-    return import_file_as_module(file)
+    return import_file_as_module(file)  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
 
 
 def _scan_lines(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
