@@ -86,6 +86,6 @@ curl http://localhost:4000/v1/chat/completions \
 
 Choose a unique lowercase prefix starting with a letter, using letters, digits, underscores, or hyphens. The prefix must match the entry point name. The string after `plugin:` is the installed distribution name. You can distribute several prefixes in one package. Built-in names are reserved
 
-Export a [CustomLLM](litellm/llms/custom_llm.py) instance. Implement the operations you advertise. Chat uses `completion` and `acompletion`, with `streaming` and `astreaming` for streamed responses. The example only supports non-streaming chat. Keep credential lookup, token refresh, and provider-specific behavior inside your package. Use the provider's authorized authentication flow and document any subscription requirements
+Export a [CustomLLM](custom_llm.py) instance. Implement the operations you advertise. Chat uses `completion` and `acompletion`, with `streaming` and `astreaming` for streamed responses. The example only supports non-streaming chat. Keep credential lookup, token refresh, and provider-specific behavior inside your package. Use the provider's authorized authentication flow and document any subscription requirements
 
 Test against your supported LiteLLM versions, publish a versioned Python package, and submit the listing above. Keep the title prefix, add the provider name, and update the same listing for new releases. Users can upgrade independently of LiteLLM. To disable the plugin, remove the registration or config entry and restart before uninstalling the package

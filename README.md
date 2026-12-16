@@ -82,7 +82,7 @@ Managing LLM calls across providers gets complicated fast — different SDKs, au
 
 ## Features
 
-[Provider plugin marketplace](PROVIDER_PLUGINS.md) - Find, install, review, or publish community providers for the SDK and gateway
+[Provider plugin marketplace](litellm/llms/PROVIDER_PLUGINS.md) - Find, install, review, or publish community providers for the SDK and gateway
 
 <details open>
 <summary><b>LLMs</b> - Call 100+ LLMs (Python SDK + AI Gateway)</summary>
