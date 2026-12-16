@@ -35,6 +35,7 @@ const buildSettingsResponse = (overrides?: Partial<Record<string, unknown>>) => 
         disable_team_admin_delete_team_user: {
           description: "Disable team admin delete team user",
         },
+        show_agents_and_mcp_on_public_ai_hub: { description: "List published agents and MCP servers." },
         require_auth_for_public_ai_hub: {
           description: "Require authentication for public AI Hub",
         },
@@ -162,6 +163,31 @@ describe("UISettings", () => {
       "aria-disabled",
       "true",
     );
+    expect(screen.getByText("Managed by the deployment configuration.")).toBeInTheDocument();
+  });
+
+  it.each([false, true])("saves the deployment blog posts visibility toggle from %s", (disabled) => {
+    const mutate = vi.fn();
+    mockUseUISettings.mockReturnValue(buildSettingsResponse({ data: { values: { disable_blog_posts: disabled } } }));
+    mockUseUpdateUISettings.mockReturnValue({ mutate, isPending: false, error: null });
+    render(<UISettings />);
+    const toggle = screen.getByRole("switch", { name: "Hide blog posts for everyone" });
+    if (disabled) expect(toggle).toBeChecked();
+    else expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    expect(mutate).toHaveBeenCalledWith({ disable_blog_posts: !disabled }, expect.any(Object));
+  });
+
+  it("keeps configuration-owned blog posts visibility read-only", () => {
+    mockUseUISettings.mockReturnValue(
+      buildSettingsResponse({
+        data: { values: { disable_blog_posts: true }, source: { disable_blog_posts: "config" } },
+      }),
+    );
+    render(<UISettings />);
+    const toggle = screen.getByRole("switch", { name: "Hide blog posts for everyone" });
+    expect(toggle).toBeChecked();
+    expect(toggle).toHaveAttribute("aria-disabled", "true");
     expect(screen.getByText("Managed by the deployment configuration.")).toBeInTheDocument();
   });
 
@@ -324,7 +350,11 @@ describe("UISettings", () => {
     expect(toast.success).toHaveBeenCalledWith("UI settings updated successfully");
   });
 
-  it("should toggle require auth for public AI Hub setting and call update", () => {
+  it.each([
+    ["Require authentication for public AI Hub", "require_auth_for_public_ai_hub"],
+    ["Show Agent Hub and MCP Hub on public AI Hub", "show_agents_and_mcp_on_public_ai_hub"],
+  ])("enables %s", (name, key) => {
+    mockUseAuthorized.mockReturnValue({ accessToken: "test-token", userRole: "proxy_admin" });
     const mutateMock = vi.fn((_settings, options) => {
       options?.onSuccess?.();
     });
@@ -337,20 +367,53 @@ describe("UISettings", () => {
 
     render(<UISettings />);
 
-    const toggle = screen.getByRole("switch", { name: "Require authentication for public AI Hub" });
+    const toggle = screen.getByRole("switch", { name });
+    expect(toggle).not.toBeChecked();
 
     act(() => {
       fireEvent.click(toggle);
     });
 
     expect(mutateMock).toHaveBeenCalledWith(
-      { require_auth_for_public_ai_hub: true },
+      { [key]: true },
       expect.objectContaining({
         onSuccess: expect.any(Function),
         onError: expect.any(Function),
       }),
     );
     expect(toast.success).toHaveBeenCalledWith("UI settings updated successfully");
+  });
+
+  it.each([
+    { userRole: "proxy_admin", isViewOnly: true, supported: true },
+    { userRole: "internal_user", isViewOnly: false, supported: true },
+    { userRole: "proxy_admin", isViewOnly: false, supported: false },
+  ])(
+    "hides the catalog switch when unavailable to $userRole (viewOnly=$isViewOnly, supported=$supported)",
+    ({ supported, ...role }) => {
+      mockUseAuthorized.mockReturnValue({ ...role, accessToken: "test-token" });
+      if (!supported) mockUseUISettings.mockReturnValue(buildSettingsResponse({ data: { values: {} } }));
+      render(<UISettings />);
+      expect(screen.queryByRole("switch", { name: /Agent Hub and MCP Hub/ })).not.toBeInTheDocument();
+    },
+  );
+
+  it("keeps a configuration-owned Agent Hub and MCP Hub switch read-only", () => {
+    mockUseAuthorized.mockReturnValue({ accessToken: "test-token", userRole: "proxy_admin" });
+    const { data } = buildSettingsResponse();
+    mockUseUISettings.mockReturnValue({
+      data: {
+        ...data,
+        values: { show_agents_and_mcp_on_public_ai_hub: true },
+        source: { show_agents_and_mcp_on_public_ai_hub: "config" },
+      },
+    });
+    render(<UISettings />);
+
+    const toggle = screen.getByRole("switch", { name: "Show Agent Hub and MCP Hub on public AI Hub" });
+    expect(toggle).toBeChecked();
+    expect(toggle).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByText("Managed by the deployment configuration.")).toBeInTheDocument();
   });
 
   it("should turn on UI Theme image uploads through the UI settings update", () => {

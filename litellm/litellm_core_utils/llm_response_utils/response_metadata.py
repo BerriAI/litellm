@@ -344,7 +344,9 @@ def _stamp_responses_usage_cost(result: object, logging_obj: LiteLLMLoggingObjec
     if not isinstance(usage, ResponseAPIUsage) or isinstance(bill, bool) or not isinstance(bill, (int, float)):
         return
     if bill > 0 or isinstance(usage.cost, (int, float)) or _bills_a_reported_zero(result, logging_obj):
-        stamp_litellm_bill_on_usage(result, usage, float(bill))
+        stamp_litellm_bill_on_usage(
+            result, usage, float(bill), logging_obj.model_call_details.get("custom_llm_provider")
+        )
 
 
 def _bills_a_reported_zero(result: ResponsesAPIResponse, logging_obj: LiteLLMLoggingObject) -> bool:

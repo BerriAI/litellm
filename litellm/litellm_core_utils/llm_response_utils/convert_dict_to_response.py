@@ -808,7 +808,16 @@ class LiteLLMResponseObjectHandler:
         text_completion_response["choices"] = choices_list
         text_completion_response["usage"] = response.get("usage", None)
         response_hidden_params: Final = get_hidden_params(response) or {}
-        text_completion_response.hidden_params = HiddenParams.model_validate(response_hidden_params)
+        generated_audio_outputs: Final = sum(
+            1
+            for choice in iter_items(subscript(response, "choices"))
+            if getattr(subscript(choice, "message"), "audio", None) is not None
+        )
+        text_completion_response.hidden_params = HiddenParams.model_validate(
+            {**response_hidden_params, "generated_audio_outputs": generated_audio_outputs}
+            if generated_audio_outputs
+            else response_hidden_params
+        )
         return text_completion_response
 
     @staticmethod
