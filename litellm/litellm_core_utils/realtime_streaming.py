@@ -1090,6 +1090,7 @@ class RealTimeStreaming:
                 )
             return False
         if self.provider_config:
+            self._record_accepted_session_update(authorized_message)
             transformed: Final = self.provider_config.transform_realtime_request(
                 authorized_message, self.model, self.session_configuration_request
             )
@@ -1144,6 +1145,13 @@ class RealTimeStreaming:
         if self._is_translation_session:
             return await self._enforce_translation_nested_transcription_model(message)
         return message
+
+    def _record_accepted_session_update(self, message: str) -> None:
+        if self.provider_config is None or "session.update" not in message:
+            return
+        session: Final = as_str_mapping((self._session_update_message_obj(message) or {}).get("session"))
+        if session is not None:
+            self.provider_config.record_accepted_session_update(session)
 
     def _session_update_message_obj(self, message: str) -> Mapping[str, object] | None:
         try:
@@ -1231,6 +1239,7 @@ class RealTimeStreaming:
         session: Final = client_event.get("session")
         update: Final = _SESSION_FIELDS.validate_python(session) if isinstance(session, Mapping) else _NO_SESSION_FIELDS
         if self._leaves_applied_setup_unchanged(update):
+            provider_config.record_accepted_session_update(update)
             await self._acknowledge_session_setup(self._applied_session_fields or _NO_SESSION_FIELDS)
             return True
         rejection: Final = provider_config.setup_session_update_rejection(
