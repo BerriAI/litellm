@@ -35,6 +35,7 @@ from litellm.llms.bedrock.common_utils import (
     strip_bedrock_routing_prefix,
     tools_without_eager_input_streaming,
 )
+from litellm.types.router import GenericLiteLLMParams
 
 # Placeholder satisfying the Anthropic InvokeModel schema's required
 # max_tokens field; CountTokens only counts input, so it has no effect
@@ -122,7 +123,57 @@ def _shaped_for_bedrock_invoke(body: Mapping[str, JsonValue], model: str) -> Map
     )
     normalize_tool_input_schema_types_for_bedrock_invoke(shaped)
     ensure_bedrock_anthropic_messages_tool_names(shaped)
-    return _with_invoke_context_management(shaped)
+    return _with_invoke_betas(_without_output_config_effort(_with_invoke_context_management(shaped)), model)
+
+
+def _without_output_config_effort(body: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    output_config: Final = body.get("output_config")
+    if not isinstance(output_config, dict) or "effort" not in output_config:
+        return body
+    remaining: Final = {key: value for key, value in output_config.items() if key != "effort"}
+    without_output_config: Final = {key: value for key, value in body.items() if key != "output_config"}
+    return {**without_output_config, "output_config": remaining} if remaining else without_output_config
+
+
+def _is_anthropic_message(message: JsonValue) -> bool:
+    content: Final = message.get("content") if isinstance(message, dict) else None
+    return isinstance(content, str) or (
+        isinstance(content, list) and all(isinstance(block, dict) and "type" in block for block in content)
+    )
+
+
+def _is_anthropic_tool(tool: JsonValue) -> bool:
+    return isinstance(tool, dict) and isinstance(tool.get("type", ""), str)
+
+
+def _with_invoke_betas(body: Mapping[str, JsonValue], model: str) -> Mapping[str, JsonValue]:
+    from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
+        AmazonAnthropicClaudeMessagesConfig,
+    )
+
+    messages: Final = body.get("messages")
+    if (
+        not is_claude_model_target("bedrock", model)
+        or not isinstance(messages, list)
+        or not all(map(_is_anthropic_message, messages))
+    ):
+        return body
+    tools: Final = [tool for tool in _json_list(body.get("tools")) if _is_anthropic_tool(tool)]
+    invoke_betas: Final = AmazonAnthropicClaudeMessagesConfig()._get_bedrock_invoke_anthropic_beta_headers(  # pyright: ignore[reportPrivateUsage]  # the betas inference sends for this body, so the count sends the same
+        model=model,
+        messages=[dict(message) for message in messages if isinstance(message, dict)],
+        anthropic_messages_optional_request_params={
+            **{key: value for key, value in body.items() if key not in ("model", "messages", "tools")},
+            **({"tools": tools} if tools else {}),
+        },
+        headers={},
+        anthropic_messages_request=dict(body),
+        injected_thinking_for_clear_thinking=False,
+        litellm_params=GenericLiteLLMParams(),
+    )
+    sent_betas: Final = _json_list(body.get("anthropic_beta"))
+    added_betas: Final = [beta for beta in invoke_betas if beta not in sent_betas]
+    return {**body, "anthropic_beta": [*sent_betas, *added_betas]} if added_betas else body
 
 
 def _invoke_supports_edit(edit: JsonValue) -> bool:

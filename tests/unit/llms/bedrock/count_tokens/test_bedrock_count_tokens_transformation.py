@@ -592,6 +592,119 @@ def test_count_tokens_counts_the_context_management_bedrock_invoke_sends(edits):
     )
 
 
+
+_WEATHER_TOOL: Final = {
+    "name": "get_weather",
+    "description": "Get weather",
+    "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+}
+_JSON_FORMAT: Final = {"format": {"type": "json_schema", "schema": {"type": "object"}}}
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        [
+            {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"},
+            {**_WEATHER_TOOL, "defer_loading": True},
+        ],
+        [{**_WEATHER_TOOL, "eager_input_streaming": True}],
+    ],
+)
+def test_count_tokens_sends_the_anthropic_beta_bedrock_invoke_sends(tools):
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    messages: Final = [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}]
+    sent: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=messages,
+        anthropic_messages_optional_request_params={"max_tokens": 1024, "tools": tools},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    transformed: Final = BedrockCountTokensConfig().transform_anthropic_to_bedrock_count_tokens(
+        {"model": model, "messages": messages, "tools": tools}, model
+    )
+    counted: Final = json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
+
+    assert sent.get("anthropic_beta")
+    assert counted.get("anthropic_beta") == sent["anthropic_beta"]
+
+
+def test_count_tokens_keeps_the_caller_anthropic_beta_ahead_of_the_one_inference_adds():
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    transformed: Final = BedrockCountTokensConfig().transform_anthropic_to_bedrock_count_tokens(
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
+            "tools": [{**_WEATHER_TOOL, "eager_input_streaming": True}],
+            "anthropic_beta": ["context-1m-2025-08-07"],
+        },
+        model,
+    )
+    counted: Final = json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
+
+    assert counted["anthropic_beta"][0] == "context-1m-2025-08-07"
+    assert len(counted["anthropic_beta"]) == len(set(counted["anthropic_beta"])) > 1
+
+
+
+@pytest.mark.parametrize(
+    "model, messages, tools",
+    [
+        (
+            "us.amazon.nova-pro-v1:0",
+            [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
+            [{**_WEATHER_TOOL, "eager_input_streaming": "yes"}],
+        ),
+        (
+            "us.anthropic.claude-sonnet-4-6",
+            [
+                {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
+                {"role": "assistant", "content": [{"text": "Hello"}]},
+            ],
+            [_WEATHER_TOOL],
+        ),
+        (
+            "us.anthropic.claude-sonnet-4-6",
+            [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
+            [{**_WEATHER_TOOL, "type": 5}],
+        ),
+    ],
+)
+def test_count_tokens_forwards_a_body_inference_beta_flags_cannot_read(model, messages, tools):
+    transformed: Final = BedrockCountTokensConfig().transform_anthropic_to_bedrock_count_tokens(
+        {"model": model, "messages": messages, "tools": tools}, model
+    )
+    counted: Final = json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
+
+    assert counted["messages"] == messages
+    assert "anthropic_beta" not in counted
+
+
+@pytest.mark.parametrize(
+    "output_config, expected",
+    [
+        ({"effort": "low"}, None),
+        ({"effort": "low", **_JSON_FORMAT}, _JSON_FORMAT),
+        (_JSON_FORMAT, _JSON_FORMAT),
+    ],
+)
+def test_count_tokens_drops_only_the_output_config_effort_bedrock_count_tokens_refuses(output_config, expected):
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    transformed: Final = BedrockCountTokensConfig().transform_anthropic_to_bedrock_count_tokens(
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
+            "output_config": output_config,
+        },
+        model,
+    )
+    counted: Final = json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
+
+    assert counted.get("output_config") == expected
+
+
 def test_count_tokens_judges_the_deployment_model_and_not_the_alias_the_caller_named():
     counted: Final = _counted_invoke_body(
         "team-sonnet", _GEMINI_THOUGHT_HISTORY, "bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0"
