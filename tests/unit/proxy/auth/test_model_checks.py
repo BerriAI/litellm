@@ -3228,7 +3228,8 @@ def test_provider_wildcard_lists_every_decision_model_the_cost_map_prices(local_
     decision_models: Final = {
         (str(row["litellm_provider"]), model)
         for model, row in litellm.model_cost.items()
-        if is_decisions_model_mode(row.get("mode")) and not is_hidden_as_retired(row)
+        if (is_decisions_model_mode(row.get("mode")) or "/v1/decisions" in row.get("supported_endpoints", ()))
+        and not is_hidden_as_retired(row)
     }
     assert decision_models, "the bundled cost map prices no decision model"
     listed_by_wildcard: Final = {
