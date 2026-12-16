@@ -82,6 +82,7 @@ def anthropic_model_capabilities(model: str, custom_llm_provider: str | None) ->
 def _capabilities(fingerprint: _Fingerprint, resolved_model: str, provider: str) -> Mapping[str, object]:
     from litellm.llms.anthropic.chat.transformation import AnthropicConfig
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+    from litellm.utils import is_known_non_reasoning_model
 
     model: Final = fingerprint[0]
 
@@ -93,14 +94,17 @@ def _capabilities(fingerprint: _Fingerprint, resolved_model: str, provider: str)
 
     return {
         "supports_reasoning": supports("supports_reasoning"),
+        "known_non_reasoning": is_known_non_reasoning_model(resolved_model, provider),
         "supports_adaptive_thinking": supports("supports_adaptive_thinking"),
         "thinking_always_on": supports("thinking_always_on"),
+        "supports_between_tools_thinking": supports("supports_between_tools_thinking"),
         "thinking_on_by_default": AnthropicModelInfo.thinks_by_default(model, provider),
         "supports_legacy_thinking": supports("supports_legacy_thinking"),
         "supports_output_config": supports("supports_output_config"),
         "supports_sampling_params": AnthropicModelInfo._supports_sampling_params(resolved_model),  # pyright: ignore[reportPrivateUsage]  # same gate the handler applies
         "supports_speed": AnthropicConfig._model_supports_speed_param(resolved_model, provider),  # pyright: ignore[reportPrivateUsage]  # same gate the handler applies
         "supports_mid_conversation_system": supports("supports_mid_conversation_system"),
+        "supports_per_turn_effort": supports("supports_per_turn_effort"),
         "effort_tiers": {level: tier(level) for level in ("minimal", "low", "medium", "high", "xhigh", "max")},
     }
 

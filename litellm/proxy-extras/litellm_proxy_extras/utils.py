@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol
@@ -939,12 +939,19 @@ class ProxyExtrasDBManager:
         schema: Final = ProxyExtrasDBManager._prisma_schema_param(prisma_url) or "public"
         cleaned_url: Final = ProxyExtrasDBManager._strip_prisma_query_params(os.getenv("DIRECT_URL") or prisma_url)
         try:
-            with psycopg.connect(cleaned_url, connect_timeout=10, autocommit=True, client_encoding="utf8") as conn:
-                conn.execute("SET statement_timeout = 0")
-                conn.execute(sql.SQL("SET lock_timeout = {}").format(sql.Literal(lock_timeout)))
-                found: Final = ProxyExtrasDBManager._invalid_litellm_indexes(conn, schema)
+            with (
+                psycopg.connect(cleaned_url, connect_timeout=10, autocommit=True, client_encoding="utf8") as conn,
+                ExitStack() as stack,
+            ):
+                with conn.transaction():
+                    conn.execute("SET LOCAL statement_timeout = 0")
+                    conn.execute(sql.SQL("SET LOCAL lock_timeout = {}").format(sql.Literal(lock_timeout)))
+                    found: Final = ProxyExtrasDBManager._invalid_litellm_indexes(conn, schema)
                 if not found:
                     return True
+                stack.callback(ProxyExtrasDBManager._reset_session_timeouts, conn)
+                conn.execute("SET statement_timeout = 0")
+                conn.execute(sql.SQL("SET lock_timeout = {}").format(sql.Literal(lock_timeout)))
                 logger.warning(
                     "Found %d invalid index(es) left by an interrupted CREATE INDEX CONCURRENTLY, rebuilding: %s",
                     len(found),
@@ -956,6 +963,7 @@ class ProxyExtrasDBManager:
                 if lock_row is None or not lock_row[0]:
                     logger.info("Another replica is already rebuilding the invalid indexes, skipping")
                     return False
+                stack.callback(ProxyExtrasDBManager._release_index_repair_lock, conn)
                 repair_one: Final = repair or ProxyExtrasDBManager._repair_index
                 repaired: Final = all(
                     ProxyExtrasDBManager._repair_under_migration_lock(conn, schema, index, repair_one)
@@ -970,6 +978,33 @@ class ProxyExtrasDBManager:
             )
             return False
         return not remaining
+
+    @staticmethod
+    def _reset_session_timeouts(conn: "psycopg.Connection[tuple[str, str, str]]") -> None:
+        import psycopg
+
+        try:
+            conn.execute("RESET statement_timeout; RESET lock_timeout")
+        except psycopg.Error as e:
+            logger.warning(
+                "Could not reset the session timeouts the invalid index repair set. Behind a transaction "
+                "pooler they stay on the pooled server connection until it is recycled. Error: %s",
+                e,
+            )
+
+    @staticmethod
+    def _release_index_repair_lock(conn: "psycopg.Connection[tuple[str, str, str]]") -> None:
+        import psycopg
+
+        try:
+            conn.execute("SELECT pg_advisory_unlock(%s)", (INDEX_REPAIR_ADVISORY_LOCK_KEY,))
+        except psycopg.Error as e:
+            logger.warning(
+                "Could not release the invalid index repair lock. Behind a transaction pooler it stays on "
+                "the pooled server connection until it is recycled, and the repair is skipped while another "
+                "client uses that connection. Error: %s",
+                e,
+            )
 
     @staticmethod
     def _repair_under_migration_lock(

@@ -3,6 +3,8 @@
 //! is recorded from the Python logger, and `tests/unit/integrations/test_prometheus_rust_families.py`
 //! checks it against the logger as it is.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::Deserialize;
 
 use crate::{
@@ -13,14 +15,21 @@ use crate::{
 
 const FAMILIES: &str = include_str!("../families.json");
 
+/// The one metric `get_labels` adds the `stream` label to when `prometheus_emit_stream_label` is
+/// on.
+const STREAM_LABELLED: &str = "litellm_proxy_total_requests_metric";
+const STREAM: &str = "stream";
+
 #[derive(Deserialize)]
-struct Declared {
-    declared: String,
+pub(crate) struct Declared {
+    pub(crate) declared: String,
     documentation: String,
     kind: String,
     labelnames: Vec<String>,
     #[serde(default)]
     buckets: Vec<f64>,
+    #[serde(default)]
+    fixed_labels: bool,
     #[serde(default)]
     multiprocess_mode: GaugeMode,
 }
@@ -28,7 +37,8 @@ struct Declared {
 #[derive(Deserialize)]
 struct Table {
     families: Vec<Declared>,
-    metric_labels: std::collections::BTreeMap<String, Vec<String>>,
+    metric_labels: BTreeMap<String, Vec<String>>,
+    valid_labels: BTreeSet<String>,
 }
 
 /// A family table that does not describe a store.
@@ -40,45 +50,135 @@ pub enum FamiliesError {
     /// A family's kind is no metric type.
     #[error("families.json: {0} is no metric kind")]
     Kind(String),
+    /// A family the table was expected to declare is not in it.
+    #[error("{0} is not declared")]
+    Undeclared(String),
     /// The store refused a family.
     #[error(transparent)]
     Store(#[from] StoreError),
 }
 
-/// A store holding every family the logger declares with its default settings, which has no
-/// series cap and no excluded label, so no family is wrapped. With `files`, every series is also
-/// written to this process's files in the multiprocess directory.
-pub fn default_store(
-    limits: SeriesLimits,
-    clock: Box<dyn crate::Clock>,
-    files: Option<Files>,
-) -> Result<Store, FamiliesError> {
-    let table: Table = serde_json::from_str(FAMILIES)?;
-    let store = Store::new(limits, clock);
-    if let Some(files) = files {
-        store.share(files);
+/// `labels` with the `stream` label `get_labels` adds to `metric` when `emit_stream_label` is on.
+fn stream_labelled(metric: &str, labels: Vec<String>, emit_stream_label: bool) -> Vec<String> {
+    if !emit_stream_label || metric != STREAM_LABELLED || labels.iter().any(|label| label == STREAM)
+    {
+        return labels;
     }
-    for family in table.families {
+    labels.into_iter().chain([STREAM.to_owned()]).collect()
+}
+
+/// Registers each of `families` in `store`, in order, with the `stream` label when
+/// `emit_stream_label` is on. A family with fixed labels is wrapped to drop its `excluded_labels`,
+/// and any other family is declared without them.
+pub(crate) fn register(
+    store: &Store,
+    families: impl IntoIterator<Item = Declared>,
+    emit_stream_label: bool,
+    excluded_labels: &BTreeSet<String>,
+) -> Result<(), FamiliesError> {
+    for family in families {
         let kind: Kind = family
             .kind
             .parse()
             .map_err(|_| FamiliesError::Kind(family.kind.clone()))?;
+        let mut labelnames =
+            stream_labelled(&family.declared, family.labelnames, emit_stream_label);
+        let excluded = if family.fixed_labels {
+            labelnames
+                .iter()
+                .filter(|name| excluded_labels.contains(*name))
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            labelnames.retain(|name| !excluded_labels.contains(name));
+            Vec::new()
+        };
         store.register(FamilySpec {
             declared: family.declared,
             documentation: family.documentation,
             kind,
-            labelnames: family.labelnames,
-            excluded: Vec::new(),
+            labelnames,
+            is_wrapped: !excluded.is_empty(),
+            excluded,
             buckets: family.buckets,
             mode: family.multiprocess_mode,
-            is_wrapped: false,
             is_overflow_shared: kind != Kind::Gauge,
         })?;
     }
-    for (metric, labels) in table.metric_labels {
-        store.declare_labels(&metric, labels);
+    Ok(())
+}
+
+/// Exclusions at registration. An invalid list leaves its field empty and registers no families.
+#[derive(Default)]
+pub struct Exclusions {
+    /// Families omitted from the registry.
+    pub metrics: Option<BTreeSet<String>>,
+    /// Label dimensions removed before samples are stored.
+    pub labels: Option<BTreeSet<String>>,
+}
+
+/// Registers families only for valid exclusions. An absent list here denotes malformed input.
+pub fn configured_store(
+    limits: SeriesLimits,
+    clock: Box<dyn crate::Clock>,
+    files: Option<Files>,
+    emit_stream_label: bool,
+    metrics: Option<&BTreeSet<String>>,
+    labels: Option<&BTreeSet<String>>,
+) -> Result<(Store, Exclusions), FamiliesError> {
+    let table: Table = serde_json::from_str(FAMILIES)?;
+    let exclusions = Exclusions {
+        metrics: metrics
+            .filter(|names| {
+                names
+                    .iter()
+                    .all(|name| table.metric_labels.contains_key(name))
+            })
+            .cloned(),
+        labels: labels
+            .filter(|names| names.is_subset(&table.valid_labels))
+            .cloned(),
+    };
+    let store = Store::new(limits, clock);
+    let (Some(metrics), Some(labels)) = (&exclusions.metrics, &exclusions.labels) else {
+        return Ok((store, exclusions));
+    };
+    if let Some(files) = files {
+        store.share(files);
     }
-    Ok(store)
+    register(
+        &store,
+        table
+            .families
+            .into_iter()
+            .filter(|family| !metrics.contains(&family.declared)),
+        emit_stream_label,
+        labels,
+    )?;
+    for (metric, declared) in table.metric_labels {
+        let mut names = stream_labelled(&metric, declared, emit_stream_label);
+        names.retain(|name| !labels.contains(name));
+        store.declare_labels(&metric, names);
+    }
+    Ok((store, exclusions))
+}
+
+/// Registers all default families and labels.
+pub fn default_store(
+    limits: SeriesLimits,
+    clock: Box<dyn crate::Clock>,
+    files: Option<Files>,
+    emit_stream_label: bool,
+) -> Result<Store, FamiliesError> {
+    configured_store(
+        limits,
+        clock,
+        files,
+        emit_stream_label,
+        Some(&BTreeSet::new()),
+        Some(&BTreeSet::new()),
+    )
+    .map(|(store, _)| store)
 }
 
 #[cfg(test)]
@@ -92,12 +192,46 @@ mod tests {
     };
 
     fn store() -> Store {
+        stored(false)
+    }
+
+    fn stored(emit_stream_label: bool) -> Store {
         default_store(
             SeriesLimits::default(),
             Box::new(ManualClock::default()),
             None,
+            emit_stream_label,
         )
         .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    fn is_stream_labelled(store: &Store, metric: &str) -> (bool, bool) {
+        let family = store
+            .family(metric)
+            .unwrap_or_else(|| panic!("{metric} is declared"));
+        (
+            store.labelnames(family).iter().any(|label| label == STREAM),
+            store
+                .metric_labels(metric)
+                .iter()
+                .any(|label| label == STREAM),
+        )
+    }
+
+    #[rstest]
+    #[case::on_for_proxy_total_requests(true, STREAM_LABELLED, (true, true))]
+    #[case::off_for_proxy_total_requests(false, STREAM_LABELLED, (false, false))]
+    #[case::on_for_proxy_failed_requests(true, "litellm_proxy_failed_requests_metric", (false, false))]
+    #[case::on_for_llm_requests(true, "litellm_requests_metric", (false, false))]
+    fn only_proxy_total_requests_is_labelled_with_the_stream_and_only_when_asked(
+        #[case] emit_stream_label: bool,
+        #[case] metric: &str,
+        #[case] expected: (bool, bool),
+    ) {
+        assert_eq!(
+            is_stream_labelled(&stored(emit_stream_label), metric),
+            expected
+        );
     }
 
     #[rstest]

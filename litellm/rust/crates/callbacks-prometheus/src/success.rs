@@ -12,8 +12,8 @@ use serde_json::{Map, Value};
 use crate::{
     attempt::{AttemptFacts, Moment, is_rejected, moment, py},
     emit::{
-        Emitter, failed, not_comparable, not_subtractable, py_float, py_int, py_int_or_bool,
-        py_positive_number,
+        Emitter, callback_error, not_comparable, not_subtractable, py_float, py_int,
+        py_int_or_bool, py_positive_number,
     },
     labels::{LabelValues, Settings, tag_match_error},
     store::Op,
@@ -85,7 +85,7 @@ pub(crate) fn duration(
     end: Option<Moment>,
 ) -> Result<Option<f64>, CallbackError> {
     match (start, end) {
-        (Some(start), Some(end)) if start.is_aware != end.is_aware => Err(failed(
+        (Some(start), Some(end)) if start.is_aware != end.is_aware => Err(callback_error(
             "TypeError: can't subtract offset-naive and offset-aware datetimes",
         )),
         #[allow(clippy::cast_precision_loss)]
@@ -94,13 +94,33 @@ pub(crate) fn duration(
     }
 }
 
+/// A stream's seconds per output token after its first chunk, `None` when that span is not measurable.
+///
+/// A first chunk stamped at the end is skipped, because success logging also stamps it there when
+/// none was recorded.
+fn decode_seconds_per_token(
+    start: Option<Moment>,
+    first: Option<Moment>,
+    end: Option<Moment>,
+    tokens: f64,
+) -> Result<Option<f64>, CallbackError> {
+    let waited = duration(start, first)?;
+    let decoded = duration(first, end)?;
+    Ok(match (waited, decoded) {
+        (Some(waited), Some(decoded)) if tokens > 1.0 && waited >= 0.0 && decoded > 0.0 => {
+            Some(decoded / (tokens - 1.0))
+        }
+        _ => None,
+    })
+}
+
 /// `map[key]`, failing with `KeyError` when it is missing.
-pub(crate) fn required<'a>(
+pub(crate) fn require_key<'a>(
     map: &'a Map<String, Value>,
     key: &str,
 ) -> Result<&'a Value, CallbackError> {
     map.get(key)
-        .ok_or_else(|| failed(format!("KeyError: '{key}'")))
+        .ok_or_else(|| callback_error(format!("KeyError: '{key}'")))
 }
 
 /// `map.get(key)`.
@@ -113,16 +133,16 @@ pub(crate) fn metadata(facts: &AttemptFacts) -> Result<&LoggedKeyIdentity, Callb
     let identity = facts
         .identity
         .as_ref()
-        .ok_or_else(|| failed("standard_logging_object is not a mapping"))?;
+        .ok_or_else(|| callback_error("standard_logging_object is not a mapping"))?;
     match identity.metadata_kind {
         Some(MetadataKind::Mapping) => Ok(identity),
-        Some(MetadataKind::Missing) => Err(failed("KeyError: 'metadata'")),
-        _ => Err(failed("metadata is not subscriptable")),
+        Some(MetadataKind::Missing) => Err(callback_error("KeyError: 'metadata'")),
+        _ => Err(callback_error("metadata is not subscriptable")),
     }
 }
 
 /// `metadata[key]` of a key the payload stamps, failing with `KeyError` when it was left out.
-pub(crate) fn stamped(
+pub(crate) fn metadata_item(
     identity: &LoggedKeyIdentity,
     key: &str,
     value: Option<&Scalar>,
@@ -132,7 +152,7 @@ pub(crate) fn stamped(
         .as_ref()
         .is_some_and(|missing| missing.iter().any(|name| name == key))
     {
-        return Err(failed(format!("KeyError: '{key}'")));
+        return Err(callback_error(format!("KeyError: '{key}'")));
     }
     Ok(py(value))
 }
@@ -159,26 +179,28 @@ impl Success<'_> {
         let facts = self.facts;
         let identity = metadata(facts)?;
         let labels = &facts.deployment_labels;
-        let user_id = stamped(identity, "user_api_key_user_id", identity.user_id.as_ref())?;
-        let hashed_api_key = stamped(identity, "user_api_key_hash", identity.key_hash.as_ref())?;
-        let api_key_alias = stamped(identity, "user_api_key_alias", identity.key_alias.as_ref())?;
-        let team = stamped(identity, "user_api_key_team_id", identity.team_id.as_ref())?;
-        let team_alias = stamped(
+        let user_id = metadata_item(identity, "user_api_key_user_id", identity.user_id.as_ref())?;
+        let hashed_api_key =
+            metadata_item(identity, "user_api_key_hash", identity.key_hash.as_ref())?;
+        let api_key_alias =
+            metadata_item(identity, "user_api_key_alias", identity.key_alias.as_ref())?;
+        let team = metadata_item(identity, "user_api_key_team_id", identity.team_id.as_ref())?;
+        let team_alias = metadata_item(
             identity,
             "user_api_key_team_alias",
             identity.team_alias.as_ref(),
         )?;
         let response_cost = py(facts.cost.response_cost.as_ref());
         let tags = facts.tag_values()?;
-        let model_group = required(labels, "model_group")?;
-        let user_email = stamped(
+        let model_group = require_key(labels, "model_group")?;
+        let user_email = metadata_item(
             identity,
             "user_api_key_user_email",
             identity.user_email.as_ref(),
         )?;
-        let model_id = required(labels, "model_id")?;
-        let api_base = required(labels, "api_base")?;
-        let api_provider = required(labels, "custom_llm_provider")?;
+        let model_id = require_key(labels, "model_id")?;
+        let api_base = require_key(labels, "api_base")?;
+        let api_provider = require_key(labels, "custom_llm_provider")?;
         let model = &facts.model;
         let stream = if self.settings().emit_stream_label {
             Value::from(py_str(&py(facts.request.stream.as_ref())))
@@ -223,7 +245,9 @@ impl Success<'_> {
         );
         match step {
             SuccessStep::Head => {
-                let context = values.checked_context(self.settings()).map_err(failed)?;
+                let context = values
+                    .checked_context(self.settings())
+                    .map_err(callback_error)?;
                 self.emit.inc("litellm_requests_metric", &context, 1.0)?;
                 self.emit
                     .inc("litellm_spend_metric", &context, py_float(&response_cost)?)?;
@@ -266,7 +290,7 @@ impl Success<'_> {
         if labels.names.iter().any(|label| label == "reason") {
             let reason = diagnostic
                 .filter(|diagnostic| diagnostic.reason_present == Some(true))
-                .ok_or_else(|| failed("KeyError: 'reason'"))?;
+                .ok_or_else(|| callback_error("KeyError: 'reason'"))?;
             labels.set("reason", Some(py_str(&py(reason.reason.as_ref()))));
         }
         self.emit.record(name, &labels, Op::Inc(1.0), false)
@@ -398,7 +422,7 @@ impl Success<'_> {
                 .clone()
                 .with("rate_limit_type", Value::from(rate_limit_type))
                 .checked_context(self.settings())
-                .map_err(failed)?;
+                .map_err(callback_error)?;
             let labels = self.emit.labels(allowed, &context);
             let (Some(limit), Some(remaining)) = (limit, remaining) else {
                 self.emit.remove(allowed, &labels);
@@ -415,9 +439,9 @@ impl Success<'_> {
         Ok(())
     }
 
-    fn tagged(&self, values: &LabelValues) -> Result<(), CallbackError> {
+    fn check_tag_match(&self, values: &LabelValues) -> Result<(), CallbackError> {
         tag_match_error(&values.tags, &self.settings().custom_tags)
-            .map_or(Ok(()), |error| Err(failed(error)))
+            .map_or(Ok(()), |error| Err(callback_error(error)))
     }
 
     /// Writes `line` to the step's log.
@@ -451,12 +475,12 @@ impl Success<'_> {
         if let Some(ttft) = ttft
             && self.facts.is_stream
         {
-            self.tagged(values)?;
+            self.check_tag_match(values)?;
             self.emit
                 .observe("litellm_llm_api_time_to_first_token_metric", &context, ttft)?;
         }
         if let Some(total) = duration(api_call_start_time, end_time)? {
-            self.tagged(values)?;
+            self.check_tag_match(values)?;
             self.emit
                 .observe("litellm_llm_api_latency_metric", &context, total)?;
         }
@@ -469,12 +493,12 @@ impl Success<'_> {
         .filter(|seconds| *seconds >= 0.0);
         if let Some(total) = duration(start_time, end_time)? {
             let observed = queue_seconds.map_or(total, |queue| total + queue);
-            self.tagged(values)?;
+            self.check_tag_match(values)?;
             self.emit
                 .observe("litellm_request_total_latency_metric", &context, observed)?;
         }
         if let Some(queue) = queue_seconds {
-            self.tagged(values)?;
+            self.check_tag_match(values)?;
             self.emit
                 .observe("litellm_request_queue_time_seconds", &plain, queue)?;
         }
@@ -487,7 +511,7 @@ impl Success<'_> {
         match self.facts.is_cache_hit {
             None => {}
             Some(true) => {
-                self.tagged(values)?;
+                self.check_tag_match(values)?;
                 self.emit.inc("litellm_cache_hits_metric", &context, 1.0)?;
                 let total = py(usage.total_tokens.as_ref());
                 let total = py_number(&total)
@@ -499,14 +523,14 @@ impl Success<'_> {
                 }
             }
             Some(false) => {
-                self.tagged(values)?;
+                self.check_tag_match(values)?;
                 self.emit
                     .inc("litellm_cache_misses_metric", &context, 1.0)?;
             }
         }
         let (read, creation) = provider_cache_tokens(usage);
         if read > 0.0 {
-            self.tagged(values)?;
+            self.check_tag_match(values)?;
             self.emit.inc(
                 "litellm_provider_cache_read_input_tokens_metric",
                 &context,
@@ -514,7 +538,7 @@ impl Success<'_> {
             )?;
         }
         if creation > 0.0 {
-            self.tagged(values)?;
+            self.check_tag_match(values)?;
             self.emit.inc(
                 "litellm_provider_cache_creation_input_tokens_metric",
                 &context,
@@ -539,7 +563,7 @@ impl Success<'_> {
         ];
         for (name, value) in &counters {
             if let Some(amount) = py_positive_number(value) {
-                self.tagged(values)?;
+                self.check_tag_match(values)?;
                 self.emit.inc(name, &context, amount)?;
             }
         }
@@ -621,7 +645,7 @@ impl Success<'_> {
                 _ => info.rpm.as_ref(),
             })),
             None if is_rejected(deployment.rejected.as_ref(), "model_info") => {
-                Err(failed("'model_info' has no attribute 'get'"))
+                Err(callback_error("'model_info' has no attribute 'get'"))
             }
             None => Ok(Value::Null),
         }
@@ -630,7 +654,7 @@ impl Success<'_> {
     fn deployment(&self, values: &LabelValues) -> Result<(), CallbackError> {
         let facts = self.facts;
         let deployment = &facts.deployment;
-        let api_base = required(&facts.deployment_labels, "api_base")?;
+        let api_base = require_key(&facts.deployment_labels, "api_base")?;
         let model = &facts.model;
         let provider = py(deployment.provider.as_ref());
         let model_id = self.model_info("id")?;
@@ -668,7 +692,7 @@ impl Success<'_> {
         }
         let state = &facts.rate_limits;
         if state.hidden_params_present != Some(true) {
-            return Err(failed("hidden_params is not subscriptable"));
+            return Err(callback_error("hidden_params is not subscriptable"));
         }
         let remaining_requests = gauge_reading(&py(state.provider_remaining_requests.as_ref()));
         let remaining_tokens = gauge_reading(&py(state.provider_remaining_tokens.as_ref()));
@@ -720,18 +744,6 @@ impl Success<'_> {
         let [start_time, end_time, _, completion_start_time] = self.times();
         let response = duration(start_time, end_time)?
             .ok_or_else(|| not_subtractable(end_time.is_some(), start_time.is_some()))?;
-        let mut latency = response;
-        if facts.is_stream {
-            let first = if facts.timing.completion_start_present == Some(true) {
-                completion_start_time.ok_or_else(|| not_subtractable(false, true))?
-            } else {
-                end_time.ok_or_else(|| not_subtractable(false, true))?
-            };
-            let ttft = duration(start_time, Some(first))?.unwrap_or(0.0);
-            if ttft != 0.0 {
-                latency = ttft;
-            }
-        }
         let output_tokens = facts.completion_tokens();
         if output_tokens.is_null() {
             return Ok(());
@@ -743,11 +755,18 @@ impl Success<'_> {
                     .map(|flag| if flag { 1.0 } else { 0.0 })
             })
             .ok_or_else(|| not_comparable(">", &output_tokens))?;
-        if tokens > 0.0 {
+        let first =
+            completion_start_time.filter(|_| facts.timing.completion_start_present != Some(false));
+        let per_token = if facts.is_stream {
+            decode_seconds_per_token(start_time, first, end_time, tokens)?
+        } else {
+            (tokens > 0.0).then(|| response / tokens)
+        };
+        if let Some(per_token) = per_token {
             let name = "litellm_deployment_latency_per_output_token";
             let labels = self.emit.labels(name, &context);
             self.emit
-                .record(name, &labels, Op::Observe(latency / tokens), false)?;
+                .record(name, &labels, Op::Observe(per_token), false)?;
         }
         Ok(())
     }
@@ -761,7 +780,7 @@ impl Success<'_> {
             .clone()
             .with("requested_model", requested)
             .checked_context(self.settings())
-            .map_err(failed)?;
+            .map_err(callback_error)?;
         self.emit
             .inc("litellm_proxy_total_requests_metric", &context, 1.0)
     }
@@ -802,7 +821,7 @@ fn py_divide(value: &Value, by: f64) -> Result<f64, CallbackError> {
         _ => None,
     }
     .ok_or_else(|| {
-        failed(format!(
+        callback_error(format!(
             "unsupported operand type(s) for /: '{}' and 'int'",
             py_type_name(value)
         ))
@@ -813,7 +832,7 @@ fn guardrail_overhead_seconds(entries: Option<&[GuardrailEntry]>) -> Result<f64,
     let mut total = 0.0;
     for entry in entries.unwrap_or_default() {
         if entry.mapping != Some(true) {
-            return Err(failed("guardrail info has no attribute 'get'"));
+            return Err(callback_error("guardrail info has no attribute 'get'"));
         }
         let names: Vec<&str> = entry
             .modes
@@ -867,4 +886,157 @@ fn provider_cache_tokens(usage: &UsageRecord) -> (f64, f64) {
         }
     }
     (read, creation)
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use serde_json::json;
+
+    use litellm_callbacks::Moment as Stamp;
+
+    use super::*;
+    use crate::{FamilySpec, GaugeMode, Kind, ManualClock, SeriesLimits, Step, Store, record};
+
+    const PER_TOKEN: &str = "litellm_deployment_latency_per_output_token";
+    const SUCCEEDED: &str = "litellm_deployment_success_responses";
+
+    fn at(second: u8) -> Option<Stamp> {
+        Some(Stamp {
+            year: 2026,
+            month: 1,
+            day: 1,
+            second,
+            ..Stamp::default()
+        })
+    }
+
+    fn store() -> Store {
+        let store = Store::new(SeriesLimits::default(), Box::new(ManualClock::default()));
+        for (name, kind) in [(PER_TOKEN, Kind::Histogram), (SUCCEEDED, Kind::Counter)] {
+            store
+                .register(FamilySpec {
+                    declared: name.to_owned(),
+                    documentation: "doc".to_owned(),
+                    kind,
+                    labelnames: vec!["model_group".to_owned()],
+                    excluded: Vec::new(),
+                    buckets: vec![1.0],
+                    mode: GaugeMode::All,
+                    is_wrapped: false,
+                    is_overflow_shared: true,
+                })
+                .unwrap_or_else(|error| panic!("{error}"));
+        }
+        store
+    }
+
+    fn attempt(is_stream: bool, first: Option<Stamp>, completion_tokens: u64) -> AttemptFacts {
+        let decoded = |value: Value| -> Map<String, Value> {
+            serde_json::from_value(value).unwrap_or_else(|error| panic!("{error}"))
+        };
+        let mut facts = AttemptFacts {
+            is_stream,
+            identity: serde_json::from_value(json!({"metadata_kind": "mapping"})).ok(),
+            deployment_labels: decoded(json!({
+                "model_group": "group",
+                "model_id": "id",
+                "api_base": "base",
+                "custom_llm_provider": "openai",
+            })),
+            tags: Some(Vec::new()),
+            ..AttemptFacts::default()
+        };
+        facts.usage.completion_tokens = serde_json::from_value(json!(completion_tokens)).ok();
+        facts.rate_limits.hidden_params_present = Some(true);
+        facts.timing.start = at(10);
+        facts.timing.end = at(20);
+        facts.timing.completion_start = first;
+        facts.timing.completion_start_present = Some(first.is_some());
+        facts
+    }
+
+    fn observed(store: &Store, name: &str) -> Vec<(f64, f64)> {
+        let id = store
+            .family(name)
+            .unwrap_or_else(|| panic!("{name} is registered"));
+        store
+            .snapshot(id)
+            .series
+            .into_iter()
+            .map(|(_, series)| (series.value, series.sum))
+            .collect()
+    }
+
+    #[rstest]
+    #[case::stream_decodes_after_the_first_chunk(true, at(12), 5, vec![2.0])]
+    #[case::stream_whose_first_chunk_is_its_start(true, at(10), 5, vec![2.5])]
+    #[case::stream_of_two_tokens(true, at(12), 2, vec![8.0])]
+    #[case::stream_of_one_token(true, at(12), 1, vec![])]
+    #[case::stream_without_a_first_chunk(true, None, 5, vec![])]
+    #[case::stream_whose_first_chunk_is_its_end(true, at(20), 5, vec![])]
+    #[case::stream_whose_first_chunk_precedes_it(true, at(9), 5, vec![])]
+    #[case::stream_whose_first_chunk_follows_it(true, at(21), 5, vec![])]
+    #[case::whole_response_of_five_tokens(false, None, 5, vec![2.0])]
+    #[case::whole_response_of_one_token(false, None, 1, vec![10.0])]
+    #[case::whole_response_of_no_tokens(false, None, 0, vec![])]
+    #[case::whole_response_ignores_a_first_chunk(false, at(12), 5, vec![2.0])]
+    fn a_success_observes_its_seconds_per_output_token(
+        #[case] is_stream: bool,
+        #[case] first: Option<Stamp>,
+        #[case] completion_tokens: u64,
+        #[case] seconds_per_token: Vec<f64>,
+    ) {
+        let store = store();
+        let recorded = record(
+            &store,
+            &attempt(is_stream, first, completion_tokens),
+            Step::SuccessLatency,
+            None,
+        );
+        assert_eq!(
+            recorded.outcome.map_err(|error| format!("{error:?}")),
+            Ok(())
+        );
+        assert_eq!(
+            observed(&store, PER_TOKEN)
+                .into_iter()
+                .map(|(_, sum)| sum)
+                .collect::<Vec<_>>(),
+            seconds_per_token
+        );
+        assert_eq!(
+            observed(&store, SUCCEEDED)
+                .into_iter()
+                .map(|(count, _)| count)
+                .collect::<Vec<_>>(),
+            vec![1.0]
+        );
+    }
+
+    #[rstest]
+    #[case::unflagged_first_chunk_is_measured(None, at(12), vec![2.0])]
+    #[case::unflagged_first_chunk_at_its_end(None, at(20), vec![])]
+    #[case::first_chunk_flagged_absent(Some(false), at(12), vec![])]
+    fn a_stream_measures_a_first_chunk_unless_it_is_flagged_absent(
+        #[case] is_first_present: Option<bool>,
+        #[case] first: Option<Stamp>,
+        #[case] seconds_per_token: Vec<f64>,
+    ) {
+        let store = store();
+        let mut facts = attempt(true, first, 5);
+        facts.timing.completion_start_present = is_first_present;
+        let recorded = record(&store, &facts, Step::SuccessLatency, None);
+        assert_eq!(
+            recorded.outcome.map_err(|error| format!("{error:?}")),
+            Ok(())
+        );
+        assert_eq!(
+            observed(&store, PER_TOKEN)
+                .into_iter()
+                .map(|(_, sum)| sum)
+                .collect::<Vec<_>>(),
+            seconds_per_token
+        );
+    }
 }

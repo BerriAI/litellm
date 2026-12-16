@@ -1,5 +1,5 @@
 # With a customer claim mapped, Python resolves the customer a verified JWT names after auth, and
-# applies that customer's budgets and models. The native app resolves no customer, so every JWT
+# applies that customer's budgets and models. The Rust app resolves no customer, so every JWT
 # goes to Python over the setting, one that holds a team and a key it maps to included, and the
 # master key, which carries no claims, is still served.
 enterprise: true
