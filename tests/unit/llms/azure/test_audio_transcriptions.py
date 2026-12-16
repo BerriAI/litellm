@@ -387,6 +387,29 @@ async def test_azure_transcription_retries_max_retries_times_on_new_and_cached_c
         assert route.call_count == max_retries + 1
 
 
+@pytest.mark.asyncio
+async def test_azure_direct_transcription_tagged_with_a_model_group_keeps_its_max_retries(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    host: Final = "transcribe-tagged-direct.openai.azure.com"
+    route: Final = respx_mock.route(host=host).mock(return_value=_rate_limited())
+
+    with pytest.raises(RateLimitError):
+        await litellm.atranscription(
+            model="azure/whisper",
+            file=_audio_file(),
+            api_key="test-key",
+            api_base=f"https://{host}",
+            api_version="2024-06-01",
+            metadata={"model_group": "my-logging-tag"},
+            max_retries=1,
+        )
+
+    assert route.call_count == 2
+
+
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.asyncio
 async def test_azure_transcription_without_max_retries_uses_the_configured_default(
