@@ -552,10 +552,16 @@ async fn held_copy(
     else {
         return Ok(Held::Missing { refreshing });
     };
-    let refused_at = host
-        .shared_document(&format!("{REFUSED_CACHE_KEY_PREFIX}{cache_key}"))
-        .await?;
-    if refused_at.is_none_or(|at| at.as_f64().is_some_and(|at| at < written_at)) {
+    let refused_key = format!("{REFUSED_CACHE_KEY_PREFIX}{cache_key}");
+    let refusals = [
+        host.cached_document(&refused_key).await?,
+        host.shared_document(&refused_key).await?,
+    ];
+    if refusals
+        .iter()
+        .flatten()
+        .all(|at| at.as_f64().is_some_and(|at| at < written_at))
+    {
         Ok(Held::Graced(stale))
     } else {
         Ok(Held::Missing { refreshing })
@@ -643,10 +649,17 @@ async fn record_refusal(
     lifetime: f64,
     now: Timestamp,
 ) -> Result<(), Error> {
-    let written_at = host
-        .shared_document(&format!("{STALE_WRITTEN_AT_CACHE_KEY_PREFIX}{cache_key}"))
-        .await?;
-    let Some(written_at) = written_at.as_ref().and_then(Value::as_f64) else {
+    let written_at_key = format!("{STALE_WRITTEN_AT_CACHE_KEY_PREFIX}{cache_key}");
+    let copies = [
+        host.cached_document(&written_at_key).await?,
+        host.shared_document(&written_at_key).await?,
+    ];
+    let Some(written_at) = copies
+        .iter()
+        .flatten()
+        .filter_map(Value::as_f64)
+        .reduce(f64::max)
+    else {
         return Ok(());
     };
     host.replace_document(
@@ -2370,20 +2383,24 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
     }
 
     #[rstest]
+    #[case::another_process_refused_since(NOW - 800.0, NOW - 100.0)]
+    #[case::the_own_refusal_never_reached_the_shared_cache(NOW - 100.0, NOW - 800.0)]
     #[tokio::test]
-    async fn a_refusal_another_process_shared_since_ends_the_grace_its_own_older_refusal_allowed(
+    async fn the_newer_of_the_own_and_the_shared_refusal_ends_the_grace(
         settings: JwtSettings,
+        #[case] own_refusal: f64,
+        #[case] shared_refusal: f64,
     ) {
         let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
         let refused_key = format!("litellm_jwks_refused_{keys_key}");
         let host = ScriptedHost {
-            shared_cache: HashMap::from([(refused_key.clone(), json!(NOW - 100.0))]),
+            shared_cache: HashMap::from([(refused_key.clone(), json!(shared_refusal))]),
             ..with_cache(
                 host(&[]),
                 &[
                     usable_copy(&keys_key).to_vec(),
                     vec![
-                        (refused_key, json!(NOW - 800.0)),
+                        (refused_key, json!(own_refusal)),
                         (format!("litellm_jwks_refreshing_{keys_key}"), json!(true)),
                     ],
                 ]
@@ -2400,23 +2417,33 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
     }
 
     #[rstest]
+    #[case::another_process_shared_it_while_the_refusal_ran(NOW - 700.0, NOW + 5.0)]
+    #[case::its_shared_write_never_landed(NOW + 5.0, NOW - 700.0)]
     #[tokio::test]
-    async fn a_refusal_ends_the_grace_of_a_newer_copy_another_process_shared_while_it_ran(
+    async fn a_refusal_ends_the_grace_of_the_newest_copy_either_cache_held_when_it_returned(
         settings: JwtSettings,
+        #[case] own_written_at: f64,
+        #[case] shared_written_at: f64,
     ) {
         let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
         let written_at_key = format!("litellm_stale_written_at_{keys_key}");
-        let peer_written_at = json!(NOW + 5.0);
         let host = ScriptedHost {
-            shared_cache: HashMap::from([(written_at_key.clone(), peer_written_at.clone())]),
-            ..with_cache(host(&[]), &usable_copy(&keys_key))
+            shared_cache: HashMap::from([(written_at_key.clone(), json!(shared_written_at))]),
+            ..with_cache(
+                host(&[]),
+                &[
+                    usable_copy(&keys_key).to_vec(),
+                    vec![(written_at_key.clone(), json!(own_written_at))],
+                ]
+                .concat(),
+            )
         };
         let token = rs256(Some("k"), json!({}));
 
         let refused = verify(&host, &token, &settings, AT).await.map(|_| ());
         {
             let mut cache = host.json_cache.lock().unwrap();
-            cache.insert(written_at_key, peer_written_at);
+            cache.insert(written_at_key, json!(NOW + 5.0));
             cache.insert(format!("litellm_jwks_refreshing_{keys_key}"), json!(true));
         }
         let peer_during_refresh =
