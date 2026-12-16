@@ -191,6 +191,9 @@ from litellm.llms.openai.chat.gpt_reasoning_transformation import (
 from litellm.llms.openai.common_utils import get_openai_credentials
 from litellm.llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+from litellm.llms.perplexity.responses.transformation import (
+    perplexity_agent_api_tool_params,  # pyright: ignore[reportUnusedImport]  # used in completion(), which basedpyright finds too complex to analyze
+)
 from litellm.llms.vertex_ai.common_utils import (
     VertexAIModelRoute,
     get_vertex_ai_model_route,
@@ -6584,6 +6587,7 @@ def completion(
             web_search_options=web_search_options,
             api_base=api_base,
             deployment_model_info=deployment_model_info,
+            model_is_provider_local=True,
         )
         drop_unsupported_reasoning: Final = (
             litellm.drop_params is True or normalize_drop_params(routing_kwargs.get("drop_params")) is True
@@ -6728,7 +6732,11 @@ def completion(
             responses_api_model_info.get("mode") == "responses" and may_bridge_to_responses_api
         )
         allowed_openai_params: Final[list[str] | None] = (
-            [*allowed_openai_param_names(kwargs.get("allowed_openai_params")), "reasoning_effort"]
+            [
+                *allowed_openai_param_names(kwargs.get("allowed_openai_params")),
+                "reasoning_effort",
+                *(perplexity_agent_api_tool_params(model, custom_llm_provider) if bridges_to_responses_api else ()),
+            ]
             if bridges_to_responses_api
             or reasoning_effort_needs_allowing(
                 chat_reasoning.effort,
