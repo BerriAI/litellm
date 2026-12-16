@@ -24,7 +24,7 @@ pub enum Algorithm {
     Aes256Gcm,
 }
 
-/// How the salt key becomes the cipher key, chosen by `general_settings.fips_mode` as in Python
+/// How the salt key becomes the cipher key, chosen by whether this is a FIPS build as in Python
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyDerivation {
     /// SHA-256 of the salt key, Python's `_derive_key` with `fips_mode` off. Reads and writes both formats

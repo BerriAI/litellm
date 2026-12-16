@@ -30,7 +30,7 @@ impl PythonContext {
     }
 
     /// A `contextvars.Context` the Python host built for work that outlives its caller.
-    pub fn built(context: Bound<'_, PyAny>) -> Self {
+    pub fn from_context(context: Bound<'_, PyAny>) -> Self {
         Self(Arc::new(context.unbind()))
     }
 

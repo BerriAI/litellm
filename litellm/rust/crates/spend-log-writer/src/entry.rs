@@ -141,7 +141,7 @@ impl QueuedSpendLog {
             charge,
             bytes: 0,
         }
-        .measured())
+        .with_measured_size())
     }
 
     /// A row Python queued as its `json.dumps` text. Non-finite numbers become null and NUL
@@ -196,7 +196,7 @@ impl QueuedSpendLog {
         }
     }
 
-    fn measured(mut self) -> Self {
+    fn with_measured_size(mut self) -> Self {
         self.bytes = json::dumps_len(&self.wire()).unwrap_or(0);
         self
     }
@@ -252,7 +252,7 @@ impl QueuedSpendLog {
                 charge: Some(charge),
                 bytes: 0,
             }
-            .measured(),
+            .with_measured_size(),
         )
     }
 

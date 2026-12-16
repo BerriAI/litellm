@@ -3,11 +3,12 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
-from itertools import groupby
+from io import BytesIO
+from itertools import chain, groupby
 from types import MappingProxyType
 from typing import Final, Literal, NoReturn, Protocol, TypeVar
 
-from fastapi import HTTPException, status
+from fastapi import HTTPException, Response, status
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
 from litellm import constants
@@ -31,7 +32,8 @@ from litellm.repositories.daily_activity_buckets import (
     model_group_bucket,
     raw_api_key_filter,
 )
-from litellm.repositories.daily_activity_repository import DailyActivityRepository
+from litellm.repositories.daily_activity_repository import DailyActivityRepository, DailyReportSnapshot
+from litellm.repositories.daily_activity_sql import adjust_dates_for_timezone
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
     BreakdownMetrics,
     DailySpendData,
@@ -949,12 +951,19 @@ async def unless_database_fails(lookup: Awaitable[_T], fallback: _T, left_out: s
 async def _key_metadata_unless_database_fails(
     repository: DailyActivityRepository,
     rows: Sequence[GroupingSetsRow] | Sequence[EntityRollupRow] | Sequence[DailySpendRecord],
+    *,
+    whole_range_dates: AbstractSet[str | None] | None = None,
 ) -> Mapping[str, KeyMetadataRow] | None:
     api_keys: Final = frozenset(row.api_key for row in rows if row.api_key and row.api_key != PTU_SENTINEL_API_KEY)
     if not api_keys:
         return MappingProxyType({})
     return await unless_database_fails(
-        repository.key_metadata(api_keys, spend_logs_window(frozenset(row.date for row in rows))),
+        repository.key_metadata(
+            api_keys,
+            spend_logs_window(
+                whole_range_dates if whole_range_dates is not None else frozenset(row.date for row in rows)
+            ),
+        ),
         None,
         "its key metadata",
     )
@@ -964,12 +973,15 @@ async def _aggregate_grouping_sets_records(
     *,
     repository: DailyActivityRepository,
     records: Sequence[GroupingSetsRow],
+    whole_range_dates: AbstractSet[str | None] | None = None,
 ) -> _AggregatedSpendData:
     """Async wrapper: fetch api_key_metadata, then dispatch on a worker thread."""
     return await asyncio.to_thread(
         _aggregate_grouping_sets_records_sync,
         records=records,
-        api_key_metadata=await _key_metadata_unless_database_fails(repository, records),
+        api_key_metadata=await _key_metadata_unless_database_fails(
+            repository, records, whole_range_dates=whole_range_dates
+        ),
     )
 
 
@@ -1175,6 +1187,13 @@ async def _user_entity_metadata(
     repository: DailyActivityRepository, entity_rows: Sequence[EntityRollupRow]
 ) -> Mapping[str, Mapping[str, object]]:
     user_ids: Final = frozenset(row.entity_id for row in entity_rows if row.entity_id)
+    return await _user_metadata_by_ids(repository, user_ids)
+
+
+async def _user_metadata_by_ids(
+    repository: DailyActivityRepository,
+    user_ids: frozenset[str],
+) -> Mapping[str, Mapping[str, object]]:
     users: Final = await unless_database_fails(
         repository.user_metadata(user_ids), MappingProxyType({}), "its entity user metadata"
     )
@@ -1210,6 +1229,23 @@ def _with_customer_teams(
     )
 
 
+def _aggregate_page_dates(
+    scope: DailyActivityScope, page: int | None, page_size: int
+) -> tuple[tuple[str, str] | None, int]:
+    if page is None:
+        return None, 1
+    start, end = adjust_dates_for_timezone(
+        scope.start_date, scope.end_date, scope.timezone_offset_minutes, scope.include_current_utc_day
+    )
+    start_date, end_date = date.fromisoformat(start), date.fromisoformat(end)
+    total_pages: Final = -(-((end_date - start_date).days + 1) // page_size)
+    if page > total_pages or total_pages == 1:
+        return None, total_pages
+    page_end: Final = end_date - timedelta(days=(page - 1) * page_size)
+    page_start: Final = page_end - timedelta(days=min(page_size - 1, (page_end - start_date).days))
+    return (page_start.isoformat(), page_end.isoformat()), total_pages
+
+
 async def get_daily_activity_aggregated(
     repository: DailyActivityRepository,
     scope: DailyActivityScope,
@@ -1218,20 +1254,49 @@ async def get_daily_activity_aggregated(
     include_entity_breakdown: bool = False,
     include_guardrail_breakdown: bool = False,
     api_key_limit: int = constants.USAGE_TOP_API_KEYS_DEFAULT,
+    page: int | None = None,
+    page_size: int = constants.USAGE_AGGREGATE_PAGE_DAYS,
 ) -> SpendAnalyticsPaginatedResponse:
     try:
+        page_dates, total_pages = _aggregate_page_dates(scope, page, page_size)
+        if page is not None and page > total_pages:
+            return SpendAnalyticsPaginatedResponse(
+                results=[],
+                metadata=_aggregated_metadata(
+                    SpendMetrics(),
+                    api_key_limit,
+                    0,
+                    {} if include_entity_breakdown else None,
+                    page=page,
+                    total_pages=total_pages,
+                ),
+            )
+        page_scope: Final = (
+            scope
+            if page_dates is None
+            else replace(scope, start_date=page_dates[0], end_date=page_dates[1], include_current_utc_day=False)
+        )
         aggregated_rows, guardrail_rows = await asyncio.gather(
             repository.aggregated(
-                scope, include_entity_breakdown=include_entity_breakdown, api_key_limit=api_key_limit
+                scope,
+                include_entity_breakdown=include_entity_breakdown,
+                api_key_limit=api_key_limit,
+                page_dates=page_dates,
             ),
-            _guardrail_spend_or_empty(repository, scope)
+            _guardrail_spend_or_empty(repository, page_scope)
             if include_guardrail_breakdown and not scope.model
             else asyncio.sleep(0, result=()),
         )
         records: Final = aggregated_rows.grouping_rows
+        whole_range_dates: Final = (
+            next((frozenset((row.first_date, row.last_date)) for row in records if row.first_date is not None), None)
+            if page_dates is not None
+            else None
+        )
         aggregated: Final = await _aggregate_grouping_sets_records(
             repository=repository,
             records=records,
+            whole_range_dates=whole_range_dates,
         )
         entity_total_api_keys: Final[dict[str, int] | None] = (
             {
@@ -1244,7 +1309,9 @@ async def get_daily_activity_aggregated(
         )
         if aggregated_rows.entity_rows:
             entity_records: Final = aggregated_rows.entity_rows
-            entity_key_metadata: Final = await _key_metadata_unless_database_fails(repository, entity_records)
+            entity_key_metadata: Final = await _key_metadata_unless_database_fails(
+                repository, entity_records, whole_range_dates=whole_range_dates
+            )
             user_entity_metadata: Final[Mapping[str, Mapping[str, object]]] = (
                 await _user_entity_metadata(repository, entity_records)
                 if scope.table is DailyActivityTable.USER
@@ -1265,42 +1332,22 @@ async def get_daily_activity_aggregated(
         results: Final = (
             _with_customer_teams(
                 base_results,
-                await unless_database_fails(repository.customer_team_spend(scope), (), "its customer team breakdown"),
+                await unless_database_fails(
+                    repository.customer_team_spend(page_scope), (), "its customer team breakdown"
+                ),
             )
             if scope.table is DailyActivityTable.CUSTOMER
             else base_results
         )
         return SpendAnalyticsPaginatedResponse(
             results=list(results),
-            metadata=DailySpendMetadata(
-                total_spend=aggregated["totals"].spend,
-                total_flat_cost=aggregated["totals"].flat_cost,
-                total_prompt_tokens=aggregated["totals"].prompt_tokens,
-                total_completion_tokens=aggregated["totals"].completion_tokens,
-                total_tokens=aggregated["totals"].total_tokens,
-                total_api_requests=aggregated["totals"].api_requests,
-                total_successful_requests=aggregated["totals"].successful_requests,
-                total_failed_requests=aggregated["totals"].failed_requests,
-                total_cache_read_input_tokens=aggregated["totals"].cache_read_input_tokens,
-                total_cache_creation_input_tokens=aggregated["totals"].cache_creation_input_tokens,
-                total_cache_cost=aggregated["totals"].cache_cost,
-                total_priced_cache_tokens=aggregated["totals"].priced_cache_tokens,
-                total_compression_saved_tokens=aggregated["totals"].compression_saved_tokens,
-                total_compression_savings_spend=aggregated["totals"].compression_savings_spend,
-                total_prompt_caching_savings_spend=aggregated["totals"].prompt_caching_savings_spend,
-                total_gateway_injected_caching_savings_spend=aggregated[
-                    "totals"
-                ].gateway_injected_caching_savings_spend,
-                total_autorouter_savings_spend=aggregated["totals"].autorouter_savings_spend,
-                total_customer_margin_spend=aggregated["totals"].customer_margin_spend,
-                total_response_time_ms=aggregated["totals"].total_response_time_ms,
-                total_timed_requests=aggregated["totals"].timed_requests,
-                page=1,
-                total_pages=1,
-                has_more=False,
-                api_key_limit=api_key_limit,
-                total_api_keys=aggregated_rows.distinct_api_keys,
-                entity_total_api_keys=entity_total_api_keys,
+            metadata=_aggregated_metadata(
+                aggregated["totals"],
+                api_key_limit,
+                aggregated_rows.distinct_api_keys,
+                entity_total_api_keys,
+                page=page if page is not None else 1,
+                total_pages=total_pages,
             ),
         )
     except Exception as exc:
@@ -1308,3 +1355,145 @@ async def get_daily_activity_aggregated(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail={"error": f"Failed to fetch analytics: {exc}"}
         )
+
+
+def _aggregated_metadata(
+    totals: SpendMetrics,
+    api_key_limit: int,
+    distinct_api_keys: int,
+    entity_total_api_keys: Mapping[str, int] | None,
+    *,
+    page: int = 1,
+    total_pages: int = 1,
+) -> DailySpendMetadata:
+    return DailySpendMetadata(
+        total_spend=totals.spend,
+        total_flat_cost=totals.flat_cost,
+        total_prompt_tokens=totals.prompt_tokens,
+        total_completion_tokens=totals.completion_tokens,
+        total_tokens=totals.total_tokens,
+        total_api_requests=totals.api_requests,
+        total_successful_requests=totals.successful_requests,
+        total_failed_requests=totals.failed_requests,
+        total_cache_read_input_tokens=totals.cache_read_input_tokens,
+        total_cache_creation_input_tokens=totals.cache_creation_input_tokens,
+        total_cache_cost=totals.cache_cost,
+        total_priced_cache_tokens=totals.priced_cache_tokens,
+        total_compression_saved_tokens=totals.compression_saved_tokens,
+        total_compression_savings_spend=totals.compression_savings_spend,
+        total_prompt_caching_savings_spend=totals.prompt_caching_savings_spend,
+        total_gateway_injected_caching_savings_spend=totals.gateway_injected_caching_savings_spend,
+        total_autorouter_savings_spend=totals.autorouter_savings_spend,
+        total_customer_margin_spend=totals.customer_margin_spend,
+        total_response_time_ms=totals.total_response_time_ms,
+        total_timed_requests=totals.timed_requests,
+        page=page,
+        total_pages=total_pages,
+        has_more=page < total_pages,
+        api_key_limit=api_key_limit,
+        total_api_keys=distinct_api_keys,
+        entity_total_api_keys=dict(entity_total_api_keys) if entity_total_api_keys is not None else None,
+    )
+
+
+class DailyActivityJSONResponse(Response):
+    media_type = "application/json"
+
+    def __init__(self, body: bytes, populated_days: int, metadata: DailySpendMetadata) -> None:
+        super().__init__(body)
+        self.trace_summary: Final = MappingProxyType(
+            {
+                "populated_days": populated_days,
+                "response_bytes": len(body),
+                "total_spend": metadata.total_spend,
+                "total_api_requests": metadata.total_api_requests,
+                "total_tokens": metadata.total_tokens,
+            }
+        )
+
+
+def _write_report_day(
+    body: BytesIO,
+    index: int,
+    day: str,
+    snapshot: DailyReportSnapshot,
+    key_metadata: Mapping[str, KeyMetadataRow] | None,
+    entity_metadata: Mapping[str, Mapping[str, object]],
+) -> tuple[int, tuple[tuple[str, int], ...]]:
+    grouping: Final = snapshot.groups.rows(day)
+    key_count: Final = next((r.distinct_api_keys for r in grouping if r.distinct_api_keys is not None), 0)
+    base: Final = _aggregate_grouping_sets_records_sync(records=grouping, api_key_metadata=key_metadata)["results"]
+    rows: Final = snapshot.entities.rows(day) if snapshot.entities is not None else ()
+    if rows:
+        _fold_entity_rollups_sync(
+            results=base, entity_rows=rows, api_key_metadata=key_metadata, entity_metadata_field=entity_metadata
+        )
+    result: Final = (
+        _day_with_guardrails(base[0], snapshot.guardrails.rows(day)) if snapshot.guardrails is not None else base[0]
+    )
+    counts: Final = tuple(
+        (r.entity_id or "Unassigned", r.distinct_api_keys)
+        for r in rows
+        if r.api_key_rolled and r.distinct_api_keys is not None
+    )
+    if index:
+        body.write(b",")
+    body.write(result.model_dump_json().encode())
+    return key_count, counts
+
+
+def _encode_daily_report(
+    snapshot: DailyReportSnapshot,
+    key_metadata: Mapping[str, KeyMetadataRow] | None,
+    entity_metadata: Mapping[str, Mapping[str, object]],
+    api_key_limit: int,
+) -> DailyActivityJSONResponse:
+    totals: Final = _record_to_spend_metrics(snapshot.groups.rows(None)[0])
+    dates: Final = sorted((day for day in snapshot.groups.pages if day is not None), reverse=True)
+    body: Final = BytesIO()
+    body.write(b'{"results":[')
+    summaries: Final = tuple(
+        _write_report_day(body, index, day, snapshot, key_metadata, entity_metadata) for index, day in enumerate(dates)
+    )
+    entity_counts: Final = (
+        dict(chain.from_iterable(counts for _, counts in summaries)) if snapshot.entities is not None else None
+    )
+    metadata: Final = _aggregated_metadata(
+        totals, api_key_limit, max((key_count for key_count, _ in summaries), default=0), entity_counts
+    )
+    body.write(b'],"metadata":')
+    body.write(metadata.model_dump_json().encode())
+    body.write(b"}")
+    return DailyActivityJSONResponse(body.getvalue(), len(dates), metadata)
+
+
+async def get_user_daily_report(
+    repository: DailyActivityRepository,
+    scope: DailyActivityScope,
+    *,
+    api_key_limit: int,
+    include_entity_breakdown: bool,
+    include_guardrail_breakdown: bool,
+    entity_metadata_field: Mapping[str, Mapping[str, object]] | None,
+) -> DailyActivityJSONResponse:
+    snapshot: Final = await repository.report_snapshot(
+        scope,
+        api_key_limit=api_key_limit,
+        include_entity_breakdown=include_entity_breakdown,
+        include_guardrails=include_guardrail_breakdown,
+    )
+    key_metadata: Final = await unless_database_fails(
+        repository.key_metadata(snapshot.groups.api_keys, spend_logs_window(frozenset(snapshot.groups.pages))),
+        None,
+        "its key metadata",
+    )
+    users: Final[Mapping[str, Mapping[str, object]]] = (
+        await _user_metadata_by_ids(repository, snapshot.entities.entity_ids) if snapshot.entities else {}
+    )
+    return await asyncio.to_thread(
+        _encode_daily_report,
+        snapshot,
+        key_metadata,
+        MappingProxyType({**users, **(entity_metadata_field or {})}),
+        api_key_limit,
+    )

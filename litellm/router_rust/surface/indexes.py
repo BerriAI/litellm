@@ -32,7 +32,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 
 if TYPE_CHECKING:
-    from litellm.rust_bridge._native import RouterCoreHandle
+    from litellm.rust_bridge._rust import RouterCoreHandle
 
 IndexField: TypeAlias = Literal[
     "id_map",

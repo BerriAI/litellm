@@ -92,6 +92,7 @@ def _vcr_outcome_gate(request, vcr):
     yield
     record_vcr_outcome(request, vcr)
 
+
 @pytest.fixture(scope="session")
 def event_loop():
     try:
@@ -100,6 +101,7 @@ def event_loop():
         loop = asyncio.new_event_loop()
     yield loop
     loop.close()
+
 
 @pytest.fixture(scope="function")
 def setup_and_teardown(event_loop):
@@ -134,6 +136,7 @@ def setup_and_teardown(event_loop):
     if pending:
         event_loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
 
+
 _SCALAR_DEFAULTS = {
     "num_retries": getattr(litellm, "num_retries", None),
     "set_verbose": getattr(litellm, "set_verbose", False),
@@ -148,6 +151,7 @@ _SCALAR_DEFAULTS = {
     "cohere_key": getattr(litellm, "cohere_key", None),
 }
 
+
 @pytest.fixture
 def watsonx_env_vars(monkeypatch):
     """Set required WatsonX env vars so the provider passes validation.
@@ -157,6 +161,7 @@ def watsonx_env_vars(monkeypatch):
     monkeypatch.setenv("WATSONX_PROJECT_ID", "test-project-id")
     monkeypatch.delenv("WATSONX_ZENAPIKEY", raising=False)
     monkeypatch.delenv("WATSONX_TOKEN", raising=False)
+
 
 @pytest.fixture
 def watsonx_chat_completion_call():
@@ -216,6 +221,7 @@ def watsonx_chat_completion_call():
 
     return _call
 
+
 @pytest.fixture
 def watsonx_embedding_call():
     def _call(
@@ -274,6 +280,7 @@ def watsonx_embedding_call():
 
     return _call
 
+
 @pytest.mark.usefixtures("watsonx_env_vars", "_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.parametrize("with_custom_auth_header", [True, False])
 def test_watsonx_custom_auth_header(with_custom_auth_header, watsonx_chat_completion_call):
@@ -287,6 +294,7 @@ def test_watsonx_custom_auth_header(with_custom_auth_header, watsonx_chat_comple
     else:
         assert mock_post.call_args[1]["headers"]["Authorization"] == "Bearer mock_access_token"
 
+
 @pytest.mark.usefixtures("watsonx_env_vars", "_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.parametrize("env_var_key", ["WATSONX_ZENAPIKEY", "WATSONX_TOKEN"])
 def test_watsonx_token_in_env_var(monkeypatch, watsonx_chat_completion_call, env_var_key):
@@ -299,6 +307,7 @@ def test_watsonx_token_in_env_var(monkeypatch, watsonx_chat_completion_call, env
         assert mock_post.call_args[1]["headers"]["Authorization"] == "ZenApiKey my-custom-token"
     else:
         assert mock_post.call_args[1]["headers"]["Authorization"] == "Bearer my-custom-token"
+
 
 @pytest.mark.usefixtures("watsonx_env_vars", "_vcr_outcome_gate", "setup_and_teardown")
 def test_watsonx_chat_completions_endpoint(watsonx_chat_completion_call):
@@ -491,6 +500,7 @@ def test_watsonx_chat_completions_endpoint_space_id(monkeypatch, watsonx_chat_co
     assert my_fake_space_id == json_data["space_id"]
     assert not json_data.get("project_id")
 
+
 @pytest.mark.usefixtures("watsonx_env_vars", "_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.parametrize(
     "model",
@@ -512,6 +522,7 @@ def test_watsonx_deployment_space_id(monkeypatch, watsonx_chat_completion_call, 
     json_data = json.loads(mock_post.call_args.kwargs["data"])
     assert my_fake_space_id not in json_data
 
+
 @pytest.mark.usefixtures("watsonx_env_vars", "_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.parametrize(
     "model",
@@ -532,6 +543,7 @@ def test_watsonx_deployment(watsonx_chat_completion_call, model):
 
     # nor space_id or project_id is required by wx.ai API when inferencing deployment
     assert "project_id" not in json_data and "space_id" not in json_data
+
 
 @pytest.mark.usefixtures("watsonx_env_vars", "_vcr_outcome_gate", "setup_and_teardown")
 def test_watsonx_deployment_space_id_embedding(monkeypatch, watsonx_embedding_call):
@@ -587,6 +599,63 @@ def test_watsonx_chat_tools_are_rewritten_without_touching_the_callers_tool() ->
     assert tools == tools_before
 
 
+@pytest.mark.parametrize(
+    "param",
+    [{"max_completion_tokens": 50}, {"logit_bias": {"1": -100}}],
+    ids=["max_completion_tokens", "logit_bias"],
+)
+def test_watsonx_chat_forwards_params_the_text_chat_api_documents(param: dict[str, object]) -> None:
+    optional_params: Final = litellm.get_optional_params(
+        model="ibm/granite-4-h-small", custom_llm_provider="watsonx", **param
+    )
+
+    assert optional_params == {**param, "stream": False}
+
+
+@pytest.mark.parametrize(
+    "param",
+    [{"max_completion_tokens": 50}, {"logit_bias": {"1": -100}}],
+    ids=["max_completion_tokens", "logit_bias"],
+)
+def test_watsonx_chat_keeps_dropping_params_mistral_large_2512_rejects(param: dict[str, object]) -> None:
+    """watsonx answered 400 `extra_forbidden` for both fields on `mistral-large-2512` (us-south, 2026-12-09)."""
+    optional_params: Final = litellm.get_optional_params(
+        model="mistral-large-2512", custom_llm_provider="watsonx", drop_params=True, **param
+    )
+
+    assert optional_params == {"stream": False}
+
+
+@pytest.mark.parametrize(
+    ("model", "flags", "forwarded"),
+    [
+        ("ibm/granite-4-h-small", {"supports_max_completion_tokens": False}, {"logit_bias": {"1": -100}}),
+        ("ibm/granite-4-h-small", {"supports_logit_bias": False}, {"max_completion_tokens": 50}),
+        (
+            "mistral-large-2512",
+            {"supports_max_completion_tokens": True, "supports_logit_bias": True},
+            {"max_completion_tokens": 50, "logit_bias": {"1": -100}},
+        ),
+    ],
+    ids=["flag turns max_completion_tokens off", "flag turns logit_bias off", "flags win over the unmapped default"],
+)
+def test_watsonx_chat_param_support_follows_the_cost_map_flags(
+    monkeypatch: pytest.MonkeyPatch, model: str, flags: dict[str, bool], forwarded: dict[str, object]
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, model, {"mode": "chat"})
+    monkeypatch.setitem(litellm.model_cost, f"watsonx/{model}", flags)
+
+    optional_params: Final = litellm.get_optional_params(
+        model=model,
+        custom_llm_provider="watsonx",
+        drop_params=True,
+        max_completion_tokens=50,
+        logit_bias={"1": -100},
+    )
+
+    assert optional_params == {**forwarded, "stream": False}
+
+
 async def test_watsonx_async_stream_reads_with_the_deployment_stream_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("WATSONX_TOKEN", "mock-watsonx-token")
     monkeypatch.setenv("WATSONX_API_BASE", "https://us-south.ml.cloud.ibm.com")
@@ -603,7 +672,9 @@ async def test_watsonx_async_stream_reads_with_the_deployment_stream_timeout(mon
     def handle_request(request: httpx.Request) -> httpx.Response:
         read_timeouts.append(request.extensions["timeout"]["read"])
         return httpx.Response(
-            200, text=f"id: 0\nevent: message\ndata: {json.dumps(chunk)}\n\n", headers={"content-type": "text/event-stream"}
+            200,
+            text=f"id: 0\nevent: message\ndata: {json.dumps(chunk)}\n\n",
+            headers={"content-type": "text/event-stream"},
         )
 
     response: Final = await litellm.acompletion(
@@ -618,3 +689,26 @@ async def test_watsonx_async_stream_reads_with_the_deployment_stream_timeout(mon
 
     assert read_timeouts == [8]
     assert "".join(streamed.choices[0].delta.content or "" for streamed in chunks) == "hi"
+
+
+@pytest.mark.parametrize("logit_bias", [{"16": -1.5}, {"16": "-100"}], ids=["float", "string"])
+def test_watsonx_chat_drop_params_drops_a_logit_bias_watsonx_rejects(logit_bias: dict[str, object]) -> None:
+    """watsonx answered 400 `logit_bias.16 must be of type integer` for both values (us-south, 2026-12-09)."""
+    dropped: Final = litellm.get_optional_params(
+        model="ibm/granite-4-h-small", custom_llm_provider="watsonx", drop_params=True, logit_bias=logit_bias
+    )
+    kept: Final = litellm.get_optional_params(
+        model="ibm/granite-4-h-small", custom_llm_provider="watsonx", logit_bias=logit_bias
+    )
+
+    assert (dropped, kept) == ({"stream": False}, {"logit_bias": logit_bias, "stream": False})
+
+
+def test_watsonx_chat_global_drop_params_drops_a_logit_bias_watsonx_rejects(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+
+    optional_params: Final = litellm.get_optional_params(
+        model="ibm/granite-4-h-small", custom_llm_provider="watsonx", logit_bias={"16": -1.5}
+    )
+
+    assert optional_params == {"stream": False}

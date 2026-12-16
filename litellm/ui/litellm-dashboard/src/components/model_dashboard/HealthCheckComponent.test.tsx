@@ -1,4 +1,5 @@
 /* @vitest-environment jsdom */
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import type { PaginationState } from "@tanstack/react-table";
 import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -9,6 +10,8 @@ import HealthCheckComponent from "./HealthCheckComponent";
 
 const mockIndividualModelHealthCheckCall = vi.fn();
 const mockLatestHealthChecksCall = vi.fn();
+
+vi.mock("@/contexts/ControlPlaneContext", () => ({ useControlPlane: vi.fn(() => null) }));
 
 vi.mock("../networking", () => ({
   individualModelHealthCheckCall: (...args: unknown[]) => mockIndividualModelHealthCheckCall(...args),
@@ -90,6 +93,7 @@ const rowIds = (): string[] =>
 describe("HealthCheckComponent", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(useControlPlane).mockReturnValue(null);
     mockLatestHealthChecksCall.mockResolvedValue({ latest_health_checks: {} });
     mockIndividualModelHealthCheckCall.mockResolvedValue({
       healthy_count: 1,
@@ -106,6 +110,16 @@ describe("HealthCheckComponent", () => {
     expect(
       screen.getByText("Run health checks on individual models to verify they are working correctly"),
     ).toBeInTheDocument();
+  });
+
+  it("keeps row health checks visible but disabled in control-plane mode", async () => {
+    vi.mocked(useControlPlane).mockReturnValue({} as NonNullable<ReturnType<typeof useControlPlane>>);
+    await renderHealthCheck({ modelData: { data: [makeModel("deployment-1")] }, allModelsOnProxy: ["deployment-1"] });
+
+    const rowButton = screen.getByTestId("run-health-check-btn");
+    expect(rowButton).toBeDisabled();
+    await userEvent.click(rowButton);
+    expect(mockIndividualModelHealthCheckCall).not.toHaveBeenCalled();
   });
 
   it("should call individualModelHealthCheckCall with model id when run health check is triggered", async () => {

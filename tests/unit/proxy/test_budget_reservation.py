@@ -4,7 +4,9 @@ from typing import Final
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from starlette.requests import Request
 
+from litellm.proxy.auth.user_api_key_auth import _reserve_budget_after_common_checks, reserve_chat_turn_budget
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.proxy._types import (
     LiteLLM_BudgetTable,
@@ -15,6 +17,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.common_utils.reset_budget_job import _model_access_group_counter_key
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.spend_tracking.budget_reservation import (
     _get_model_access_group_budget_counters,
     estimate_request_max_cost,
@@ -73,6 +76,44 @@ def test_should_not_serialize_budget_reservation_on_user_api_key_auth():
     assert "budget_reservation" not in auth.model_dump()
     assert "budget_reservation" not in auth.model_dump(exclude_none=True)
     assert "budget_reservation" not in auth.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_deferred_chat_reserves_key_team_and_header_tag_budgets(
+    spend_counter_state, native_budgets_on, monkeypatch
+):
+    import litellm.proxy.proxy_server as proxy
+
+    _, cache = spend_counter_state
+    store = SpendCounterStore(connect(None).spend_counters())
+    monkeypatch.setattr(proxy, "spend_counter_store", store)
+    install_native_owner(store)
+    logging = ProxyLogging(user_api_key_cache=cache)
+    tags = ("key-tag", "team-tag", "header-tag")
+    for tag in tags:
+        await cache.async_set_cache(
+            key=AuthObject.tag(tag),
+            value=LiteLLM_TagTable(
+                tag_name=tag, spend=0, litellm_budget_table=LiteLLM_BudgetTable(max_budget=1)
+            ).model_dump(),
+        )
+    route = "/v1/litellm-chat/vercel-ai/chat"
+    request = Request(
+        {"type": "http", "method": "POST", "path": route, "headers": [(b"x-litellm-tags", b"header-tag")]}
+    )
+    auth = UserAPIKeyAuth(metadata={"tags": ["key-tag"]}, team_metadata={"tags": ["team-tag"]})
+    auth_body = {"model": "gpt-4o-mini"}
+    LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(request, auth_body, auth)
+    LiteLLMProxyRequestSetup.apply_key_tags_pre_auth(auth_body, auth)
+    await _reserve_budget_after_common_checks(
+        auth, auth_body, route, None, None, None, object(), cache, logging, False, {}, request=request
+    )
+    assert auth.budget_reservation is None
+    await reserve_chat_turn_budget(request, auth, _request_body(), None)
+    assert request.state.budget_reservation is auth.budget_reservation
+    assert {entry["counter_key"] for entry in auth.budget_reservation["entries"]} == {
+        f"spend:tag:{tag}" for tag in tags
+    }
 
 
 @pytest.mark.asyncio

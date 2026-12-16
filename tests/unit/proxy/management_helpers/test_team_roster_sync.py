@@ -421,8 +421,49 @@ async def test_a_plan_matching_the_roster_only_takes_the_lock_and_leaves_the_cac
 
     assert isinstance(outcome, RosterSync)
     assert (outcome.added, outcome.removed) == (frozenset(), frozenset())
-    assert prisma.ledger.statements == ["query_raw", "teamtable.find_unique"]
+    assert prisma.ledger.statements == ["query_raw", "teamtable.find_unique", "usertable.find_many"]
     assert cache.get_cache(AuthObject.team(TEAM)) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "plan",
+    [RosterTarget(member_ids=frozenset({"alice", "bob"})), RosterDelta(add=frozenset({"bob"}), remove=frozenset())],
+)
+async def test_a_roster_member_the_plan_names_gets_the_team_back_on_their_user_row(plan: RosterPlan):
+    prisma = _FakePrisma(
+        users=[_user("alice", TEAM), _user("bob", "t2")],
+        teams=[_team(_member("alice", role="admin"), _member("bob"))],
+        memberships=[(TEAM, "alice"), (TEAM, "bob")],
+    )
+    cache = _cache_with(AuthObject.user("alice"), AuthObject.user("bob"))
+
+    outcome = await _sync(prisma, plan, cache)
+
+    assert isinstance(outcome, RosterSync)
+    assert (outcome.added, outcome.removed, outcome.restored) == (frozenset(), frozenset(), frozenset({"bob"}))
+    assert (_teams_of(prisma, "alice"), _teams_of(prisma, "bob")) == ([TEAM], ["t2", TEAM])
+    assert _roster(prisma) == [("alice", "admin"), ("bob", "user")]
+    assert (cache.get_cache(AuthObject.user("alice")), cache.get_cache(AuthObject.user("bob"))) == (
+        {"cache_key": AuthObject.user("alice").key},
+        None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_roster_member_the_target_drops_is_removed_without_getting_the_team_back():
+    prisma = _FakePrisma(
+        users=[_user("alice", TEAM), _user("bob"), _user("carol")],
+        teams=[_team(_member("alice"), _member("bob"), _member("carol"))],
+        memberships=[(TEAM, "alice"), (TEAM, "bob"), (TEAM, "carol")],
+    )
+
+    outcome = await _sync(prisma, RosterTarget(member_ids=frozenset({"alice", "carol"})))
+
+    assert isinstance(outcome, RosterSync)
+    assert (outcome.added, outcome.removed, outcome.restored) == (frozenset(), frozenset({"bob"}), frozenset({"carol"}))
+    assert (_teams_of(prisma, "alice"), _teams_of(prisma, "bob"), _teams_of(prisma, "carol")) == ([TEAM], [], [TEAM])
+    assert _roster(prisma) == [("alice", "user"), ("carol", "user")]
 
 
 @pytest.mark.asyncio
@@ -518,6 +559,21 @@ async def test_an_unknown_member_answers_members_missing_and_leaves_the_roster_a
     assert _roster(prisma) == [("alice", "user")]
     assert _memberships(prisma) == [(TEAM, "alice")]
     assert _teams_of(prisma, "alice") == [TEAM]
+    assert _writes(prisma) == []
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_member_answers_members_missing_without_restoring_a_retained_member():
+    prisma = _FakePrisma(
+        users=[_user("alice")],
+        teams=[_team(_member("alice"))],
+        memberships=[(TEAM, "alice")],
+    )
+
+    outcome = await _sync(prisma, RosterTarget(member_ids=frozenset({"alice", "ghost"})))
+
+    assert outcome == MembersMissing(team_id=TEAM, user_ids=("ghost",))
+    assert _teams_of(prisma, "alice") == []
     assert _writes(prisma) == []
 
 

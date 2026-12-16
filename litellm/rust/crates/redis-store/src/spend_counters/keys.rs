@@ -113,7 +113,7 @@ impl SpendCounter {
 
     /// The charges-only twin of a key, team, user, org or end user lifetime counter; `None` for any
     /// other counter, which has no twin.
-    pub fn committed(self) -> Option<Self> {
+    pub fn committed_twin(self) -> Option<Self> {
         matches!(
             self,
             Self::Key { window: None, .. }
@@ -144,7 +144,7 @@ impl SpendCounter {
         if let Some(twin) = rest.strip_prefix("committed:") {
             return Self::parse(&format!("spend:{twin}"))
                 .ok()
-                .and_then(Self::committed)
+                .and_then(Self::committed_twin)
                 .ok_or_else(invalid);
         }
         let (scope, id) = rest.split_once(':').ok_or_else(invalid)?;
@@ -259,7 +259,7 @@ mod tests {
         #[case] key: &str,
         #[case] twin: Option<&str>,
     ) {
-        let committed = SpendCounter::parse(key).unwrap().committed();
+        let committed = SpendCounter::parse(key).unwrap().committed_twin();
         assert_eq!(committed.as_ref().map(SpendCounter::key).as_deref(), twin);
         if let Some(twin) = twin {
             assert_eq!(SpendCounter::parse(twin).ok(), committed);

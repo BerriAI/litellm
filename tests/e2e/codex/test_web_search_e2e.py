@@ -9,15 +9,13 @@ from codex.setups import ModelSetup, require_feature, with_expected_failures
 pytestmark = pytest.mark.e2e
 
 LIVE_WEB_SEARCH: Final = ("--config", 'web_search="live"')
-CODE_MODE_GPT_GAP: Final = (
-    "Codex's bundled entry for this GPT model, which LiteLLM's model list serves, turns on use_responses_lite,"
-    " and in that mode Codex sends no web search tool."
+IDENTITY_MAY_NOT_SEARCH: Final = (
+    "not authorized for this identity",
+    "Access denied for action bedrock-websearch:",
+    '"code": "access_denied"',
 )
-IDENTITY_MAY_NOT_SEARCH: Final = "web search is not authorized for this identity"
 SETUPS_WITHOUT_WEB_SEARCH: Final = with_expected_failures(
     {
-        "openai": CODE_MODE_GPT_GAP,
-        "azure_openai": CODE_MODE_GPT_GAP,
         "bedrock_runtime": (
             "bedrock-runtime runs no server-side tools, so LiteLLM drops Codex's web search tool before the request"
             " goes out."
@@ -25,7 +23,6 @@ SETUPS_WITHOUT_WEB_SEARCH: Final = with_expected_failures(
         "claude_bedrock": (
             "LiteLLM's Responses to chat bridge drops web search for Bedrock Converse, which supports it only on Nova."
         ),
-        "vertex_ai": "LiteLLM drops Gemini's search tool from any request that also carries function tools.",
     }
 )
 
@@ -40,7 +37,7 @@ class TestCodexWebSearch:
             cwd=codex.new_workspace(files={}),
             flags=LIVE_WEB_SEARCH,
         )
-        if any(IDENTITY_MAY_NOT_SEARCH in error.message for error in run.errors):
+        if any(denial in error.message for error in run.errors for denial in IDENTITY_MAY_NOT_SEARCH):
             pytest.skip("The gateway's AWS identity lacks the bedrock-websearch:InvokeSearch permission.")
         assert run.exit_code == 0, run
         require_feature(run.web_searches > 0, run)

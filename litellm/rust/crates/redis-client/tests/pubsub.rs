@@ -151,8 +151,8 @@ async fn an_open_breaker_neither_refuses_nor_counts_a_publish(
         Duration::from_millis(300),
         Some(breaker.clone()),
     );
-    breaker.failed(Failure::Hard, Instant::now());
-    breaker.failed(Failure::Hard, Instant::now());
+    breaker.record_failure(Failure::Hard, Instant::now());
+    breaker.record_failure(Failure::Hard, Instant::now());
 
     let alone = client.publish(CHANNEL, &[b"payload".to_vec()]).await;
     let pipelined = client

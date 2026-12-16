@@ -1,6 +1,7 @@
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -13,7 +14,10 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import Request
 
+import litellm
 from litellm import Router
+from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+from litellm_enterprise.enterprise_callbacks.send_emails.smtp_email import SMTPEmailLogger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler
@@ -28,6 +32,7 @@ from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 from litellm.proxy.auth.host.facts import (
     AliasMissing,
     EndUserRow,
+    FetchUnreachable,
     FoundTeam,
     RegisteredAgentFacts,
     TeamMissing,
@@ -41,14 +46,16 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
 )
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.redis.stores.router_cooldowns import RouterCooldownStore
 from litellm.router_utils.cooldown_cache import CooldownCache
-from litellm.rust_bridge._native import RustAuth, RustAuthSettings, RustDenial, RustIdentity
+from litellm.rust_bridge._rust import RustAuth, RustAuthSettings, RustDenial, RustIdentity
 from litellm.types.agents import AgentResponse
 from litellm.types.integrations.slack_alerting import Litellm_EntityType
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 from tests.unit.caching.redis_batch_double import FakeNatives, fake_send
+from tests.unit.proxy.auth import test_budget_refusal_alert as refusal_tests
 from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
 from tests.unit.redis.stores.auth_cache_double import shared_cache
 from tests.unit.redis.stores.test_router_cooldowns import FakeCooldowns
@@ -56,6 +63,7 @@ from tests.unit.redis.stores.test_router_cooldowns import FakeCooldowns
 JWKS_URL: Final = "https://idp.example/jwks"
 JWT_AUTH: Final = LiteLLM_JWTAuth(user_id_jwt_field="sub")
 SIGNING_KEY: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+store: Final = refusal_tests.store
 
 
 def _request(path: str) -> Request:
@@ -100,6 +108,69 @@ def _host(
         shared_fetches=shared_fetches or SharedFetches(),
         api_key=api_key,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached,spent,inference,threshold,soft,owners", [
+    (0, 100, True, "100", None, 1),
+    (0, 100, True, "50", None, 2),
+    (0, 85, True, None, None, 1),
+    (0, 79, True, None, None, 0),
+    (85, 100, False, None, None, 1),
+    (0, 100, True, None, None, 1),
+    (60, 60, True, None, 50, 1),
+    (85, 85, True, None, 50, 2),
+])
+async def test_key_budget_dispatch_preserves_spend_and_one_sender_per_email_event(
+    store: SpendCounterStore, monkeypatch: pytest.MonkeyPatch, cached: float, spent: float,
+    inference: bool, threshold: str | None, soft: float | None, owners: int,
+) -> None:
+    smtp: Final = MagicMock()
+    send_message: Final = smtp.return_value.__enter__.return_value.send_message
+    monkeypatch.setattr("smtplib.SMTP", smtp)
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.test")
+    monkeypatch.setenv("SMTP_SENDER_EMAIL", "alerts@example.test")
+    monkeypatch.setenv("SMTP_TLS", "False")
+    monkeypatch.setattr(litellm, "default_key_max_budget_alert_emails", None)
+    store.set_local("spend:key:budget-key", spent)
+    host: Final = _host()
+    sender: Final = SlackAlerting(alerting=["email"])
+    sender.periodic_started = True
+    host.proxy_logging_obj.alerting = ["email"]
+    host.proxy_logging_obj.slack_alerting_instance = sender
+    host.proxy_logging_obj.email_logging_instance = SMTPEmailLogger()
+    key: Final = UserAPIKeyAuth(
+        token="budget-key", spend=cached, max_budget=100, soft_budget=soft,
+        metadata={"max_budget_alert_emails": {threshold: ["configured@example.test"]}} if threshold else {},
+    )
+    refused: Final = inference and spent >= 100
+    with pytest.raises(litellm.BudgetExceededError) if refused else nullcontext():
+        await host.key_budgets(key, LiteLLM_UserTable(user_id="owner", user_email="owner@example.test"), inference)
+    for coroutine in ("ProxyLogging.budget_alerts", "send_email"):
+        await asyncio.gather(*(task for task in asyncio.all_tasks() if task.get_coro().__qualname__ == coroutine))
+    messages: Final = send_message.call_args_list
+    assert sorted(call.kwargs["to_addrs"] for call in messages) == (
+        ["configured@example.test"] * bool(threshold) + ["owner@example.test"] * owners
+    )
+    bodies: Final = tuple(call.kwargs["msg"].get_payload()[0].get_payload(decode=True).decode() for call in messages)
+    assert sum("API requests will be rejected until" in body for body in bodies) == int(refused and threshold != "100")
+    expected_spend: Final = f"<b>Current Spend:</b> ${spent if inference else cached}"
+    assert all(expected_spend in body for body in bodies if "<b>Current Spend:" in body)
+    assert key.spend == cached
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spent,refused", [(50, False), (110, True)])
+async def test_malformed_percentage_alert_config_never_changes_key_admission(
+    store: SpendCounterStore, monkeypatch: pytest.MonkeyPatch, spent: float, refused: bool
+) -> None:
+    monkeypatch.setattr(litellm, "default_key_max_budget_alert_emails", None)
+    store.set_local("spend:key:budget-key", spent)
+    key: Final = UserAPIKeyAuth(
+        token="budget-key", spend=0, max_budget=100, metadata={"max_budget_alert_emails": "ops@example.test"}
+    )
+    with pytest.raises(litellm.BudgetExceededError) if refused else nullcontext():
+        await _host().key_budgets(key, None, True)
 
 
 @pytest.mark.asyncio
@@ -260,7 +331,7 @@ async def test_admin_scope_authorizes_a_proxy_admin_from_the_fetched_jwks() -> N
         _token({"sub": "admin-1", "scope": "litellm_proxy_admin"}), "/key/generate", UserApiKeyCache(), jwks
     )
 
-    assert not outcome.denied
+    assert not outcome.is_denied
     identity: Final = outcome.identity
     assert isinstance(identity, RustIdentity.Jwt)
     assert identity.is_proxy_admin is True
@@ -293,13 +364,13 @@ async def test_concurrent_requests_share_one_jwks_fetch() -> None:
         _authorize(token, "/key/generate", cache, jwks, shared_fetches),
     )
 
-    assert not any(outcome.denied for outcome in outcomes)
+    assert not any(outcome.is_denied for outcome in outcomes)
     assert jwks.fetches == 1
 
 
 @pytest.mark.asyncio
 async def test_concurrent_requests_share_a_failed_jwks_fetch_and_the_next_one_fetches_again() -> None:
-    jwks: Final = _Jwks(status=503)
+    jwks: Final = _Jwks(status=404)
     cache: Final = UserApiKeyCache()
     shared_fetches: Final = SharedFetches()
     token: Final = _token({"sub": "admin-1", "scope": "litellm_proxy_admin"})
@@ -311,12 +382,33 @@ async def test_concurrent_requests_share_a_failed_jwks_fetch_and_the_next_one_fe
     )
 
     assert all(
-        str(failure).startswith(f"JWT Auth: JWKS endpoint {JWKS_URL} returned status 503") for failure in failures
+        str(failure).startswith(f"JWT Auth: JWKS endpoint {JWKS_URL} returned status 404") for failure in failures
     )
     assert jwks.fetches == 1
-    with pytest.raises(Exception, match="returned status 503"):
+    with pytest.raises(Exception, match="returned status 404"):
         _ = await _authorize(token, "/key/generate", cache, jwks, shared_fetches)
     assert jwks.fetches == 2
+
+
+@pytest.mark.asyncio
+async def test_a_jwks_5xx_with_nothing_cached_is_a_503_naming_the_status_and_is_fetched_once() -> None:
+    jwks: Final = _Jwks(status=503)
+    cache: Final = UserApiKeyCache()
+    jwks_cache: Final = DualCache()
+    token: Final = _token({"sub": "admin-1", "scope": "litellm_proxy_admin"})
+
+    outcomes: Final = (
+        await _authorize(token, "/key/generate", cache, jwks, jwks_cache=jwks_cache),
+        await _authorize(token, "/key/generate", cache, jwks, jwks_cache=jwks_cache),
+    )
+
+    reason: Final = f"Error: JWT Auth: JWKS endpoint {JWKS_URL} returned status 503"
+    assert [
+        (denial.status, denial.message.endswith(reason))
+        for outcome in outcomes
+        if isinstance(denial := outcome.denial, RustDenial.Proxy)
+    ] == [(503, True), (503, True)]
+    assert jwks.fetches == 1
 
 
 class _ParkedFetch:
@@ -381,7 +473,7 @@ async def test_a_token_signed_by_another_key_is_denied_with_the_proxy_message() 
 
     outcome: Final = await _authorize(forged, "/key/generate", UserApiKeyCache(), _Jwks())
 
-    assert outcome.denied
+    assert outcome.is_denied
     with pytest.raises(Exception, match="Validation fails"):
         auth_denial.raise_denial(outcome)
 
@@ -461,14 +553,31 @@ DISCOVERY_URL: Final = "https://idp.example/.well-known/openid-configuration"
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("url", [JWKS_URL, DISCOVERY_URL], ids=["jwks", "discovery"])
+@pytest.mark.parametrize("status", [500, 503, 429])
+async def test_a_jwt_endpoint_answering_5xx_or_429_is_unreachable_with_its_status_and_is_not_retried(
+    url: str, status: int
+) -> None:
+    http: Final = _ScriptedHttp(_reply(status, url, text="down"), _reply(200, url, json={"keys": []}))
+
+    assert await _scripted_host(http).fetch_json(url) == FetchUnreachable(status=status)
+    assert len(http.replies) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("url", "reply", "message"),
     [
-        (DISCOVERY_URL, _reply(500, DISCOVERY_URL, text="down"), f"OIDC discovery endpoint {DISCOVERY_URL} returned"),
+        (
+            DISCOVERY_URL,
+            _reply(404, DISCOVERY_URL, text="gone"),
+            f"JWT Auth: OIDC discovery endpoint {DISCOVERY_URL} returned status 404: gone",
+        ),
+        (JWKS_URL, _reply(404, JWKS_URL, text="gone"), f"JWT Auth: JWKS endpoint {JWKS_URL} returned status 404: gone"),
         (DISCOVERY_URL, _reply(200, DISCOVERY_URL, text="<html>"), "Failed to parse OIDC discovery document"),
         (JWKS_URL, _reply(200, JWKS_URL, text="<html>"), "Error parsing response"),
     ],
-    ids=["discovery-status", "discovery-not-json", "jwks-not-json"],
+    ids=["discovery-status", "jwks-status", "discovery-not-json", "jwks-not-json"],
 )
 async def test_an_unusable_jwt_endpoint_reply_names_the_endpoint(url: str, reply: httpx.Response, message: str) -> None:
     with pytest.raises(Exception, match=message):
@@ -701,3 +810,277 @@ async def test_a_jwt_user_over_its_model_budget_is_refused_and_one_within_it_car
         return
     projected: Final = await auth_identity.project(outcome, host)
     assert (projected.user_id, projected.user_model_max_budget) == ("u1", _MODEL_BUDGET)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url_model", "body_model", "expected_denied"),
+    [
+        ("forbidden-url-model", "allowed-model", True),
+        ("allowed-model", "other-body-model", False),
+    ],
+    ids=["forbidden_url_model_rejected", "allowed_url_model_accepted"],
+)
+async def test_jwt_core_outcome_checks_dispatched_url_model_against_allowed_models(
+    monkeypatch: pytest.MonkeyPatch,
+    url_model: str,
+    body_model: str,
+    expected_denied: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    from fastapi import Request
+
+    import litellm
+    from litellm.proxy.auth.user_api_key_auth import _core_outcome
+    from litellm.proxy.proxy_server import chat_completion
+    from litellm.rust_bridge._rust import RustPlan
+
+    from litellm.proxy._types import ScopeMapping
+
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
+    jwt_auth: Final = LiteLLM_JWTAuth(
+        user_id_jwt_field="sub",
+        enforce_scope_based_access=True,
+        scope_mappings=[ScopeMapping(scope="read", models=["allowed-model"])],
+    )
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.user("u-jwt-url"),
+        value=LiteLLM_UserTable(user_id="u-jwt-url", user_role="internal_user"),
+        model_type=LiteLLM_UserTable,
+    )
+    token: Final = _token({"sub": "u-jwt-url", "scope": "read"})
+    http_request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": f"/openai/deployments/{url_model}/chat/completions",
+            "headers": [],
+            "query_string": b"",
+            "path_params": {"model": url_model},
+            "endpoint": chat_completion,
+            "route": SimpleNamespace(param_convertors={"model": object()}),
+        }
+    )
+    host: Final = replace(
+        _host(
+            request_data={"model": body_model},
+            cache=cache,
+            prisma_client=MagicMock(spec=PrismaClient),
+            http_handler=_Jwks(),  # pyright: ignore[reportArgumentType]  # serves only the GET the host makes
+            api_key=token,
+        ),
+        litellm_jwtauth=jwt_auth,
+        llm_router=Router(
+            model_list=[
+                {"model_name": "allowed-model", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+                {"model_name": "forbidden-url-model", "litellm_params": {"model": "openai/gpt-4o"}},
+            ]
+        ),
+    )
+    settings: Final = RustAuthSettings(
+        {"enable_jwt_auth": True}, jwt_auth, core.HostFacts(master_key=None, premium=True, has_db=True)
+    )
+    auth_req: Final = core.request(
+        token, f"/openai/deployments/{url_model}/chat/completions", "POST", model=body_model
+    )
+    outcome: Final = await _core_outcome(
+        RustPlan.Jwt,
+        auth_req,
+        token,
+        settings,
+        host,
+        http_request,
+        {"model": body_model},
+        None,
+    )
+    if expected_denied:
+        assert outcome.denial is not None
+    else:
+        assert outcome.denial is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("granted_models", "request_data", "expected_denied"),
+    [
+        (["opus-pinned"], {"model": "opus-latest"}, True),
+        (["opus-latest"], {"model": "opus-latest", "user_config": {"model_list": []}}, False),
+    ],
+    ids=["denies_pinned_only_grant_when_dispatch_uses_url_group", "allows_url_model_with_user_config"],
+)
+async def test_jwt_core_outcome_checks_unrewritten_url_group_not_shared_latest_target(
+    monkeypatch: pytest.MonkeyPatch,
+    granted_models: list[str],
+    request_data: dict[str, object],
+    expected_denied: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    from fastapi import Request
+
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import ScopeMapping
+    from litellm.proxy.auth.user_api_key_auth import _core_outcome
+    from litellm.proxy.common_utils.http_parsing_utils import safe_set_request_parsed_body
+    from litellm.rust_bridge._rust import RustPlan
+
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
+    router: Final = Router(
+        model_list=[
+            {"model_name": "opus-latest", "litellm_params": {"model": "openai/gpt-4o"}},
+            {"model_name": "opus-pinned", "litellm_params": {"model": "openai/gpt-4o-2024-08-06"}},
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(
+        "litellm.proxy.auth.user_api_key_auth.latest_alias_versioned_models",
+        lambda requested, _router, _team_id: ("opus-pinned",) if requested == "opus-latest" else (),
+    )
+    jwt_auth: Final = LiteLLM_JWTAuth(
+        user_id_jwt_field="sub",
+        enforce_scope_based_access=True,
+        scope_mappings=[ScopeMapping(scope="read", models=granted_models)],
+    )
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.user("u-jwt-latest"),
+        value=LiteLLM_UserTable(user_id="u-jwt-latest", user_role="internal_user"),
+        model_type=LiteLLM_UserTable,
+    )
+    token: Final = _token({"sub": "u-jwt-latest", "scope": "read"})
+    async def _json_body_receive() -> dict[str, object]:
+        return {"type": "http.request", "body": b'{"model":"opus-latest"}', "more_body": False}
+
+    http_request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/openai/deployments/opus-latest/chat/completions",
+            "headers": [(b"content-type", b"application/json")],
+            "query_string": b"",
+            "path_params": {"model": "opus-latest"},
+            "endpoint": proxy_server.chat_completion,
+            "route": SimpleNamespace(param_convertors={"model": object()}),
+        },
+        receive=_json_body_receive,
+    )
+    safe_set_request_parsed_body(http_request, dict(request_data))
+    host: Final = replace(
+        _host(
+            request_data=request_data,
+            cache=cache,
+            prisma_client=MagicMock(spec=PrismaClient),
+            http_handler=_Jwks(),  # pyright: ignore[reportArgumentType]  # serves only the GET the host makes
+            api_key=token,
+        ),
+        litellm_jwtauth=jwt_auth,
+        llm_router=router,
+    )
+    settings: Final = RustAuthSettings(
+        {"enable_jwt_auth": True}, jwt_auth, core.HostFacts(master_key=None, premium=True, has_db=True)
+    )
+    auth_req: Final = core.request(
+        token, "/openai/deployments/opus-latest/chat/completions", "POST", model="opus-latest"
+    )
+    outcome: Final = await _core_outcome(
+        RustPlan.Jwt,
+        auth_req,
+        token,
+        settings,
+        host,
+        http_request,
+        dict(request_data),
+        None,
+    )
+    assert (outcome.denial is not None) is expected_denied
+
+
+@pytest.mark.asyncio
+async def test_jwt_core_outcome_keeps_rewritten_google_native_latest_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from fastapi import Request
+
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import ScopeMapping
+    from litellm.proxy.auth.user_api_key_auth import _core_outcome
+    from litellm.proxy.common_utils.http_parsing_utils import safe_set_request_parsed_body
+    from litellm.proxy.google_endpoints.endpoints import google_generate_content
+    from litellm.rust_bridge._rust import RustPlan
+
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
+    router: Final = Router(
+        model_list=[
+            {"model_name": "gemini-latest", "litellm_params": {"model": "gemini/gemini-2.5-pro"}},
+            {"model_name": "gemini-2.5-pro", "litellm_params": {"model": "gemini/gemini-2.5-pro"}},
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(
+        "litellm.proxy.auth.user_api_key_auth.latest_alias_versioned_models",
+        lambda requested, _router, _team_id: ("gemini-2.5-pro",) if requested == "gemini-latest" else (),
+    )
+    jwt_auth: Final = LiteLLM_JWTAuth(
+        user_id_jwt_field="sub",
+        enforce_scope_based_access=True,
+        scope_mappings=[ScopeMapping(scope="read", models=["gemini-2.5-pro"])],
+    )
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.user("u-jwt-google"),
+        value=LiteLLM_UserTable(user_id="u-jwt-google", user_role="internal_user"),
+        model_type=LiteLLM_UserTable,
+    )
+    token: Final = _token({"sub": "u-jwt-google", "scope": "read"})
+    async def _empty_json_receive() -> dict[str, object]:
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    http_request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/models/gemini-latest:generateContent",
+            "headers": [(b"content-type", b"application/json")],
+            "query_string": b"",
+            "path_params": {"model_name": "gemini-latest"},
+            "endpoint": google_generate_content,
+            "route": SimpleNamespace(param_convertors={"model_name": object()}),
+        },
+        receive=_empty_json_receive,
+    )
+    safe_set_request_parsed_body(http_request, {})
+    host: Final = replace(
+        _host(
+            request_data={},
+            cache=cache,
+            prisma_client=MagicMock(spec=PrismaClient),
+            http_handler=_Jwks(),  # pyright: ignore[reportArgumentType]  # serves only the GET the host makes
+            api_key=token,
+        ),
+        litellm_jwtauth=jwt_auth,
+        llm_router=router,
+    )
+    settings: Final = RustAuthSettings(
+        {"enable_jwt_auth": True}, jwt_auth, core.HostFacts(master_key=None, premium=True, has_db=True)
+    )
+    auth_req: Final = core.request(
+        token, "/models/gemini-latest:generateContent", "POST", model="gemini-latest"
+    )
+    outcome: Final = await _core_outcome(
+        RustPlan.Jwt,
+        auth_req,
+        token,
+        settings,
+        host,
+        http_request,
+        {},
+        None,
+    )
+    assert outcome.denial is None
+    assert http_request.path_params["model_name"] == "gemini-2.5-pro"

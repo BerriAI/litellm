@@ -266,7 +266,7 @@ impl Family {
 
     /// A new series, carrying on from what this process's file already holds for it, as a
     /// `prometheus_client` child does when it is made again after a `remove`.
-    fn shared(
+    fn load_from_files(
         &mut self,
         files: &mut Files,
         values: &[String],
@@ -533,7 +533,7 @@ impl Store {
         if family.kept_names.is_empty() {
             let created = self.clock.wall();
             family.unlabeled = Some(match inner.files.as_mut() {
-                Some(files) => family.shared(files, &[], created)?,
+                Some(files) => family.load_from_files(files, &[], created)?,
                 None => family.fresh(created),
             });
         }
@@ -655,7 +655,7 @@ impl Store {
         if !(is_forwarding && family.spec.is_wrapped) && !family.series.contains_key(&values) {
             let created = self.clock.wall();
             let fresh = match inner.files.as_mut() {
-                Some(files) => family.shared(files, &values, created)?,
+                Some(files) => family.load_from_files(files, &values, created)?,
                 None => family.fresh(created),
             };
             family.series.insert(values.clone(), fresh);
