@@ -545,8 +545,11 @@ const EvaluationCard = ({ entry }: { entry: GuardrailInformation }) => {
 
   const guardrailProvider = entry.guardrail_provider ?? "presidio";
   const guardrailResponse = entry.guardrail_response;
-  const detailsRedacted = guardrailResponse === REDACTED_GUARDRAIL_RESPONSE;
-  const shownResponse = detailsRedacted ? undefined : guardrailResponse;
+  const responseRedacted = guardrailResponse === REDACTED_GUARDRAIL_RESPONSE;
+  const detailsRedacted = [guardrailResponse, entry.match_details, entry.classification].includes(
+    REDACTED_GUARDRAIL_RESPONSE,
+  );
+  const shownResponse = responseRedacted ? undefined : guardrailResponse;
   const classification = structuredClassification(entry.classification);
   const matchDetails = structuredMatchDetails(entry.match_details);
   const presidioEntities = Array.isArray(guardrailResponse) ? guardrailResponse : [];

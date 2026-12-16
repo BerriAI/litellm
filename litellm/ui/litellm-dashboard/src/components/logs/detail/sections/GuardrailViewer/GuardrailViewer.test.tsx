@@ -76,6 +76,14 @@ const redactedContentFilter: Partial<GuardrailInformation> = {
   masked_entity_count: { blocked_word: 1 },
 };
 
+const flaggedCustomRail: Partial<GuardrailInformation> = {
+  guardrail_name: "custom-rail",
+  guardrail_provider: "custom_guardrail",
+  guardrail_mode: "logging_only",
+  guardrail_status: "guardrail_flagged",
+  masked_entity_count: {},
+};
+
 describe("GuardrailViewer", () => {
   beforeEach(() => {
     vi.resetModules();
@@ -284,6 +292,23 @@ describe("GuardrailViewer", () => {
     expect(screen.queryByText("Error")).not.toBeInTheDocument();
     expect(screen.queryByText("Raw Guardrail Response")).not.toBeInTheDocument();
   });
+
+  it.each([["match_details"], ["classification"]])(
+    "shows the redaction note when only %s was redacted and there is no guardrail_response",
+    async (field) => {
+      const user = userEvent.setup();
+      const data = {
+        ...makeGuardrailInformation(flaggedCustomRail),
+        guardrail_response: null,
+        [field]: "redacted-by-litellm",
+      };
+      renderWithProviders(<GuardrailViewer data={data} />);
+
+      await user.click(screen.getByText("custom-rail"));
+
+      expect(screen.getByText("Details hidden (message redaction is on)")).toBeInTheDocument();
+    },
+  );
 
   it("still renders structured match_details and classification after expanding", async () => {
     const user = userEvent.setup();
