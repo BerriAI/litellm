@@ -12465,6 +12465,47 @@ def test_openai_stream_with_two_choices_finishes_each_choice_once_with_its_own_r
     ) == [(0, "stop"), (1, "length")], emitted
 
 
+@pytest.mark.parametrize(
+    ("silent_first_choice", "sibling_delta", "choice_zero_finishes_first"),
+    [
+        pytest.param(0, {}, False, id="beside-unfinished-choice-0"),
+        pytest.param(0, {"content": "!"}, False, id="beside-unfinished-choice-0-with-text"),
+        pytest.param(1, {}, False, id="beside-another-later-choice"),
+        pytest.param(1, {}, True, id="beside-another-later-choice-after-choice-0-finished"),
+    ],
+)
+def test_openai_stream_finishes_a_later_choice_packed_behind_a_choice_with_nothing_to_say(
+    logging_obj: Logging, silent_first_choice: int, sibling_delta: dict[str, str], choice_zero_finishes_first: bool
+) -> None:
+    choice_zero_finish: Final = _openai_chat_chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}])
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]
+                )
+                for index in (0, 1, 2)
+            ),
+            *([choice_zero_finish] if choice_zero_finishes_first else []),
+            _openai_chat_chunk(
+                [
+                    {"index": silent_first_choice, "delta": {}, "finish_reason": None},
+                    {"index": 2, "delta": sibling_delta, "finish_reason": "length"},
+                ]
+            ),
+            *([] if choice_zero_finishes_first else [choice_zero_finish]),
+            _openai_chat_chunk([{"index": 1, "delta": {}, "finish_reason": "stop"}]),
+        ),
+    )
+
+    assert sorted(
+        (choice.index, choice.finish_reason)
+        for choice in chain.from_iterable(chunk.choices for chunk in emitted)
+        if choice.finish_reason
+    ) == [(0, "stop"), (1, "stop"), (2, "length")], emitted
+
+
 def _completion_chunk(
     text: str, finish_reason: str | None, choice_extras: Mapping[str, object] = MappingProxyType({})
 ) -> Completion:
