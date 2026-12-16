@@ -13,11 +13,13 @@ from litellm.proxy.guardrails.guardrail_hooks.content_text import (
     content_to_text,
     is_all_text_parts,
 )
+from litellm.types.proxy.guardrails.guardrail_hooks.headroom import HeadroomCompressionMode
 
 ROW_KEYS: Final = ("messages", "input")
 _REWRITABLE_KEYS: Final = (*ROW_KEYS, "system", "instructions", "tools", "tool_choice")
 _SENT_KEYS: Final = (*_REWRITABLE_KEYS, "model", "max_tokens", "max_output_tokens", "stream")
 _ANTHROPIC_BETA: Final = "anthropic-beta"
+_TOOL_CREDENTIAL_KEYS: Final = ("authorization", "headers")
 _STAT_KEYS: Final = (
     "tokens_before",
     "tokens_after",
@@ -103,6 +105,15 @@ def gateway_session_id(
     return f"litellm-{hashlib.sha256(identity.encode('utf-8')).hexdigest()[:32]}"
 
 
+def _carries_credentials(tool: object) -> bool:
+    fields: Final = as_str_mapping(tool) or {}
+    return any(key in fields for key in _TOOL_CREDENTIAL_KEYS)
+
+
+def carries_tool_credentials(tools: object) -> bool:
+    return any(map(_carries_credentials, as_object_list(tools) or ()))
+
+
 def client_anthropic_beta(request: Mapping[str, object]) -> str | None:
     proxy_request: Final = as_str_mapping(request.get("proxy_server_request"))
     headers: Final = as_str_mapping(proxy_request.get("headers")) if proxy_request else None
@@ -113,13 +124,14 @@ def client_anthropic_beta(request: Mapping[str, object]) -> str | None:
 def gateway_payload(
     request: Mapping[str, object],
     model: str | None,
+    mode: HeadroomCompressionMode,
     session_id: str | None,
     client_beta: str | None,
 ) -> Mapping[str, object]:
     return {
         **{key: request[key] for key in _SENT_KEYS if key in request},
         **({"model": model} if model else {}),
-        "config": {"mode": "lossless", **({"session_id": session_id} if session_id else {})},
+        "config": {"mode": mode, **({"session_id": session_id} if session_id else {})},
         "gateway": {
             "can_redrive": False,
             "can_relay_response": False,

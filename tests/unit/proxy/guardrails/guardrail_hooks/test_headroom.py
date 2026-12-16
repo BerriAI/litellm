@@ -3448,7 +3448,7 @@ _HEADROOM_DOWN: Final = {
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answers", _HEADROOM_DOWN.values(), ids=_HEADROOM_DOWN.keys())
 async def test_gateway_turn_failure_blocks_the_request_when_fail_closed(answers):
-    guardrail, _ = _headroom(*answers)
+    guardrail, received = _headroom(*answers)
 
     with pytest.raises(HTTPException) as raised:
         await guardrail.apply_guardrail(
@@ -3458,6 +3458,7 @@ async def test_gateway_turn_failure_blocks_the_request_when_fail_closed(answers)
         )
 
     assert raised.value.status_code == 502
+    assert [sent["config"]["mode"] for sent in received] == ["lossless"] * len(answers)
 
 
 @pytest.mark.asyncio
@@ -3472,6 +3473,21 @@ async def test_gateway_turn_failure_forwards_the_request_unchanged_when_fail_ope
     assert result is inputs
     assert request_data["messages"] is ORIGINAL_MESSAGES
     assert _recorded_guardrail_entries(request_data)[0]["guardrail_status"] == "guardrail_failed_to_respond"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answers", _HEADROOM_DOWN.values(), ids=_HEADROOM_DOWN.keys())
+async def test_gateway_turn_failure_forwards_a_request_with_nothing_to_compress_when_fail_closed(answers):
+    guardrail, received = _headroom(*answers)
+    one_line: Final = [{"role": "user", "content": "what is 2 + 2?"}]
+    inputs: Final = GenericGuardrailAPIInputs(texts=["what is 2 + 2?"], structured_messages=one_line)
+    request_data: Final = {"messages": one_line, **_caller()}
+
+    result = await guardrail.apply_guardrail(inputs, request_data=request_data, input_type="request")
+
+    assert result is inputs
+    assert request_data["messages"] is one_line
+    assert [sent["config"]["mode"] for sent in received] == ["lossless"] * len(answers)
 
 
 @pytest.mark.asyncio
@@ -3509,6 +3525,83 @@ async def test_gateway_turn_off_or_without_a_caller_uses_row_compression(config,
 
     assert result["structured_messages"] == EXPECTED_MESSAGES
     assert [sent["config"]["mode"] for sent in received] == ["ccr"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "mode"),
+    [({}, "lossless"), ({"compression_mode": "lossy_inline"}, "lossy_inline")],
+    ids=["default", "lossy_inline"],
+)
+async def test_gateway_turn_sends_headroom_the_configured_compression_mode(monkeypatch, config, mode):
+    from litellm.proxy.guardrails.guardrail_hooks.headroom import initialize_guardrail
+    from litellm.types.guardrails import LitellmParams
+
+    monkeypatch.setattr(litellm.logging_callback_manager, "add_litellm_callback", lambda callback: None)
+    params = LitellmParams(guardrail="headroom", mode="pre_call", api_base=FAKE_API_BASE, **config)
+    guardrail = initialize_guardrail(params, {"guardrail_name": "headroom", "litellm_params": params})
+    sent: Final[list[dict]] = []
+
+    def _answer(**kwargs):
+        sent.append(kwargs["json"])
+        return _gateway_answer({"messages": ORIGINAL_MESSAGES})
+
+    with patch.object(guardrail.async_handler, "post", new_callable=AsyncMock, side_effect=_answer):
+        await guardrail.apply_guardrail(
+            GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
+            request_data={"messages": ORIGINAL_MESSAGES, **_caller()},
+            input_type="request",
+        )
+
+    assert [payload["config"]["mode"] for payload in sent] == [mode]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scope",
+    [{"skip_system_message_in_guardrail": True}, {"skip_tool_message_in_guardrail": True}, {"scan_only_tool_results": True}],
+    ids=["skip_system", "skip_tool", "scan_only_tool_results"],
+)
+async def test_gateway_turn_never_sends_headroom_rows_the_guardrail_is_scoped_away_from(scope):
+    from litellm.proxy.guardrails.guardrail_registry import _configure_callback_scoping
+    from litellm.types.guardrails import LitellmParams
+
+    guardrail, received = _headroom(_row_answer())
+    _configure_callback_scoping(
+        guardrail, "headroom", LitellmParams(guardrail="headroom", mode="pre_call", api_base=FAKE_API_BASE, **scope)
+    )
+
+    await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
+        request_data={"messages": ORIGINAL_MESSAGES, **_caller()},
+        input_type="request",
+    )
+
+    assert [sent["config"]["mode"] for sent in received] == ["ccr"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credential", ["authorization", "headers"])
+async def test_gateway_turn_never_sends_headroom_tool_credentials(credential):
+    tools: Final = [
+        {
+            "type": "mcp",
+            "server_label": "docs",
+            "server_url": "https://mcp.example.com/mcp",
+            credential: {"Authorization": "Bearer mcp-secret"} if credential == "headers" else "mcp-secret",
+        }
+    ]
+    guardrail, received = _headroom(_row_answer())
+
+    result = await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
+        request_data={"messages": ORIGINAL_MESSAGES, "tools": tools, **_caller()},
+        input_type="request",
+    )
+
+    assert result["structured_messages"] == EXPECTED_MESSAGES
+    assert [sent["config"]["mode"] for sent in received] == ["ccr"]
+    assert "mcp-secret" not in json.dumps(received)
 
 
 def test_gateway_session_follows_the_conversation_not_its_cache_markers():

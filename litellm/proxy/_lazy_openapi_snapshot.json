@@ -20491,6 +20491,16 @@
               "description": "Client secret of the gateway's Entra app registration, used to perform the On-Behalf-Of exchange. Falls back to the AGENT365_CLIENT_SECRET environment variable.",
               "title": "Client Secret"
             },
+            "compression_mode": {
+              "default": "lossless",
+              "description": "How Headroom compresses the gateway turn. 'lossless' never loses information, so it mostly shrinks tool schemas and leaves tool output as is. 'lossy_inline' also summarizes tool output, saving far more, with no way for the model to get the original back.",
+              "enum": [
+                "lossless",
+                "lossy_inline"
+              ],
+              "title": "Compression Mode",
+              "type": "string"
+            },
             "confidence_threshold": {
               "default": 0.5,
               "default_value": 0.5,
@@ -20834,7 +20844,7 @@
             },
             "gateway_turn": {
               "default": true,
-              "description": "Send Headroom the whole provider request and forward the request it returns, which keeps the provider's prompt cache warm and compresses Claude Code and Codex traffic. Needs headroom-ai 0.44.0 or later; an older Headroom is detected and served by per-message compression instead.",
+              "description": "Send Headroom the whole provider request and forward the request it returns, which keeps the provider's prompt cache warm and reaches Claude Code and Codex traffic. Needs headroom-ai 0.44.0 or later; an older Headroom is detected and served by per-message compression instead.",
               "title": "Gateway Turn",
               "type": "boolean"
             },

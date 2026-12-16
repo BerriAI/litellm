@@ -31,6 +31,11 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 )
 from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
 from litellm.litellm_core_utils.routing_common_utils import request_user_api_key_auth
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    effective_scan_only_tool_results_for_guardrail,
+    effective_skip_system_message_for_guardrail,
+    effective_skip_tool_message_for_guardrail,
+)
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]
@@ -48,6 +53,7 @@ from litellm.proxy.guardrails.guardrail_hooks.headroom.gateway_turn import (
     GatewayOutcome,
     Rewritten,
     Unsupported,
+    carries_tool_credentials,
     client_anthropic_beta,
     compression_stats,
     extra_headers_with_beta,
@@ -68,6 +74,7 @@ from litellm.types.integrations.custom_logger import (
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.guardrails.guardrail_hooks.headroom import (
     HEADROOM_REQUEST_CONTEXT_KEY,
+    HeadroomCompressionMode,
     HeadroomRequestContext,
 )
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, GuardrailStatus
@@ -370,6 +377,13 @@ class _CompressResult:
     ccr_hashes: frozenset[str] = frozenset()
 
 
+@dataclass(frozen=True, slots=True)
+class _GatewayTurnFailed:
+    failure: Failed
+    start_time: float
+    end_time: float
+
+
 def _build_headroom_retrieve_tool() -> dict[str, object]:
     return {
         "type": "function",
@@ -563,6 +577,7 @@ class HeadroomGuardrail(CustomGuardrail):
         timeout: float | None = None,
         ccr_retrieval: bool = True,
         gateway_turn: bool = True,
+        compression_mode: HeadroomCompressionMode = "lossless",
         async_handler: AsyncHTTPHandler | None = None,
     ):
         self.headroom_api_base = (api_base or get_secret_str("HEADROOM_API_BASE") or "").rstrip("/")
@@ -578,6 +593,7 @@ class HeadroomGuardrail(CustomGuardrail):
         )
         self.ccr_retrieval = ccr_retrieval
         self.gateway_turn = gateway_turn
+        self.compression_mode: HeadroomCompressionMode = compression_mode
         self._gateway_turn_retry_at = 0.0
         self.async_handler = async_handler or get_async_httpx_client(
             llm_provider=httpxSpecialProvider.GuardrailCallback,
@@ -776,13 +792,15 @@ class HeadroomGuardrail(CustomGuardrail):
         self,
         inputs: GenericGuardrailAPIInputs,
         request_data: dict[str, object],  # mutable-ok: the rewritten request is written back into request_data
-    ) -> GenericGuardrailAPIInputs | None:
+    ) -> GenericGuardrailAPIInputs | _GatewayTurnFailed | None:
         """Sends Headroom the provider request as the caller sent it and applies the request Headroom returns.
 
         None sends the request down the row path: a request with no caller is the auto-router's scratch
-        request, and a Headroom that 4xxs the turn predates it. The inputs returned keep the same
-        structured_messages object and carry no texts or tools, so no translation handler writes over
-        the rewritten request.
+        request, a Headroom that 4xxs the turn predates it, and a guardrail scoped away from system or tool
+        rows, or a tool carrying credentials, must not reach Headroom whole. A failed turn goes to the row path
+        too, which blocks or forwards it as a failed row call would, without calling Headroom again. The inputs
+        returned keep the same structured_messages object and carry no texts or tools, so no translation
+        handler writes over the rewritten request.
         """
         tenant: Final = _request_tenant(request_data)
         row_key: Final = next((key for key in ROW_KEYS if key in request_data), None)
@@ -791,12 +809,15 @@ class HeadroomGuardrail(CustomGuardrail):
             return None
         if not _is_object_list(rows) or not rows:
             return None
+        if self._scoped_away_from_rows() or carries_tool_credentials(request_data.get("tools")):
+            return None
 
         configured_model: Final = self.headroom_model or request_data.get("model")
         model: Final = configured_model if isinstance(configured_model, str) else None
         payload: Final = gateway_payload(
             request_data,
             model,
+            self.compression_mode,
             gateway_session_id(request_data, rows, model, tenant),
             client_anthropic_beta(request_data),
         )
@@ -814,16 +835,8 @@ class HeadroomGuardrail(CustomGuardrail):
                     _GATEWAY_TURN_RETRY_SECONDS,
                 )
                 return None
-            case Failed(error=error, detail=detail):
-                _ = self._handle_compress_failure([], error, dict(detail))
-                self._record_outcome(
-                    request_data,
-                    "guardrail_failed_to_respond",
-                    {"error": "headroom compression unavailable; request forwarded uncompressed"},
-                    start_time,
-                    end_time,
-                )
-                return inputs
+            case Failed():
+                return _GatewayTurnFailed(outcome, start_time, end_time)
             case Rewritten(body=body, anthropic_beta=anthropic_beta, stats=stats):
                 rewrites, dropped = request_rewrites(payload, body)
                 extra_headers: Final = extra_headers_with_beta(request_data.get("extra_headers"), anthropic_beta)
@@ -832,6 +845,31 @@ class HeadroomGuardrail(CustomGuardrail):
                 request_data.update({**rewrites, **({"extra_headers": extra_headers} if extra_headers else {})})
                 self._record_outcome(request_data, "success", stats, start_time, end_time)
                 return GenericGuardrailAPIInputs(structured_messages=inputs["structured_messages"])
+
+    def _after_failed_gateway_turn(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],  # mutable-ok: guardrail logging writes into request_data
+        turned: _GatewayTurnFailed,
+        had_rows_to_compress: bool,
+    ) -> GenericGuardrailAPIInputs:
+        if had_rows_to_compress:
+            _ = self._handle_compress_failure([], turned.failure.error, dict(turned.failure.detail))
+        self._record_outcome(
+            request_data,
+            "guardrail_failed_to_respond",
+            {"error": "headroom compression unavailable; request forwarded uncompressed"},
+            turned.start_time,
+            turned.end_time,
+        )
+        return inputs
+
+    def _scoped_away_from_rows(self) -> bool:
+        return (
+            effective_skip_system_message_for_guardrail(self)
+            or effective_skip_tool_message_for_guardrail(self)
+            or effective_scan_only_tool_results_for_guardrail(self)
+        )
 
     def _record_outcome(
         self,
@@ -915,10 +953,13 @@ class HeadroomGuardrail(CustomGuardrail):
             verbose_proxy_logger.debug("Headroom: background request; skipping compression")
             return inputs
 
-        if self.gateway_turn and time.monotonic() >= self._gateway_turn_retry_at:
-            turned: Final = await self._apply_gateway_turn(inputs, request_data)
-            if turned is not None:
-                return turned
+        turned: Final = (
+            await self._apply_gateway_turn(inputs, request_data)
+            if self.gateway_turn and time.monotonic() >= self._gateway_turn_retry_at
+            else None
+        )
+        if turned is not None and not isinstance(turned, _GatewayTurnFailed):
+            return turned
 
         structured_messages: Final = inputs.get("structured_messages")
         if not _is_object_list(structured_messages) or not structured_messages:
@@ -942,6 +983,8 @@ class HeadroomGuardrail(CustomGuardrail):
         )
         protected_indices: Final = _protected_indices(messages, raw_retrieve_call_ids)
         compressible: Final = [m for i, m in enumerate(messages) if i not in protected_indices]
+        if isinstance(turned, _GatewayTurnFailed):
+            return self._after_failed_gateway_turn(inputs, request_data, turned, bool(compressible))
         if not compressible:
             return inputs
 

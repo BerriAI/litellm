@@ -41666,6 +41666,13 @@ export interface components {
              */
             client_secret?: string | null;
             /**
+             * Compression Mode
+             * @description How Headroom compresses the gateway turn. 'lossless' never loses information, so it mostly shrinks tool schemas and leaves tool output as is. 'lossy_inline' also summarizes tool output, saving far more, with no way for the model to get the original back.
+             * @default lossless
+             * @enum {string}
+             */
+            compression_mode: "lossless" | "lossy_inline";
+            /**
              * Confidence Threshold
              * @description Only block or mask when detection confidence >= this value; below threshold, allow or log_only.
              * @default 0.5
@@ -41824,7 +41831,7 @@ export interface components {
             gateway_name?: string | null;
             /**
              * Gateway Turn
-             * @description Send Headroom the whole provider request and forward the request it returns, which keeps the provider's prompt cache warm and compresses Claude Code and Codex traffic. Needs headroom-ai 0.44.0 or later; an older Headroom is detected and served by per-message compression instead.
+             * @description Send Headroom the whole provider request and forward the request it returns, which keeps the provider's prompt cache warm and reaches Claude Code and Codex traffic. Needs headroom-ai 0.44.0 or later; an older Headroom is detected and served by per-message compression instead.
              * @default true
              */
             gateway_turn: boolean;
