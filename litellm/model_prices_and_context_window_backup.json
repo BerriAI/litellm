@@ -81491,7 +81491,7 @@
         ]
     },
     "decisionmodels/s1-fast": {
-        "input_cost_per_token": 3.2e-08,
+        "input_cost_per_token": 3.4e-8,
         "litellm_provider": "decisionmodels",
         "max_input_tokens": 16192,
         "mode": "evaluation",
@@ -81499,7 +81499,7 @@
         "source": "https://api.decisionmodels.io/v1/models"
     },
     "decisionmodels/s1-pro": {
-        "input_cost_per_token": 9.7e-08,
+        "input_cost_per_token": 1.03e-7,
         "litellm_provider": "decisionmodels",
         "max_input_tokens": 8192,
         "mode": "evaluation",
@@ -81507,7 +81507,7 @@
         "source": "https://api.decisionmodels.io/v1/models"
     },
     "decisionmodels/reax-1": {
-        "input_cost_per_token": 9.7e-08,
+        "input_cost_per_token": 1.03e-7,
         "litellm_provider": "decisionmodels",
         "max_input_tokens": 8192,
         "mode": "evaluation",
