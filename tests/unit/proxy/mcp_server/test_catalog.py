@@ -1394,8 +1394,15 @@ _BYOK: Final = MCPServer(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("server", [pytest.param(_STATIC, id="static-api-key"), pytest.param(_BYOK, id="stored-byok")])
 @pytest.mark.parametrize("served_to_the_model", [pytest.param(..., id="rest"), pytest.param(None, id="chat")])
+@pytest.mark.parametrize(
+    "listing_on_record",
+    [pytest.param(True, id="tools-list-on-this-worker"), pytest.param(False, id="tools-list-on-another-worker")],
+)
 async def test_a_tool_only_mcp_apps_sessions_were_listed_is_refused_to_a_call_without_the_ui_capability(
-    monkeypatch: pytest.MonkeyPatch, server: MCPServer, served_to_the_model: EllipsisType | None
+    monkeypatch: pytest.MonkeyPatch,
+    server: MCPServer,
+    served_to_the_model: EllipsisType | None,
+    listing_on_record: bool,
 ) -> None:
     called_tools: Final[list[str]] = []
     manager: Final = MCPServerManager(
@@ -1411,7 +1418,11 @@ async def test_a_tool_only_mcp_apps_sessions_were_listed_is_refused_to_a_call_wi
     )
     try:
         await catalog.get_filtered_server_tools(
-            server, context=context, allowed_mcp_servers=[server], prefetched_oauth_creds={}, record_listing=True
+            server,
+            context=context,
+            allowed_mcp_servers=[server],
+            prefetched_oauth_creds={},
+            record_listing=listing_on_record,
         )
     finally:
         active_mcp_request_ctx_var.reset(token)
