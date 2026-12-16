@@ -199,3 +199,23 @@ async def test_a_hit_on_an_entry_a_bridged_provider_wrote_serves_the_message_wit
 
     assert await lookup(cache, anthropic_messages, **_REQUEST, litellm_logging_obj=logging_obj) == message
     assert logging_obj.cached_model_prefix == "databricks/"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store", [store_response, store_verbatim])
+async def test_a_refreshed_reply_replaces_the_one_later_messages_requests_read(
+    monkeypatch: pytest.MonkeyPatch, store: Callable[..., None]
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=["anthropic_messages"])
+    monkeypatch.setattr(litellm, "cache", cache)
+    stale: Final = {"id": "msg_7", "type": "message", "content": [{"type": "text", "text": "stale"}]}
+    fresh: Final = {"id": "msg_8", "type": "message", "content": [{"type": "text", "text": "fresh"}]}
+    store(cache, stale, **_REQUEST, **_MESSAGES_ENDPOINT)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    refresh: Final = {**_REQUEST, "cache": {"no-cache": True}, "litellm_logging_obj": _logging()}
+
+    assert await lookup(cache, anthropic_messages, **refresh) is None
+    store(cache, fresh, **refresh)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    assert await lookup(cache, anthropic_messages, **_REQUEST, litellm_logging_obj=_logging()) == fresh

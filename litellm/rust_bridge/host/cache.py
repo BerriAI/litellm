@@ -44,8 +44,7 @@ def _lookup_cache_key(kwargs: Mapping[str, object]) -> Mapping[str, object]:
     from litellm.caching.caching_handler import LLMCachingHandler
 
     handler: Final = getattr(kwargs.get("litellm_logging_obj"), "llm_caching_handler", None)
-    preset_cache_key: Final = handler.preset_cache_key if isinstance(handler, LLMCachingHandler) else None
-    return {"cache_key": preset_cache_key} if preset_cache_key is not None else {}
+    return handler.known_cache_key_kwargs(kwargs) if isinstance(handler, LLMCachingHandler) else {}
 
 
 def store_response(

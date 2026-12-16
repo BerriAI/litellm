@@ -769,7 +769,7 @@ class LLMCachingHandler:
             logging_obj.reset_caching_details()
             with response_cache_phase("get"):
                 cached_result = litellm.cache.get_cache(
-                    **_CacheCallKwargs(**new_kwargs, **self._known_cache_key_kwargs(new_kwargs))
+                    **_CacheCallKwargs(**new_kwargs, **self.known_cache_key_kwargs(new_kwargs))
                 )
             if is_response_without_output(cached_result):
                 verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
@@ -873,7 +873,7 @@ class LLMCachingHandler:
         if self.should_store_result_in_cache(original_function=original_function, kwargs=call_kwargs):
             self._remember_lookup_cache_key(call_kwargs)
 
-    def _known_cache_key_kwargs(self, kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    def known_cache_key_kwargs(self, kwargs: Mapping[str, object]) -> Mapping[str, object]:
         if "cache_key" in kwargs:
             return {}
         if self.preset_cache_key is not None:
@@ -1560,7 +1560,7 @@ class LLMCachingHandler:
         parent_otel_span: Final = get_parent_otel_span_from_kwargs(new_kwargs)
         new_kwargs["parent_otel_span"] = parent_otel_span
         # [OPTIONAL] ADD TO CACHE
-        lookup_cache_key: Final = self._known_cache_key_kwargs(new_kwargs)
+        lookup_cache_key: Final = self.known_cache_key_kwargs(new_kwargs)
         if self.should_store_result_in_cache(original_function=original_function, kwargs=new_kwargs):
             if (
                 isinstance(result, litellm.ModelResponse)
@@ -1621,7 +1621,7 @@ class LLMCachingHandler:
 
         if self.should_store_result_in_cache(original_function=self.original_function, kwargs=new_kwargs):
             with response_cache_phase("set"):
-                litellm.cache.add_cache(result, **new_kwargs, **self._known_cache_key_kwargs(new_kwargs))
+                litellm.cache.add_cache(result, **new_kwargs, **self.known_cache_key_kwargs(new_kwargs))
 
         return
 
