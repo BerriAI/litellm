@@ -92284,6 +92284,50 @@
             ]
         }
     },
+    "opencode_go/deepseek-v4.1-flash-fast": {
+        "litellm_provider": "opencode_go",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 6e-07,
+        "output_cost_per_token": 2.4e-06,
+        "cache_read_input_token_cost": 1.2e-08,
+        "max_output_tokens": 384000,
+        "max_input_tokens": 1000000,
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_vision": true,
+        "source": "https://opencode.ai/v2/docs/console/go/",
+        "off_peak_pricing": {
+            "input_cost_per_token": 3e-07,
+            "output_cost_per_token": 1.2e-06,
+            "cache_read_input_token_cost": 6e-09,
+            "windows": [
+                {
+                    "hours_utc": [
+                        "00:00-01:00",
+                        "04:00-06:00",
+                        "10:00-00:00"
+                    ],
+                    "weekdays": [
+                        1,
+                        2,
+                        3,
+                        4,
+                        5
+                    ]
+                },
+                {
+                    "hours_utc": "00:00-00:00",
+                    "weekdays": [
+                        6,
+                        7
+                    ]
+                }
+            ]
+        }
+    },
     "opencode_go/deepseek-v4-pro": {
         "litellm_provider": "opencode_go",
         "mode": "chat",
