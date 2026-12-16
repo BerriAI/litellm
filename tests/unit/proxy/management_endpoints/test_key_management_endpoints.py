@@ -21138,6 +21138,35 @@ async def test_execute_virtual_key_regeneration_stamps_settings_updated_at():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("send_invite_email", [True, False])
+async def test_execute_virtual_key_regeneration_keeps_send_invite_email_out_of_the_key_row(send_invite_email):
+    """send_invite_email is a request flag with no column on the key table, so writing it fails the rotation."""
+    from litellm.proxy._types import RegenerateKeyRequest
+    from litellm.proxy.management_endpoints.key_management_endpoints import (
+        _execute_virtual_key_regeneration,
+    )
+
+    mock_prisma_client = _make_regenerate_mock_prisma()
+
+    with _patch_regenerate_side_effects():
+        await _execute_virtual_key_regeneration(
+            prisma_client=mock_prisma_client,
+            key_in_db=_make_regenerate_existing_key(),
+            hashed_api_key="abc123",
+            key="abc123",
+            data=RegenerateKeyRequest(max_budget=42.0, send_invite_email=send_invite_email),
+            user_api_key_dict=_make_regenerate_user_api_key_dict(),
+            litellm_changed_by=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+        )
+
+    sent = mock_prisma_client.db.litellm_verificationtoken.update.call_args.kwargs["data"]
+    assert sent["max_budget"] == 42.0
+    assert "send_invite_email" not in sent
+
+
+@pytest.mark.asyncio
 async def test_block_key_stamps_settings_updated_at(monkeypatch):
     """Blocking a key is a config change, not spend activity."""
     from datetime import datetime, timezone
