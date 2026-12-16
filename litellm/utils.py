@@ -12952,7 +12952,7 @@ def get_non_default_transcription_params(kwargs: Mapping[str, object]) -> dict[s
     return filter_out_litellm_params(kwargs, excluding=OPENAI_TRANSCRIPTION_PARAMS)
 
 
-SPEECH_FIELDS_KEPT_FROM_PROVIDER: Final = ("stream_format",)
+SPEECH_FIELDS_KEPT_FROM_PROVIDER: Final = ("stream_format", "stream")
 SPEECH_REQUEST_FIELDS: Final = ("input", "voice", "instructions")
 OPENAI_SPEECH_FIELDS: Final = frozenset(("response_format", "speed"))
 SPEECH_KWARGS_KEPT_FROM_PROVIDER: Final = frozenset(

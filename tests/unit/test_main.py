@@ -8864,10 +8864,15 @@ def test_speech_openai_compatible_drops_provider_fields_named_in_additional_drop
 
 @pytest.mark.parametrize(
     "stream_format_fields",
-    [{"stream_format": "sse"}, {"extra_body": {"stream_format": "sse"}}],
-    ids=["top-level", "extra-body"],
+    [
+        {"stream_format": "sse"},
+        {"extra_body": {"stream_format": "sse"}},
+        {"extra_body": {"stream": True}},
+        {"extra_body": {"stream": True, "stream_format": "audio"}},
+    ],
+    ids=["top-level", "extra-body", "extra-body-stream", "extra-body-stream-and-format"],
 )
-def test_speech_openai_compatible_keeps_stream_format_from_the_provider(
+def test_speech_openai_compatible_keeps_streaming_fields_from_the_provider(
     respx_mock: respx.MockRouter, stream_format_fields: dict[str, object]
 ):
     route: Final = respx_mock.post("https://vllm.internal/v1/audio/speech").mock(
