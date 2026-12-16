@@ -128,6 +128,14 @@ def openai_error_param(exc: object) -> str | None:
     return _relayable_text(attribute_of(exc, "param")) or None
 
 
+def detail_error_param(detail: object) -> str | None:
+    match detail:
+        case {"param": str() as param}:
+            return _relayable_text(param) or None
+        case _:
+            return None
+
+
 def _relayable_text(carried: object) -> str:
     if not isinstance(carried, str) or carried == STRINGIFIED_NONE:
         return ""

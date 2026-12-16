@@ -197,6 +197,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     OverloadedProxyException,
     ProxyHeadersHTTPException,
     attribute_of,
+    detail_error_param,
     error_status_code,
     is_error_kind,
     openai_error_param,
@@ -1242,7 +1243,7 @@ def serialize_http_exception_detail(
         err: Final = detail.get("error")
         msg: Final = detail.get("message")
         if isinstance(err, str):
-            return (msg if isinstance(msg, str) and is_error_kind(err) else err), detail
+            return (msg if isinstance(msg, str) and msg.strip() and is_error_kind(err) else err), detail
         if isinstance(err, dict):
             nested_msg: Final = err.get("message")
             if isinstance(nested_msg, str):
@@ -1251,14 +1252,6 @@ def serialize_http_exception_detail(
             return msg, detail
         return json.dumps(detail, default=str), detail
     return str(detail), None
-
-
-def _http_exception_detail_param(detail: object) -> str | None:
-    match detail:
-        case {"param": str() as param}:
-            return param
-        case _:
-            return None
 
 
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(strict=True))
@@ -1351,7 +1344,7 @@ def proxy_exception_from_http_exception(exc: StarletteHTTPException, headers: di
     return ProxyException(
         message=message,
         type=openai_error_type(exc, error_status),
-        param=openai_error_param(exc) or _http_exception_detail_param(raw_detail),
+        param=openai_error_param(exc) or detail_error_param(raw_detail),
         code=error_status,
         provider_specific_fields=merged_fields,
         headers=under_caller_headers(relayable_headers(exc.headers or {}), headers),
@@ -1953,7 +1946,7 @@ def sse_error_payload(exc: BaseException) -> tuple[int, Mapping[str, object]]:
     error_obj: Final = {
         "message": message,
         "type": openai_error_type(exc, error_status),
-        "param": openai_error_param(exc) or _http_exception_detail_param(raw_detail),
+        "param": openai_error_param(exc) or detail_error_param(raw_detail),
         "code": str(error_status),
     }
     if not merged_fields:

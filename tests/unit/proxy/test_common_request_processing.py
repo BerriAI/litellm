@@ -3438,12 +3438,24 @@ class TestCommonRequestProcessingHelpers:
             ({"error": "invalid_request", "message": "Use api_base instead"}, "Use api_base instead"),
             ({"error": "Violated tool policy", "message": "Tool(s) x are blocked by policy."}, "Violated tool policy"),
             ({"error": "invalid_request"}, "invalid_request"),
+            ({"error": "invalid_request", "message": " "}, "invalid_request"),
         ],
     )
     async def test_serialize_http_exception_detail_answers_message_only_beside_an_error_kind(
         self, detail: dict[str, str], message: str
     ) -> None:
         assert serialize_http_exception_detail(detail) == (message, detail)
+
+    @pytest.mark.parametrize(("param", "answered_param"), [(" model ", "model"), ("None", None), ("", None)])
+    async def test_http_exception_detail_param_answers_trimmed_or_null(
+        self, param: str, answered_param: str | None
+    ) -> None:
+        rejected: Final = HTTPException(
+            status_code=400, detail={"error": "invalid_request", "message": "Bad field", "param": param}
+        )
+
+        assert proxy_exception_from_http_exception(rejected, {}).param == answered_param
+        assert sse_error_payload(rejected)[1]["param"] == answered_param
 
     async def test_proxy_exception_from_route_error_helper(self) -> None:
         """The shared route error -> ProxyException conversion keeps the status an exception
