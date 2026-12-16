@@ -431,6 +431,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
     attribute_or_none,
+    canonical_drop_params,
     dict_from_pairs,
     finite_cost,
     get_litellm_metadata_from_kwargs,
@@ -21121,8 +21122,10 @@ async def update_config(
             if config_info.general_settings is not None
             else {}
         )
-        raw_litellm_settings: Final[Mapping[str, JsonValue]] = _CONFIG_SECTION_VALUES.validate_python(
-            config_info.litellm_settings if config_info.litellm_settings is not None else {}
+        raw_litellm_settings: Final = canonical_drop_params(
+            _CONFIG_SECTION_VALUES.validate_python(
+                config_info.litellm_settings if config_info.litellm_settings is not None else {}
+            )
         )
         incoming_success_callback: Final = raw_litellm_settings.get("success_callback")
         updated_litellm_settings: Final[Mapping[str, JsonValue]] = _CONFIG_SECTION_VALUES.validate_python(

@@ -448,6 +448,14 @@ def apply_best_effort_alias(
         params.setdefault("drop_params", params.pop("best_effort"))
 
 
+def canonical_drop_params(params: Mapping[str, _Value]) -> Mapping[str, _Value]:
+    if "best_effort" not in params:
+        return params
+    normalized: Final = dict(params)
+    apply_best_effort_alias(normalized)
+    return normalized
+
+
 def normalize_drop_params(value: object, *, best_effort: object = None) -> bool | None:
     return lax_bool(value if value is not None else best_effort)
 

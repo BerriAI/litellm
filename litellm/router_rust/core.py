@@ -60,6 +60,7 @@ from litellm.litellm_core_utils.batch_utils import VECTOR_STORE_AND_CONTAINER_CA
 from litellm.litellm_core_utils.core_helpers import (
     apply_best_effort_alias,
     as_str_mapping,
+    canonical_drop_params,
     get_parent_otel_span_from_kwargs,
     lax_bool,
     without,
@@ -5881,9 +5882,10 @@ class _Driver:
     ) -> Mapping[str, object]:
         """The request as the attempt sends it: with the params a fallback's dict target sets (``kwargs.update``)."""
         request: Final = self._request if inherited is None else inherited
-        params: Final = as_str_mapping(step.get("params"))
-        if params is None:
+        target: Final = as_str_mapping(step.get("params"))
+        if target is None:
             return request
+        params: Final = canonical_drop_params(target)
         policy: Final = semantic_cache_policy(self._request) if "cache" in params else None
         if policy is None:
             return {**request, **params}
