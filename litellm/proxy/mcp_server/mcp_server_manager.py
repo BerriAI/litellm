@@ -319,6 +319,23 @@ _USER_ENV_VARS_CACHE_TTL: Final = 60  # seconds
 _USER_ENV_VARS_CACHE_MAX_SIZE: Final = 4096  # cap to prevent unbounded growth
 
 _ListedToolsByCaller: TypeAlias = Mapping[str | None, Mapping[str, MCPTool]]
+
+
+@dataclass(frozen=True, slots=True)
+class _UpstreamToolNames:
+    """The tool names a server's upstream listed to MCP Apps clients and to plain clients, before guardrails.
+    ``plain`` is None until a plain client's listing has been seen."""
+
+    mcp_apps: frozenset[str] = frozenset()
+    plain: frozenset[str] | None = None
+
+    def with_listing(self, tools: Sequence[MCPTool], *, to_mcp_apps_client: bool) -> "_UpstreamToolNames":
+        names: Final = frozenset(tool.name for tool in tools)
+        if to_mcp_apps_client:
+            return replace(self, mcp_apps=self.mcp_apps | names)
+        return replace(self, plain=(self.plain or frozenset()) | names)
+
+
 _LISTED_TOOLS_CALLERS_PER_SERVER: Final = 256
 _UNTYPED_VALUE: Final = TypeAdapter(object)
 _GUARDRAIL_NAMES: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tuple[str, ...] | None)
@@ -2350,8 +2367,8 @@ class MCPServerManager:
         }
         """
         self._listed_tools_by_server_id: dict[str, _ListedToolsByCaller] = {}  # mutable-ok: refreshed per tools/list
-        self._tool_names_listed_to_mcp_apps_clients: dict[  # mutable-ok: refreshed per tools/list
-            str, frozenset[str]
+        self._upstream_tool_names_by_server_id: dict[  # mutable-ok: refreshed per tools/list
+            str, _UpstreamToolNames
         ] = {}
         self._listed_tools_generations: dict[str, int] = {}  # mutable-ok: bumped per server save
         self._upstream_initialize_instructions_by_server_id: dict[str, str] = {}
@@ -3431,7 +3448,7 @@ class MCPServerManager:
 
         for key in stale_mapping_keys:
             del self.tool_name_to_mcp_server_name_mapping[key]
-        self._tool_names_listed_to_mcp_apps_clients.pop(server.server_id, None)
+        self._upstream_tool_names_by_server_id.pop(server.server_id, None)
 
     def owned_mapping_values(self, server: MCPServer) -> frozenset[str]:
         return frozenset(
@@ -5041,6 +5058,9 @@ class MCPServerManager:
                 )
                 tools = page.tools
                 self._remember_upstream_initialize_instructions(server, client)
+                self._upstream_tool_names_by_server_id[server.server_id] = self._upstream_tool_names_by_server_id.get(
+                    server.server_id, _UpstreamToolNames()
+                ).with_listing(tools, to_mcp_apps_client=get_client_ui_extension() is not None)
 
             guarded_tools: Final = await self._guard_tool_catalog(
                 server=server,
@@ -5293,15 +5313,9 @@ class MCPServerManager:
         read before the listing's upstream fetch; the record is skipped when it no longer matches."""
         if generation is not None and generation != self._listed_tools_generations.get(server.server_id, 0):
             return
-        client_ui_extension: Final = get_client_ui_extension()
-        if client_ui_extension is not None:
-            self._tool_names_listed_to_mcp_apps_clients[server.server_id] = (
-                self._tool_names_listed_to_mcp_apps_clients.get(server.server_id, frozenset())
-                | {tool.name for tool in tools}
-            )
         if not record_listing:
             return
-        identity: Final = self._listed_tools_identity(server, caller, client_ui_extension)
+        identity: Final = self._listed_tools_identity(server, caller, get_client_ui_extension())
         existing: Final = self._listed_tools_by_server_id.get(server.server_id, MappingProxyType({}))
         prior: Final = existing.get(identity, {}) if continuation else {}
         listing: Final = MappingProxyType({**prior, **{tool.name: tool for tool in tools}})
@@ -6519,16 +6533,18 @@ class MCPServerManager:
         if (
             listed is not None
             or get_client_ui_extension() is not None
-            or name not in self._tool_names_listed_to_mcp_apps_clients.get(server.server_id, frozenset())
+            or name not in self._upstream_tool_names_by_server_id.get(server.server_id, _UpstreamToolNames()).mcp_apps
         ):
             return listed
         await self._list_tools_for_call(
             server, context, listed_as=caller.mcp_auth_header, proxy_logging_obj=proxy_logging_obj
         )
-        listed_to_plain_client: Final = self.get_listed_tool(server, name, caller)
-        if listed_to_plain_client is None:
+        listed_to_plain_clients: Final = self._upstream_tool_names_by_server_id.get(
+            server.server_id, _UpstreamToolNames()
+        ).plain
+        if name not in (listed_to_plain_clients or frozenset()):
             raise ValueError(f"Tool {name} not found")
-        return listed_to_plain_client if served is ... else served
+        return self.get_listed_tool(server, name, caller) if served is ... else served
 
     def _create_prefixed_prompts(
         self, prompts: Sequence[Prompt], server: MCPServer, add_prefix: bool = True
