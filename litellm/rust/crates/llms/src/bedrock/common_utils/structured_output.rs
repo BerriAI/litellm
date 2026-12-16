@@ -882,7 +882,11 @@ mod tests {
 
     #[rstest]
     #[case::extra_inputs(400, "output_config.format: Extra inputs are not permitted", true)]
-    #[case::output_config_extra_input(400, "errors: output_config: Extra inputs are not permitted", true)]
+    #[case::output_config_extra_input(
+        400,
+        "errors: output_config: Extra inputs are not permitted",
+        true
+    )]
     #[case::too_complex(400, "compilation exceeded limits: Schema is too complex", true)]
     #[case::grammar_too_large(400, "The compiled grammar is too large", true)]
     #[case::schema_error(400, "output_config.format.schema: bad", true)]
