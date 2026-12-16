@@ -1,5 +1,4 @@
-"""What one `copilot -p --output-format json` run did, read from the JSONL events it printed and the usage file it
-wrote with `--usage-output-file`.
+"""What one `copilot -p --output-format json` run did, read from the JSONL events it printed.
 
 The event shapes are Copilot CLI's own. `package-lock.json` pins the release, and a bump can add events, so an event
 type this module does not model is skipped, while one it does model is validated strictly and fails loudly when
@@ -115,31 +114,6 @@ _Event = Annotated[
 _EVENT: Final = TypeAdapter[_Event](_Event)
 
 
-class _Usage(_Frozen):
-    inputTokens: int
-    outputTokens: int
-    cacheReadTokens: int = 0
-    cacheWriteTokens: int = 0
-    reasoningTokens: int = 0
-
-
-class _ModelMetrics(_Frozen):
-    usage: _Usage
-
-
-class _UsageFile(_Frozen):
-    modelMetrics: Mapping[str, _ModelMetrics]
-
-
-@dataclass(frozen=True, slots=True)
-class TokenUsage:
-    input_tokens: int
-    output_tokens: int
-    cache_read_tokens: int
-    cache_write_tokens: int
-    reasoning_tokens: int
-
-
 @dataclass(frozen=True, slots=True)
 class ToolCall:
     name: str
@@ -164,7 +138,6 @@ class CopilotRun:
     tool_calls: tuple[ToolCall, ...]
     answer: str
     model_calls: int
-    usage: Mapping[str, TokenUsage]
     errors: tuple[CopilotError, ...]
     stderr: str
 
@@ -177,7 +150,7 @@ class CopilotRun:
         return tuple(call for call in self.tool_calls if call.mcp_server is not None)
 
 
-def copilot_run(*, exit_code: int, stdout: str, stderr: str, usage_json: str | None) -> CopilotRun:
+def copilot_run(*, exit_code: int, stdout: str, stderr: str) -> CopilotRun:
     events: Final = tuple(_EVENT.validate_json(line) for line in stdout.splitlines() if line.strip())
     answers: Final = tuple(
         event.data.content for event in events if isinstance(event, _AssistantMessage) and event.data.content.strip()
@@ -188,7 +161,6 @@ def copilot_run(*, exit_code: int, stdout: str, stderr: str, usage_json: str | N
         tool_calls=tuple(_tool_calls(events)),
         answer=answers[-1] if answers else "",
         model_calls=sum(1 for event in events if isinstance(event, _AssistantMessage)),
-        usage=_usage(usage_json),
         errors=tuple(
             CopilotError(message=event.data.message, status_code=event.data.statusCode)
             for event in events
@@ -218,21 +190,4 @@ def _tool_call(start: _ToolStartData, complete: _ToolCompleteData) -> ToolCall:
         exit_code=complete.shellExecution.exitCode if complete.shellExecution else None,
         mcp_server=start.mcpServerName,
         mcp_tool=start.mcpToolName,
-    )
-
-
-def _usage(usage_json: str | None) -> Mapping[str, TokenUsage]:
-    if not usage_json:
-        return MappingProxyType({})
-    return MappingProxyType(
-        {
-            model: TokenUsage(
-                input_tokens=metrics.usage.inputTokens,
-                output_tokens=metrics.usage.outputTokens,
-                cache_read_tokens=metrics.usage.cacheReadTokens,
-                cache_write_tokens=metrics.usage.cacheWriteTokens,
-                reasoning_tokens=metrics.usage.reasoningTokens,
-            )
-            for model, metrics in _UsageFile.model_validate_json(usage_json).modelMetrics.items()
-        }
     )

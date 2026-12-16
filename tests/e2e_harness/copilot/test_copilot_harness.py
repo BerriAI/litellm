@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import subprocess
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -7,7 +9,7 @@ from typing import Final
 
 import pytest
 from cli_harness.rate_limiter import RateBucket, RateLimiter
-from copilot.harness import McpServer, base_flags, copilot_harness, gateway_env
+from copilot.harness import BASE_FLAGS, McpServer, copilot_harness, gateway_env, run_in_own_process_group
 from copilot.setups import ModelSetup, Wire, with_expected_failures
 from pydantic import JsonValue, TypeAdapter
 
@@ -43,8 +45,8 @@ def test_each_wire_points_copilot_at_the_gateway_route_it_speaks(
     assert env["COPILOT_PROVIDER_API_KEY"] == "virtual-key"
 
 
-def test_the_shell_and_mcp_servers_never_see_the_gateway_key(tmp_path: Path) -> None:
-    hidden: Final = next(flag for flag in base_flags(tmp_path / "usage.json") if flag.startswith("--secret-env-vars="))
+def test_the_shell_and_mcp_servers_never_see_the_gateway_key() -> None:
+    hidden: Final = next(flag for flag in BASE_FLAGS if flag.startswith("--secret-env-vars="))
 
     assert "COPILOT_PROVIDER_API_KEY" in hidden.removeprefix("--secret-env-vars=").split(",")
 
@@ -76,3 +78,27 @@ def test_each_added_mcp_server_lands_in_copilots_user_config_next_to_the_others(
 def test_an_expected_failure_for_a_setup_that_does_not_exist_is_refused() -> None:
     with pytest.raises(ValueError, match="openai-responses"):
         _ = with_expected_failures({"openai-responses": "Copilot never sends this wire here"})
+
+
+def test_a_turn_that_times_out_takes_the_processes_it_started_down_with_it(tmp_path: Path) -> None:
+    pid_file: Final = tmp_path / "child.pid"
+    started_child: Final = f"sleep 60 >/dev/null 2>&1 & echo $! > {pid_file}; wait"
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        _ = run_in_own_process_group(
+            ("/bin/sh", "-c", started_child), cwd=tmp_path, env={"PATH": "/bin:/usr/bin"}, timeout_seconds=1
+        )
+
+    child: Final = int(pid_file.read_text())
+    assert _gone_within(child, seconds=5), f"the child {child} outlived the timed-out turn"
+
+
+def _gone_within(pid: int, *, seconds: float) -> bool:
+    deadline: Final = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.1)
+    return False
