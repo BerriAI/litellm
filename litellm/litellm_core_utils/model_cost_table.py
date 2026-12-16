@@ -133,7 +133,7 @@ def _due_prices(row: Mapping[str, object], now: datetime) -> Mapping[str, object
 
     overrides: Final = {name: row.get(name) for name in protected}
     updates: Final = without_overridden_price_variants(scheduled_prices, overrides)
-    return {name: value for name in scheduled_prices if _differs(row, name, value := updates.get(name))}
+    return {name: value for name, value in updates.items() if _differs(row, name, value)}
 
 
 def _differs(row: Mapping[str, object], name: str, value: object) -> bool:

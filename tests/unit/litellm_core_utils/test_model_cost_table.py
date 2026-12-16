@@ -244,3 +244,21 @@ def test_scheduled_tiers_are_billed_when_the_customer_registered_no_flat_rate() 
         after: Final = _billed()
 
     assert (before, after) == (_PROMO, 5.0)
+
+
+def test_a_scheduled_rate_masked_by_a_registered_flat_rate_leaves_the_rate_already_on_the_row() -> None:
+    reasoning: Final = "output_cost_per_reasoning_token"
+    publish(
+        {
+            **litellm.model_cost,
+            _MODEL: {**_scheduled_row({"effective_at": "2026-12-01T00:00:00Z", reasoning: 2.5}), reasoning: 1.5},
+        }
+    )
+    litellm.register_model({_MODEL: {"litellm_provider": "openai", "mode": "chat", "output_cost_per_token": 3.0}})
+
+    with time_machine.travel(_SWITCH - timedelta(hours=1), tick=False):
+        before: Final = litellm.get_model_info(_MODEL)[reasoning]
+    with time_machine.travel(_SWITCH, tick=False):
+        after: Final = litellm.get_model_info(_MODEL)[reasoning]
+
+    assert (before, after) == (1.5, 1.5)
