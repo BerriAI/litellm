@@ -161,8 +161,13 @@ class AzureOpenAIConfig(BaseConfig):
             "web_search_options",
             "prompt_cache_key",
             "store",
-            "service_tier",
+            *(["service_tier"] if self._is_known_openai_model(model) else []),
         ]
+
+    @staticmethod
+    def _is_known_openai_model(model: str) -> bool:
+        openai_name: Final = model.rsplit("/", 1)[-1].replace("gpt-35", "gpt-3.5")
+        return openai_name in litellm.open_ai_chat_completion_models
 
     @classmethod
     def requires_max_completion_tokens(cls, model: str) -> bool:
