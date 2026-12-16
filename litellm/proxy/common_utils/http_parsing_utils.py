@@ -261,6 +261,14 @@ def form_labelled_body_error(request: Request, error: Exception) -> Exception:
     )
 
 
+async def parse_json_route_body(request: Request) -> Any:  # noqa: ANN401  # any JSON value
+    """The parsed body of a route that only takes JSON, answering a form-labelled body auth already parsed with a 415."""
+    try:
+        return await request.json()
+    except RuntimeError as error:
+        raise form_labelled_body_error(request, error) from None
+
+
 async def read_json_route_body(request: Request) -> bytes:
     """The raw body of a route that only takes JSON, answering a form-labelled body auth already parsed with a 415."""
     try:
