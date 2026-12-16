@@ -4807,9 +4807,49 @@ def test_dropping_a_stale_tool_search_keeps_every_other_turn_as_it_was_sent() ->
         {"role": "user", "content": "And in Osaka?"},
     ]
 
-    kept: Final = without_stale_tool_search_results(messages, [{"name": "get_local_time"}])
+    kept: Final = without_stale_tool_search_results(
+        messages, [{"name": "tool_search_tool_regex"}, {"name": "get_local_time"}]
+    )
 
     assert kept == (messages[0], {"role": "assistant", "content": [weather_call]}, *messages[2:])
+
+
+@pytest.mark.parametrize(
+    ("search_tools", "keeps_search"),
+    [
+        pytest.param([], False, id="no_search_tool"),
+        pytest.param([{"name": "tool_search_tool_regex"}], True, id="same_search_tool"),
+        pytest.param([{"name": "tool_search_tool_bm25"}], True, id="other_search_tool"),
+    ],
+)
+def test_a_replayed_tool_search_is_sent_only_when_the_follow_up_offers_a_search_tool(
+    search_tools: list[dict[str, str]], keeps_search: bool
+) -> None:
+    search_use: Final = {
+        "type": "server_tool_use",
+        "id": "srvtoolu_01Search",
+        "name": "tool_search_tool_regex",
+        "input": {"pattern": "weather"},
+    }
+    search_result: Final = {
+        "type": "tool_search_tool_result",
+        "tool_use_id": "srvtoolu_01Search",
+        "content": {
+            "type": "tool_search_tool_search_result",
+            "tool_references": [{"type": "tool_reference", "tool_name": "get_weather"}],
+        },
+    }
+    weather_call: Final = {"type": "tool_use", "id": "toolu_01Weather", "name": "get_weather", "input": {"city": "Paris"}}
+    messages: Final = [
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {"role": "assistant", "content": [search_use, search_result, weather_call]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01Weather", "content": "18C"}]},
+    ]
+
+    kept: Final = without_stale_tool_search_results(messages, [*search_tools, {"name": "get_weather"}])
+
+    sent_assistant_content: Final = [search_use, search_result, weather_call] if keeps_search else [weather_call]
+    assert kept == (messages[0], {"role": "assistant", "content": sent_assistant_content}, messages[2])
 
 
 def test_a_replayed_tool_search_keeps_the_tools_it_found_that_the_follow_up_still_sends() -> None:
@@ -4840,7 +4880,9 @@ def test_a_replayed_tool_search_keeps_the_tools_it_found_that_the_follow_up_stil
         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01Weather", "content": "18C"}]},
     ]
 
-    kept: Final = without_stale_tool_search_results(messages, [{"name": "get_weather"}, {"name": "get_news"}])
+    kept: Final = without_stale_tool_search_results(
+        messages, [{"name": "tool_search_tool_regex"}, {"name": "get_weather"}, {"name": "get_news"}]
+    )
 
     assert kept == (
         messages[0],

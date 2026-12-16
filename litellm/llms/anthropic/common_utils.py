@@ -74,6 +74,7 @@ from litellm.types.llms.anthropic import (
     ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX,
     ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER,
     ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER,
+    ANTHROPIC_TOOL_SEARCH_TOOL_NAMES,
     ANTHROPIC_TOOL_SEARCH_TOOL_TYPES,
     LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS,
     AllAnthropicPassThroughMessageValues,
@@ -2164,12 +2165,17 @@ def _assistant_blocks(message: AllAnthropicPassThroughMessageValues) -> tuple[ob
     return parts_of(message["content"]) if message["role"] == "assistant" else ()
 
 
-def _results_with_unloaded_tools(
-    messages: Sequence[AllAnthropicPassThroughMessageValues], tool_names: frozenset[str]
+def _replayed_tool_search_results(
+    messages: Sequence[AllAnthropicPassThroughMessageValues],
 ) -> tuple[AnthropicToolSearchToolResultBlock, ...]:
     blocks: Final = chain.from_iterable(map(_assistant_blocks, messages))
-    results: Final = (result for result in map(anthropic_tool_search_result, blocks) if result is not None)
-    return tuple(result for result in results if not tool_names.issuperset(result.tool_names))
+    return tuple(result for result in map(anthropic_tool_search_result, blocks) if result is not None)
+
+
+def _is_stale_tool_search(result: AnthropicToolSearchToolResultBlock, tool_names: frozenset[str]) -> bool:
+    offers_tool_search: Final = not tool_names.isdisjoint(ANTHROPIC_TOOL_SEARCH_TOOL_NAMES)
+    found_tools_gone: Final = bool(result.tool_names) and tool_names.isdisjoint(result.tool_names)
+    return not offers_tool_search or found_tools_gone
 
 
 def _is_stale_tool_search_block(block: object, stale_ids: frozenset[str]) -> bool:
@@ -2247,19 +2253,22 @@ def without_stale_tool_search_results(
     """
     Leave out the tools a replayed tool search found that are no longer in ``tools``,
     and the whole search, its ``server_tool_use`` and its ``tool_search_tool_result``,
-    when none of them are left. Anthropic rejects such a history with "Tool reference
-    '<name>' not found in available tools", for example after a follow-up turn removes
-    a tool or sends none.
+    when none of them are left or ``tools`` offers no search tool. Anthropic rejects
+    a search whose tools are gone with "Tool reference '<name>' not found in available
+    tools", and Claude reads a search the request no longer offers as a call to a tool
+    it was never given.
     """
     tool_names: Final = frozenset(name for tool in tools if isinstance(name := message_field(tool, "name"), str))
-    unloaded: Final = _results_with_unloaded_tools(messages, tool_names)
-    if not unloaded:
+    results: Final = _replayed_tool_search_results(messages)
+    stale_ids: Final = frozenset(result.tool_use_id for result in results if _is_stale_tool_search(result, tool_names))
+    unloaded_tools: Final = frozenset(chain.from_iterable(result.tool_names for result in results)) - tool_names
+    if not stale_ids and not unloaded_tools:
         return tuple(messages)
     litellm.verbose_logger.debug(
-        "Leaving out the tools a replayed tool search found that this request no longer sends: %s",
-        sorted(frozenset(chain.from_iterable(result.tool_names for result in unloaded)) - tool_names),
+        "Leaving out replayed tool searches %s and the tools they found that this request no longer sends: %s",
+        sorted(stale_ids),
+        sorted(unloaded_tools),
     )
-    stale_ids: Final = frozenset(result.tool_use_id for result in unloaded if tool_names.isdisjoint(result.tool_names))
     return tuple(
         kept
         for message in messages
