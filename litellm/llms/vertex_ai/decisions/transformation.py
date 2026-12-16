@@ -17,6 +17,10 @@ _CREDENTIALS: Final[TypeAdapter[str | Mapping[str, JsonValue] | None]] = TypeAda
 )
 _OPTIONAL_TEXT: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
 _AUTH: Final = VertexBase()
+# Decisions is not served on single regions such as us-central1 (404 "Method not found"),
+# so an unset location must not fall back to get_vertex_region's us-central1 default
+# when the loaded cost map has no supported_regions for the model.
+_DEFAULT_LOCATION: Final = "global"
 _GOOGLE_AUTH_HEADERS: Final = frozenset({"authorization", "x-goog-api-key", "x-goog-user-project", "content-type"})
 
 
@@ -39,12 +43,17 @@ class VertexAIDecisionsConfig(GeminiDecisionsConfig):
     def validate_client_connection(self, api_base: str | None, api_key: str | None) -> None:
         return
 
+    def served_location(self, model: str, litellm_params: Mapping[str, object]) -> str | None:
+        return validate_vertex_location(
+            VertexBase.get_vertex_region(
+                VertexBase.safe_get_vertex_ai_location(litellm_params) or _DEFAULT_LOCATION, model
+            )
+        )
+
     def resolve_call_api_base(
         self, api_base: str | None, model: str, litellm_params: Mapping[str, object]
     ) -> str | None:
-        location: Final = validate_vertex_location(
-            VertexBase.get_vertex_region(VertexBase.safe_get_vertex_ai_location(litellm_params), model)
-        )
+        location: Final = self.served_location(model, litellm_params) or _DEFAULT_LOCATION
         project: Final = self._project(litellm_params) or self._access_token(litellm_params)[1]
         return join_api_base(
             api_base or get_vertex_base_url(location),

@@ -98,7 +98,6 @@ _SAFETY_IDENTIFIER_ADAPTER: Final[TypeAdapter[str | None]] = TypeAdapter(
     str | None, config=ConfigDict(title="safety_identifier")
 )
 _OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH: Final = 64
-_LOCATION_PRICED_PARAMS: Final = ("vertex_location", "vertex_ai_location")
 _OpenAIPromptCacheKey: TypeAlias = Annotated[str, Field(max_length=_OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH)]
 _PROMPT_CACHE_KEY_ADAPTER: Final[TypeAdapter[str | None]] = TypeAdapter(_OpenAIPromptCacheKey | None)
 _PROMPT_CACHE_OPTIONS_ADAPTER: Final[TypeAdapter[OpenAIDecisionPromptCacheOptionsFields]] = TypeAdapter(
@@ -867,6 +866,7 @@ def prepare_call(
             llm_provider=provider,
         )
     logging_obj: Final = kwargs.get("litellm_logging_obj")
+    served_location: Final = provider_config.served_location(canonical_model, kwargs)
     if isinstance(logging_obj, LiteLLMLoggingObj):
         logging_obj.update_from_kwargs(
             kwargs=dict(kwargs),
@@ -877,7 +877,7 @@ def prepare_call(
                 "input_cost_per_query": (
                     kwargs.get("input_cost_per_query") if provider in QUERY_PRICED_DECISIONS_PROVIDERS else None
                 ),
-                **{key: kwargs[key] for key in _LOCATION_PRICED_PARAMS if key in kwargs},
+                **({"vertex_location": served_location} if served_location is not None else {}),
             },
             custom_llm_provider=provider,
         )

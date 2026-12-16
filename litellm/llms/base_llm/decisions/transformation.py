@@ -717,6 +717,10 @@ class BaseDecisionsConfig(ABC):
     ) -> str | None:
         return api_base
 
+    def served_location(self, model: str, litellm_params: Mapping[str, object]) -> str | None:
+        """The provider location the call is sent to, when it changes the price (Vertex regional uplift)."""
+        return None
+
     def resolve_credential(
         self, api_key: str | None, api_base: str, litellm_params: Mapping[str, object]
     ) -> str | None:

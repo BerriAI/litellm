@@ -143,6 +143,48 @@ async def test_async_calls_mint_the_token_without_the_sync_path() -> None:
     assert headers["x-goog-user-project"] == "my-project"
 
 
+@pytest.mark.asyncio
+async def test_an_unset_location_bills_global_when_the_cost_map_lists_no_regions(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    row: Final = {
+        key: value
+        for key, value in litellm.model_cost["vertex_ai/gemini-decision-2"].items()
+        if key != "supported_regions"
+    }
+    monkeypatch.setitem(litellm.model_cost, "vertex_ai/gemini-decision-2", row)
+    route: Final = respx_mock.post(
+        "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/decisions"
+    ).respond(json=_ANSWER)
+
+    response: Final = await litellm.adecisions(
+        model="vertex_ai/gemini-decision-2",
+        input="cracked mug",
+        questions=_QUESTIONS,
+        api_key="caller-minted-token",
+        vertex_project="my-project",
+    )
+
+    assert route.called
+    assert float(response._hidden_params["response_cost"]) == pytest.approx(200 * float(row["input_cost_per_token"]))
+
+
+def test_an_unset_location_goes_to_global_when_the_cost_map_lists_no_regions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row_without_regions: Final = {
+        key: value
+        for key, value in litellm.model_cost["vertex_ai/gemini-decision-2"].items()
+        if key != "supported_regions"
+    }
+    monkeypatch.setitem(litellm.model_cost, "vertex_ai/gemini-decision-2", row_without_regions)
+    config: Final = VertexAIDecisionsConfig(vertex_auth=_StaticVertexAuth())
+
+    api_base: Final = config.resolve_call_api_base(None, "gemini-decision-2", {"vertex_project": "my-project"})
+
+    assert api_base == "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global"
+
+
 def test_a_custom_api_base_keeps_the_project_and_location_path() -> None:
     config: Final = VertexAIDecisionsConfig(vertex_auth=_StaticVertexAuth())
 
