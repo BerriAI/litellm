@@ -843,11 +843,12 @@ def test_nvidia_nim_rerank_callbacks_receive_no_headers_and_no_nested_credential
         200, json={"rankings": [{"index": 0, "logit": 1.0}]}
     )
     credential: Final = _runtime_built_credential("nvidia_nim")
+    documents: Final = [{"text": "hello", "key": "doc-1"}, {"text": "world", "key": "doc-2"}]
 
     litellm.rerank(
         model="nvidia_nim/ranking/nvidia/llama-3.2-nv-rerankqa-1b-v2",
         query="hello",
-        documents=["hello", "world"],
+        documents=documents,
         api_key=credential,
         api_base="https://nim.example",
         extra_headers={"x-gateway-auth": credential},
@@ -860,7 +861,7 @@ def test_nvidia_nim_rerank_callbacks_receive_no_headers_and_no_nested_credential
         threading.Event().wait(0.01)
     expected_params: Final = {
         "query": "hello",
-        "documents": ["hello", "world"],
+        "documents": documents,
         "return_documents": True,
         "extra_body": {"priority": "high", "upstreams": [{"name": "a"}]},
     }

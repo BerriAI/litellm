@@ -37,6 +37,7 @@ _PROVIDERS_RESOLVING_THEIR_OWN_RERANK_BASE: Final = (
 _NOT_RERANK_REQUEST_PARAMS: Final = frozenset(
     (*all_litellm_params, *GenericLiteLLMParams.model_fields, "headers", "extra_headers")
 )
+_RERANKED_CONTENT: Final = frozenset(("query", "documents"))
 _CREDENTIAL_NAMES: Final = SensitiveDataMasker(extra_sensitive_patterns=frozenset(("apikey",)), split_camel_case=True)
 
 
@@ -56,7 +57,7 @@ def _without_credentials(value: object) -> object:
 
 def _params_safe_to_log(optional_rerank_params: Mapping[str, object]) -> Mapping[str, object]:
     return {
-        name: _without_credentials(value)
+        name: value if name in _RERANKED_CONTENT else _without_credentials(value)
         for name, value in optional_rerank_params.items()
         if name not in _NOT_RERANK_REQUEST_PARAMS and not _CREDENTIAL_NAMES.is_sensitive_key(name)
     }
