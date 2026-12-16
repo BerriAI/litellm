@@ -781,6 +781,23 @@ OWN_PLUGIN_FILES: Final = {
 }
 
 
+def _assert_redacted(
+    rig: Rig, calls: Sequence[Call], guardrail: str, tokens: Mapping[str, str], *, exact: bool
+) -> None:
+    responses: Final = _burst(rig.proxy, calls)
+    captured: Final = rig.wire.drain()
+    for call, response in zip(calls, responses):
+        assert response.status_code == 200 and "accepted" in response.text, (call, response.text)
+        attempts = _attempts(captured, call.marker)
+        assert len(attempts) == 1, (call, attempts)
+        sent = json.dumps(attempts[0])
+        assert not [kind for kind, token in tokens.items() if token in sent], (call, sent)
+    for call in calls:
+        masked = _masked_types(_guardrail_runs(_spend_row(rig, call.marker)), guardrail)
+        assert masked <= tokens.keys(), (call, masked)
+        assert not exact or masked == tokens.keys(), (call, masked)
+
+
 @pytest.mark.parametrize("own", tuple(OWN_PLUGIN_FILES))
 @pytest.mark.parametrize("first", ("legacy-callback", "default-guardrail", "fresh-worker"))
 def test_bundled_detector_named_without_a_path_beside_an_own_plugin_file_redacts(
@@ -804,19 +821,13 @@ def test_bundled_detector_named_without_a_path_beside_an_own_plugin_file_redacts
     calls: Final = _calls_carrying(mixed.guardrail, f"github {GITHUB_TOKEN}\nown {spec.token}")
     with tool_rig(tmp_path, _peer, configure=_configure((*defaults, _guardrail(mixed)), callbacks=callbacks)) as rig:
         rig.wire.drain()
-        responses: Final = _burst(rig.proxy, calls)
-        captured: Final = rig.wire.drain()
-        for call, response in zip(calls, responses):
-            assert response.status_code == 200 and "accepted" in response.text, (call, response.text)
-            attempts = _attempts(captured, call.marker)
-            assert len(attempts) == 1, (call, attempts)
-            sent = json.dumps(attempts[0])
-            assert GITHUB_TOKEN not in sent and spec.token not in sent, (call, sent)
-        expected: Final = frozenset({GITHUB_DETECTED_AS, spec.detected_as})
-        for call in calls:
-            masked = _masked_types(_guardrail_runs(_spend_row(rig, call.marker)), mixed.guardrail)
-            assert masked <= expected, (call, masked)
-            assert first != "fresh-worker" or masked == expected, (call, masked)
+        _assert_redacted(
+            rig,
+            calls,
+            mixed.guardrail,
+            {GITHUB_DETECTED_AS: GITHUB_TOKEN, spec.detected_as: spec.token},
+            exact=first == "fresh-worker",
+        )
 
 
 @pytest.mark.parametrize("first", ("default-guardrail", "fresh-worker"))
@@ -836,17 +847,39 @@ def test_bundled_detector_named_with_a_missing_plugin_file_redacts_with_the_bund
     calls: Final = _calls_carrying(missing.guardrail, f"github {GITHUB_TOKEN}")
     with tool_rig(tmp_path, _peer, configure=_configure((*defaults, _guardrail(missing)))) as rig:
         rig.wire.drain()
-        responses: Final = _burst(rig.proxy, calls)
-        captured: Final = rig.wire.drain()
-        for call, response in zip(calls, responses):
-            assert response.status_code == 200 and "accepted" in response.text, (call, response.text)
-            attempts = _attempts(captured, call.marker)
-            assert len(attempts) == 1, (call, attempts)
-            assert GITHUB_TOKEN not in json.dumps(attempts[0]), (call, attempts[0])
-        for call in calls:
-            masked = _masked_types(_guardrail_runs(_spend_row(rig, call.marker)), missing.guardrail)
-            assert masked <= {GITHUB_DETECTED_AS}, (call, masked)
-            assert first != "fresh-worker" or masked == {GITHUB_DETECTED_AS}, (call, masked)
+        _assert_redacted(
+            rig, calls, missing.guardrail, {GITHUB_DETECTED_AS: GITHUB_TOKEN}, exact=first == "fresh-worker"
+        )
+
+
+@pytest.mark.parametrize("first", ("default-guardrail", "fresh-worker"))
+def test_bundled_detector_given_a_plugin_file_that_defines_another_selected_name_keeps_that_file_loaded(
+    tmp_path: Path, first: str
+) -> None:
+    spec: Final = OWN_PLUGIN_FILES["bundled-openai-copy"]
+    plugin: Final = tmp_path / spec.file_name
+    plugin.write_text(spec.source())
+    mislabeled: Final = Variant(
+        "hs-github-mislabeled",
+        {
+            "plugins_used": [
+                {"name": "GitHubTokenCustomDetector", "path": f"file://{plugin}"},
+                {"name": spec.class_name},
+            ]
+        },
+        frozenset(TOKENS),
+    )
+    defaults: Final = (_guardrail(VARIANTS["defaults"], default_on=True),) if first == "default-guardrail" else ()
+    calls: Final = _calls_carrying(mislabeled.guardrail, f"github {GITHUB_TOKEN}\nown {spec.token}")
+    with tool_rig(tmp_path, _peer, configure=_configure((*defaults, _guardrail(mislabeled)))) as rig:
+        rig.wire.drain()
+        _assert_redacted(
+            rig,
+            calls,
+            mislabeled.guardrail,
+            {GITHUB_DETECTED_AS: GITHUB_TOKEN, spec.detected_as: spec.token},
+            exact=first == "fresh-worker",
+        )
 
 
 PLAIN_NAME_PLUGINS: Final = {
