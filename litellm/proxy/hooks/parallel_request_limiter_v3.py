@@ -64,7 +64,6 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
-    embedding_input_type,
     embedding_media_source_images,
     instruction_text,
     split_media_for_tpm,
@@ -81,6 +80,7 @@ from litellm.litellm_core_utils.socket_logging import (
 from litellm.litellm_core_utils.token_counter import (
     count_embedding_input_tokens,
     count_pretokenized_input,
+    embedding_input_type,
     estimate_media_block_tokens,
     offload_token_count,
     split_embedding_input_tokens,
@@ -2403,7 +2403,7 @@ def estimate_precise_input_tokens(
             lambda: limiter.media_model_resolver(model or "", team_id),
             model,
             embedding_input_type(request),
-            embedding_media_source_images(request, embedding_input_type(request)),
+            embedding_media_source_images(request, embedding_input_type(request).camel_case_first),
         )
         if is_embedding_request
         else (None, 0)
@@ -3016,7 +3016,7 @@ def estimate_tokens_and_unpriced_media(
             lambda: _media_models(media_model_resolver, fallback_model or "", team_id),
             fallback_model,
             embedding_input_type(estimable_data),
-            embedding_media_source_images(estimable_data, embedding_input_type(estimable_data)),
+            embedding_media_source_images(estimable_data, embedding_input_type(estimable_data).camel_case_first),
         )
         if include_media and is_embedding_call
         else (original_input, 0, False)

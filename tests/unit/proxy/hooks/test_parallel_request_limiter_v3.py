@@ -1704,6 +1704,42 @@ async def test_a_data_uri_empiriolabs_reads_as_a_plain_string_is_refused_past_th
     assert exc_info.value.status_code == 429
 
 
+async def _oci_image_embedding_refused_past_the_key_tpm_limit(request_fields: Mapping[str, object]) -> bool:
+    oci_model: Final = next(
+        name if name.startswith("oci/") else f"oci/{name}"
+        for name, info in litellm.model_cost.items()
+        if info.get("litellm_provider") == "oci" and info.get("supports_embedding_image_input")
+    )
+    cache: Final = DualCache()
+    handler: Final = NativeLimiter(
+        internal_usage_cache=InternalUsageCache(cache), media_model_resolver=lambda _model, _team_id: (oci_model,)
+    )
+    try:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("oci-image-key"), tpm_limit=1_000),
+            cache=cache,
+            data={"model": "oci-image", "input": [_png_data_uri(512, 512, 60_000)], **request_fields},
+            call_type="aembedding",
+        )
+    except HTTPException as refusal:
+        return refusal.status_code == 429
+    return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_fields", "refused"),
+    [({"input_type": "image"}, False), ({"inputType": "image"}, True)],
+    ids=["input_type", "camel_case_input_type"],
+)
+async def test_an_oci_image_embedding_is_sized_for_the_key_tpm_limit_as_the_input_type_oci_receives(
+    monkeypatch: pytest.MonkeyPatch, request_fields: Mapping[str, object], refused: bool
+) -> None:
+    monkeypatch.delenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", raising=False)
+
+    assert await _oci_image_embedding_refused_past_the_key_tpm_limit(request_fields) is refused
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "request_fields",

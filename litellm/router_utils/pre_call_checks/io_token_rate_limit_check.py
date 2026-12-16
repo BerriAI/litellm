@@ -46,10 +46,12 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     OTPM_COUNTER_KEY,
     OTPM_RESERVED_KEY,
 )
-from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_input_type, embedding_instance_text
+from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_instance_text
 from litellm.litellm_core_utils.token_counter import (
+    EmbeddingInputType,
     count_pretokenized_input,
     deployment_openai_model,
+    embedding_input_type,
     offload_token_count,
     split_embedding_input_tokens,
 )
@@ -238,17 +240,14 @@ def _tokenizer_and_served_models(deployment: object) -> tuple[str, str]:
     return deployment_openai_model(deployment) or served, served
 
 
-def _sent_input_type(request_kwargs: Mapping[str, object], deployment: Mapping[str, object]) -> str | None:
+def _sent_input_type(request_kwargs: Mapping[str, object], deployment: Mapping[str, object]) -> EmbeddingInputType:
     params: Final = deployment.get("litellm_params")
     return embedding_input_type({**params, **request_kwargs} if is_str_keyed_mapping(params) else request_kwargs)
 
 
-def _countable_texts(text: object) -> tuple[str, ...] | None:
+def _countable_texts(text: object) -> tuple[str, ...]:
     items: Final = as_object_list(text)
-    if items is None:
-        instance_text: Final = embedding_instance_text(text)
-        return None if instance_text is None else (instance_text,)
-    return tuple(chain.from_iterable(map(_item_texts, items)))
+    return _item_texts(text) if items is None else tuple(chain.from_iterable(map(_item_texts, items)))
 
 
 def _item_texts(item: object) -> tuple[str, ...]:
@@ -267,34 +266,50 @@ def _estimate_input_tokens(
     if not request_kwargs:
         return 0
     messages: Final = request_kwargs.get("messages")
-    request_input: Final = None if messages is not None else request_kwargs.get("prompt") or request_kwargs.get("input")
-    pretokenized: Final = count_pretokenized_input(request_input)
-    if pretokenized is not None:
-        return pretokenized
+    messages_tokens: Final = (
+        0 if messages is None else _best_effort_tokens(partial(token_counter, model=model, messages=messages))
+    )
+    return messages_tokens + sum(
+        _request_input_tokens(request_kwargs.get(key), request_kwargs, deployment, model) for key in ("prompt", "input")
+    )
+
+
+def _best_effort_tokens(count: Callable[[], int]) -> int:
     # token_counter can raise from any of its tokenizer backends; this is a
     # best-effort estimate for the ITPM reservation and must never fail the
     # underlying request. Passing the deployment model name uses a model-specific
     # tokenizer when available, reducing the reservation over/under-estimate window
     # between pre-call and post-call reconcile.
     with contextlib.suppress(Exception):
-        text, media_tokens = (
-            split_embedding_input_tokens(
-                request_input,
-                partial(deployment_media_models, (deployment,)),
-                input_type=_sent_input_type(request_kwargs, deployment),
-                unmapped_reads_media=True,
-            )
-            if _itpm_counts_input_media.get()
-            else (request_input, 0)
-        )
-        texts: Final = _countable_texts(text)
-        text_tokens: Final = (
-            int(token_counter(model=model, messages=messages, text=text))
-            if texts is None
-            else sum(int(token_counter(model=model, text=item)) for item in texts)
-        )
-        return max(0, text_tokens + media_tokens)
+        return max(0, int(count()))
     return 0
+
+
+def _request_input_tokens(
+    value: object, request_kwargs: Mapping[str, object], deployment: Mapping[str, object], model: str
+) -> int:
+    if value is None:
+        return 0
+    pretokenized: Final = count_pretokenized_input(value)
+    if pretokenized is not None:
+        return pretokenized
+    return _best_effort_tokens(partial(_text_and_media_tokens, value, request_kwargs, deployment, model))
+
+
+def _text_and_media_tokens(
+    value: object, request_kwargs: Mapping[str, object], deployment: Mapping[str, object], model: str
+) -> int:
+    text, media_tokens = (
+        split_embedding_input_tokens(
+            value,
+            partial(deployment_media_models, (deployment,)),
+            input_type=_sent_input_type(request_kwargs, deployment),
+            unmapped_reads_media=True,
+        )
+        if _itpm_counts_input_media.get()
+        else (value, 0)
+    )
+    return sum(int(token_counter(model=model, text=item)) for item in _countable_texts(text)) + media_tokens
 
 
 def _model_max_output_tokens(model_name: str) -> int | None:
@@ -1001,9 +1016,15 @@ async def _raise_if_turn_input_passes_itpm(
     raise refusal
 
 
-def _estimate_key(deployment: Mapping[str, object]) -> tuple[str, tuple[str, ...]]:
+def _estimate_key(
+    deployment: Mapping[str, object], request_kwargs: Mapping[str, object]
+) -> tuple[str, tuple[str, ...], EmbeddingInputType]:
     tokenizer_model, _ = _tokenizer_and_served_models(deployment)
-    return tokenizer_model, deployment_media_models((deployment,))
+    return (
+        tokenizer_model,
+        deployment_media_models((deployment,)),
+        _sent_input_type(request_kwargs, deployment),
+    )
 
 
 def _passes_itpm_on_its_own(deployment: Mapping[str, object], estimated_input: int) -> bool:
@@ -1019,7 +1040,7 @@ async def async_deployments_the_request_fits(
 ) -> tuple[_DeploymentT, ...]:
     limited: Final = MappingProxyType(
         {
-            _estimate_key(deployment): deployment
+            _estimate_key(deployment, request_kwargs): deployment
             for deployment in deployments
             if get_deployment_io_token_limits(dict(deployment))[0] is not None
         }
@@ -1034,7 +1055,7 @@ async def async_deployments_the_request_fits(
     return tuple(
         deployment
         for deployment in deployments
-        if not _passes_itpm_on_its_own(deployment, estimated_input.get(_estimate_key(deployment), 0))
+        if not _passes_itpm_on_its_own(deployment, estimated_input.get(_estimate_key(deployment, request_kwargs), 0))
     )
 
 

@@ -816,6 +816,31 @@ def estimate_image_tokens(
 
 
 _EmbeddingInputT = TypeVar("_EmbeddingInputT")
+
+
+@dataclass(frozen=True, slots=True)
+class EmbeddingInputType:
+    snake_case: str | None = None
+    camel_case: str | None = None
+
+    @property
+    def camel_case_first(self) -> str | None:
+        return self.camel_case or self.snake_case
+
+
+NO_EMBEDDING_INPUT_TYPE: Final = EmbeddingInputType()
+
+
+def embedding_input_type(request: Mapping[str, object] | None) -> EmbeddingInputType:
+    if request is None:
+        return NO_EMBEDDING_INPUT_TYPE
+    snake_case: Final = request.get("input_type")
+    camel_case: Final = request.get("inputType")
+    return EmbeddingInputType(
+        snake_case if isinstance(snake_case, str) else None, camel_case if isinstance(camel_case, str) else None
+    )
+
+
 _BEDROCK_ASYNC_INVOKE_ROUTE: Final = "bedrock/async_invoke/"
 
 
@@ -926,7 +951,7 @@ def _is_twelvelabs_embedding_model(model: str) -> bool:
 def _data_uri_media_scope(
     model: str,
     media: Sequence[Mapping[str, object]],
-    input_type: str | None,
+    input_type: EmbeddingInputType,
     media_only_in_content: bool,
     *,
     unmapped_reads_media: bool,
@@ -940,7 +965,7 @@ def _data_uri_media_scope(
     if media_only_in_content and provider not in _OBJECT_ITEM_EMBEDDING_PROVIDERS:
         return None
     if provider == "bedrock":
-        return _bedrock_data_uri_media_scope(resolved_model, media, input_type)
+        return _bedrock_data_uri_media_scope(resolved_model, media, input_type.camel_case_first)
     if provider == "jina_ai":
         return "per_item"
     unmapped: Final = unmapped_reads_media and _missing_from_model_map(model)
@@ -952,7 +977,7 @@ def _data_uri_media_scope(
         case "voyage" | "empiriolabs":
             return "object_items"
         case "oci":
-            return "per_item" if input_type is not None and input_type.lower() == "image" else None
+            return "per_item" if (input_type.snake_case or "").lower() == "image" else None
         case _:
             return "per_item" if unmapped or provider in _PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS else None
 
@@ -968,7 +993,7 @@ def count_embedding_input_tokens(
     value: _EmbeddingInputT,
     media_models: Callable[[], Sequence[str]],
     fallback_model: str | None = None,
-    input_type: str | None = None,
+    input_type: EmbeddingInputType = NO_EMBEDDING_INPUT_TYPE,
     source_images: Sequence[Mapping[str, object]] = (),
     *,
     unmapped_reads_media: bool = False,
@@ -993,12 +1018,12 @@ def _count_embedding_input(
     value: _EmbeddingInputT,
     media_models: Callable[[], Sequence[str]],
     fallback_model: str | None,
-    input_type: str | None,
+    input_type: EmbeddingInputType,
     unmapped_reads_media: bool,
 ) -> tuple[_EmbeddingInputT, int, bool]:
     from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_strings_as_images
 
-    images: Final = embedding_strings_as_images(value) if input_type == "image" else None
+    images: Final = embedding_strings_as_images(value) if input_type.camel_case_first == "image" else None
     if images is None:
         return _count_embedding_media(value, media_models, fallback_model, input_type, unmapped_reads_media)
     models: Final = tuple(media_models())
@@ -1013,7 +1038,7 @@ def _count_embedding_media(
     value: _EmbeddingInputT,
     media_models: Callable[[], Sequence[str]],
     fallback_model: str | None,
-    input_type: str | None,
+    input_type: EmbeddingInputType,
     unmapped_reads_media: bool,
 ) -> tuple[_EmbeddingInputT, int, bool]:
     from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
@@ -1024,7 +1049,7 @@ def _count_embedding_media(
         split_embedding_object_media_for_tpm,
     )
 
-    read_as_text: Final = embedding_input_holds_media_read_as_text(value, input_type)
+    read_as_text: Final = embedding_input_holds_media_read_as_text(value, input_type.camel_case_first)
     text, media = split_embedding_media_for_tpm(value)
     if not media:
         return value, 0, read_as_text
@@ -1062,7 +1087,7 @@ def split_embedding_input_tokens(
     value: _EmbeddingInputT,
     media_models: Callable[[], Sequence[str]],
     fallback_model: str | None = None,
-    input_type: str | None = None,
+    input_type: EmbeddingInputType = NO_EMBEDDING_INPUT_TYPE,
     source_images: Sequence[Mapping[str, object]] = (),
     *,
     unmapped_reads_media: bool = False,

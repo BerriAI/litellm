@@ -2056,10 +2056,20 @@ async def test_each_chunk_of_a_contextualized_embedding_counts_toward_itpm() -> 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("field", "value"), [("input", ["hi"]), ("input", "hi"), ("prompt", ["hi"])])
-async def test_a_chat_request_counts_its_messages_toward_itpm_whatever_else_it_carries(field: str, value: object) -> None:
-    messages: Final = [{"role": "user", "content": "word " * 400}]
-    await _itpm_350_refusal(_memory_usage(), {"messages": messages, field: value}, opens_responses_socket=False)
+@pytest.mark.parametrize(
+    "request_fields",
+    [
+        {"messages": [{"role": "user", "content": "word " * 400}], "input": ["hi"]},
+        {"messages": [{"role": "user", "content": "word " * 400}], "input": "hi"},
+        {"messages": [{"role": "user", "content": "word " * 400}], "prompt": ["hi"]},
+        {"input": "word " * 400, "messages": []},
+        {"input": "word " * 400, "prompt": "hi"},
+        {"prompt": "word " * 400, "input": "hi"},
+    ],
+    ids=["messages_and_inputs", "messages_and_input", "messages_and_prompts", "input_and_messages", "input_and_prompt", "prompt_and_input"],
+)
+async def test_a_request_counts_every_input_field_it_carries_toward_itpm(request_fields: Mapping[str, object]) -> None:
+    await _itpm_350_refusal(_memory_usage(), request_fields, opens_responses_socket=False)
 
 
 @pytest.mark.asyncio
@@ -2433,14 +2443,14 @@ async def test_an_oci_data_uri_sent_without_the_image_input_type_counts_as_the_t
         await async_io_token_pre_call_check(_memory_usage(), deployment)
 
 
-async def _oci_image_deployment_refuses(request_fields: Mapping[str, object]) -> bool:
+async def _oci_deployment_refuses(configured: Mapping[str, object], request_fields: Mapping[str, object]) -> bool:
     set_io_token_rate_limit_request_kwargs(
         {"input": [_png_data_uri(512, 512, 60_000)], **request_fields, "metadata": {}},
         opens_responses_socket=False,
         metadata_channel="metadata",
     )
     deployment: Final = {
-        "litellm_params": {"model": _media_embedding_model("oci", "image"), "itpm": 10_000, "input_type": "image"},
+        "litellm_params": {"model": _media_embedding_model("oci", "image"), "itpm": 10_000, **configured},
         "model_info": {"id": f"oci-itpm-{uuid4().hex}"},
     }
     try:
@@ -2453,14 +2463,52 @@ async def _oci_image_deployment_refuses(request_fields: Mapping[str, object]) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("request_fields", "refused"),
-    [({}, False), ({"input_type": "search_document"}, True)],
-    ids=["configured_image", "request_overrides_it"],
+    ("configured", "request_fields", "refused"),
+    [
+        ({"input_type": "image"}, {}, False),
+        ({"input_type": "image"}, {"input_type": "search_document"}, True),
+        ({}, {"inputType": "image"}, True),
+        ({"input_type": "image"}, {"inputType": "search_document"}, False),
+    ],
+    ids=["configured_image", "request_overrides_it", "camel_case_image", "camel_case_text"],
 )
-async def test_an_oci_deployment_configured_for_images_counts_a_data_uri_as_the_input_type_oci_receives(
-    request_fields: Mapping[str, object], refused: bool
+async def test_an_oci_deployment_counts_a_data_uri_as_the_input_type_oci_receives(
+    configured: Mapping[str, object], request_fields: Mapping[str, object], refused: bool
 ) -> None:
-    assert await _oci_image_deployment_refuses(request_fields) is refused
+    assert await _oci_deployment_refuses(configured, request_fields) is refused
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "input_types", [("search_document", "image"), ("image", "search_document")], ids=["text_first", "image_first"]
+)
+async def test_an_image_goes_to_the_same_model_deployment_configured_to_read_it_as_an_image(
+    input_types: tuple[str, str],
+) -> None:
+    api_key: Final = f"<API_KEY>-{uuid4().hex}"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {
+                    "model": _media_embedding_model("oci", "image"),
+                    "api_key": api_key,
+                    "itpm": 10_000,
+                    "input_type": input_type,
+                },
+                "model_info": {"id": f"{input_type}-{api_key}"},
+            }
+            for input_type in input_types
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+
+    served: Final = [
+        await router.aembedding(model="limited", input=[_png_data_uri(512, 512, 60_000)], mock_response=[0.1])
+        for _ in range(10)
+    ]
+
+    assert {getattr(response, "_hidden_params", {}).get("model_id") for response in served} == {f"image-{api_key}"}
 
 
 _IMAGE_URL: Final = "https://example.com/cat.jpg"

@@ -288,11 +288,6 @@ def embedding_instance_text(value: object) -> str | None:
     return "\n".join(text for text in texts if isinstance(text, str))
 
 
-def embedding_input_type(request: Mapping[str, object] | None) -> str | None:
-    input_type: Final = (request.get("inputType") or request.get("input_type")) if request is not None else None
-    return input_type if isinstance(input_type, str) else None
-
-
 def embedding_input_holds_media_read_as_text(value: object, input_type: str | None) -> bool:
     reads_strings_as_media: Final = input_type in EMBEDDING_MEDIA_KINDS
     return any(
