@@ -16350,7 +16350,7 @@ def _if_chain_route(model: str, custom_llm_provider: str | None, text_completion
     if custom_llm_provider == "lemonade":
         return "lemonade"
     if custom_llm_provider == "ovhcloud" or model in litellm.ovhcloud_models:
-        return "with_provider_config"
+        return "ovhcloud"
     if custom_llm_provider == "custom":
         return "custom"
     if custom_llm_provider in litellm._custom_providers:
@@ -16493,6 +16493,23 @@ def test_cohere_calls_do_not_go_out_on_the_callers_client(provider: str) -> None
         )
 
     assert sent == []
+
+
+@pytest.mark.parametrize("provider", ["openai_like", "custom"])
+def test_an_ovhcloud_catalog_model_goes_to_ovhcloud_under_another_provider_name(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    key: Final = "-".join(["ovhcloud", "env", "key"])
+    monkeypatch.setenv("OVHCLOUD_API_KEY", key)
+    monkeypatch.delenv("OVHCLOUD_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "ovhcloud_models", {"ovhcloud/some-catalog-model"})
+
+    request: Final = _sent_request(monkeypatch, "ovhcloud/some-catalog-model", custom_llm_provider=provider)
+
+    assert (str(request.url), request.headers["authorization"]) == (
+        "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions",
+        f"Bearer {key}",
+    )
 
 
 def test_groq_key_set_on_litellm_reaches_groq_at_the_env_api_base(monkeypatch: pytest.MonkeyPatch) -> None:

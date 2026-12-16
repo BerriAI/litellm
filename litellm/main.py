@@ -367,6 +367,7 @@ from .llms.openai.transcriptions.handler import OpenAIAudioTranscription
 from .llms.openai.workload_identity import build_openai_client
 from .llms.openai_like.chat.handler import OpenAILikeChatHandler
 from .llms.openai_like.embedding.handler import OpenAILikeEmbeddingHandler
+from .llms.ovhcloud.chat.transformation import OVHCloudChatConfig
 from .llms.petals.completion import handler as petals_handler
 from .llms.predibase.chat.handler import PredibaseChatCompletion
 from .llms.replicate.chat.handler import completion as replicate_chat_completion
@@ -455,6 +456,7 @@ base_llm_http_handler = BaseLLMHTTPHandler()
 base_llm_aiohttp_handler = BaseLLMAIOHTTPHandler()
 sagemaker_chat_completion: Final = SagemakerChatHandler()
 heroku_transformation: Final = HerokuChatConfig()
+ovhcloud_transformation: Final = OVHCloudChatConfig()
 lemonade_transformation: Final = LemonadeChatConfig()
 
 MOCK_RESPONSE_TYPE = str | Exception | dict | ModelResponse | ModelResponseStream
@@ -2108,7 +2110,6 @@ _PROVIDERS_WITHOUT_SHARED_SESSION: Final = frozenset(
         "compactifai",
         "databricks",
         "bytez",
-        "ovhcloud",
     }
 )
 _PROVIDERS_WITHOUT_CALLER_CLIENT: Final = frozenset(
@@ -2180,6 +2181,10 @@ def _complete_with_provider_config(ctx: CompletionDispatchContext) -> _Completio
             additional_args={"headers": target.headers},
         )
     return response
+
+
+def _complete_ovhcloud(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    return _complete_with_provider_config(replace(ctx, provider_config=ovhcloud_transformation, shared_session=None))
 
 
 def _complete_azure_ai(
@@ -4552,7 +4557,7 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
             "lemonade": _complete_lemonade,
         }
     ),
-    _route_when(_routes_to_ovhcloud, _complete_with_provider_config),
+    _route_when(_routes_to_ovhcloud, _complete_ovhcloud),
     _exact_routes(
         {
             "custom": _complete_custom,
