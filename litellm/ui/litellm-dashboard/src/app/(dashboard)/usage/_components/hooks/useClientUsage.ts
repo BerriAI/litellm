@@ -15,7 +15,7 @@ interface ClientUsageOptions {
   endTime: Date | null;
   userId: string | null;
   teamId?: string | null;
-  client: UsageClient | null;
+  client: UsageClient | "all" | null;
 }
 
 const utcSecond = (time: number) => new Date(time).toISOString().slice(0, 19).replace("T", " ");

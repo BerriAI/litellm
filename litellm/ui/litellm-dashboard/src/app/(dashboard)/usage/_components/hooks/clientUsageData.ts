@@ -8,7 +8,13 @@ import {
 import i18n from "@/i18n/i18n";
 import type { components } from "@/lib/http/schema";
 import { extractPromptCacheTokens } from "@/utils/promptCacheUsage";
-import { isUserAgentTag, usageClientFromUserAgent, UsageClient } from "../components/overview/agentCatalog";
+import {
+  isUserAgentTag,
+  userAgentProduct,
+  usageClientFromUserAgent,
+  UsageClient,
+  type TagSummaryRow,
+} from "../components/overview/agentCatalog";
 
 type DailyData = components["schemas"]["DailySpendData"];
 type MetricWithMetadata = components["schemas"]["MetricWithMetadata"];
@@ -82,12 +88,13 @@ type ClientLog = z.infer<typeof logSchema>;
 export interface ClientUsageScope {
   userId: string | null;
   teamId?: string | null;
-  client: UsageClient;
+  client: UsageClient | "all";
   startTime: Date;
   endTime: Date;
 }
 
 export interface ClientUsageResult {
+  agents?: TagSummaryRow[];
   data: DailyActivityAggregatedResponse;
   error: string | null;
   cacheAvailable: boolean;
@@ -176,23 +183,33 @@ const metricsFor = (rows: readonly ClientLog[]): SpendMetrics => ({
 });
 const breakdownFor = (
   rows: readonly ClientLog[],
-  dimension: (row: ClientLog) => string,
-): Record<string, MetricWithMetadata> =>
-  Object.fromEntries(
-    [...new Set(rows.map(dimension))].map((name) => [
-      name,
-      {
-        metrics: metricsFor(rows.filter((row) => dimension(row) === name)),
-        metadata: {},
-        api_key_breakdown: {},
-      },
-    ]),
+  dimension: (row: ClientLog) => string | null,
+): Record<string, MetricWithMetadata> => {
+  const groups = new Map<string, ClientLog[]>();
+  for (const row of rows) {
+    const tag = dimension(row);
+    if (tag === null) continue;
+    const group = groups.get(tag);
+    if (group) group.push(row);
+    else groups.set(tag, [row]);
+  }
+  return Object.fromEntries(
+    Array.from(groups, ([tag, group]) => [tag, { metrics: metricsFor(group), metadata: {}, api_key_breakdown: {} }]),
   );
+};
 
 const localDay = (date: Date) =>
   `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 const modelName = (row: ClientLog) => row.model || i18n.t("usage.clientUsage.unknownModel");
-const dailyData = (rows: readonly ClientLog[]): DailyData[] =>
+const agentTag = (row: ClientLog): string | null => {
+  const agent = row.metadata?.user_agent?.trim();
+  const client = identifyUsageClient(agent, row.request_tags);
+  const tag = agent || userAgentTags(row.request_tags).find(isUserAgentTag);
+  const product = client ?? (tag && userAgentProduct(tag));
+  return product ? `User-Agent: ${product}` : null;
+};
+
+const dailyData = (rows: readonly ClientLog[], includeAgents: boolean): DailyData[] =>
   [...new Set(rows.map((row) => localDay(row.startTime)))].sort().map((date) => {
     const day = rows.filter((row) => localDay(row.startTime) === date);
     return {
@@ -204,7 +221,7 @@ const dailyData = (rows: readonly ClientLog[]): DailyData[] =>
         providers: breakdownFor(day, (row) => row.custom_llm_provider || i18n.t("usage.clientUsage.unknownProvider")),
         api_keys: {},
         mcp_servers: {},
-        entities: {},
+        entities: includeAgents ? breakdownFor(day, agentTag) : {},
         endpoints: {},
       },
     };
@@ -226,16 +243,26 @@ export function clientUsageFromLogs(response: unknown, scope: ClientUsageScope):
     return emptyClientUsage(i18n.t("usage.clientUsage.errors.outsideTeam"));
   }
   const uniqueRows = [...new Map(page.data.map((row) => [row.request_id, row])).values()];
-  const rows = uniqueRows.filter(
-    (row) =>
-      row.startTime >= scope.startTime &&
-      row.startTime <= scope.endTime &&
-      identifyUsageClient(row.metadata?.user_agent, row.request_tags) === scope.client,
-  );
+  const rows = uniqueRows.filter((row) => {
+    if (row.startTime < scope.startTime || row.startTime > scope.endTime) return false;
+    return scope.client === "all" || identifyUsageClient(row.metadata?.user_agent, row.request_tags) === scope.client;
+  });
   const metrics = metricsFor(rows);
   return {
+    agents:
+      scope.client === "all"
+        ? Object.entries(breakdownFor(rows, agentTag)).map(([tag, { metrics }]) => ({
+            tag,
+            total_spend: metrics.spend,
+            total_tokens: metrics.total_tokens,
+            total_requests: metrics.api_requests,
+            successful_requests: metrics.successful_requests,
+            failed_requests: metrics.failed_requests,
+            unique_users: 1,
+          }))
+        : undefined,
     data: {
-      results: dailyData(rows),
+      results: dailyData(rows, scope.client === "all"),
       metadata: {
         ...EMPTY_DAILY_ACTIVITY_METADATA,
         total_spend: metrics.spend,
