@@ -4,6 +4,7 @@ from types import MappingProxyType
 from typing import Final, TypeAlias, cast  # noqa: TID251  # native binding selects a sync result or an async awaitable
 
 from litellm.exceptions import BadRequestError, UnsupportedParamsError
+from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.llms.anthropic.messages.deferred_tools import usable_deferred_tools_mode
 from litellm.llms.anthropic.messages.native import handler as main
@@ -262,6 +263,7 @@ def anthropic_messages_handler(
 ) -> MessagesResult | Coroutine[object, object, MessagesResult]:
     if _FLAG.requested(kwargs):
         return anthropic_messages(**_FLAG.keywords(args, kwargs))
+    apply_best_effort_alias(kwargs)
     call_args, call_kwargs = _positionals_as_keywords(_MESSAGES, args, _FLAG.dropped(kwargs))
     return _DISPATCH.run(
         call_args,
@@ -273,6 +275,7 @@ def anthropic_messages_handler(
 
 
 async def anthropic_messages(*args: object, **kwargs: object) -> MessagesResult:  # kwargs-ok: public call shape
+    apply_best_effort_alias(kwargs)
     call_args, call_kwargs = _positionals_as_keywords(_AMESSAGES, args, _FLAG.dropped(kwargs))
     return await _ADISPATCH.arun(
         call_args,
