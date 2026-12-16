@@ -1448,12 +1448,18 @@ def test_count_tokens_rejected_before_counting_logs_the_400_it_answers(
         ([{"role": "user", "content": [{"text": "Hello"}, "Again"]}], "Message 0 content block 1 must be an object"),
     ],
 )
+@pytest.mark.parametrize(
+    "deployment_model",
+    ["bedrock/us.anthropic.claude-zeta-9", "bedrock/us.meta.llama4-maverick-17b-instruct-v1:0"],
+    ids=["claude", "locally_estimated"],
+)
 def test_count_tokens_on_bedrock_answers_400_for_a_malformed_message_without_calling_bedrock(
     monkeypatch: pytest.MonkeyPatch,
     httpx_transport: None,
     respx_mock: respx.MockRouter,
     messages: list[dict[str, object]],
     problem: str,
+    deployment_model: str,
 ) -> None:
     from fastapi import FastAPI
 
@@ -1469,14 +1475,14 @@ def test_count_tokens_on_bedrock_answers_400_for_a_malformed_message_without_cal
         Router(
             model_list=[
                 {
-                    "model_name": "count-bedrock-claude",
+                    "model_name": "count-bedrock",
                     "litellm_params": {
-                        "model": "bedrock/us.anthropic.claude-zeta-9",
+                        "model": deployment_model,
                         "aws_region_name": "us-east-1",
                         "aws_access_key_id": "AKIATESTACCESSKEY",
                         "aws_secret_access_key": "test-secret",
                     },
-                    "model_info": {"id": "count-bedrock-claude-deployment", "token_count_framing": 3},
+                    "model_info": {"id": "count-bedrock-deployment", "token_count_framing": 3},
                 }
             ]
         ),
@@ -1486,7 +1492,7 @@ def test_count_tokens_on_bedrock_answers_400_for_a_malformed_message_without_cal
     app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth()
 
     response: Final = TestClient(app).post(
-        "/v1/messages/count_tokens", json={"model": "count-bedrock-claude", "messages": messages}
+        "/v1/messages/count_tokens", json={"model": "count-bedrock", "messages": messages}
     )
 
     assert response.status_code == 400, response.text
