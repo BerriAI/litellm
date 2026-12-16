@@ -84,7 +84,7 @@ BEARER_PLACEHOLDER_RE: Final = re.compile(
     re.IGNORECASE,
 )
 BASIC_RE: Final = re.compile(rf"{CREDENTIAL_BOUNDARY}Basic\s+([A-Za-z0-9+/]{{8,}}={{0,2}})(?![A-Za-z0-9+/=])")
-BASIC_CREDENTIALS_RE: Final = re.compile(r"[\x21-\x7e]+:([\x21-\x7e]+)")
+BASIC_CREDENTIALS_RE: Final = re.compile(r"[\x21-\x39\x3b-\x7e]*:([\x21-\x7e]+)")
 CONNECTION_STRING_RE: Final = re.compile(
     r"(?<![\w+.-])(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?|mssql)://[^\s:@/]*:([^\s@/]+)@[^\s/]+",
     re.IGNORECASE,
@@ -225,7 +225,7 @@ def is_real_basic(match: re.Match[str]) -> bool:
     return credentials is not None and is_real_password(credentials.group(1))
 
 
-def credential_count(line: str, next_line: str) -> int:
+def credential_count(line: str, next_line: str, previous_line: str) -> int:
     return (
         sum(is_real_key(match.group(1)) for match in JWT_RE.finditer(line))
         + sum(is_real_bearer(match) for match in BEARER_RE.finditer(line))
@@ -237,10 +237,14 @@ def credential_count(line: str, next_line: str) -> int:
             match.start() < len(line) and not is_placeholder_key(match.group(1))
             for match in PEM_PRIVATE_KEY_RE.finditer(f"{line}\n{next_line}")
         )
+        + sum(
+            match.start() < len(previous_line) < match.start(1) and not is_placeholder_key(match.group(1))
+            for match in PEM_PRIVATE_KEY_RE.finditer(f"{previous_line}\n{line}")
+        )
     )
 
 
-def example_pii_kinds(line: str, next_line: str = "") -> tuple[Kind, ...]:
+def example_pii_kinds(line: str, next_line: str = "", previous_line: str = "") -> tuple[Kind, ...]:
     email_line: Final = PERCENT_AT_RE.sub("@", line)
     emails: Final[tuple[Kind, ...]] = tuple(
         "email address" for match in EXAMPLE_EMAIL_RE.finditer(email_line) if is_real_email(match, email_line)
@@ -251,7 +255,7 @@ def example_pii_kinds(line: str, next_line: str = "") -> tuple[Kind, ...]:
     keys: Final[tuple[Kind, ...]] = tuple(
         "key" for match in EXAMPLE_KEY_RE.finditer(line) if is_real_key_match(match)
     )
-    credentials: Final[tuple[Kind, ...]] = ("credential",) * credential_count(line, next_line)
+    credentials: Final[tuple[Kind, ...]] = ("credential",) * credential_count(line, next_line, previous_line)
     return emails + phones + keys + credentials
 
 
@@ -392,12 +396,31 @@ def added_lines(base_ref: str, roots: Sequence[str], repo_root: Path) -> tuple[A
     return tuple(line for index, line in enumerate(candidates) if index not in moved_indexes)
 
 
-def _iter_findings(lines: Sequence[AddedLine]) -> Iterator[Finding]:
+def _source_file_lines(repo_root: Path, path: str) -> tuple[str, ...]:
+    try:
+        return tuple((repo_root / path).read_text(encoding="utf-8", errors="replace").split("\n"))
+    except OSError:
+        return ()
+
+
+def _unchanged_previous_line(
+    path: str, line_no: int, added: Mapping[tuple[str, int], str], source_lines: Mapping[str, Sequence[str]]
+) -> str:
+    if (path, line_no - 1) in added:
+        return ""
+    return "".join(source_lines.get(path, ())[line_no - 2 : line_no - 1])
+
+
+def _iter_findings(lines: Sequence[AddedLine], source_lines: Mapping[str, Sequence[str]]) -> Iterator[Finding]:
     texts_by_location: Final = MappingProxyType({(path, line_no): text for path, line_no, text in lines})
     for path, line_no, text in lines:
         if not is_checked_path(path):
             continue
-        for kind in example_pii_kinds(text, texts_by_location.get((path, line_no + 1), "")):
+        for kind in example_pii_kinds(
+            text,
+            texts_by_location.get((path, line_no + 1), ""),
+            _unchanged_previous_line(path, line_no, texts_by_location, source_lines),
+        ):
             yield Finding(path=path, line_no=line_no, kind=kind, message=example_pii_message(kind, path))
 
 
@@ -410,7 +433,9 @@ def example_pii_findings(
     lines_result: Final = added_lines(base_ref, rel_roots, repo_root)
     if isinstance(lines_result, DiffError):
         return lines_result
-    return tuple(_iter_findings(lines_result))
+    checked_paths: Final = frozenset(path for path, _, _ in lines_result if is_checked_path(path))
+    source_lines: Final = MappingProxyType({path: _source_file_lines(repo_root, path) for path in checked_paths})
+    return tuple(_iter_findings(lines_result, source_lines))
 
 
 def main(argv: Sequence[str] | None = None) -> int:

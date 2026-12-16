@@ -169,6 +169,8 @@ def test_common_non_sk_key_formats_are_flagged(key: str) -> None:
         "url: https://discord.com/api/webhooks/"
         + "1184729305618273940/"
         + "Zk9pW4xR8nB3hT6yU1oL5zC0dE9f-A2sWqJ7vQ2mK9pW4xR8nB3_hT6yU1oL5zC0dE9fA2sW",
+        "Authorization: Basic " + base64.b64encode(b"admin:" + b"Zk9pW4xR8nB3" + b":ab").decode(),
+        "Authorization: Basic " + base64.b64encode(b":" + b"Zk9pW4xR8nB3").decode(),
     ],
     ids=[
         "jwt",
@@ -183,6 +185,8 @@ def test_common_non_sk_key_formats_are_flagged(key: str) -> None:
         "eight_character_password",
         "short_private_key_body",
         "discord_webhook",
+        "basic_password_containing_a_colon",
+        "basic_without_a_username",
     ],
 )
 def test_credential_shaped_values_are_flagged(line: str) -> None:
@@ -193,6 +197,7 @@ def test_an_escaped_private_key_flags_only_its_own_line() -> None:
     key_line: Final = '"private_key": "-----BEGIN PRIVATE KEY-----' + "\\n" + "M" + 'IIEvQIBADANBgkqhkiG9w0BAQEFAASC",'
     assert checks.example_pii_kinds('"type": "service_account",', key_line) == ()
     assert checks.example_pii_kinds(key_line) == ("credential",)
+    assert checks.example_pii_kinds(key_line, "", '"type": "service_account",') == ("credential",)
 
 
 def test_a_private_key_block_split_across_lines_is_flagged() -> None:
@@ -567,6 +572,39 @@ def test_a_private_key_block_added_across_two_lines_is_flagged(tmp_path: Path) -
     findings: Final = checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path)
     assert not isinstance(findings, checks.DiffError)
     assert [(f.path, f.line_no, f.kind) for f in findings] == [("litellm/proxy/auth_docs.py", 2, "credential")]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("M" + "IIEvQIBADANBgkqhkiG9w0BAQEFAASC", [("litellm/proxy/auth_docs.py", 3, "credential")]),
+        ("YourBase64EncodedPrivateKeyHere", []),
+    ],
+    ids=["real_body", "placeholder_body"],
+)
+def test_a_private_key_body_changed_under_an_unchanged_header_is_checked(
+    tmp_path: Path, body: str, expected: list[tuple[str, int, str]]
+) -> None:
+    _init_repo(tmp_path)
+    _write(tmp_path, "litellm/proxy/auth_docs.py", '"""Doc\n' + "-----BEGIN PRIVATE KEY-----\n" + '..."""\n')
+    _commit_all(tmp_path)
+
+    _write(tmp_path, "litellm/proxy/auth_docs.py", '"""Doc\n' + "-----BEGIN PRIVATE KEY-----\n" + body + '"""\n')
+
+    findings: Final = checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path)
+    assert not isinstance(findings, checks.DiffError)
+    assert [(f.path, f.line_no, f.kind) for f in findings] == expected
+
+
+def test_an_unchanged_private_key_line_does_not_flag_the_added_line_below_it(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    key_line: Final = 'KEY = "-----BEGIN PRIVATE KEY-----' + "\\n" + "M" + 'IIEvQIBADANBgkqhkiG9w0BAQEFAASC"\n'
+    _write(tmp_path, "litellm/proxy/auth_docs.py", key_line)
+    _commit_all(tmp_path)
+
+    _write(tmp_path, "litellm/proxy/auth_docs.py", key_line + 'TYPE = "service_account"\n')
+
+    assert checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path) == ()
 
 
 def test_a_value_moved_from_an_unchecked_file_into_a_checked_one_is_flagged(tmp_path: Path) -> None:
