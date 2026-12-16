@@ -171,5 +171,11 @@ describe("Guardrails Monitor guardrail logs", () => {
     expect(screen.getByText("prompt 100")).toBeInTheDocument();
     expect(screen.getByTestId("pagination-page")).toHaveTextContent("Page 1 of 2");
     expect(logsQueries().at(-1)).toEqual(expect.objectContaining({ page: "1", page_size: "100" }));
+
+    await chooseSelectOption(user, screen.getByTestId("pagination-page-size"), "10");
+    await waitFor(() => expect(screen.queryByText("prompt 11")).not.toBeInTheDocument());
+    expect(screen.getByText("prompt 10")).toBeInTheDocument();
+    expect(screen.getByTestId("pagination-page")).toHaveTextContent("Page 1 of 12");
+    expect(logsQueries().at(-1)).toEqual(expect.objectContaining({ page: "1", page_size: "10" }));
   });
 });
