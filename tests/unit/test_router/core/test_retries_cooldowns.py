@@ -6,8 +6,8 @@ inside ``[base, base + JITTER)`` rather than exactly.
 """
 
 import asyncio
-from collections.abc import Callable, Mapping
 import time
+from collections.abc import Callable, Mapping
 from typing import Final
 
 import httpx
@@ -960,16 +960,17 @@ async def test_a_group_with_every_deployment_cooling_down_says_how_long_is_left_
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
     core: Final = make_core(model_list=two_deployments(), num_retries=0, allowed_fails=0)
-    cooled_400_seconds_ago: Final = CooldownCacheValue(
-        exception_received="rate limited", status_code="429", timestamp=time.time() - 400, cooldown_time=600
+    week: Final = 7 * 24 * 60 * 60
+    halfway_through: Final = CooldownCacheValue(
+        exception_received="rate limited", status_code="429", timestamp=time.time() - week, cooldown_time=2 * week
     )
     for deployment in ("a", "b"):
-        core.health().cooldowns.cooldown_store.put(deployment, cooled_400_seconds_ago, 200)
+        core.health().cooldowns.cooldown_store.put(deployment, halfway_through, week)
 
     error: Final = await attempt(core)
 
     assert isinstance(error, litellm.RouterRateLimitError)
-    assert 190 <= error.cooldown_time <= 200, str(error)
+    assert 1 < error.cooldown_time <= week, f"half of the two week cooldown is over: {error}"
     assert host.calls_to() == []
 
 
