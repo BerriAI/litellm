@@ -516,13 +516,30 @@ def _resplit_span(
     return tuple(piece or "" for piece in pieces)
 
 
-def _carried_span(
-    tag: str, copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...], masked: frozenset[str]
+def _glues_a_symbol(copy: str, original: str, symbols: frozenset[str]) -> bool:
+    return any(copy.count(symbol) > original.count(symbol) for symbol in symbols)
+
+
+def _carried_equal(
+    copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...], symbols: frozenset[str]
 ) -> tuple[str, ...]:
-    if tag == "equal" and originals == changes:
-        return copies
+    carried: Final = copies if originals == changes else tuple(map(_carried_token, copies, originals, changes))
+    return tuple(
+        "" if _glues_a_symbol(copy, original, symbols) else token
+        for token, copy, original in zip(carried, copies, originals)
+    )
+
+
+def _carried_span(
+    tag: str,
+    copies: tuple[str, ...],
+    originals: tuple[str, ...],
+    changes: tuple[str, ...],
+    masked: frozenset[str],
+    symbols: frozenset[str],
+) -> tuple[str, ...]:
     if tag == "equal":
-        return tuple(_carried_token(*token) for token in zip(copies, originals, changes))
+        return _carried_equal(copies, originals, changes, symbols)
     if _spelled_alike(copies, originals):
         return _resplit_span(copies, originals, changes, masked)
     if originals == changes:
@@ -639,12 +656,13 @@ def _carried_opcode(
     originals: tuple[str, ...],
     changes: tuple[str, ...],
     masked: frozenset[str],
+    symbols: frozenset[str],
     opcode: tuple[str, int, int, int, int],
 ) -> tuple[str, ...]:
     tag, i1, i2, j1, j2 = opcode
     if j1 == j2 and _exposes_a_change(copies[i1:i2], originals, changes, j1):
         return tuple("" for _ in copies[i1:i2])
-    return _carried_span(tag, copies[i1:i2], originals[j1:j2], changes[j1:j2], masked)
+    return _carried_span(tag, copies[i1:i2], originals[j1:j2], changes[j1:j2], masked, symbols)
 
 
 def _carried_text(copy: str, originals: tuple[str, ...], changes: tuple[str, ...]) -> str:
@@ -659,8 +677,14 @@ def _carried_text(copy: str, originals: tuple[str, ...], changes: tuple[str, ...
             ),
         )
     )
+    symbols: Final = frozenset(
+        original
+        for original, change in zip(originals, changes)
+        if _changed(original, change) and not _letters_and_digits((original,))
+    )
     carried: Final = chain.from_iterable(
-        _carried_opcode(copies, originals, changes, masked, opcode) for opcode in _copy_opcodes(copies, originals)
+        _carried_opcode(copies, originals, changes, masked, symbols, opcode)
+        for opcode in _copy_opcodes(copies, originals)
     )
     return _with_tokens(copy, iter(carried))
 

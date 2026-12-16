@@ -2027,6 +2027,39 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        ("spoken", "expected"),
+        [
+            (["the", "code", "is", "safe@#$%", "now"], ["the", "code", "is", "", "now"]),
+            (["the", "code", "is", "safe", "@#$%now"], ["the", "code", "is", "safe", ""]),
+        ],
+    )
+    async def test_a_masked_symbol_glued_to_a_kept_word_blanks_only_that_word(
+        self, spoken: list[str], expected: list[str]
+    ):
+        class FirstTextOnlySecretMask(CustomGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                return {"texts": [inputs["texts"][0].replace("@#$%", "[SECRET]")]}
+
+        response: Final = TranscriptionResponse(
+            text="the code is safe @#$% now",
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlySecretMask(guardrail_name="first_text_glued_symbol")
+        )
+
+        assert result.text == "the code is safe [SECRET] now"
+        assert [word["word"] for word in result.words] == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         ("text", "spoken", "secret", "expected"),
         [
             (
