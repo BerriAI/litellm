@@ -124,11 +124,12 @@ class _Tunnel:
     authorities: SimpleQueue[str]
 
     def drain(self) -> tuple[str, ...]:
-        drained: Final[list[str]] = []
+        return tuple(iter(self._next, None))
+
+    def _next(self) -> str | None:
         with contextlib.suppress(Empty):
-            while True:
-                drained.append(self.authorities.get_nowait())
-        return tuple(drained)
+            return self.authorities.get_nowait()
+        return None
 
 
 @contextmanager
@@ -196,23 +197,27 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
         _opencode_tunnel(opencode) as tunnel,
     ):
         affinity: Final[dict[str, JsonValue]] = {"provider_affinity_header": AFFINITY_HEADER}
-        config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
-        config["model_list"] = [
-            _deployment(ANTHROPIC_MODEL, "anthropic/claude-sonnet-4-6", provider.url, ANTHROPIC_KEY, **affinity),
-            _deployment(AZURE_AI_MODEL, "azure_ai/claude-sonnet-4-6", provider.url, AZURE_AI_KEY, **affinity),
-            _deployment(RESPONSES_MODEL, "openai/responses/gpt-6.1-sol", provider.url, OPENAI_KEY, **affinity),
-            _deployment(FORWARDING_MODEL, "anthropic/claude-sonnet-4-6", provider.url, ANTHROPIC_KEY, **affinity),
-            _deployment(
-                OPENCODE_AFFINITY_MODEL, "anthropic/claude-sonnet-4-6", OPENCODE_BASE, OPENCODE_KEY, **affinity
-            ),
-            _deployment(OPENCODE_DEFAULT_MODEL, "anthropic/claude-sonnet-4-6", OPENCODE_BASE, OPENCODE_KEY),
-        ]
-        settings: Final = {
-            key: value for key, value in config["litellm_settings"].items() if key not in ("cache", "cache_params")
-        }
-        config["litellm_settings"] = {
-            **settings,
-            "model_group_settings": {"forward_client_headers_to_llm_api": [FORWARDING_MODEL]},
+        base_config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+        config: Final = {
+            **base_config,
+            "model_list": [
+                _deployment(ANTHROPIC_MODEL, "anthropic/claude-sonnet-4-6", provider.url, ANTHROPIC_KEY, **affinity),
+                _deployment(AZURE_AI_MODEL, "azure_ai/claude-sonnet-4-6", provider.url, AZURE_AI_KEY, **affinity),
+                _deployment(RESPONSES_MODEL, "openai/responses/gpt-6.1-sol", provider.url, OPENAI_KEY, **affinity),
+                _deployment(FORWARDING_MODEL, "anthropic/claude-sonnet-4-6", provider.url, ANTHROPIC_KEY, **affinity),
+                _deployment(
+                    OPENCODE_AFFINITY_MODEL, "anthropic/claude-sonnet-4-6", OPENCODE_BASE, OPENCODE_KEY, **affinity
+                ),
+                _deployment(OPENCODE_DEFAULT_MODEL, "anthropic/claude-sonnet-4-6", OPENCODE_BASE, OPENCODE_KEY),
+            ],
+            "litellm_settings": {
+                **{
+                    key: value
+                    for key, value in base_config["litellm_settings"].items()
+                    if key not in ("cache", "cache_params")
+                },
+                "model_group_settings": {"forward_client_headers_to_llm_api": [FORWARDING_MODEL]},
+            },
         }
         path: Final = directory / "messages-provider-affinity.yaml"
         path.write_text(yaml.safe_dump(config))
@@ -263,7 +268,6 @@ def _assert_messages_reply(response_status: int, text: str, streamed: bool) -> N
         assert json.loads(text)["content"] == [{"type": "text", "text": "ok"}], text
 
 
-# regression (LIT-8405): native Anthropic /v1/messages drops the configured affinity header
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
 def test_native_anthropic_messages_sends_the_configured_affinity_header(rig: _Rig, stream: bool) -> None:
     session: Final = f"sess-{uuid.uuid4().hex}"
@@ -279,7 +283,6 @@ def test_native_anthropic_messages_sends_the_configured_affinity_header(rig: _Ri
     assert _header_values(sent, AFFINITY_HEADER) == [session], sent.header_lines
 
 
-# regression (LIT-8405): a non-Anthropic native Messages provider (Azure AI Claude) drops it too
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
 def test_azure_ai_claude_messages_sends_the_configured_affinity_header(rig: _Rig, stream: bool) -> None:
     session: Final = f"sess-{uuid.uuid4().hex}"
@@ -295,7 +298,6 @@ def test_azure_ai_claude_messages_sends_the_configured_affinity_header(rig: _Rig
     assert _header_values(sent, AFFINITY_HEADER) == [session], sent.header_lines
 
 
-# regression (LIT-8405): on an OpenCode base the configured header replaces the OpenCode default
 def test_opencode_base_messages_sends_the_configured_header_instead_of_the_opencode_default(rig: _Rig) -> None:
     session: Final = f"sess-{uuid.uuid4().hex}"
     response: Final = rig.proxy.request(
@@ -311,7 +313,6 @@ def test_opencode_base_messages_sends_the_configured_header_instead_of_the_openc
     assert _header_values(sent, OPENCODE_HEADER) == [], sent.header_lines
 
 
-# guard: a caller that already sends the configured header keeps its own value, sent exactly once
 def test_messages_keeps_a_caller_supplied_affinity_header_once(rig: _Rig) -> None:
     response: Final = rig.proxy.request(
         "POST",
@@ -324,7 +325,6 @@ def test_messages_keeps_a_caller_supplied_affinity_header_once(rig: _Rig) -> Non
     assert _header_values(sent, AFFINITY_HEADER) == ["mine"], sent.header_lines
 
 
-# guard: with no caller session id, a session id the proxy generates internally is never forwarded
 def test_messages_without_a_caller_session_sends_no_affinity_header(rig: _Rig) -> None:
     response: Final = rig.proxy.request("POST", "/v1/messages", _messages_body(ANTHROPIC_MODEL, _prompt("no session")))
     _assert_messages_reply(response.status_code, response.text, streamed=False)
@@ -332,7 +332,6 @@ def test_messages_without_a_caller_session_sends_no_affinity_header(rig: _Rig) -
     assert _header_values(sent, AFFINITY_HEADER) == [], sent.header_lines
 
 
-# regression (LIT-8405): the session id may also come from litellm_metadata in the request body
 def test_messages_sends_the_affinity_header_from_body_metadata_session_id(rig: _Rig) -> None:
     session: Final = f"sess-body-{uuid.uuid4().hex}"
     response: Final = rig.proxy.request(
@@ -345,7 +344,6 @@ def test_messages_sends_the_affinity_header_from_body_metadata_session_id(rig: _
     assert _header_values(sent, AFFINITY_HEADER) == [session], sent.header_lines
 
 
-# regression (LIT-8405): a session id that would split the header is a 400 and never reaches the provider
 @pytest.mark.parametrize("control", ["\r\nx-injected: 1", "\nx-injected: 1"], ids=["crlf", "lf"])
 def test_messages_rejects_a_session_id_with_header_control_characters(rig: _Rig, control: str) -> None:
     rejected: Final = rig.proxy.request(
@@ -361,7 +359,6 @@ def test_messages_rejects_a_session_id_with_header_control_characters(rig: _Rig,
     assert json.loads(sent.body)["messages"] == [{"role": "user", "content": follow_up}], sent.body
 
 
-# guard: /v1/chat/completions on the same Anthropic deployment already sends the header
 def test_chat_completions_on_anthropic_sends_the_configured_affinity_header(rig: _Rig) -> None:
     session: Final = f"sess-{uuid.uuid4().hex}"
     response: Final = rig.proxy.request(
@@ -376,7 +373,6 @@ def test_chat_completions_on_anthropic_sends_the_configured_affinity_header(rig:
     assert _header_values(sent, AFFINITY_HEADER) == [session], sent.header_lines
 
 
-# guard: /v1/messages through the Responses bridge already sends the header
 def test_messages_on_the_responses_bridge_sends_the_configured_affinity_header(rig: _Rig) -> None:
     session: Final = f"sess-{uuid.uuid4().hex}"
     response: Final = rig.proxy.request(
@@ -391,7 +387,6 @@ def test_messages_on_the_responses_bridge_sends_the_configured_affinity_header(r
     assert _header_values(sent, AFFINITY_HEADER) == [session], sent.header_lines
 
 
-# guard: an OpenCode base with no configured header keeps sending the OpenCode default session header
 def test_opencode_base_messages_without_configuration_sends_the_opencode_session_header(rig: _Rig) -> None:
     session: Final = f"sess-{uuid.uuid4().hex}"
     response: Final = rig.proxy.request(
