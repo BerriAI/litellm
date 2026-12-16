@@ -33,6 +33,7 @@ async def test_user_sort_binds_scope_search_and_page_and_excludes_ui_sessions(
     assert result == ()
     sql, *bindings = prisma.db.query_raw.await_args.args
     assert search not in sql
+    assert "u.user_alias ILIKE '%' || $8 || '%'" in sql
     assert bindings == [
         "internal_user",
         ("a", "b"),

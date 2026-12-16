@@ -58,7 +58,8 @@ async def sorted_user_ids(
                SELECT 1 FROM "LiteLLM_OrganizationMembership" m
                WHERE m.user_id = u.user_id AND m.organization_id = ANY($7::text[])))
           AND ($8::text IS NULL OR u.user_id ILIKE '%' || $8 || '%'
-               OR u.user_email ILIKE '%' || $8 || '%')
+               OR u.user_email ILIKE '%' || $8 || '%'
+               OR u.user_alias ILIKE '%' || $8 || '%')
         ORDER BY {expression} {direction}, u.user_id ASC
         LIMIT $9 OFFSET $10
     """
