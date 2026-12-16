@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.prompt_templates.factory import resolve_structured_messages
 from litellm.llms.openai.decisions.guardrail_translation.handler import DecisionsHandler
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
 from litellm.types.decisions import DecisionsResponse
@@ -295,3 +296,17 @@ async def test_a_decision_response_is_returned_unscanned() -> None:
 
     assert await DecisionsHandler().process_output_response(response, guardrail) is response
     assert guardrail.seen_texts is None
+
+
+@pytest.mark.parametrize(
+    ("route", "request_body"),
+    (("/v1/decisions", _DECISIONS_REQUEST), ("/v1/systemone", _SYSTEMONE_REQUEST)),
+)
+def test_message_based_routers_still_see_the_decision_request_text(
+    route: str, request_body: Mapping[str, object]
+) -> None:
+    messages: Final = resolve_structured_messages(
+        None, {**request_body, "litellm_metadata": {"user_api_key_request_route": route}}
+    )
+
+    assert messages == [{"role": "user", "content": _THREAT}]

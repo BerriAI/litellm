@@ -13,6 +13,7 @@ from litellm.proxy.mcp_server.utils import (
     json_unrewritable_labels,
     with_json_string_leaves,
 )
+from litellm.types.llms.openai import AllMessageValues, ChatCompletionUserMessage
 from litellm.types.utils import GenericGuardrailAPIInputs
 
 if TYPE_CHECKING:
@@ -168,6 +169,17 @@ def _image_urls(data: Mapping[str, object]) -> tuple[str, ...]:
 
 
 class DecisionsHandler(BaseTranslation):
+    def get_structured_messages(
+        self,
+        data: dict[str, object],  # mutable-ok: BaseTranslation hands over the proxy's request dict
+        *,
+        keep_tool_errors: bool = False,
+    ) -> list[AllMessageValues] | None:  # mutable-ok: BaseTranslation.get_structured_messages returns a list
+        scan: Final = _merged((_free_form_scan(data.get("state"), ("state",)), _input_scan(data.get("input"))))
+        if not scan.leaves:
+            return None
+        return [ChatCompletionUserMessage(role="user", content="\n".join(text for _, text in scan.leaves))]
+
     async def process_input_messages(
         self,
         data: dict[str, object],  # mutable-ok: BaseTranslation hands over the proxy's request dict
