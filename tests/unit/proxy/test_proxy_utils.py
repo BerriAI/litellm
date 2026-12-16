@@ -7548,6 +7548,53 @@ async def test_a_stream_a_callback_crashes_after_hides_what_a_logging_only_guard
     }
 
 
+class _MaskingIntoCopiesOnceReleased(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="mask-logs", event_hook=GuardrailEventHooks.logging_only, default_on=True)
+        self.masks: Final = _MaskingTheLoggedExchangeIntoCopies()
+        self.masking: Final = asyncio.Event()
+        self.released: Final = asyncio.Event()
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        if result is not None:
+            self.masking.set()
+            await self.released.wait()
+        return await self.masks.async_logging_hook(kwargs, result, call_type)
+
+
+@pytest.mark.asyncio
+async def test_a_chat_stream_a_callback_crashes_after_while_its_success_log_is_masked_hides_its_reply_from_failure_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    masking: Final = _MaskingIntoCopiesOnceReleased()
+    payloads: Final = _LoggedPayloads()
+    relayed: Final = await _priced_chat_stream(
+        monkeypatch,
+        _PricedChatProvider(),
+        [_FailingAfterTheLastChunk(_crash, after=masking.masking), masking, payloads],
+        drained_on_disconnect=False,
+    )
+    try:
+        _ = await asyncio.wait_for(_read_all(relayed), timeout=10)
+        await _eventually(lambda: bool(payloads.at_failure))
+        given_while_masking: Final = payloads.at_failure
+    finally:
+        masking.released.set()
+    await _eventually(lambda: bool(payloads.at_success))
+
+    (failure_payload,) = _LOGGED_ROWS.validate_python(given_while_masking)
+    (success_payload,) = _LOGGED_ROWS.validate_python(payloads.at_success)
+    assert [
+        logged_as
+        for logged_as, payload in (("success", success_payload), ("failure", failure_payload))
+        if "555-0187" in json.dumps(payload["response"], default=str)
+    ] == []
+    assert {key: failure_payload[key] for key in _BILLED} == {key: success_payload[key] for key in _BILLED}
+
+
 def _served_cached_chat(logging_obj: Logging) -> AsyncIterator[object]:
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 

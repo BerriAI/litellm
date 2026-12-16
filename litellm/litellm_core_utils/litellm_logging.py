@@ -4908,10 +4908,10 @@ class Logging(LiteLLMLoggingBaseClass):
             return self._payload_so_far(None)
         scratch: Final = _logger_of_its_success_log(source, self).isolated_copy()
         return await offload_token_count(scratch._payload_priced_like_its_stream_success)(
-            _detached_from_its_success_log(source), self._a_logging_only_guardrail_runs()
+            _detached_from_its_success_log(source), self.a_logging_only_guardrail_runs()
         )
 
-    def _a_logging_only_guardrail_runs(self) -> bool:
+    def a_logging_only_guardrail_runs(self) -> bool:
         from litellm.types.guardrails import GuardrailEventHooks
 
         return any(

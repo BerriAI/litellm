@@ -244,6 +244,7 @@ from litellm.litellm_core_utils.redact_messages import (
     MESSAGE_REDACTION_ENABLE_HEADERS,
     TokenDataCheckedFields,
     drop_token_ids,
+    redacted_standard_logging_payload,
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
     without_hidden_token_data,
 )
@@ -2461,16 +2462,27 @@ def _attribution_to_the_deployment_that_answered(
     )
 
 
-async def _success_payload_not_built_yet(
+async def _success_payload_as_its_log_shows_it(
     failure_logging_obj: object, lifted: Mapping[str, object]
 ) -> Mapping[str, object]:
-    if not isinstance(failure_logging_obj, Logging) or "standard_logging_object" in lifted:
+    if not isinstance(failure_logging_obj, Logging):
         return _EMPTY_LIFT
+    if "standard_logging_object" in lifted:
+        return await _masked_like_its_success_log(failure_logging_obj, lifted["standard_logging_object"])
     payload: Final = await failure_logging_obj.success_payload_so_far()
     if payload is None:
         return _EMPTY_LIFT
     return MappingProxyType(
         {"standard_logging_object": _logged_under_the_failed_call(payload, failure_logging_obj.litellm_call_id)}
+    )
+
+
+async def _masked_like_its_success_log(logging_obj: Logging, built: object) -> Mapping[str, object]:
+    logged: Final = _as_str_mapping(built)
+    if not logged or not logging_obj.a_logging_only_guardrail_runs():
+        return _EMPTY_LIFT
+    return MappingProxyType(
+        {"standard_logging_object": await offload_token_count(redacted_standard_logging_payload)(logged)}
     )
 
 
@@ -5492,7 +5504,7 @@ class ProxyLogging:
         failure_request.update(
             _EMPTY_LIFT
             if in_flight_logging_obj is None
-            else await _success_payload_not_built_yet(failure_logging_obj, lifted_at_failure)
+            else await _success_payload_as_its_log_shows_it(failure_logging_obj, lifted_at_failure)
         )
         failure_request.update(
             _failure_row_beside_the_success_row(failure_request.get("standard_logging_object"), success_row_of_the_call)
