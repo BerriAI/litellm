@@ -340,7 +340,7 @@ def validate_router_connection(model: str, provider: str | None, request: Mappin
     if provider is None or not isinstance(api_base, str) or not api_base:
         return
     api_key: Final = request.get("api_key")
-    provider_config: Final = get_decisions_provider_config(model, provider)
+    provider_config: Final = get_decisions_provider_config(model, provider, request)
     try:
         provider_config.validate_client_connection(api_base, api_key if isinstance(api_key, str) else None)
     except ValueError as error:

@@ -11281,7 +11281,7 @@ class ProviderConfigManager:
         if provider == LlmProviders.VERTEX_AI:
             from litellm.llms.vertex_ai.decisions.transformation import VertexAIDecisionsConfig
 
-            return VertexAIDecisionsConfig(litellm_params or {})
+            return VertexAIDecisionsConfig(model, litellm_params or {})
         if provider in (LlmProviders.GEMINI, LlmProviders.PERPLEXITY, LlmProviders.TYPESAFE):
             return {
                 LlmProviders.GEMINI: litellm.GeminiDecisionsConfig,

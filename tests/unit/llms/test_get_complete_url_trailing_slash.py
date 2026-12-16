@@ -102,7 +102,7 @@ INPUTS_BY_BUILDER: Final[Mapping[str, BuilderInputs]] = MappingProxyType(
             call={"model": "chirp_3"},
         ),
         "vertex_ai.decisions.transformation.VertexAIDecisionsConfig": BuilderInputs(
-            constructor={"params": {"vertex_project": "project", "vertex_location": "us"}}
+            constructor={"model": "gemini-decision-2", "params": {"vertex_project": "project", "vertex_location": "us"}}
         ),
         "vertex_ai.interactions.transformation.VertexAIInteractionsConfig": BuilderInputs(
             constructor={"mint_access_token": lambda _credentials, _project: ("token", "project")}

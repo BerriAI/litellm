@@ -1,13 +1,19 @@
+import base64
 import json
+from collections.abc import Iterator, Mapping
 from typing import Final
 from uuid import uuid4
 
 import google.auth
+import httpx
 import pytest
 import respx
+import responses
 from google.auth.credentials import Credentials
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.decisions import NoulAnswer, OpenAIPredicateAnswer
 
 _MODEL: Final = "vertex_ai/gemini-decision-2"
@@ -15,6 +21,7 @@ _QUESTION: Final = "Is the item damaged?"
 _TEXT: Final = "The mug arrived cracked."
 _ANSWER: Final = 0.92
 _TOKENS: Final = 81
+_TOKEN_URI: Final = "https://oauth2.googleapis.com/token"
 
 
 class _Credentials(Credentials):
@@ -35,12 +42,36 @@ def credentials(monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None) -> 
 
 
 def _endpoint(router: respx.MockRouter, host: str, project: str, location: str) -> respx.Route:
-    return router.post(f"https://{host}/v1beta1/projects/{project}/locations/{location}/decisions").respond(
+    return _route(router, f"https://{host}/v1/projects/{project}/locations/{location}/decisions")
+
+
+def _route(router: respx.MockRouter, url: str) -> respx.Route:
+    return router.post(url).respond(
         json={
             "answers": {"damage": {"type": "noul", "noul": _ANSWER, "confidence": _ANSWER}},
             "usage": {"total_input_tokens": _TOKENS, "total_output_tokens": 0},
         }
     )
+
+
+def _user_credentials(project: str) -> str:
+    return json.dumps(
+        {
+            "type": "authorized_user",
+            "client_id": uuid4().hex,
+            "client_secret": uuid4().hex,
+            "refresh_token": uuid4().hex,
+            "quota_project_id": project,
+        }
+    )
+
+
+@pytest.fixture
+def token_endpoint() -> Iterator[str]:
+    token: Final = uuid4().hex
+    with responses.RequestsMock() as google:
+        google.post(_TOKEN_URI, json={"access_token": token, "expires_in": 3600, "token_type": "Bearer"})
+        yield token
 
 
 def test_vertex_decisions_translates_openai_questions_and_uses_adc(
@@ -130,3 +161,191 @@ def test_vertex_decisions_reports_how_to_supply_the_missing_project(monkeypatch:
     monkeypatch.setattr(litellm, "vertex_project", None)
     with pytest.raises(litellm.BadRequestError, match="VERTEXAI_PROJECT"):
         litellm.systemone(model=_MODEL, state=_TEXT, questions={"damage": {"type": "noul", "instructions": _QUESTION}})
+
+
+@pytest.mark.parametrize("project", ("plain-project-123", "example.com:domain-project"))
+def test_vertex_decisions_takes_the_project_from_the_credentials(
+    project: str,
+    credentials: _Credentials,
+    token_endpoint: str,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VERTEXAI_PROJECT", raising=False)
+    monkeypatch.setattr(litellm, "vertex_project", None)
+    route: Final = _endpoint(respx_mock, "aiplatform.googleapis.com", project, "global")
+
+    litellm.decisions(
+        model=_MODEL,
+        input=_TEXT,
+        questions=[{"name": "damage", "type": "predicate", "instructions": _QUESTION}],
+        vertex_credentials=_user_credentials(project),
+    )
+
+    request: Final = route.calls.last.request
+    assert request.headers["authorization"] == f"Bearer {token_endpoint}"
+    assert request.headers["x-goog-user-project"] == project
+
+
+@pytest.mark.parametrize(
+    ("api_base", "path"),
+    (
+        ("https://gateway.example", "/v1/projects/{project}/locations/eu/decisions"),
+        ("https://gateway.example/", "/v1/projects/{project}/locations/eu/decisions"),
+        ("https://gateway.example/v1beta1", "/v1beta1/projects/{project}/locations/eu/decisions"),
+        ("https://gateway.example/vertex/route", "/vertex/route/decisions"),
+    ),
+)
+def test_vertex_decisions_sends_explicit_credentials_to_a_custom_api_base(
+    api_base: str,
+    path: str,
+    credentials: _Credentials,
+    token_endpoint: str,
+    respx_mock: respx.MockRouter,
+) -> None:
+    project: Final = f"test-{uuid4().hex[:12]}"
+    route: Final = _route(respx_mock, "https://gateway.example" + path.format(project=project))
+
+    litellm.decisions(
+        model=_MODEL,
+        input=_TEXT,
+        questions=[{"name": "damage", "type": "predicate", "instructions": _QUESTION}],
+        api_base=api_base,
+        vertex_project=project,
+        vertex_location="eu",
+        vertex_credentials=_user_credentials(project),
+    )
+
+    assert route.calls.last.request.headers["authorization"] == f"Bearer {token_endpoint}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("systemone", (False, True))
+async def test_router_vertex_custom_base_cannot_receive_deployment_credentials(
+    systemone: bool, credentials: _Credentials, respx_mock: respx.MockRouter
+) -> None:
+    project: Final = f"test-{uuid4().hex[:12]}"
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "vertex-decisions",
+                "litellm_params": {
+                    "model": _MODEL,
+                    "vertex_project": project,
+                    "vertex_credentials": _user_credentials(project),
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    destination: Final = respx_mock.post(url__startswith="https://gateway.example")
+    if systemone:
+        with pytest.raises(litellm.BadRequestError, match="explicit vertex_credentials"):
+            await router.asystemone(
+                model="vertex-decisions",
+                state=_TEXT,
+                questions={"damage": {"type": "noul", "instructions": _QUESTION}},
+                api_base="https://gateway.example",
+            )
+    else:
+        with pytest.raises(litellm.BadRequestError, match="explicit vertex_credentials"):
+            await router.adecisions(
+                model="vertex-decisions",
+                input=_TEXT,
+                questions=[{"name": "damage", "type": "predicate", "instructions": _QUESTION}],
+                api_base="https://gateway.example",
+            )
+    assert destination.call_count == 0
+
+
+def test_vertex_decisions_rejects_a_location_the_model_is_not_served_in(
+    credentials: _Credentials, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(litellm.model_cost[_MODEL], "supported_regions", ["global", "eu"])
+    provider: Final = respx_mock.post(url__regex=r".*/decisions$")
+
+    with pytest.raises(litellm.BadRequestError, match="global, eu") as raised:
+        litellm.systemone(
+            model=_MODEL,
+            state=_TEXT,
+            questions={"damage": {"type": "noul", "instructions": _QUESTION}},
+            vertex_project="test-project",
+            vertex_location="us",
+        )
+
+    assert "vertex_location" in str(raised.value)
+    assert provider.call_count == 0
+
+
+class _PreCallInputs(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.inputs: list[object] = []  # mutable-ok: records what the logging hook received
+
+    def log_pre_api_call(self, model: object, messages: object, kwargs: Mapping[str, object]) -> None:
+        self.inputs.append(kwargs.get("input"))
+
+
+@pytest.fixture
+def remote_images(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler(transport=httpx.AsyncHTTPTransport()))
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+
+@pytest.mark.usefixtures("remote_images")
+@pytest.mark.asyncio
+async def test_vertex_systemone_inlines_remote_images_and_logs_their_urls(
+    credentials: _Credentials, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logger: Final = _PreCallInputs()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    project: Final = f"test-{uuid4().hex[:12]}"
+    image: Final = b"\x89PNG\r\n\x1a\n" + uuid4().bytes
+    url: Final = f"https://images.example/{uuid4().hex}.png"
+    respx_mock.get(url).respond(200, content=image, headers={"content-type": "image/png"})
+    route: Final = _endpoint(respx_mock, "aiplatform.googleapis.com", project, "global")
+
+    await litellm.asystemone(
+        model=_MODEL,
+        state=_TEXT,
+        questions={"damage": {"type": "noul", "instructions": _QUESTION}},
+        images=(url,),
+        vertex_project=project,
+    )
+
+    encoded: Final = base64.b64encode(image).decode()
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert {"type": "image", "data": encoded, "mime_type": "image/png"} in sent["input"]
+    logged: Final = json.dumps(logger.inputs)
+    assert url in logged
+    assert encoded not in logged
+
+
+@pytest.mark.usefixtures("remote_images")
+@pytest.mark.asyncio
+async def test_vertex_systemone_stops_image_downloads_at_the_request_budget(
+    credentials: _Credentials, respx_mock: respx.MockRouter
+) -> None:
+    budget: Final = 20 * 1024 * 1024
+    image: Final = b"x" * (budget // 2 + 1)
+    first: Final = respx_mock.get("https://images.example/first.png").respond(
+        200, content=image, headers={"content-type": "image/png"}
+    )
+    second: Final = respx_mock.get("https://images.example/second.png").respond(
+        200, content=image, headers={"content-type": "image/png"}
+    )
+    provider: Final = respx_mock.post(url__regex=r".*/decisions$")
+
+    with pytest.raises(litellm.ImageFetchError, match="remaining request budget"):
+        await litellm.asystemone(
+            model=_MODEL,
+            state=_TEXT,
+            questions={"damage": {"type": "noul", "instructions": _QUESTION}},
+            images=("https://images.example/first.png", "https://images.example/second.png"),
+            vertex_project="test-project",
+        )
+
+    assert first.call_count == second.call_count == 1
+    assert provider.call_count == 0
