@@ -132,6 +132,9 @@ BUILTIN_OUTPUT_ID_FIELD_MAP: Final[dict[_MapKey, list[_FieldSpec]]] = {
     ("openai", "DELETE", "/v1/responses/{response_id}"): [
         ("id", "resp_"),
     ],
+    ("openai", "POST", "/v1/responses/{response_id}/cancel"): [
+        ("id", "resp_"),
+    ],
     # ================================================================ azure
     # Azure OpenAI exposes the same files/batches surface as OpenAI.
     # IDs are scoped to "azure" so they are never confused with "openai" ones.
@@ -172,6 +175,9 @@ BUILTIN_OUTPUT_ID_FIELD_MAP: Final[dict[_MapKey, list[_FieldSpec]]] = {
         ("id", "resp_"),
     ],
     ("azure", "DELETE", "/v1/responses/{response_id}"): [
+        ("id", "resp_"),
+    ],
+    ("azure", "POST", "/v1/responses/{response_id}/cancel"): [
         ("id", "resp_"),
     ],
 }
