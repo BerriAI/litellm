@@ -1,5 +1,5 @@
 from collections.abc import Mapping
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
 import httpx2
 from mcp.client.session import ClientRequestContext
@@ -26,6 +26,9 @@ from litellm.proxy.mcp_server.scope_challenge import (
 )
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
+if TYPE_CHECKING:
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import RequestRateLimiterStash
+
 
 class SamplingCallback(Protocol):
     async def __call__(
@@ -46,11 +49,10 @@ def create_sampling_callback(
     raw_headers: Mapping[str, str] | None = None,
     client_ip: str | None = None,
     operation_context: OperationContext | None = None,
+    slot_lender: "RequestRateLimiterStash | None" = None,
 ) -> SamplingCallback:
-    from litellm.proxy.hooks.parallel_request_limiter_v3 import get_request_stash
     from litellm.proxy.mcp_server.server import get_active_auth_context
 
-    slot_lender: Final = get_request_stash()
     auth: Final = get_active_auth_context() if operation_context is None and user_api_key_auth is None else None
     captured: Final = (
         operation_context

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import queue
 import threading
 from collections.abc import AsyncIterator, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -26,12 +27,15 @@ from integration._support.mcp import (
     tool_calls,
     tool_names,
 )
+from integration._support.mcp_e2e_upstream_server import add
 from integration._support.process import owned_proxy
 from integration._support.redis_process import OwnedRedis, owned_redis
 from integration._support.wire import Reply, Request, Wire, wire_server
 from mcp import ClientSession, MCPError
 from mcp.client.streamable_http import streamable_http_client
-from mcp.types import CallToolResult, ListToolsResult, PaginatedRequestParams, TextContent
+from mcp.server.context import ServerRequestContext
+from mcp.server.mcpserver import MCPServer
+from mcp.types import CallToolResult, ListToolsResult, PaginatedRequestParams, SamplingMessage, TextContent
 
 REMOVE_DATABASE: Final = ("DATABASE_URL", "DATABASE_URL_READ_REPLICA", "LITELLM_LICENSE", "LITELLM_LICENSE_PATH")
 
@@ -305,6 +309,27 @@ def test_mcp_key_team_and_server_rpm_limits_share_redis(tmp_path: Path, monkeypa
 
 SAMPLING_MODEL: Final = "sampling-model"
 SAMPLED_TOKENS: Final = 100_000
+LISTING_PROMPT: Final = "sampled while listing tools"
+
+
+class ListingSampler(MCPServer):
+    def __init__(self, outcomes: queue.Queue[str]) -> None:
+        super().__init__("listing-sampler")
+        self.outcomes: Final = outcomes
+        self.add_tool(add)
+
+    async def _handle_list_tools(
+        self, ctx: "ServerRequestContext[object]", params: PaginatedRequestParams | None
+    ) -> ListToolsResult:
+        try:
+            sampled: Final = await ctx.session.create_message(
+                messages=[SamplingMessage(role="user", content=TextContent(type="text", text=LISTING_PROMPT))],
+                max_tokens=16,
+            )
+            self.outcomes.put("sampled:" + (sampled.content.text if isinstance(sampled.content, TextContent) else ""))
+        except MCPError as error:
+            self.outcomes.put(str(error))
+        return await super()._handle_list_tools(ctx, params)
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,6 +371,8 @@ class SamplingRig:
     server_id: str
     provider: SamplingProvider
     upstream: Wire
+    lister_id: str
+    listing_outcomes: queue.Queue[str]
 
     def key(self, scenario: Scenario, **limits: int) -> str:
         return scenario.key(object_permission={"mcp_servers": [self.server_id]}, **limits)
@@ -362,6 +389,27 @@ class SamplingRig:
             headers={"Authorization": f"Bearer {key}"},
             json={"model": SAMPLING_MODEL, "messages": [{"role": "user", "content": "overlap"}]},
         )
+
+    def chat_listing_tools(self, key: str) -> httpx.Response:
+        return self.gateway.client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={
+                "model": SAMPLING_MODEL,
+                "messages": [{"role": "user", "content": "list the tools"}],
+                "tools": [
+                    {
+                        "type": "mcp",
+                        "server_label": "lister",
+                        "server_url": "litellm_proxy/mcp/lister",
+                        "require_approval": "never",
+                    }
+                ],
+            },
+        )
+
+    def drain_listing_outcomes(self) -> tuple[str, ...]:
+        return tuple(self.listing_outcomes.get_nowait() for _ in range(self.listing_outcomes.qsize()))
 
 
 def _sampled(response: httpx.Response) -> bool:
@@ -381,11 +429,13 @@ def _sampling_rig(
 ) -> Iterator[SamplingRig]:
     assert os.environ.get("DATABASE_URL"), "This integration case requires disposable-database access"
     provider: Final = SamplingProvider(threading.Event(), threading.Event(), threading.Event())
+    listing_outcomes: Final[queue.Queue[str]] = queue.Queue()
     with (
         pytest.MonkeyPatch.context() as patch,
         owned_redis(directory) as redis,
         scratch_database() as database_url,
         mcp_peer("sse", rich=True) as peer,
+        mcp_peer("sse", hosting=ListingSampler(listing_outcomes)) as listing_peer,
         wire_server(provider) as upstream,
         httpx.Client() as client,
     ):
@@ -406,7 +456,14 @@ def _sampling_rig(
                             },
                         }
                     ],
-                    "mcp_servers": {"sampler": {**peer.registration(), "allow_sampling": True, **server}},
+                    "mcp_servers": {
+                        "sampler": {**peer.registration(), "allow_sampling": True, **server},
+                        "lister": {
+                            **listing_peer.registration(),
+                            "allow_sampling": True,
+                            "tools_list_cache_ttl_seconds": 0,
+                        },
+                    },
                     "guardrails": list(guardrails),
                     "litellm_settings": {"default_mcp_sampling_model": SAMPLING_MODEL, **settings},
                     "general_settings": {
@@ -423,13 +480,10 @@ def _sampling_rig(
             config=config,
             remove_environment=("DATABASE_URL_READ_REPLICA", "LITELLM_LICENSE", "LITELLM_LICENSE_PATH"),
         ) as gateway:
-            servers: Final = gateway.request("GET", "/v1/mcp/server").json()
-            yield SamplingRig(
-                gateway,
-                next(server["server_id"] for server in servers if server["server_name"] == "sampler"),
-                provider,
-                upstream,
-            )
+            servers: Final = {
+                server["server_name"]: server["server_id"] for server in gateway.request("GET", "/v1/mcp/server").json()
+            }
+            yield SamplingRig(gateway, servers["sampler"], provider, upstream, servers["lister"], listing_outcomes)
 
 
 @pytest.fixture(scope="module")
@@ -493,6 +547,12 @@ def test_sampling_tool_calls_on_one_mcp_session_each_run_on_their_own_slot(
     eventually(lambda: sampling_rig.chat(key).status_code, lambda status: status == 200, seconds=20)
 
 
+def _overlapping_three_slow_calls(rig: SamplingRig, key: str) -> tuple[int, ...]:
+    with ThreadPoolExecutor(3) as pool:
+        calls: Final = tuple(pool.submit(rig.slow, key) for _ in range(3))
+        return tuple(sorted(call.result().status_code for call in calls))
+
+
 @pytest.mark.parametrize("sampling_succeeds", (True, False), ids=("sampled", "provider-refused"))
 def test_sampling_tool_call_gives_its_slot_back(
     sampling_rig: SamplingRig, scenario: Scenario, sampling_succeeds: bool
@@ -501,13 +561,39 @@ def test_sampling_tool_call_gives_its_slot_back(
     sampled: Final = sampling_rig.sample(key, "once" if sampling_succeeds else "refuse")
     assert _sampled(sampled) == sampling_succeeds, sampled.text
     assert sampling_succeeds or sampling_rig.provider.refused.is_set(), sampled.text
+    eventually(
+        lambda: _overlapping_three_slow_calls(sampling_rig, key),
+        lambda statuses: statuses == (200, 200, 429),
+        seconds=20,
+    )
 
-    def overlapping_three() -> tuple[int, ...]:
-        with ThreadPoolExecutor(3) as pool:
-            calls: Final = tuple(pool.submit(sampling_rig.slow, key) for _ in range(3))
-            return tuple(sorted(call.result().status_code for call in calls))
 
-    eventually(overlapping_three, lambda statuses: statuses == (200, 200, 429), seconds=20)
+def _listing_key(rig: SamplingRig, scenario: Scenario, cap: int) -> str:
+    return scenario.key(object_permission={"mcp_servers": [rig.server_id, rig.lister_id]}, max_parallel_requests=cap)
+
+
+def test_sampling_while_listing_tools_needs_a_slot_of_its_own(sampling_rig: SamplingRig, scenario: Scenario) -> None:
+    key: Final = _listing_key(sampling_rig, scenario, 1)
+    sampling_rig.drain_listing_outcomes()
+    sampling_rig.upstream.drain()
+    listed: Final = sampling_rig.chat_listing_tools(key)
+    outcomes: Final = sampling_rig.drain_listing_outcomes()
+    assert listed.status_code == 200, listed.text
+    assert len(outcomes) == 1 and "max_parallel_requests" in outcomes[0], outcomes
+    assert not any(LISTING_PROMPT.encode() in request.body for request in sampling_rig.upstream.drain()), outcomes
+
+
+def test_sampling_while_listing_tools_gives_its_own_slot_back(sampling_rig: SamplingRig, scenario: Scenario) -> None:
+    key: Final = _listing_key(sampling_rig, scenario, 2)
+    sampling_rig.drain_listing_outcomes()
+    listed: Final = sampling_rig.chat_listing_tools(key)
+    assert listed.status_code == 200, listed.text
+    assert sampling_rig.drain_listing_outcomes() == ("sampled:ok",), listed.text
+    eventually(
+        lambda: _overlapping_three_slow_calls(sampling_rig, key),
+        lambda statuses: statuses == (200, 200, 429),
+        seconds=20,
+    )
 
 
 def test_sampling_tokens_count_against_the_keys_tpm_limit(sampling_rig: SamplingRig, scenario: Scenario) -> None:
