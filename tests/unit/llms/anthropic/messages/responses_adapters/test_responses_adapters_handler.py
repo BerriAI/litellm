@@ -2398,6 +2398,7 @@ def _register_persistence(monkeypatch: pytest.MonkeyPatch, model: str, *, persis
     [
         {},
         {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}},
+        {"thinking": {"type": "adaptive"}, "output_config": {"effort": "turbo"}},
         {"thinking": {"type": "enabled", "budget_tokens": 2048}},
     ],
 )
@@ -2470,7 +2471,34 @@ async def test_messages_adds_no_clock_tool_unless_persistent_reasoning_is_sent(
     assert "tools" not in body
 
 
-LOOKUP_TOOL: Final = {"name": "lookup", "input_schema": {"type": "object", "properties": {}}}
+@pytest.mark.parametrize(
+    ("thinking_fields", "sent_effort"),
+    [({}, None), ({"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}, "high")],
+)
+def test_build_responses_kwargs_adds_no_clock_or_deadline_for_a_backend_that_ignores_persistence(
+    thinking_fields: dict[str, object], sent_effort: str | None
+) -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        max_tokens=1024,
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": [{"type": "text", "text": "hi"}]},
+            {"role": "user", "content": "and again"},
+        ],
+        model="xai/grok-4.7-latest",
+        extra_kwargs={"custom_llm_provider": "xai", "reasoning_effort": PERSISTENT_REASONING},
+        **thinking_fields,
+    )
+
+    sent_reasoning: Final = cast(Mapping[str, object], responses_kwargs.get("reasoning") or {})
+    sent_input: Final = cast(list[Mapping[str, object]], responses_kwargs["input"])
+    assert "tools" not in responses_kwargs
+    assert sent_reasoning.get("effort") == sent_effort
+    assert "experimental" not in sent_reasoning
+    assert not [item for item in sent_input if item.get("type") in ("reasoning_deadline", "current_time_reminder")]
+
+
+LOOKUP_TOOL: Final ={"name": "lookup", "input_schema": {"type": "object", "properties": {}}}
 
 
 @pytest.mark.asyncio

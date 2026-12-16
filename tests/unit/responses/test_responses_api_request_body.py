@@ -475,6 +475,46 @@ _TOOL_TURN_HISTORY: Final = (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("request_params", "expected_reasoning"),
+    [({}, _PERSISTENT_REASONING), ({"reasoning": {"effort": "low"}}, {"effort": "low"})],
+    ids=["without-client-reasoning", "client-effort"],
+)
+async def test_aresponses_adds_no_clock_or_deadline_for_a_persistent_deployment_on_a_backend_that_ignores_it(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    request_params: dict[str, object],
+    expected_reasoning: dict[str, object],
+) -> None:
+    monkeypatch.setenv("XAI_API_KEY", "fake-api-key")
+    monkeypatch.delenv("XAI_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.x.ai/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_xai", "grok-4.7-latest"))
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "grok",
+                "litellm_params": {"model": "xai/grok-4.7-latest", "reasoning_effort": _PERSISTENT_REASONING},
+            }
+        ]
+    )
+
+    await router.aresponses(model="grok", input=list(copy.deepcopy(_TOOL_TURN_HISTORY)), **request_params)
+
+    request_body: Final = json.loads(upstream.calls[0].request.read())
+    assert request_body["reasoning"] == expected_reasoning
+    assert request_body.get("tools") in (None, [])
+    assert [item.get("type", "message") for item in request_body["input"]] == [
+        "message",
+        "function_call",
+        "function_call_output",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("deployment_params", "request_params", "expected_minted"),
     [
         ({"reasoning_effort": _PERSISTENT_REASONING}, {"reasoning": {"effort": "low", "summary": "auto"}}, True),

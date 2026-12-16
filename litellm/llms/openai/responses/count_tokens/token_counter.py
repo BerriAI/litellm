@@ -22,7 +22,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     with_deployment_persistent_reasoning,
     with_persistent_reasoning_requirements,
 )
-from litellm.litellm_core_utils.tool_fields import DropPolicy
+from litellm.litellm_core_utils.tool_fields import DropPolicy, drop_policy
 from litellm.llms.anthropic.messages.context_management import AnthropicContextManagementError
 from litellm.llms.anthropic.messages.convertible_blocks import deployment_drops_params, unconvertible_blocks_error
 from litellm.llms.anthropic.messages.responses_adapters.handler import (
@@ -143,8 +143,23 @@ def _reasoning_inference_keeps(
 def _persistent_reasoning_inference_sends(
     params: Mapping[str, object], model: str, drop_params: bool
 ) -> Mapping[str, object] | None:
+    from litellm.responses.utils import without_dropped_reasoning_fields
+
     persistent: Final = persistent_reasoning_setting(params)
-    kept: Final = None if persistent is None else _reasoning_inference_keeps(persistent, params, model, drop_params)
+    not_explicitly_dropped: Final = (
+        None
+        if persistent is None
+        else as_str_mapping(
+            without_dropped_reasoning_fields(
+                {"reasoning": persistent}, drop_policy(params).additional_drop_params, sent_as="reasoning_effort"
+            ).get("reasoning")
+        )
+    )
+    kept: Final = (
+        None
+        if not_explicitly_dropped is None
+        else _reasoning_inference_keeps(not_explicitly_dropped, params, model, drop_params)
+    )
     if kept is None or not requests_persistent_reasoning(kept):
         return None
     return kept
@@ -523,7 +538,12 @@ class OpenAITokenCounter(BaseTokenCounter):
         native_body: Final = _native_body_inference_sends(
             native_count_request(request, model_to_use, policy), generation_kwargs, model_to_use, policy.drop_params
         )
-        persistent: Final = _persistent_reasoning_inference_sends(generation_kwargs, model_to_use, policy.drop_params)
+        client_effort: Final = request.get("reasoning_effort")
+        persistent: Final = _persistent_reasoning_inference_sends(
+            generation_kwargs if client_effort is None else {**generation_kwargs, "reasoning_effort": client_effort},
+            model_to_use,
+            policy.drop_params,
+        )
         body: Final = (
             native_body if persistent is None else with_deployment_persistent_reasoning(persistent, native_body)
         )

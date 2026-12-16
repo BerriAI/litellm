@@ -4995,6 +4995,66 @@ class TestNativeWebSocketDeploymentDefaults:
         assert sent.get("tools") == expected_tools
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("deployment_effort", "client_fields", "expected_reasoning"),
+        [
+            ({"effort": "high", "mode": "fast"}, {"reasoning": {"effort": "low"}}, {"effort": "low"}),
+            (
+                {"experimental": {"persistent": {"deadline": "24h"}}},
+                {"reasoning": {"effort": "low"}},
+                {"effort": "low"},
+            ),
+            (
+                {"experimental": {"persistent": {"deadline": "24h"}}},
+                {},
+                {"experimental": {"persistent": {"deadline": "24h"}}},
+            ),
+        ],
+        ids=["reasoning-dict-with-client-effort", "persistent-with-client-effort", "persistent-without-client-reasoning"],
+    )
+    async def test_managed_relay_sends_a_backend_that_ignores_persistence_no_clock_or_deadline(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+        deployment_effort: dict[str, object],
+        client_fields: dict[str, object],
+        expected_reasoning: dict[str, object],
+    ):
+        import litellm
+        from litellm import Router
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        monkeypatch.delenv("XAI_API_BASE", raising=False)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        provider: Final = respx_mock.post("https://api.x.ai/v1/responses").mock(side_effect=_provider_turn_stream)
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "grok",
+                    "litellm_params": {
+                        "model": "xai/grok-4.7-latest",
+                        "api_key": "xai-fake",
+                        "reasoning_effort": deployment_effort,
+                    },
+                }
+            ]
+        )
+
+        await router._aresponses_websocket(
+            model="grok",
+            websocket=_ClientSocket(),
+            first_message=json.dumps(
+                {"type": "response.create", "model": "grok", "input": [_ASK_FOR_THE_DATE], **client_fields}
+            ),
+        )
+
+        [call] = provider.calls
+        sent: Final = json.loads(call.request.read())
+        assert sent["reasoning"] == expected_reasoning
+        assert sent.get("tools") in (None, [])
+        assert [item.get("type", "message") for item in sent["input"]] == ["message"]
+
+    @pytest.mark.asyncio
     async def test_extra_body_type_key_never_replaces_the_frame_type(self):
         from types import MappingProxyType
 

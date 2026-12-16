@@ -34,6 +34,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
 from litellm.litellm_core_utils.reasoning_effort_utils import (
     persistent_reasoning_over_effort,
     reasoning_effort_level,
+    requests_persistent_reasoning,
     with_persistent_reasoning_requirements,
 )
 from litellm.litellm_core_utils.tool_fields import drop_policy, tools_without_mcp_servers
@@ -473,11 +474,28 @@ def _reasoning_for_target(
     return reasoning if normalized == effort else {**reasoning_params, "effort": normalized}
 
 
-def _with_forwarded_persistent_reasoning(reasoning: object, forwarded_kwargs: Mapping[str, object]) -> object:
-    forwarded: Final = as_str_mapping(forwarded_kwargs.get("reasoning")) or as_str_mapping(
-        forwarded_kwargs.get("reasoning_effort")
+def _forwarded_reasoning(forwarded_kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
+    return as_str_mapping(forwarded_kwargs.get("reasoning")) or as_str_mapping(forwarded_kwargs.get("reasoning_effort"))
+
+
+def _reasoning_to_send(
+    target_reasoning: object, forwarded_kwargs: Mapping[str, object], *, ignores_persistent: bool
+) -> object:
+    forwarded: Final = _forwarded_reasoning(forwarded_kwargs)
+    if target_reasoning is ClientEffort.DROPPED:
+        return forwarded if not ignores_persistent and requests_persistent_reasoning(forwarded) else None
+    if target_reasoning is None or ignores_persistent:
+        return target_reasoning
+    return persistent_reasoning_over_effort(target_reasoning, forwarded)
+
+
+def _backend_ignores_persistent_reasoning(model: str, custom_llm_provider: str | None) -> bool:
+    if custom_llm_provider is None:
+        return False
+    responses_config: Final = ProviderConfigManager.get_provider_responses_api_config(
+        custom_llm_provider, local_model_name(model, custom_llm_provider)
     )
-    return persistent_reasoning_over_effort(reasoning, forwarded)
+    return responses_config is not None and responses_config.ignores_unsupported_reasoning_fields()
 
 
 def _falls_back_to_budget(requested_reasoning: object, thinking: object) -> bool:
@@ -766,8 +784,12 @@ def _build_responses_kwargs(
     withholds_deployment_effort: Final = LiteLLMAnthropicToResponsesAPIAdapter.withholds_deployment_effort(
         anthropic_request, deployment_effort
     )
-    if target_reasoning is not None and not client_effort_dropped:
-        responses_kwargs["reasoning"] = _with_forwarded_persistent_reasoning(target_reasoning, forwarded_kwargs)
+    ignores_persistent: Final = _backend_ignores_persistent_reasoning(model, provider)
+    sent_reasoning: Final = _reasoning_to_send(
+        target_reasoning, forwarded_kwargs, ignores_persistent=ignores_persistent
+    )
+    if sent_reasoning is not None:
+        responses_kwargs["reasoning"] = sent_reasoning
 
     if stream:
         responses_kwargs["stream"] = True
@@ -819,7 +841,11 @@ def _build_responses_kwargs(
             *(item for item in deployment_include if item not in bridge_include),
         ]
 
-    return dict(with_long_instructions_in_input(with_persistent_reasoning_requirements(responses_kwargs)))
+    return dict(
+        with_long_instructions_in_input(
+            responses_kwargs if ignores_persistent else with_persistent_reasoning_requirements(responses_kwargs)
+        )
+    )
 
 
 _ResponsesKwargsFor: TypeAlias = Callable[[AnthropicRequestMessages], Mapping[str, object]]

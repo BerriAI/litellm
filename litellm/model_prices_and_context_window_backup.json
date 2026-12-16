@@ -136301,7 +136301,6 @@
         "supports_minimal_reasoning_effort": false,
         "supports_none_reasoning_effort": false,
         "supports_parallel_function_calling": true,
-        "supports_persistent_reasoning": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_vision": true,

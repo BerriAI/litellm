@@ -973,8 +973,10 @@ def _with_sent_reasoning_checked(
     )
     if extra_body is None or "reasoning" not in extra_body:
         checked: Final = check(optional_params, sent_as=reasoning_sent_as)
-        translated_persistent: Final = reasoning_sent_as == "reasoning_effort" and requests_persistent_reasoning(
-            checked.get("reasoning")
+        translated_persistent: Final = (
+            reasoning_sent_as == "reasoning_effort"
+            and requests_persistent_reasoning(checked.get("reasoning"))
+            and not _ignores_persistent_reasoning(responses_config)
         )
         if translated_persistent:
             return _with_clock_in_sent_tools(checked, extra_body)
@@ -1006,6 +1008,10 @@ def _with_clock_in_sent_tools(
     return params, {**extra_body, **{field: sent[field] for field in ("tools", "tool_choice") if field in sent}}
 
 
+def _ignores_persistent_reasoning(responses_config: BaseResponsesAPIConfig | None) -> bool:
+    return responses_config is not None and responses_config.ignores_unsupported_reasoning_fields()
+
+
 def _backend_drops_persistent_effort(
     reasoning_effort: object,
     *,
@@ -1018,11 +1024,9 @@ def _backend_drops_persistent_effort(
     deployment_model_info: object,
 ) -> bool:
     persistent: Final = as_str_mapping(reasoning_effort)
-    if (
-        persistent is None
-        or custom_llm_provider is None
-        or _bridges_to_chat_completions(responses_config, use_chat_completions_api)
-    ):
+    if persistent is None or not requests_persistent_reasoning(persistent):
+        return False
+    if custom_llm_provider is None or _bridges_to_chat_completions(responses_config, use_chat_completions_api):
         return False
     sent: Final = _with_reasoning_the_backend_accepts(
         {"reasoning": persistent},
@@ -2107,6 +2111,7 @@ def responses(
         effort_param_wins: Final = current_reasoning is None or (
             requests_persistent_reasoning(reasoning_effort)
             and not requests_persistent_reasoning(current_reasoning)
+            and not _ignores_persistent_reasoning(responses_api_provider_config)
             and not _backend_drops_persistent_effort(
                 reasoning_effort,
                 model=model,
@@ -2166,7 +2171,11 @@ def responses(
             ResponsesAPIOptionalRequestParams, checked_optional_params
         )
         deployment_persistent_params: Final[Mapping[str, object]] = (
-            checked_optional_params if reasoning_sent_as == "reasoning_effort" and previous_response_id is None else {}
+            checked_optional_params
+            if reasoning_sent_as == "reasoning_effort"
+            and previous_response_id is None
+            and not _ignores_persistent_reasoning(responses_api_provider_config)
+            else {}
         )
 
         _file_search_dispatch: Final = _responses_try_dispatch_emulated_file_search(
@@ -3357,10 +3366,10 @@ def _first_ws_frame_with_routed_input(first_message: str, routed_input: object) 
 
 
 def _build_responses_websocket_request_defaults(
-    kwargs: Mapping[str, object], *, backend_drops_persistent: bool = False
+    kwargs: Mapping[str, object], *, backend_drops_persistent: bool = False, backend_ignores_persistent: bool = False
 ) -> ResponsesWebSocketRequestDefaults:
     deployment_effort: Final = kwargs.get("reasoning_effort")
-    configures_persistent: Final = requests_persistent_reasoning(deployment_effort)
+    configures_persistent: Final = requests_persistent_reasoning(deployment_effort) and not backend_ignores_persistent
     persistent: Final = (
         _JSON_OBJECT_ADAPTER.validate_python(deployment_effort)
         if configures_persistent and not backend_drops_persistent
@@ -3471,6 +3480,7 @@ async def _aresponses_websocket(
     remaining_kwargs: Final = {k: v for k, v in kwargs.items() if k not in _explicit_keys}
     deployment_kwargs: Final = {k: v for k, v in kwargs.items() if k not in _RESPONSES_WS_ROUTING_HINT_KEYS}
     first_message: Final = kwargs.get("first_message")
+    ignores_persistent: Final = _ignores_persistent_reasoning(responses_api_provider_config)
 
     return await base_llm_http_handler.async_responses_websocket(
         model=resolved_model,
@@ -3490,7 +3500,9 @@ async def _aresponses_websocket(
         custom_llm_provider=_custom_llm_provider,
         request_defaults=_build_responses_websocket_request_defaults(
             deployment_kwargs,
-            backend_drops_persistent=_backend_drops_persistent_effort(
+            backend_ignores_persistent=ignores_persistent,
+            backend_drops_persistent=not ignores_persistent
+            and _backend_drops_persistent_effort(
                 deployment_kwargs.get("reasoning_effort"),
                 model=resolved_model,
                 custom_llm_provider=_custom_llm_provider,

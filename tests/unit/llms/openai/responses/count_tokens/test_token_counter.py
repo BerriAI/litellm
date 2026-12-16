@@ -1410,6 +1410,11 @@ async def _persistent_conversation(with_history: bool) -> list[dict[str, object]
             False,
             id="persistent-dropped-for-a-model-without-it",
         ),
+        pytest.param(
+            {"reasoning_effort": PERSISTENT_REASONING, "additional_drop_params": ["reasoning_effort.experimental"]},
+            False,
+            id="persistent-dropped-by-additional-drop-params",
+        ),
     ],
 )
 async def test_count_sends_the_persistent_reasoning_setup_messages_generation_sends(
@@ -1436,8 +1441,8 @@ async def test_count_sends_the_persistent_reasoning_setup_messages_generation_se
     counted: Final = json.loads(route.calls.last.request.content)
 
     assert result is not None and (result.total_tokens, result.error) == (280, False)
-    assert {field: counted.get(field) for field in ("input", "tools", "reasoning")} == {
-        field: generated.get(field) for field in ("input", "tools", "reasoning")
+    assert {field: counted.get(field) or None for field in ("input", "tools", "reasoning")} == {
+        field: generated.get(field) or None for field in ("input", "tools", "reasoning")
     }
 
 
@@ -1472,6 +1477,12 @@ async def test_count_sends_the_persistent_reasoning_setup_messages_generation_se
             },
             id="request-persistent-dropped-for-a-model-without-it",
         ),
+        pytest.param(
+            {"reasoning_effort": PERSISTENT_REASONING, "additional_drop_params": ["reasoning_effort.experimental"]},
+            DropPolicy(drop_params=False, additional_drop_params=frozenset({"reasoning_effort.experimental"})),
+            {"model": "astra", "input": [FIRST_QUESTION]},
+            id="persistent-dropped-by-additional-drop-params",
+        ),
     ],
 )
 async def test_native_count_sends_the_persistent_reasoning_setup_responses_generation_sends(
@@ -1502,6 +1513,35 @@ async def test_native_count_sends_the_persistent_reasoning_setup_responses_gener
     assert {field: counted.get(field) for field in ("input", "tools", "reasoning")} == {
         field: generated.get(field) for field in ("input", "tools", "reasoning")
     }
+
+
+@pytest.mark.asyncio
+async def test_native_count_leaves_out_the_persistent_setup_a_client_reasoning_effort_replaces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    caller_body: Final = {"model": "astra", "input": [FIRST_QUESTION], "reasoning_effort": "high"}
+    deployed: Final = {"model": "openai/gpt-6.3-astra", "api_key": "<API_KEY>", "reasoning_effort": PERSISTENT_REASONING}
+    with respx.mock:
+        generation: Final = respx.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=PERSISTENT_TURN_RESPONSE)
+        )
+        await _persistent_router({"reasoning_effort": PERSISTENT_REASONING}).aresponses(**caller_body)
+        route: Final = respx.post(COUNT_URL).mock(return_value=httpx.Response(200, json={"input_tokens": 12}))
+        await OpenAITokenCounter().count_responses_request(
+            model_to_use="gpt-6.3-astra",
+            request=caller_body,
+            policy=_KEEP_ALL,
+            deployment={"litellm_params": deployed},
+            request_model="astra",
+        )
+    generated: Final = json.loads(generation.calls.last.request.content)
+    counted: Final = json.loads(route.calls.last.request.content)
+
+    assert {field: counted.get(field) for field in ("input", "tools")} == {
+        field: generated.get(field) for field in ("input", "tools")
+    }
+    assert counted.get("reasoning") in (None, generated.get("reasoning"))
 
 
 @pytest.mark.asyncio
