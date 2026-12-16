@@ -510,6 +510,61 @@ async def test_arealtime_live_session_rejects_matching_guardrail_before_dispatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session_team", "rejected"),
+    [("team-a", True), ("team-b", False)],
+    ids=["own-team-refused", "other-team-unaffected"],
+)
+async def test_arealtime_live_session_applies_a_team_guardrail_to_its_own_team_only(
+    monkeypatch: pytest.MonkeyPatch,
+    session_team: str,
+    rejected: bool,
+) -> None:
+    class FakeLiveHandler:
+        def __init__(self) -> None:
+            self.called = False
+
+        async def async_live_session(self, **kwargs: object) -> None:
+            self.called = True
+
+    guardrail: Final = CustomGuardrail(
+        guardrail_name="team-live-guard",
+        event_hook=GuardrailEventHooks.realtime_input_transcription,
+        default_on=True,
+    )
+    guardrail.team_id = "team-a"
+    live_handler: Final = FakeLiveHandler()
+
+    def mock_get_llm_provider(
+        model: str,
+        api_base: str | None,
+        api_key: str | None,
+        custom_llm_provider: str | None = None,
+    ) -> tuple[str, str, str | None, str | None]:
+        return "gpt-live-1", "openai", "resolved-key", "https://live-gateway.example/v1"
+
+    monkeypatch.setattr(realtime_main, "get_llm_provider", mock_get_llm_provider)
+    monkeypatch.setattr(realtime_main, "openai_live_sessions", live_handler)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    session: Final = {
+        "model": "live-alias",
+        "websocket": MagicMock(),
+        "litellm_logging_obj": FakeLogging(),
+        "metadata": {"user_api_key_team_id": session_team},
+        "litellm_metadata": {},
+        "live_session_start": {"type": "session.start", "session": {"model": "live-alias"}},
+    }
+
+    if rejected:
+        with pytest.raises(ValueError, match="Guardrails are not supported on OpenAI Live sessions"):
+            await realtime_main._arealtime.__wrapped__(**session)
+    else:
+        await realtime_main._arealtime.__wrapped__(**session)
+
+    assert live_handler.called is not rejected
+
+
+@pytest.mark.asyncio
 async def test_arealtime_live_session_rejects_streaming_only_pre_call_guardrail(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3095,3 +3150,14 @@ async def test_arealtime_calls_ignores_extra_headers_that_are_not_a_mapping(monk
 
     assert captured.values is not None
     assert captured.values["extra_headers"] is None
+
+
+@pytest.mark.parametrize(("key_team", "kept"), [("team-a", "team-a"), (None, None)], ids=["key-team", "no-team"])
+def test_realtime_metadata_takes_the_team_from_the_key_not_the_client(key_team, kept):
+    from litellm.realtime_api.main import _build_litellm_metadata
+
+    built = _build_litellm_metadata(
+        {"metadata": {"user_api_key_team_id": key_team}, "litellm_metadata": {"user_api_key_team_id": "team-b"}}
+    )
+
+    assert built.get("user_api_key_team_id") == kept
