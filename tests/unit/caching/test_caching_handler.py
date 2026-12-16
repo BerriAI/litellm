@@ -4536,20 +4536,47 @@ async def test_a_repeat_of_a_request_whose_max_tokens_was_clamped_is_served_from
     assert repeat.id == first.id
 
 
+_MESSAGES_ENDPOINT_TEXT: Final = "from the messages endpoint"
+_MESSAGES_ENDPOINT_DELTA: Final = json.dumps(
+    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": _MESSAGES_ENDPOINT_TEXT}}
+)
+
+
+@pytest.mark.parametrize(
+    ("stream", "anthropic_entry"),
+    [
+        pytest.param(
+            False,
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "gpt-4o-mini",
+                "content": [{"type": "text", "text": _MESSAGES_ENDPOINT_TEXT}],
+            },
+            id="message",
+        ),
+        pytest.param(
+            True,
+            {CACHED_STREAM_EVENTS_KEY: [f"event: content_block_delta\ndata: {_MESSAGES_ENDPOINT_DELTA}\n\n"]},
+            id="streamed-events",
+        ),
+    ],
+)
 def test_chat_completion_does_not_serve_an_anthropic_messages_entry_stored_under_the_same_key(
-    monkeypatch: pytest.MonkeyPatch,
+    stream: bool, anthropic_entry: dict[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
-    request: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
-    anthropic_entry: Final = {
-        "id": "msg_1",
-        "type": "message",
-        "role": "assistant",
+    request: Final = {
         "model": "gpt-4o-mini",
-        "content": [{"type": "text", "text": "from the messages endpoint"}],
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 8,
+        "stream": stream,
     }
     litellm.cache.add_cache(anthropic_entry, **request)
 
     served: Final = completion(**request, caching=True, mock_response="from the chat endpoint")
 
-    assert served.choices[0].message.content == "from the chat endpoint"
+    chunks: Final = list(served) if stream else []
+    text: Final = "".join(c.choices[0].delta.content or "" for c in chunks) or served.choices[0].message.content
+    assert text == "from the chat endpoint"

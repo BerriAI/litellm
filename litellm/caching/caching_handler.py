@@ -291,11 +291,13 @@ _CHAT_COMPLETION_CALL_TYPES: Final = frozenset({CallTypes.completion.value, Call
 
 def _is_entry_of_another_endpoint(call_type: str, cached_result: object) -> bool:
     cached: Final = as_str_mapping(cached_result)
-    if cached is None or CACHED_STREAM_EVENTS_KEY in cached:
+    if cached is None:
         return False
-    is_anthropic_message: Final = cached.get("type") == "message" and "choices" not in cached
     if call_type in _ANTHROPIC_MESSAGES_CALL_TYPES:
         return "choices" in cached
+    is_anthropic_message: Final = CACHED_STREAM_EVENTS_KEY in cached or (
+        cached.get("type") == "message" and "choices" not in cached
+    )
     return call_type in _CHAT_COMPLETION_CALL_TYPES and is_anthropic_message
 
 
