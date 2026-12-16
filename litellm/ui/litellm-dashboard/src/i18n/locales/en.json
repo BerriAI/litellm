@@ -1021,7 +1021,8 @@
       "toasts": {
         "loadFailed": "Failed to load agent information",
         "updated": "Agent updated successfully",
-        "updateFailed": "Failed to update agent"
+        "updateFailed": "Failed to update agent",
+        "updateFailedWithError": "Failed to update agent: {{error}}"
       },
       "notFound": "Agent not found",
       "backToList": "Back to Agents List",

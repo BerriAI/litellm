@@ -6,6 +6,7 @@ import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event"
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import AgentInfoView from "./agent_info";
 import * as networking from "@/components/networking";
+import { toast } from "@/lib/toast";
 import type { AgentCreateInfo } from "@/components/networking";
 
 vi.mock("@/components/networking", () => ({
@@ -290,6 +291,32 @@ describe("AgentInfoView update payload", () => {
       "agent-1",
       expect.objectContaining({ agent_name: "Renamed agent" }),
     );
+  });
+
+  it("shows the server's reason when an update is refused", async () => {
+    const user = setup();
+    vi.mocked(networking.patchAgentCall).mockRejectedValue(
+      new Error(JSON.stringify({ detail: "Agent with name Renamed agent already exists" })),
+    );
+    renderView();
+    await openEditor(user);
+    fireEvent.change(screen.getByLabelText("Agent Name"), { target: { value: "Renamed agent" } });
+    await save(user);
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("Failed to update agent: Agent with name Renamed agent already exists"),
+    );
+    expect(screen.getByRole("button", { name: "Save Changes" })).toBeInTheDocument();
+  });
+
+  it("falls back to the generic message when the refusal carries no reason", async () => {
+    const user = setup();
+    vi.mocked(networking.patchAgentCall).mockRejectedValue(new Error(""));
+    renderView();
+    await openEditor(user);
+    await save(user);
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Failed to update agent"));
   });
 
   it("sends only the fields whose panel has been opened, dropping the rest", async () => {
