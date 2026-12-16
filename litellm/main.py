@@ -168,7 +168,7 @@ from litellm.llms.base_llm.base_model_iterator import (
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, with_attribution_headers
 from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unresolved_arn_thinking_hint
-from litellm.llms.bedrock.claude_platform.common_utils import with_unsupported_override
+from litellm.llms.bedrock.claude_platform.common_utils import with_unsupported_request_params
 from litellm.llms.bedrock.common_utils import (
     BedrockError,
     BedrockModelInfo,
@@ -5013,7 +5013,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
             api_base=api_base,
             model_response=model_response,
             optional_params=optional_params,
-            litellm_params=with_unsupported_override(litellm_params, ctx.optional_params),
+            litellm_params=with_unsupported_request_params(litellm_params, ctx.optional_params, headers),
             shared_session=shared_session,
             custom_llm_provider="bedrock",
             timeout=timeout,

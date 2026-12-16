@@ -11,7 +11,7 @@ from litellm.types.utils import ModelResponse
 from .common_utils import (
     BedrockClaudePlatformMixin,
     filter_claude_platform_request_body,
-    resolve_unsupported_override,
+    unsupported_request_params,
 )
 
 if TYPE_CHECKING:
@@ -94,7 +94,7 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
             messages=messages,
             optional_params=filter_claude_platform_request_body(
                 optional_params,
-                unsupported_override=resolve_unsupported_override(litellm_params, optional_params=optional_params),
+                unsupported_override=unsupported_request_params(litellm_params, optional_params, headers),
             ),
             litellm_params=litellm_params,
             headers=headers,
@@ -113,7 +113,7 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
         return super().transform_extra_body(
             extra_body=filter_claude_platform_request_body(
                 fields,
-                unsupported_override=resolve_unsupported_override(litellm_params),
+                unsupported_override=unsupported_request_params(litellm_params, None, None),
             ),
             request=request,
             model=model,

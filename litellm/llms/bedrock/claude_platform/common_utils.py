@@ -9,6 +9,7 @@ from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
 from litellm.types.router import GenericLiteLLMParams
 
 CLAUDE_PLATFORM_SERVICE_NAME: Final = "aws-external-anthropic"
@@ -72,12 +73,36 @@ def resolve_unsupported_override(
     return None
 
 
-def with_unsupported_override(
-    litellm_params: Mapping[str, object], optional_params: Mapping[str, object]
+def sends_context_management_beta(headers: Mapping[str, object] | None) -> bool:
+    betas: Final = ",".join(str(value) for name, value in (headers or {}).items() if name.lower() == "anthropic-beta")
+    return ANTHROPIC_BETA_HEADER_VALUES.CONTEXT_MANAGEMENT_2025_06_27.value in {
+        beta.strip() for beta in betas.split(",")
+    }
+
+
+def unsupported_request_params(
+    litellm_params: Mapping[str, object],
+    optional_params: Mapping[str, object] | None,
+    headers: Mapping[str, object] | None,
+) -> frozenset[str]:
+    override: Final = resolve_unsupported_override(litellm_params, optional_params=optional_params)
+    if override is not None:
+        return override
+    if sends_context_management_beta(headers):
+        return CLAUDE_PLATFORM_ON_AWS_UNSUPPORTED_REQUEST_PARAMS - {"context_management"}
+    return CLAUDE_PLATFORM_ON_AWS_UNSUPPORTED_REQUEST_PARAMS
+
+
+def with_unsupported_request_params(
+    litellm_params: Mapping[str, object],
+    optional_params: Mapping[str, object],
+    headers: Mapping[str, object] | None,
 ) -> dict[str, object]:  # mutable-ok: the http handler takes litellm_params as a dict
     return {
         **litellm_params,
-        **{k: v for k, v in optional_params.items() if k == CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY},
+        CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY: sorted(
+            unsupported_request_params(litellm_params, optional_params, headers)
+        ),
     }
 
 
