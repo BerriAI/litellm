@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Final
@@ -415,11 +415,25 @@ class _CrashingAfterTheLastEvent(CustomLogger):
         raise ValueError("callback crashed after the last event")
 
 
+class _SuccessLogHeldUntil(CustomLogger):
+    def __init__(self, released: asyncio.Event) -> None:
+        super().__init__()
+        self.released: Final = released
+
+    async def async_log_success_event(
+        self, kwargs: dict, response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        await self.released.wait()
+
+
 async def _native_rows_of_a_stream_a_hook_crashed_after(
     proxy: Proxy, monkeypatch: pytest.MonkeyPatch, success_log_held: bool
 ) -> list[object]:
+    success_log_released: Final = asyncio.Event()
+    if not success_log_held:
+        success_log_released.set()
     _with_only_these_callbacks(monkeypatch, [_CrashingAfterTheLastEvent(), proxy.logger])
-    monkeypatch.setattr(litellm, "_async_success_callback", [proxy.logger])
+    monkeypatch.setattr(litellm, "_async_success_callback", [_SuccessLogHeldUntil(success_log_released), proxy.logger])
     call_id: Final = f"crashed-native-stream-{'held' if success_log_held else 'finished'}"
     logging_obj: Final = Logging(
         model="claude-sonnet-4-5",
@@ -441,14 +455,6 @@ async def _native_rows_of_a_stream_a_hook_crashed_after(
         },
         custom_llm_provider="anthropic",
     )
-    success_log_released: Final = asyncio.Event()
-
-    async def start_the_success_log_after_the_failure(logging_coroutine: Awaitable[None]) -> None:
-        await success_log_released.wait()
-        await logging_coroutine
-
-    if success_log_held:
-        logging_obj._on_deferred_stream_complete = start_the_success_log_after_the_failure
 
     async def upstream() -> AsyncIterator[bytes]:
         for frame in _NATIVE_MESSAGES_STREAM:

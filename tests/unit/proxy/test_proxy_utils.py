@@ -6341,8 +6341,29 @@ async def test_messages_stream_bridged_to_the_responses_api_writes_no_failure_ro
             rows.append(("failure", response_cost))
             return True
 
+    class FailureHooksDone(CustomLogger):
+        failure_hook_waits_for_stream_success_log: ClassVar[bool] = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.ran: Final = asyncio.Event()
+
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            self.ran.set()
+
     writer: Final = SpendLogWriter()
-    monkeypatch.setattr(litellm, "callbacks", [CrashingAfterTheLastEvent(), ProxyDBLogger(spend_writer=lambda: writer)])
+    failure_hooks: Final = FailureHooksDone()
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [CrashingAfterTheLastEvent(), ProxyDBLogger(spend_writer=lambda: writer), failure_hooks],
+    )
     logging_obj: Final = Logging(
         model="gpt-5.4-mini",
         messages=[{"role": "user", "content": _BRIDGED_PROMPT}],
@@ -6396,10 +6417,12 @@ async def test_messages_stream_bridged_to_the_responses_api_writes_no_failure_ro
         rows_while_the_success_log_is_held: Final = list(rows)
     finally:
         success_log_released.set()
-    await _eventually(lambda: len(rows) == 2)
+    await asyncio.wait_for(failure_hooks.ran.wait(), timeout=10)
 
     assert rows_while_the_success_log_is_held == []
-    assert [status for status, _ in rows] == ["success", "failure"]
+    assert [status for status, _ in rows] == (
+        ["success"] if guardrail_parks_the_success_log else ["success", "failure"]
+    )
     assert rows[0][1] > 0
 
 
@@ -6428,10 +6451,13 @@ async def test_native_messages_stream_a_callback_crashes_after_its_last_event_fi
                 yield frame
             raise ValueError("callback crashed after the last event")
 
+    success_log_released: Final = asyncio.Event()
+
     class SuccessRow(CustomLogger):
         async def async_log_success_event(
             self, kwargs: dict, response_obj: object, start_time: datetime, end_time: datetime
         ) -> None:
+            await success_log_released.wait()
             record(kwargs["response_cost"], kwargs, response_obj, start_time, end_time)
 
     class SpendLogWriter:
@@ -6470,13 +6496,6 @@ async def test_native_messages_stream_a_callback_crashes_after_its_last_event_fi
         },
         custom_llm_provider="anthropic",
     )
-    success_log_released: Final = asyncio.Event()
-
-    async def start_the_success_log_after_the_failure(logging_coroutine: Awaitable[None]) -> None:
-        await success_log_released.wait()
-        await logging_coroutine
-
-    logging_obj._on_deferred_stream_complete = start_the_success_log_after_the_failure
 
     async def upstream() -> AsyncIterator[bytes]:
         for frame in _native_messages_sse(input_tokens=30, output_tokens=20):
@@ -6953,6 +6972,7 @@ class _SpendRowIds(CustomLogger):
         super().__init__()
         self.python_writer: tuple[tuple[object, object, object], ...] = ()
         self.rust_writer: tuple[tuple[str, str | None], ...] = ()
+        self.failure_hooks_ran = 0
 
     def _python_row(self, kwargs: dict, response_obj: object, start_time: datetime, end_time: datetime) -> None:
         row: Final = get_logging_payload(kwargs=kwargs, response_obj=response_obj, start_time=start_time, end_time=end_time)
@@ -6984,6 +7004,14 @@ class _SpendRowIds(CustomLogger):
         user_api_key_dict: UserAPIKeyAuth,
         traceback_str: str | None = None,
     ) -> None:
+        from litellm.proxy.spend_tracking.rust_spend_log_inputs import spend_log_failure_input
+
+        self.failure_hooks_ran += 1
+        built: Final = spend_log_failure_input(
+            HookArgs(auth=user_api_key_dict, request=request_data, result=original_exception)
+        )
+        if built is None or not built.document["rows"]:
+            return
         row_id: Final = derivations.failure_spend_log_id(HookArgs(auth=user_api_key_dict, request=request_data))
         self.rust_writer = (*self.rust_writer, ("failure", None if row_id is None else row_id.id))
 
@@ -7001,10 +7029,16 @@ _STREAMS_A_CALLBACK_FAILS_AFTER: Final = (
         if stream.id in _REFUSED_STREAMS_WHOSE_SUCCESS_LOG_STILL_RUNS
     ),
 )
+_STARTED_STREAMS_A_CALLBACK_FAILS_AFTER: Final = tuple(
+    stream for stream in _STREAMS_A_CALLBACK_FAILS_AFTER if stream.values[5] is not _deferred_dispatch_held
+)
+_PARKED_STREAMS_A_CALLBACK_FAILS_AFTER: Final = tuple(
+    stream for stream in _STREAMS_A_CALLBACK_FAILS_AFTER if stream.values[5] is _deferred_dispatch_held
+)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize((*_STREAM_ROUTE_FIELDS, "failure"), _STREAMS_A_CALLBACK_FAILS_AFTER)
+@pytest.mark.parametrize((*_STREAM_ROUTE_FIELDS, "failure"), _STARTED_STREAMS_A_CALLBACK_FAILS_AFTER)
 @pytest.mark.parametrize("success_logged_first", _SUCCESS_LOG_TIMINGS)
 async def test_a_stream_a_callback_fails_after_keeps_its_failure_row_beside_its_success_row_in_both_writers(
     monkeypatch: pytest.MonkeyPatch,
@@ -7043,6 +7077,41 @@ async def test_a_stream_a_callback_fails_after_keeps_its_failure_row_beside_its_
     assert python_rows["failure"] != python_rows["success"]
     assert call_id in (python_rows["failure"], python_rows["success"])
     assert started["failure"] == started["success"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize((*_STREAM_ROUTE_FIELDS, "failure"), _PARKED_STREAMS_A_CALLBACK_FAILS_AFTER)
+@pytest.mark.parametrize("success_logged_first", _SUCCESS_LOG_TIMINGS)
+async def test_a_stream_a_callback_fails_after_with_its_success_log_parked_bills_only_its_success_row_in_both_writers(
+    monkeypatch: pytest.MonkeyPatch,
+    request_route: str,
+    call_type: str,
+    model: str,
+    provider: str,
+    served: Callable[[Logging], AsyncIterator[object]],
+    held: _SuccessLogHold,
+    success_logged_first: bool,
+    failure: Callable[[], Exception],
+) -> None:
+    rows: Final = _SpendRowIds()
+    _ = await _payloads_of_a_stream_a_callback_crashed_after(
+        monkeypatch,
+        request_route,
+        call_type,
+        model,
+        provider,
+        served,
+        held,
+        success_logged_first,
+        hooks=(ProxyDBLogger(spend_writer=lambda: rows), rows),
+        loggers=(rows,),
+        failure=failure,
+    )
+    await _eventually(lambda: rows.failure_hooks_ran == 1)
+
+    assert rows.failure_hooks_ran == 1
+    assert [status for status, _, _ in rows.python_writer] == ["success"]
+    assert [status for status, _ in rows.rust_writer] == ["success"]
 
 
 class _RustRowStamp(BaseModel):
@@ -7100,7 +7169,7 @@ class _FailureRowEnds(CustomLogger):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize((*_STREAM_ROUTE_FIELDS, "failure"), _STREAMS_A_CALLBACK_FAILS_AFTER)
+@pytest.mark.parametrize((*_STREAM_ROUTE_FIELDS, "failure"), _STARTED_STREAMS_A_CALLBACK_FAILS_AFTER)
 async def test_a_stream_a_callback_fails_after_ends_its_failure_row_when_it_failed_not_when_its_success_log_finished(
     monkeypatch: pytest.MonkeyPatch,
     request_route: str,
