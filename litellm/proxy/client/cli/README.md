@@ -602,6 +602,29 @@ On first use, plain `lite configure` asks which agents to wire and which gateway
 
 What the command changed is recorded in `~/.litellm/claude_configure_state.json` (previous values plus fingerprints of what was written, never a second copy of the key). `lite unconfigure claude` restores each of those keys only if it still holds what `configure` wrote, so anything you changed since is left alone and named in the output; a `settings.json` or `env` object that only existed because of `configure` is removed again. Ownership moves only by a write: running `configure` again (a re-login is one) refreshes the record only for the keys its merge changed, keeps the original snapshot of a key that still holds what it wrote, and snapshots afresh a key you changed in between, so `unconfigure` brings back whatever the repeat displaced and never adopts your edit as its own. A credential (`env.ANTHROPIC_API_KEY`, `env.ANTHROPIC_AUTH_TOKEN`, `apiKeyHelper`) is put back only when the restored file points at the `ANTHROPIC_BASE_URL` it was captured next to; otherwise it stays removed, the output says which server it belonged to, and the receipt is kept so pointing the URL back and running `unconfigure` again finishes the job. It also undoes `lite login --config-claude`, which writes through the same path. Both refuse to run while a `lite up` or `lite autoroute start` session holds a backup, and that check comes before any request
 
+#### Adding the Gateway's MCP Servers to Claude Code and Codex
+
+`lite configure mcp` asks the gateway which MCP servers you can reach and writes one entry per server into Claude Code and Codex, so you do not register each one by hand:
+
+```bash
+lite --base-url https://your-proxy.example.com login
+lite configure mcp
+```
+
+It only runs when you ask for it. Plain `lite configure` and `lite login` never touch MCP settings. The list comes from `GET /v1/mcp/server`, which returns only the servers your key, team, or access groups grant plus any the gateway opens to every key, and each entry points at `<gateway>/<server alias or name>/mcp`. Claude Code entries go into the top-level `mcpServers` of `~/.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json` when that variable is set), which is its user scope, and Codex entries go into `[mcp_servers.<name>]` in `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`). Everything else in both files is kept, including comments in the TOML, and each file is replaced in one step with owner-only permissions. A file that cannot be parsed, or whose `mcpServers` / `mcp_servers` is not a table, stops the command before either file is written
+
+The credential follows what the command resolved. After `lite login` and without a key, no secret is written. Each entry gets a headers helper instead (`headersHelper` for Claude Code, `http_headers_helper` for Codex) that runs `lite auth print-token --mcp-headers` by its absolute path and prints `{"x-litellm-api-key": "Bearer <key>"}` each time the tool connects. The stored login is used only for the gateway it was issued for, which is `--gateway-url` / `--base-url` or `LITELLM_PROXY_URL` when given, else the `base_url` saved with `lite config`, else the login's own server. A plain `lite login` lapses after its lifetime (24h by default), and the entries then show as needing authentication until you run `lite login` again. `lite login --pkce` renews itself, so its entries keep working. With an explicit long-lived virtual key the entries carry it as a static `x-litellm-api-key` header:
+
+```bash
+lite configure mcp --api-key <key> --gateway-url https://your-proxy.example.com
+```
+
+`lite --api-key` and `LITELLM_PROXY_API_KEY` count as explicit too. The key is sent as `x-litellm-api-key`, never as `Authorization`, so a server that signs each user in with OAuth can still run its own sign-in
+
+Run the command again whenever servers are added on the gateway. A rerun adds entries for names that are missing and rewrites an entry only when its `url` is the one this command writes, which is how it tells its own entries from yours. An entry with the same name and any other URL is left exactly as it is and named in the output, and nothing is ever removed. To drop an entry, use the tool's own command, `claude mcp remove <name>` or `codex mcp remove <name>`
+
+A tool that is not installed (no executable on your `PATH` and no config directory) is skipped and named in the output. Codex is also skipped unless `codex --version` reports a stable release that honors the entry: [0.148.0 or newer](https://github.com/openai/codex/releases/tag/rust-v0.148.0) for a login, since older versions ignore `http_headers_helper`, and 0.129.0 or newer for a virtual key, the same floor `lite configure codex` applies before saving a gateway key
+
 #### Routed model and savings in the status line
 
 `lite configure claude`, `lite login --config-claude`, `lite up` and `lite autoroute start` also install a status line (`~/.litellm/statusline.py`, registered as `statusLine` in `~/.claude/settings.json` unless you already run one) that shows which model the auto-router actually served the last turn and, once the proxy has recorded the session, what the session cost against the router's savings baseline:

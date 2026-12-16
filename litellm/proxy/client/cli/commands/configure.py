@@ -29,6 +29,7 @@ from .claude_settings import (
 )
 from .codex_settings import CodexSettingsError, unconfigure_codex_settings
 from .config import normalize_base_url
+from .configure_mcp import configure_mcp_servers
 from .configure_profiles import (
     TARGETS,
     Target,
@@ -239,6 +240,20 @@ def configure_antigravity(
     )
     if selected_model is not None:
         launch_antigravity(url, key, selected_model, agy_args)
+
+
+@configure_group.command(name="mcp")
+@click.option("--api-key", default=None, help="Long-lived LiteLLM virtual key to write. Omit to use your `lite login`.")
+@click.option("--gateway-url", "--base-url", default=None, help="Gateway URL, including any deployment path prefix.")
+@click.pass_context
+def configure_mcp(ctx: click.Context, api_key: str | None, gateway_url: str | None) -> None:
+    """Add the gateway MCP servers you can reach to Claude Code and Codex."""
+    connection: Final = _connection_context(ctx, _connection_settings(ctx, api_key, gateway_url))
+    try:
+        with setup_locks(TARGETS):
+            configure_mcp_servers(connection, context_secret_vault(ctx))
+    except (ClaudeSettingsError, CodexSettingsError) as error:
+        raise click.ClickException(str(error)) from error
 
 
 @reconfigure_group.command(name="claude")
