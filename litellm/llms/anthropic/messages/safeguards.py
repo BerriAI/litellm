@@ -872,6 +872,11 @@ class _RouterRefusal(LiteLLMBaseModel):
     llm_provider: str | None = None
 
 
+def _backend_declined(results: object) -> bool:
+    statuses: Final = tuple(_mapping(entry.get("status")) for entry in map(_mapping, _objects(results)) if entry)
+    return bool(statuses) and all(status is not None and status.get("type") == "unsupported" for status in statuses)
+
+
 def _proxy_cannot_serve(error: Exception) -> bool:
     if not isinstance(error, litellm.BadRequestError):
         return False
@@ -891,7 +896,8 @@ def _every_tool_use_unavailable(
 async def with_safeguard_results(
     response: AnthropicMessagesResponse, evaluator: SafeguardsEvaluator | None
 ) -> AnthropicMessagesResponse:
-    if evaluator is None or response.get("safeguard_results") is not None:
+    backend_results: Final = response.get("safeguard_results")
+    if evaluator is None or (backend_results is not None and not _backend_declined(backend_results)):
         return response
     blocks: Final = tuple(response.get("content") or ())
     cut_off_index: Final = len(blocks) - 1 if response.get("stop_reason") == "max_tokens" else None
@@ -957,7 +963,8 @@ class StreamedSafeguardResults:
         stop_reason: Final = delta.get("stop_reason") if delta is not None else None
         if delta is None or stop_reason is None or self._backend_answered:
             return event
-        if delta.get("safeguard_results") is not None:
+        backend_results: Final = delta.get("safeguard_results")
+        if backend_results is not None and not _backend_declined(backend_results):
             self._backend_answered = True
             return event
         results: Final = await self._evaluated_once(self._evaluator, stop_reason == "max_tokens")
