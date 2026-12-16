@@ -6,10 +6,10 @@ import os
 from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping, Sequence
 from itertools import chain, takewhile
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, cast, overload
 
 import httpx
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from litellm.anthropic_beta_gated_fields import log_beta_gated_strips, strip_beta_gated_thinking
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RESPONSE_FORMAT_TOOL_NAME
@@ -56,6 +56,8 @@ from litellm.types.llms.openai import (
     ChatCompletionToolChoiceObjectParam,
     ChatCompletionToolMessage,
     ChatCompletionToolParam,
+    ImageURLListItem,
+    ImageURLObject,
 )
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
@@ -330,6 +332,43 @@ class _StreamedToolCall(BaseModel):
     @property
     def arguments(self) -> str:
         return "" if self.function is None or self.function.arguments is None else self.function.arguments
+
+
+class _GeneratedImageURL(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    url: str
+
+
+class _ImageURLBlock(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["image_url"]
+    image_url: _GeneratedImageURL
+
+
+class _GeneratedContent(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    content: tuple[Annotated[_ImageURLBlock | object, Field(union_mode="left_to_right")], ...] | str | None = None
+
+    def images(self, first_index: int = 0) -> tuple[ImageURLListItem, ...]:
+        if not isinstance(self.content, tuple):
+            return ()
+        image_blocks: Final = tuple(block for block in self.content if isinstance(block, _ImageURLBlock))
+        return tuple(
+            ImageURLListItem(
+                image_url=ImageURLObject(url=block.image_url.url), index=first_index + offset, type="image_url"
+            )
+            for offset, block in enumerate(image_blocks)
+        )
+
+
+class _StreamedChoice(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    index: int | None = None
+    delta: _GeneratedContent
 
 
 _RAW_TOOL_CALLS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
@@ -911,7 +950,10 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
                 # to support response_format on claude models
                 json_mode_content_str: str | None = str(tool_calls[0]["function"].get("arguments", "")) or None
                 if json_mode_content_str is not None:
-                    translated_message = Message(content=json_mode_content_str)
+                    translated_message = Message(
+                        content=json_mode_content_str,
+                        images=list(_GeneratedContent.model_validate(choice["message"]).images()) or None,
+                    )
                     finish_reason = "stop"
 
             if translated_message is None:
@@ -930,6 +972,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
                 translated_message = Message(
                     role="assistant",
                     content=content_str if json_answer is None else json_answer[0],
+                    images=list(_GeneratedContent.model_validate(choice["message"]).images()) or None,
                     reasoning_content=reasoning_content,
                     thinking_blocks=thinking_blocks,
                     tool_calls=(
@@ -1054,6 +1097,17 @@ class DatabricksChatResponseIterator(BaseModelResponseIterator):
         self._held_text = ""
         self._held_tool_calls: tuple[Mapping[str, object], ...] = ()
         self._streams_text = False
+        self._streamed_image_counts: Mapping[int, int] = MappingProxyType({})
+
+    def _numbered_images(self, raw_choice: object) -> tuple[ImageURLListItem, ...]:
+        choice: Final = _StreamedChoice.model_validate(raw_choice)
+        choice_index: Final = choice.index or 0
+        sent: Final = self._streamed_image_counts.get(choice_index, 0)
+        images: Final = choice.delta.images(first_index=sent)
+        self._streamed_image_counts = MappingProxyType(
+            {**self._streamed_image_counts, choice_index: sent + len(images)}
+        )
+        return images
 
     def _record_tool_call_names(self, tool_calls: Sequence[_StreamedToolCall]) -> None:
         named: Final = tuple((tool_call.index, tool_call.function_name) for tool_call in tool_calls)
@@ -1129,6 +1183,12 @@ class DatabricksChatResponseIterator(BaseModelResponseIterator):
                         ]  # Databricks Content item always has citation as a list of list
                 # extract the content str
                 content_str = DatabricksConfig.extract_content_str(choice["delta"].get("content"))
+                choice["delta"]["images"] = (
+                    list(
+                        self._numbered_images(choice)  # pyright: ignore[reportUnknownArgumentType]  # untyped chunk
+                    )
+                    or None
+                )
 
                 # extract the reasoning content
                 (

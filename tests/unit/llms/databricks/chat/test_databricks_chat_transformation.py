@@ -1,6 +1,7 @@
 import copy
 import json
 from collections.abc import AsyncIterator, Iterator
+from itertools import chain
 from typing import Final, cast
 from unittest.mock import MagicMock, patch
 
@@ -3665,3 +3666,147 @@ async def test_acompletion_sends_prompt_cache_breakpoint_as_cache_control_on_dat
     assert download.call_count == len(leading_parts)
     assert sent_parts[-1] == {"type": "text", "text": "Hello", "cache_control": _EPHEMERAL}
     assert "prompt_cache_breakpoint" not in json.dumps(sent_parts)
+
+
+_GENERATED_IMAGE_URLS: Final = ("data:image/png;base64,iVBORw0KGgo=", "data:image/png;base64,R0lGODlhAQABAAAAACw=")
+_GENERATED_IMAGE_BLOCKS: Final = tuple({"type": "image_url", "image_url": {"url": url}} for url in _GENERATED_IMAGE_URLS)
+_MALFORMED_IMAGE_BLOCK: Final = {"type": "image_url", "image_url": {}}
+_NON_IMAGE_BLOCK: Final = {"type": "file", "image_url": {"url": "data:application/pdf;base64,JVBERi0="}}
+_GENERATED_IMAGE_CONTENT: Final = (
+    {"type": "text", "text": "Here is your apple."},
+    _GENERATED_IMAGE_BLOCKS[0],
+    _MALFORMED_IMAGE_BLOCK,
+    _NON_IMAGE_BLOCK,
+    _GENERATED_IMAGE_BLOCKS[1],
+)
+_GENERATED_IMAGES: Final = [
+    {"image_url": {"url": url}, "index": index, "type": "image_url"} for index, url in enumerate(_GENERATED_IMAGE_URLS)
+]
+_IMAGE_MODEL_REQUEST: Final[dict[str, object]] = {
+    "model": "databricks/databricks-gemini-3-1-flash-image",
+    "messages": [{"role": "user", "content": "Draw a red apple"}],
+    "api_base": DATABRICKS_API_BASE,
+    "api_key": DATABRICKS_API_KEY,
+}
+
+
+@pytest.mark.usefixtures("_databricks_httpx_transport")
+@pytest.mark.parametrize("call", ["completion", "acompletion"])
+def test_completion_returns_the_images_a_databricks_model_generates(respx_mock: respx.MockRouter, call: str) -> None:
+    respx_mock.post(DATABRICKS_CHAT_COMPLETIONS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": None,
+                "object": "chat.completion",
+                "created": 0,
+                "model": "databricks-gemini-3-1-flash-image",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": list(_GENERATED_IMAGE_CONTENT)},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 1120, "total_tokens": 1124},
+            },
+        )
+    )
+
+    response: Final = (
+        litellm.completion(**_IMAGE_MODEL_REQUEST)
+        if call == "completion"
+        else asyncio.run(litellm.acompletion(**_IMAGE_MODEL_REQUEST))
+    )
+
+    message: Final = response.choices[0].message
+    assert message.content == "Here is your apple."
+    assert message.images == _GENERATED_IMAGES
+
+
+@pytest.mark.usefixtures("_databricks_httpx_transport")
+@pytest.mark.parametrize("call", ["completion", "acompletion"])
+def test_streamed_completion_returns_the_images_a_databricks_model_generates(
+    respx_mock: respx.MockRouter, call: str
+) -> None:
+    respx_mock.post(DATABRICKS_CHAT_COMPLETIONS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            content=_sse_stream(
+                (
+                    {"role": "assistant", "content": [{"type": "text", "text": "Here is your apple."}]},
+                    {"content": [_GENERATED_IMAGE_BLOCKS[0], _MALFORMED_IMAGE_BLOCK, _NON_IMAGE_BLOCK]},
+                    {"content": [_GENERATED_IMAGE_BLOCKS[1]]},
+                ),
+                "stop",
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+
+    chunks: Final = _stream_chunks(_IMAGE_MODEL_REQUEST, call)
+
+    streamed_images: Final = list(
+        chain.from_iterable(getattr(chunk.choices[0].delta, "images", None) or () for chunk in chunks if chunk.choices)
+    )
+    state: Final = ChatCompletionStreamState()
+    for chunk in chunks:
+        state.handle_chunk(ChatCompletionChunk.model_validate(chunk.model_dump()))
+
+    assert streamed_images == _GENERATED_IMAGES
+    assert litellm.stream_chunk_builder(chunks).choices[0].message.images == _GENERATED_IMAGES
+    assert state.get_final_completion().choices[0].message.model_dump()["images"] == _GENERATED_IMAGES
+
+
+def test_json_mode_answer_keeps_the_images_a_databricks_model_generates() -> None:
+    json_answer: Final = '{"fruit": "apple"}'
+    message: Final = {
+        "role": "assistant",
+        "content": list(_GENERATED_IMAGE_CONTENT),
+        "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "json_tool_call", "arguments": json_answer}}
+        ],
+    }
+
+    choices: Final = DatabricksConfig()._transform_dbrx_choices(
+        choices=[{"index": 0, "message": message, "finish_reason": "tool_calls"}], json_mode=True
+    )
+
+    assert choices[0].message.content == json_answer
+    assert choices[0].message.images == _GENERATED_IMAGES
+
+
+def test_streamed_images_are_numbered_per_choice() -> None:
+    iterator: Final = DatabricksChatResponseIterator(None, sync_stream=True)
+    deltas: Final = (
+        (0, _GENERATED_IMAGE_BLOCKS[0]),
+        (1, _GENERATED_IMAGE_BLOCKS[1]),
+        (0, _GENERATED_IMAGE_BLOCKS[1]),
+        (1, _GENERATED_IMAGE_BLOCKS[0]),
+    )
+
+    parsed: Final = tuple(
+        iterator.chunk_parser(
+            {
+                "id": "msg_1",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "databricks-gemini-3-1-flash-image",
+                "choices": [{"index": index, "delta": {"content": [block]}, "finish_reason": None}],
+            }
+        )
+        for index, block in deltas
+    )
+
+    numbered: Final = tuple(
+        (choice.index, image["index"], image["image_url"]["url"])
+        for chunk in parsed
+        for choice in chunk.choices
+        for image in choice.delta.images or ()
+    )
+    assert numbered == (
+        (0, 0, _GENERATED_IMAGE_URLS[0]),
+        (1, 0, _GENERATED_IMAGE_URLS[1]),
+        (0, 1, _GENERATED_IMAGE_URLS[1]),
+        (1, 1, _GENERATED_IMAGE_URLS[0]),
+    )
