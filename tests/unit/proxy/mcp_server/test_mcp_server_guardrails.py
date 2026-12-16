@@ -3,6 +3,7 @@ import contextlib
 import json
 import logging
 import threading
+import traceback
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from datetime import datetime, timezone
@@ -1100,6 +1101,19 @@ def test_without_a_listed_key_a_gateway_native_call_carries_nothing() -> None:
     keep_request_spend_logs_metadata({"metadata": {"spend_logs_metadata": {"caller": "tag"}}}, logging_obj)
 
     assert logging_obj.server_span_spend_logs_metadata == ()
+
+
+@pytest.mark.asyncio
+async def test_without_a_listed_key_the_guardrail_pass_runs_without_a_wrapping_frame() -> None:
+    async def blocks() -> Mapping[str, object]:
+        raise HTTPException(status_code=400, detail="blocked")
+
+    with pytest.raises(HTTPException) as raised:
+        await carrying_guardrail_spend_logs_metadata({}, _mcp_logging_obj(()), blocks)
+
+    frames: Final = [frame.name for frame in traceback.extract_tb(raised.value.__traceback__)]
+    assert "blocks" in frames
+    assert not [name for name in frames if "carr" in name]
 
 
 def test_without_a_listed_key_no_guardrail_pass_is_carried() -> None:

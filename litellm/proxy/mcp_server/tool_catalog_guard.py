@@ -470,16 +470,27 @@ def carry_guardrail_spend_logs_metadata(
 _Guarded = TypeVar("_Guarded")
 
 
-async def carrying_guardrail_spend_logs_metadata(
+def carrying_guardrail_spend_logs_metadata(
+    synthetic_llm_data: Mapping[str, object],
+    litellm_logging_obj: LiteLLMLoggingObj | None,
+    run_guardrails: Callable[[], Awaitable[_Guarded]],
+) -> Awaitable[_Guarded]:
+    """Run an MCP guardrail pass and keep the ``spend_logs_metadata`` values it wrote for the server span.
+
+    Without a listed key this returns the pass itself, so the call adds no frame to an error the pass raises.
+    """
+    if not server_span_metadata_keys_listed():
+        return run_guardrails()
+    return _carried_guardrail_pass(synthetic_llm_data, litellm_logging_obj, run_guardrails)
+
+
+async def _carried_guardrail_pass(
     synthetic_llm_data: Mapping[str, object],
     litellm_logging_obj: LiteLLMLoggingObj | None,
     run_guardrails: Callable[[], Awaitable[_Guarded]],
 ) -> _Guarded:
-    """Run an MCP guardrail pass and keep the ``spend_logs_metadata`` values it wrote for the server span.
-
-    A pass that returns a request is read from that request, since a guardrail may return a new one, and a
-    pass that raises is read from the synthetic request it was given.
-    """
+    """A pass that returns a request is read from that request, since a guardrail may return a new one, and a
+    pass that raises is read from the synthetic request it was given."""
     before: Final = spend_logs_metadata_of(synthetic_llm_data)
     try:
         guarded: Final = await run_guardrails()
