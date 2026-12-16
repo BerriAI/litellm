@@ -1723,7 +1723,7 @@ export const modelInfoCall = async (
       params.append("search", search.trim());
     }
     if (modelName && modelName.trim()) {
-      params.append("model", modelName.trim());
+      params.append("model", modelName);
     }
     if (modelId && modelId.trim()) {
       params.append("modelId", modelId.trim());
@@ -1744,7 +1744,7 @@ export const modelInfoCall = async (
       params.append("exclude_auto_routers", "true");
     }
     if (accessGroup && accessGroup.trim()) {
-      params.append("access_group", accessGroup.trim());
+      params.append("access_group", accessGroup);
     }
     if (wildcardOnly) {
       params.append("wildcard_only", "true");
