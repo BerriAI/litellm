@@ -750,6 +750,7 @@ class BedrockTokenCounter(BaseTokenCounter):
             (tools if translated is None else translated.tools) if bridged_tools is None else bridged_tools
         )
         counted_system: Final = system if translated is None else translated.system
+        counts_anthropic_tool_types: Final = bridged_tools is not None and any("type" in tool for tool in bridged_tools)
 
         runtime_fields: Final = _runtime_counted_fields(
             _with_count_model_thinking(converse_fields, resolved_model, capability_model)
@@ -764,7 +765,11 @@ class BedrockTokenCounter(BaseTokenCounter):
             runtime_request: Final = {
                 **_request_data(
                     model_to_use,
-                    tuple(map(_invoke_model_message, counted_messages)) if invoke_fields else counted_messages,
+                    (
+                        tuple(map(_invoke_model_message, counted_messages))
+                        if invoke_fields or counts_anthropic_tool_types
+                        else counted_messages
+                    ),
                     _with_json_tool(counted_tools, sent_output),
                     counted_system,
                 ),

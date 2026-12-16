@@ -2163,13 +2163,20 @@ _CLAUDE_CODE_STYLE_TOOLS: Final[tuple[dict[str, JsonValue], ...]] = (
 
 
 @pytest.mark.asyncio
-async def test_claude_converse_messages_count_sends_the_tools_converse_inference_sends() -> None:
+@pytest.mark.parametrize(
+    "count_options",
+    ({"thinking": {"type": "enabled", "budget_tokens": 1024}}, {}),
+    ids=("thinking", "no-thinking"),
+)
+async def test_claude_converse_messages_count_sends_the_tools_converse_inference_sends(
+    count_options: dict[str, JsonValue],
+) -> None:
     inference_body, counted_body = await _messages_inference_and_count_bodies(
         f"bedrock/converse/{_SONNET_4_6}",
         _SONNET_4_6,
         (200, {"inputTokens": 27}),
         None,
-        {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+        count_options,
         _CLAUDE_CODE_STYLE_TOOLS,
     )
 
