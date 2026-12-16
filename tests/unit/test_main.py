@@ -16514,12 +16514,19 @@ def _sent_request(monkeypatch: pytest.MonkeyPatch, model: str, **call: object) -
 
 
 @pytest.mark.parametrize("provider", ["cohere", "cohere_chat"])
-def test_cohere_calls_do_not_go_out_on_the_callers_client(provider: str) -> None:
-    sent: Final[list[httpx.Request]] = []
+def test_cohere_calls_do_not_go_out_on_the_callers_client(monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
+    on_callers_client: Final[list[httpx.Request]] = []
+    on_default_client: Final[list[httpx.Request]] = []
 
-    def answer(request: httpx.Request) -> httpx.Response:
-        sent.append(request)
+    def answer_caller(request: httpx.Request) -> httpx.Response:
+        on_callers_client.append(request)
         return httpx.Response(500, json={"error": "stop here"})
+
+    def answer_default(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        on_default_client.append(request)
+        return httpx.Response(500, json={"error": "stop here"})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", answer_default)
 
     with pytest.raises(litellm.InternalServerError):
         litellm.completion(
@@ -16527,12 +16534,15 @@ def test_cohere_calls_do_not_go_out_on_the_callers_client(provider: str) -> None
             custom_llm_provider=provider,
             messages=[{"role": "user", "content": "hi"}],
             api_key="-".join(["caller", "key"]),
-            api_base="http://127.0.0.1:9/v1/chat",
-            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer))),
+            api_base="http://cohere.invalid/v1/chat",
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer_caller))),
             num_retries=0,
         )
 
-    assert sent == []
+    assert (len(on_callers_client), [str(request.url) for request in on_default_client]) == (
+        0,
+        ["http://cohere.invalid/v1/chat"],
+    )
 
 
 @pytest.mark.parametrize("provider", ["openai_like", "custom"])
