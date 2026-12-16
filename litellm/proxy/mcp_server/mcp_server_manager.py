@@ -320,6 +320,7 @@ _USER_ENV_VARS_CACHE_MAX_SIZE: Final = 4096  # cap to prevent unbounded growth
 
 _ListedToolsByCaller: TypeAlias = Mapping[str | None, Mapping[str, MCPTool]]
 _LISTED_TOOLS_CALLERS_PER_SERVER: Final = 256
+_LISTED_UI_EXTENSIONS_PER_SERVER: Final = 8
 _UNTYPED_VALUE: Final = TypeAdapter(object)
 _GUARDRAIL_NAMES: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tuple[str, ...] | None)
 _TOOLSET_PERMISSIONS: Final[TypeAdapter[dict[str, list[str]] | None]] = TypeAdapter(dict[str, list[str]] | None)
@@ -2350,6 +2351,9 @@ class MCPServerManager:
         }
         """
         self._listed_tools_by_server_id: dict[str, _ListedToolsByCaller] = {}  # mutable-ok: refreshed per tools/list
+        self._listed_ui_extensions_by_server_id: dict[  # mutable-ok: refreshed per tools/list
+            str, tuple[Mapping[str, Mapping[str, object]], ...]
+        ] = {}
         self._listed_tools_generations: dict[str, int] = {}  # mutable-ok: bumped per server save
         self._upstream_initialize_instructions_by_server_id: dict[str, str] = {}
         # Per-server monotonic timestamp of last upstream prefetch attempt (success,
@@ -5211,9 +5215,15 @@ class MCPServerManager:
 
     def _drop_listed_tools(self, server_id: str) -> None:
         self._listed_tools_by_server_id.pop(server_id, None)
+        self._listed_ui_extensions_by_server_id.pop(server_id, None)
         self._listed_tools_generations[server_id] = self._listed_tools_generations.get(server_id, 0) + 1
 
-    def _listed_tools_identity(self, server: MCPServer, caller: ListedToolsCaller | None) -> str | None:
+    def _listed_tools_identity(
+        self,
+        server: MCPServer,
+        caller: ListedToolsCaller | None,
+        client_ui_extension: Mapping[str, Mapping[str, object]] | None,
+    ) -> str | None:
         """Key the listed-tool cache by every request input that can change the served catalog.
 
         The catalog is guardrail-shaped for the caller's admission identity (default-on guardrails,
@@ -5237,7 +5247,6 @@ class MCPServerManager:
             else self._tool_subject_token(server, caller.oauth2_headers, caller.raw_headers, auth)
         )
         identity: Final = None if auth is None else _admission_identity(auth, caller.raw_headers)
-        client_ui_extension: Final = get_client_ui_extension()
         if not (
             identity
             or caller.mcp_auth_header
@@ -5287,7 +5296,14 @@ class MCPServerManager:
             return
         if generation is not None and generation != self._listed_tools_generations.get(server.server_id, 0):
             return
-        identity: Final = self._listed_tools_identity(server, caller)
+        client_ui_extension: Final = get_client_ui_extension()
+        identity: Final = self._listed_tools_identity(server, caller, client_ui_extension)
+        if client_ui_extension is not None:
+            seen: Final = self._listed_ui_extensions_by_server_id.get(server.server_id, ())
+            self._listed_ui_extensions_by_server_id[server.server_id] = (
+                *(extension for extension in seen if extension != client_ui_extension),
+                client_ui_extension,
+            )[-_LISTED_UI_EXTENSIONS_PER_SERVER:]
         existing: Final = self._listed_tools_by_server_id.get(server.server_id, MappingProxyType({}))
         prior: Final = existing.get(identity, {}) if continuation else {}
         listing: Final = MappingProxyType({**prior, **{tool.name: tool for tool in tools}})
@@ -6487,11 +6503,26 @@ class MCPServerManager:
                 self.tool_name_to_mcp_server_name_mapping[spelling] = prefix
 
     def get_listed_tool(self, server: MCPServer, name: str, caller: ListedToolsCaller | None = None) -> MCPTool | None:
-        identity: Final = self._listed_tools_identity(server, caller)
-        listed: Final = self._listed_tools_by_server_id.get(server.server_id, MappingProxyType({})).get(identity)
-        if not listed:
-            return None
-        return listed.get(name)
+        """The tool as it was listed to ``caller``. A caller outside an MCP session (REST, chat, responses)
+        declares no client capabilities, so it also finds what its MCP Apps sessions were listed."""
+        records: Final = self._listed_tools_by_server_id.get(server.server_id, MappingProxyType({}))
+        own_extension: Final = get_client_ui_extension()
+        session_extensions: Final = (
+            ()
+            if has_active_mcp_request_context()
+            else reversed(self._listed_ui_extensions_by_server_id.get(server.server_id, ()))
+        )
+        return next(
+            (
+                listed[name]
+                for listed in (
+                    records.get(self._listed_tools_identity(server, caller, extension))
+                    for extension in (own_extension, *session_extensions)
+                )
+                if listed and name in listed
+            ),
+            None,
+        )
 
     def _create_prefixed_prompts(
         self, prompts: Sequence[Prompt], server: MCPServer, add_prefix: bool = True

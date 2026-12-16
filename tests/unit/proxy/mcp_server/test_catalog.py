@@ -1354,6 +1354,8 @@ async def test_tools_listing_forwards_the_client_ui_extension_upstream_and_cache
     assert listed == [["report"], ["report", "dashboard"], ["report"]]
     assert remembers_dashboard_for(ui_client)
     assert not remembers_dashboard_for(ClientCapabilities())
+    assert manager.get_listed_tool(server, "dashboard", caller) is not None
+    assert manager.get_listed_tool(server, "report", caller) is not None
     assert _UI_EXTENSION in advertised_extensions
     assert all(extensions in (None, _UI_EXTENSION) for extensions in advertised_extensions)
 
