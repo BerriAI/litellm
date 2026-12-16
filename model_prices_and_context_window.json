@@ -91894,6 +91894,23 @@
             "image"
         ]
     },
+    "meta/muse-image-2.0": {
+        "litellm_provider": "meta",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.01,
+        "source": "https://dev.meta.ai/docs/pricing-rate-limits",
+        "supported_endpoints": [
+            "/v1/images/generations",
+            "/v1/images/edits"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "image"
+        ]
+    },
     "fireworks_ai/accounts/fireworks/models/minimax-m3p1-flash": {
         "cache_read_input_token_cost": 1.5e-08,
         "cache_read_input_token_cost_priority": 2.25e-08,
@@ -109004,6 +109021,26 @@
         "supported_endpoints": [
             "/v1/images/generations"
         ]
+    },
+    "fal_ai/meta/muse-image-2": {
+        "litellm_provider": "fal_ai",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.01,
+        "source": "https://fal.ai/models/meta/muse-image-2",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "fal_ai/meta/muse-image-2/edit": {
+        "litellm_provider": "fal_ai",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.01,
+        "source": "https://fal.ai/models/meta/muse-image-2/edit",
+        "supported_endpoints": [
+            "/v1/images/edits",
+            "/v1/images/generations"
+        ],
+        "supports_vision": true
     },
     "fal_ai/minimax/h3-max-turbo/extend-video": {
         "litellm_provider": "fal_ai",
