@@ -94766,13 +94766,13 @@
         "supports_vision": false
     },
     "synap/qwen/qwen4-35b-a3b": {
-        "cache_read_input_token_cost": 1.45e-08,
-        "input_cost_per_token": 2.9e-08,
+        "cache_read_input_token_cost": 1.1e-08,
+        "input_cost_per_token": 2.2e-08,
         "litellm_provider": "synap",
         "max_input_tokens": 32768,
         "max_output_tokens": 32768,
         "mode": "chat",
-        "output_cost_per_token": 1.75e-07,
+        "output_cost_per_token": 1.3e-07,
         "source": "https://synap402.com/v1/models",
         "supported_modalities": [
             "text"
