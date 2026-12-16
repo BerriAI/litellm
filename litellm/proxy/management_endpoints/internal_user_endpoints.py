@@ -2325,10 +2325,19 @@ async def bulk_user_update(
             status_code=403,
             detail="Only proxy admins can modify user roles.",
         )
-    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value and any(
-        user.blocked is not None for user in data.users or ()
+    shared_blocked: Final = data.user_updates is not None and data.user_updates.blocked is not None
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value and (
+        shared_blocked or any(user.blocked is not None for user in data.users or ())
     ):
         raise HTTPException(status_code=403, detail=_BLOCK_REQUIRES_PROXY_ADMIN)
+    if shared_blocked:
+        bulk_blocked_error: Final[HTTPExceptionErrorDetail] = {
+            "error": (
+                "Blocking or unblocking through 'user_updates' is not supported. "
+                "Set 'blocked' on each entry in the 'users' list instead."
+            )
+        }
+        raise HTTPException(status_code=400, detail=bulk_blocked_error)
 
     # Determine the list of users to update
     users_to_update: list[UpdateUserRequest] | list[UpdateUserRequestNoUserIDorEmail] = []
@@ -2348,14 +2357,6 @@ async def bulk_user_update(
                 )
             }
             raise HTTPException(status_code=400, detail=bulk_password_error)
-        if data.user_updates.blocked is not None:
-            bulk_blocked_error: Final[HTTPExceptionErrorDetail] = {
-                "error": (
-                    "Blocking or unblocking all users at once is not supported. "
-                    "Use per-user updates via the 'users' list instead."
-                )
-            }
-            raise HTTPException(status_code=400, detail=bulk_blocked_error)
         # Optimized path for updating all users directly in database
         all_users_in_db: Final = await _user_table(prisma_client).find_many(order={"created_at": "desc"})
 

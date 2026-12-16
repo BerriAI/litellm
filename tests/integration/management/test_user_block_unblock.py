@@ -142,6 +142,27 @@ def test_bulk_update_all_users_refuses_blocked(gateway: Gateway) -> None:
         assert _chat(gateway, model, key).status_code == 200
 
 
+@pytest.mark.parametrize("all_users", [{}, {"all_users": False}], ids=["all_users_omitted", "all_users_false"])
+def test_bulk_update_refuses_shared_blocked_with_a_users_list(
+    gateway: Gateway, all_users: dict[str, JsonValue]
+) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        user_id, key = _user_with_key(scenario, model)
+
+        refused: Final = gateway.request(
+            "POST",
+            "/user/bulk_update",
+            {"users": [{"user_id": user_id}], "user_updates": {"blocked": True}, **all_users},
+        )
+
+        assert refused.status_code == 400, refused.text
+        assert "'users' list" in refused.text, refused.text
+        assert "scim_active" not in _user_metadata(user_id)
+        assert _key_row(key) == {"blocked": None, "metadata": {}}
+        assert _chat(gateway, model, key).status_code == 200
+
+
 def test_bulk_update_refuses_all_users_with_a_blocked_users_entry(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         model: Final = scenario.model()
