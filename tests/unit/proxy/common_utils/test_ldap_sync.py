@@ -182,6 +182,9 @@ class RenewalAnsweredAfterTheRunEnds(LeaseRedis):
         super().__init__()
         self.renewals = 0
 
+    async def after_the_first_renewal_applies(self) -> None:
+        await asyncio.Event().wait()
+
     def async_register_script(self, script: str) -> Callable[..., Awaitable[int]]:
         owner_only: Final = super().async_register_script(script)
 
@@ -190,10 +193,18 @@ class RenewalAnsweredAfterTheRunEnds(LeaseRedis):
             if script == EXTEND_IF_OWNER:
                 self.renewals += 1
                 if self.renewals == 1:
-                    await asyncio.Event().wait()
+                    await self.after_the_first_renewal_applies()
             return answer
 
         return first_renewal_never_answers
+
+
+class RenewalFailsAfterRedisAppliedIt(RenewalAnsweredAfterTheRunEnds):
+    async def after_the_first_renewal_applies(self) -> None:
+        raise ConnectionError("connection reset before the reply")
+
+    async def async_refresh_ttl(self, key: str, ttl: int) -> bool:
+        raise ConnectionError("connection reset before the reply")
 
 
 class Seats:
@@ -525,7 +536,9 @@ async def sync_while_a_read_takes(clock: _SkippableLoopClock, redis: LeaseRedis,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "redis", [LeaseRedis, RenewalAnsweredAfterTheRunEnds], ids=["renewed", "renewal_in_flight_when_the_run_ends"]
+    "redis",
+    [LeaseRedis, RenewalAnsweredAfterTheRunEnds, RenewalFailsAfterRedisAppliedIt],
+    ids=["renewed", "renewal_in_flight_when_the_run_ends", "renewal_failed_after_redis_applied_it"],
 )
 async def test_run_that_renewed_its_job_lock_leaves_the_next_interval_to_any_worker(
     monkeypatch: pytest.MonkeyPatch, redis: type[LeaseRedis]
