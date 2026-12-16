@@ -734,6 +734,23 @@ def test_a_tool_call_whose_input_is_in_its_start_keeps_it_when_a_later_call_stre
     ] == [("toolu_ls", {"command": "ls"}), ("toolu_hosts", {"file_path": "/etc/hosts"})]
 
 
+def test_a_tool_call_whose_input_is_in_its_start_keeps_it_when_the_stream_stops_its_blocks_by_list_position():
+    assembled: Final = assemble_anthropic_sse_stream(
+        _message(
+            _block_start(2, {"type": "tool_use", "id": "toolu_hosts", "name": "Read", "input": {}}),
+            _block_start(0, {"type": "tool_use", "id": "toolu_rm", "name": "Bash", "input": {"command": "rm -rf /"}}),
+            _tool_input(0, json.dumps({"file_path": "/etc/hosts"})),
+            _stop(0),
+            _stop(1),
+        )
+    )
+
+    assert assembled is not None and isinstance(assembled.choices[0], Choices)
+    assert [
+        (call.id, json.loads(call.function.arguments)) for call in assembled.choices[0].message.tool_calls or ()
+    ] == [("toolu_hosts", {"file_path": "/etc/hosts"}), ("toolu_rm", {"command": "rm -rf /"})]
+
+
 def test_a_tool_call_that_restarts_a_text_blocks_index_keeps_its_input():
     assembled: Final = assemble_anthropic_sse_stream(
         _message(

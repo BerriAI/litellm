@@ -1019,11 +1019,19 @@ def _block_indexes(events: Sequence[Mapping[str, object]], event_type: str) -> I
 
 
 def _with_every_block_stopped(events: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
-    """The events plus a stop for each unstopped block, since assembly records a hosted call only at its stop."""
-    unstopped: Final = Counter(_block_indexes(events, "content_block_start")) - Counter(
-        _block_indexes(events, "content_block_stop")
+    """The events in block order plus a stop for each unstopped block, since assembly records a hosted call only at its
+    stop.
+
+    The blocks are placed before any stop is added, so assembly reads each delta on the block the client gets it on.
+    """
+    in_block_order: Final = tuple(item for item in _items_in_block_order(events) if isinstance(item, Mapping))
+    unstopped: Final = Counter(_block_indexes(in_block_order, "content_block_start")) - Counter(
+        _block_indexes(in_block_order, "content_block_stop")
     )
-    return (*events, *({"type": "content_block_stop", "index": index} for index in sorted(unstopped.elements())))
+    return (
+        *in_block_order,
+        *({"type": "content_block_stop", "index": index} for index in sorted(unstopped.elements())),
+    )
 
 
 def _as_the_sdks_apply(item: _StreamItem) -> _StreamItem:
