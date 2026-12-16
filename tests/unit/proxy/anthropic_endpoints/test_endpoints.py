@@ -1800,6 +1800,36 @@ _HIT_TEST_BODY: Final = MappingProxyType(
 
 
 @pytest.mark.asyncio
+async def test_non_streaming_messages_answers_the_provider_request_id_only_when_the_provider_was_called(
+    cached_proxy: _CachedProxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.llms.anthropic.messages.native import handler as native_messages
+
+    def provider_answering_a_request_id(**kwargs: object) -> object:  # kwargs-ok: the handler's full keyword call
+        logging_obj: Final = kwargs["litellm_logging_obj"]
+        assert isinstance(logging_obj, Logging)
+        logging_obj.model_call_details["response_headers"] = {
+            "x-amzn-requestid": "aws-request-1",
+            "x-litellm-call-id": "provider-chosen-call-id",
+        }
+        return cached_proxy.provider(**kwargs)
+
+    monkeypatch.setattr(native_messages, "anthropic_messages_handler", provider_answering_a_request_id)
+
+    fresh_headers, fresh_body = await _answer_messages(cached_proxy, dict(_HIT_TEST_BODY), "request-id-fresh")
+    cached_headers, cached_body = await _answer_messages(cached_proxy, dict(_HIT_TEST_BODY), "request-id-cached")
+
+    assert len(cached_proxy.provider.calls) == 1, "the repeat must be served from the response cache"
+    assert isinstance(fresh_body, dict) and fresh_body["content"] == _UPSTREAM_MESSAGE["content"]
+    assert cached_body == fresh_body and "_hidden_params" not in fresh_body
+    assert fresh_headers.get("llm_provider-x-amzn-requestid") == "aws-request-1"
+    assert fresh_headers["x-litellm-call-id"] == "request-id-fresh"
+    assert cached_headers.get("x-litellm-cache-key") in cached_proxy.store.cache_dict
+    assert "llm_provider-x-amzn-requestid" not in cached_headers
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
 @pytest.mark.parametrize("caller_cache_key", [None, "caller-chosen-key"], ids=["derived_cache_key", "caller_cache_key"])
 async def test_repeated_messages_request_answers_the_cache_key_it_was_served_from(
