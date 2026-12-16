@@ -91927,9 +91927,6 @@
         ],
         "supported_output_modalities": [
             "video"
-        ],
-        "supported_resolutions": [
-            "720p"
         ]
     },
     "fireworks_ai/accounts/fireworks/models/minimax-m3p1-flash": {
