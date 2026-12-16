@@ -11299,14 +11299,19 @@ class ProviderConfigManager:
         return litellm.VertexAIRerankConfig()
 
     @staticmethod
-    def get_provider_decisions_config(model: str, provider: LlmProviders) -> BaseDecisionsConfig | None:
-        if provider in (LlmProviders.GEMINI, LlmProviders.PERPLEXITY):
+    def get_provider_decisions_config(
+        model: str, provider: LlmProviders, litellm_params: Mapping[str, object] | None = None
+    ) -> BaseDecisionsConfig | None:
+        if provider == LlmProviders.VERTEX_AI:
+            from litellm.llms.vertex_ai.decisions.transformation import VertexAIDecisionsConfig
+
+            return VertexAIDecisionsConfig(litellm_params or {})
+        if provider in (LlmProviders.GEMINI, LlmProviders.PERPLEXITY, LlmProviders.TYPESAFE):
             return {
                 LlmProviders.GEMINI: litellm.GeminiDecisionsConfig,
                 LlmProviders.PERPLEXITY: litellm.PerplexityDecisionsConfig,
+                LlmProviders.TYPESAFE: litellm.TypeSafeDecisionsConfig,
             }[provider]()
-        if provider == LlmProviders.TYPESAFE:
-            return litellm.TypeSafeDecisionsConfig()
         if provider == LlmProviders.NACE:
             return litellm.NaceDecisionsConfig(model=model)
         if provider == LlmProviders.OPENROUTER:

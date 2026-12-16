@@ -101,6 +101,9 @@ INPUTS_BY_BUILDER: Final[Mapping[str, BuilderInputs]] = MappingProxyType(
             constructor={"resolve_access_token": _resolve_access_token, "project": "project", "location": None},
             call={"model": "chirp_3"},
         ),
+        "vertex_ai.decisions.transformation.VertexAIDecisionsConfig": BuilderInputs(
+            constructor={"params": {"vertex_project": "project", "vertex_location": "us"}}
+        ),
         "vertex_ai.interactions.transformation.VertexAIInteractionsConfig": BuilderInputs(
             constructor={"mint_access_token": lambda _credentials, _project: ("token", "project")}
         ),
