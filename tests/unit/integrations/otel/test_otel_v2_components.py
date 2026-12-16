@@ -557,10 +557,10 @@ def test_genai_mapper_writes_custom_and_legacy_function_calls_as_semconv_tool_ca
 
 @pytest.mark.parametrize("opt_in", ["", "http"])
 def test_genai_mapper_keeps_openai_message_shape_without_the_genai_opt_in(opt_in: str):
-    config = OpenTelemetryV2Config(semconv_stability_opt_in=opt_in)
+    config: Final = OpenTelemetryV2Config(semconv_stability_opt_in=opt_in)
     (mapper,) = resolve_mappers(["genai"], semconv_message_parts=config.semconv_message_parts)
-    data = _tool_turn_llm_call()
-    attrs = mapper.map(data)
+    data: Final = _tool_turn_llm_call()
+    attrs: Final = mapper.map(data)
     assert json.loads(str(attrs[GenAI.INPUT_MESSAGES])) == [dict(message) for message in data.messages_in]
     assert json.loads(str(attrs[GenAI.OUTPUT_MESSAGES])) == [choice["message"] for choice in data.choices_out]
 
