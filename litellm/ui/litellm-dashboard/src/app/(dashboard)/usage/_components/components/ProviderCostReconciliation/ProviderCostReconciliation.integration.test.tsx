@@ -51,6 +51,13 @@ const mockProviders = () =>
   vi.spyOn(globalThis, "fetch").mockImplementation((request) => {
     const provider = new URL((request as Request).url).searchParams.get("provider");
     if (provider === "vertex_ai") return Promise.resolve(jsonResponse({ detail: "set gcp_billing_export_table" }, 502));
+    if (provider === "anthropic")
+      return Promise.resolve(
+        jsonResponse(
+          { detail: "ANTHROPIC_ADMIN_KEY is not set on the proxy, so the anthropic bill cannot be read" },
+          503,
+        ),
+      );
     if (provider === "bedrock")
       return Promise.resolve(jsonResponse({ detail: "not authorized to perform ce:GetCostAndUsage" }, 503));
     return Promise.resolve(jsonResponse(provider === "azure" ? AZURE_REPORT : REPORT));
@@ -70,6 +77,7 @@ describe("ProviderCostReconciliation", () => {
     await screen.findByLabelText("Billed");
     const urls = requestedUrls(fetchSpy);
     expect(urls.map((url) => url.searchParams.get("provider")).sort()).toEqual([
+      "anthropic",
       "azure",
       "bedrock",
       "openai",
@@ -85,10 +93,10 @@ describe("ProviderCostReconciliation", () => {
     renderPage();
 
     const billed = await screen.findByLabelText("Billed");
-    expect(within(billed).getByText("$150.00")).toBeVisible();
+    expect(await within(billed).findByText("$150.00")).toBeVisible();
     expect(within(billed).getByText("$100.00")).toBeVisible();
     expect(within(billed).getByText("$50.00")).toBeVisible();
-    expect(within(billed).getAllByText("not connected")).toHaveLength(2);
+    expect(within(billed).getAllByText("not connected")).toHaveLength(3);
     expect(within(screen.getByLabelText("LiteLLM tracked")).getByText("$125.00")).toBeVisible();
     const difference = screen.getByLabelText("Difference");
     expect(within(difference).getByText("+$25.00")).toBeVisible();
@@ -101,20 +109,55 @@ describe("ProviderCostReconciliation", () => {
     expect(screen.queryByText("LiteLLM tracked · Google Vertex AI")).not.toBeInTheDocument();
   });
 
+  it("shows each provider as its own bill arrives and marks the rest as loading", async () => {
+    let finishBedrock: (response: Response) => void = () => undefined;
+    vi.spyOn(globalThis, "fetch").mockImplementation((request) => {
+      const provider = new URL((request as Request).url).searchParams.get("provider");
+      if (provider === "bedrock") return new Promise<Response>((resolve) => (finishBedrock = resolve));
+      if (provider === "openai") return Promise.resolve(jsonResponse(REPORT));
+      return Promise.resolve(jsonResponse({ detail: "billing access is not configured" }, 502));
+    });
+    renderPage();
+
+    const openai = await screen.findByRole("row", { name: /OpenAI.*70\.0%/ });
+    expect(within(openai).getByText("Under bill")).toBeVisible();
+    expect(await screen.findByText("Reading the provider bills, still waiting on Amazon Bedrock")).toBeVisible();
+    const bedrock = screen.getByRole("row", { name: /Amazon Bedrock/ });
+    expect(within(bedrock).getByText("loading")).toBeVisible();
+    expect(within(bedrock).queryByText("not connected")).not.toBeInTheDocument();
+    expect(within(screen.getByRole("row", { name: /Azure/ })).getByText("not connected")).toBeVisible();
+    const billed = screen.getByLabelText("Billed");
+    expect(within(billed).getAllByText("$100.00")).toHaveLength(2);
+    expect(within(billed).getAllByText("loading")).toHaveLength(1);
+
+    finishBedrock(jsonResponse({ ...AZURE_REPORT, provider: "bedrock" }));
+
+    expect(await within(billed).findByText("$150.00")).toBeVisible();
+    expect(screen.queryByText(/still waiting on/)).not.toBeInTheDocument();
+    expect(screen.queryByText("loading")).not.toBeInTheDocument();
+  });
+
   it("shows why a provider is not connected in its row", async () => {
     mockProviders();
     renderPage();
 
-    const row = await screen.findByRole("row", { name: /Amazon Bedrock/ });
+    const row = await screen.findByRole("row", { name: /Amazon Bedrock.*not connected/ });
     expect(within(row).getByRole("alert")).toHaveTextContent("not authorized to perform ce:GetCostAndUsage");
+  });
+
+  it("lists Anthropic with the reason its bill cannot be read", async () => {
+    mockProviders();
+    renderPage();
+
+    const row = await screen.findByRole("row", { name: /Anthropic.*not connected/ });
+    expect(within(row).getByRole("alert")).toHaveTextContent("ANTHROPIC_ADMIN_KEY is not set on the proxy");
   });
 
   it("expands a provider into its days and flags the ones outside the bounds", async () => {
     mockProviders();
     renderPage();
 
-    const openai = await screen.findByRole("row", { name: /OpenAI/ });
-    expect(within(openai).getByText("70.0%")).toBeVisible();
+    const openai = await screen.findByRole("row", { name: /OpenAI.*70\.0%/ });
     expect(within(openai).getByText("Under bill")).toBeVisible();
     expect(screen.queryByRole("row", { name: /2026-03-01/ })).not.toBeInTheDocument();
 
@@ -132,8 +175,8 @@ describe("ProviderCostReconciliation", () => {
     expect(await screen.findByRole("status")).toHaveTextContent(
       "2026-03-02 is not included yet. Provider bills take about 2 days to finalize",
     );
-    expect(within(await screen.findByLabelText("Billed")).getByText("$80.00")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Show daily rows for OpenAI" }));
+    expect(await within(await screen.findByLabelText("Billed")).findByText("$80.00")).toBeVisible();
+    fireEvent.click(await screen.findByRole("button", { name: "Show daily rows for OpenAI" }));
     expect(within(screen.getByRole("row", { name: /2026-03-02/ })).getByText("pending")).toBeVisible();
   });
 

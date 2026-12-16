@@ -23,7 +23,7 @@ from litellm.constants import (
     UNSAFE_PROXY_RESPONSE_HEADERS,
 )
 from litellm.litellm_core_utils.core_helpers import error_status_code, http_error_status
-from litellm.llms.openai.common_utils import create_may_already_exist
+from litellm.llms.openai.common_utils import CreatedResource, create_may_already_exist
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, proxy_exception_status_code
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, exception_chain
@@ -105,9 +105,13 @@ def openai_error_type(exc: object, status_code: int) -> str:
     or a backend's own class name such as vLLM's ``BadRequestError``, falls back to the type its
     status code stands for."""
     carried: Final = _relayable_text(attribute_of(exc, "type"))
-    if _OPENAI_ERROR_TYPE_SHAPE.fullmatch(carried):
+    if is_error_kind(carried):
         return carried
     return openai_error_type_for_status(status_code)
+
+
+def is_error_kind(text: str) -> bool:
+    return _OPENAI_ERROR_TYPE_SHAPE.fullmatch(text) is not None
 
 
 def openai_error_type_for_status(status_code: int) -> str:
@@ -123,6 +127,14 @@ def openai_error_param(exc: object) -> str | None:
     """OpenAI types ``error.param`` as nullable, so an exception carrying none
     serializes as JSON ``null``."""
     return _relayable_text(attribute_of(exc, "param")) or None
+
+
+def detail_error_param(detail: object) -> str | None:
+    match detail:
+        case {"param": str() as param}:
+            return _relayable_text(param) or None
+        case _:
+            return None
 
 
 def _relayable_text(carried: object) -> str:
@@ -363,59 +375,83 @@ def with_litellm_call_id(exc: ProxyException, litellm_call_id: str | None) -> Pr
     return exc
 
 
-_CREATE_MAY_EXIST_NOTICES: Final[
-    Mapping[tuple[Literal["file", "batch"], Literal["provider", "user", "admin"]], str]
-] = MappingProxyType(
+_CREATE_MAY_EXIST_NOTICES: Final[Mapping[CreatedResource, str]] = MappingProxyType(
     {
-        ("file", "provider"): (
-            "The provider may already have created this file, so check your newest files before you send it again"
+        "file": "The provider may already have created this file, so check your newest files before you send it again",
+        "batch": "The provider may already have created this batch, so check your newest batches before you send it again",
+        "video": (
+            "The provider may already have created this video, so check with the provider before you send it again"
         ),
-        ("batch", "provider"): (
-            "The provider may already have created this batch, so check your newest batches before you send it again"
+        "character": (
+            "The provider may already have created this character, so check with the provider before you send it again"
         ),
-        ("file", "user"): (
-            "The provider may already have created this file, but LiteLLM has no record of it, "
-            "so it will not show in your file list. Send it again to get a file id you can use"
-        ),
-        ("batch", "user"): (
-            "The provider may already have created this batch, but LiteLLM has no record of it, "
-            "so it will not show in your batch list and you cannot cancel it here. "
-            "Ask your LiteLLM admin to look for it at the provider before you send it again, "
-            "since a second send may run it twice"
-        ),
-        ("file", "admin"): (
-            "The provider may already have created this file, but LiteLLM has no record of it, "
-            "so your file list here may not show it. Check the provider's own file list before you send it again"
-        ),
-        ("batch", "admin"): (
-            "The provider may already have created this batch, but LiteLLM has no record of it, "
-            "so it will not show in your batch list. Look for it at the provider before you send it again, "
-            "since a second send may run it twice"
+        "container": (
+            "The provider may already have created this container, "
+            "so check your newest containers before you send it again"
         ),
     }
 )
 
+_UNLISTED_CREATE_NOTICES: Final[Mapping[tuple[Literal["file", "batch"], Literal["user", "admin"]], str]] = (
+    MappingProxyType(
+        {
+            ("file", "user"): (
+                "The provider may already have created this file, but LiteLLM has no record of it, "
+                "so it will not show in your file list. Send it again to get a file id you can use"
+            ),
+            ("batch", "user"): (
+                "The provider may already have created this batch, but LiteLLM has no record of it, "
+                "so it will not show in your batch list and you cannot cancel it here. "
+                "Ask your LiteLLM admin to look for it at the provider before you send it again, "
+                "since a second send may run it twice"
+            ),
+            ("file", "admin"): (
+                "The provider may already have created this file, but LiteLLM has no record of it, "
+                "so your file list here may not show it. Check the provider's own file list before you send it again"
+            ),
+            ("batch", "admin"): (
+                "The provider may already have created this batch, but LiteLLM has no record of it, "
+                "so it will not show in your batch list. Look for it at the provider before you send it again, "
+                "since a second send may run it twice"
+            ),
+        }
+    )
+)
 
-def _notice_reader(
+
+def _unlisted_reader(
     managed_files_hook: object | None, user_api_key_dict: UserAPIKeyAuth
-) -> Literal["provider", "user", "admin"]:
+) -> Literal["user", "admin"] | None:
     if managed_files_hook is None:
-        return "provider"
+        return None
     if user_api_key_has_admin_view(user_api_key_dict):
         return "admin"
     return "user"
 
 
 def with_notice_when_the_create_may_exist(
+    exc: ProxyException, error: BaseException, created: CreatedResource
+) -> ProxyException:
+    return _with_create_notice(exc, error, _CREATE_MAY_EXIST_NOTICES[created])
+
+
+def with_notice_when_the_file_or_batch_create_may_exist(
     exc: ProxyException,
     error: BaseException,
     created: Literal["file", "batch"],
     managed_files_hook: object | None,
     user_api_key_dict: UserAPIKeyAuth,
 ) -> ProxyException:
+    reader: Final = _unlisted_reader(managed_files_hook, user_api_key_dict)
+    notice: Final = (
+        _CREATE_MAY_EXIST_NOTICES[created] if reader is None else _UNLISTED_CREATE_NOTICES[(created, reader)]
+    )
+    return _with_create_notice(exc, error, notice)
+
+
+def _with_create_notice(exc: ProxyException, error: BaseException, notice: str) -> ProxyException:
     if not create_may_already_exist(error):
         return exc
-    notice: Final = _CREATE_MAY_EXIST_NOTICES[(created, _notice_reader(managed_files_hook, user_api_key_dict))]
     return ProxyException(
         message=f"{exc.message}\n\n{notice}",
         type=exc.type,

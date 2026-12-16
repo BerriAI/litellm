@@ -11361,3 +11361,38 @@ def test_custom_prompt_keeps_every_text_part_including_bare_strings():
     )
 
     assert prompt == "[INST] Hello, some text here, and a typed part [/INST]"
+
+
+_DOUBLE_ENCODED_TOOL_INPUT: Final = {"method": "POST", "path": "/studies/test/scenarios", "body": {"title": "SC1"}}
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected_input"),
+    [
+        pytest.param(json.dumps(_DOUBLE_ENCODED_TOOL_INPUT), _DOUBLE_ENCODED_TOOL_INPUT, id="encoded-once"),
+        pytest.param(
+            json.dumps(json.dumps(_DOUBLE_ENCODED_TOOL_INPUT)), _DOUBLE_ENCODED_TOOL_INPUT, id="encoded-twice"
+        ),
+        pytest.param(json.dumps("plain text"), "plain text", id="plain-string-kept"),
+        pytest.param(json.dumps(json.dumps([1, 2])), json.dumps([1, 2]), id="string-holding-a-list-kept"),
+    ],
+)
+def test_anthropic_messages_pt_replays_tool_call_arguments_as_tool_use_input(
+    arguments: str, expected_input: object
+) -> None:
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": "Create scenario SC1"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "toolu_test", "type": "function", "function": {"name": "execute", "arguments": arguments}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "toolu_test", "content": "done"},
+    ]
+
+    replayed: Final = anthropic_messages_pt(messages=messages, model="claude-haiku-4-5", llm_provider="azure_ai")
+
+    assert [block["input"] for block in replayed[1]["content"] if block["type"] == "tool_use"] == [expected_input]
+
