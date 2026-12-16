@@ -425,6 +425,49 @@ def test_jwt_request_during_a_refresh_is_denied_while_a_repeated_refusal_outlive
         assert (refreshing.result().status_code, during.result().status_code) == (401, 401), during.result().text
 
 
+def test_jwt_request_on_a_peer_during_a_refresh_is_denied_when_another_proxy_refused_after_the_peers_own_refusal(
+    tmp_path: Path,
+) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    token: Final = _admin_jwt(private_key)
+    idp: Final = _HeldIdp(*(threading.Event() for _ in range(4)))
+    with (
+        _peers_sharing_the_auth_cache(tmp_path, _held_idp_respond(private_key, idp)) as (first, peer, jwks, redis),
+        Redis(host=redis.host, port=redis.port) as shared,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+
+        def status_then_fetches(gateway: Gateway) -> tuple[int, int]:
+            return gateway.request("GET", "/v1/models", key=token).status_code, jwks.received.qsize()
+
+        warm, fetched = status_then_fetches(peer)
+        idp.refusing.set()
+        own_refusal, _ = eventually(
+            lambda: status_then_fetches(peer), lambda seen: seen[1] > fetched, seconds=_REFRESH_WINDOW_TTL_SECONDS * 15
+        )
+        idp.refusing.clear()
+        recovered, _ = status_then_fetches(peer)
+        _ = eventually(
+            lambda: shared.exists(f"litellm_jwt_auth_keys_{jwks.url}/jwks"),
+            lambda held: held == 0,
+            seconds=_REFRESH_WINDOW_TTL_SECONDS * 15,
+        )
+        idp.refusing.set()
+        other_refusal, _ = status_then_fetches(first)
+        idp.holding.set()
+        refreshing: Final = pool.submit(first.request, "GET", "/v1/models", key=token)
+        try:
+            assert idp.refresh_held.wait(timeout=_REFRESH_WINDOW_TTL_SECONDS * 15), "the JWKS was never refetched"
+            during: Final = pool.submit(peer.request, "GET", "/v1/models", key=token)
+            _ = wait([during], timeout=_DURING_REFRESH_TIMEOUT_SECONDS)
+        finally:
+            idp.holding.clear()
+            idp.released.set()
+
+        assert (warm, own_refusal, recovered, other_refusal) == (200, 401, 200, 401)
+        assert (refreshing.result().status_code, during.result().status_code) == (401, 401), during.result().text
+
+
 def _expired_reply_after_idp_fails(
     tmp_path: Path,
     key_path: str,
