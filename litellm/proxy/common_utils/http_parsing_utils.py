@@ -248,6 +248,35 @@ def request_body_kind(content_type: str) -> RequestBodyKind:
     return "form" if is_form_content_type(content_type) else "json"
 
 
+def form_labelled_body_error(request: Request, error: Exception) -> Exception:
+    """The error for a JSON route whose own body read failed. Key auth parses a form-labelled body with
+    ``request.form()``, which drains the stream, so that failure is the caller's label and gets a 415."""
+    if request_body_kind(_request_content_type(request)) != "form":
+        return error
+    return ProxyException(
+        message="Send the request body as JSON with the header 'Content-Type: application/json'",
+        type="invalid_request_error",
+        param="content-type",
+        code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+    )
+
+
+async def parse_json_route_body(request: Request) -> Any:  # noqa: ANN401  # any JSON value
+    """The parsed body of a route that only takes JSON, answering a form-labelled body auth already parsed with a 415."""
+    try:
+        return await request.json()
+    except RuntimeError as error:
+        raise form_labelled_body_error(request, error) from None
+
+
+async def read_json_route_body(request: Request) -> bytes:
+    """The raw body of a route that only takes JSON, answering a form-labelled body auth already parsed with a 415."""
+    try:
+        return await request.body()
+    except RuntimeError as error:
+        raise form_labelled_body_error(request, error) from None
+
+
 def is_json_content_type(content_type: str) -> bool:
     """True iff the body should be parsed as JSON."""
     return _normalize_media_type(content_type) == "application/json"
