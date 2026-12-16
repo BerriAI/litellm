@@ -14170,7 +14170,14 @@ def _make_regenerate_mock_prisma():
         return_value=None
     )
     mock_prisma_client.jsonify_object = MagicMock(side_effect=lambda data: data)
+    _run_transactions_on_db(mock_prisma_client)
     return mock_prisma_client
+
+
+def _run_transactions_on_db(mock_prisma_client: MagicMock) -> None:
+    mock_prisma_client.tx = MagicMock()
+    mock_prisma_client.tx.return_value.__aenter__ = AsyncMock(return_value=mock_prisma_client.db)
+    mock_prisma_client.tx.return_value.__aexit__ = AsyncMock(return_value=None)
 
 
 def _make_regenerate_user_api_key_dict():
@@ -16324,6 +16331,7 @@ async def test_execute_virtual_key_regeneration_cache_invalidation_with_token_ha
     )
     mock_prisma_client.db.litellm_verificationtoken.create = AsyncMock(return_value=None)
     mock_prisma_client.jsonify_object = MagicMock(side_effect=lambda data: data)
+    _run_transactions_on_db(mock_prisma_client)
 
     mock_user_api_key_cache = MagicMock()
     mock_proxy_logging_obj = MagicMock()
@@ -21239,7 +21247,22 @@ async def test_regenerate_key_rejects_an_unusable_soft_budget_before_writing(req
 
 
 @pytest.mark.asyncio
-async def test_regenerate_key_rolls_back_the_soft_budget_when_the_key_was_rotated_concurrently() -> None:
+@pytest.mark.parametrize(
+    "request_body",
+    [
+        RegenerateKeyRequest(soft_budget=3.0),
+        RegenerateKeyRequest(grace_period="1h"),
+        RegenerateKeyRequest(
+            grace_period="1h",
+            object_permission=LiteLLM_ObjectPermissionBase(vector_stores=["store-from-losing-request"]),
+        ),
+        None,
+    ],
+    ids=["soft_budget", "grace_period", "object_permission", "no_body"],
+)
+async def test_regenerate_key_that_lost_a_concurrent_rotation_writes_nothing(
+    request_body: RegenerateKeyRequest | None,
+) -> None:
     from litellm.proxy.management_endpoints.key_management_endpoints import _execute_virtual_key_regeneration
 
     database: Final = _make_regenerate_mock_prisma()
@@ -21248,14 +21271,22 @@ async def test_regenerate_key_rolls_back_the_soft_budget_when_the_key_was_rotate
     database.tx.return_value.__aexit__ = AsyncMock(return_value=None)
     tx.litellm_verificationtoken.update = AsyncMock(return_value=None)
     tx.litellm_budgettable.create = AsyncMock(return_value=SimpleNamespace(budget_id="new-budget"))
+    database.db.litellm_objectpermissiontable.find_unique = AsyncMock(return_value=None)
 
-    with _patch_regenerate_side_effects(), pytest.raises(HTTPException) as exc:
+    with (
+        patch(  # test-quality-ok: deterministic token setup, the grace-period and archive writes run for real
+            "litellm.proxy.management_endpoints.key_management_endpoints.get_new_token",
+            new_callable=AsyncMock,
+            return_value="replacement-key",
+        ),
+        pytest.raises(HTTPException) as exc,
+    ):
         await _execute_virtual_key_regeneration(
             prisma_client=database,
             key_in_db=_make_regenerate_existing_key(),
             hashed_api_key="abc123",
             key="abc123",
-            data=RegenerateKeyRequest(soft_budget=3.0),
+            data=request_body,
             user_api_key_dict=_make_regenerate_user_api_key_dict(),
             litellm_changed_by=None,
             user_api_key_cache=MagicMock(),
@@ -21264,6 +21295,18 @@ async def test_regenerate_key_rolls_back_the_soft_budget_when_the_key_was_rotate
 
     assert exc.value.status_code == 404
     assert database.tx.return_value.__aexit__.await_args.args[0] is HTTPException
+    grace_table: Final = database.db.litellm_deprecatedverificationtoken
+    archive_table: Final = database.db.litellm_deletedverificationtoken
+    writes_outside_the_transaction: Final = (
+        database.db.litellm_objectpermissiontable.upsert,
+        grace_table.upsert,
+        grace_table.create,
+        archive_table.create,
+        archive_table.create_many,
+    )
+    assert [write.await_count for write in writes_outside_the_transaction] == [0, 0, 0, 0, 0]
+    assert tx.litellm_deprecatedverificationtoken.upsert.await_count == 0
+    assert tx.litellm_deletedverificationtoken.create_many.await_count == 0
 
 
 @pytest.mark.asyncio
@@ -24366,6 +24409,66 @@ async def test_regenerate_checks_project_team_ownership(
         permission_upsert.assert_awaited_once()
 
     assert mock_prisma_client.db.litellm_verificationtoken.update.await_count == expected_updates
+
+
+@pytest.mark.parametrize(
+    ("requested", "env_default"),
+    [("banana", ""), ("24", ""), ("-1h", "1h")],
+)
+@pytest.mark.asyncio
+async def test_regenerate_rejects_an_unparseable_grace_period_before_rotating_the_key(
+    requested: str,
+    env_default: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_KEY_ROTATION_GRACE_PERIOD", env_default)
+    mock_prisma_client: Final = _make_regenerate_mock_prisma()
+
+    with _patch_regenerate_side_effects(), pytest.raises(HTTPException) as error:
+        await _execute_virtual_key_regeneration(
+            prisma_client=mock_prisma_client,
+            key_in_db=_make_regenerate_existing_key(),
+            hashed_api_key="abc123",
+            key="abc123",
+            data=RegenerateKeyRequest(grace_period=requested),
+            user_api_key_dict=_make_regenerate_user_api_key_dict(),
+            litellm_changed_by=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+        )
+
+    assert error.value.status_code == 400
+    assert f"Invalid grace_period: '{requested}'" in str(error.value.detail)
+    assert mock_prisma_client.db.litellm_verificationtoken.update.await_count == 0
+
+
+@pytest.mark.parametrize("requested", [None, "banana"])
+@pytest.mark.asyncio
+async def test_regenerate_with_an_unparseable_default_grace_period_still_rotates_and_revokes_the_old_key_at_once(
+    requested: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_KEY_ROTATION_GRACE_PERIOD", "banana")
+    mock_prisma_client: Final = _make_regenerate_mock_prisma()
+    deprecated_key_table: Final = MagicMock()
+    deprecated_key_table.upsert = AsyncMock()
+    mock_prisma_client.db.litellm_deprecatedverificationtoken = deprecated_key_table
+
+    with _patch_regenerate_side_effects():
+        await _execute_virtual_key_regeneration(
+            prisma_client=mock_prisma_client,
+            key_in_db=_make_regenerate_existing_key(),
+            hashed_api_key="abc123",
+            key="abc123",
+            data=RegenerateKeyRequest(grace_period=requested),
+            user_api_key_dict=_make_regenerate_user_api_key_dict(),
+            litellm_changed_by=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+        )
+
+    assert mock_prisma_client.db.litellm_verificationtoken.update.await_count == 1
+    deprecated_key_table.upsert.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

@@ -447,7 +447,12 @@ class AnthropicAdapter:
         if not model:
             raise ValueError("Bad Request: model is required for Anthropic Messages Request")
         if not messages:
-            raise ValueError("Bad Request: messages is required for Anthropic Messages Request")
+            raise litellm.MalformedRequestFieldError(
+                message="messages: at least one message with content is required",
+                model=model if isinstance(model, str) else None,
+                llm_provider=custom_llm_provider,
+                body={"type": "invalid_request_error", "param": "messages"},
+            )
 
         #########################################################
         # Created Typed Request Body

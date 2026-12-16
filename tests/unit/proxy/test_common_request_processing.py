@@ -5424,6 +5424,55 @@ class TestHandleLLMApiExceptionDictDetail:
         assert "/etc/litellm/secrets/db.yaml" not in proxy_exc.message
         assert "REDACTED" in proxy_exc.message
 
+    async def test_attribute_error_answers_a_redacted_500_without_the_bug_report_notice(self) -> None:
+        notice: Final = bug_report_notice(build_bug_report(RuntimeError("boom"), surface="sdk"))
+        exc: Final = AttributeError(
+            f"'NoneType' object has no attribute 'get' at http://10.12.0.7:8443 in /srv/app/handler.py\n{notice}"
+        )
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "500"
+        assert proxy_exc.headers["x-should-retry"] == "false"
+        assert "Invalid request format" not in proxy_exc.message
+        assert "10.12.0.7" not in proxy_exc.message
+        assert "/srv/app/handler.py" not in proxy_exc.message
+        assert "REDACTED" in proxy_exc.message
+        assert ISSUE_URL_BASE not in proxy_exc.message
+
+    async def test_a_connection_error_caused_by_an_attribute_error_answers_500_without_retry(self) -> None:
+        exc: Final = litellm.APIConnectionError(message="boom", llm_provider="openai", model="gpt-5.6-luna")
+        exc.__context__ = AttributeError("'str' object has no attribute 'get'")
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "500"
+        assert proxy_exc.headers["x-should-retry"] == "false"
+
+    async def test_a_rate_limit_raised_while_handling_an_attribute_error_keeps_its_429(self) -> None:
+        exc: Final = litellm.RateLimitError(message="slow down", llm_provider="openai", model="gpt-image-2.6-flare")
+        exc.__context__ = AttributeError("'NoneType' object has no attribute 'data'")
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "429"
+
+    async def test_a_status_the_response_cannot_use_answers_500_without_retry(self) -> None:
+        class StringStatusError(Exception):
+            status_code: Final = "429"
+
+        exc: Final = StringStatusError("boom")
+        exc.__context__ = AttributeError("'str' object has no attribute 'get'")
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "500"
+        assert proxy_exc.headers["x-should-retry"] == "false"
+
+    async def test_a_refusal_raised_while_handling_an_attribute_error_keeps_its_provider_fields(self) -> None:
+        exc: Final = litellm.ContentPolicyViolationError(
+            message="refused",
+            model="gpt-image-2.6-flare",
+            llm_provider="openai",
+            provider_specific_fields={"moderation_categories": ["violence"]},
+        )
+        exc.__context__ = AttributeError("'NoneType' object has no attribute 'data'")
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "400"
+        assert proxy_exc.provider_specific_fields == {"moderation_categories": ["violence"]}
+
     async def test_already_normalized_proxy_exception_is_honored(self):
         """A ProxyException raised mid-request (e.g. a guardrail block) is already
         the OpenAI wire format. The funnel must re-raise it untouched instead of
@@ -13087,7 +13136,7 @@ class TestStreamingClientDisconnectBilling:
         ],
     )
     @pytest.mark.asyncio
-    async def test_router_stream_keeps_each_choice_finish_reason_held_on_its_content_frame(
+    async def test_router_stream_holds_only_the_closing_choice_finish_reason_and_bills_every_choice_its_own(
         self,
         frames: tuple[tuple[tuple[int, str, str | None], ...], ...],
         expected: Mapping[int, str],
@@ -13102,7 +13151,9 @@ class TestStreamingClientDisconnectBilling:
         stream_iter: Final = routed.__aiter__()
         delivered: Final = [await stream_iter.__anext__() for _ in frames]
         delivered_choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in delivered))
-        assert [choice.finish_reason for choice in delivered_choices] == [None] * sum(map(len, frames))
+        assert [(choice.index, choice.finish_reason) for choice in delivered_choices] == [
+            (index, None if index == 0 else finish_reason) for index, _, finish_reason in chain.from_iterable(frames)
+        ]
 
         billed: Final = await _bill_partial_streamed_spend_on_disconnect(
             {"litellm_logging_obj": routed.logging_obj}, routed
@@ -17513,6 +17564,33 @@ async def test_handle_llm_api_exception_forwards_provider_headers_on_http_status
 
     assert exc_info.value.headers is not None
     assert exc_info.value.headers["llm_provider-x-amzn-requestid"] == "req-passthrough-500"
+
+
+@pytest.mark.asyncio
+async def test_an_http_status_errors_body_reaches_the_client_without_internal_addresses():
+    import httpx
+
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    request: Final = httpx.Request("POST", "https://guardrail.example.com/v1/scan")
+    response: Final = httpx.Response(
+        status_code=503,
+        content=b'{"vendor_error": "backend 10.9.8.7 down, see /srv/guard/app.py"}',
+        request=request,
+    )
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+
+    with pytest.raises(HTTPException) as exc_info:
+        await ProxyBaseLLMRequestProcessing(data={})._handle_llm_api_exception(
+            e=httpx.HTTPStatusError("down", request=request, response=response),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+            proxy_logging_obj=proxy_logging_obj,
+        )
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == {"error": '{"vendor_error": "backend REDACTED down, see REDACTED"}'}
 
 
 @pytest.mark.asyncio

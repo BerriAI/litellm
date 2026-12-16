@@ -348,6 +348,7 @@ def _redact_choice_content(choice: object) -> None:
         _drop_field_when_present(choice.message, "reasoning_items")
         _drop_field_when_present(choice.message, "audio")
         _drop_field_when_present(choice.message, "images")
+        _drop_field_when_present(choice.message, "annotations")
         _redact_provider_specific_fields(choice.message)
         _redact_tool_calls(getattr(choice.message, "tool_calls", None))
         _redact_function_call(getattr(choice.message, "function_call", None))
@@ -362,6 +363,7 @@ def _redact_choice_content(choice: object) -> None:
         _drop_field_when_present(choice.delta, "reasoning_items")
         _drop_field_when_present(choice.delta, "audio")
         _drop_field_when_present(choice.delta, "images")
+        _drop_field_when_present(choice.delta, "annotations")
         _redact_provider_specific_fields(choice.delta)
         _redact_tool_calls(getattr(choice.delta, "tool_calls", None))
         _redact_function_call(getattr(choice.delta, "function_call", None))
@@ -715,6 +717,11 @@ def _drop_field_when_present(item: object, field: str) -> None:
         setattr(item, field, None)
 
 
+def _empty_list_field_when_present(item: object, field: str) -> None:
+    if getattr(item, field, None):
+        setattr(item, field, [])
+
+
 def _drop_prompt_derived_fields(response: object) -> None:
     for field in VLLM_PROMPT_DERIVED_FIELDS:
         if isinstance(response, dict) and field in response:
@@ -866,6 +873,7 @@ def _redact_responses_api_output(output_items: Iterable[object]) -> None:
             _redact_field_when_present(content_part, "text")
             _redact_field_when_present(content_part, "refusal")
             _drop_field_when_present(content_part, "logprobs")
+            _empty_list_field_when_present(content_part, "annotations")
 
         if output_type == "reasoning":
             for summary_item in stream_item_items(output_item, "summary"):
@@ -892,10 +900,18 @@ def _redacted_responses_api_output_part(part: object, fields: tuple[str, ...], r
     if (part_mapping := _as_mapping(part)) is None:
         return part
     return {
-        key: redacted_str if key in fields and value is not None else value
+        key: _redacted_output_part_value(key, value, fields, redacted_str)
         for key, value in part_mapping.items()
         if key != "logprobs"
     }
+
+
+def _redacted_output_part_value(key: str, value: object, fields: tuple[str, ...], redacted_str: str) -> object:
+    if key in fields and value is not None:
+        return redacted_str
+    if key == "annotations" and value:
+        return list[object]()
+    return value
 
 
 def _redacted_responses_api_output_item(item: object, redacted_str: str) -> object:
@@ -1093,7 +1109,7 @@ def _redact_model_response_dict_choices(choices: Iterable[object], redacted_str:
                 for field in ("content", "reasoning_content", "refusal"):
                     if body.get(field) is not None:
                         body[field] = redacted_str
-                for field in ("thinking_blocks", "reasoning_items", "audio", "images"):
+                for field in ("thinking_blocks", "reasoning_items", "audio", "images", "annotations"):
                     if field in body:
                         body[field] = None
                 _redact_tool_calls_dict(body)
