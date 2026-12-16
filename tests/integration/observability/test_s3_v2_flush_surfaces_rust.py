@@ -1,3 +1,4 @@
+import os
 import re
 import uuid
 from pathlib import Path
@@ -16,7 +17,7 @@ from _s3_v2_support import (
     s3_config,
     surface_reply,
 )
-from integration._support.client import Gateway, eventually
+from integration._support.client import Gateway, eventually, held
 from integration._support.process import owned_proxy
 from integration._support.wire import wire_server
 from integration.caching.response_cache_case import entry_keys, redis_store
@@ -134,3 +135,33 @@ def test_s3_v2_cache_hit_twins_log_one_object_per_request(gateway: Gateway, tmp_
     assert sum(1 for payload in payloads if payload["cache_hit"] is True) == 6
     assert sum(1 for payload in payloads if payload["cache_hit"] is not True) == 6
     assert matched_ids(payloads, warmed + repeated)
+
+
+def test_s3_v2_skips_a_key_or_header_that_disables_s3_by_the_ui_name(gateway: Gateway, tmp_path: Path) -> None:
+    assert os.environ.get("LITELLM_LICENSE"), (
+        "LITELLM_LICENSE must be set: disabling callbacks is an enterprise feature"
+    )
+    marker: Final = "s3off" + uuid.uuid4().hex[:8]
+    sink: Final = RecordingS3Sink(delay_seconds=0.1)
+    with wire_server(surface_reply) as provider, wire_server(sink.respond) as bucket:
+        config: Final = s3_config(tmp_path, bucket.url, {})
+        with (
+            owned_proxy(gateway, tmp_path, {"DEFAULT_S3_FLUSH_INTERVAL_SECONDS": "3"}, config=config) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            model: Final = scenario.model(api_base=provider.url + "/v1", api_key="synthetic-provider-key")
+            ui_disabled: Final = scenario.key(models=[model], metadata={"litellm_disabled_callbacks": ["s3"]})
+            v2_disabled: Final = scenario.key(models=[model], metadata={"litellm_disabled_callbacks": ["s3_v2"]})
+            control: Final = scenario.key(models=[model])
+            call_surface(candidate, "chat", model, model, ui_disabled, f"{marker}-ui-key")
+            call_surface(candidate, "chat", model, model, v2_disabled, f"{marker}-v2-key")
+            header: Final = {"x-litellm-disable-callbacks": "s3"}
+            call_surface(candidate, "chat", model, model, control, f"{marker}-header", extra_headers=header)
+            call_surface(candidate, "chat", model, model, control, f"{marker}-control")
+            logged: Final = held(
+                lambda: sorted(str(payload["id"]) for payload in sink.payloads()),
+                lambda ids: ids == [f"{marker}-control"],
+                holding=5,
+                seconds=30,
+            )
+    assert logged == [f"{marker}-control"]
