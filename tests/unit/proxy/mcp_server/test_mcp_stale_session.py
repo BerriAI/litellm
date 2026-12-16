@@ -1827,9 +1827,7 @@ async def test_streamable_http_skips_preflight_for_disabled_methods(  # test-qua
         "tp_server",
         extra_headers=request_headers,
     )
-    body: Final[bytes] = json.dumps(
-        {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
-    ).encode()
+    body: Final[bytes] = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
     receive: Final = AsyncMock(return_value={"type": "http.request", "body": body, "more_body": False})
     send: Final = AsyncMock()
     user_auth: Final = UserAPIKeyAuth()
@@ -1886,3 +1884,95 @@ async def test_streamable_http_skips_preflight_for_disabled_methods(  # test-qua
     assert mock_passthrough_auth.await_count == expected_preflight_calls
     assert mock_modern_preflight.await_count == expected_modern_preflight_calls
     assert mock_handle_request.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_session_ui_extension_follows_the_session_to_another_worker():
+    """A worker that never saw the session's initialize still learns the client's MCP Apps UI capability, and only
+    for the caller that opened the session."""
+    from mcp.server.context import ServerRequestContext
+    from starlette.requests import Request
+
+    from litellm.proxy.mcp_server.legacy_callbacks import MCP_UI_EXTENSION, get_client_ui_extension
+    from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
+    from litellm.proxy.mcp_server.server import (
+        _extract_initialize_ui_extension,
+        _owner_fingerprint_for,
+        _remove_stateful_session_tracking,
+        _wrap_send_with_stateful_session_auth_context,
+        handle_streamable_http_mcp,
+        session_manager_stateful,
+        session_manager_stateless,
+    )
+
+    session_id: Final = "session-opened-on-another-worker"
+    settings: Final = {"mimeTypes": ["text/html;profile=mcp-app"]}
+    opener: Final = UserAPIKeyAuth(api_key="opener-key")
+    initialize: Final = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"extensions": {MCP_UI_EXTENSION: settings, "com.example/other": {}}},
+                "clientInfo": {"name": "apps-host", "version": "1"},
+            },
+        }
+    ).encode()
+
+    initialize_send: Final = _wrap_send_with_stateful_session_auth_context(
+        AsyncMock(),
+        MagicMock(),
+        _owner_fingerprint_for(opener),
+        ui_extension=_extract_initialize_ui_extension(initialize),
+    )
+    await initialize_send(
+        {"type": "http.response.start", "status": 200, "headers": [(b"mcp-session-id", session_id.encode())]}
+    )
+    _remove_stateful_session_tracking(session_id)
+
+    async def seen_by_the_other_worker(caller: UserAPIKeyAuth) -> object:
+        forwarded: Final[dict[str, object]] = {}
+
+        async def capture(scope, _receive, _send) -> None:
+            forwarded.update(scope)
+
+        with (
+            patch(
+                "litellm.proxy.mcp_server.server.extract_mcp_auth_context",
+                new_callable=AsyncMock,
+                return_value=(caller, None, None, None, None, None),
+            ),
+            patch("litellm.proxy.mcp_server.server.set_auth_context"),
+            patch("litellm.proxy.mcp_server.server._SESSION_MANAGERS_INITIALIZED", True),
+            patch.object(session_manager_stateless, "handle_request", new=AsyncMock(side_effect=capture)),
+            patch.object(session_manager_stateless, "_server_instances", {}),
+            patch.object(session_manager_stateful, "_server_instances", {}),
+        ):
+            await handle_streamable_http_mcp(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/mcp",
+                    "headers": [(b"content-type", b"application/json"), (b"mcp-session-id", session_id.encode())],
+                },
+                AsyncMock(),
+                AsyncMock(),
+            )
+        token: Final = active_mcp_request_ctx_var.set(
+            ServerRequestContext(
+                session=MagicMock(client_capabilities=None),
+                lifespan_context={},
+                protocol_version="2025-06-18",
+                method="tools/list",
+                request=Request(forwarded),
+            )
+        )
+        try:
+            return get_client_ui_extension()
+        finally:
+            active_mcp_request_ctx_var.reset(token)
+
+    assert await seen_by_the_other_worker(opener) == {MCP_UI_EXTENSION: settings}
+    assert await seen_by_the_other_worker(UserAPIKeyAuth(api_key="another-key")) is None

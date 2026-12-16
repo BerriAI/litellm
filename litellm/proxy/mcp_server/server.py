@@ -27,6 +27,7 @@ from starlette.requests import Request as StarletteRequest
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from starlette.types import Message, Receive, Scope, Send
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.constants import (
@@ -61,6 +62,11 @@ from litellm.proxy.mcp_server.discoverable_endpoints import (
 )
 from litellm.proxy.mcp_server.exceptions import (
     MCPUpstreamAuthError,
+)
+from litellm.proxy.mcp_server.legacy_callbacks import (
+    MCP_UI_EXTENSION,
+    SESSION_UI_EXTENSION_KEY,
+    ui_extension_settings,
 )
 from litellm.proxy.mcp_server.mcp_context import (  # noqa: F401  # legacy module exports
     _mcp_active_toolset_id,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -136,6 +142,20 @@ _MAX_STATEFUL_SESSIONS_PER_OWNER: Final = 100
 # prevents an authenticated client from forcing the proxy to buffer an
 # arbitrarily large body just to make a routing decision.
 _MCP_ROUTING_PEEK_MAX_BYTES: Final = 4096
+
+
+class _SharedSessionUIExtension(TypedDict):
+    owner: ReadOnly[str]
+    settings: ReadOnly[Mapping[str, object]]
+
+
+_SHARED_SESSION_UI_EXTENSION: Final = TypeAdapter[_SharedSessionUIExtension | None](_SharedSessionUIExtension | None)
+
+
+def _session_ui_extension_cache_key(session_id: str) -> str:
+    return f"mcp_session_ui_extension:{session_id}"
+
+
 # ASGI scope keys carrying OTel request state into a stateful MCP message handler.
 _MCP_TRANSPORT_SPAN_SCOPE_KEY: Final = "litellm_otel_transport_span"
 _MCP_DESTINATIONS_SCOPE_KEY: Final = "litellm_otel_request_destinations"
@@ -773,6 +793,7 @@ if MCP_AVAILABLE:
     _stateful_session_locks: Final[dict[str, asyncio.Lock]] = {}
     _stateful_session_active_request_counts: Final[dict[str, int]] = {}
     _stateful_session_client_info: Final[dict[str, Implementation]] = {}  # mutable-ok: cleared on session teardown
+    _stateful_session_ui_extension_shared_at: Final[dict[str, float]] = {}  # mutable-ok: cleared on session teardown
     _admin_terminated_session_ids: Final[dict[str, float]] = {}  # mutable-ok: admin-closed id -> last replay
 
     class _TerminableTransport(Protocol):
@@ -793,6 +814,7 @@ if MCP_AVAILABLE:
         _stateful_session_locks.pop(session_id, None)
         _stateful_session_active_request_counts.pop(session_id, None)
         _stateful_session_client_info.pop(session_id, None)
+        _stateful_session_ui_extension_shared_at.pop(session_id, None)
         operations.global_mcp_server_manager.release_upstream_sessions(session_id)
 
     # Keep this alias so existing references to session_manager still work
@@ -1597,6 +1619,47 @@ if MCP_AVAILABLE:
             return InitializeRequest.model_validate_json(body, by_name=False).params.client_info
         except ValidationError:
             return None
+
+    def _extract_initialize_ui_extension(body: bytes) -> Mapping[str, object] | None:
+        try:
+            capabilities: Final = InitializeRequest.model_validate_json(body, by_name=False).params.capabilities
+        except ValidationError:
+            return None
+        return ui_extension_settings((capabilities.extensions or {}).get(MCP_UI_EXTENSION))
+
+    async def _share_session_ui_extension(
+        session_id: str, owner_fingerprint: str, ui_extension: Mapping[str, object]
+    ) -> None:
+        """Workers hold MCP sessions in their own memory, so the session's UI capability goes to the
+        shared MCP session cache for the worker that receives a later request of that session."""
+        from litellm.proxy.proxy_server import mcp_session_cache  # noqa: PLC0415  # proxy imports this module
+
+        await mcp_session_cache.async_set_cache(
+            key=_session_ui_extension_cache_key(session_id),
+            value={"owner": owner_fingerprint, "settings": dict(ui_extension)},
+            ttl=_STATEFUL_SESSION_IDLE_TIMEOUT_SECONDS,
+        )
+        _stateful_session_ui_extension_shared_at[session_id] = time.monotonic()
+
+    async def _shared_session_ui_extension(session_id: str, owner_fingerprint: str) -> Mapping[str, object] | None:
+        from litellm.proxy.proxy_server import mcp_session_cache  # noqa: PLC0415  # proxy imports this module
+
+        try:
+            shared: Final = _SHARED_SESSION_UI_EXTENSION.validate_python(
+                await mcp_session_cache.async_get_cache(key=_session_ui_extension_cache_key(session_id))
+            )
+        except ValidationError:
+            return None
+        if shared is None or shared["owner"] != owner_fingerprint:
+            return None
+        await _share_session_ui_extension(session_id, owner_fingerprint, shared["settings"])
+        return shared["settings"]
+
+    async def _keep_session_ui_extension_shared(session_id: str, owner_fingerprint: str) -> None:
+        shared_at: Final = _stateful_session_ui_extension_shared_at.get(session_id)
+        if shared_at is None or time.monotonic() - shared_at < _STATEFUL_SESSION_IDLE_TIMEOUT_SECONDS / 2:
+            return
+        await _shared_session_ui_extension(session_id, owner_fingerprint)
 
     def _group_session_counts(
         sessions: Sequence[MCPGatewaySession],
@@ -2799,6 +2862,12 @@ if MCP_AVAILABLE:
                 if handled:
                     # Request was fully handled (e.g., DELETE on non-existent session)
                     return
+                session_owner: Final = _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip)
+                if _get_session_id_from_scope(scope) is None:
+                    shared_ui_extension: Final = await _shared_session_ui_extension(session_id, session_owner)
+                    scope[SESSION_UI_EXTENSION_KEY] = shared_ui_extension  # rebind-ok: ASGI scope carries request state
+                else:
+                    await _keep_session_ui_extension_shared(session_id, session_owner)
                 session_id = _get_session_id_from_scope(scope)
 
             rejection: Final = await _preflight_streamable_http_modern_interaction(
@@ -2961,6 +3030,7 @@ if MCP_AVAILABLE:
                         _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip),
                         _track_initialized_stateful_session,
                         client_info=_extract_initialize_client_info(body),
+                        ui_extension=_extract_initialize_ui_extension(body),
                     )
 
                 async with (
@@ -3385,6 +3455,7 @@ if MCP_AVAILABLE:
         owner_fingerprint: str,
         on_session_registered: Callable[[str], None] | None = None,
         client_info: Implementation | None = None,
+        ui_extension: Mapping[str, object] | None = None,
     ) -> Send:
         async def wrapped_send(message: Message) -> None:
             if message.get("type") == "http.response.start":
@@ -3402,6 +3473,8 @@ if MCP_AVAILABLE:
                         operations.global_mcp_server_manager.track_gateway_session(session_id)
                         if client_info is not None:
                             _stateful_session_client_info[session_id] = client_info
+                        if ui_extension is not None:
+                            await _share_session_ui_extension(session_id, owner_fingerprint, ui_extension)
                         break
             await send(message)
 

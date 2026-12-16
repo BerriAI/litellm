@@ -14,6 +14,8 @@ from mcp.types import (
     ErrorData,
     RequestParamsMeta,
 )
+from pydantic import TypeAdapter, ValidationError
+from starlette.requests import Request
 
 from litellm.constants import MCP_CLIENT_TIMEOUT
 from litellm.proxy._types import UserAPIKeyAuth
@@ -29,6 +31,8 @@ from litellm.proxy.mcp_server.scope_challenge import (
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 MCP_UI_EXTENSION: Final = "io.modelcontextprotocol/ui"
+SESSION_UI_EXTENSION_KEY: Final = "litellm.mcp.session_ui_extension"
+_UI_EXTENSION_SETTINGS: Final = TypeAdapter[dict[str, object]](dict[str, object])
 
 
 class SamplingCallback(Protocol):
@@ -116,11 +120,25 @@ def create_elicitation_callback(timeout: float | None = None) -> ElicitationCall
     return callback
 
 
+def ui_extension_settings(value: object) -> Mapping[str, object] | None:
+    try:
+        return _UI_EXTENSION_SETTINGS.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _session_ui_extension_from_request(request: object) -> Mapping[str, object] | None:
+    return ui_extension_settings(request.scope.get(SESSION_UI_EXTENSION_KEY)) if isinstance(request, Request) else None
+
+
 def get_client_ui_extension() -> Mapping[str, Mapping[str, object]] | None:
     context: Final = get_active_mcp_request_ctx()
     capabilities: Final = context.session.client_capabilities if context is not None else None
-    settings: Final[Mapping[str, object] | None] = (
+    negotiated: Final[Mapping[str, object] | None] = (
         (capabilities.extensions or {}).get(MCP_UI_EXTENSION) if isinstance(capabilities, ClientCapabilities) else None
+    )
+    settings: Final = (
+        negotiated if negotiated is not None or context is None else _session_ui_extension_from_request(context.request)
     )
     return {MCP_UI_EXTENSION: deepcopy(settings)} if settings is not None else None
 
