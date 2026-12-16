@@ -12798,16 +12798,36 @@ async def test_chat_completion_pass_through_endpoint_keeps_a_guardrails_retry_af
 async def test_chat_completion_pass_through_endpoint_stamps_the_server_span_once_the_model_answers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from litellm.integrations.otel import OpenTelemetryV2Config
+    from litellm.integrations.otel.logger import OpenTelemetryV2
+    from litellm.integrations.otel.model.spans import LITELLM_PROXY_REQUEST_SPAN_NAME, SpanRole
+    from litellm.integrations.otel.plumbing import context as otel_context
+    from litellm.integrations.otel.plumbing import providers
+
+    stamped_key: Final = "litellm.metadata.spend_logs_metadata.decision"
+    config: Final = OpenTelemetryV2Config(
+        exporter="in_memory", server_span_metadata_keys=("spend_logs_metadata.decision",)
+    )
+    exporter: Final = InMemorySpanExporter()
+    for registry in ("service_callback", "input_callback", "_async_success_callback", "_async_failure_callback"):
+        monkeypatch.setattr(litellm, registry, [])
+    monkeypatch.setattr("litellm.proxy.proxy_server.open_telemetry_logger", None)
+    logger: Final = OpenTelemetryV2(
+        config=config, tracer_provider=providers.build_tracer_provider(config, exporter=exporter)
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.open_telemetry_logger", logger)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
     proxy_logging: Final = MagicMock()
     proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
     proxy_logging.update_request_status = AsyncMock()
-    stamp: Final = MagicMock()
 
     async def fake_add_litellm_data_to_request(**kwargs: object) -> object:
         return {**cast(dict[str, object], kwargs["data"]), "metadata": {"spend_logs_metadata": {"decision": "allow"}}}
 
     async def answers(**kwargs: object) -> object:
-        stamp.assert_not_called()
+        assert stamped_key not in (server.attributes or {})
         return SimpleNamespace(_hidden_params={})
 
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
@@ -12816,7 +12836,6 @@ async def test_chat_completion_pass_through_endpoint_stamps_the_server_span_once
     monkeypatch.setattr("litellm.proxy.proxy_server.user_model", "claude-model")
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
     monkeypatch.setattr(litellm, "aadapter_completion", answers)
-    monkeypatch.setattr("litellm.proxy.pass_through_endpoints.pass_through_endpoints.stamp_server_span_metadata", stamp)
 
     request: Final = MagicMock(spec=Request)
     request.headers = Headers({})
@@ -12824,15 +12843,20 @@ async def test_chat_completion_pass_through_endpoint_stamps_the_server_span_once
         return_value=json.dumps({"model": "claude-model", "messages": [{"role": "user", "content": "hi"}]}).encode()
     )
 
-    await chat_completion_pass_through_endpoint(
-        fastapi_response=Response(),
-        request=request,
-        adapter_id="anthropic",
-        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
-    )
+    otel_context.set_request_root_span(server)
+    try:
+        await chat_completion_pass_through_endpoint(
+            fastapi_response=Response(),
+            request=request,
+            adapter_id="anthropic",
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
+        )
+    finally:
+        otel_context._request_root_span.set(None)
+        server.end()
 
-    stamp.assert_called_once()
-    assert stamp.call_args.args[0]["metadata"] == {"spend_logs_metadata": {"decision": "allow"}}
+    (span,) = exporter.get_finished_spans()
+    assert (span.attributes or {}).get(stamped_key) == "allow"
 
 
 @pytest.mark.asyncio
