@@ -1169,6 +1169,36 @@ def test_guardrail_with_its_own_plugin_file_still_gets_bundled_paths_for_the_nam
     assert guardrail.redact_text(f"{token} oaix_12345678") == "[REDACTED] [REDACTED]"
 
 
+@pytest.mark.parametrize("path_kind", ["missing_file", "file_without_that_class"])
+def test_guardrail_whose_plugin_file_does_not_load_the_bundled_name_it_gives_scans_with_the_bundled_detector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path_kind: str
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    warnings: Final[list[str]] = []
+
+    def warning(message: str, *args: object) -> None:
+        warnings.append(message % args)
+
+    monkeypatch.setattr(secret_detection.verbose_proxy_logger, "warning", warning)
+    token: Final = "_".join(("ghp", "a1" * 18))
+    path: Final = (
+        f"file://{tmp_path / 'gone.py'}"
+        if path_kind == "missing_file"
+        else _own_plugin_file(tmp_path, "OpenAIApiKeyDetector", "Own OpenAI")
+    )
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="bundled-name-own-path",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": "GitHubTokenCustomDetector", "path": path}]},
+    )
+
+    assert warnings == [
+        f"hide-secrets plugin GitHubTokenCustomDetector: {path} does not load a class of that name, so the bundled detector is used"
+    ]
+    assert guardrail.redact_text(token) == "[REDACTED]"
+
+
 def test_guardrail_whose_plugins_used_is_not_plugin_entries_loads_and_fails_every_scan() -> None:
     guardrail: Final = _ENTERPRISE_SecretDetection(
         guardrail_name="plain-names",

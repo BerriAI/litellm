@@ -477,11 +477,17 @@ _BUNDLED_PLUGIN_PATHS: Final = MappingProxyType(
 
 
 def _with_bundled_path(plugin: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
-    """``plugin`` with the bundled file path of the detector it names when it gives no path,
-    since detect-secrets loads a file detector only from its path."""
+    """``plugin`` with the bundled file path of the bundled detector it names, since detect-secrets loads
+    a file detector only from its path."""
     name: Final = plugin.get("name")
-    if "path" in plugin or not isinstance(name, str) or name not in _BUNDLED_PLUGIN_PATHS:
+    if not isinstance(name, str) or name not in _BUNDLED_PLUGIN_PATHS:
         return plugin
+    if plugin.get("path", _BUNDLED_PLUGIN_PATHS[name]) != _BUNDLED_PLUGIN_PATHS[name]:
+        verbose_proxy_logger.warning(
+            "hide-secrets plugin %s: %s does not load a class of that name, so the bundled detector is used",
+            name,
+            plugin["path"],
+        )
     return {**plugin, "path": _BUNDLED_PLUGIN_PATHS[name]}
 
 
