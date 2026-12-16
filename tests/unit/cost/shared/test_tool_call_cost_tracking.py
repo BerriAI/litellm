@@ -1638,3 +1638,48 @@ def test_responses_image_generation_svg_usage_without_tool_model_and_invalid_svg
         custom_llm_provider="openai",
         standard_built_in_tools_params=None,
     ) == pytest.approx(expected_image_cost)
+
+
+def test_bedrock_search_result_citations_add_no_web_search_cost(local_model_cost_map):
+    """Bedrock Converse cites the caller's own search results with url_citation annotations, and AWS bills no web
+    search for them, so the annotations must not add the model's search_context_cost_per_query."""
+    from litellm.types.utils import Choices, Message
+
+    model: Final = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+
+    def cited_response(annotations: list[dict[str, object]] | None) -> ModelResponse:
+        response: Final = ModelResponse(
+            choices=[
+                Choices(
+                    finish_reason="stop",
+                    index=0,
+                    message=Message(content="The default port is 7443.", role="assistant", annotations=annotations),
+                )
+            ],
+            model=model,
+        )
+        response.usage = Usage(prompt_tokens=1384, completion_tokens=60, total_tokens=1444)
+        return response
+
+    annotated: Final = cited_response(
+        [
+            {
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": 0,
+                    "end_index": 25,
+                    "title": "Docs",
+                    "url": "https://docs.example.com/0",
+                },
+            }
+        ]
+    )
+
+    assert StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+        model=model, response_object=annotated, usage=annotated.usage, custom_llm_provider="bedrock"
+    ) == pytest.approx(0.0)
+    assert litellm.completion_cost(
+        completion_response=annotated, model=model, custom_llm_provider="bedrock"
+    ) == pytest.approx(
+        litellm.completion_cost(completion_response=cited_response(None), model=model, custom_llm_provider="bedrock")
+    )
