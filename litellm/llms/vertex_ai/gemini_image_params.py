@@ -17,10 +17,12 @@ _FLAT_IMAGE_SETTINGS: Final = MappingProxyType(
 )
 
 
-def raise_unsupported_image_param(rejection: UnsupportedImageParam, model: str) -> NoReturn:
+def raise_unsupported_image_param(
+    rejection: UnsupportedImageParam, model: str, llm_provider: str = "vertex_ai"
+) -> NoReturn:
     raise litellm.UnsupportedParamsError(
         model=model,
-        llm_provider="vertex_ai",
+        llm_provider=llm_provider,
         message=f"`{rejection.param}` {rejection.reason} for {model}. "
         "To drop it from the call, set `litellm.drop_params = True`.",
     )

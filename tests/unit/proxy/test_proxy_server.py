@@ -5006,3 +5006,53 @@ async def test_azure_fine_tuning_uses_an_azure_api_version_saved_after_proxy_boo
         await _boot_proxy_and_create_azure_fine_tuning_job(True, api_base, respx_mock, monkeypatch, save_api_version)
         == saved_version
     )
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("POST", "/v1/moderations"),
+        ("POST", "/v1/audio/speech"),
+        ("POST", "/v1/evals"),
+        ("GET", "/v1/evals"),
+        ("GET", "/v1/evals/eval-1"),
+        ("POST", "/v1/evals/eval-1"),
+        ("DELETE", "/v1/evals/eval-1"),
+        ("POST", "/v1/evals/eval-1/cancel"),
+        ("POST", "/v1/evals/eval-1/runs"),
+        ("POST", "/v1/evals/eval-1/runs/run-1"),
+        ("DELETE", "/v1/evals/eval-1/runs/run-1"),
+        ("GET", "/v1/skills"),
+        ("GET", "/v1/skills/skill-1"),
+        ("DELETE", "/v1/skills/skill-1"),
+    ],
+)
+def test_a_form_labelled_json_body_auth_already_read_answers_a_415_naming_the_json_header(
+    method: str, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import Request
+
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+
+    async def auth_that_reads_the_body(request: Request) -> UserAPIKeyAuth:
+        await read_request_body(request)
+        return UserAPIKeyAuth()
+
+    monkeypatch.setitem(
+        litellm.proxy.proxy_server.app.dependency_overrides, user_api_key_auth, auth_that_reads_the_body
+    )
+
+    client: Final = TestClient(litellm.proxy.proxy_server.app, raise_server_exceptions=False)
+    response: Final = client.request(
+        method, path, content=b'{"model": "m"}', headers={"content-type": "application/x-www-form-urlencoded"}
+    )
+
+    assert response.status_code == 415, response.text
+    assert response.json()["error"] == {
+        "message": "Send the request body as JSON with the header 'Content-Type: application/json'",
+        "type": "invalid_request_error",
+        "param": "content-type",
+        "code": "415",
+    }

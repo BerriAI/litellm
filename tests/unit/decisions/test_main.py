@@ -404,7 +404,7 @@ def test_decisions_cost_uses_litellm_token_pricing() -> None:
 
 
 @pytest.mark.asyncio
-async def test_openai_decisions_uses_evaluation_pricing_and_explicit_base_model(
+async def test_openai_decisions_uses_decisions_pricing_and_explicit_base_model(
     respx_mock: respx.MockRouter,
     decisions_pricing_fields: None,
 ) -> None:
@@ -436,7 +436,7 @@ async def test_openai_decisions_uses_evaluation_pricing_and_explicit_base_model(
 
 
 @pytest.mark.asyncio
-async def test_systemone_uses_evaluation_pricing(respx_mock: respx.MockRouter, decisions_pricing_fields: None) -> None:
+async def test_systemone_uses_decisions_pricing(respx_mock: respx.MockRouter, decisions_pricing_fields: None) -> None:
     route: Final = respx_mock.post("https://api.openai.com/v1/decisions").respond(json=_OPENAI_RESPONSE)
     response: Final = await litellm.asystemone(
         model="openai/gpt-6-luna",
@@ -752,7 +752,10 @@ async def test_litellm_proxy_systemone_goes_to_the_proxy_systemone_endpoint_unch
     [
         (
             "decisions",
-            {"input": "review", "questions": [{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}]},
+            {
+                "input": "review",
+                "questions": [{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+            },
             _OPENAI_PREDICATE_RESPONSE,
         ),
         ("systemone", {"state": "review", "questions": _QUESTIONS}, _RESPONSE),
@@ -797,7 +800,10 @@ async def test_litellm_proxy_calls_pass_on_answers_the_proxy_returns_without_con
                     "type": "choice",
                     "name": "sentiment",
                     "choice": "positive",
-                    "probabilities": [{"value": "positive", "probability": 0.8}, {"value": "negative", "probability": 0.2}],
+                    "probabilities": [
+                        {"value": "positive", "probability": 0.8},
+                        {"value": "negative", "probability": 0.2},
+                    ],
                 }
             ],
         }
@@ -806,7 +812,11 @@ async def test_litellm_proxy_calls_pass_on_answers_the_proxy_returns_without_con
         json={
             **_RESPONSE,
             "answers": {
-                "sentiment": {"type": "choice", "choice": "positive", "probabilities": {"positive": 0.8, "negative": 0.2}}
+                "sentiment": {
+                    "type": "choice",
+                    "choice": "positive",
+                    "probabilities": {"positive": 0.8, "negative": 0.2},
+                }
             },
         }
     )
@@ -2103,15 +2113,13 @@ _DEDICATED_DECIDER_PROVIDERS: Final[tuple[str, ...]] = tuple(
 
 @pytest.mark.parametrize("provider", _DEDICATED_DECIDER_PROVIDERS)
 def test_every_dedicated_decider_provider_ships_a_decisions_mode_cost_map_entry(provider: str) -> None:
-    evaluation_entries: Final = tuple(
+    decisions_entries: Final = tuple(
         name
         for name, info in litellm.model_cost.items()
-        if isinstance(info, Mapping)
-        and info.get("litellm_provider") == provider
-        and info.get("mode") in ("evaluation", "decisions")
+        if isinstance(info, Mapping) and info.get("litellm_provider") == provider and info.get("mode") == "decisions"
     )
 
-    assert evaluation_entries, f"a {provider} decider would be health-checked as chat without a Decisions mode entry"
+    assert decisions_entries, f"a {provider} decider would be health-checked as chat without a Decisions mode entry"
 
 
 @pytest.mark.asyncio
@@ -4609,7 +4617,7 @@ async def test_a_malformed_clip_for_a_model_that_takes_media_is_refused_even_und
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ("evaluation", "decisions"))
+@pytest.mark.parametrize("mode", ("decisions", "evaluation"), ids=("decisions", "legacy-evaluation"))
 async def test_media_support_is_read_per_kind_from_the_cost_map(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None, mode: str
 ) -> None:
@@ -5375,7 +5383,7 @@ async def test_a_group_sends_clips_to_a_deployment_that_takes_them_and_refuses_o
     monkeypatch.setitem(
         litellm.model_cost,
         "cloudflare/@cf/cloudflare/clef-omni",
-        {"litellm_provider": "cloudflare", "mode": "evaluation", "supports_audio_input": True},
+        {"litellm_provider": "cloudflare", "mode": "decisions", "supports_audio_input": True},
     )
     respx_mock.post("https://openrouter.ai/api/alpha/decisions").respond(json=_RESPONSE)
     respx_mock.post("https://api.cloudflare.com/client/v4/accounts/acct/ai/run/@cf/cloudflare/clef-omni").respond(
@@ -5619,7 +5627,7 @@ async def test_decision_hosts_preserve_drex_model_routing_credentials_and_return
         f"{provider}/{model}",
         {
             "litellm_provider": provider,
-            "mode": "evaluation",
+            "mode": "decisions",
             "input_cost_per_token": 0.001,
             "output_cost_per_token": 0,
         },
@@ -5629,7 +5637,7 @@ async def test_decision_hosts_preserve_drex_model_routing_credentials_and_return
         f"{provider}/drex-test-resolved",
         {
             "litellm_provider": provider,
-            "mode": "evaluation",
+            "mode": "decisions",
             "input_cost_per_token": 0.002,
             "output_cost_per_token": 0,
         },
@@ -5668,7 +5676,7 @@ async def test_decision_hosts_preserve_drex_model_routing_credentials_and_return
     (
         pytest.param({}, id="empty"),
         pytest.param(
-            {"litellm_provider": "typesafe", "mode": "evaluation", "input_cost_per_token": None},
+            {"litellm_provider": "typesafe", "mode": "decisions", "input_cost_per_token": None},
             id="metadata_and_null_rate",
         ),
     ),
@@ -5682,7 +5690,7 @@ async def test_a_returned_model_registered_without_prices_is_billed_at_the_reque
         "typesafe/jev-test-alias",
         {
             "litellm_provider": "typesafe",
-            "mode": "evaluation",
+            "mode": "decisions",
             "input_cost_per_token": 0.001,
             "output_cost_per_token": 0,
         },
