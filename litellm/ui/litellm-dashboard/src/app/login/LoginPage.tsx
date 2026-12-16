@@ -6,6 +6,7 @@ import LoadingScreen from "@/components/common_components/LoadingScreen";
 import {
   exchangeLoginCode,
   getProxyBaseUrl,
+  getServingProxyBaseUrl,
   getRuntimeBackendBaseUrl,
   switchToWorkerUrl,
 } from "@/components/networking";
@@ -99,11 +100,6 @@ function SsoEnabledNotice() {
       </AlertAction>
     </Alert>
   );
-}
-
-function ProxyLoginLogo() {
-  const { data: uiConfig } = useUIConfig();
-  return <LoginLogo proxyBaseUrl={uiConfig?.is_control_plane ? undefined : getProxyBaseUrl()} />;
 }
 
 function LoginPageContent() {
@@ -231,7 +227,7 @@ function LoginPageContent() {
         <Card className="w-full max-w-lg shadow-md">
           <CardContent>
             <div className="flex w-full flex-col gap-4">
-              <ProxyLoginLogo />
+              <LoginLogo proxyBaseUrl={getServingProxyBaseUrl()} />
 
               <Alert variant="warning">
                 <TriangleAlert />
@@ -256,7 +252,7 @@ function LoginPageContent() {
         <CardContent>
           <TooltipProvider>
             <div className="flex w-full flex-col gap-4">
-              <ProxyLoginLogo />
+              <LoginLogo proxyBaseUrl={getServingProxyBaseUrl()} />
 
               <div className="text-center">
                 <h3 className="text-2xl font-semibold text-foreground">{t("login.form.title")}</h3>

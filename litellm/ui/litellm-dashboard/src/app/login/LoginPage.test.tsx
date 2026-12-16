@@ -34,6 +34,7 @@ vi.mock("@/components/networking", async (importOriginal) => {
   return {
     ...actual,
     getProxyBaseUrl: vi.fn().mockReturnValue("http://localhost:4000"),
+    getServingProxyBaseUrl: vi.fn().mockReturnValue("http://localhost:4000"),
     exchangeLoginCode: vi.fn(),
   };
 });
@@ -60,7 +61,7 @@ vi.mock("@/hooks/useWorker", () => ({
 import { useUIConfig } from "@/app/(dashboard)/hooks/uiConfig/useUIConfig";
 import { getCookieFromDocument } from "@/utils/cookieUtils";
 import { isJwtExpired } from "@/utils/jwtUtils";
-import { exchangeLoginCode } from "@/components/networking";
+import { exchangeLoginCode, getProxyBaseUrl } from "@/components/networking";
 
 const createQueryClient = () =>
   new QueryClient({
@@ -280,7 +281,7 @@ describe("LoginPage", () => {
     expect(darkLogo).toHaveAttribute("src", "http://localhost:4000/get_image?theme=dark");
   });
 
-  it("keeps the bundled logo on a control plane, where the proxy base URL can point at a worker", async () => {
+  it("loads the logo from the proxy that served the page, even when a worker is selected", async () => {
     (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
       data: {
         auto_redirect_to_sso: false,
@@ -292,6 +293,7 @@ describe("LoginPage", () => {
       isLoading: false,
     });
     (getCookieFromDocument as ReturnType<typeof vi.fn>).mockReturnValue(null);
+    vi.mocked(getProxyBaseUrl).mockReturnValue("http://worker.example:4000");
 
     render(
       <QueryClientProvider client={createQueryClient()}>
@@ -300,8 +302,9 @@ describe("LoginPage", () => {
     );
 
     const [lightLogo, darkLogo] = await screen.findAllByAltText("LiteLLM");
-    expect(lightLogo).toHaveAttribute("src", expect.stringMatching(/assets\/logos\/litellm_logo\.png$/));
-    expect(darkLogo).toHaveAttribute("src", expect.stringMatching(/assets\/logos\/litellm_logo_dark\.png$/));
+    expect(lightLogo).toHaveAttribute("src", "http://localhost:4000/get_image");
+    expect(darkLogo).toHaveAttribute("src", "http://localhost:4000/get_image?theme=dark");
+    vi.mocked(getProxyBaseUrl).mockReturnValue("http://localhost:4000");
   });
 
   it("falls back to the bundled logo when the proxy logo fails to load", async () => {
