@@ -989,13 +989,13 @@ def _supplied_tool_call_id(item: object) -> str:
     return _tool_output_call_id(item)
 
 
-def _tool_call_ids_supplied_before(raw_input: Sequence[object]) -> tuple[frozenset[str], ...]:
-    return tuple(
-        accumulate(
-            (frozenset({call_id}) if (call_id := _supplied_tool_call_id(item)) else frozenset() for item in raw_input),
-            lambda supplied, call_ids: supplied | call_ids,
-            initial=frozenset(),
-        )
+def _first_index_supplying_tool_call_id(raw_input: Sequence[object]) -> Mapping[str, int]:
+    return MappingProxyType(
+        {
+            call_id: index
+            for index, item in reversed(tuple(enumerate(raw_input)))
+            if (call_id := _supplied_tool_call_id(item))
+        }
     )
 
 
@@ -1028,14 +1028,14 @@ def _input_item_provenance(
     if not all(isinstance(item, Mapping) for item in raw_input):
         return None
     request_params: Final = {"tools": request_tools}
-    call_ids_supplied_before: Final = _tool_call_ids_supplied_before(raw_input)
+    first_index_supplying: Final = _first_index_supplying_tool_call_id(raw_input)
     solo_conversions: Final = tuple(
         LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=cast("ResponseInputParam", [item]),  # cast-ok: items checked as Mappings above
             responses_api_request=request_params,
             replay_tool_search=True,
             member_name=qualified_member_name,
-            use_tool_call_cache=_tool_output_call_id(item) not in call_ids_supplied_before[index],
+            use_tool_call_cache=first_index_supplying.get(_tool_output_call_id(item), index) == index,
         )
         for index, item in enumerate(raw_input)
     )

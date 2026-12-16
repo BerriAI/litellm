@@ -15,6 +15,7 @@ from typing import Any, Final, List, Literal, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import logging
+import tracemalloc
 
 import httpx
 import pytest
@@ -4288,6 +4289,13 @@ def _cache_lookup_call(call_id: str, arguments: str) -> None:
     )
 
 
+def _lookup_turn(call_id: str) -> tuple[dict[str, object], dict[str, object]]:
+    return (
+        {"type": "function_call", "call_id": call_id, "name": "lookup_customer", "arguments": LOOKUP_ARGUMENTS},
+        {"type": "function_call_output", "call_id": call_id, "output": '{"status": "active"}'},
+    )
+
+
 @pytest.fixture(params=[False, True], ids=["cold-worker", "warm-worker"])
 def call_id_on_cold_and_warm_worker(request: pytest.FixtureRequest) -> Iterator[str]:
     call_id: Final = f"toolu_{uuid.uuid4().hex}"
@@ -4624,6 +4632,24 @@ class TestProvenancePatching:
         result: Final = await OpenAIResponsesHandler().process_input_messages(data, SsnMaskingStructuredGuardrail())
 
         assert result["input"] == [*tool_items, {"role": "user", "content": "Is " + REDACTED_SSN + " active?"}]
+
+    @pytest.mark.asyncio
+    async def test_rewrite_of_a_long_tool_history_patches_in_place_with_bounded_memory(self) -> None:
+        tool_items: Final = tuple(chain.from_iterable(_lookup_turn(f"toolu_{index}") for index in range(2000)))
+        data: Final = {
+            "model": "anthropic/claude-sonnet-5-5",
+            "input": [*copy.deepcopy(tool_items), {"role": "user", "content": "Is " + SSN + " active?"}],
+        }
+
+        tracemalloc.start()
+        try:
+            result: Final = await OpenAIResponsesHandler().process_input_messages(data, SsnMaskingStructuredGuardrail())
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert result["input"] == [*tool_items, {"role": "user", "content": "Is " + REDACTED_SSN + " active?"}]
+        assert peak_bytes < 60_000_000
 
     def test_provenance_bails_on_non_mapping_item(self):
         from litellm.llms.openai.responses.guardrail_translation.handler import _input_item_provenance
