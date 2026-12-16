@@ -192,10 +192,10 @@ def _semconv_message(message: Mapping[str, object], default_role: str) -> Mappin
 
 
 def _responses_item_role(kind: str, default_role: str) -> str:
-    """Who wrote a Responses API item: the model for calls and reasoning, a tool for call outputs."""
+    """Who wrote a Responses API item: the model for calls and reasoning, a tool for tool outputs."""
     if kind.endswith("_call") or kind == "reasoning":
         return "assistant"
-    return "tool" if kind.endswith("_call_output") else default_role
+    return "tool" if kind.endswith("_output") else default_role
 
 
 def _responses_item_as_chat_message(item: Mapping[str, object]) -> Mapping[str, object] | None:

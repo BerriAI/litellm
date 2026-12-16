@@ -464,6 +464,7 @@ def test_genai_mapper_writes_responses_api_input_items_as_semconv_parts():
             },
             {"type": "mcp_call", "id": "mcp_1", "name": "search", "arguments": "{}", "output": "found"},
             {"type": "shell_call_output", "call_id": "sh_1", "output": []},
+            {"type": "tool_search_output", "call_id": "ts_1", "tools": []},
             {"type": "item_reference", "id": "msg_1"},
         ),
     )
@@ -495,6 +496,7 @@ def test_genai_mapper_writes_responses_api_input_items_as_semconv_parts():
             "parts": [{"type": "mcp_call", "id": "mcp_1", "name": "search", "arguments": "{}", "output": "found"}],
         },
         {"role": "tool", "parts": [{"type": "shell_call_output", "call_id": "sh_1", "output": []}]},
+        {"role": "tool", "parts": [{"type": "tool_search_output", "call_id": "ts_1", "tools": []}]},
         {"role": "user", "parts": [{"type": "item_reference", "id": "msg_1"}]},
     ]
 
