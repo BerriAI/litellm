@@ -196,6 +196,9 @@ class OpenAIRealtime(OpenAIChatCompletion):
     def _wrap_backend(self, backend: "ClientConnection", *, drop_params: bool) -> "RealtimeBackend | ClientConnection":
         return backend
 
+    def _forwards_response_instructions(self, *, drop_params: bool) -> bool:
+        return True
+
     async def async_realtime(
         self,
         model: str,
@@ -271,6 +274,7 @@ class OpenAIRealtime(OpenAIChatCompletion):
                     translation_session=realtime_mode == "translation",
                     drop_params=drop_params,
                     listens_only=bool((query_params or {}).get("call_id")),
+                    forwards_response_instructions=self._forwards_response_instructions(drop_params=drop_params),
                 )
                 await realtime_streaming.bidirectional_forward()
 

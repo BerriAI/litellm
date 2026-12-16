@@ -64,11 +64,17 @@ from litellm.types.llms.openai import (
 from litellm.types.realtime import ALL_DELTA_TYPES, RealtimeResponseTypedDict
 
 from .litellm_logging import Logging as LiteLLMLogging
-from .realtime_errors import client_close_code, realtime_error_event, websocket_close_reason
+from .realtime_errors import (
+    client_close_code,
+    close_after_guardrail_outage,
+    realtime_error_event,
+    websocket_close_reason,
+)
 from .realtime_guardrails import (
     RealtimeGuardedItem,
     RealtimeGuardrailBlock,
     RealtimeGuardrailRewrite,
+    RealtimeGuardrailUnavailable,
     RealtimeGuardrailVerdict,
     RealtimeInstructions,
     RealtimeMessageText,
@@ -77,8 +83,10 @@ from .realtime_guardrails import (
     guardrail_voice_prompt_events,
     realtime_guarded_item,
     realtime_guardrail_verdict,
+    realtime_instructions_verdict,
     realtime_runner_guardrail,
     realtime_screening_guardrails,
+    realtime_verdict_or_unavailable,
     rewritten_event,
 )
 from .realtime_turn_limits import (
@@ -132,6 +140,7 @@ class ClientLoopExit(Enum):
     CLIENT_DISCONNECTED = auto()
     BACKEND_CLOSED = auto()
     RELAY_FAILED = auto()
+    GUARDRAIL_UNAVAILABLE = auto()
 
 
 OVER_TOKEN_LIMIT_CLOSE: Final = BackendClose(
@@ -146,6 +155,10 @@ CLIENT_MESSAGE_RELAY_FAILED_CLOSE: Final = BackendClose(
     code=1011, reason="proxy failed while relaying a client message", upstream_closed=False
 )
 CLIENT_HUNG_UP_CLOSE: Final = BackendClose(code=1000, reason="client disconnected", upstream_closed=False)
+_CLIENT_LOOP_ENDED_SESSION: Final = frozenset(
+    {ClientLoopExit.CLIENT_DISCONNECTED, ClientLoopExit.RELAY_FAILED, ClientLoopExit.GUARDRAIL_UNAVAILABLE}
+)
+_CLIENT_LOOP_FAILED: Final = frozenset({ClientLoopExit.RELAY_FAILED, ClientLoopExit.GUARDRAIL_UNAVAILABLE})
 
 
 def backend_close_from(error: "ConnectionClosed") -> BackendClose:
@@ -263,6 +276,11 @@ def _decode_json(payload: str) -> object:
 def _decode_json_object(payload: str) -> Mapping[str, object]:
     """Decode a realtime frame into its top-level field mapping."""
     return decoded_json_object(_decode_json(payload))
+
+
+def _session_update_fields(client_event: Mapping[str, object]) -> Mapping[str, object]:
+    session: Final = client_event.get("session")
+    return _SESSION_FIELDS.validate_python(session) if isinstance(session, Mapping) else _NO_SESSION_FIELDS
 
 
 _GUARDRAIL_TURN_DETECTION_GATE: Final[Mapping[str, object]] = MappingProxyType(
@@ -546,6 +564,7 @@ class RealTimeStreaming:
         bridges_beta_client_to_ga: bool = False,
         drop_params: bool = False,
         listens_only: bool = False,
+        forwards_response_instructions: bool = True,
         lazy_setup_deadline_seconds: float = REALTIME_LAZY_SETUP_DEADLINE_SECONDS,
         lazy_setup_content_grace_seconds: float = REALTIME_LAZY_SETUP_CONTENT_GRACE_SECONDS,
         open_response_usage_wait_seconds: float = REALTIME_OPEN_RESPONSE_USAGE_WAIT_SECONDS,
@@ -599,6 +618,11 @@ class RealTimeStreaming:
             _logged_real_time_event_types = DefaultLoggedRealTimeEventTypes
         self.logged_real_time_event_types = _logged_real_time_event_types
         self.provider_config = provider_config
+        self._forwards_response_instructions: Final = (
+            provider_config.forwards_response_instructions()
+            if provider_config is not None
+            else forwards_response_instructions
+        )
         self.model = model
         self.current_delta_chunks: list[OpenAIRealtimeResponseDelta] | None = None
         self.current_output_item_id: str | None = None
@@ -1237,20 +1261,30 @@ class RealTimeStreaming:
     def _holds_session_updates_until_first_content(self) -> bool:
         return self.session_configuration_request is None and self._builds_setup_lazily()
 
+    def _setup_update_rejection(self, update: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
+        provider_config: Final = self.provider_config
+        if provider_config is None or not provider_config.builds_setup_from_session_update():
+            return None
+        return provider_config.setup_session_update_rejection(
+            self.model, update, setup_sent=self.session_configuration_request is not None
+        )
+
+    def _refused_setup_update(self, client_event: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
+        update: Final = _session_update_fields(client_event)
+        rejection: Final = self._setup_update_rejection(update)
+        return None if rejection is None or self._leaves_applied_setup_unchanged(update) else rejection
+
     async def _rejected_setup_session_update(self, message: str) -> bool:
         provider_config: Final = self.provider_config
         if provider_config is None or not provider_config.builds_setup_from_session_update():
             return False
         client_event: Final = _decode_json_object(message)
-        session: Final = client_event.get("session")
-        update: Final = _SESSION_FIELDS.validate_python(session) if isinstance(session, Mapping) else _NO_SESSION_FIELDS
+        update: Final = _session_update_fields(client_event)
         if self._leaves_applied_setup_unchanged(update):
             provider_config.record_accepted_session_update(update)
             await self._acknowledge_session_setup(self._applied_session_fields or _NO_SESSION_FIELDS)
             return True
-        rejection: Final = provider_config.setup_session_update_rejection(
-            self.model, update, setup_sent=self.session_configuration_request is not None
-        )
+        rejection: Final = self._setup_update_rejection(update)
         if rejection is None:
             return False
         await self.websocket.send_text(json.dumps(rejection.error_event(client_event.get("event_id"))))
@@ -1950,44 +1984,56 @@ class RealTimeStreaming:
             raise TypeError(f"Realtime guardrails cannot screen a {type(transcript).__name__} transcript")
         return False
 
-    async def _screen_client_item(self, guarded_item: RealtimeGuardedItem | None) -> RealtimeGuardrailVerdict:
+    async def _client_item_verdict(self, guarded_item: RealtimeGuardedItem) -> RealtimeGuardrailVerdict:
         from litellm.types.guardrails import GuardrailEventHooks
 
+        pre_call: Final = (GuardrailEventHooks.pre_call,)
         match guarded_item:
-            case RealtimeToolOutput(texts=texts, sanitized_event=sanitized_event):
-                return await self.apply_realtime_guardrails(
-                    texts,
-                    "tool",
-                    pre_block_backend_message=sanitized_event,
-                    event_hooks=[GuardrailEventHooks.pre_call],
+            case RealtimeToolOutput(texts=texts):
+                return await realtime_guardrail_verdict(
+                    texts, "tool", pre_call, self.request_data, self.user_api_key_dict, self._guardrail_callbacks()
                 )
             case RealtimeMessageText(role=role, texts=texts):
-                return await self.apply_realtime_guardrails(texts, role, event_hooks=[GuardrailEventHooks.pre_call])
+                return await realtime_guardrail_verdict(
+                    texts, role, pre_call, self.request_data, self.user_api_key_dict, self._guardrail_callbacks()
+                )
             case RealtimeInstructions(texts=texts):
-                return await self._screen_instructions(texts)
-            case None:
-                return None
+                return await realtime_instructions_verdict(
+                    texts, pre_call, self.request_data, self.user_api_key_dict, self._guardrail_callbacks()
+                )
 
-    async def _screen_instructions(self, texts: tuple[str, ...]) -> RealtimeGuardrailVerdict:
-        from litellm.types.guardrails import GuardrailEventHooks
-
-        verdict: Final = await realtime_guardrail_verdict(
-            texts,
-            "system",
-            (GuardrailEventHooks.pre_call,),
-            self.request_data,
-            self.user_api_key_dict,
-            self._guardrail_callbacks(),
-        )
+    async def _screen_client_item(
+        self, guarded_item: RealtimeGuardedItem | None, client_event: Mapping[str, object]
+    ) -> RealtimeGuardrailVerdict | RealtimeGuardrailUnavailable:
+        if guarded_item is None:
+            return None
+        verdict: Final = await realtime_verdict_or_unavailable(self._client_item_verdict(guarded_item))
         if not isinstance(verdict, RealtimeGuardrailBlock):
             return verdict
+        match guarded_item:
+            case RealtimeToolOutput(texts=texts, sanitized_event=sanitized_event):
+                await self._report_blocked_turn(verdict, texts, None, sanitized_event)
+            case RealtimeMessageText(texts=texts):
+                await self._report_blocked_turn(verdict, texts, None, None)
+            case RealtimeInstructions():
+                await self._report_blocked_instructions(verdict, client_event)
+        return verdict
+
+    async def _report_blocked_instructions(
+        self, block: RealtimeGuardrailBlock, client_event: Mapping[str, object]
+    ) -> None:
+        refusal: Final = (
+            self._refused_setup_update(client_event) if client_event.get("type") == "session.update" else None
+        )
+        if refusal is not None:
+            await self.websocket.send_text(json.dumps(refusal.error_event(client_event.get("event_id"))))
+            return
         self._violation_count += 1
         verbose_logger.warning("[realtime guardrail] BLOCKED instructions (violation %d)", self._violation_count)
-        await self.websocket.send_text(guardrail_violation_error_event(verdict.message))
-        if verdict.ends_session(self._violation_count):
+        await self.websocket.send_text(guardrail_violation_error_event(block.message))
+        if block.ends_session(self._violation_count):
             verbose_logger.warning("[realtime guardrail] ending session after violation %d", self._violation_count)
             await self.backend_ws.close()
-        return verdict
 
     async def apply_realtime_guardrails(
         self,
@@ -2016,7 +2062,7 @@ class RealTimeStreaming:
         """
         from litellm.types.guardrails import GuardrailEventHooks
 
-        block: Final = await realtime_guardrail_verdict(
+        verdict: Final = await realtime_guardrail_verdict(
             texts,
             role,
             event_hooks if event_hooks is not None else (GuardrailEventHooks.realtime_input_transcription,),
@@ -2024,8 +2070,17 @@ class RealTimeStreaming:
             self.user_api_key_dict,
             self._guardrail_callbacks(),
         )
-        if not isinstance(block, RealtimeGuardrailBlock):
-            return block
+        if isinstance(verdict, RealtimeGuardrailBlock):
+            await self._report_blocked_turn(verdict, texts, item_id, pre_block_backend_message)
+        return verdict
+
+    async def _report_blocked_turn(
+        self,
+        block: RealtimeGuardrailBlock,
+        texts: tuple[str, ...],
+        item_id: str | None,
+        pre_block_backend_message: str | None,
+    ) -> None:
         self._violation_count += 1
         verbose_logger.warning(
             "[realtime guardrail] BLOCKED transcript (violation %d): %r",
@@ -2042,7 +2097,6 @@ class RealTimeStreaming:
         if block.ends_session(self._violation_count):
             verbose_logger.warning("[realtime guardrail] ending session after violation %d", self._violation_count)
             await self.backend_ws.close()
-        return block
 
     async def _handle_provider_config_message(self, raw_response: str) -> None:
         """Process a backend message when a provider_config is set (transformed path)."""
@@ -2408,7 +2462,7 @@ class RealTimeStreaming:
         except asyncio.CancelledError:
             await (
                 self._end_backend_session_after_open_responses(self._refusal_before_relay_ended())
-                if self._client_exit in (ClientLoopExit.CLIENT_DISCONNECTED, ClientLoopExit.RELAY_FAILED)
+                if self._client_exit in _CLIENT_LOOP_ENDED_SESSION
                 else self._end_backend_session(self._refusal_before_relay_ended())
             )
             raise
@@ -2746,7 +2800,14 @@ class RealTimeStreaming:
                         self._pending_guardrail_message = None
                         continue
 
-                    match await self._screen_client_item(guarded_item := realtime_guarded_item(client_event)):
+                    match await self._screen_client_item(
+                        guarded_item := realtime_guarded_item(client_event, self._forwards_response_instructions),
+                        client_event,
+                    ):
+                        case RealtimeGuardrailUnavailable():
+                            self._client_closed = True
+                            await close_after_guardrail_outage(self.websocket)
+                            return ClientLoopExit.GUARDRAIL_UNAVAILABLE
                         case RealtimeGuardrailBlock():
                             if isinstance(guarded_item, RealtimeMessageText):
                                 self._pending_guardrail_message = " ".join(guarded_item.texts)
@@ -2963,9 +3024,9 @@ class RealTimeStreaming:
                 return
             client_exit: Final = client_task.result() if client_task.done() else None
             self._client_exit = client_exit
-            if client_exit is ClientLoopExit.RELAY_FAILED and self.logging_obj:
+            if client_exit in _CLIENT_LOOP_FAILED and self.logging_obj:
                 self.logging_obj.model_call_details[REALTIME_SESSION_ENDED_ABNORMALLY_KEY] = True
-            if client_exit in (ClientLoopExit.CLIENT_DISCONNECTED, ClientLoopExit.RELAY_FAILED):
+            if client_exit in _CLIENT_LOOP_ENDED_SESSION:
                 return
             close: Final = await forward_task
             if not close.ended_cleanly and self.logging_obj:

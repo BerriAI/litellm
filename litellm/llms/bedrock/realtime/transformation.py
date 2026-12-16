@@ -727,6 +727,9 @@ class BedrockRealtimeConfig(BaseRealtimeConfig):
 
         return messages
 
+    def forwards_response_instructions(self) -> bool:
+        return False
+
     def transform_response_create_event(self, json_message: Mapping[str, object]) -> list[str]:
         """
         Transform response.create event to Bedrock format.

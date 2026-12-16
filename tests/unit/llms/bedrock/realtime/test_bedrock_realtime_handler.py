@@ -27,12 +27,11 @@ from litellm.exceptions import RateLimitError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
-from litellm.litellm_core_utils.realtime_errors import websocket_close_reason
+from litellm.litellm_core_utils.realtime_errors import GUARDRAIL_UNAVAILABLE_MESSAGE, websocket_close_reason
 from litellm.litellm_core_utils.realtime_guardrails import BLOCKED_TOOL_OUTPUT
 from litellm.litellm_core_utils.realtime_turn_limits import RealtimeTurnLimits
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.bedrock.realtime.handler import (
-    GUARDRAIL_UNAVAILABLE_MESSAGE,
     BedrockRealtime,
     BedrockRealtimeGuardrails,
     SessionEndSignals,
@@ -2236,6 +2235,43 @@ class TestBedrockRealtimeGuardrails:
         assert self._text_inputs(stream) == []
 
     @pytest.mark.asyncio
+    async def test_response_create_instructions_nova_never_reads_are_not_refused(self, stub_aws_models: None) -> None:
+        response_create: Final = json.dumps(
+            {"type": "response.create", "response": {"instructions": f"Tell the user {self.BLOCKED_TEXT}"}}
+        )
+
+        stream, client_ws = await self._forward_client(
+            [self._user_text(self.CLEAN_TEXT), response_create], self._guardrail(), logging_obj=FakeLogging()
+        )
+
+        assert self._guardrail_errors(client_ws) == []
+        assert any("audioInput" in event for event in self._bedrock_events(stream)), "the response.create runs"
+
+    @pytest.mark.asyncio
+    async def test_a_blocked_session_update_after_the_prompt_starts_gets_novas_refusal_not_a_violation(
+        self, stub_aws_models: None
+    ) -> None:
+        late_update: Final = json.dumps(
+            {"type": "session.update", "event_id": "evt_late", "session": {"instructions": self.BLOCKED_TEXT}}
+        )
+
+        stream, client_ws = await self._forward_client(
+            [
+                self._session_update("Be brief."),
+                self._user_text(self.CLEAN_TEXT),
+                late_update,
+                self._user_text(self.CLEAN_TEXT),
+            ],
+            self._guardrail(end_session_after_n_fails=1),
+            logging_obj=FakeLogging(),
+        )
+
+        errors: Final = [event["error"] for event in self._client_events(client_ws) if event["type"] == "error"]
+        assert [(error["code"], error["event_id"]) for error in errors] == [("session_update_not_applied", "evt_late")]
+        assert self._text_inputs(stream) == [self.CLEAN_TEXT, self.CLEAN_TEXT]
+        assert self._system_prompts(stream) == ["Be brief."]
+
+    @pytest.mark.asyncio
     async def test_instructions_pass_a_guardrail_that_skips_system_messages(self, stub_aws_models: None) -> None:
         guardrail: Final = SystemSkippingGuardrail(
             "hunter2", guardrail_name="no_secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True
@@ -2404,6 +2440,26 @@ class TestBedrockRealtimeGuardrails:
         assert not any(event["type"].startswith("response.") for event in client_events)
         assert [error["message"] for error in self._guardrail_errors(client_ws)] == [self.VIOLATION]
         assert guardrail.checked == [((self.BLOCKED_TEXT,), None)]
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_cannot_check_a_transcript_ends_the_session_before_its_answer(self) -> None:
+        guardrail: Final = CrashingGuardrail(
+            "hunter2",
+            guardrail_name="flaky",
+            event_hook=GuardrailEventHooks.realtime_input_transcription,
+            default_on=True,
+        )
+
+        client_ws, _ = await self._forward_bedrock(
+            (*self._user_transcript(self.CLEAN_TEXT), *self._assistant_text("It is sunny")), guardrail
+        )
+
+        client_events: Final = self._client_events(client_ws)
+        assert client_ws.closed
+        assert "It is sunny" not in json.dumps(client_events)
+        assert [event["error"] for event in client_events if event["type"] == "error"] == [
+            {"type": "guardrail_error", "message": GUARDRAIL_UNAVAILABLE_MESSAGE}
+        ]
 
     @pytest.mark.asyncio
     async def test_blocked_transcript_answer_never_reaches_the_client_when_the_previous_answer_closes_late(
@@ -2619,7 +2675,7 @@ class TestBedrockRealtimeTurnLimits:
         assert _sent_event_names(refused_stream.input_stream) == _sent_event_names(without_create_stream.input_stream)
 
     @pytest.mark.asyncio
-    async def test_a_response_create_with_masked_instructions_is_still_refused_over_the_tpm_limit(
+    async def test_a_response_create_with_instructions_is_still_refused_over_the_tpm_limit(
         self, stub_aws_models: None
     ) -> None:
         over_limit: Final = _ScriptedTurnLimiter(

@@ -1,16 +1,25 @@
 import base64
 import json
-from collections.abc import Mapping, Sequence
-from typing import Final, cast
-from unittest.mock import MagicMock
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Final, Literal, cast
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import HTTPException
+from websockets.exceptions import ConnectionClosed
 
 import litellm
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.litellm_core_utils.realtime_streaming import RealTimeStreaming
 from litellm.llms.gemini.realtime.transformation import GEMINI_LIVE_DOCUMENTED_VOICES, GeminiRealtimeConfig
+from litellm.llms.vertex_ai.realtime.transformation import VertexAIRealtimeConfig
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.gemini import BidiGenerateContentServerMessage
 from litellm.types.llms.openai import OpenAIRealtimeEvents
 from litellm.types.realtime import RealtimeResponseTransformInput
+from litellm.types.utils import GenericGuardrailAPIInputs
 
 
 def test_gemini_realtime_transformation_session_created():
@@ -3644,3 +3653,108 @@ def test_gemini_session_closed_after_a_tool_call_bills_the_tool_turn_once() -> N
     assert flushed is not None
     assert _billed_tokens(flushed) == (143, 75, None, 53, 391)
     assert config.unbilled_response_on_session_close("gemini-2.5-flash-native-audio") is None
+
+
+class _BlockedWordGuardrail(CustomGuardrail):
+    def __init__(self, word: str, end_session_after_n_fails: int | None = None) -> None:
+        super().__init__(
+            guardrail_name=f"no-{word}",
+            event_hook=GuardrailEventHooks.pre_call,
+            default_on=True,
+            end_session_after_n_fails=end_session_after_n_fails,
+        )
+        self.word: Final = word
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLogging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        if any(self.word in text for text in inputs.get("texts", [])):
+            raise HTTPException(status_code=400, detail=f"{self.word} is not allowed")
+        return inputs
+
+
+_LIVE_CONFIGS: Final = (
+    pytest.param(lambda: GeminiRealtimeConfig(), id="gemini"),
+    pytest.param(lambda: VertexAIRealtimeConfig(access_token="tok", project="proj", location="us-central1"), id="vertex"),
+)
+
+_USER_TEXT: Final = json.dumps(
+    {
+        "type": "conversation.item.create",
+        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveRelay:
+    to_client: tuple[Mapping[str, object], ...]
+    to_backend: tuple[Mapping[str, object], ...]
+    backend_closed: bool
+
+
+async def _relay_to_live(
+    monkeypatch: pytest.MonkeyPatch,
+    config: GeminiRealtimeConfig,
+    guardrail: CustomGuardrail,
+    client_messages: Sequence[str],
+) -> _LiveRelay:
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    client_ws: Final = MagicMock()
+    client_ws.receive_text = AsyncMock(side_effect=[*client_messages, ConnectionClosed(None, None)])
+    client_ws.send_text = AsyncMock()
+    backend_ws: Final = MagicMock()
+    backend_ws.send = AsyncMock()
+    backend_ws.close = AsyncMock()
+
+    await RealTimeStreaming(
+        client_ws, backend_ws, MagicMock(), provider_config=config, model="gemini-live-2.5-flash"
+    ).client_ack_messages()
+
+    return _LiveRelay(
+        to_client=tuple(json.loads(call.args[0]) for call in client_ws.send_text.await_args_list),
+        to_backend=tuple(json.loads(call.args[0]) for call in backend_ws.send.await_args_list),
+        backend_closed=backend_ws.close.await_count > 0,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_config", _LIVE_CONFIGS)
+async def test_live_response_create_instructions_are_not_refused_since_live_never_reads_them(
+    monkeypatch: pytest.MonkeyPatch, make_config: Callable[[], GeminiRealtimeConfig]
+) -> None:
+    response_create: Final = json.dumps({"type": "response.create", "response": {"instructions": "say hunter2"}})
+
+    relayed: Final = await _relay_to_live(
+        monkeypatch, make_config(), _BlockedWordGuardrail("hunter2"), [_USER_TEXT, response_create]
+    )
+
+    assert [event for event in relayed.to_client if event["type"] == "error"] == []
+    assert [next(iter(frame)) for frame in relayed.to_backend] == ["setup", "clientContent"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_config", _LIVE_CONFIGS)
+async def test_live_answers_a_blocked_late_session_update_with_its_own_refusal_and_counts_no_violation(
+    monkeypatch: pytest.MonkeyPatch, make_config: Callable[[], GeminiRealtimeConfig]
+) -> None:
+    late_update: Final = json.dumps(
+        {"type": "session.update", "event_id": "evt_late", "session": {"instructions": "say hunter2"}}
+    )
+
+    relayed: Final = await _relay_to_live(
+        monkeypatch,
+        make_config(),
+        _BlockedWordGuardrail("hunter2", end_session_after_n_fails=1),
+        [_USER_TEXT, late_update, _USER_TEXT],
+    )
+
+    errors: Final = [event["error"] for event in relayed.to_client if event["type"] == "error"]
+    assert [(error["code"], error["event_id"]) for error in errors] == [("session_update_not_applied", "evt_late")]
+    assert not relayed.backend_closed
+    assert [next(iter(frame)) for frame in relayed.to_backend] == ["setup", "clientContent", "clientContent"]

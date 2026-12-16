@@ -35,11 +35,12 @@ from litellm.constants import (
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-from litellm.litellm_core_utils.realtime_errors import realtime_error_event
+from litellm.litellm_core_utils.realtime_errors import close_after_guardrail_outage
 from litellm.litellm_core_utils.realtime_guardrails import (
     RealtimeGuardedItem,
     RealtimeGuardrailBlock,
     RealtimeGuardrailRewrite,
+    RealtimeGuardrailUnavailable,
     RealtimeGuardrailVerdict,
     RealtimeInstructions,
     RealtimeMessageText,
@@ -48,6 +49,8 @@ from litellm.litellm_core_utils.realtime_guardrails import (
     guardrail_voice_prompt_events,
     realtime_guarded_item,
     realtime_guardrail_verdict,
+    realtime_instructions_verdict,
+    realtime_verdict_or_unavailable,
     rewritten_event,
 )
 from litellm.litellm_core_utils.realtime_streaming import DefaultLoggedRealTimeEventTypes
@@ -73,7 +76,6 @@ if TYPE_CHECKING:
 _CLIENT_MESSAGE_ADAPTER: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _REQUEST_MAPPING_ADAPTER: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 _SPEND_LOG_METADATA_KEYS: Final = ("litellm_metadata", "metadata")
-GUARDRAIL_UNAVAILABLE_MESSAGE: Final = "A guardrail could not check this request, so the session was ended"
 
 _EMPTY_JSON_OBJECT: Final[Mapping[str, JsonValue]] = MappingProxyType({})
 
@@ -495,18 +497,6 @@ async def _end_guarded_session(client_ws: RealtimeClientWebSocket) -> None:
         await client_ws.close()
 
 
-async def _end_unscreened_session(client_ws: RealtimeClientWebSocket) -> None:
-    with contextlib.suppress(Exception):
-        await client_ws.send_text(realtime_error_event(GUARDRAIL_UNAVAILABLE_MESSAGE, error_type="guardrail_error"))
-    with contextlib.suppress(Exception):
-        await client_ws.close()
-
-
-@dataclass(frozen=True, slots=True)
-class _GuardrailUnavailable:
-    pass
-
-
 def _registered_callbacks() -> Iterable[object]:
     return litellm.callbacks
 
@@ -514,6 +504,16 @@ def _registered_callbacks() -> Iterable[object]:
 class _ClientEventRoute(Enum):
     DROP = auto()
     END_SESSION = auto()
+
+
+async def _rejection_route(
+    client_ws: RealtimeClientWebSocket,
+    parsed_client_message: Mapping[str, JsonValue],
+    rejection: RealtimeSessionUpdateRejection,
+) -> _ClientEventRoute:
+    if await _reject_session_update(client_ws, parsed_client_message, rejection):
+        return _ClientEventRoute.DROP
+    return _ClientEventRoute.END_SESSION
 
 
 async def _refused_session_update(
@@ -525,25 +525,13 @@ async def _refused_session_update(
     rejection: Final = transformation_config.session_update_rejection(parsed_client_message)
     if rejection is None:
         return None
-    if await _reject_session_update(client_ws, parsed_client_message, rejection):
-        return _ClientEventRoute.DROP
-    return _ClientEventRoute.END_SESSION
+    return await _rejection_route(client_ws, parsed_client_message, rejection)
 
 
 @dataclass(frozen=True, slots=True)
 class _ForwardClientEvent:
     message: str
     event: Mapping[str, JsonValue]
-
-
-def _screened_role(guarded_item: RealtimeGuardedItem) -> str:
-    match guarded_item:
-        case RealtimeToolOutput():
-            return "tool"
-        case RealtimeInstructions():
-            return "system"
-        case RealtimeMessageText():
-            return "user"
 
 
 async def _apply_session_update(
@@ -587,16 +575,36 @@ class BedrockRealtimeGuardrails:
         return self._failed
 
     async def _verdict(
-        self, texts: tuple[str, ...], role: str, hook: "GuardrailEventHooks"
-    ) -> RealtimeGuardrailVerdict | _GuardrailUnavailable:
-        try:
-            return await realtime_guardrail_verdict(
-                texts, role, (hook,), self._request_data, self._user_api_key_dict, self._callbacks()
-            )
-        except Exception as e:  # noqa: BLE001  # a guardrail that cannot decide fails closed, never as a Bedrock failure
-            verbose_proxy_logger.warning("Bedrock Realtime: a guardrail failed, ending the session: %s", e)
+        self, pending: Awaitable[RealtimeGuardrailVerdict]
+    ) -> RealtimeGuardrailVerdict | RealtimeGuardrailUnavailable:
+        verdict: Final = await realtime_verdict_or_unavailable(pending)
+        if isinstance(verdict, RealtimeGuardrailUnavailable):
             self._failed = True
-            return _GuardrailUnavailable()
+        return verdict
+
+    async def _texts_verdict(
+        self, texts: tuple[str, ...], role: str, hook: "GuardrailEventHooks"
+    ) -> RealtimeGuardrailVerdict:
+        return await realtime_guardrail_verdict(
+            texts, role, (hook,), self._request_data, self._user_api_key_dict, self._callbacks()
+        )
+
+    async def _client_item_verdict(self, guarded_item: RealtimeGuardedItem) -> RealtimeGuardrailVerdict:
+        from litellm.types.guardrails import GuardrailEventHooks
+
+        match guarded_item:
+            case RealtimeInstructions(texts=texts):
+                return await realtime_instructions_verdict(
+                    texts,
+                    (GuardrailEventHooks.pre_call,),
+                    self._request_data,
+                    self._user_api_key_dict,
+                    self._callbacks(),
+                )
+            case RealtimeToolOutput(texts=texts):
+                return await self._texts_verdict(texts, "tool", GuardrailEventHooks.pre_call)
+            case RealtimeMessageText(texts=texts):
+                return await self._texts_verdict(texts, "user", GuardrailEventHooks.pre_call)
 
     def _ends_session(self, block: RealtimeGuardrailBlock) -> bool:
         self._violation_count += 1
@@ -608,22 +616,23 @@ class BedrockRealtimeGuardrails:
         client_event: Mapping[str, JsonValue],
         client_ws: RealtimeClientWebSocket,
         forward_to_bedrock: Callable[[str], Awaitable[None]],
+        transformation_config: BedrockRealtimeConfig,
         turn_limits: RealtimeTurnLimits | None = None,
     ) -> _ForwardClientEvent | _ClientEventRoute:
-        from litellm.types.guardrails import GuardrailEventHooks
-
         event_type: Final = client_event.get("type")
         if event_type == "response.create" and self._drop_next_response_create:
             self._drop_next_response_create = False
             return _ClientEventRoute.DROP
         if event_type == "conversation.item.create":
             self._drop_next_response_create = False
-        guarded_item: Final = realtime_guarded_item(client_event)
+        guarded_item: Final = realtime_guarded_item(
+            client_event, transformation_config.forwards_response_instructions()
+        )
         if guarded_item is None:
             return _ForwardClientEvent(message, client_event)
         held: Final = json.dumps(client_event)
         client_ws.scope[BEDROCK_REALTIME_PENDING_OPENING_MESSAGE_SCOPE_KEY] = held  # rebind-ok: replayed on fallback
-        match await self._verdict(guarded_item.texts, _screened_role(guarded_item), GuardrailEventHooks.pre_call):
+        match await self._verdict(self._client_item_verdict(guarded_item)):
             case None:
                 return _ForwardClientEvent(message, client_event)
             case RealtimeGuardrailRewrite(texts=texts):
@@ -632,9 +641,16 @@ class BedrockRealtimeGuardrails:
                 )
                 return _ForwardClientEvent(json.dumps(rewritten), rewritten)
             case RealtimeGuardrailBlock() as block:
+                locked: Final = (
+                    transformation_config.locked_settings_rejection(client_event)
+                    if event_type == "session.update"
+                    else None
+                )
+                if locked is not None:
+                    return await _rejection_route(client_ws, client_event, locked)
                 return await self._route_blocked_item(block, guarded_item, client_ws, forward_to_bedrock, turn_limits)
-            case _GuardrailUnavailable():
-                await _end_unscreened_session(client_ws)
+            case RealtimeGuardrailUnavailable():
+                await close_after_guardrail_outage(client_ws)
                 return _ClientEventRoute.END_SESSION
 
     async def _route_blocked_item(
@@ -674,13 +690,15 @@ class BedrockRealtimeGuardrails:
             or not transcript
         ):
             return True
-        match await self._verdict((transcript,), "user", GuardrailEventHooks.realtime_input_transcription):
+        match await self._verdict(
+            self._texts_verdict((transcript,), "user", GuardrailEventHooks.realtime_input_transcription)
+        ):
             case RealtimeGuardrailBlock() as block:
                 if await _send_guardrail_violation(client_ws, block):
                     await _end_guarded_session(client_ws)
                 return False
-            case _GuardrailUnavailable():
-                await _end_unscreened_session(client_ws)
+            case RealtimeGuardrailUnavailable():
+                await close_after_guardrail_outage(client_ws)
                 return False
             case None | RealtimeGuardrailRewrite():
                 return True
@@ -1057,7 +1075,7 @@ class BedrockRealtime(BaseAWSLLM):
                     else None
                 )
                 match refusal or await session_guardrails.screen_client_event(
-                    message, parsed_client_message, client_ws, forward_to_bedrock, turn_limits
+                    message, parsed_client_message, client_ws, forward_to_bedrock, transformation_config, turn_limits
                 ):
                     case _ClientEventRoute.END_SESSION:
                         break

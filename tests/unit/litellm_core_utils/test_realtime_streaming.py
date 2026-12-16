@@ -41,6 +41,7 @@ from litellm.litellm_core_utils.realtime_streaming import (
     client_sent_openai_beta_realtime_header,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.realtime_errors import GUARDRAIL_UNAVAILABLE_MESSAGE
 from litellm.litellm_core_utils.realtime_turn_limits import TURN_LIMIT_CHECK_FAILED_MESSAGE
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
@@ -2352,6 +2353,7 @@ def _instructions_event(event_type: str, instructions: str) -> str:
 
 class _RelayedInstructions(TypedDict):
     instructions: ReadOnly[str]
+    prompt: ReadOnly[NotRequired[Mapping[str, JsonValue]]]
 
 
 class _RelayedError(TypedDict):
@@ -2378,7 +2380,9 @@ class _ScreenedClientEvents:
     backend_closed: bool
 
 
-async def _screened_client_events(messages: list[str]) -> _ScreenedClientEvents:
+async def _screened_client_events(
+    messages: list[str], forwards_response_instructions: bool = True
+) -> _ScreenedClientEvents:
     client_ws: Final = MagicMock()
     client_ws.send_text = AsyncMock()
     client_ws.receive_text = AsyncMock(side_effect=[*messages, Exception("connection closed")])
@@ -2389,7 +2393,9 @@ async def _screened_client_events(messages: list[str]) -> _ScreenedClientEvents:
     logging_obj: Final = _mock_logging()
     logging_obj.pre_call = MagicMock()
 
-    await RealTimeStreaming(client_ws, backend_ws, logging_obj).client_ack_messages()
+    await RealTimeStreaming(
+        client_ws, backend_ws, logging_obj, forwards_response_instructions=forwards_response_instructions
+    ).client_ack_messages()
 
     return _ScreenedClientEvents(
         to_backend=tuple(_RELAYED_EVENT.validate_json(c.args[0]) for c in backend_ws.send.call_args_list if c.args),
@@ -2514,6 +2520,84 @@ async def test_instructions_pass_a_guardrail_that_skips_system_messages(monkeypa
 
     assert [event["session"]["instructions"] for event in relayed.to_backend] == [_SECRET_INSTRUCTIONS]
     assert relayed.to_client == ()
+
+
+@pytest.mark.asyncio
+async def test_response_instructions_the_provider_drops_are_forwarded_without_a_violation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_SecretProjectGuardrail(guardrail_name="secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+
+    relayed: Final = await _screened_client_events(
+        [_instructions_event("response.create", _SECRET_INSTRUCTIONS)], forwards_response_instructions=False
+    )
+
+    assert [event["response"]["instructions"] for event in relayed.to_backend] == [_SECRET_INSTRUCTIONS]
+    assert relayed.to_client == ()
+
+
+def _prompt_event(event_type: str, variables: Mapping[str, JsonValue]) -> str:
+    container: Final = "session" if event_type == "session.update" else "response"
+    prompt: Final = {"id": "pmpt_1", "version": "2", "variables": variables}
+    return json.dumps({"type": event_type, container: {"instructions": "Be brief.", "prompt": prompt}})
+
+
+_SECRET_IMAGE_VARIABLE: Final = {"type": "input_image", "image_url": "https://example.com/secret project.png"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("event_type", "container"), [("session.update", "session"), ("response.create", "response")])
+async def test_masked_prompt_variables_reach_the_backend_masked_in_their_places(
+    monkeypatch: pytest.MonkeyPatch, event_type: str, container: str
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_SecretProjectMasker(guardrail_name="masker", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+    variables: Final = {
+        "topic": "the secret project",
+        "tone": {"type": "input_text", "text": "warm, never mention the secret project"},
+        "logo": _SECRET_IMAGE_VARIABLE,
+    }
+
+    relayed: Final = await _screened_client_events([_prompt_event(event_type, variables)])
+
+    assert [event[container].get("prompt") for event in relayed.to_backend] == [
+        {
+            "id": "pmpt_1",
+            "version": "2",
+            "variables": {
+                "topic": "the [MASKED]",
+                "tone": {"type": "input_text", "text": "warm, never mention the [MASKED]"},
+                "logo": _SECRET_IMAGE_VARIABLE,
+            },
+        }
+    ]
+    assert relayed.to_client == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", ["session.update", "response.create"])
+async def test_a_blocked_prompt_variable_refuses_the_whole_event(
+    monkeypatch: pytest.MonkeyPatch, event_type: str
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_SecretProjectGuardrail(guardrail_name="secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+
+    relayed: Final = await _screened_client_events(
+        [_prompt_event(event_type, {"tone": {"type": "input_text", "text": "hint at the secret project"}})]
+    )
+
+    assert relayed.to_backend == ()
+    assert [event["error"]["type"] for event in relayed.to_client] == ["guardrail_violation"]
 
 
 @pytest.mark.asyncio
@@ -5875,6 +5959,54 @@ async def test_a_failure_forwarding_a_client_message_tells_the_client_the_proxy_
         {"type": "error", "error": {"type": "server_error", "message": "proxy failed while relaying a client message"}}
     ]
     assert [call.kwargs["code"] for call in client_ws.close.await_args_list] == [1011]
+
+
+class _UnreachableGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        raise RuntimeError("guardrail endpoint unreachable")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "client_event",
+    [
+        pytest.param({"type": "session.update", "session": {"instructions": "Be brief."}}, id="instructions"),
+        pytest.param(
+            {
+                "type": "conversation.item.create",
+                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+            },
+            id="user text",
+        ),
+    ],
+)
+async def test_a_guardrail_that_cannot_check_a_client_message_ends_the_session_with_a_guardrail_error(
+    monkeypatch: pytest.MonkeyPatch, client_event: Mapping[str, JsonValue]
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_UnreachableGuardrail(guardrail_name="unreachable", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+    client_ws: Final = _client_ws_that_never_sends()
+    client_ws.receive_text = AsyncMock(side_effect=[json.dumps(client_event)])
+    backend_ws: Final = _silent_backend_ws()
+    session: Final = _relay_session(client_ws, backend_ws)
+
+    await session.run()
+
+    assert _error_events_sent_to(client_ws) == [
+        {"type": "error", "error": {"type": "guardrail_error", "message": GUARDRAIL_UNAVAILABLE_MESSAGE}}
+    ]
+    assert [call.kwargs.get("code", 1000) for call in client_ws.close.await_args_list] == [1000]
+    assert backend_ws.send.await_args_list == []
+    assert session.logging.model_call_details[REALTIME_SESSION_ENDED_ABNORMALLY_KEY] is True
 
 
 @pytest.mark.asyncio
