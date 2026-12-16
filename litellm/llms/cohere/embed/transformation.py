@@ -48,6 +48,7 @@ COHERE_DEFAULT_EMBED_URL: Final = "https://api.cohere.ai/v2/embed"
 _COHERE_ROUTE_SUFFIX: Final = re.compile(r"(?:/v\d+)?(?:/(?:chat|rerank))?/*$", re.IGNORECASE)
 _COHERE_EMBED_MODEL_WITHOUT_MIXED_INPUT: Final = re.compile(r"embed-(?:english|multilingual)(?:-light)?-v[23]\b")
 _MIXED_INPUT_FLAG: Final = "supports_embedding_mixed_input"
+_IMAGE_DATA_URI_HEADER: Final = re.compile(r"data:image/[\w.+-]{1,64}(?:;[^,;]{1,64}){0,8},")
 
 
 def _embed_url_from_cohere_api_base(cohere_api_base: str) -> str:
@@ -175,7 +176,7 @@ def _cohere_embedding_content(item: str, is_image: bool) -> CohereEmbeddingTextC
 
 
 def is_cohere_embedding_image(item: object) -> bool:
-    return isinstance(item, str) and is_base64_data_uri(item)
+    return isinstance(item, str) and (is_base64_data_uri(item) or _IMAGE_DATA_URI_HEADER.match(item) is not None)
 
 
 def takes_mixed_input(model: str, custom_llm_provider: str) -> bool:

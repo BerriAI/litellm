@@ -523,7 +523,7 @@ async def test_cohere_embed_sends_a_base64_data_uri_of_any_media_type_as_an_imag
 @pytest.mark.usefixtures("_cohere_httpx_transport")
 @pytest.mark.respx(assert_all_called=True)
 @pytest.mark.parametrize(
-    "data_text", ["data: name,john", "data:2024,abcd", "data:image/png,iVBORw0KGgo=", "image/png;base64,aGVsbG8="]
+    "data_text", ["data: name,john", "data:2024,abcd", "data:text/plain,hello", "image/png;base64,aGVsbG8="]
 )
 @pytest.mark.parametrize("model", ["embed-v4.0", "embed-english-v3.0"])
 async def test_cohere_embed_sends_text_that_is_no_base64_data_uri_as_text(
@@ -542,9 +542,45 @@ async def test_cohere_embed_sends_text_that_is_no_base64_data_uri_as_text(
     }
 
 
+UNENCODED_IMAGE_DATA_URI: Final = "data:image/png,%89PNG%0D%0A"
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("embed_input", "expected_body"),
+    [
+        ([UNENCODED_IMAGE_DATA_URI], {"images": [UNENCODED_IMAGE_DATA_URI], "input_type": "image"}),
+        (
+            ["a red pixel", UNENCODED_IMAGE_DATA_URI],
+            {
+                "inputs": [
+                    {"content": [CAPTION_CONTENT]},
+                    {"content": [{"type": "image_url", "image_url": {"url": UNENCODED_IMAGE_DATA_URI}}]},
+                ],
+                "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+            },
+        ),
+    ],
+)
+async def test_cohere_embed_sends_an_image_data_uri_without_base64_as_an_image(
+    respx_mock: respx.MockRouter, embed_input: list[str], expected_body: dict[str, object]
+) -> None:
+    route: Final = respx_mock.post(COHERE_V2_EMBED_URL).mock(
+        return_value=httpx.Response(200, json=_cohere_v2_embed_response(FLOAT_VECTORS[: len(embed_input)], []))
+    )
+
+    await _embed(False, input=embed_input)
+
+    assert json.loads(route.calls.last.request.content) == {"model": "embed-v4.0", **expected_body}
+
+
 @pytest.mark.usefixtures("_cohere_httpx_transport")
 @pytest.mark.respx(assert_all_called=False)
-@pytest.mark.parametrize("embed_input", [[ONE_PIXEL_PNG, "a red pixel"], ["a red pixel", ONE_PIXEL_PNG]])
+@pytest.mark.parametrize(
+    "embed_input",
+    [[ONE_PIXEL_PNG, "a red pixel"], ["a red pixel", ONE_PIXEL_PNG], [UNENCODED_IMAGE_DATA_URI, "a red pixel"]],
+)
 @pytest.mark.parametrize("model", ["embed-english-v3.0", "embed-multilingual-light-v3.0", "embed-english-v2.0"])
 async def test_cohere_embed_v3_answers_400_for_a_mixed_image_and_text_list_without_calling_cohere(
     respx_mock: respx.MockRouter, embed_input: list[str], model: str

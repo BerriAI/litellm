@@ -2752,8 +2752,9 @@ def test_bedrock_cohere_token_id_input_gets_bedrocks_own_400(
 
 
 @pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("image", [img_base_64, "data:image/png,%89PNG%0D%0A"])
 def test_bedrock_cohere_v3_answers_400_for_a_mixed_image_and_text_list_without_calling_bedrock(
-    respx_mock: respx.MockRouter,
+    respx_mock: respx.MockRouter, image: str
 ) -> None:
     model_id: Final = "cohere.embed-english-v3"
     route: Final = respx_mock.post(f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{model_id}/invoke")
@@ -2761,7 +2762,7 @@ def test_bedrock_cohere_v3_answers_400_for_a_mixed_image_and_text_list_without_c
     with pytest.raises(litellm.UnsupportedParamsError) as exc_info:
         litellm.embedding(
             model=f"bedrock/{model_id}",
-            input=[img_base_64, "a caption"],
+            input=[image, "a caption"],
             api_key="test-bearer-token",
             aws_region_name="us-east-1",
         )
