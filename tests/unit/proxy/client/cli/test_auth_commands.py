@@ -993,6 +993,58 @@ class TestCLIKeyRegenerationFlow:
         assert prompt.call_count == (1 if prompted else 0)
         requested = "--team" in args or bool(env)
         assert ("was not found among your teams" in result.output) is (prompted and requested), result.output
+
+    @pytest.mark.parametrize(
+        ("requested_team", "exit_code", "polls", "expected"),
+        [
+            ("Shared", 0, 2, "Generating JWT for team: team-beta"),
+            (
+                "team-not-mine",
+                1,
+                1,
+                "Team 'team-not-mine' was not found among your teams, pick one below.",
+            ),
+        ],
+    )
+    def test_headless_login_signs_in_to_the_requested_team_or_fails_without_a_key_when_it_is_not_one_of_yours(
+        self, secret_vault_factory, requested_team, exit_code, polls, expected
+    ):
+        team_pick = Mock(status_code=200)
+        team_pick.json.return_value = {
+            "status": "ready",
+            "requires_team_selection": True,
+            "user_id": "test-user-456",
+            "team_details": [
+                {"team_id": "team-alpha", "team_alias": "Alpha Team"},
+                {"team_id": "team-beta", "team_alias": "Shared"},
+            ],
+        }
+        issued = Mock(status_code=200)
+        issued.json.return_value = {"status": "ready", "key": "sk-jwt", "user_id": "test-user-456"}
+        with (
+            patch("webbrowser.open"),
+            patch("requests.post", return_value=_mock_cli_sso_start_response(login_id="cli-session-uuid-456")),
+            patch("requests.get", side_effect=[team_pick, issued]) as mock_get,
+            patch("litellm.proxy.client.cli.commands.auth.save_cli_token") as mock_save,
+        ):
+            result = self.runner.invoke(
+                login,
+                [],
+                obj={"base_url": "https://test.example.com", "secret_vault": secret_vault_factory()},
+                env={"LITELLM_PROXY_TEAM": requested_team},
+                input="",
+            )
+
+        assert result.exit_code == exit_code, result.output
+        assert expected in result.output, result.output
+        assert mock_get.call_count == polls
+        if exit_code:
+            assert "No team was picked because the team prompt was cancelled or got no input" in result.output
+            mock_save.assert_not_called()
+        else:
+            assert mock_get.call_args_list[1].args[0].endswith("?team_id=team-beta"), result.output
+            mock_save.assert_called_once()
+
     def test_login_skip_at_the_team_prompt_signs_in_with_the_first_team(self):
         team_selection = Mock(status_code=200)
         team_selection.json.return_value = {
