@@ -623,6 +623,9 @@ class RealTimeStreaming:
             if provider_config is not None
             else forwards_response_instructions
         )
+        self._forwards_session_instructions: Final = (
+            provider_config.forwards_session_instructions() if provider_config is not None else True
+        )
         self.model = model
         self.current_delta_chunks: list[OpenAIRealtimeResponseDelta] | None = None
         self.current_output_item_id: str | None = None
@@ -2031,6 +2034,8 @@ class RealTimeStreaming:
         self._violation_count += 1
         verbose_logger.warning("[realtime guardrail] BLOCKED instructions (violation %d)", self._violation_count)
         await self.websocket.send_text(guardrail_violation_error_event(block.message))
+        if self._client_event_starts_response(client_event) and not self._is_transcription_session:
+            await self._send_proxy_response_create(guardrail_voice_prompt_events(block.message))
         if block.ends_session(self._violation_count):
             verbose_logger.warning("[realtime guardrail] ending session after violation %d", self._violation_count)
             await self.backend_ws.close()
@@ -2801,7 +2806,11 @@ class RealTimeStreaming:
                         continue
 
                     match await self._screen_client_item(
-                        guarded_item := realtime_guarded_item(client_event, self._forwards_response_instructions),
+                        guarded_item := realtime_guarded_item(
+                            client_event,
+                            self._forwards_response_instructions,
+                            forwards_session_instructions=self._forwards_session_instructions,
+                        ),
                         client_event,
                     ):
                         case RealtimeGuardrailUnavailable():

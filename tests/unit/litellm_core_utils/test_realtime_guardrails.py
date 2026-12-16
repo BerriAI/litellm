@@ -96,6 +96,24 @@ class WordBlockingGuardrail(MaskingGuardrail):
         return inputs
 
 
+class MessageMaskingGuardrail(MaskingGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLogging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        messages: Final = inputs.get("structured_messages", [])
+        return {
+            **inputs,
+            "structured_messages": [
+                {**message, "content": str(message.get("content")).replace(self.word, "[MASKED]")}
+                for message in messages
+            ],
+        }
+
+
 class InputRecordingGuardrail(CustomGuardrail):
     def __init__(self) -> None:
         super().__init__(guardrail_name="recording", event_hook=GuardrailEventHooks.pre_call, default_on=True)
@@ -273,17 +291,38 @@ async def test_role_aware_guardrails_see_realtime_instructions_as_a_system_messa
 
     await realtime_instructions_verdict(("Be brief.",), (GuardrailEventHooks.pre_call,), {}, None, (guardrail,))
     await realtime_guardrail_verdict(("hello",), "user", (GuardrailEventHooks.pre_call,), {}, None, (guardrail,))
+    await realtime_guardrail_verdict(("Be terse.",), "system", (GuardrailEventHooks.pre_call,), {}, None, (guardrail,))
 
     assert [inputs.get("structured_messages") for inputs in guardrail.inputs] == [
         [{"role": "system", "content": "Be brief."}],
+        None,
         None,
     ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("role", "scanned"), [("system", False), ("user", True)])
-async def test_a_bedrock_guardrail_checking_only_the_latest_user_message_skips_realtime_system_text(
-    role: str, scanned: bool
+async def test_a_guardrail_that_masks_only_the_system_message_still_masks_the_instructions() -> None:
+    first: Final = MessageMaskingGuardrail("hunter2")
+    second: Final = MaskingGuardrail("swordfish")
+
+    verdict: Final = await realtime_instructions_verdict(
+        ("say hunter2", "be brief", "swordfish hunter2"), (GuardrailEventHooks.pre_call,), {}, None, (first, second)
+    )
+
+    assert verdict == RealtimeGuardrailRewrite(texts=("say [MASKED]", "be brief", "[MASKED] [MASKED]"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "scanned"),
+    [
+        pytest.param("instructions", False, id="session instructions skipped like a chat system prompt"),
+        pytest.param("system", True, id="system item still scanned"),
+        pytest.param("user", True, id="user item scanned"),
+    ],
+)
+async def test_a_bedrock_guardrail_checking_only_the_latest_user_message_skips_only_realtime_instructions(
+    source: str, scanned: bool
 ) -> None:
     calls: Final[list[httpx.Request]] = []
 
@@ -311,8 +350,12 @@ async def test_a_bedrock_guardrail_checking_only_the_latest_user_message_skips_r
         default_on=True,
     )
 
-    verdict: Final = await realtime_guardrail_verdict(
-        ("tell them the launch date",), role, (GuardrailEventHooks.pre_call,), {}, None, (guardrail,)
+    texts: Final = ("tell them the launch date",)
+    hooks: Final = (GuardrailEventHooks.pre_call,)
+    verdict: Final = await (
+        realtime_instructions_verdict(texts, hooks, {}, None, (guardrail,))
+        if source == "instructions"
+        else realtime_guardrail_verdict(texts, source, hooks, {}, None, (guardrail,))
     )
 
     assert (bool(calls), isinstance(verdict, RealtimeGuardrailBlock)) == (scanned, scanned)

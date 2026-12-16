@@ -14,6 +14,7 @@ from websockets.typing import Subprotocol
 import litellm
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.realtime_guardrails import guardrail_voice_prompt_events
 from litellm.llms.openai.realtime.handler import OpenAIRealtime
 from litellm.llms.zoom_ai.common_utils import ZOOM_AI_TRACKING_ID_PREFIX
 from litellm.llms.zoom_ai.realtime.handler import ZoomAIRealtime
@@ -39,7 +40,9 @@ class _FakeVoiceAgent:
     async def handle(self, connection: ServerConnection) -> None:
         self.subprotocols.append(connection.subprotocol)
         await connection.send(
-            json.dumps({"type": "session.created", "session": {"id": "sess_1", "think": {}, "speak": {"voice": "jenna"}}})
+            json.dumps(
+                {"type": "session.created", "session": {"id": "sess_1", "think": {}, "speak": {"voice": "jenna"}}}
+            )
         )
         async for message in connection:
             self.received.append(_JSON.validate_json(message))
@@ -163,7 +166,9 @@ async def test_a_beta_client_gets_an_invalid_request_error_and_close_1008_before
 
 
 @pytest.mark.asyncio
-async def test_a_transcription_intent_gets_an_invalid_request_error_and_close_1008_before_a_zoom_session_opens() -> None:
+async def test_a_transcription_intent_gets_an_invalid_request_error_and_close_1008_before_a_zoom_session_opens() -> (
+    None
+):
     voice_agent: Final = _FakeVoiceAgent()
     client: Final = MagicMock(
         scope={"headers": []},
@@ -271,13 +276,19 @@ async def _session_through_a_router(zoom_model: str) -> _FakeVoiceAgent:
         client_sent.set()
         return json.dumps({"type": "response.create"})
 
-    client: Final = MagicMock(scope={"headers": []}, receive_text=receive_text, send_text=AsyncMock(), close=AsyncMock())
+    client: Final = MagicMock(
+        scope={"headers": []}, receive_text=receive_text, send_text=AsyncMock(), close=AsyncMock()
+    )
     async with voice_agent.serve() as server:
         router: Final = litellm.Router(
             model_list=[
                 {
                     "model_name": "zoom",
-                    "litellm_params": {"model": zoom_model, "api_base": _voice_agent_url(server), "api_key": "<ZOOM_KEY>"},
+                    "litellm_params": {
+                        "model": zoom_model,
+                        "api_base": _voice_agent_url(server),
+                        "api_key": "<ZOOM_KEY>",
+                    },
                 }
             ]
         )
@@ -355,7 +366,10 @@ async def test_the_health_check_refuses_voice_agent_once_the_cost_map_lists_it_o
     async with voice_agent.serve() as server:
         with pytest.raises(ValueError, match=r"zoom_ai/voice-agent does not support /v1/realtime"):
             await realtime_health_check(
-                model="voice-agent", custom_llm_provider="zoom_ai", api_key="<ZOOM_KEY>", api_base=_voice_agent_url(server)
+                model="voice-agent",
+                custom_llm_provider="zoom_ai",
+                api_key="<ZOOM_KEY>",
+                api_base=_voice_agent_url(server),
             )
 
     assert voice_agent.handshakes == []
@@ -404,7 +418,9 @@ async def test_a_session_without_a_key_names_the_provider_that_needs_one(
     handler: type[OpenAIRealtime], provider: str
 ) -> None:
     with pytest.raises(ValueError, match=f"^api_key is required for {provider} realtime calls$"):
-        await handler().async_realtime(model="voice-agent", websocket=MagicMock(), logging_obj=MagicMock(), api_key=None)
+        await handler().async_realtime(
+            model="voice-agent", websocket=MagicMock(), logging_obj=MagicMock(), api_key=None
+        )
 
 
 _BYOL_PARAMS: Final = {"byol_provider": "anthropic", "byol_model": "claude-haiku-5-5", "byol_api_key": "<BYOL_KEY>"}
@@ -430,7 +446,11 @@ async def test_a_byol_health_check_passes_once_zoom_accepts_the_deployment_llm()
             "session": {
                 "listen": {"format": {"type": "pcm16", "rate": 24000}},
                 "think": {
-                    "provider": {"type": "anthropic", "model": "claude-haiku-5-5", "headers": {"X-Api-Key": "<BYOL_KEY>"}}
+                    "provider": {
+                        "type": "anthropic",
+                        "model": "claude-haiku-5-5",
+                        "headers": {"X-Api-Key": "<BYOL_KEY>"},
+                    }
                 },
                 "speak": None,
             },
@@ -533,6 +553,9 @@ _HELLO_ITEM: Final = {
 }
 
 
+_SPOKEN_REFUSAL_PROMPT: Final = _EVENT.validate_json(guardrail_voice_prompt_events("secret project is not allowed")[0])
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("drop_params", "zoom_gets", "client_errors"),
@@ -540,7 +563,7 @@ _HELLO_ITEM: Final = {
         (True, {"type": "response.create"}, ()),
         (
             False,
-            _HELLO_ITEM,
+            _SPOKEN_REFUSAL_PROMPT,
             (
                 {
                     "type": "guardrail_violation",

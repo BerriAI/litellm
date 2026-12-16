@@ -42,12 +42,17 @@ from litellm.litellm_core_utils.realtime_streaming import (
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.realtime_errors import GUARDRAIL_UNAVAILABLE_MESSAGE
+from litellm.litellm_core_utils.realtime_guardrails import guardrail_voice_prompt_events
 from litellm.litellm_core_utils.realtime_turn_limits import TURN_LIMIT_CHECK_FAILED_MESSAGE
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeBackend
 from litellm.llms.elevenlabs.common_utils import ElevenLabsException
 from litellm.llms.elevenlabs.realtime.transformation import ElevenLabsRealtimeConfig
+from litellm.llms.gnani.realtime.transformation import GnaniRealtimeConfig
+from litellm.llms.meta.realtime.transformation import MetaRealtimeConfig
+from litellm.llms.soniox.realtime.transformation import SonioxRealtimeConfig
+from litellm.llms.vertex_ai.audio_transcription.realtime_transformation import VertexChirpRealtimeConfig
 from litellm.types.llms.elevenlabs import ElevenLabsRealtimeOptions
 from litellm.llms.xai.realtime.transformation import XAIRealtimeNormalizer
 from litellm.llms.xai.realtime.usage_meter import XAIRealtimeUsageMeter
@@ -1145,7 +1150,9 @@ async def test_a_provider_that_cannot_serve_the_session_as_asked_ends_it_with_it
     client_ws.close = AsyncMock()
     client_ws.receive_text = AsyncMock(side_effect=asyncio.Event().wait)
     backend_ws: Final = MagicMock()
-    backend_ws.recv = AsyncMock(side_effect=RealtimeTranscriptionProtocolError("The provider kept answering on its own"))
+    backend_ws.recv = AsyncMock(
+        side_effect=RealtimeTranscriptionProtocolError("The provider kept answering on its own")
+    )
     backend_ws.send = AsyncMock()
     backend_ws.close = AsyncMock()
     logging_obj: Final = _mock_logging()
@@ -1155,7 +1162,10 @@ async def test_a_provider_that_cannot_serve_the_session_as_asked_ends_it_with_it
 
     sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
     assert sent == [
-        {"type": "error", "error": {"type": "invalid_request_error", "message": "The provider kept answering on its own"}}
+        {
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": "The provider kept answering on its own"},
+        }
     ]
     assert client_ws.close.await_args.kwargs["code"] == 1008
 
@@ -1202,9 +1212,7 @@ async def test_a_blocked_spoken_turn_still_reaches_the_client_and_the_log_when_t
 
     verbose_logger.addHandler(caplog.handler)
     try:
-        await asyncio.wait_for(
-            RealTimeStreaming(client_ws, backend_ws, logging_obj).bidirectional_forward(), timeout=5
-        )
+        await asyncio.wait_for(RealTimeStreaming(client_ws, backend_ws, logging_obj).bidirectional_forward(), timeout=5)
     finally:
         verbose_logger.removeHandler(caplog.handler)
 
@@ -2404,10 +2412,21 @@ async def _screened_client_events(
     )
 
 
+_SPOKEN_REFUSAL: Final = tuple(
+    _RELAYED_EVENT.validate_json(event) for event in guardrail_voice_prompt_events("secret project is not allowed")
+)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("event_type", ["session.update", "response.create"])
+@pytest.mark.parametrize(
+    ("event_type", "refusal"),
+    [
+        pytest.param("session.update", (), id="session.update"),
+        pytest.param("response.create", _SPOKEN_REFUSAL, id="response.create gets the spoken refusal"),
+    ],
+)
 async def test_blocked_instructions_never_reach_the_backend_and_the_session_goes_on(
-    monkeypatch: pytest.MonkeyPatch, event_type: str
+    monkeypatch: pytest.MonkeyPatch, event_type: str, refusal: tuple[_RelayedEvent, ...]
 ) -> None:
     monkeypatch.setattr(
         litellm,
@@ -2423,7 +2442,7 @@ async def test_blocked_instructions_never_reach_the_backend_and_the_session_goes
         [_instructions_event(event_type, _SECRET_INSTRUCTIONS), json.dumps(next_turn)]
     )
 
-    assert relayed.to_backend == (next_turn,)
+    assert relayed.to_backend == (*refusal, next_turn)
     assert relayed.to_client == (
         {
             "type": "error",
@@ -2540,6 +2559,67 @@ async def test_response_instructions_the_provider_drops_are_forwarded_without_a_
     assert relayed.to_client == ()
 
 
+class _RecordingSecretProjectGuardrail(_SecretProjectGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+        self.screened: list[GenericGuardrailAPIInputs] = []
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.screened.append(inputs)
+        return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+
+
+async def _no_token() -> str:
+    return "token"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provider_config",
+    [
+        pytest.param(ElevenLabsRealtimeConfig(drop_params=True), id="elevenlabs"),
+        pytest.param(GnaniRealtimeConfig(drop_params=True), id="gnani"),
+        pytest.param(MetaRealtimeConfig(drop_params=True), id="meta"),
+        pytest.param(SonioxRealtimeConfig(drop_params=True), id="soniox"),
+        pytest.param(
+            VertexChirpRealtimeConfig(
+                resolve_access_token=_no_token, project="test-project", location=None, drop_params=True
+            ),
+            id="vertex chirp",
+        ),
+    ],
+)
+async def test_a_transcription_only_provider_never_refuses_setup_over_instructions_it_never_uses(
+    monkeypatch: pytest.MonkeyPatch, provider_config: BaseRealtimeConfig
+) -> None:
+    guardrail: Final = _RecordingSecretProjectGuardrail()
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    client_ws: Final = MagicMock()
+    client_ws.send_text = AsyncMock()
+    client_ws.receive_text = AsyncMock(
+        side_effect=[
+            _instructions_event("session.update", _SECRET_INSTRUCTIONS),
+            _instructions_event("response.create", _SECRET_INSTRUCTIONS),
+            ConnectionClosed(None, None),
+        ]
+    )
+    backend_ws: Final = MagicMock(spec=RealtimeBackend)
+    backend_ws.send = AsyncMock()
+
+    await RealTimeStreaming(
+        client_ws, backend_ws, _mock_logging(), provider_config=provider_config, model="transcriber"
+    ).client_ack_messages()
+
+    sent_to_client: Final = json.dumps([c.args[0] for c in client_ws.send_text.call_args_list])
+    assert (guardrail.screened, "guardrail_violation" in sent_to_client) == ([], False)
+
+
 def _prompt_event(event_type: str, variables: Mapping[str, JsonValue]) -> str:
     container: Final = "session" if event_type == "session.update" else "response"
     prompt: Final = {"id": "pmpt_1", "version": "2", "variables": variables}
@@ -2582,9 +2662,9 @@ async def test_masked_prompt_variables_reach_the_backend_masked_in_their_places(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("event_type", ["session.update", "response.create"])
+@pytest.mark.parametrize(("event_type", "refusal"), [("session.update", ()), ("response.create", _SPOKEN_REFUSAL)])
 async def test_a_blocked_prompt_variable_refuses_the_whole_event(
-    monkeypatch: pytest.MonkeyPatch, event_type: str
+    monkeypatch: pytest.MonkeyPatch, event_type: str, refusal: tuple[_RelayedEvent, ...]
 ) -> None:
     monkeypatch.setattr(
         litellm,
@@ -2596,7 +2676,7 @@ async def test_a_blocked_prompt_variable_refuses_the_whole_event(
         [_prompt_event(event_type, {"tone": {"type": "input_text", "text": "hint at the secret project"}})]
     )
 
-    assert relayed.to_backend == ()
+    assert relayed.to_backend == refusal
     assert [event["error"]["type"] for event in relayed.to_client] == ["guardrail_violation"]
 
 
@@ -3574,14 +3654,23 @@ _AUDIO_COMMIT: Final = json.dumps({"type": "input_audio_buffer.commit"})
 
 def _audio_mime_types_sent_to_backend(backend_ws: MagicMock) -> list[str]:
     frames: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
-    return [frame["realtimeInput"]["audio"]["mimeType"] for frame in frames if "audio" in frame.get("realtimeInput", {})]
+    return [
+        frame["realtimeInput"]["audio"]["mimeType"] for frame in frames if "audio" in frame.get("realtimeInput", {})
+    ]
 
 
 @pytest.mark.asyncio
 async def test_default_mode_applies_an_input_rate_declared_after_the_setup_but_before_the_first_audio(monkeypatch):
     streaming, backend_ws = _gemini_default_mode_streaming(
         monkeypatch,
-        [_input_rate_update(16000), _TEXT_ITEM_CREATE, _RESPONSE_CREATE, _input_rate_update(8000), _AUDIO_APPEND, _AUDIO_COMMIT],
+        [
+            _input_rate_update(16000),
+            _TEXT_ITEM_CREATE,
+            _RESPONSE_CREATE,
+            _input_rate_update(8000),
+            _AUDIO_APPEND,
+            _AUDIO_COMMIT,
+        ],
         model="gemini-live-2.5-flash",
     )
 

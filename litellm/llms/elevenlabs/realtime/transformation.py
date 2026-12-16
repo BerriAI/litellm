@@ -520,6 +520,9 @@ class ElevenLabsRealtimeConfig(BaseRealtimeConfig):
     def session_refusal(self) -> Exception | None:
         return self._transformer.refusal
 
+    def forwards_session_instructions(self) -> bool:
+        return False
+
     def unbilled_usage_on_session_close(self, model: str) -> RealtimeInputAudioTranscriptionUsage | None:
         if self._transformer.refusal is not None:
             return None
