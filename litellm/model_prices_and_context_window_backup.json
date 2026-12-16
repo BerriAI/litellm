@@ -43231,6 +43231,29 @@
     "github_copilot/gpt-luna-latest": {
         "alias_of": "github_copilot/gpt-6-luna"
     },
+    "github_copilot/gpt-6-luna-decisions": {
+        "litellm_provider": "github_copilot",
+        "max_input_tokens": 872000,
+        "metadata": {
+            "notes": "GitHub Copilot /models entry gpt-6-luna-decisions, read 2026-12-16: max_prompt_tokens 872000, supported_endpoints /v1/decisions. Copilot's models-and-pricing table lists no price for it, so spend is not tracked. A direct /v1/decisions probe on 2026-12-16 answered 768x768 images correctly and a 256x256 one as if blank."
+        },
+        "mode": "decisions",
+        "source": "https://github.blog/changelog/2026-12-12-decision-models-in-github-copilot-cli-and-sdk/",
+        "supported_endpoints": [
+            "/v1/decisions"
+        ]
+    },
+    "github_copilot/microsoft-decision-1-1": {
+        "litellm_provider": "github_copilot",
+        "metadata": {
+            "notes": "GitHub Copilot /models entry microsoft-decision-1-1, read 2026-12-16: supported_endpoints /v1/systemone, no token limits listed. Copilot's models-and-pricing table lists no price for it, so spend is not tracked."
+        },
+        "mode": "decisions",
+        "source": "https://github.blog/changelog/2026-12-12-decision-models-in-github-copilot-cli-and-sdk/",
+        "supported_endpoints": [
+            "/v1/systemone"
+        ]
+    },
     "github_copilot/gpt-6-sol": {
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 5e-06,

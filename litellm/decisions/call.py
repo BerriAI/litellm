@@ -50,6 +50,7 @@ from litellm.llms.base_llm.decisions.transformation import (
 )
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.gemini.decisions.transformation import GeminiDecisionsConfig
+from litellm.llms.github_copilot.per_user_auth import GITHUB_COPILOT_USER_SESSION_KWARG_KEY
 from litellm.llms.openai.decisions.transformation import (
     ir_to_openai_response,
     openai_input_to_ir,
@@ -966,7 +967,12 @@ def prepare_call(
         custom_llm_provider=custom_llm_provider,
         api_base=call_api_base,
         api_key=api_key,
-        litellm_params=GenericLiteLLMParams(use_litellm_proxy=kwargs.get("use_litellm_proxy") is True),
+        litellm_params=GenericLiteLLMParams(
+            use_litellm_proxy=kwargs.get("use_litellm_proxy") is True,
+            **{GITHUB_COPILOT_USER_SESSION_KWARG_KEY: kwargs[GITHUB_COPILOT_USER_SESSION_KWARG_KEY]}
+            if GITHUB_COPILOT_USER_SESSION_KWARG_KEY in kwargs
+            else {},
+        ),
     )
     provider_config: Final = _config_for_shape(get_decisions_provider_config(upstream_model, provider), fields)
     if not upstream_model:

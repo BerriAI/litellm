@@ -11525,10 +11525,11 @@ class ProviderConfigManager:
             }[provider]()
         if provider == LlmProviders.TYPESAFE:
             return litellm.TypeSafeDecisionsConfig()
-        if provider in (LlmProviders.NACE, LlmProviders.VERTEX_AI):
+        if provider in (LlmProviders.NACE, LlmProviders.VERTEX_AI, LlmProviders.GITHUB_COPILOT):
             return {
                 LlmProviders.NACE: litellm.NaceDecisionsConfig,
                 LlmProviders.VERTEX_AI: litellm.VertexAIDecisionsConfig.for_model,
+                LlmProviders.GITHUB_COPILOT: litellm.github_copilot_decisions_config,
             }[provider](model=model)
         if provider == LlmProviders.OPENROUTER:
             return litellm.OpenRouterDecisionsConfig()

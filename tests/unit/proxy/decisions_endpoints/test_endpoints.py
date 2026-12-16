@@ -3060,6 +3060,55 @@ def test_proxy_decisions_dispatches_vercel_ai_gateway_deployment(
     assert float(response.headers["x-litellm-response-cost"]) == pytest.approx(expected_cost)
 
 
+def test_proxy_decisions_dispatches_github_copilot_deployment_to_its_route(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    (tmp_path / "access-token").write_text("copilot-token")
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "github_copilot/test-systemone-decider",
+        {"litellm_provider": "github_copilot", "mode": "decisions", "supported_endpoints": ["/v1/systemone"]},
+    )
+    deployment_router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "copilot-decider", "litellm_params": {"model": "github_copilot/test-systemone-decider"}}
+        ]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", deployment_router)
+    _ = respx_mock.get("https://api.github.com/copilot_internal/user").respond(
+        json={"endpoints": {"api": "https://api.tenant.githubcopilot.com"}}
+    )
+    upstream: Final = respx_mock.post("https://api.tenant.githubcopilot.com/v1/systemone").respond(
+        json={
+            "model": "test-systemone-decider",
+            "answers": {"is_defect": {"type": "noul", "noul": 0.9}},
+            "usage": {"input_tokens": _INPUT_TOKENS, "output_tokens": _OUTPUT_TOKENS},
+        }
+    )
+
+    response: Final = client.post(
+        "/v1/decisions",
+        json={
+            "model": "copilot-decider",
+            "input": "The package arrived broken.",
+            "questions": [{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["answers"] == [{"type": "predicate", "name": "is_defect", "probability": 0.9}]
+    assert upstream.calls.last.request.headers["authorization"] == "Bearer copilot-token"
+    assert json.loads(upstream.calls.last.request.content) == {
+        "model": "test-systemone-decider",
+        "state": "The package arrived broken.",
+        "questions": {"is_defect": {"type": "noul", "instructions": "Is this a defect?"}},
+    }
+
+
 @pytest.mark.parametrize("gateway_cost", ("0.00005722", "0"), ids=("paid_call", "free_call"))
 def test_proxy_decisions_report_the_billed_gateway_charge_in_the_header_and_body(
     gateway_cost: str,

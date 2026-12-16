@@ -2039,6 +2039,9 @@ if TYPE_CHECKING:
     from .llms.vercel_ai_gateway.decisions.transformation import (
         VercelAIGatewayDecisionsConfig as VercelAIGatewayDecisionsConfig,
     )
+    from .llms.github_copilot.decisions.transformation import (
+        github_copilot_decisions_config as github_copilot_decisions_config,
+    )
     from .llms.nvidia_nim.rerank.transformation import (
         NvidiaNimRerankConfig as NvidiaNimRerankConfig,
     )
