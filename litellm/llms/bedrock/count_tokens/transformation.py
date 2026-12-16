@@ -320,7 +320,7 @@ class BedrockCountTokensConfig(BaseAWSLLM):
             else None
         )
         body_data: Final = {
-            **{k: v for k, v in request_data.items() if k != "model"},
+            **{k: v for k, v in request_data.items() if k != "model" and not (k == "tools" and v is None)},
             **({"tools": _invoke_model_tools(tools)} if isinstance(tools, list) else {}),
             **(
                 {}
@@ -397,11 +397,13 @@ class BedrockCountTokensConfig(BaseAWSLLM):
 
         return {"input_tokens": input_tokens}
 
-    def count_tokens_request_problem(self, request_data: Mapping[str, JsonValue]) -> str | None:
+    def count_tokens_request_problem(self, request_data: Mapping[str, JsonValue], model: str) -> str | None:
         if not request_data.get("model"):
             return "model parameter is required"
-        eager_problem: Final = next(
-            filter(None, map(_eager_input_streaming_problem, _json_list(request_data.get("tools")))), None
+        eager_problem: Final = (
+            next(filter(None, map(_eager_input_streaming_problem, _json_list(request_data.get("tools")))), None)
+            if is_claude_model_target("bedrock", model)
+            else None
         )
         if eager_problem is not None:
             return eager_problem

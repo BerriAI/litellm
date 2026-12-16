@@ -12,6 +12,7 @@ from litellm.llms.bedrock.count_tokens.transformation import (
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
+from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 from litellm.types.router import GenericLiteLLMParams
 
 
@@ -334,7 +335,7 @@ def test_count_tokens_endpoint_encodes_model_id(monkeypatch):
     ],
 )
 def test_count_tokens_request_problem_leaves_bodies_bedrock_can_judge_to_bedrock(request_data):
-    assert BedrockCountTokensConfig().count_tokens_request_problem(request_data) is None
+    assert BedrockCountTokensConfig().count_tokens_request_problem(request_data, request_data["model"]) is None
 
 
 def test_count_tokens_request_problem_names_tool_calls_instead_of_asking_for_content():
@@ -348,7 +349,8 @@ def test_count_tokens_request_problem_names_tool_calls_instead_of_asking_for_con
                     "tool_calls": [{"id": "1", "type": "function", "function": {"name": "t", "arguments": "{}"}}],
                 },
             ],
-        }
+        },
+        "us.amazon.nova-pro-v1:0",
     )
 
     assert problem is not None
@@ -486,16 +488,57 @@ def test_count_tokens_refuses_the_eager_streaming_value_bedrock_invoke_refuses(c
         )
 
     problem: Final = BedrockCountTokensConfig().count_tokens_request_problem(
-        {"model": model, "messages": messages, "tools": tools}
+        {"model": model, "messages": messages, "tools": tools}, model
     )
 
     assert problem == refused.value.message
 
 
-@pytest.mark.parametrize("tools", [None, False, 0])
-def test_count_tokens_counts_a_body_whose_tools_is_not_a_list_like_one_without_tools(tools):
+def _converse_inference_problem(model: str, tools: list[dict[str, object]]) -> str | None:
+    try:
+        AmazonConverseConfig().transform_request(
+            model=model,
+            messages=[{"role": "user", "content": "Hi"}],
+            optional_params={"tools": tools},
+            litellm_params={},
+            headers={},
+        )
+    except UnsupportedParamsError as error:
+        return error.message
+    return None
+
+
+@pytest.mark.parametrize(
+    ("model", "refused"),
+    [
+        ("us.anthropic.claude-sonnet-4-6", True),
+        ("us.amazon.nova-pro-v1:0", False),
+        ("meta.llama3-3-70b-instruct-v1:0", False),
+    ],
+)
+def test_count_tokens_refuses_a_non_boolean_eager_streaming_only_where_inference_does(model, refused):
+    tools: Final = [
+        {
+            "type": "function",
+            "function": {"name": "t", "parameters": {"type": "object"}},
+            "eager_input_streaming": "yes",
+        }
+    ]
+
+    problem: Final = BedrockCountTokensConfig().count_tokens_request_problem(
+        {"model": model, "messages": [{"role": "user", "content": "Hi"}], "tools": tools}, model
+    )
+
+    assert (problem is not None, problem) == (refused, _converse_inference_problem(model, tools))
+
+
+@pytest.mark.parametrize(
+    ("content", "tools"),
+    [("Hi", None), ("Hi", False), ("Hi", 0), ([{"type": "text", "text": "Hi"}], None)],
+)
+def test_count_tokens_counts_a_body_whose_tools_is_not_a_list_like_one_without_tools(content, tools):
     model: Final = "us.anthropic.claude-sonnet-4-6"
-    messages: Final = [{"role": "user", "content": "Hi"}]
+    messages: Final = [{"role": "user", "content": content}]
     config: Final = BedrockCountTokensConfig()
 
     assert config.transform_anthropic_to_bedrock_count_tokens(
