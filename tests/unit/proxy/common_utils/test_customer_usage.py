@@ -126,7 +126,7 @@ async def test_resolves_ancestors_without_requiring_redundant_request_ids(
     metadata: Mapping[str, object], expected: CustomerUsageAttribution
 ) -> None:
     actual: Final = await resolve_customer_usage(
-        metadata=metadata, key_metadata={}, administrator=True, database=DATABASE, ledger_enabled=True
+        metadata=metadata, key_metadata={}, administrator=True, database=DATABASE
     )
     assert actual == ResolvedCustomerUsage(expected, ())
 
@@ -157,7 +157,6 @@ async def test_rejects_cross_organization_attribution_and_invalid_identifiers(
         key_metadata=key_metadata,
         administrator=administrator,
         database=DATABASE,
-        ledger_enabled=True,
     )
     assert actual == CustomerUsageFailure(expected)
 
@@ -185,7 +184,6 @@ async def test_non_admin_cannot_distinguish_missing_and_other_organization_ident
         key_metadata=key_metadata,
         administrator=False,
         database=DATABASE,
-        ledger_enabled=True,
     )
     assert actual == CustomerUsageFailure(CustomerUsageError.FORBIDDEN)
 
@@ -198,7 +196,6 @@ async def test_invalid_identifier_types_keep_validation_errors(administrator: bo
         key_metadata={"customer_org_id": "org-1"},
         administrator=administrator,
         database=DATABASE,
-        ledger_enabled=True,
     )
     assert actual == CustomerUsageFailure(CustomerUsageError.INVALID)
 
@@ -210,28 +207,21 @@ async def test_key_binding_tracks_requests_with_no_repeated_customer_metadata() 
         key_metadata={"customer_org_id": "org-1"},
         administrator=False,
         database=DATABASE,
-        ledger_enabled=True,
     )
     assert actual == ResolvedCustomerUsage(CustomerUsageAttribution(customer_org_id="org-1"), ())
 
 
 @pytest.mark.asyncio
-async def test_requires_accounting_before_accepting_a_tracked_request() -> None:
+async def test_requires_a_database_before_accepting_a_tracked_request() -> None:
     actual: Final = await resolve_customer_usage(
-        metadata={"customer_org_id": "org-1"},
-        key_metadata={},
-        administrator=True,
-        database=DATABASE,
-        ledger_enabled=False,
+        metadata={"customer_org_id": "org-1"}, key_metadata={}, administrator=True, database=None
     )
     assert actual == CustomerUsageFailure(CustomerUsageError.UNAVAILABLE)
 
 
 @pytest.mark.asyncio
-async def test_untracked_requests_do_not_require_a_database_or_ledger() -> None:
-    actual: Final = await resolve_customer_usage(
-        metadata={}, key_metadata={}, administrator=False, database=None, ledger_enabled=False
-    )
+async def test_untracked_requests_do_not_require_a_database() -> None:
+    actual: Final = await resolve_customer_usage(metadata={}, key_metadata={}, administrator=False, database=None)
     assert actual is None
 
 
@@ -262,7 +252,6 @@ async def test_resolves_model_scopes_with_member_inheritance_and_override_expiry
         database=_budget_database(
             organization=organization, team=team, template=template, override=override, expires_at=expires_at
         ),
-        ledger_enabled=True,
     )
     assert isinstance(resolved, ResolvedCustomerUsage)
     assert resolved.model_scopes == expected
@@ -463,12 +452,36 @@ async def test_request_enrichment_replaces_forged_stamps_and_preserves_valid_att
         request=request,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", metadata={"customer_org_id": "org-1"}),
         proxy_config=ProxyConfig(),
-        general_settings={},
+        general_settings={"use_spend_logs_ledger": True},
     )
     stamp: Final = TypeAdapter(str).validate_python(enriched[metadata_name][CUSTOMER_USAGE_METADATA_KEY])
     assert CustomerUsageAttribution.model_validate_json(stamp) == CustomerUsageAttribution(
         customer_org_id="org-1", customer_team_id="team-1", customer_member_id="member-1"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings", [None, {}, {"use_spend_logs_ledger": False}, {"use_spend_logs_ledger": True}])
+async def test_a_customer_bound_request_is_attributed_whatever_the_ledger_setting(
+    monkeypatch: pytest.MonkeyPatch, settings: dict[str, object] | None
+) -> None:
+    from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request, get_metadata_variable_name
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _prisma(DATABASE))
+    request: Final = Request(
+        {"type": "http", "path": "/mcp/tools/call", "method": "POST", "headers": (), "query_string": b""}
+    )
+    enriched: Final = await add_litellm_data_to_request(
+        data={"model": "usage-model"},
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", metadata={"customer_org_id": "org-1"}),
+        proxy_config=ProxyConfig(),
+        general_settings=settings,
+    )
+    stamp: Final = enriched[get_metadata_variable_name(request)][CUSTOMER_USAGE_METADATA_KEY]
+    assert CustomerUsageAttribution.model_validate_json(stamp) == CustomerUsageAttribution(customer_org_id="org-1")
 
 
 @dataclass(frozen=True, slots=True)
@@ -499,7 +512,7 @@ def customer_passthrough(monkeypatch: pytest.MonkeyPatch, httpx_transport: None)
     monkeypatch.setattr(auth_module, "run_centralized_common_checks", AsyncMock())
     monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
     monkeypatch.setattr(proxy_server, "llm_router", None)
-    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": True})
     monkeypatch.setattr(proxy_server, "prisma_client", _prisma(_budget_database(organization=("gpt-4.1-mini",))))
     monkeypatch.setenv("OPENAI_API_BASE", "https://customer-provider.test")
     monkeypatch.setenv("OPENAI_API_KEY", "test-provider-key")

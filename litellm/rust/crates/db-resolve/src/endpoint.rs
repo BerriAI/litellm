@@ -11,9 +11,12 @@ use crate::{
 
 const PRISMA_APPLICATION_NAME: &str = "litellm-prisma";
 const NATIVE_APPLICATION_NAME: &str = "litellm-native";
-const DEFAULT_SCHEMA: &str = "public";
 const DEFAULT_STATEMENT_CACHE_SIZE: usize = 100;
 const STRICT: &str = "strict";
+/// What Prisma's query engine waits for a new connection when nothing sets `connect_timeout`: "Connection
+/// timeout: `0` (no timeout) vs v6's `5s`", https://www.prisma.io/docs/orm/overview/databases/postgresql
+/// (read 2026-12-05).
+pub const PRISMA_CONNECT_TIMEOUT_SECONDS: f64 = 5.0;
 const ENABLED: &str = "true";
 
 /// How a host's value meets what the url pins.
@@ -29,6 +32,7 @@ pub enum Rule<T> {
 pub struct Limits {
     pub max_connections: Rule<u32>,
     pub acquire_timeout: Rule<Option<f64>>,
+    pub connect_timeout: Rule<Option<f64>>,
     pub idle_timeout: Rule<Option<f64>>,
     pub socket_timeout: Rule<Option<f64>>,
 }
@@ -164,6 +168,7 @@ pub(crate) fn endpoint(
             Some(name) if name != PRISMA_APPLICATION_NAME => name.to_owned(),
             _ => NATIVE_APPLICATION_NAME.to_owned(),
         }),
+        schema: params.schema.clone(),
         options,
         statement_cache_capacity,
         pool: PoolLimits {
@@ -172,6 +177,11 @@ pub(crate) fn endpoint(
                 location,
                 pinned!(params, pool_timeout),
                 limits.acquire_timeout,
+            )?,
+            connect_timeout_seconds: seconds(
+                location,
+                pinned!(params, connect_timeout),
+                limits.connect_timeout,
             )?,
             idle_timeout_seconds: seconds(
                 location,
@@ -220,11 +230,6 @@ fn session_options(
     params: &Params,
     timeouts: &[(&'static str, i64)],
 ) -> (Vec<(String, String)>, Vec<String>) {
-    let search_path = params
-        .schema
-        .as_deref()
-        .filter(|schema| *schema != DEFAULT_SCHEMA)
-        .map(|schema| ("search_path".to_owned(), format!("\"{schema}\"")));
     let pinned = params.options.as_deref().unwrap_or_default();
     let (settings, unsent): (Vec<(String, String)>, Vec<String>) = match shlex::split(pinned) {
         Some(tokens) => {
@@ -245,12 +250,7 @@ fn session_options(
         .filter(|timeout| !settings.iter().any(|(name, _)| name.as_str() == timeout.0))
         .map(|(name, milliseconds)| ((*name).to_owned(), milliseconds.to_string()))
         .collect();
-    let options = search_path
-        .into_iter()
-        .chain(settings)
-        .chain(configured)
-        .collect();
-    (options, unsent)
+    (settings.into_iter().chain(configured).collect(), unsent)
 }
 
 fn fold(tokens: &[String]) -> Vec<String> {

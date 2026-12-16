@@ -59,8 +59,15 @@ class FailingWriter:
     def __len__(self) -> int:
         return len(self.rows)
 
-    async def flush(self, limit: int, retention: object) -> list[dict[str, object]]:
-        raise NativeDatabaseFailure("connection refused")
+    async def flush(
+        self, limit: int, retention: object, *, disable_spend_logs: bool = False, disable_error_logs: bool = False
+    ) -> list[dict[str, object]]:
+        error = NativeDatabaseFailure("connection refused")
+        setattr(error, "failed_spend_log_pass", limit)
+        raise error
+
+    def dequeue_failed_pass(self, pass_id: int) -> list[str]:
+        return self.dequeue(pass_id)
 
     def dequeue(self, limit: int) -> list[str]:
         taken: Final = self.rows[:limit]
@@ -78,7 +85,9 @@ class WritingWriter:
     def __len__(self) -> int:
         return len(self.written)
 
-    async def flush(self, limit: int, retention: object) -> list[dict[str, object]]:
+    async def flush(
+        self, limit: int, retention: object, *, disable_spend_logs: bool = False, disable_error_logs: bool = False
+    ) -> list[dict[str, object]]:
         return self.written
 
     async def wait_idle(self) -> None:
@@ -237,7 +246,7 @@ async def test_installing_moves_python_rows_ahead_and_uninstalling_moves_them_ba
     client: Final = FakePrismaClient()
     await enqueue_spend_logs(client, [_row("early"), _charged("earlier")])
 
-    writer: Final = await install_rust_spend_log_writer(client, await _unreachable_database(), {})
+    writer: Final = await install_rust_spend_log_writer(client, await _unreachable_database(), _LEDGER_ON)
     await enqueue_spend_logs(client, [_row("late")])
 
     assert writer is not None

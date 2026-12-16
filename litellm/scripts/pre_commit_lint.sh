@@ -276,8 +276,8 @@ genapi_checks() {
         echo "✗ litellm/ui/litellm-dashboard/node_modules is missing; the gen:api sync check cannot run." >&2
         bootstrap_hint
         status=1
-    elif ! uv run --no-sync python -c "import orjson, prisma" 2>/dev/null; then
-        echo "✗ The Python env lacks the proxy deps (orjson/prisma) that gen:api needs." >&2
+    elif ! uv run --no-sync python -c "import meteorjson, prisma" 2>/dev/null; then
+        echo "✗ The Python env lacks the proxy deps (meteorjson/prisma) that gen:api needs." >&2
         bootstrap_hint
         status=1
     elif ! uv run --no-sync python litellm/scripts/prisma_generate_if_needed.py; then

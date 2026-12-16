@@ -3628,11 +3628,19 @@ def test_a_writer_limit_with_no_room_for_the_rust_pool_refuses_to_start(
     [
         pytest.param(
             {},
+            "8",
+            "2",
+            "1 worker(s) x (writer connection_limit 8 + rust writer pool 2 + reader connection_limit 48"
+            " + rust reader pool 2) = up to 60 connections",
+            id="ledger_off_by_default",
+        ),
+        pytest.param(
+            {"use_spend_logs_ledger": True},
             "6",
             "4",
             "1 worker(s) x (writer connection_limit 6 + rust writer pool 4 + reader connection_limit 48"
             " + rust reader pool 2) = up to 60 connections",
-            id="ledger_on_by_default",
+            id="ledger_on",
         ),
         pytest.param(
             {"database_connection_pool_limit": 30, "use_spend_logs_ledger": True},

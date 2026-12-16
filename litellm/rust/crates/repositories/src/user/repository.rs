@@ -6,6 +6,7 @@ use litellm_db::Call;
 use serde_json::Value;
 
 use super::queries::{self, User};
+use crate::database::DefaultSchema;
 use crate::{Database, Inserted, Side, database::Connections};
 
 const GET_USER_OBJECT: Call = Call {
@@ -109,10 +110,11 @@ impl UserRepository {
         user_id: &str,
     ) -> Result<bool, litellm_db::Error> {
         self.database
-            .run(FIND_FIRST_USER, || async {
-                let mut session = self.database.session(Side::Read).await?;
-                queries::email_belongs_to_another_user(session.executor(), user_email, user_id)
-                    .await
+            .run(FIND_FIRST_USER, || {
+                self.database
+                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                        queries::email_belongs_to_another_user(db, user_email, user_id).await
+                    })
             })
             .await
     }
@@ -126,15 +128,11 @@ impl UserRepository {
         links_any_user: bool,
     ) -> Result<Option<String>, litellm_db::Error> {
         self.database
-            .run(UPDATE_MANY_USERS, || async {
-                let mut session = self.database.session(Side::Writer).await?;
-                queries::backfill_user_email(
-                    session.executor(),
-                    user_id,
-                    user_email,
-                    links_any_user,
-                )
-                .await
+            .run(UPDATE_MANY_USERS, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                        queries::backfill_user_email(db, user_id, user_email, links_any_user).await
+                    })
             })
             .await
     }
@@ -146,9 +144,11 @@ impl UserRepository {
         user_role: &str,
     ) -> Result<Option<User>, litellm_db::Error> {
         self.database
-            .run(UPDATE_USER, || async {
-                let mut session = self.database.session(Side::Writer).await?;
-                queries::set_user_role(session.executor(), user_id, user_role).await
+            .run(UPDATE_USER, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                        queries::set_user_role(db, user_id, user_role).await
+                    })
             })
             .await
     }
@@ -174,9 +174,10 @@ impl UserRepository {
         let database = self.database.clone();
         tokio::spawn(async move {
             let outcome = database
-                .run(UPDATE_USER, || async {
-                    let mut session = database.session(Side::Writer).await?;
-                    queries::set_sso_user_id(session.executor(), &user_id, &sso_user_id).await
+                .run(UPDATE_USER, || {
+                    database.query(Side::Writer, DefaultSchema::Public, async |db| {
+                        queries::set_sso_user_id(db, &user_id, &sso_user_id).await
+                    })
                 })
                 .await;
             if let Err(error) = outcome {

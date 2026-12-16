@@ -167,6 +167,17 @@ class TestFilterRequestLogIndexDiff:
     def test_an_empty_script_stays_empty(self):
         assert filter_request_log_index_diff("") == ""
 
+    @pytest.mark.parametrize(
+        "name",
+        (
+            "LiteLLM_SpendLogDelivery_retry_due_idx",
+            "LiteLLM_SpendLogDelivery_batch_idx",
+            "LiteLLM_SpendLogDelivery_fresh_due_idx",
+        ),
+    )
+    def test_a_drop_of_a_partial_delivery_index_is_removed(self, name: str):
+        assert filter_request_log_index_diff(f'DROP INDEX "{name}";') == ""
+
 
 class TestEnsureRequestLogIndexesWithoutAUsableDriver:
     DATABASE_URL: Final = "postgresql://user:secret@writer:5432/litellm"

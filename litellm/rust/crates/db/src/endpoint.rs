@@ -23,6 +23,7 @@ pub struct Endpoint {
     pub ssl_root_cert: Option<PathBuf>,
     pub ssl_client: Option<ClientIdentity>,
     pub application_name: Option<String>,
+    pub schema: Option<String>,
     pub options: Vec<(String, String)>,
     pub statement_cache_capacity: usize,
     pub pool: PoolLimits,
@@ -48,6 +49,7 @@ pub struct ClientIdentity {
 pub struct PoolLimits {
     pub max_connections: u32,
     pub acquire_timeout_seconds: Option<f64>,
+    pub connect_timeout_seconds: Option<f64>,
     pub idle_timeout_seconds: Option<f64>,
     pub socket_timeout_seconds: Option<f64>,
 }
@@ -131,6 +133,10 @@ impl Endpoint {
     pub fn socket_timeout(&self) -> Result<Option<Duration>, Error> {
         seconds(self.pool.socket_timeout_seconds)
     }
+
+    pub fn connect_timeout(&self) -> Result<Option<Duration>, Error> {
+        seconds(self.pool.connect_timeout_seconds)
+    }
 }
 
 fn seconds(value: Option<f64>) -> Result<Option<Duration>, Error> {
@@ -155,6 +161,7 @@ mod tests {
     const LIMITS: PoolLimits = PoolLimits {
         max_connections: 7,
         acquire_timeout_seconds: Some(2.5),
+        connect_timeout_seconds: Some(5.0),
         idle_timeout_seconds: Some(60.0),
         socket_timeout_seconds: None,
     };
@@ -171,6 +178,7 @@ mod tests {
             ssl_root_cert: None,
             ssl_client: None,
             application_name: Some("litellm-native".to_owned()),
+            schema: None,
             options: vec![("statement_timeout".to_owned(), "30000".to_owned())],
             statement_cache_capacity: 100,
             pool: LIMITS,
@@ -228,9 +236,14 @@ mod tests {
     }
 
     #[rstest]
+    #[case::no_session_settings(None)]
+    #[case::custom_schema(Some("tenant"))]
     #[tokio::test]
-    async fn sends_only_startup_parameters_pgbouncer_accepts() -> Result<(), Box<dyn StdError>> {
+    async fn sends_only_startup_parameters_pgbouncer_accepts(
+        #[case] search_path: Option<&str>,
+    ) -> Result<(), Box<dyn StdError>> {
         let names = startup_parameter_names(Endpoint {
+            schema: search_path.map(str::to_owned),
             options: Vec::new(),
             ..endpoint()
         })
@@ -346,12 +359,10 @@ mod tests {
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn applies_session_options() -> Result<(), Box<dyn StdError>> {
         let pool = Endpoint {
+            schema: Some("Other Schema".to_owned()),
             options: vec![
                 ("statement_timeout".to_owned(), "1234".to_owned()),
-                (
-                    "search_path".to_owned(),
-                    "\"Other Schema\", public".to_owned(),
-                ),
+                ("search_path".to_owned(), "overridden".to_owned()),
             ],
             application_name: Some("litellm-native".to_owned()),
             ..database_endpoint()?
@@ -371,7 +382,7 @@ mod tests {
             .await?;
 
         assert_eq!(statement_timeout, "1234ms");
-        assert_eq!(search_path, "\"Other Schema\", public");
+        assert_eq!(search_path, "overridden");
         assert_eq!(application_name, "litellm-native");
         Ok(())
     }
