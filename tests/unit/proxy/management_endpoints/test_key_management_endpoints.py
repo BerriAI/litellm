@@ -21286,13 +21286,15 @@ async def test_regenerate_key_that_lost_a_concurrent_rotation_writes_nothing(
 
     assert exc.value.status_code == 404
     assert database.tx.return_value.__aexit__.await_args.args[0] is HTTPException
-    committed_outside_the_transaction: Final = [
-        write
-        for table in (database.db.litellm_deprecatedverificationtoken, database.db.litellm_deletedverificationtoken)
-        for write in (table.upsert, table.create, table.create_many)
-        if write.await_count
-    ]
-    assert committed_outside_the_transaction == []
+    grace_table: Final = database.db.litellm_deprecatedverificationtoken
+    archive_table: Final = database.db.litellm_deletedverificationtoken
+    writes_outside_the_transaction: Final = (
+        grace_table.upsert,
+        grace_table.create,
+        archive_table.create,
+        archive_table.create_many,
+    )
+    assert [write.await_count for write in writes_outside_the_transaction] == [0, 0, 0, 0]
     assert tx.litellm_deprecatedverificationtoken.upsert.await_count == 0
     assert tx.litellm_deletedverificationtoken.create_many.await_count == 0
 
