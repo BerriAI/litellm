@@ -321,6 +321,8 @@ _USER_ENV_VARS_CACHE_MAX_SIZE: Final = 4096  # cap to prevent unbounded growth
 _ListedToolsByCaller: TypeAlias = Mapping[str | None, Mapping[str, MCPTool]]
 
 _UpstreamToolNamesByCaller: TypeAlias = Mapping[str | None, frozenset[str]]
+# A listing that a cache invalidation overtakes leaves no record, so the refusal check lists again.
+_LISTINGS_PER_REFUSAL_CHECK: Final = 3
 
 
 _LISTED_TOOLS_CALLERS_PER_SERVER: Final = 256
@@ -6545,15 +6547,29 @@ class MCPServerManager:
             or name not in self._tool_names_listed_to_mcp_apps_clients.get(server.server_id, frozenset())
         ):
             return listed
+        if name not in await self._upstream_tool_names_listed_for_call(server, caller, context, proxy_logging_obj):
+            raise ValueError(f"Tool {name} not found")
+        return self.get_listed_tool(server, name, caller) if served is ... else served
+
+    async def _upstream_tool_names_listed_for_call(
+        self,
+        server: MCPServer,
+        caller: ListedToolsCaller,
+        context: OperationContext,
+        proxy_logging_obj: ProxyLogging | None,
+        listings_left: int = _LISTINGS_PER_REFUSAL_CHECK,
+    ) -> frozenset[str]:
         await self._list_tools_for_call(
             server, context, listed_as=caller.mcp_auth_header, proxy_logging_obj=proxy_logging_obj
         )
-        upstream_listed_the_caller: Final = self._upstream_tool_names_by_server_id.get(
-            server.server_id, MappingProxyType({})
-        ).get(self._listed_tools_identity(server, caller, None), frozenset())
-        if name not in upstream_listed_the_caller:
-            raise ValueError(f"Tool {name} not found")
-        return self.get_listed_tool(server, name, caller) if served is ... else served
+        listed: Final = self._upstream_tool_names_by_server_id.get(server.server_id, MappingProxyType({})).get(
+            self._listed_tools_identity(server, caller, None)
+        )
+        if listed is not None or listings_left <= 1:
+            return listed or frozenset()
+        return await self._upstream_tool_names_listed_for_call(
+            server, caller, context, proxy_logging_obj, listings_left - 1
+        )
 
     def _create_prefixed_prompts(
         self, prompts: Sequence[Prompt], server: MCPServer, add_prefix: bool = True
