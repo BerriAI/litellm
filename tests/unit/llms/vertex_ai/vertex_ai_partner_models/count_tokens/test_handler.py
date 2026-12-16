@@ -1,7 +1,8 @@
+import asyncio
 import itertools
 import json
 from collections.abc import Mapping
-from typing import Final
+from typing import Final, Literal
 
 import httpx
 import pytest
@@ -96,7 +97,10 @@ def test_count_tokens_with_a_beta_thinking_field_sends_the_beta_vertex_inference
 
 
 _SERVER_TOOL_TOKENS: Final = {"claude-haiku-5-5": 1000, "claude-opus-5-5": 2000}
+_DEFERRED_SERVER_TOOL_TOKENS: Final = {"claude-haiku-5-5": 600, "claude-opus-5-5": 700}
 _WEB_SEARCH: Final = {"type": "web_search_20250305", "name": "web_search", "max_uses": 1}
+_DEFERRED_WEB_SEARCH: Final = {**_WEB_SEARCH, "defer_loading": True}
+_TOOL_SEARCH: Final = {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}
 _WEATHER: Final = {"name": "get_weather", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}
 _PROMPT: Final = [{"role": "user", "content": "Say hi in one word."}]
 _BODY: Final = TypeAdapter(dict[str, JsonValue])
@@ -125,13 +129,20 @@ def _is_server_tool(tool: Mapping[str, JsonValue]) -> bool:
     return str(tool.get("type", "")).startswith("web_search_")
 
 
+def _is_deferred(tool: Mapping[str, JsonValue]) -> bool:
+    return tool.get("defer_loading") is True
+
+
+def _tool_tokens(model: str, tool: Mapping[str, JsonValue]) -> int:
+    if _is_server_tool(tool):
+        return (_DEFERRED_SERVER_TOOL_TOKENS if _is_deferred(tool) else _SERVER_TOOL_TOKENS)[model]
+    return len(json.dumps(tool["name"] if _is_deferred(tool) else tool))
+
+
 def _input_tokens(model: str, body: Mapping[str, JsonValue]) -> int:
     return (
         len(json.dumps(body["messages"]))
-        + sum(
-            _SERVER_TOOL_TOKENS[model] if _is_server_tool(tool) else len(json.dumps(tool))
-            for tool in _TOOLS.validate_python(body.get("tools", []))
-        )
+        + sum(_tool_tokens(model, tool) for tool in _TOOLS.validate_python(body.get("tools", [])))
         + (len(json.dumps(body["tool_choice"])) if "tool_choice" in body else 0)
     )
 
@@ -148,10 +159,19 @@ def _replayed_server_tool_names(body: Mapping[str, JsonValue]) -> frozenset[str]
     )
 
 
+def _all_deferred_refusal(body: Mapping[str, JsonValue]) -> str | None:
+    tools: Final = _TOOLS.validate_python(body.get("tools", []))
+    if tools and all(map(_is_deferred, tools)):
+        return "At least one tool must have defer_loading=false. All tools cannot be deferred."
+    return None
+
+
 def _count_refusal(body: Mapping[str, JsonValue]) -> str | None:
     if not all(isinstance(tool, dict) for tool in _JSON_LIST.validate_python(body.get("tools", []))):
         return "tools: Input should be a valid dictionary"
     tools: Final = _TOOLS.validate_python(body.get("tools", []))
+    if _all_deferred_refusal(body) is not None:
+        return _all_deferred_refusal(body)
     if any(map(_is_server_tool, tools)):
         return "Server tools are not supported in the count_tokens endpoint"
     client_tool_names: Final = frozenset(str(tool.get("name")) for tool in tools)
@@ -165,7 +185,9 @@ def _count_refusal(body: Mapping[str, JsonValue]) -> str | None:
 
 
 class FakeVertexClaude:
-    def __init__(self) -> None:
+    def __init__(self, inference_faults: tuple[Literal["hold", "fail"], ...] = ()) -> None:
+        self.inference_faults: Final = inference_faults
+        self.held_inference_released: Final = asyncio.Event()
         self.inference_models: tuple[str, ...] = ()
 
     async def post(self, url: str, *, json: object, headers: Mapping[str, str], timeout: float) -> httpx.Response:
@@ -177,7 +199,15 @@ class FakeVertexClaude:
                 return httpx.Response(400, json={"error": {"message": refusal}}, request=request)
             return httpx.Response(200, json={"input_tokens": _input_tokens(str(body["model"]), body)}, request=request)
         model: Final = url.rsplit("/", 1)[-1].removesuffix(":rawPredict")
+        fault: Final = dict(enumerate(self.inference_faults)).get(len(self.inference_models))
         self.inference_models = (*self.inference_models, model)
+        if fault == "hold":
+            await self.held_inference_released.wait()
+        if fault == "fail":
+            return httpx.Response(503, json={"error": {"message": "overloaded"}}, request=request)
+        inference_refusal: Final = _all_deferred_refusal(body)
+        if inference_refusal is not None:
+            return httpx.Response(400, json={"error": {"message": inference_refusal}}, request=request)
         return httpx.Response(200, json={"usage": {"input_tokens": _input_tokens(model, body)}}, request=request)
 
 
@@ -204,8 +234,23 @@ async def _count(vertex: FakeVertexClaude, model: str, body: Mapping[str, JsonVa
         {"messages": _PROMPT, "tools": [_WEATHER, _WEB_SEARCH], "tool_choice": {"type": "tool", "name": "web_search"}},
         {"system": "Be terse.", "messages": _PROMPT, "tools": [_WEB_SEARCH, _WEATHER], "tool_choice": {"type": "auto"}},
         {"messages": _REPLAYED_SEARCH, "tools": [_WEB_SEARCH]},
+        {"messages": _PROMPT, "tools": [_WEATHER, _DEFERRED_WEB_SEARCH]},
+        {
+            "messages": _PROMPT,
+            "tools": [_WEATHER, _DEFERRED_WEB_SEARCH],
+            "tool_choice": {"type": "tool", "name": "web_search"},
+        },
+        {"messages": _PROMPT, "tools": [_TOOL_SEARCH, _DEFERRED_WEB_SEARCH, {**_WEATHER, "defer_loading": True}]},
     ],
-    ids=["web_search_only", "forced_web_search_beside_a_client_tool", "system_and_auto_choice", "replayed_search_turn"],
+    ids=[
+        "web_search_only",
+        "forced_web_search_beside_a_client_tool",
+        "system_and_auto_choice",
+        "replayed_search_turn",
+        "deferred_web_search_beside_a_client_tool",
+        "forced_deferred_web_search",
+        "deferred_web_search_beside_tool_search",
+    ],
 )
 async def test_count_with_the_web_search_server_tool_matches_what_vertex_inference_bills(
     model: str, body: dict[str, JsonValue]
@@ -241,3 +286,85 @@ async def test_count_surfaces_the_vertex_refusal_of_a_malformed_tool_beside_web_
     body: Final = {"messages": _PROMPT, "tools": [_WEB_SEARCH, "get_weather"]}
     with pytest.raises(ValueError, match=r"status 400.*valid dictionary"):
         await _count(FakeVertexClaude(), "claude-haiku-5-5", body, InMemoryCache())
+
+
+async def test_count_surfaces_the_vertex_refusal_of_only_deferred_tools_like_inference() -> None:
+    body: Final = {"messages": _PROMPT, "tools": [{**_WEATHER, "defer_loading": True}, _DEFERRED_WEB_SEARCH]}
+    with pytest.raises(ValueError, match=r"status 400.*cannot be deferred"):
+        await _count(FakeVertexClaude(), "claude-haiku-5-5", body, InMemoryCache())
+
+
+async def test_deferred_and_loaded_web_search_are_each_probed() -> None:
+    vertex: Final = FakeVertexClaude()
+    cache: Final = InMemoryCache()
+    loaded: Final = {"messages": _PROMPT, "tools": [_WEATHER, _WEB_SEARCH]}
+    deferred: Final = {"messages": _PROMPT, "tools": [_WEATHER, _DEFERRED_WEB_SEARCH]}
+    assert (
+        await _count(vertex, "claude-haiku-5-5", loaded, cache),
+        await _count(vertex, "claude-haiku-5-5", deferred, cache),
+    ) == (_input_tokens("claude-haiku-5-5", loaded), _input_tokens("claude-haiku-5-5", deferred))
+    assert vertex.inference_models == ("claude-haiku-5-5", "claude-haiku-5-5")
+
+
+async def test_concurrent_cold_counts_share_one_probe() -> None:
+    vertex: Final = FakeVertexClaude()
+    cache: Final = InMemoryCache()
+    body: Final = {"messages": _PROMPT, "tools": [_WEB_SEARCH]}
+    counts: Final = await asyncio.gather(*(_count(vertex, "claude-haiku-5-5", body, cache) for _ in range(3)))
+    assert counts == [_input_tokens("claude-haiku-5-5", body)] * 3
+    assert vertex.inference_models == ("claude-haiku-5-5",)
+
+
+async def test_a_failed_probe_is_run_again_on_the_next_count() -> None:
+    vertex: Final = FakeVertexClaude(inference_faults=("fail",))
+    cache: Final = InMemoryCache()
+    body: Final = {"messages": _PROMPT, "tools": [_WEB_SEARCH]}
+    with pytest.raises(ValueError, match="status 503"):
+        await _count(vertex, "claude-haiku-5-5", body, cache)
+    assert await _count(vertex, "claude-haiku-5-5", body, cache) == _input_tokens("claude-haiku-5-5", body)
+    assert vertex.inference_models == ("claude-haiku-5-5", "claude-haiku-5-5")
+
+
+async def test_a_cancelled_count_leaves_the_shared_probe_running_for_the_others() -> None:
+    vertex: Final = FakeVertexClaude(inference_faults=("hold",))
+    cache: Final = InMemoryCache()
+    body: Final = {"messages": _PROMPT, "tools": [_WEB_SEARCH]}
+    cancelled: Final = await _hold_a_probe(vertex, body, cache)
+    waiting: Final = asyncio.create_task(_count(vertex, "claude-haiku-5-5", body, cache))
+    await asyncio.sleep(0)
+    cancelled.cancel()
+    vertex.held_inference_released.set()
+    assert await waiting == _input_tokens("claude-haiku-5-5", body)
+    assert cancelled.cancelled()
+    assert vertex.inference_models == ("claude-haiku-5-5",)
+
+
+async def _hold_a_probe(
+    vertex: FakeVertexClaude, body: Mapping[str, JsonValue], cache: InMemoryCache
+) -> asyncio.Task[int]:
+    held: Final = asyncio.create_task(_count(vertex, "claude-haiku-5-5", body, cache))
+    while not vertex.inference_models:
+        await asyncio.sleep(0)
+    return held
+
+
+def test_a_probe_cancelled_with_its_event_loop_is_run_again() -> None:
+    vertex: Final = FakeVertexClaude(inference_faults=("hold",))
+    cache: Final = InMemoryCache()
+    body: Final = {"messages": _PROMPT, "tools": [_WEB_SEARCH]}
+    asyncio.run(_hold_a_probe(vertex, body, cache))
+    assert asyncio.run(_count(vertex, "claude-haiku-5-5", body, cache)) == _input_tokens("claude-haiku-5-5", body)
+    assert vertex.inference_models == ("claude-haiku-5-5", "claude-haiku-5-5")
+
+
+def test_a_count_on_another_event_loop_runs_its_own_probe() -> None:
+    vertex: Final = FakeVertexClaude(inference_faults=("hold",))
+    cache: Final = InMemoryCache()
+    body: Final = {"messages": _PROMPT, "tools": [_WEB_SEARCH]}
+
+    async def count_beside_a_held_probe() -> int:
+        await _hold_a_probe(vertex, body, cache)
+        return await asyncio.to_thread(asyncio.run, _count(vertex, "claude-haiku-5-5", body, cache))
+
+    assert asyncio.run(count_beside_a_held_probe()) == _input_tokens("claude-haiku-5-5", body)
+    assert vertex.inference_models == ("claude-haiku-5-5", "claude-haiku-5-5")
