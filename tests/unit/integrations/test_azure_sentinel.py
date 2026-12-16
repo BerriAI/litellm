@@ -5,6 +5,7 @@ Test Azure Sentinel logging integration
 import asyncio
 import json
 import logging
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -1259,7 +1260,7 @@ async def test_azure_sentinel_oauth_rejection_follows_the_same_retry_rule_as_ing
     assert _awaiting_retry(logger, queue_attr) is (expected_queue == "kept")
 
 
-_AADSTS500011 = "AADSTS500011: The resource principal named https://monitor.azure.us was not found in the tenant"
+_AADSTS500011: Final = "AADSTS500011: The resource principal named https://monitor.azure.us was not found in the tenant"
 
 
 @pytest.mark.asyncio
@@ -1270,8 +1271,10 @@ _AADSTS500011 = "AADSTS500011: The resource principal named https://monitor.azur
         pytest.param("", "test-tenant-id/oauth2/v2.0/token", id="empty-body-keeps-url"),
     ],
 )
-async def test_azure_sentinel_logs_the_entra_error_body_when_the_token_request_is_rejected(caplog, body, expected):
-    logger = _build_logger()
+async def test_azure_sentinel_logs_the_entra_error_body_when_the_token_request_is_rejected(
+    caplog: pytest.LogCaptureFixture, body: str, expected: str
+) -> None:
+    logger: Final = _build_logger()
     logger.async_httpx_client = AsyncHTTPHandler(
         transport=httpx.MockTransport(lambda _request: Response(400, text=body))
     )
