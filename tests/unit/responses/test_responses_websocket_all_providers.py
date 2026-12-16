@@ -1158,29 +1158,23 @@ class TestManagedWebSocketHandlerIntegration:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "warmups, expected_input, expected_previous_response_id",
+        "warmups, expected_input",
         [
-            ([{"input": [_BASE_INSTRUCTIONS]}], [_BASE_INSTRUCTIONS, _USER_TURN], None),
-            ([{"response": {"input": [_BASE_INSTRUCTIONS]}}], [_BASE_INSTRUCTIONS, _USER_TURN], None),
+            ([{"input": [_BASE_INSTRUCTIONS]}], [_BASE_INSTRUCTIONS, _USER_TURN]),
+            ([{"response": {"input": [_BASE_INSTRUCTIONS]}}], [_BASE_INSTRUCTIONS, _USER_TURN]),
+            ([{"input": [_BASE_INSTRUCTIONS]}, {"input": [_SKILLS]}], [_BASE_INSTRUCTIONS, _SKILLS, _USER_TURN]),
             (
-                [{"input": [_BASE_INSTRUCTIONS]}, {"input": [_SKILLS]}],
-                [_BASE_INSTRUCTIONS, _SKILLS, _USER_TURN],
-                None,
-            ),
-            (
-                [{"input": [_BASE_INSTRUCTIONS], "previous_response_id": "resp_from_an_earlier_socket"}],
+                [{"input": [_BASE_INSTRUCTIONS], "previous_response_id": "resp_this_socket_never_served"}],
                 [_BASE_INSTRUCTIONS, _USER_TURN],
-                "resp_from_an_earlier_socket",
             ),
         ],
-        ids=["flat-warmup", "nested-warmup", "warmup-chained-to-a-warmup", "warmup-chained-to-a-served-response"],
+        ids=["flat-warmup", "nested-warmup", "warmup-chained-to-a-warmup", "warmup-chained-to-an-unserved-response"],
     )
     async def test_turn_continuing_from_a_warmup_sends_what_the_warmup_carried(
         self,
         monkeypatch: pytest.MonkeyPatch,
         warmups: list[dict[str, object]],
         expected_input: list[dict[str, object]],
-        expected_previous_response_id: str | None,
     ) -> None:
         import litellm
         from litellm.responses.streaming_iterator import GuardedResponsesWsFrame
@@ -1208,9 +1202,34 @@ class TestManagedWebSocketHandlerIntegration:
 
         sent_to_provider: Final = aresponses.call_args.kwargs
         assert sent_to_provider.get("input") == expected_input
-        assert sent_to_provider.get("previous_response_id") == expected_previous_response_id
+        assert sent_to_provider.get("previous_response_id") is None
         guarded: Final = [json.loads(call.args[0]) for call in guard.call_args_list]
         assert [(frame.get("response") or frame)["input"] for frame in guarded] == [expected_input]
+
+    @pytest.mark.asyncio
+    async def test_turn_continuing_from_a_mid_session_warmup_keeps_the_earlier_turns(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm
+
+        reply: Final[dict[str, object]] = {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Hello"}],
+        }
+
+        async def served_turn() -> AsyncIterator[object]:
+            yield {"type": "response.completed", "response": {"id": "resp_first_turn", "output": [reply]}}
+
+        aresponses: Final = AsyncMock(side_effect=lambda **_: served_turn())
+        monkeypatch.setattr(litellm, "aresponses", aresponses)
+        websocket: Final = MagicMock(send_text=AsyncMock())
+        handler: Final = _managed_handler_on(websocket)
+
+        for turn in ({"input": [_USER_TURN]}, {"input": [_SKILLS], "generate": False}, {"input": [_USER_TURN]}):
+            await handler._process_response_create(_frame_chained_to_last_ack(websocket, turn))
+
+        assert aresponses.call_args.kwargs["input"] == [_USER_TURN, reply, _SKILLS, _USER_TURN]
 
     @pytest.mark.asyncio
     async def test_warmups_stop_being_acknowledged_once_the_connection_holds_its_limit_of_them(

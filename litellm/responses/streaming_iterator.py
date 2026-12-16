@@ -4132,16 +4132,19 @@ class ManagedResponsesWebSocketHandler:
 
     def _without_warmup_link(self, msg_obj: _MutableJsonObject) -> _MutableJsonObject:
         """Swap a ``previous_response_id`` naming a warmup for what that warmup carried: its input, ahead of this
-        frame's own, and the response it continued from. The frame then gets the same quota, guardrail, and history
-        handling as a turn that sent all of it itself."""
+        frame's own, and the response it continued from when this connection served it. The frame then gets the same
+        quota, guardrail, and history handling as a turn that sent all of it itself."""
         params: Final = self._warmup_source_params(msg_obj)
         previous_response_id: Final = _optional_str(params.get("previous_response_id"))
         if previous_response_id is None or not self._is_warmup_response_id(previous_response_id):
             return msg_obj
         warmup: Final = self._warmup_chain(previous_response_id)
+        served_here: Final = warmup.previous_response_id is not None and bool(
+            self._get_history_messages(warmup.previous_response_id, ())
+        )
         turn: Final[Mapping[str, object]] = {
             **{key: value for key, value in params.items() if key != "previous_response_id"},
-            **({"previous_response_id": warmup.previous_response_id} if warmup.previous_response_id else {}),
+            **({"previous_response_id": warmup.previous_response_id} if served_here else {}),
             **({"input": [*warmup.input, *self._input_to_messages(params.get("input"))]} if warmup.input else {}),
         }
         spliced: Final[dict[str, object]] = (  # mutable-ok: stands in for the parsed frame, which is a dict
