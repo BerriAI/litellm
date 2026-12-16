@@ -12,6 +12,7 @@ inspection by the relevant guardrail hook:
   not just ``choices[0]``.
 """
 
+import sys
 from types import SimpleNamespace
 from typing import Any, Dict, Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -928,7 +929,6 @@ def _google_text_moderation_flagging_finance():
     guard.language_document = lambda content, type_: SimpleNamespace(content=content)
     guard.moderate_text_request = lambda document: SimpleNamespace(document=document)
     guard.document_type = "PLAIN_TEXT"
-    guard.finance_confidence_threshold = 0.8
     return guard
 
 
@@ -981,4 +981,38 @@ async def test_google_text_moderation_still_blocks_conversations(
         await guard.async_moderation_hook(data=data, user_api_key_dict=user_api_key, call_type=call_type)
 
     assert exc_info.value.status_code == 400
+    assert guard.client.moderated_texts == ["stocks"]
+
+
+class _LanguageDocument(SimpleNamespace):
+    Type = SimpleNamespace(PLAIN_TEXT="PLAIN_TEXT")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("threshold_key", ["finance_confidence_threshold", "google_moderation_confidence_threshold"])
+async def test_google_text_moderation_applies_thresholds_set_after_the_hook_is_built(
+    monkeypatch: pytest.MonkeyPatch, user_api_key: UserAPIKeyAuth, threshold_key: str
+):
+    from litellm.enterprise.enterprise_hooks.google_text_moderation import (
+        ENTERPRISE_GoogleTextModeration,
+    )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "google.cloud.language_v1",
+        SimpleNamespace(
+            LanguageServiceClient=_FinanceFlaggingLanguageClient,
+            ModerateTextRequest=lambda document: SimpleNamespace(document=document),
+            types=SimpleNamespace(Document=_LanguageDocument),
+        ),
+    )
+    guard: Final = ENTERPRISE_GoogleTextModeration()
+    monkeypatch.setattr(litellm, threshold_key, 0.99, raising=False)
+
+    await guard.async_moderation_hook(
+        data={"model": "gpt-4o", "messages": [{"role": "user", "content": "stocks"}]},
+        user_api_key_dict=user_api_key,
+        call_type="acompletion",
+    )
+
     assert guard.client.moderated_texts == ["stocks"]
