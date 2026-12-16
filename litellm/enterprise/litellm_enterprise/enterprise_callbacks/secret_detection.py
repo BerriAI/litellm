@@ -467,6 +467,8 @@ class _RemovedPlugin(TypedDict):
 
 _PLUGINS: Final = TypeAdapter(list[dict[str, JsonValue]])
 
+_PLUGIN_NAMES: Final = TypeAdapter(list[str])
+
 _REMOVED_PLUGINS: Final = TypeAdapter(list[_RemovedPlugin])
 
 _BUNDLED_PLUGIN_PATHS: Final = MappingProxyType(
@@ -474,27 +476,29 @@ _BUNDLED_PLUGIN_PATHS: Final = MappingProxyType(
 )
 
 
-def _bundled_path(plugin: Mapping[str, JsonValue], plugins: Sequence[Mapping[str, JsonValue]]) -> str | None:
-    """The bundled file path of the detector ``plugin`` names when no entry with that name gives a path,
-    since detect-secrets loads a file detector only from its path and merges entries by name."""
+def _with_bundled_path(plugin: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    """``plugin`` with the bundled file path of the detector it names when it gives no path,
+    since detect-secrets loads a file detector only from its path."""
     name: Final = plugin.get("name")
-    if not isinstance(name, str) or any("path" in entry and entry.get("name") == name for entry in plugins):
-        return None
-    return _BUNDLED_PLUGIN_PATHS.get(name)
+    if "path" in plugin or not isinstance(name, str) or name not in _BUNDLED_PLUGIN_PATHS:
+        return plugin
+    return {**plugin, "path": _BUNDLED_PLUGIN_PATHS[name]}
 
 
 def _plugin_entries(plugins_used: object) -> Sequence[Mapping[str, JsonValue]] | None:
-    """``plugins_used`` with each bundled detector named without a path given its bundled path and moved
-    last, so a same-named class in the guardrail's own plugin files still resolves first; or None when it
-    is not a list of plugin entries, which detect-secrets then rejects on every scan."""
+    """``plugins_used`` with each entry passed through `_with_bundled_path` when every plugin file it
+    loads is bundled, since a plugin file of the guardrail's own may define classes with the same names
+    (detect-secrets keeps only the last entry of each name); or None when it is not a list of plugin
+    entries, which detect-secrets then rejects on every scan."""
     try:
         plugins: Final = _PLUGINS.validate_python(plugins_used)
+        names: Final = _PLUGIN_NAMES.validate_python([plugin.get("name") for plugin in plugins])
     except ValidationError:
         return None
-    paths: Final = [_bundled_path(plugin, plugins) for plugin in plugins]
-    given: Final = [plugin for plugin, path in zip(plugins, paths, strict=True) if path is None]
-    filled: Final = [{**plugin, "path": path} for plugin, path in zip(plugins, paths, strict=True) if path is not None]
-    return [*given, *filled]
+    kept: Final = dict(zip(names, plugins, strict=True))
+    if any("path" in plugin and plugin["path"] not in _BUNDLED_PLUGIN_PATHS.values() for plugin in kept.values()):
+        return plugins
+    return [_with_bundled_path(plugin) for plugin in plugins]
 
 
 def _resolve_detect_secrets_config(
