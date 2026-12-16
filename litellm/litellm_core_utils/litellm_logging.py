@@ -6099,7 +6099,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
                 try:
                     self.model_call_details["standard_logging_object"] = self._build_standard_logging_payload(
-                        {},  # mutable-ok: empty response object, mirrors the failure-path fallback
+                        {},
                         start_time,  # pyright: ignore[reportUnknownArgumentType]  # untyped _success_handler_helper_fn return
                         end_time,  # pyright: ignore[reportUnknownArgumentType]  # untyped _success_handler_helper_fn return
                     )
