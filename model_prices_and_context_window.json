@@ -75782,7 +75782,7 @@
         "input_cost_per_token": 5e-07,
         "output_cost_per_token": 2.15e-06,
         "cache_read_input_token_cost": 1e-07,
-        "deprecation_date": "2027-01-11",
+        "deprecation_date": "2026-12-21",
         "deprecation_source": "https://docs.wandb.ai/inference/lifecycle",
         "supports_prompt_caching": true,
         "litellm_provider": "wandb",
