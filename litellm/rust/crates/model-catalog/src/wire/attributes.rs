@@ -64,6 +64,7 @@ attributes! {
     /// Date the provider deprecates the model, YYYY-MM-DD.
     deprecation_date: IsoDate,
     gemini_audio_only_live: bool,
+    gemini_live_translation: bool,
     gemini_native_audio: bool,
     input_cost_per_token_cache_hit: UnitPrice,
     /// Databricks units, not USD.
