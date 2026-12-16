@@ -14796,6 +14796,7 @@ from litellm.llms.mistral.count_tokens.token_counter import MistralTokenCounter
 from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter, chat_ends_in_responses
 from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 from litellm.repositories.access_group_repository import AccessGroupRepository
+from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL, ConfigRepository
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.table_repositories import (
@@ -17832,8 +17833,10 @@ async def _gather_team_accessible_model_ids(
         and SpecialModelNames.all_proxy_models.value not in team_object.models
         and team_object.access_group_ids
     ):
-        access_group_rows: Final = await AccessGroupRepository(prisma_client).table.find_many(
-            where={"access_group_id": {"in": tuple(team_object.access_group_ids)}}
+        access_group_rows: Final = await find_many_in(
+            AccessGroupRepository(prisma_client).table,
+            "access_group_id",
+            team_object.access_group_ids,
         )
         for row in access_group_rows:
             if row.access_model_names:
@@ -17865,8 +17868,10 @@ async def _gather_team_accessible_model_ids(
                         team_accessible_model_ids.add(model_id)
 
         try:
-            db_models: Final[Sequence[_ProxyModelRow]] = await ModelRepository(prisma_client).table.find_many(
-                where={"model_name": {"in": resolved_model_names}}
+            db_models: Final[Sequence[_ProxyModelRow]] = await find_many_in(
+                ModelRepository(prisma_client).table,
+                "model_name",
+                resolved_model_names,
             )
             for db_model in db_models:
                 if db_model.model_id:

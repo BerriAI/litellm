@@ -1483,9 +1483,11 @@ def test_provider_endpoint_wildcard_behind_a_relay_that_needs_a_header_keeps_lis
         monkeypatch.delenv(env_var, raising=False)
     catalog: Final = {"data": [{"id": "relay-reachable-model-r"}], "has_more": False}
     respx.get("http://header-relay.test/v1/models").mock(
-        side_effect=lambda request: httpx.Response(200, json=catalog)
-        if request.headers.get("x-relay-auth") == "relay-secret"
-        else httpx.Response(401)
+        side_effect=lambda request: (
+            httpx.Response(200, json=catalog)
+            if request.headers.get("x-relay-auth") == "relay-secret"
+            else httpx.Response(401)
+        )
     )
     respx.get("https://api.anthropic.com/v1/models").mock(return_value=httpx.Response(200, json=catalog))
 
@@ -3230,6 +3232,7 @@ def test_deployment_check_provider_endpoint_false_overrides_global_flag(
         (["no-default-models"], ["model-B"], []),
         (["openai/gpt-4o"], ["openai/*"], ["openai/gpt-4o"]),
         (["openai/*"], ["openai/gpt-4o"], ["openai/gpt-4o"]),
+        (["*"], ["openai/*"], ["openai/gpt-4o"]),
         (["model-A"], ["all-proxy-models"], ["model-A"]),
         (["all-proxy-models"], ["model-B"], ["model-B"]),
         (["all-team-models"], ["model-B"], ["model-B"]),

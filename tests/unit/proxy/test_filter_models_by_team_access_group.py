@@ -213,9 +213,7 @@ async def test_filter_db_fallback_receives_resolved_model_names():
 
     mock_prisma = MagicMock()
     mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=team_db)
-    mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(
-        return_value=[mock_db_model]
-    )
+    mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[mock_db_model])
 
     result = await _filter_models_by_team_id(
         all_models=all_models,
@@ -267,4 +265,4 @@ async def test_filter_resolves_unified_access_group_ids():
 
     assert [m["model_name"] for m in result] == ["model-B"]
     ag_call_kwargs = mock_prisma.db.litellm_accessgrouptable.find_many.call_args[1]
-    assert ag_call_kwargs["where"] == {"access_group_id": {"in": ("ag-1",)}}
+    assert ag_call_kwargs["where"] == {"access_group_id": {"in": ["ag-1"]}}
