@@ -7,8 +7,8 @@ from pydantic import SecretStr, ValidationError
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.mcp_server.gateway_dcr_flow import HOSTED_CLIENT_ROUTES
 from litellm.proxy.mcp_server.hosted_connectors import (
-    Setup,
-    Team,
+    HostedConnectorSetup,
+    HostedConnectorTeam,
     action_for,
     audience,
     connector,
@@ -39,7 +39,7 @@ def test_only_interactive_bound_sessions_can_use_the_hosted_flow():
 
 def test_member_can_submit_a_read_only_request_but_cannot_configure_grants():
     caller: Final = _session(LitellmUserRoles.INTERNAL_USER)
-    request: Final = Setup(action="request", provider="pylon")
+    request: Final = HostedConnectorSetup(action="request", provider="pylon")
     server: Final = server_request(request, caller)
     assert (server.auth_type, server.oauth2_flow, server.credentials) == ("oauth2", "authorization_code", None)
     assert server.alias == server_request(request, caller).alias
@@ -61,8 +61,11 @@ def test_member_can_submit_a_read_only_request_but_cannot_configure_grants():
 
 def test_shared_account_uses_fixed_service_endpoint_and_explicit_team_grants():
     caller: Final = _session(LitellmUserRoles.PROXY_ADMIN)
-    teams: Final = (Team(id="a", name="A", in_organization=True), Team(id="b", name="B", in_organization=False))
-    setup: Final = Setup(
+    teams: Final = (
+        HostedConnectorTeam(id="a", name="A", in_organization=True),
+        HostedConnectorTeam(id="b", name="B", in_organization=False),
+    )
+    setup: Final = HostedConnectorSetup(
         provider="pylon", region="eu", action="configure", audience="organization", token=SecretStr("test")
     )
     server: Final = server_request(setup, caller)
@@ -77,7 +80,7 @@ def test_shared_account_uses_fixed_service_endpoint_and_explicit_team_grants():
     with pytest.raises(HTTPException):
         audience(setup.model_copy(update={"audience": "teams", "teams": ("outside",)}), teams)
     with pytest.raises(ValidationError):
-        Setup.model_validate({**setup.model_dump(), "url": "https://example.com"})
+        HostedConnectorSetup.model_validate({**setup.model_dump(), "url": "https://example.com"})
     with pytest.raises(HTTPException):
         server_request(setup.model_copy(update={"token": None}), caller)
     assert "send_issue_note" in (
@@ -116,7 +119,7 @@ async def test_personal_setup_grants_creator_access_and_rechecks_role():
 
     caller: Final = _session(LitellmUserRoles.PROXY_ADMIN)
     owner: Final = LiteLLM_UserTable(user_id=caller.user_id, user_role=caller.user_role, teams=["a"])
-    setup: Final = Setup(provider="pylon", action="configure")
+    setup: Final = HostedConnectorSetup(provider="pylon", action="configure")
     saved: Final = LiteLLM_MCPServerTable(server_id="tickets", transport="http")
     with (
         patch.object(bridge_token_flow, "load_active_user_by_id", return_value=owner) as lookup,

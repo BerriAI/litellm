@@ -2136,11 +2136,16 @@ if MCP_AVAILABLE:
 
         return _redact_mcp_credentials(new_mcp_server)
 
-    @router.get("/connectors", response_model=hosted_connectors.Catalog)
+    @router.get(
+        "/connectors",
+        description="List the connectors, pending submissions and setup permissions for the signed-in hosted app user.",
+        response_model=hosted_connectors.HostedConnectorCatalog,
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
+    )
     @catalog_operation(lambda: global_mcp_server_manager)
     async def hosted_connector_catalog(
         user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
-    ) -> hosted_connectors.Catalog:
+    ) -> hosted_connectors.HostedConnectorCatalog:
         hosted_connectors.hosted_user(user_api_key_dict)
         db: Final = get_prisma_client_or_throw("Database not connected.")
         ids: Final = await global_mcp_server_manager.get_allowed_mcp_servers(user_api_key_dict)
@@ -2151,11 +2156,16 @@ if MCP_AVAILABLE:
         )
         return await hosted_connectors.catalog(db, user_api_key_dict, servers)
 
-    @router.post("/connectors", response_model=hosted_connectors.Receipt)
+    @router.post(
+        "/connectors",
+        description="Submit a new connector for approval or configure a personal or shared connector as an administrator.",
+        response_model=hosted_connectors.HostedConnectorReceipt,
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
+    )
     async def setup_hosted_connector(
-        payload: hosted_connectors.Setup,
+        payload: hosted_connectors.HostedConnectorSetup,
         user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
-    ) -> hosted_connectors.Receipt:
+    ) -> hosted_connectors.HostedConnectorReceipt:
         from prisma.errors import PrismaError
 
         from litellm.proxy.auth.auth_checks import effective_user_role
@@ -2172,7 +2182,7 @@ if MCP_AVAILABLE:
         server: Final = hosted_connectors.server_request(payload, user_api_key_dict)
         if payload.action == "request":
             submission: Final = await register_mcp_server(server, user_api_key_dict)
-            return hosted_connectors.Receipt(status="pending", id=submission.server_id)
+            return hosted_connectors.HostedConnectorReceipt(status="pending", id=submission.server_id)
 
         db: Final = get_prisma_client_or_throw("Database not connected.")
         teams: Final = hosted_connectors.audience(
@@ -2193,8 +2203,8 @@ if MCP_AVAILABLE:
                     user_api_key_dict,
                 )
             except (HTTPException, PrismaError, OSError, ValueError):
-                return hosted_connectors.Receipt(status="sharing_failed", id=created.server_id)
-        return hosted_connectors.Receipt(status="created", id=created.server_id)
+                return hosted_connectors.HostedConnectorReceipt(status="sharing_failed", id=created.server_id)
+        return hosted_connectors.HostedConnectorReceipt(status="created", id=created.server_id)
 
     @router.post(
         "/server/import",

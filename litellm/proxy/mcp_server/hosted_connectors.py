@@ -25,13 +25,13 @@ Action: TypeAlias = Literal["configure", "request", "none"]
 State: TypeAlias = Literal["connected", "connect", "external", "unavailable"]
 
 
-class Team(BaseModel, frozen=True):
+class HostedConnectorTeam(BaseModel, frozen=True):
     id: str
     name: str
     in_organization: bool
 
 
-class Connector(BaseModel, frozen=True):
+class HostedConnector(BaseModel, frozen=True):
     id: str
     name: str
     description: str | None
@@ -39,14 +39,14 @@ class Connector(BaseModel, frozen=True):
     state: State
 
 
-class Catalog(BaseModel, frozen=True):
+class HostedConnectorCatalog(BaseModel, frozen=True):
     action: Action
-    teams: tuple[Team, ...]
+    teams: tuple[HostedConnectorTeam, ...]
     pending: tuple[str, ...]
-    mcps: tuple[Connector, ...]
+    mcps: tuple[HostedConnector, ...]
 
 
-class Setup(BaseModel):
+class HostedConnectorSetup(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
     provider: Provider
     action: Literal["configure", "request"]
@@ -57,7 +57,7 @@ class Setup(BaseModel):
     token: SecretStr | None = None
 
 
-class Receipt(BaseModel, frozen=True):
+class HostedConnectorReceipt(BaseModel, frozen=True):
     status: Literal["created", "pending", "sharing_failed"]
     id: str
 
@@ -84,7 +84,7 @@ def action_for(auth: UserAPIKeyAuth) -> Action:
     return "none"
 
 
-async def available_teams(db: PrismaClient, auth: UserAPIKeyAuth) -> tuple[Team, ...]:
+async def available_teams(db: PrismaClient, auth: UserAPIKeyAuth) -> tuple[HostedConnectorTeam, ...]:
     if action_for(auth) != "configure":
         return ()
     rows: Final = await query_raw_rows(
@@ -99,10 +99,10 @@ async def available_teams(db: PrismaClient, auth: UserAPIKeyAuth) -> tuple[Team,
         """,
         auth.team_id,
     )
-    return tuple(Team.model_validate(row) for row in rows)
+    return tuple(HostedConnectorTeam.model_validate(row) for row in rows)
 
 
-def connector(server: MCPServer, authorized: frozenset[str]) -> Connector:
+def connector(server: MCPServer, authorized: frozenset[str]) -> HostedConnector:
     def state() -> State:
         if server.is_client_forwarded_token or server.delegate_auth_to_upstream:
             return "external"
@@ -112,7 +112,7 @@ def connector(server: MCPServer, authorized: frozenset[str]) -> Connector:
             return "connect"
         return "connected"
 
-    return Connector(
+    return HostedConnector(
         id=server.server_id,
         name=server.alias or server.server_name or server.server_id,
         description=server.mcp_info.get("description") if server.mcp_info else None,
@@ -121,7 +121,7 @@ def connector(server: MCPServer, authorized: frozenset[str]) -> Connector:
     )
 
 
-async def catalog(db: PrismaClient, auth: UserAPIKeyAuth, servers: Sequence[MCPServer]) -> Catalog:
+async def catalog(db: PrismaClient, auth: UserAPIKeyAuth, servers: Sequence[MCPServer]) -> HostedConnectorCatalog:
     user_id: Final = hosted_user(auth)
     authorized: Final = frozenset(
         grant.get("server_id", "")
@@ -133,7 +133,7 @@ async def catalog(db: PrismaClient, auth: UserAPIKeyAuth, servers: Sequence[MCPS
         """SELECT alias FROM "LiteLLM_MCPServerTable" WHERE submitted_by = $1 AND approval_status = 'pending_review'""",
         user_id,
     )
-    return Catalog(
+    return HostedConnectorCatalog(
         action=action_for(auth),
         teams=await available_teams(db, auth),
         pending=tuple(str(row["alias"]) for row in pending if row.get("alias")),
@@ -141,7 +141,7 @@ async def catalog(db: PrismaClient, auth: UserAPIKeyAuth, servers: Sequence[MCPS
     )
 
 
-def audience(setup: Setup, teams: Sequence[Team]) -> tuple[str, ...]:
+def audience(setup: HostedConnectorSetup, teams: Sequence[HostedConnectorTeam]) -> tuple[str, ...]:
     if setup.audience != "teams" and setup.teams:
         raise HTTPException(422, "Unexpected teams.")
     if setup.audience == "personal":
@@ -156,7 +156,7 @@ def audience(setup: Setup, teams: Sequence[Team]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(setup.teams))
 
 
-def server_request(setup: Setup, auth: UserAPIKeyAuth) -> AdminNewMCPServerRequest:
+def server_request(setup: HostedConnectorSetup, auth: UserAPIKeyAuth) -> AdminNewMCPServerRequest:
     user_id: Final = hosted_user(auth)
     if setup.action != action_for(auth):
         raise HTTPException(403, "Connector action is not available.")
