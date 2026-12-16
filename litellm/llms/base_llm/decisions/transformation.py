@@ -34,6 +34,7 @@ from litellm.types.decisions import (
     DecisionsIRChoiceProbability,
     DecisionsIRChoiceQuestion,
     DecisionsIRMessages,
+    DecisionsIRMultiChoiceAnswer,
     DecisionsIRPredicateAnswer,
     DecisionsIRPredicateQuestion,
     DecisionsIRQuestion,
@@ -50,6 +51,7 @@ from litellm.types.decisions import (
     DecisionsRequestBody,
     DecisionsResponse,
     DecisionsUsage,
+    MultiChoiceAnswer,
     NoulAnswer,
     NoulQuestion,
     OpenAIDecisionContentPart,
@@ -451,6 +453,20 @@ def _ir_choice_answer(question: DecisionsIRChoiceQuestion, answer: ChoiceAnswer)
     )
 
 
+def _ir_multi_choice_answer(
+    question: DecisionsIRChoiceQuestion, answer: MultiChoiceAnswer
+) -> DecisionsIRMultiChoiceAnswer:
+    typed_values: Final = {systemone_choice_key(option.value): option.value for option in question.choices}
+    return DecisionsIRMultiChoiceAnswer(
+        choices=tuple(typed_values.get(choice, choice) for choice in answer.choices),
+        probabilities=tuple(
+            DecisionsIRChoiceProbability(value=typed_values.get(key, key), probability=probability)
+            for key, probability in answer.probabilities.items()
+        ),
+        extra=MappingProxyType(answer.model_extra or {}),
+    )
+
+
 def _ir_score_answer(question: DecisionsIRScoreQuestion, answer: ScoreAnswer) -> DecisionsIRScoreAnswer:
     return DecisionsIRScoreAnswer(
         score=answer.score,
@@ -474,6 +490,8 @@ def _ir_answer(question: DecisionsIRQuestion, answer: DecisionAnswer | None) -> 
             return DecisionsIRPredicateAnswer(probability=answer.noul, extra=MappingProxyType(answer.model_extra or {}))
         case DecisionsIRChoiceQuestion(), ChoiceAnswer():
             return _ir_choice_answer(question, answer)
+        case DecisionsIRChoiceQuestion(), MultiChoiceAnswer():
+            return _ir_multi_choice_answer(question, answer)
         case DecisionsIRScoreQuestion(), ScoreAnswer():
             return _ir_score_answer(question, answer)
         case DecisionsIRBoxQuestion(), BoxAnswer():
@@ -568,6 +586,18 @@ def _systemone_answer(answer: DecisionsIRAnswer) -> DecisionAnswer | None:
                     "type": "choice",
                     "choice": systemone_choice_key(answer.choice),
                     "confidence": answer.confidence,
+                    "probabilities": {
+                        systemone_choice_key(item.value): item.probability for item in answer.probabilities
+                    },
+                }
+            )
+        case DecisionsIRMultiChoiceAnswer():
+            return MultiChoiceAnswer.model_validate(
+                {
+                    **answer.extra,
+                    "type": "choice",
+                    "multiple": True,
+                    "choices": tuple(map(systemone_choice_key, answer.choices)),
                     "probabilities": {
                         systemone_choice_key(item.value): item.probability for item in answer.probabilities
                     },

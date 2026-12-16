@@ -171,10 +171,10 @@ async def test_systemone_images_reach_eevo_as_assets_named_in_the_state(respx_mo
 
     body: Final = json.loads(route.calls.last.request.content)
     assert body["assets"] == {
-        "image_1": {"type": "image", "format": "png", "data_base64": "iVBO"},
-        "image_2": {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="},
+        "litellm_image_1": {"type": "image", "format": "png", "data_base64": "iVBO"},
+        "litellm_image_2": {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="},
     }
-    assert body["state"] == f"{_STATE}\n\nimage_1\n\nimage_2"
+    assert body["state"] == f"{_STATE}\n\nlitellm_image_1\n\nlitellm_image_2"
     assert "images" not in body
 
 
@@ -184,19 +184,19 @@ async def test_systemone_images_skip_names_the_caller_already_gave_an_asset(resp
 
     await litellm.asystemone(
         model="eevo/eevo-1",
-        state="The parcel: image_1",
+        state="The parcel: litellm_image_1",
         questions=_QUESTIONS,
-        assets={"image_1": dict(_PHOTO_ASSET)},
+        assets={"litellm_image_1": dict(_PHOTO_ASSET)},
         images=("data:image/png;base64,iVBO",),
         api_key="caller-key",
     )
 
     body: Final = json.loads(route.calls.last.request.content)
     assert body["assets"] == {
-        "image_1": dict(_PHOTO_ASSET),
-        "image_2": {"type": "image", "format": "png", "data_base64": "iVBO"},
+        "litellm_image_1": dict(_PHOTO_ASSET),
+        "litellm_image_2": {"type": "image", "format": "png", "data_base64": "iVBO"},
     }
-    assert body["state"] == "The parcel: image_1\n\nimage_2"
+    assert body["state"] == "The parcel: litellm_image_1\n\nlitellm_image_2"
 
 
 @pytest.mark.asyncio
@@ -222,8 +222,8 @@ async def test_systemone_images_with_a_json_state_are_named_in_a_new_state_value
     )
 
     body: Final = json.loads(route.calls.last.request.content)
-    assert set(body["assets"]) == {"image_1"}
-    assert body["state"] == named_state("image_1")
+    assert set(body["assets"]) == {"litellm_image_1"}
+    assert body["state"] == named_state("litellm_image_1")
     assert "images" not in body
 
 
@@ -253,17 +253,18 @@ async def test_decisions_message_images_reach_eevo_as_assets_a_box_question_can_
                 ],
             },
         ),
-        questions=({"type": "box", "name": "dent", "instructions": "the dent in image_2"},),
+        questions=({"type": "box", "name": "dent", "instructions": "the dent in litellm_image_3"},),
         api_key="caller-key",
     )
 
     body: Final = json.loads(route.calls.last.request.content)
     assert body["assets"] == {
-        "image_1": {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="},
-        "image_2": {"type": "image", "format": "png", "data_base64": "iVBO"},
+        "litellm_image_1": {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="},
+        "litellm_image_2": {"type": "image", "format": "png", "data_base64": "iVBO"},
+        "litellm_image_3": {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="},
     }
-    assert body["state"] == "Front:\n\nimage_1\n\nBack:\n\nimage_2\n\nFront again:\n\nimage_1"
-    assert body["questions"] == {"dent": {"type": "box", "instructions": "the dent in image_2"}}
+    assert body["state"] == "Front:\n\nlitellm_image_1\n\nBack:\n\nlitellm_image_2\n\nFront again:\n\nlitellm_image_3"
+    assert body["questions"] == {"dent": {"type": "box", "instructions": "the dent in litellm_image_3"}}
     assert response.model_dump(mode="json")["answers"] == [
         {"type": "box", "name": "dent", "box": dict(_LABEL_BOX), "confidence": 0.3, "found": 0.53}
     ]
@@ -295,12 +296,7 @@ async def test_a_box_question_eevo_finds_nothing_for_answers_a_null_box_on_both_
         api_key="test-key",
     )
 
-    assert systemone.model_dump(mode="json")["answers"]["customs_form"] == {
-        "type": "box",
-        "box": None,
-        "confidence": None,
-        "found": 0.03,
-    }
+    assert systemone.model_dump(mode="json")["answers"]["customs_form"] == {"type": "box", "box": None, "found": 0.03}
     assert decisions.model_dump(mode="json")["answers"] == [
         {"type": "box", "name": "customs_form", "box": None, "confidence": None, "found": 0.03}
     ]
@@ -323,13 +319,39 @@ async def test_a_box_eevo_finds_without_a_confidence_is_rejected(respx_mock: res
 
 
 @pytest.mark.asyncio
-async def test_a_multi_select_choice_question_is_refused_before_eevo_is_called(respx_mock: respx.MockRouter) -> None:
-    route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
-    multi_select: Final = {**_QUESTIONS["action"], "multiple": True}
+@pytest.mark.parametrize("picked", (("refund", "escalate"), ()), ids=("two_picked", "none_picked"))
+async def test_a_multi_select_choice_question_answers_with_every_choice_eevo_picks(
+    picked: tuple[str, ...], respx_mock: respx.MockRouter
+) -> None:
+    probabilities: Final = {"refuse": 0.07, "refund": 0.81 if picked else 0.2, "escalate": 0.64 if picked else 0.1}
+    route: Final = respx_mock.post(_EEVO_URL).respond(
+        json={
+            "answers": {
+                "actions": {
+                    "type": "choice",
+                    "multiple": True,
+                    "choices": list(picked),
+                    "probabilities": probabilities,
+                }
+            },
+            "usage": {"input_tokens": 120},
+        }
+    )
+    question: Final = {
+        "type": "choice",
+        "instructions": "Which actions should the agent take?",
+        "criteria": {"refuse": "Refuse", "refund": "Refund the duplicate", "escalate": "Escalate to billing"},
+        "multiple": True,
+    }
 
-    with pytest.raises(litellm.BadRequestError, match="multi-select"):
-        await litellm.asystemone(
-            model="eevo/eevo-1", state=_STATE, questions={"action": multi_select}, api_key="caller-key"
-        )
+    response: Final = await litellm.asystemone(
+        model="eevo/eevo-1", state=_STATE, questions={"actions": question}, api_key="caller-key"
+    )
 
-    assert not route.called
+    assert json.loads(route.calls.last.request.content)["questions"] == {"actions": question}
+    assert response.model_dump(mode="json")["answers"]["actions"] == {
+        "type": "choice",
+        "multiple": True,
+        "choices": list(picked),
+        "probabilities": probabilities,
+    }

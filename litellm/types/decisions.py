@@ -1,11 +1,23 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Annotated, Final, Literal, TypeAlias
+from typing import Annotated, Final, Literal, Self, TypeAlias
 
-from pydantic import AfterValidator, ConfigDict, Field, PrivateAttr, field_validator, model_validator, with_config
+from pydantic import (
+    AfterValidator,
+    ConfigDict,
+    Discriminator,
+    Field,
+    PrivateAttr,
+    Tag,
+    field_validator,
+    model_serializer,
+    model_validator,
+    with_config,
+)
 from typing_extensions import ReadOnly, Required, TypedDict
 
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.llms.base import LiteLLMPydanticObjectBase, StrAsGiven
 
 DecisionsJSON: TypeAlias = str | Mapping[str, object] | Sequence[object]
@@ -68,7 +80,7 @@ class BoxQuestion(LiteLLMPydanticObjectBase):
         Field(
             description=(
                 "What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` "
-                "are named image_1, image_2 and so on, in the order they first appear"
+                "are named litellm_image_1, litellm_image_2 and so on, in the order they appear"
             )
         ),
     ]
@@ -253,6 +265,17 @@ class ChoiceAnswer(LiteLLMPydanticObjectBase):
     model_config = ConfigDict(extra="allow", frozen=True)
 
 
+class MultiChoiceAnswer(LiteLLMPydanticObjectBase):
+    type: Literal["choice"]
+    multiple: Literal[True]
+    choices: Annotated[tuple[str, ...], Field(description="The choices at 0.5 or above, in the question's order")]
+    probabilities: Annotated[
+        Mapping[str, float], Field(description="Each choice's own probability, which need not add up to 1")
+    ]
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+
 class ScoreAnswer(LiteLLMPydanticObjectBase):
     type: Literal["score"]
     score: float
@@ -289,10 +312,42 @@ class BoxAnswer(LiteLLMPydanticObjectBase):
             raise ValueError("a box answer with a box needs a confidence")
         return self
 
+    @model_serializer(mode="wrap")
+    def _omit_the_confidence_of_an_empty_box(  # noqa: ANN202  # annotating it replaces the model's serialization schema
+        self, handler: Callable[[Self], object]
+    ):
+        raw: Final = handler(self)
+        serialized: Final = as_str_mapping(raw)
+        if serialized is None or self.box is not None or self.confidence is not None:
+            return raw
+        return {key: value for key, value in serialized.items() if key != "confidence"}
+
+
+def _decision_answer_kind(answer: object) -> str | None:
+    if isinstance(answer, MultiChoiceAnswer):
+        return "multiple_choice"
+    if isinstance(answer, NoulAnswer | ChoiceAnswer | ScoreAnswer | BoxAnswer):
+        return answer.type
+    fields: Final = as_str_mapping(answer)
+    if fields is None:
+        return None
+    kind: Final = fields.get("type")
+    if kind == "choice" and fields.get("multiple") is True:
+        return "multiple_choice"
+    return kind if isinstance(kind, str) else None
+
 
 DecisionAnswer: TypeAlias = Annotated[
-    NoulAnswer | ChoiceAnswer | ScoreAnswer | BoxAnswer,
-    Field(discriminator="type"),
+    Annotated[NoulAnswer, Tag("noul")]
+    | Annotated[ChoiceAnswer, Tag("choice")]
+    | Annotated[MultiChoiceAnswer, Tag("multiple_choice")]
+    | Annotated[ScoreAnswer, Tag("score")]
+    | Annotated[BoxAnswer, Tag("box")],
+    Discriminator(
+        _decision_answer_kind,
+        custom_error_type="decision_answer_type",
+        custom_error_message="Input should be a valid dictionary with a type of noul, choice, score or box",
+    ),
 ]
 
 
@@ -707,6 +762,13 @@ class DecisionsIRChoiceAnswer:
 
 
 @dataclass(frozen=True, slots=True)
+class DecisionsIRMultiChoiceAnswer:
+    choices: tuple[str | bool, ...]
+    probabilities: tuple[DecisionsIRChoiceProbability, ...]
+    extra: Mapping[str, object] = field(default_factory=lambda: _NO_EXTRA)
+
+
+@dataclass(frozen=True, slots=True)
 class DecisionsIRScoreProbability:
     value: int
     label: DecisionsJSON
@@ -737,6 +799,7 @@ class DecisionsIRRefusal:
 DecisionsIRAnswer: TypeAlias = (
     DecisionsIRPredicateAnswer
     | DecisionsIRChoiceAnswer
+    | DecisionsIRMultiChoiceAnswer
     | DecisionsIRScoreAnswer
     | DecisionsIRBoxAnswer
     | DecisionsIRRefusal

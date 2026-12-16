@@ -11448,21 +11448,15 @@
           "properties": {
             "answers": {
               "additionalProperties": {
-                "discriminator": {
-                  "mapping": {
-                    "box": "#/components/schemas/BoxAnswer",
-                    "choice": "#/components/schemas/ChoiceAnswer",
-                    "noul": "#/components/schemas/NoulAnswer",
-                    "score": "#/components/schemas/ScoreAnswer"
-                  },
-                  "propertyName": "type"
-                },
                 "oneOf": [
                   {
                     "$ref": "#/components/schemas/NoulAnswer"
                   },
                   {
                     "$ref": "#/components/schemas/ChoiceAnswer"
+                  },
+                  {
+                    "$ref": "#/components/schemas/MultiChoiceAnswer"
                   },
                   {
                     "$ref": "#/components/schemas/ScoreAnswer"
@@ -11763,6 +11757,45 @@
           "type": "object"
         },
         "JsonValue": {},
+        "MultiChoiceAnswer": {
+          "additionalProperties": true,
+          "properties": {
+            "choices": {
+              "description": "The choices at 0.5 or above, in the question's order",
+              "items": {
+                "type": "string"
+              },
+              "title": "Choices",
+              "type": "array"
+            },
+            "multiple": {
+              "const": true,
+              "title": "Multiple",
+              "type": "boolean"
+            },
+            "probabilities": {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "description": "Each choice's own probability, which need not add up to 1",
+              "title": "Probabilities",
+              "type": "object"
+            },
+            "type": {
+              "const": "choice",
+              "title": "Type",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "multiple",
+            "choices",
+            "probabilities"
+          ],
+          "title": "MultiChoiceAnswer",
+          "type": "object"
+        },
         "NoulAnswer": {
           "additionalProperties": true,
           "properties": {
@@ -13700,7 +13733,7 @@
                                     "type": "array"
                                   }
                                 ],
-                                "description": "What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named image_1, image_2 and so on, in the order they first appear",
+                                "description": "What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named litellm_image_1, litellm_image_2 and so on, in the order they appear",
                                 "title": "Instructions"
                               },
                               "type": {
@@ -14206,7 +14239,7 @@
                                         "type": "array"
                                       }
                                     ],
-                                    "description": "What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named image_1, image_2 and so on, in the order they first appear",
+                                    "description": "What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named litellm_image_1, litellm_image_2 and so on, in the order they appear",
                                     "title": "Instructions"
                                   },
                                   "type": {
@@ -15768,7 +15801,7 @@
                                     "type": "array"
                                   }
                                 ],
-                                "description": "What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named image_1, image_2 and so on, in the order they first appear",
+                                "description": "What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named litellm_image_1, litellm_image_2 and so on, in the order they appear",
                                 "title": "Instructions"
                               },
                               "type": {
@@ -16274,7 +16307,7 @@
                                         "type": "array"
                                       }
                                     ],
-                                    "description": "What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named image_1, image_2 and so on, in the order they first appear",
+                                    "description": "What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named litellm_image_1, litellm_image_2 and so on, in the order they appear",
                                     "title": "Instructions"
                                   },
                                   "type": {

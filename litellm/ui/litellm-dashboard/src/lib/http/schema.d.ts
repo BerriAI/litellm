@@ -31364,8 +31364,8 @@ export interface components {
              */
             found?: number | null;
             /**
-             * @description discriminator enum property added by openapi-typescript
-             * @enum {string}
+             * Type
+             * @constant
              */
             type: "box";
         } & {
@@ -35948,7 +35948,7 @@ export interface components {
         DecisionsResponse: {
             /** Answers */
             answers: {
-                [key: string]: components["schemas"]["NoulAnswer"] | components["schemas"]["ChoiceAnswer"] | components["schemas"]["ScoreAnswer"] | components["schemas"]["BoxAnswer"];
+                [key: string]: components["schemas"]["NoulAnswer"] | components["schemas"]["ChoiceAnswer"] | components["schemas"]["MultiChoiceAnswer"] | components["schemas"]["ScoreAnswer"] | components["schemas"]["BoxAnswer"];
             };
             /** Model */
             model?: string | null;
@@ -44029,6 +44029,33 @@ export interface components {
         MoyaiConnectStartResponse: {
             /** Connect Url */
             connect_url: string;
+        };
+        /** MultiChoiceAnswer */
+        MultiChoiceAnswer: {
+            /**
+             * Choices
+             * @description The choices at 0.5 or above, in the question's order
+             */
+            choices: string[];
+            /**
+             * Multiple
+             * @constant
+             */
+            multiple: true;
+            /**
+             * Probabilities
+             * @description Each choice's own probability, which need not add up to 1
+             */
+            probabilities: {
+                [key: string]: number;
+            };
+            /**
+             * Type
+             * @constant
+             */
+            type: "choice";
+        } & {
+            [key: string]: unknown;
         };
         /**
          * MutualTLSSecurityScheme
@@ -85985,7 +86012,7 @@ export interface operations {
                         }) | ({
                             /**
                              * Instructions
-                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named image_1, image_2 and so on, in the order they first appear
+                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named litellm_image_1, litellm_image_2 and so on, in the order they appear
                              */
                             instructions: string | {
                                 [key: string]: unknown;
@@ -86179,7 +86206,7 @@ export interface operations {
                             }) | ({
                                 /**
                                  * Instructions
-                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named image_1, image_2 and so on, in the order they first appear
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named litellm_image_1, litellm_image_2 and so on, in the order they appear
                                  */
                                 instructions: string | {
                                     [key: string]: unknown;
@@ -95598,7 +95625,7 @@ export interface operations {
                         }) | ({
                             /**
                              * Instructions
-                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named image_1, image_2 and so on, in the order they first appear
+                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named litellm_image_1, litellm_image_2 and so on, in the order they appear
                              */
                             instructions: string | {
                                 [key: string]: unknown;
@@ -95792,7 +95819,7 @@ export interface operations {
                             }) | ({
                                 /**
                                  * Instructions
-                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named image_1, image_2 and so on, in the order they first appear
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` are named litellm_image_1, litellm_image_2 and so on, in the order they appear
                                  */
                                 instructions: string | {
                                     [key: string]: unknown;

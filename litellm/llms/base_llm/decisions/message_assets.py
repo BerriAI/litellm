@@ -1,6 +1,6 @@
-from collections.abc import Container, Iterable, Mapping, Sequence
-from dataclasses import replace
-from itertools import chain, count
+from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
+from itertools import accumulate, chain, count, islice
 from types import MappingProxyType
 from typing import Final, Literal
 
@@ -23,6 +23,7 @@ IMAGE_ASSET_FORMATS: Final[Mapping[str, Literal["png", "jpg"]]] = MappingProxyTy
     {"image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg"}
 )
 _URL_SAFE_TO_STANDARD_BASE64: Final = str.maketrans("-_", "+/")
+IMAGE_NAME_PREFIX: Final = "litellm_image_"
 
 
 def _image_asset(image_url: str) -> DecisionsAsset | None:
@@ -36,51 +37,64 @@ def _image_asset(image_url: str) -> DecisionsAsset | None:
     )
 
 
-def _image_assets(image_urls: Iterable[str]) -> Mapping[str, DecisionsAsset]:
-    return {url: asset for url in dict.fromkeys(image_urls) if (asset := _image_asset(url)) is not None}
+@dataclass(frozen=True, slots=True)
+class _NamedImage:
+    name: str
+    asset: DecisionsAsset
 
 
-def _image_names(image_assets: Mapping[str, DecisionsAsset], taken: Container[str]) -> Mapping[str, str]:
-    free_names: Final = (name for name in map("image_{}".format, count(1)) if name not in taken)
-    return dict(zip(image_assets, free_names))
+def _free_names(taken: Container[str]) -> Iterator[str]:
+    return (name for name in map(f"{IMAGE_NAME_PREFIX}{{}}".format, count(1)) if name not in taken)
+
+
+def _named_images(image_urls: Sequence[str], taken: Container[str]) -> tuple[_NamedImage | None, ...]:
+    assets: Final = tuple(map(_image_asset, image_urls))
+    names: Final = tuple(islice(_free_names(taken), sum(asset is not None for asset in assets)))
+    ranks: Final = accumulate(int(asset is not None) for asset in assets)
+    return tuple(None if asset is None else _NamedImage(names[rank - 1], asset) for asset, rank in zip(assets, ranks))
 
 
 def _named_assets(
-    request: DecisionsIRRequest, image_assets: Mapping[str, DecisionsAsset], names: Mapping[str, str]
+    request: DecisionsIRRequest, named_images: Iterable[_NamedImage | None]
 ) -> Mapping[str, DecisionsAsset]:
-    return MappingProxyType({**request.assets, **{names[url]: asset for url, asset in image_assets.items()}})
+    return MappingProxyType(
+        {**request.assets, **{image.name: image.asset for image in named_images if image is not None}}
+    )
 
 
-def _part_text(part: OpenAIDecisionInputText | OpenAIDecisionInputImage, names: Mapping[str, str]) -> str:
-    if isinstance(part, OpenAIDecisionInputText):
-        return part.text
-    return names.get(part.image_url, part.image_url)
-
-
-def _message_texts(message: OpenAIDecisionInputMessage, names: Mapping[str, str]) -> tuple[str, ...]:
+def _message_parts(message: OpenAIDecisionInputMessage) -> tuple[str | OpenAIDecisionInputImage, ...]:
     if isinstance(message.content, str):
         return (message.content,)
-    return tuple(_part_text(part, names) for part in message.content if not isinstance(part, OpenAIDecisionInputJSON))
+    return tuple(
+        part.text if isinstance(part, OpenAIDecisionInputText) else part
+        for part in message.content
+        if not isinstance(part, OpenAIDecisionInputJSON)
+    )
 
 
-def _message_image_urls(message: OpenAIDecisionInputMessage) -> tuple[str, ...]:
-    if isinstance(message.content, str):
-        return ()
-    return tuple(part.image_url for part in message.content if isinstance(part, OpenAIDecisionInputImage))
+def _part_text(
+    part: str | OpenAIDecisionInputImage, named_images: Sequence[_NamedImage | None], image_rank: int
+) -> str:
+    if isinstance(part, str):
+        return part
+    named: Final = named_images[image_rank - 1]
+    return part.image_url if named is None else named.name
 
 
 def with_message_images_as_assets(request: DecisionsIRRequest) -> DecisionsIRRequest:
     if not isinstance(request.input, DecisionsIRMessages):
         return request
-    messages: Final = request.input.messages
-    image_assets: Final = _image_assets(chain.from_iterable(map(_message_image_urls, messages)))
-    names: Final = _image_names(image_assets, request.assets)
+    parts: Final = tuple(chain.from_iterable(map(_message_parts, request.input.messages)))
+    named_images: Final = _named_images(
+        tuple(part.image_url for part in parts if isinstance(part, OpenAIDecisionInputImage)), request.assets
+    )
+    image_ranks: Final = accumulate(int(isinstance(part, OpenAIDecisionInputImage)) for part in parts)
     return replace(
         request,
         input=DecisionsIRState(
-            state="\n\n".join(chain.from_iterable(_message_texts(message, names) for message in messages))
+            state="\n\n".join(_part_text(part, named_images, rank) for part, rank in zip(parts, image_ranks))
         ),
-        assets=_named_assets(request, image_assets, names),
+        assets=_named_assets(request, named_images),
     )
 
 
@@ -106,15 +120,15 @@ def _state_naming(state: DecisionsJSON, references: Sequence[str]) -> DecisionsJ
 def with_state_images_as_assets(request: DecisionsIRRequest) -> DecisionsIRRequest:
     if not isinstance(request.input, DecisionsIRState):
         return request
-    image_assets: Final = _image_assets(map(_image_data_url, request.input.images))
-    if not image_assets:
+    named_images: Final = _named_images(tuple(map(_image_data_url, request.input.images)), request.assets)
+    names: Final = tuple(image.name for image in named_images if image is not None)
+    if not names:
         return request
-    names: Final = _image_names(image_assets, request.assets)
     return replace(
         request,
         input=DecisionsIRState(
-            state=_state_naming(request.input.state, tuple(names.values())),
-            images=tuple(image for image in request.input.images if _image_data_url(image) not in image_assets),
+            state=_state_naming(request.input.state, names),
+            images=tuple(image for image, named in zip(request.input.images, named_images) if named is None),
         ),
-        assets=_named_assets(request, image_assets, names),
+        assets=_named_assets(request, named_images),
     )
