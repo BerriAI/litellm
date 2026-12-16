@@ -752,7 +752,10 @@ async def test_litellm_proxy_systemone_goes_to_the_proxy_systemone_endpoint_unch
     [
         (
             "decisions",
-            {"input": "review", "questions": [{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}]},
+            {
+                "input": "review",
+                "questions": [{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+            },
             _OPENAI_PREDICATE_RESPONSE,
         ),
         ("systemone", {"state": "review", "questions": _QUESTIONS}, _RESPONSE),
@@ -797,7 +800,10 @@ async def test_litellm_proxy_calls_pass_on_answers_the_proxy_returns_without_con
                     "type": "choice",
                     "name": "sentiment",
                     "choice": "positive",
-                    "probabilities": [{"value": "positive", "probability": 0.8}, {"value": "negative", "probability": 0.2}],
+                    "probabilities": [
+                        {"value": "positive", "probability": 0.8},
+                        {"value": "negative", "probability": 0.2},
+                    ],
                 }
             ],
         }
@@ -806,7 +812,11 @@ async def test_litellm_proxy_calls_pass_on_answers_the_proxy_returns_without_con
         json={
             **_RESPONSE,
             "answers": {
-                "sentiment": {"type": "choice", "choice": "positive", "probabilities": {"positive": 0.8, "negative": 0.2}}
+                "sentiment": {
+                    "type": "choice",
+                    "choice": "positive",
+                    "probabilities": {"positive": 0.8, "negative": 0.2},
+                }
             },
         }
     )
@@ -2106,9 +2116,7 @@ def test_every_dedicated_decider_provider_ships_a_decisions_mode_cost_map_entry(
     decisions_entries: Final = tuple(
         name
         for name, info in litellm.model_cost.items()
-        if isinstance(info, Mapping)
-        and info.get("litellm_provider") == provider
-        and info.get("mode") == "decisions"
+        if isinstance(info, Mapping) and info.get("litellm_provider") == provider and info.get("mode") == "decisions"
     )
 
     assert decisions_entries, f"a {provider} decider would be health-checked as chat without a Decisions mode entry"
@@ -4609,14 +4617,15 @@ async def test_a_malformed_clip_for_a_model_that_takes_media_is_refused_even_und
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ("decisions", "evaluation"), ids=("decisions", "legacy-evaluation"))
 async def test_media_support_is_read_per_kind_from_the_cost_map(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None, mode: str
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     monkeypatch.setitem(
         litellm.model_cost,
         "typesafe/jev-hears",
-        {"litellm_provider": "typesafe", "mode": "decisions", "supports_audio_input": True},
+        {"litellm_provider": "typesafe", "mode": mode, "supports_audio_input": True},
     )
     route: Final = respx_mock.post("https://example.com/v1/systemone").respond(200, json=dict(_RESPONSE))
     audio: Final = ["data:audio/wav;base64,YQ=="]

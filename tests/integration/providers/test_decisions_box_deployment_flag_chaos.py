@@ -215,7 +215,7 @@ async def test_a_flagged_deployment_recovers_box_answers_after_an_upstream_outag
 _YAML_FLAGS: Final[tuple[tuple[str, str, Mapping[str, JsonValue] | None, bool], ...]] = (
     ("box-yaml-true", "own", {"supports_box_questions": True}, True),
     ("box-yaml-false-on-true-row", "shared", {"supports_box_questions": False}, False),
-    ("box-yaml-true-row", "shared", {"supports_box_questions": True, "mode": "decisions"}, True),
+    ("box-yaml-true-row", "shared", {"supports_box_questions": True, "mode": "evaluation"}, True),
     ("box-yaml-unset-on-true-row", "shared", None, True),
     ("box-yaml-string", "string", {"supports_box_questions": "true"}, False),
 )

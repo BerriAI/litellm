@@ -10380,7 +10380,7 @@ async def ahealth_check(
     """
     from litellm.litellm_core_utils.cached_imports import get_litellm_logging_class
     from litellm.litellm_core_utils.health_check_helpers import HealthCheckHelpers, default_health_check_mode
-    from litellm.types.utils import LIST_BATCHES_SUPPORTED_PROVIDERS
+    from litellm.types.utils import LIST_BATCHES_SUPPORTED_PROVIDERS, normalize_legacy_decisions_mode
 
     # Use cached import helper to lazy-load Logging class (only loads when function is called)
     Logging: Final = get_litellm_logging_class()
@@ -10425,8 +10425,7 @@ async def ahealth_check(
         mode = mode or default_health_check_mode(
             requested_model=requested_model, model=model, custom_llm_provider=custom_llm_provider
         )
-        # Health checks keep the legacy "evaluation" spelling so a pinned older cost map stays healthy.
-        health_mode: Final = "decisions" if mode == "evaluation" else mode
+        health_mode: Final = normalize_legacy_decisions_mode(mode)
         litellm_logging_obj.model = requested_model
         litellm_logging_obj.call_type = {
             "completion": "atext_completion",
