@@ -1372,6 +1372,52 @@ async def test_a_short_scan_finishes_while_a_long_scan_is_still_running(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_long_scans_take_turns_and_a_short_scan_finishes_beside_a_queue_of_them(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    first_long_scan_started: Final = threading.Event()
+    release_long_scans: Final = threading.Event()
+    running_lock: Final = threading.Lock()
+    running: Final[list[int]] = [0]
+    most_long_scans_at_once: Final[list[int]] = [0]
+
+    def scan(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        if lines[0] != "long":
+            return frozenset()
+        with running_lock:
+            running[0] += 1
+            most_long_scans_at_once[0] = max(most_long_scans_at_once[0], running[0])
+        first_long_scan_started.set()
+        release_long_scans.wait(timeout=5)
+        with running_lock:
+            running[0] -= 1
+        return frozenset()
+
+    monkeypatch.setattr(secret_detection, "_scan_lines", scan)
+    guardrail: Final = _guardrail()
+
+    def request(text: str) -> asyncio.Task[None]:
+        return asyncio.create_task(
+            guardrail.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data={"messages": [{"role": "user", "content": text}], "metadata": {}},
+                call_type="completion",
+            )
+        )
+
+    long_requests: Final = [request("long\n" + f"line {number}\n" * 100_000) for number in range(8)]
+    await asyncio.to_thread(first_long_scan_started.wait, 5)
+    await asyncio.wait_for(request("short"), timeout=5)
+    short_finished_before_long_scans: Final = not any(long.done() for long in long_requests)
+    release_long_scans.set()
+    _ = await asyncio.gather(*long_requests)
+
+    assert short_finished_before_long_scans
+    assert most_long_scans_at_once == [1]
+
+
+@pytest.mark.asyncio
 async def test_a_scan_waiting_for_another_config_runs_before_scans_that_arrive_after_it(
     monkeypatch: pytest.MonkeyPatch,
 ):

@@ -60,9 +60,12 @@ _masked_entity_count: ContextVar[Optional[dict[str, int]]] = ContextVar(
     "hide_secrets_masked_entity_count", default=None
 )
 
-# Scans run off the event loop. A few threads let short scans finish beside a long one, and more would take the
-# interpreter from the event loop for longer.
-_scan_executor: Final = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hide-secrets-scan")
+# Scans run off the event loop. Long texts are scanned one at a time, as they were on the event loop, because
+# overlapping them only makes each one slower. The threads that wait for that turn are idle, so there are enough
+# of them for short scans to keep finishing beside a queue of long ones.
+_scan_executor: Final = ThreadPoolExecutor(max_workers=32, thread_name_prefix="hide-secrets-scan")
+_LONG_SCAN_CHARS: Final = 50_000
+_long_scan_turn: Final = threading.Lock()
 
 
 class _SharedScanSettings:
@@ -689,7 +692,10 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
             if digest in self._clean_scans:
                 self._clean_scans.move_to_end(digest)
                 return []
-        with _scan_settings(self.user_defined_detect_secrets_config or _default_detect_secrets_config):
+        with (
+            _long_scan_turn if len(message_content) > _LONG_SCAN_CHARS else contextlib.nullcontext(),
+            _scan_settings(self.user_defined_detect_secrets_config or _default_detect_secrets_config),
+        ):
             found: Final = _scan_lines(
                 (*message_content.splitlines(), *_quoted_assignments(message_content))
             )
