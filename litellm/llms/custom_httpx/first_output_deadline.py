@@ -4,7 +4,7 @@ import functools
 import socket
 import threading
 import time
-from collections.abc import Callable, Generator, Mapping, MutableMapping
+from collections.abc import Callable, Generator, Iterator, Mapping, MutableMapping
 from contextvars import ContextVar
 from typing import Final, TypeVar, cast  # noqa: TID251  # httpcore's get_extra_info returns Any
 
@@ -36,6 +36,21 @@ def shut_down_connection(response: httpx.Response) -> None:
             socket.socket.shutdown(connection, socket.SHUT_RDWR)
 
 
+class _ReleasedAfter(httpx.SyncByteStream):
+    __slots__ = ("_inner", "_release")
+
+    def __init__(self, inner: httpx.SyncByteStream, release: Callable[[], None]) -> None:
+        self._inner: Final = inner
+        self._release: Final = release
+
+    def __iter__(self) -> Iterator[bytes]:
+        return iter(self._inner)
+
+    def close(self) -> None:
+        self._release()
+        self._inner.close()
+
+
 class _OpenedResponses:
     __slots__ = ("_cancels", "_cut", "_guard", "_open", "_settled")
 
@@ -47,9 +62,19 @@ class _OpenedResponses:
         self._cut: bool = False
 
     def record(self, response: httpx.Response) -> None:
+        stream: Final = response.stream
+        if not response.http_version.startswith("HTTP/1.") or not isinstance(stream, httpx.SyncByteStream):
+            return
         with self._guard:
-            if not self._settled:
-                self._open = (*(opened for opened in self._open if not opened.is_closed), response)
+            if self._settled or response.is_closed or any(opened is response for opened in self._open):
+                return
+            self._open = (*self._open, response)
+        released: Final = _ReleasedAfter(stream, functools.partial(self._forget, response))
+        response.stream = released  # rebind-ok: a close must stop a cut from reaching its connection first
+
+    def _forget(self, response: httpx.Response) -> None:
+        with self._guard:
+            self._open = tuple(opened for opened in self._open if opened is not response)
 
     def record_stream(self, cancel: Callable[[], None]) -> bool:
         with self._guard:
@@ -57,14 +82,22 @@ class _OpenedResponses:
                 self._cancels = (*self._cancels, cancel)
             return self._cut
 
-    def settle(self, *, cut: bool) -> tuple[tuple[httpx.Response, ...], tuple[Callable[[], None], ...]]:
+    def settle(self) -> None:
         with self._guard:
-            opened: Final = (self._open, self._cancels)
             self._open = ()
             self._cancels = ()
             self._settled = True
-            self._cut = self._cut or cut
-            return opened
+
+    def cut(self) -> tuple[Callable[[], None], ...]:
+        with self._guard:
+            for response in self._open:
+                shut_down_connection(response)
+            cancels: Final = self._cancels
+            self._open = ()
+            self._cancels = ()
+            self._settled = True
+            self._cut = True
+            return cancels
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -81,13 +114,10 @@ class FirstOutputDue:
             cancel()
 
     def settle(self) -> None:
-        _ = self._opened.settle(cut=False)
+        self._opened.settle()
 
     def cut(self) -> None:
-        responses, cancels = self._opened.settle(cut=True)
-        for response in responses:
-            shut_down_connection(response)
-        for cancel in cancels:
+        for cancel in self._opened.cut():
             cancel()
 
 
@@ -100,6 +130,10 @@ def call_due_by(due: FirstOutputDue, call: Callable[[], _T]) -> _T:
         return call()
     finally:
         _DUE.reset(token)
+
+
+def drop_first_output_deadline() -> None:
+    _ = _DUE.set(None)
 
 
 @contextlib.contextmanager

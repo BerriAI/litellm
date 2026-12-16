@@ -30,9 +30,11 @@ import concurrent.futures
 import contextlib
 import contextvars
 import dataclasses
+import functools
 import itertools
 import json
 import math
+import queue
 import threading
 import time
 import traceback
@@ -81,6 +83,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     get_hidden_params_dict,
     replace_complexity_router_headers,
 )
+from litellm.litellm_core_utils.asyncify import can_block_current_thread, handing_human_steps_to
 from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
     as_object_list,
@@ -99,7 +102,12 @@ from litellm.llms.anthropic.chat.handler import ModelResponseIterator as Anthrop
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, is_signed_or_visible_thinking_block
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
-from litellm.llms.custom_httpx.first_output_deadline import FirstOutputDue, call_due_by, shut_down_connection
+from litellm.llms.custom_httpx.first_output_deadline import (
+    FirstOutputDeadlinePassed,
+    FirstOutputDue,
+    call_due_by,
+    drop_first_output_deadline,
+)
 from litellm.llms.custom_httpx.stream_close import (
     AsyncStreamCleanup,
     AsyncStreamCloser,
@@ -417,6 +425,7 @@ def _record_now(recording: Callable[[], object]) -> None:
 
 
 _ItemT = TypeVar("_ItemT")
+_StepT = TypeVar("_StepT")
 
 
 async def _anext_before(
@@ -688,6 +697,36 @@ class _FirstOutputReadAbandoned(BaseException):
     pass
 
 
+def _settle(done: concurrent.futures.Future[_ItemT], step: Callable[[], _ItemT]) -> None:
+    try:
+        value: Final = step()
+    except BaseException as error:  # noqa: BLE001  # handed to the thread waiting on the step, which raises it
+        done.set_exception(error)
+        return
+    done.set_result(value)
+
+
+def _run_human_steps(wakes: "queue.SimpleQueue[Callable[[], None] | None]") -> None:
+    for wake in iter(wakes.get, None):
+        wake()
+
+
+def _waited_for_a_human(
+    answer: concurrent.futures.Future[_ItemT], wakes: "queue.SimpleQueue[Callable[[], None] | None]", deadline: float
+) -> bool:
+    if answer.done():
+        return False
+    try:
+        wake: Final = wakes.get(timeout=max(0.0, deadline - time.monotonic()))
+    except queue.Empty:
+        return False
+    if wake is None:
+        return False
+    wake()
+    _run_human_steps(wakes)
+    return True
+
+
 def _call_before(
     call: Callable[[], _ItemT],
     deadline: float,
@@ -699,10 +738,26 @@ def _call_before(
         close_late(None)
         raise _FirstOutputReadAbandoned
     answer: Final[concurrent.futures.Future[_ItemT]] = concurrent.futures.Future()
+    wakes: Final = queue.SimpleQueue[Callable[[], None] | None]()
+    abandoned: Final[concurrent.futures.Future[None]] = concurrent.futures.Future()
+    caller_can_wait_for_a_human: Final = can_block_current_thread()
 
-    def read() -> None:
+    def on_the_callers_thread(step: Callable[[], _StepT]) -> _StepT:
+        done: Final[concurrent.futures.Future[_StepT]] = concurrent.futures.Future()
+        abandoned.add_done_callback(lambda _abandoned: done.cancel())
+        wakes.put(functools.partial(_settle, done, step))
         try:
-            value: Final = call()
+            _ = done.exception()
+        except concurrent.futures.CancelledError:
+            raise FirstOutputDeadlinePassed("The first output deadline passed before a human could be asked") from None
+        drop_first_output_deadline()
+        return done.result()
+
+    def answer_the_caller() -> None:
+        try:
+            value: Final = (
+                handing_human_steps_to(on_the_callers_thread, call) if caller_can_wait_for_a_human else call()
+            )
         except BaseException as error:  # noqa: BLE001  # handed to the waiting thread, which raises it
             if answer.set_running_or_notify_cancel():
                 answer.set_exception(error)
@@ -714,9 +769,17 @@ def _call_before(
         else:
             close_late(value)
 
+    def read() -> None:
+        try:
+            answer_the_caller()
+        finally:
+            wakes.put(None)
+
     threading.Thread(target=contextvars.copy_context().run, args=(read,), daemon=True).start()
-    _ = concurrent.futures.wait((answer,), timeout=max(0.0, deadline - time.monotonic()))
+    if _waited_for_a_human(answer, wakes, deadline):
+        return answer.result()
     if answer.cancel() or (answer.exception() is not None and time.monotonic() >= deadline):
+        abandoned.set_result(None)
         cut()
         raise _FirstOutputReadAbandoned
     return answer.result()
@@ -743,13 +806,7 @@ class _FirstOutputGate:
     stream: CustomStreamWrapper
 
     def __next__(self) -> object:
-        return _call_before(lambda: next(self.source), self.due.at, self._cut, lambda _late: self.stream.close())
-
-    def _cut(self) -> None:
-        self.due.cut()
-        response: Final = _source_response(self.source)
-        if response is not None:
-            shut_down_connection(response)
+        return _call_before(lambda: next(self.source), self.due.at, self.due.cut, lambda _late: self.stream.close())
 
     def close(self) -> None:
         close_if_supported(self.source)
@@ -764,7 +821,11 @@ def _read_through_gate(stream: CustomStreamWrapper, due: FirstOutputDue) -> _Fir
     source: Final = cast("object", stream.completion_stream)  # cast-ok: an untyped attribute
     if not isinstance(source, Iterator):
         return _read_until(iter(stream), _chat_chunk_is_output)
-    gate: Final = _FirstOutputGate(cast("Iterator[object]", source), due, stream)  # cast-ok: a provider's chunks
+    chunks: Final = cast("Iterator[object]", source)  # cast-ok: a provider's chunks
+    response: Final = _source_response(chunks)
+    if response is not None:
+        due.record(response)
+    gate: Final = _FirstOutputGate(chunks, due, stream)
     stream.completion_stream = gate  # rebind-ok: the stream reads its provider through the deadline
     taken: Final = _read_until(iter(stream), _chat_chunk_is_output)
     if stream.completion_stream is gate:

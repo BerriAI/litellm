@@ -402,6 +402,40 @@ def test_a_cut_leaves_the_other_streams_on_its_http2_connection_whole(socket_dir
         cut.close()
 
 
+def _serve_two_answers_on_one_connection(listener: socket.socket, finish_second: threading.Event) -> None:
+    def serve() -> None:
+        connection = listener.accept()[0]
+        with connection:
+            _ = connection.recv(65536)
+            connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nimage")
+            _ = connection.recv(65536)
+            connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nwhole ")
+            _ = finish_second.wait(5)
+            connection.sendall(b"answer")
+
+    threading.Thread(target=serve, daemon=True).start()
+
+
+def test_a_cut_leaves_whole_a_request_reusing_a_connection_its_call_already_handed_back(socket_dir: Path) -> None:
+    path: Final = socket_dir / "provider.sock"
+    finish_other: Final = threading.Event()
+    with (
+        _listening(path) as listener,
+        httpx.Client(
+            transport=httpx.HTTPTransport(uds=str(path)), timeout=5, event_hooks=first_output_deadline_hooks()
+        ) as client,
+    ):
+        _serve_two_answers_on_one_connection(listener, finish_other)
+        due: Final = _due(time.monotonic() + _FAR_OFF)
+        handed_back: Final = call_due_by(due, lambda: client.get(_PROVIDER_URL))
+        other: Final = client.send(client.build_request("GET", _PROVIDER_URL), stream=True)
+        due.cut()
+        finish_other.set()
+
+        assert other.read() == b"whole answer"
+        assert other.extensions["network_stream"] is handed_back.extensions["network_stream"]
+
+
 def test_a_request_left_waiting_for_a_stream_on_a_full_http2_connection_past_its_first_output_deadline_is_never_sent(
     socket_dir: Path,
 ) -> None:

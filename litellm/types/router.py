@@ -636,7 +636,7 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     timeout: float | str | httpx.Timeout | SDKTimeout | None = None  # if str, pass in as os.environ/
     # read timeout of a live stream, a faked stream takes the longer of this and timeout. If str, pass in as os.environ/
     stream_timeout: float | str | None = None
-    # time to first model output on async streams, excluding lifecycle and keepalive frames
+    # time to first model output, not counting lifecycle or keepalive frames, on all but sync or background responses
     stream_ttft_timeout: float | str | None = None
     keepalive_timeout: (
         Annotated[

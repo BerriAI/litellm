@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import gc
 import io
 import itertools
@@ -42,13 +43,14 @@ from litellm.interactions.streaming_iterator import (
     InteractionsAPIStreamingIterator,
     SyncInteractionsAPIStreamingIterator,
 )
+from litellm.litellm_core_utils.asyncify import can_block_current_thread, wait_for_a_human
 from litellm.litellm_core_utils.audio_utils.transcription_streaming import LoggingAsyncTranscriptionStream
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicStreamIterator
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
-from litellm.llms.custom_httpx.first_output_deadline import first_output_deadline_hooks
+from litellm.llms.custom_httpx.first_output_deadline import first_output_deadline_hooks, first_output_miss_or
 from litellm.llms.custom_httpx.sse_lines import iter_sse_lines
 from litellm.llms.custom_httpx.stream_close import (
     AsyncStreamThatClosesItsResponse,
@@ -68,6 +70,7 @@ from litellm.router_python_host import python_host
 from litellm.router_rust.core import RustCore
 from litellm.router_rust.invoke.streaming import (
     FirstOutputDeadline,
+    FirstOutputMissed,
     StreamAttempt,
     SyncFirstOutputDeadline,
     _chat_cache_read_tokens,
@@ -1518,6 +1521,93 @@ def test_a_sync_chat_stream_cut_at_its_first_output_deadline_shuts_down_a_connec
 
         assert readable, "the connection stays open 2s past the 1s deadline while its upstream is silent"
         assert upstream.recv(1) == b""
+
+
+class _NeedsAHuman(Exception):
+    pass
+
+
+def _logs_in_then_reads_its_deadline(login_ran_on: "queue.SimpleQueue[threading.Thread]", seconds: float) -> object:
+    def log_in() -> str:
+        login_ran_on.put(threading.current_thread())
+        time.sleep(seconds)
+        return "token"
+
+    if not can_block_current_thread():
+        raise _NeedsAHuman
+    token: Final = wait_for_a_human(log_in)
+    probe: Final = ValueError(token)
+    return first_output_miss_or(probe) is probe
+
+
+def test_a_sync_call_that_stops_for_a_human_runs_that_step_on_its_waiting_main_thread_and_is_not_cut_after_it(
+    stream_attempt: StreamAttempt,
+) -> None:
+    login_ran_on: Final = queue.SimpleQueue[threading.Thread]()
+
+    answered: Final = answered_before_sync(
+        lambda: _logs_in_then_reads_its_deadline(login_ran_on, 0.6), _deadline_in(stream_attempt, 0.2), stream_attempt
+    )
+
+    assert answered is True
+    assert login_ran_on.get_nowait() is threading.main_thread()
+
+
+class _LoginFailed(Exception):
+    pass
+
+
+def test_a_sync_call_whose_human_step_fails_after_its_deadline_raises_that_failure_and_not_a_timeout(
+    stream_attempt: StreamAttempt,
+) -> None:
+    def log_in() -> str:
+        time.sleep(0.6)
+        raise _LoginFailed
+
+    def call() -> str:
+        if not can_block_current_thread():
+            raise _NeedsAHuman
+        return wait_for_a_human(log_in)
+
+    with pytest.raises(_LoginFailed):
+        _ = answered_before_sync(call, _deadline_in(stream_attempt, 0.2), stream_attempt)
+
+
+def test_a_sync_call_on_a_worker_thread_still_cannot_stop_for_a_human(stream_attempt: StreamAttempt) -> None:
+    login_ran_on: Final = queue.SimpleQueue[threading.Thread]()
+    worker: Final = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+
+    with worker, pytest.raises(_NeedsAHuman):
+        worker.submit(
+            answered_before_sync,
+            lambda: _logs_in_then_reads_its_deadline(login_ran_on, 0),
+            _deadline_in(stream_attempt, 5),
+            stream_attempt,
+        ).result()
+    assert login_ran_on.empty()
+
+
+def test_a_sync_call_that_asks_for_a_human_after_its_deadline_passed_is_cut_and_never_asks(
+    stream_attempt: StreamAttempt,
+) -> None:
+    login_ran_on: Final = queue.SimpleQueue[threading.Thread]()
+    asked: Final = queue.SimpleQueue[BaseException | object]()
+
+    def call() -> object:
+        time.sleep(0.5)
+        try:
+            outcome: Final = _logs_in_then_reads_its_deadline(login_ran_on, 0)
+        except BaseException as error:
+            asked.put(error)
+            raise
+        asked.put(outcome)
+        return outcome
+
+    answered: Final = answered_before_sync(call, _deadline_in(stream_attempt, 0.2), stream_attempt)
+
+    assert isinstance(answered, FirstOutputMissed)
+    assert isinstance(asked.get(timeout=5), httpx.TimeoutException)
+    assert login_ran_on.empty()
 
 
 def test_a_sync_chat_stream_first_read_after_its_first_output_deadline_shuts_down_a_connection_its_call_opened(
