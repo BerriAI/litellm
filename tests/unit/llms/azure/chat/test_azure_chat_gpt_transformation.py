@@ -457,6 +457,17 @@ class TestAzureToolSchemaCombinatorFlattening:
         assert request["temperature"] == 0.2
 
 
+def test_azure_chat_forwards_service_tier_with_drop_params() -> None:
+    optional_params: Final = get_optional_params(
+        model="gpt-4.1",
+        custom_llm_provider="azure",
+        service_tier="priority",
+        drop_params=True,
+    )
+
+    assert optional_params.get("service_tier") == "priority", optional_params
+
+
 @pytest.mark.parametrize("tool_choice", ["none", "auto"])
 def test_azure_drops_tool_choice_without_tools_or_functions(tool_choice: str) -> None:
     optional_params = {"tool_choice": tool_choice, "temperature": 0.2}
