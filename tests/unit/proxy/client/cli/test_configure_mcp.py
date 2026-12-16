@@ -505,11 +505,11 @@ def test_a_gateway_that_lists_only_names_with_a_slash_writes_nothing_and_reports
 
     output: Final = capsys.readouterr().out
     assert not tools.claude.exists() and not tools.codex.exists()
-    assert "Skipped team/wiki" in output and "Credential" not in output
+    assert "Skipped team/wiki" in output and "Credential" not in output and "beyond that one server" not in output
 
 
-@pytest.mark.parametrize("name", [".", ".."])
-def test_a_name_of_dots_is_skipped_since_its_url_would_reach_another_gateway_route(
+@pytest.mark.parametrize("name", [".", "..", "sse", "docs,wiki"])
+def test_a_name_whose_url_the_gateway_would_route_beyond_that_server_is_skipped(
     tools: _Tools, capsys: pytest.CaptureFixture[str], name: str
 ) -> None:
     configure_mcp_servers(
@@ -522,7 +522,7 @@ def test_a_name_of_dots_is_skipped_since_its_url_would_reach_another_gateway_rou
 
     assert list(tools.claude_servers()) == ["docs"]
     assert list(tools.codex_servers()) == ["docs"]
-    assert f"Skipped {name}, since a URL segment of '.' or '..' reaches another route." in capsys.readouterr().out
+    assert f"Skipped {name}, since the gateway would route that URL beyond that one server." in capsys.readouterr().out
 
 
 def test_a_name_codex_would_not_load_is_written_for_claude_code_only_and_named_in_the_output(

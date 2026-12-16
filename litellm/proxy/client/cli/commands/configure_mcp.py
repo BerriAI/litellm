@@ -52,7 +52,7 @@ _CLAUDE_OWNED: Final = frozenset(("type", "url", "headers", "headersHelper"))
 _CODEX_OWNED: Final = frozenset(("url", "http_headers", "http_headers_helper"))
 _HELPER_MIN_CODEX: Final = (0, 148, 0)
 _WIDE_NAMES_MIN_CODEX: Final = (0, 152, 0)
-_DOT_SEGMENTS: Final = frozenset((".", ".."))
+_MISROUTED_NAMES: Final = frozenset((".", "..", "sse"))
 _GET_WITHOUT_REDIRECTS: Final = partial(requests.get, allow_redirects=False)
 
 
@@ -391,15 +391,15 @@ def configure_mcp_servers(
         click.echo(f"{gateway} lists no MCP servers this credential can reach. Nothing was written.")
         return
     unroutable: Final = tuple(name for name in listed if "/" in name)
-    dot_segments: Final = tuple(name for name in listed if name in _DOT_SEGMENTS)
+    misrouted: Final = tuple(name for name in listed if name in _MISROUTED_NAMES or "," in name)
     if unroutable:
         click.echo(f"Skipped {', '.join(unroutable)}, since the gateway rejects non-admin keys on MCP names with '/'.")
-    if dot_segments:
-        click.echo(f"Skipped {', '.join(dot_segments)}, since a URL segment of '.' or '..' reaches another route.")
+    if misrouted:
+        click.echo(f"Skipped {', '.join(misrouted)}, since the gateway would route that URL beyond that one server.")
     urls: Final = {
         name: f"{gateway}/{quote(name, safe='')}/mcp"
         for name in listed
-        if name not in unroutable and name not in dot_segments
+        if name not in unroutable and name not in misrouted
     }
     plans: Final = _plans(urls, credential, codex_version, codex_login) if urls else ()
     for plan in plans:
