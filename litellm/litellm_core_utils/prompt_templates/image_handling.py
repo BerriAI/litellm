@@ -264,8 +264,7 @@ _MAX_GZIP_MEMBERS: Final = 1024
 _MAX_WIRE_BYTES_PER_LIMIT_BYTE: Final = 2
 _DECODE_CPU_GRACE_SECONDS: Final = 0.25
 _MIN_DECODED_BYTES_PER_CPU_SECOND: Final = 50 * 1024 * 1024
-_DECODE_CPU_SECONDS_PER_READ: Final = 50e-6
-_LAYER_SLICE_BYTES: Final = 64 * 1024
+_DECODE_INPUT_BYTES: Final = 64 * 1024
 _BROTLI_OUTPUT_SLICE_BYTES: Final = 16 * 1024
 _CODINGS_NEEDING_A_PACKAGE: Final = frozenset({"br", "zstd"})
 _LZW_CODINGS: Final = frozenset({"compress", "x-compress"})
@@ -549,7 +548,6 @@ def _without_lzw_body(response: Response, decoded: bytes) -> bytes:
 class _DecodeBudget:
     cpu_seconds: float = 0.0
     decoded_bytes: int = 0
-    reads: int = 0
 
     def __call__(
         self, decode: Callable[[bytes, int], _Decoded], chunk: bytes, limit: int, *, credited: bool = True
@@ -558,43 +556,34 @@ class _DecodeBudget:
         decoded: Final = decode(chunk, limit)
         self.cpu_seconds += time.thread_time() - started
         self.decoded_bytes += len(decoded.data) if credited else 0
-        self.reads += 1
         if self.cpu_seconds > self._allowed_cpu_seconds():
             raise litellm.ImageFetchError("Error: Decoding the compressed media body took too much CPU time")
         return decoded
 
     def _allowed_cpu_seconds(self) -> float:
-        return (
-            _DECODE_CPU_GRACE_SECONDS
-            + self.decoded_bytes / _MIN_DECODED_BYTES_PER_CPU_SECOND
-            + self.reads * _DECODE_CPU_SECONDS_PER_READ
-        )
+        return _DECODE_CPU_GRACE_SECONDS + self.decoded_bytes / _MIN_DECODED_BYTES_PER_CPU_SECOND
 
 
 @dataclass(slots=True)
-class _WireLimited:
-    decode: Callable[[bytes, int], _Decoded]
+class _WireCap:
     max_wire_bytes: int
-    budget: _DecodeBudget
     wire_bytes: int = 0
 
-    def __call__(self, chunk: bytes, limit: int) -> _Decoded:
+    def __call__(self, chunk: bytes) -> bytes:
         if self.wire_bytes > self.max_wire_bytes:
             raise litellm.ImageFetchError(
                 f"Error: The compressed media body is larger than {self.max_wire_bytes} bytes"
             )
         self.wire_bytes += len(chunk)
-        return self.budget(self.decode, chunk, limit)
+        return chunk
 
 
 def _streaming_decoder(
-    codings: tuple[str, ...], first_chunk: bytes, max_bytes: int, budget: _DecodeBudget
+    codings: tuple[str, ...], first_chunk: bytes, budget: _DecodeBudget
 ) -> Callable[[bytes, int], _Decoded]:
     match codings:
         case (coding,):
-            return _WireLimited(
-                _LAYER_DECODERS[coding](first_chunk), _MAX_WIRE_BYTES_PER_LIMIT_BYTE * max_bytes, budget
-            )
+            return partial(budget, _LAYER_DECODERS[coding](first_chunk))
         case _:
             return _identity_prefix
 
@@ -612,7 +601,7 @@ def _decoded_layer(data: bytes, coding: str, max_bytes: int, budget: _DecodeBudg
     if len(data) >= max_bytes:
         return data
     decode: Final = _LAYER_DECODERS[coding](data)
-    slices: Final = (data[start : start + _LAYER_SLICE_BYTES] for start in range(0, len(data), _LAYER_SLICE_BYTES))
+    slices: Final = (data[start : start + _DECODE_INPUT_BYTES] for start in range(0, len(data), _DECODE_INPUT_BYTES))
     return _decoded_prefix(lambda piece, limit: budget(decode, piece, limit, credited=credited), slices, max_bytes)
 
 
@@ -638,6 +627,17 @@ def _chunks_before(chunks: Iterable[bytes], deadline: float) -> Iterator[bytes]:
         yield chunk
 
 
+def _batched_reads(chunks: Iterable[bytes], batch_bytes: int) -> Iterator[bytes]:
+    batch: Final = bytearray()
+    for chunk in chunks:
+        batch.extend(chunk)
+        if len(batch) >= batch_bytes:
+            yield bytes(batch)
+            batch.clear()
+    if batch:
+        yield bytes(batch)
+
+
 def _leading_bytes(chunks: Iterator[bytes]) -> bytes:
     first: Final = next(chunks, b"")
     return first + next(chunks, b"") if 0 < len(first) < _COMPRESSION_HEADER_SIZE else first
@@ -646,12 +646,14 @@ def _leading_bytes(chunks: Iterator[bytes]) -> bytes:
 def _body_within(response: Response, max_bytes: int, deadline: float) -> bytes:
     if response.is_stream_consumed:
         return response.content[:max_bytes]
-    chunks: Final = _chunks_before(response.iter_raw(), deadline)
+    wire_cap: Final = _WireCap(_MAX_WIRE_BYTES_PER_LIMIT_BYTE * max_bytes)
+    chunks: Final = map(wire_cap, _chunks_before(response.iter_raw(), deadline))
     first: Final = _leading_bytes(chunks)
     codings: Final = _content_codings(response, first)
     budget: Final = _DecodeBudget()
-    decode: Final = _streaming_decoder(codings, first, max_bytes, budget)
-    body: Final = _decoded_prefix(decode, chain((first,), chunks), max_bytes)
+    decode: Final = _streaming_decoder(codings, first, budget)
+    reads: Final = chain((first,), _batched_reads(chunks, min(_DECODE_INPUT_BYTES, max_bytes)))
+    body: Final = _decoded_prefix(decode, reads, max_bytes)
     return _without_lzw_body(response, _decoded_layers(codings, body, max_bytes, budget))
 
 
@@ -685,19 +687,32 @@ async def _starting_with(first: bytes, rest: AsyncIterator[bytes]) -> AsyncItera
         yield chunk
 
 
+async def _async_batched_reads(chunks: AsyncIterator[bytes], batch_bytes: int) -> AsyncIterator[bytes]:
+    batch: Final = bytearray()
+    async for chunk in chunks:
+        batch.extend(chunk)
+        if len(batch) >= batch_bytes:
+            yield bytes(batch)
+            batch.clear()
+    if batch:
+        yield bytes(batch)
+
+
 async def _async_leading_bytes(chunks: AsyncIterator[bytes]) -> bytes:
     first: Final = await anext(chunks, b"")
     return first + await anext(chunks, b"") if 0 < len(first) < _COMPRESSION_HEADER_SIZE else first
 
 
 async def _async_decoded_prefix(response: Response, max_bytes: int) -> bytes:
-    chunks: Final = response.aiter_raw()
+    wire_cap: Final = _WireCap(_MAX_WIRE_BYTES_PER_LIMIT_BYTE * max_bytes)
+    chunks: Final = (wire_cap(chunk) async for chunk in response.aiter_raw())
     first: Final = await _async_leading_bytes(chunks)
     codings: Final = _content_codings(response, first)
     budget: Final = _DecodeBudget()
-    decode: Final = _streaming_decoder(codings, first, max_bytes, budget)
+    decode: Final = _streaming_decoder(codings, first, budget)
+    reads: Final = _starting_with(first, _async_batched_reads(chunks, min(_DECODE_INPUT_BYTES, max_bytes)))
     body: Final = bytearray()
-    async for decoded in (decode(chunk, max_bytes - len(body)) async for chunk in _starting_with(first, chunks)):
+    async for decoded in (decode(chunk, max_bytes - len(body)) async for chunk in reads):
         body.extend(decoded.data)
         if decoded.finished or len(body) >= max_bytes:
             break
