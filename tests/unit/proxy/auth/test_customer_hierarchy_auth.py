@@ -1,6 +1,6 @@
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -11,19 +11,22 @@ import litellm
 import litellm.proxy.proxy_server as ps
 from litellm.caching.dual_cache import DualCache
 from litellm.models.budget import BudgetLimit
-from litellm.proxy._types import ProxyException
+from litellm.proxy._types import JWTIssuerConfig, LiteLLM_JWTAuth, ProxyException
 from litellm.proxy.auth.customer_hierarchy_auth import (
     CUSTOMER_MEMBER_ID_HEADER,
     CUSTOMER_ORG_ALIAS_HEADER,
     CUSTOMER_TEAM_ID_HEADER,
     AmbiguousOrganizationAlias,
+    CustomerBudgetExceededError,
+    CustomerIdentityHeaderNames,
+    check_customer_hierarchy_access,
     check_customer_hierarchy_budget,
     check_customer_hierarchy_key_scope,
     check_customer_hierarchy_model_access,
     check_customer_hierarchy_windows,
     customer_hierarchy_from_member_row,
     customer_identity_from_headers,
-    customer_member_id_from_headers,
+    customer_identity_from_request,
     forget_customer_organization_aliases,
     get_customer_hierarchy,
     get_customer_organization_hierarchy,
@@ -40,7 +43,7 @@ from litellm.types.proxy.auth.customer_hierarchy import (
     CustomerRequestIdentity,
     CustomerScopeAuth,
 )
-from litellm.types.proxy.management_endpoints.customer_hierarchy import CustomerMember
+from litellm.types.proxy.management_endpoints.customer_hierarchy import CustomerMember, Organization
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
 NOW: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -176,6 +179,24 @@ def _row(
             {"customer_team_id": "team-1", "parent_org_id": "org-1", "spend": team_spend, "budget": team_budget},
         ),
     }
+
+
+def test_customer_display_names_come_from_the_resolved_rows() -> None:
+    hierarchy: Final = customer_hierarchy_from_member_row(
+        {
+            "customer_member_id": "customer-member-1",
+            "alias": "Customer member display",
+            "parent_team_ids": ["customer-team-1"],
+            "teams": [{"customer_team_id": "customer-team-1", "alias": "Customer team display"}],
+            "parent_org": {"customer_org_id": "customer-org-1", "alias": "Customer org display"},
+        },
+        NOW,
+    )
+    assert (hierarchy.customer_org_alias, hierarchy.customer_team_alias, hierarchy.customer_member_alias) == (
+        "Customer org display",
+        "Customer team display",
+        "Customer member display",
+    )
 
 
 def _scopes(hierarchy: CustomerHierarchyAuth) -> Mapping[str, CustomerScopeAuth]:
@@ -352,7 +373,9 @@ def test_model_access_requires_every_level_with_an_allowlist_to_permit_the_model
 def test_member_header_is_read_case_insensitively_and_blank_values_are_ignored(
     headers: Mapping[str, object] | None, expected: str | None
 ) -> None:
-    assert customer_member_id_from_headers(headers) == expected
+    assert customer_identity_from_headers(headers) == (
+        CustomerRequestIdentity(customer_member_id=expected) if expected is not None else None
+    )
 
 
 class _MemberTable:
@@ -464,11 +487,39 @@ class _Registrar:
         )
 
 
+class _OrganizationRegistrar:
+    """Stands in for ensure_customer_organization: records the alias and adds the organization row, or fails."""
+
+    def __init__(self, organizations: _OrganizationTable, failure: Failure | None = None) -> None:
+        self.organizations = organizations
+        self.failure = failure
+        self.calls: tuple[str, ...] = ()
+
+    async def __call__(self, alias: str, prisma_client: object) -> Organization | Failure:
+        self.calls = (*self.calls, alias)
+        if self.failure is not None:
+            return self.failure
+        self.organizations.rows = (*self.organizations.rows, _organization(alias, org_id=alias))
+        return Organization.model_validate(
+            {
+                "customer_org_id": alias,
+                "alias": alias,
+                "member_count": 0,
+                "created_at": NOW,
+                "created_by": "x",
+                "updated_at": NOW,
+                "updated_by": "x",
+            }
+        )
+
+
 def _resolve(
     prisma: _Prisma,
     identity: CustomerRequestIdentity,
     route: str = "/chat/completions",
     register: _Registrar | None = None,
+    key_metadata: Mapping[str, object] | None = None,
+    register_organization: _OrganizationRegistrar | None = None,
 ):
     return resolve_customer_hierarchy(
         identity=identity,
@@ -477,7 +528,11 @@ def _resolve(
         llm_router=None,
         request_model="gpt-4o",
         route=route,
+        key_metadata=key_metadata,
         register=register if register is not None else _Registrar(_MemberTable({}), Failure(ErrorCode.NOT_FOUND)),
+        register_organization=register_organization
+        if register_organization is not None
+        else _OrganizationRegistrar(_OrganizationTable(), Failure(ErrorCode.NOT_FOUND)),
     )
 
 
@@ -496,27 +551,26 @@ async def test_hierarchy_is_loaded_once_and_then_served_from_the_cache() -> None
 
 
 @pytest.mark.asyncio
-async def test_resolution_refuses_an_unknown_member_and_a_proxy_without_a_database() -> None:
+async def test_an_unknown_member_or_a_proxy_without_a_database_runs_the_request_untracked() -> None:
     cache: Final = UserApiKeyCache()
-    with pytest.raises(ProxyException) as missing:
-        await resolve_customer_hierarchy(
-            identity=CustomerRequestIdentity(customer_member_id="ghost"),
-            prisma_client=_Prisma(_MemberTable({})),  # pyright: ignore[reportArgumentType]  # test double
-            user_api_key_cache=cache,
-            llm_router=None,
-            request_model="gpt-4o",
-            route="/chat/completions",
-        )
-    assert missing.value.code == "401"
-    with pytest.raises(ProxyException):
-        await resolve_customer_hierarchy(
-            identity=CustomerRequestIdentity(customer_member_id="member-1"),
-            prisma_client=None,
-            user_api_key_cache=cache,
-            llm_router=None,
-            request_model="gpt-4o",
-            route="/chat/completions",
-        )
+    untracked: Final = await resolve_customer_hierarchy(
+        identity=CustomerRequestIdentity(customer_member_id="ghost"),
+        prisma_client=_Prisma(_MemberTable({})),  # pyright: ignore[reportArgumentType]  # test double
+        user_api_key_cache=cache,
+        llm_router=None,
+        request_model="gpt-4o",
+        route="/chat/completions",
+    )
+    assert untracked is None
+    without_database: Final = await resolve_customer_hierarchy(
+        identity=CustomerRequestIdentity(customer_member_id="member-1"),
+        prisma_client=None,
+        user_api_key_cache=cache,
+        llm_router=None,
+        request_model="gpt-4o",
+        route="/chat/completions",
+    )
+    assert without_database is None
 
 
 @pytest.mark.asyncio
@@ -540,7 +594,7 @@ async def test_resolution_enforces_budget_on_model_routes_but_not_on_info_routes
         request_model=None,
         route="/key/info",
     )
-    assert hierarchy.customer_member_id == "member-1"
+    assert hierarchy is not None and hierarchy.customer_member_id == "member-1"
 
 
 def test_a_key_pinned_to_another_organization_cannot_act_for_the_member() -> None:
@@ -571,11 +625,153 @@ def test_the_request_identity_is_read_from_both_customer_headers(
     assert customer_identity_from_headers(headers) == expected
 
 
+_HEADER_IDENTITY: Final = CustomerRequestIdentity(
+    customer_org_alias="header-org", customer_member_id="header-member", customer_team_id="header-team"
+)
+_CUSTOMER_HEADERS: Final = MappingProxyType(
+    {
+        CUSTOMER_ORG_ALIAS_HEADER: "header-org",
+        CUSTOMER_MEMBER_ID_HEADER: "header-member",
+        CUSTOMER_TEAM_ID_HEADER: "header-team",
+    }
+)
+_CUSTOMER_CLAIM_SETTINGS: Final = LiteLLM_JWTAuth(
+    customer_org_alias_jwt_field="customer.org",
+    customer_member_id_jwt_field="customer.member",
+    customer_team_id_jwt_field="customer.team",
+)
+
+
+@pytest.mark.parametrize(
+    "claims, expected",
+    [
+        (
+            {"customer": {"org": "jwt-org", "member": "jwt-member", "team": "jwt-team"}},
+            CustomerRequestIdentity(
+                customer_org_alias="jwt-org", customer_member_id="jwt-member", customer_team_id="jwt-team"
+            ),
+        ),
+        (
+            {"customer": {"member": "jwt-member"}},
+            CustomerRequestIdentity(customer_org_alias=None, customer_member_id="jwt-member", customer_team_id=None),
+        ),
+        ({}, None),
+        ({"customer": {"org": None, "member": "", "team": []}}, None),
+        (None, _HEADER_IDENTITY),
+    ],
+)
+def test_mapped_customer_claims_ignore_every_customer_header_on_a_verified_jwt(
+    claims: Mapping[str, object] | None, expected: CustomerRequestIdentity | None
+) -> None:
+    assert customer_identity_from_request(_CUSTOMER_HEADERS, claims, _CUSTOMER_CLAIM_SETTINGS) == expected
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        LiteLLM_JWTAuth(),
+        LiteLLM_JWTAuth(issuers=[JWTIssuerConfig(issuer="https://issuer.test", audience="litellm")]),
+    ],
+)
+def test_a_jwt_proxy_without_customer_claim_mappings_keeps_reading_customer_headers(
+    settings: LiteLLM_JWTAuth,
+) -> None:
+    assert customer_identity_from_request(_CUSTOMER_HEADERS, {"sub": "user"}, settings) == _HEADER_IDENTITY
+
+
+@pytest.mark.parametrize(
+    ("jwt_settings", "claims", "expected"),
+    [
+        (
+            LiteLLM_JWTAuth(team_id_jwt_field="client_id"),
+            {"client_id": "app"},
+            CustomerRequestIdentity(customer_org_alias="tenant", customer_member_id="external-user"),
+        ),
+        (
+            LiteLLM_JWTAuth(team_id_jwt_field="client_id", customer_org_alias_jwt_field="org"),
+            {"client_id": "app", "org": "signed-tenant"},
+            CustomerRequestIdentity(customer_org_alias="signed-tenant"),
+        ),
+        (
+            LiteLLM_JWTAuth(team_id_jwt_field="client_id", customer_org_alias_jwt_field="org"),
+            {"client_id": "app"},
+            None,
+        ),
+    ],
+)
+def test_jwt_app_with_custom_customer_headers_respects_claim_precedence(
+    jwt_settings: LiteLLM_JWTAuth, claims: Mapping[str, object], expected: CustomerRequestIdentity | None
+) -> None:
+    identity: Final = customer_identity_from_request(
+        {
+            "x-tenant-id": " tenant ",
+            "X-User-ID": "external-user",
+            CUSTOMER_ORG_ALIAS_HEADER: "other-org",
+            CUSTOMER_MEMBER_ID_HEADER: "other-member",
+        },
+        claims,
+        jwt_settings,
+        names=CustomerIdentityHeaderNames.from_settings(
+            {"customer_org_alias_header": "X-Tenant-ID", "customer_member_id_header": "X-User-ID"}
+        ),
+    )
+    assert identity == expected
+
+
+def test_configured_customer_header_does_not_fall_back_to_the_standard_header() -> None:
+    assert customer_identity_from_request(
+        {CUSTOMER_ORG_ALIAS_HEADER: "org", CUSTOMER_MEMBER_ID_HEADER: "member"},
+        None,
+        LiteLLM_JWTAuth(),
+        names=CustomerIdentityHeaderNames.from_settings({"customer_member_id_header": "X-User-ID"}),
+    ) == CustomerRequestIdentity(customer_org_alias="org")
+
+
+def test_an_issuer_specific_customer_mapping_alone_stops_header_fallback() -> None:
+    settings: Final = LiteLLM_JWTAuth(
+        issuers=[
+            JWTIssuerConfig(issuer="https://issuer.test", audience="litellm", customer_member_id_jwt_field="member")
+        ]
+    )
+    assert (
+        customer_identity_from_request(_CUSTOMER_HEADERS, {"_litellm_jwt_issuer": "https://issuer.test"}, settings)
+        is None
+    )
+
+
+@pytest.mark.parametrize("claims", [None, {}, {"unmapped": "customer"}])
+def test_no_customer_claim_or_header_leaves_customer_tracking_off(claims: Mapping[str, object] | None) -> None:
+    assert customer_identity_from_request(None, claims, LiteLLM_JWTAuth()) is None
+
+
+def test_issuer_normalized_customer_claims_override_global_claim_paths() -> None:
+    settings: Final = LiteLLM_JWTAuth(
+        customer_org_alias_jwt_field="global.org",
+        customer_member_id_jwt_field="global.member",
+        customer_team_id_jwt_field="global.team",
+        issuers=[JWTIssuerConfig(issuer="https://issuer.test", audience="litellm")],
+    )
+    assert customer_identity_from_request(
+        None,
+        {
+            "_litellm_jwt_issuer": "https://issuer.test",
+            "_litellm_customer_org_alias": "issuer-org",
+            "_litellm_customer_member_id": "issuer-member",
+            "_litellm_customer_team_id": "issuer-team",
+            "global": {"org": "other-org", "member": "other-member", "team": "other-team"},
+        },
+        settings,
+    ) == CustomerRequestIdentity(
+        customer_org_alias="issuer-org", customer_member_id="issuer-member", customer_team_id="issuer-team"
+    )
+
+
 @pytest.mark.asyncio
 async def test_an_alias_alone_charges_only_the_organization_and_enforces_its_budget() -> None:
     prisma: Final = _Prisma(_MemberTable({}), _OrganizationTable((_organization("acme", max_budget=5.0, spend=1.0),)))
     hierarchy: Final = await _resolve(prisma, CustomerRequestIdentity(customer_org_alias="acme"))
 
+    assert hierarchy is not None
     assert (hierarchy.customer_org_id, hierarchy.customer_team_id, hierarchy.customer_member_id) == (
         "org-1",
         None,
@@ -602,6 +798,7 @@ async def test_an_alias_next_to_a_member_must_name_that_members_organization() -
     matching: Final = await _resolve(
         prisma, CustomerRequestIdentity(customer_member_id="member-1", customer_org_alias="acme")
     )
+    assert matching is not None
     assert (matching.customer_org_id, matching.customer_member_id) == ("org-1", "member-1")
     assert tuple(scope.key for scope in matching.scopes) == ("customer_org", "customer_team", "customer_member")
 
@@ -611,10 +808,71 @@ async def test_an_alias_next_to_a_member_must_name_that_members_organization() -
 
 
 @pytest.mark.asyncio
-async def test_an_unknown_alias_is_refused_and_a_shared_alias_is_rejected_as_ambiguous() -> None:
-    with pytest.raises(ProxyException) as missing:
-        await _resolve(_Prisma(_MemberTable({})), CustomerRequestIdentity(customer_org_alias="ghost"))
-    assert (missing.value.code, missing.value.param) == ("401", CUSTOMER_ORG_ALIAS_HEADER)
+@pytest.mark.parametrize("member_id", (None, "new-member"))
+async def test_a_scoped_key_cannot_create_another_organization_before_being_rejected(member_id: str | None) -> None:
+    organizations: Final = _OrganizationTable((_organization("existing"),))
+    registrar: Final = _OrganizationRegistrar(organizations)
+    prisma: Final = _Prisma(_MemberTable({}), organizations)
+
+    with pytest.raises(ProxyException) as denied:
+        await _resolve(
+            prisma,
+            CustomerRequestIdentity(customer_org_alias="new-organization", customer_member_id=member_id),
+            key_metadata={"customer_org_id": "org-1"},
+            register_organization=registrar,
+        )
+
+    assert (denied.value.code, denied.value.param) == ("403", CUSTOMER_MEMBER_ID_HEADER)
+    assert registrar.calls == ()
+    assert tuple(row["customer_org_id"] for row in organizations.rows) == ("org-1",)
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_alias_becomes_a_new_organization_charged_for_the_request() -> None:
+    organizations: Final = _OrganizationTable(())
+    registrar: Final = _OrganizationRegistrar(organizations)
+    prisma: Final = _Prisma(_MemberTable({}), organizations)
+
+    hierarchy: Final = await _resolve(
+        prisma, CustomerRequestIdentity(customer_org_alias="ghost"), register_organization=registrar
+    )
+
+    assert registrar.calls == ("ghost",)
+    assert hierarchy is not None
+    assert (hierarchy.customer_org_id, hierarchy.customer_team_id, hierarchy.customer_member_id) == (
+        "ghost",
+        None,
+        None,
+    )
+    assert tuple((scope.key, scope.entity_id) for scope in hierarchy.scopes) == (("customer_org", "ghost"),)
+
+    again: Final = await _resolve(
+        prisma, CustomerRequestIdentity(customer_org_alias="ghost"), register_organization=registrar
+    )
+    assert again is not None and registrar.calls == ("ghost",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", (ErrorCode.ALREADY_EXISTS, ErrorCode.FREE_TIER_LIMIT))
+async def test_an_alias_that_cannot_be_registered_runs_untracked_and_a_shared_alias_is_rejected_as_ambiguous(
+    error: ErrorCode,
+) -> None:
+    failing: Final = _OrganizationRegistrar(_OrganizationTable(()), Failure(error))
+    untracked: Final = await _resolve(
+        _Prisma(_MemberTable({})), CustomerRequestIdentity(customer_org_alias="ghost"), register_organization=failing
+    )
+    assert (untracked, failing.calls) == (None, ("ghost",))
+
+    oversized: Final = _OrganizationRegistrar(_OrganizationTable(()))
+    assert (
+        await _resolve(
+            _Prisma(_MemberTable({})),
+            CustomerRequestIdentity(customer_org_alias="g" * 257),
+            register_organization=oversized,
+        )
+        is None
+    )
+    assert oversized.calls == ()
 
     shared: Final = _Prisma(
         _MemberTable({}), _OrganizationTable((_organization("acme"), _organization("acme", org_id="org-2")))
@@ -659,26 +917,97 @@ async def test_a_member_the_aliased_organization_has_never_seen_is_registered_th
     )
 
     assert registrar.calls == (("org-1", "user-7"),)
+    assert hierarchy is not None
     assert (hierarchy.customer_org_id, hierarchy.customer_member_id) == ("org-1", "user-7")
     assert _scopes(hierarchy)["customer_member"].max_budget == 10.0
 
 
 @pytest.mark.asyncio
-async def test_an_unknown_member_stays_refused_without_an_alias_or_when_registration_fails() -> None:
+@pytest.mark.parametrize("error", (ErrorCode.BUDGET_REQUIRED, ErrorCode.FREE_TIER_LIMIT))
+@pytest.mark.parametrize("team_id", (None, "team-1"))
+async def test_an_unknown_member_runs_untracked_without_an_alias_and_on_the_organization_when_registration_fails(
+    error: ErrorCode,
+    team_id: str | None,
+) -> None:
     members: Final = _MemberTable({})
     registrar: Final = _Registrar(members)
-    with pytest.raises(ProxyException) as no_alias:
-        await _resolve(_Prisma(members), CustomerRequestIdentity(customer_member_id="user-7"), register=registrar)
-    assert (no_alias.value.code, registrar.calls) == ("401", ())
+    no_alias: Final = await _resolve(
+        _Prisma(members), CustomerRequestIdentity(customer_member_id="user-7"), register=registrar
+    )
+    assert (no_alias, registrar.calls) == (None, ())
 
-    failing: Final = _Registrar(members, Failure(ErrorCode.BUDGET_REQUIRED))
-    prisma: Final = _Prisma(members, _OrganizationTable((_organization("acme"),)))
-    with pytest.raises(ProxyException) as failed:
-        await _resolve(
-            prisma, CustomerRequestIdentity(customer_member_id="user-7", customer_org_alias="acme"), register=failing
-        )
-    assert (failed.value.code, failing.calls) == ("401", (("org-1", "user-7"),))
+    failing: Final = _Registrar(members, Failure(error))
+    prisma: Final = _Prisma(members, _OrganizationTable((_organization("acme", max_budget=5.0),)))
+    organization_only: Final = await _resolve(
+        prisma,
+        CustomerRequestIdentity(customer_member_id="user-7", customer_org_alias="acme", customer_team_id=team_id),
+        register=failing,
+    )
+    assert failing.calls == (("org-1", "user-7"),)
+    assert organization_only is not None
+    assert (organization_only.customer_org_id, organization_only.customer_member_id) == ("org-1", None)
+    assert tuple(scope.key for scope in organization_only.scopes) == ("customer_org",)
     assert "user-7" not in members.rows
+
+
+@pytest.mark.asyncio
+async def test_a_key_pinned_to_another_organization_is_refused_before_any_member_is_registered() -> None:
+    members: Final = _MemberTable({})
+    registrar: Final = _Registrar(members)
+    prisma: Final = _Prisma(members, _OrganizationTable((_organization("acme"),)))
+
+    with pytest.raises(ProxyException) as denied:
+        await _resolve(
+            prisma,
+            CustomerRequestIdentity(customer_member_id="user-7", customer_org_alias="acme"),
+            register=registrar,
+            key_metadata={"customer_org_id": "some-other-org"},
+        )
+
+    assert (denied.value.code, registrar.calls, members.rows) == ("403", (), {})
+
+
+@pytest.mark.asyncio
+async def test_a_key_pinned_to_another_organization_is_refused_before_an_unknown_alias_is_registered() -> None:
+    organizations: Final = _OrganizationTable((_organization("acme"),))
+    registrar: Final = _OrganizationRegistrar(organizations)
+    prisma: Final = _Prisma(_MemberTable({}), organizations)
+
+    with pytest.raises(ProxyException) as denied:
+        await _resolve(
+            prisma,
+            CustomerRequestIdentity(customer_org_alias="ghost"),
+            key_metadata={"customer_org_id": "org-1"},
+            register_organization=registrar,
+        )
+    assert (denied.value.code, registrar.calls, len(organizations.rows)) == ("403", (), 1)
+
+    own: Final = await _resolve(
+        prisma,
+        CustomerRequestIdentity(customer_org_alias="ghost"),
+        key_metadata={"customer_org_id": "ghost"},
+        register_organization=registrar,
+    )
+    assert own is not None and (own.customer_org_id, registrar.calls) == ("ghost", ("ghost",))
+
+
+@pytest.mark.asyncio
+async def test_a_member_id_past_the_identifier_bound_is_not_registered_and_only_the_organization_is_charged() -> None:
+    members: Final = _MemberTable({})
+    registrar: Final = _Registrar(members)
+    prisma: Final = _Prisma(members, _OrganizationTable((_organization("acme"),)))
+
+    oversized: Final = await _resolve(
+        prisma, CustomerRequestIdentity(customer_member_id="u" * 257, customer_org_alias="acme"), register=registrar
+    )
+    assert oversized is not None
+    assert (oversized.customer_org_id, oversized.customer_member_id, registrar.calls) == ("org-1", None, ())
+
+    longest: Final = await _resolve(
+        prisma, CustomerRequestIdentity(customer_member_id="u" * 256, customer_org_alias="acme"), register=registrar
+    )
+    assert longest is not None
+    assert (longest.customer_member_id, registrar.calls) == ("u" * 256, (("org-1", "u" * 256),))
 
 
 @pytest.mark.asyncio
@@ -711,6 +1040,80 @@ async def test_either_customer_cap_blocks_while_the_other_has_capacity(exhausted
     assert error.value.entity_id == member.entity_id
     assert error.value.current_cost == exhausted.max_budget
     assert exhausted_duration in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_an_exhausted_window_is_rejected_with_the_reading_of_every_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hierarchy: Final = customer_hierarchy_from_member_row(
+        _row(
+            template={
+                "budget_limits": [
+                    {"budget_duration": "1mo", "max_budget": 10},
+                    {"budget_duration": "12mo", "max_budget": 100},
+                ]
+            }
+        ),
+        NOW,
+    )
+    store: Final = FakeSpendCounters().store()
+    monkeypatch.setattr(ps, "spend_counter_store", store)
+    monkeypatch.setattr(ps, "prisma_client", None)
+    member: Final = hierarchy.scopes[-1]
+    monthly, yearly = customer_window_counters(member.key, member.entity_id, member.budget_limits, now=NOW)
+    await store.set(monthly.counter_key, 10.0)
+    await store.set(yearly.counter_key, 25.0)
+
+    with pytest.raises(CustomerBudgetExceededError) as rejected:
+        await check_customer_hierarchy_access(hierarchy, None, None, "/v1/chat/completions", now=NOW)
+
+    assert [
+        (window.budget_duration, window.spend, window.max_budget, window.reset_at)
+        for window in rejected.value.customer_hierarchy.scopes[-1].budget_window_usage
+    ] == [("1mo", 10.0, 10.0, monthly.reset_at), ("12mo", 25.0, 100.0, yearly.reset_at)]
+    assert monthly.reset_at is not None and yearly.reset_at is not None
+
+    await store.set(monthly.counter_key, 3.0)
+    admitted: Final = await check_customer_hierarchy_access(hierarchy, None, None, "/v1/chat/completions", now=NOW)
+    assert [(window.budget_duration, window.spend) for window in admitted.scopes[-1].budget_window_usage] == [
+        ("1mo", 3.0),
+        ("12mo", 25.0),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_exhausted_cap_is_refused_as_a_budget_error_when_a_later_window_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hierarchy: Final = customer_hierarchy_from_member_row(
+        _row(
+            template={
+                "budget_limits": [
+                    {"budget_duration": "1mo", "max_budget": 10},
+                    {"budget_duration": "12mo", "max_budget": 100},
+                ]
+            }
+        ),
+        NOW,
+    )
+    store: Final = FakeSpendCounters().store()
+    monkeypatch.setattr(ps, "spend_counter_store", store)
+    monkeypatch.setattr(ps, "prisma_client", None)
+    member: Final = hierarchy.scopes[-1]
+    monthly, _ = customer_window_counters(member.key, member.entity_id, member.budget_limits, now=NOW)
+    await store.set(monthly.counter_key, 10.0)
+
+    with pytest.raises(CustomerBudgetExceededError) as rejected:
+        await check_customer_hierarchy_access(hierarchy, None, None, "/v1/chat/completions", now=NOW)
+    assert [window.budget_duration for window in rejected.value.customer_hierarchy.scopes[-1].budget_window_usage] == [
+        "1mo"
+    ]
+
+    await store.set(monthly.counter_key, 3.0)
+    with pytest.raises(ProxyException) as unavailable:
+        await check_customer_hierarchy_access(hierarchy, None, None, "/v1/chat/completions", now=NOW)
+    assert unavailable.value.code == "503"
 
 
 @pytest.mark.asyncio

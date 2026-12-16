@@ -6,6 +6,7 @@ import { Copy } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { DataTableSortHeader } from "@/components/shared/DataTable";
+import { useRequestLogTimeZone } from "./RequestLogTimeZone";
 import { CellTooltip, DateCell, IdCell, MoneyCell, StatusBadge } from "@/components/shared/table_cells";
 import { Badge } from "@/components/ui/badge";
 import i18n from "@/i18n/i18n";
@@ -14,19 +15,21 @@ import { copyToClipboard, getSpendString } from "@/utils/dataUtils";
 import { getProviderLogoAndName } from "../../provider_info_helpers";
 import { getBatchIdFromRequestId, getBatchRequestCounts, isBatchCallType } from "../batchLogUtils";
 import type { LogEntry } from "../types";
+import { customerLogIdentity } from "../customerIdentity";
 import { AGENT_CALL_TYPES, MCP_CALL_TYPES } from "../constants";
+import { readMetaString } from "../detail/utils";
 import { AgentBadge, AgentIcon, BatchBadge, LlmBadge, McpBadge, SparkleIcon, WrenchIcon } from "./TypeBadges";
+
+function RequestTimeCell({ value }: { value: string }) {
+  const timeZone = useRequestLogTimeZone();
+  return <DateCell value={value} timeZone={timeZone} />;
+}
 
 export interface RequestLogsTableColumnsDeps {
   onKeyHashClick: (keyHash: string) => void;
   onSessionClick: (log: LogEntry) => void;
   resolveUserEmail?: (userId: string) => string | undefined;
 }
-
-const readMetaString = (metadata: Record<string, unknown> | undefined, key: string): string | undefined => {
-  const value = metadata?.[key];
-  return typeof value === "string" && value !== "" ? value : undefined;
-};
 
 const readMcpLogoUrl = (metadata: Record<string, unknown> | undefined): string | undefined => {
   const mcpMetadata = metadata?.["mcp_tool_call_metadata"];
@@ -88,7 +91,7 @@ export const getRequestLogsTableColumns = (
     ),
     size: 200,
     enableSorting: true,
-    cell: ({ row }) => <DateCell value={row.original.startTime} />,
+    cell: ({ row }) => <RequestTimeCell value={row.original.startTime} />,
   },
   {
     id: "type",
@@ -303,6 +306,26 @@ export const getRequestLogsTableColumns = (
     size: 150,
     enableSorting: false,
     cell: ({ row }) => <TruncatedText value={readMetaString(row.original.metadata, "user_api_key_team_alias")} />,
+  },
+  {
+    id: "customer",
+    header: t("logs.detail.customer.title"),
+    size: 190,
+    enableSorting: false,
+    cell: ({ row }) => {
+      const { summary, recognized } = customerLogIdentity(row.original.metadata, row.original.end_user);
+      if (!summary.length) return <span className="text-muted-foreground">-</span>;
+      return (
+        <div className="flex flex-col gap-0.5">
+          {summary.map((customer) => (
+            <TruncatedText key={customer.scope} value={customer.name} tooltip={customer.name} />
+          ))}
+          <Badge variant={recognized ? "secondary" : "outline"} className="mt-0.5 text-[10px]">
+            {t(`logs.detail.customer.${recognized ? "recognized" : "asserted"}`)}
+          </Badge>
+        </div>
+      );
+    },
   },
   {
     id: "key_hash",

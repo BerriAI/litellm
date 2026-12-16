@@ -101,10 +101,10 @@ impl Error {
         }
     }
 
-    pub fn declined(&self) -> Option<&Decline> {
+    pub fn as_declined(&self) -> Option<&Decline> {
         match self {
             Self::Declined(decline) => Some(decline),
-            Self::Llm(error) => error.declined(),
+            Self::Llm(error) => error.as_declined(),
             Self::InvalidProvider(_)
             | Self::UnresolvedProvider { .. }
             | Self::Auth(_)
@@ -130,10 +130,10 @@ impl Error {
         Self::invalid_response(ErrorDetail::invalid("provider response", self))
     }
 
-    pub fn dispatched(&self) -> bool {
+    pub fn may_have_reached_provider(&self) -> bool {
         match self {
-            Self::Llm(error) => error.dispatched(),
-            Self::Http(error) => error.dispatched(),
+            Self::Llm(error) => error.may_have_reached_provider(),
+            Self::Http(error) => error.may_have_reached_provider(),
             Self::Host(_) | Self::Transport(_) | Self::PostCallHook(_) => true,
             Self::InvalidProvider(_)
             | Self::UnresolvedProvider { .. }
@@ -160,6 +160,13 @@ impl Error {
         }
     }
 
+    pub fn refused_response(&self) -> Option<&ErrorDetail> {
+        match self {
+            Self::Llm(error) => error.invalid_response(),
+            _ => None,
+        }
+    }
+
     /// The provider's response headers on an upstream failure; empty for every other error.
     pub fn upstream_headers(&self) -> &[(String, String)] {
         match self {
@@ -175,6 +182,15 @@ impl Error {
             Self::Llm(error) => error.is_body_read_timeout(),
             Self::Http(error) => error.is_body_read_timeout(),
             _ => false,
+        }
+    }
+
+    /// The `scheme://host:port` a request that never connected was sent to.
+    pub fn connect_origin(&self) -> Option<&str> {
+        match self {
+            Self::Llm(error) => error.connect_origin(),
+            Self::Http(error) => error.connect_origin(),
+            _ => None,
         }
     }
 
@@ -215,11 +231,6 @@ impl Error {
 
 impl From<litellm_http::Error> for Error {
     fn from(error: litellm_http::Error) -> Self {
-        // Python drops the caller's copy and prefers a forwarded Authorization
-        // over the signature, so leave the request to it.
-        if error.is_computed_header() {
-            return Self::Declined(Decline::new("request forwards a header AWS SigV4 computes"));
-        }
         Self::Http(error)
     }
 }
@@ -330,29 +341,19 @@ mod tests {
         assert!(error.is_missing_credential());
     }
 
-    #[rstest]
-    #[case::direct(litellm_http::Error::computed_header("authorization").into())]
-    #[case::through_a_transformation(
-        LlmError::Http(litellm_http::Error::computed_header("authorization")).into()
-    )]
-    fn a_header_the_signer_computes_is_left_to_the_host_on_every_route(#[case] error: Error) {
-        assert!(error.declined().is_some(), "{error:?}");
-        assert!(!error.dispatched());
-    }
-
     #[test]
     fn a_transformation_decline_survives_into_the_route_error() {
         let decline = Decline::new("unrecognized request parameter");
         let error = Error::from(LlmError::Declined(decline));
-        assert_eq!(error.declined(), Some(&decline));
+        assert_eq!(error.as_declined(), Some(&decline));
         assert!(!error.is_request());
-        assert!(!error.dispatched());
+        assert!(!error.may_have_reached_provider());
     }
 
     #[test]
     fn a_post_call_hook_failure_is_never_a_decline() {
         let hook = Error::post_call(Error::Declined(Decline::new("hook")));
-        assert_eq!(hook.declined(), None);
+        assert_eq!(hook.as_declined(), None);
     }
 
     #[rstest]
@@ -370,8 +371,8 @@ mod tests {
         let collapsed = error.after_send();
         assert!(collapsed.is_response(), "{collapsed:?}");
         assert!(!collapsed.is_request(), "{collapsed:?}");
-        assert!(collapsed.dispatched(), "{collapsed:?}");
-        assert_eq!(collapsed.declined(), None);
+        assert!(collapsed.may_have_reached_provider(), "{collapsed:?}");
+        assert_eq!(collapsed.as_declined(), None);
         let collapsed_report = litellm_error::Report::new(&collapsed).to_string();
         assert!(collapsed_report.ends_with(&report), "{collapsed_report}");
     }
@@ -405,7 +406,7 @@ mod tests {
             "slow down".into(),
         )));
         assert_eq!(error.upstream_response(), Some((429, "slow down")));
-        assert!(error.dispatched());
+        assert!(error.may_have_reached_provider());
     }
 
     #[rstest]
@@ -457,7 +458,7 @@ mod tests {
             litellm_error::find::<MachineFault>(&error),
             Some(&MachineFault::Abandoned)
         );
-        assert!(error.dispatched());
+        assert!(error.may_have_reached_provider());
     }
 
     #[rstest]

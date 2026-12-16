@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict
 
 import litellm
+from litellm.exceptions import BadRequestError
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
@@ -21,6 +22,7 @@ from litellm.constants import (
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
     RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION,
 )
+from litellm.litellm_core_utils.prompt_templates.image_handling import in_memory_cache
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.databricks.common_utils import DatabricksException
 from litellm.llms.databricks.chat.transformation import (
@@ -3144,6 +3146,21 @@ def test_databricks_claude_sends_no_tools_when_drop_params_drops_every_hosted_mc
     assert "tool_choice" not in mapped
 
 
+def test_databricks_claude_clears_a_tool_choice_naming_the_hosted_mcp_tool_drop_params_dropped(monkeypatch):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    mapped: Final = DatabricksConfig().map_openai_params(
+        non_default_params={
+            "tools": [_HOSTED_MCP_TOOL, _WEATHER_FUNCTION_TOOL],
+            "tool_choice": {"type": "function", "function": {"name": "deepwiki"}},
+        },
+        optional_params={},
+        model="databricks-claude-opus-5-5",
+        drop_params=True,
+    )
+    assert [tool["function"]["name"] for tool in mapped["tools"]] == ["get_weather"]
+    assert "deepwiki" not in json.dumps(mapped)
+
+
 def test_databricks_claude_still_sends_max_completion_tokens_as_max_tokens_when_dropping_a_hosted_mcp_tool(
     monkeypatch,
 ):
@@ -3227,11 +3244,424 @@ def test_databricks_claude_cache_control_cap_keeps_room_for_a_top_level_cache_co
     [
         ("databricks-claude-sonnet-5", {"type": "disabled"}),
         ("databricks-claude-haiku-4-5", None),
-        ("databricks-claude-sonnet-5-5", None),
+        ("databricks-claude-sonnet-5-5", {"type": "between_tools"}),
     ],
 )
-def test_none_disables_only_optional_default_thinking(model: str, expected: dict[str, str] | None) -> None:
-    params: Final = _map_reasoning_effort(model, "none")
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_none_disables_only_optional_default_thinking(model: str, expected: dict[str, str] | None, drop_params: bool) -> None:
+    params: Final = DatabricksConfig().map_openai_params({"reasoning_effort": "none"}, {}, model, drop_params)
     assert params.get("thinking") == expected
     assert "output_config" not in params
     assert "reasoning_effort" not in params
+
+
+@pytest.mark.parametrize(
+    "model, expected",
+    [
+        ("databricks-claude-sonnet-5", {"type": "disabled"}),
+        ("databricks-claude-sonnet-5-5", {"type": "between_tools"}),
+        ("databricks-claude-opus-5-5", None),
+        ("databricks-claude-fable-5-1", None),
+    ],
+)
+def test_disabled_thinking_becomes_between_tools_or_is_omitted_on_always_thinking_claude(
+    _use_local_model_cost_map, model: str, expected: dict[str, str] | None
+) -> None:
+    params: Final = DatabricksConfig().map_openai_params({"thinking": {"type": "disabled"}}, {}, model, False)
+    assert params.get("thinking") == expected
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_always_on_none_requires_drop_params(drop_params: bool) -> None:
+    if not drop_params:
+        with pytest.raises(BadRequestError, match=r"cannot disable thinking.*drop_params") as error:
+            DatabricksConfig().map_openai_params(
+                {"reasoning_effort": "none"}, {}, "databricks-claude-fable-5-1", drop_params
+            )
+        assert error.value.status_code == 400
+        return
+    params: Final = DatabricksConfig().map_openai_params(
+        {"reasoning_effort": "none"}, {}, "databricks-claude-fable-5-1", drop_params
+    )
+    assert "thinking" not in params
+
+
+def test_completion_sends_extra_body_tools_and_max_tokens_to_databricks_unchanged(respx_mock: respx.MockRouter) -> None:
+    upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-123",
+                "object": "chat.completion",
+                "created": 1677652288,
+                "model": "databricks-meta-llama-3-3-70b-instruct",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Answer"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+            },
+        )
+    )
+    tools: Final = [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]
+
+    litellm.completion(
+        model="databricks/databricks-meta-llama-3-3-70b-instruct",
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="fake-databricks-api-key",
+        max_tokens=5,
+        num_retries=0,
+        extra_body={"tools": tools, "max_tokens": 60},
+    )
+
+    request_body: Final = json.loads(upstream.calls[0].request.read())
+    assert request_body["tools"] == tools
+    assert request_body["max_tokens"] == 60
+
+
+_EXPLICIT_BREAKPOINT: Final = {"mode": "explicit"}
+_EPHEMERAL: Final = {"type": "ephemeral"}
+
+
+def _databricks_body(
+    messages: list[dict[str, object]],
+    *,
+    drop_params: bool = False,
+    tools: list[dict[str, object]] | None = None,
+    model: str = "databricks-claude-sonnet-4-5",
+    base_model: str | None = None,
+) -> dict[str, object]:
+    return DatabricksConfig().transform_request(
+        model=model,
+        messages=messages,
+        optional_params={"tools": tools} if tools is not None else {},
+        litellm_params={"drop_params": drop_params, "custom_llm_provider": "databricks", "base_model": base_model},
+        headers={},
+    )
+
+
+def _marked_text(text: str, marker: object = _EXPLICIT_BREAKPOINT) -> dict[str, object]:
+    return {"type": "text", "text": text, "prompt_cache_breakpoint": marker}
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [("databricks-claude-sonnet-4-5", None), ("support-bot-endpoint", "databricks/databricks-claude-sonnet-4-5")],
+    ids=["claude_in_the_endpoint_name", "claude_named_only_by_base_model"],
+)
+def test_databricks_claude_sends_prompt_cache_breakpoint_as_cache_control_on_the_marked_part(
+    model: str, base_model: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    messages: Final = [
+        {"role": "system", "content": [_marked_text("You are terse.")]},
+        {"role": "user", "content": [_marked_text("Look it up.")]},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": "{}"},
+                    "prompt_cache_breakpoint": _EXPLICIT_BREAKPOINT,
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": [_marked_text("Found it.")]},
+        {"role": "assistant", "content": [_marked_text("Done.")]},
+        {"role": "user", "content": "Thanks.", "prompt_cache_breakpoint": _EXPLICIT_BREAKPOINT},
+    ]
+    messages_before: Final = copy.deepcopy(messages)
+
+    body: Final = _databricks_body(messages, model=model, base_model=base_model)
+
+    assert body["messages"] == [
+        {"role": "system", "content": [{"type": "text", "text": "You are terse.", "cache_control": _EPHEMERAL}]},
+        {"role": "user", "content": [{"type": "text", "text": "Look it up.", "cache_control": _EPHEMERAL}]},
+        {
+            "role": "assistant",
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": [{"type": "text", "text": "Found it.", "cache_control": _EPHEMERAL}],
+        },
+        {"role": "assistant", "content": [{"type": "text", "text": "Done."}]},
+        {"role": "user", "content": "Thanks."},
+    ]
+    assert messages == messages_before
+
+
+@pytest.mark.parametrize(
+    ("marker", "sent_part"),
+    [
+        ({"mode": "explicit", "ttl": "30m"}, {"type": "text", "text": "Hello", "cache_control": _EPHEMERAL}),
+        ({"mode": "explicit", "ttl": "12h"}, {"type": "text", "text": "Hello", "cache_control": _EPHEMERAL}),
+        ({"mode": "implicit"}, {"type": "text", "text": "Hello"}),
+        ({"mode": "explicit", "ttl": "1h"}, {"type": "text", "text": "Hello"}),
+    ],
+    ids=["ttl_30m", "ttl_12h", "unknown_mode", "ttl_claude_takes_but_openai_does_not"],
+)
+def test_databricks_claude_prompt_cache_breakpoint_without_a_claude_equivalent_needs_drop_params(
+    marker: dict[str, str], sent_part: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    messages: Final = [{"role": "user", "content": [_marked_text("Hello", marker)]}]
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="drop_params") as error:
+        _databricks_body(copy.deepcopy(messages))
+    assert error.value.status_code == 400
+
+    body: Final = _databricks_body(messages, drop_params=True)
+    assert body["messages"] == [{"role": "user", "content": [sent_part]}]
+
+
+def test_databricks_claude_keeps_the_first_and_last_prompt_cache_breakpoints_within_the_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    client_marked_part: Final = {"type": "text", "text": "part 0", "cache_control": _EPHEMERAL}
+    messages: Final = [
+        {"role": "user", "content": [client_marked_part, *(_marked_text(f"part {index}") for index in range(1, 5))]}
+    ]
+    tools: Final = [
+        {
+            "type": "function",
+            "function": {"name": "lookup", "parameters": {"type": "object"}},
+            "cache_control": _EPHEMERAL,
+        }
+    ]
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="at most 4 cache breakpoints") as error:
+        _databricks_body(copy.deepcopy(messages), tools=copy.deepcopy(tools))
+    assert error.value.status_code == 400
+
+    body: Final = _databricks_body(messages, drop_params=True, tools=tools)
+    assert [part.get("cache_control") for part in body["messages"][0]["content"]] == [
+        _EPHEMERAL,
+        _EPHEMERAL,
+        None,
+        None,
+        _EPHEMERAL,
+    ]
+    assert "prompt_cache_breakpoint" not in json.dumps(body["messages"])
+    assert body["tools"] == tools
+
+
+def test_databricks_claude_drops_a_tool_prompt_cache_breakpoint_without_spending_a_cache_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    tools: Final = [
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "parameters": {"type": "object"},
+                "prompt_cache_breakpoint": _EXPLICIT_BREAKPOINT,
+            },
+            "prompt_cache_breakpoint": _EXPLICIT_BREAKPOINT,
+        }
+    ]
+    messages: Final = [{"role": "user", "content": [_marked_text(f"part {index}") for index in range(4)]}]
+
+    body: Final = _databricks_body(messages, tools=tools)
+
+    assert [part.get("cache_control") for part in body["messages"][0]["content"]] == [_EPHEMERAL] * 4
+    assert body["tools"] == [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_databricks_non_claude_model_keeps_its_prompt_cache_breakpoint_handling(
+    drop_params: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    marked_part: Final = _marked_text("Hello")
+
+    body: Final = _databricks_body(
+        [{"role": "user", "content": [marked_part, {"type": "text", "text": "Bye"}]}],
+        drop_params=drop_params,
+        model="databricks-meta-llama-3-3-70b-instruct",
+    )
+
+    sent_parts: Final = body["messages"][0]["content"]
+    assert sent_parts[0] == ({"type": "text", "text": "Hello"} if drop_params else marked_part)
+    assert "cache_control" not in json.dumps(body["messages"])
+
+
+def _databricks_chat_completion_route(respx_mock: respx.MockRouter) -> respx.Route:
+    return respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json=_databricks_chat_response(
+                "databricks-claude-sonnet-4-5", {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10}
+            ),
+        )
+    )
+
+
+def test_completion_lets_a_message_injection_point_replace_client_prompt_cache_breakpoints_on_databricks_claude(
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = _databricks_chat_completion_route(respx_mock)
+
+    litellm.completion(
+        model="databricks/databricks-claude-sonnet-4-5",
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": "You are terse."}]},
+            {"role": "user", "content": [_marked_text("Hello")]},
+        ],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="fake-databricks-api-key",
+        num_retries=0,
+        cache_control_injection_points=[{"location": "message", "role": "system"}],
+    )
+
+    assert json.loads(upstream.calls[0].request.read())["messages"] == [
+        {"role": "system", "content": [{"type": "text", "text": "You are terse.", "cache_control": _EPHEMERAL}]},
+        {"role": "user", "content": [{"type": "text", "text": "Hello"}]},
+    ]
+
+
+_DECLARED_CLAUDE_BASE_MODELS: Final = pytest.mark.parametrize(
+    "declared_base_model",
+    [
+        {"base_model": "databricks/databricks-claude-sonnet-4-5"},
+        {"model_info": {"base_model": "databricks/databricks-claude-sonnet-4-5"}},
+    ],
+    ids=["base_model", "model_info_base_model"],
+)
+
+
+@pytest.mark.usefixtures("_databricks_httpx_transport")
+@_DECLARED_CLAUDE_BASE_MODELS
+async def test_acompletion_sends_prompt_cache_breakpoint_as_cache_control_on_claude_named_only_by_base_model(
+    declared_base_model: dict[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    upstream: Final = _databricks_chat_completion_route(respx_mock)
+
+    await litellm.acompletion(
+        model="databricks/support-bot-endpoint",
+        **declared_base_model,
+        messages=[
+            {"role": "system", "content": [_marked_text("You are terse.")]},
+            {"role": "user", "content": "Hello"},
+        ],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="fake-databricks-api-key",
+        num_retries=0,
+    )
+
+    assert json.loads(upstream.calls[0].request.read())["messages"] == [
+        {"role": "system", "content": [{"type": "text", "text": "You are terse.", "cache_control": _EPHEMERAL}]},
+        {"role": "user", "content": "Hello"},
+    ]
+
+
+@pytest.mark.usefixtures("_databricks_httpx_transport")
+@_DECLARED_CLAUDE_BASE_MODELS
+async def test_acompletion_lets_a_message_injection_point_replace_client_markers_on_claude_named_only_by_base_model(
+    declared_base_model: dict[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    upstream: Final = _databricks_chat_completion_route(respx_mock)
+
+    await litellm.acompletion(
+        model="databricks/support-bot-endpoint",
+        **declared_base_model,
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": "You are terse."}]},
+            {"role": "user", "content": [_marked_text("Hello", {"mode": "explicit", "ttl": "30m"})]},
+        ],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="fake-databricks-api-key",
+        num_retries=0,
+        cache_control_injection_points=[{"location": "message", "role": "system"}],
+    )
+
+    assert json.loads(upstream.calls[0].request.read())["messages"] == [
+        {"role": "system", "content": [{"type": "text", "text": "You are terse.", "cache_control": _EPHEMERAL}]},
+        {"role": "user", "content": "Hello"},
+    ]
+
+
+@_DECLARED_CLAUDE_BASE_MODELS
+def test_completion_lets_a_message_injection_point_replace_client_markers_on_claude_named_only_by_base_model(
+    declared_base_model: dict[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    upstream: Final = _databricks_chat_completion_route(respx_mock)
+
+    litellm.completion(
+        model="databricks/support-bot-endpoint",
+        **declared_base_model,
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": "You are terse."}]},
+            {"role": "user", "content": [_marked_text("Hello", {"mode": "explicit", "ttl": "30m"})]},
+        ],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="fake-databricks-api-key",
+        num_retries=0,
+        cache_control_injection_points=[{"location": "message", "role": "system"}],
+    )
+
+    assert json.loads(upstream.calls[0].request.read())["messages"] == [
+        {"role": "system", "content": [{"type": "text", "text": "You are terse.", "cache_control": _EPHEMERAL}]},
+        {"role": "user", "content": "Hello"},
+    ]
+
+
+@pytest.mark.usefixtures("_databricks_httpx_transport")
+async def test_acompletion_ignores_a_client_sent_base_model_stamp_on_an_injection_point(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    upstream: Final = _databricks_chat_completion_route(respx_mock)
+    plain_point: Final = {"location": "message", "role": "system"}
+
+    for point in (plain_point, {**plain_point, "_litellm_base_model": "databricks/databricks-claude-sonnet-4-5"}):
+        await litellm.acompletion(
+            model="databricks/support-bot-endpoint",
+            messages=[
+                {"role": "system", "content": [{"type": "text", "text": "You are terse."}]},
+                {"role": "user", "content": [_marked_text("Hello", {"mode": "explicit", "ttl": "30m"})]},
+            ],
+            api_base="https://example.databricks.test/serving-endpoints",
+            api_key="fake-databricks-api-key",
+            num_retries=0,
+            cache_control_injection_points=[point],
+        )
+
+    plain_request, stamped_request = (json.loads(call.request.read())["messages"] for call in upstream.calls)
+    assert stamped_request == plain_request
+
+
+@pytest.mark.usefixtures("_databricks_httpx_transport")
+@pytest.mark.parametrize(
+    "leading_parts",
+    [[], [{"type": "file", "file": {"file_id": "https://files.example.test/report.pdf"}}]],
+    ids=["text_only", "with_a_pdf_link_fetched_first"],
+)
+async def test_acompletion_sends_prompt_cache_breakpoint_as_cache_control_on_databricks_claude(
+    leading_parts: list[dict[str, object]], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    in_memory_cache.delete_cache("https://files.example.test/report.pdf")
+    download: Final = respx_mock.get("https://files.example.test/report.pdf").mock(
+        return_value=httpx.Response(200, content=b"%PDF-1.4", headers={"Content-Type": "application/pdf"})
+    )
+    upstream: Final = _databricks_chat_completion_route(respx_mock)
+
+    await litellm.acompletion(
+        model="databricks/databricks-claude-sonnet-4-5",
+        messages=[{"role": "user", "content": [*leading_parts, _marked_text("Hello")]}],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="fake-databricks-api-key",
+        num_retries=0,
+    )
+
+    sent_parts: Final = json.loads(upstream.calls[0].request.read())["messages"][0]["content"]
+    assert download.call_count == len(leading_parts)
+    assert sent_parts[-1] == {"type": "text", "text": "Hello", "cache_control": _EPHEMERAL}
+    assert "prompt_cache_breakpoint" not in json.dumps(sent_parts)

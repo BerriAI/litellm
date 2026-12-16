@@ -13,6 +13,7 @@ vi.mock("@/components/networking", () => ({
 
 // Mock data
 const mockUISettings: Record<string, any> = {
+  values: { aria_internal_user_access: "own_and_team_usage" },
   theme: "dark",
   language: "en",
   notifications: true,
@@ -116,5 +117,17 @@ describe("useUISettings", () => {
 
     expect(result.current.error).toEqual(timeoutError);
     expect(result.current.data).toBeUndefined();
+  });
+
+  it("retries a failed settings call when a consumer mounts, unless that consumer opts out", async () => {
+    vi.mocked(getUiSettings).mockRejectedValue(new Error("Database not connected"));
+    const first = renderHook(() => useUISettings(), { wrapper });
+    await waitFor(() => expect(first.result.current.isError).toBe(true));
+
+    renderHook(() => useUISettings({ retryOnMount: false }), { wrapper });
+    expect(getUiSettings).toHaveBeenCalledTimes(1);
+
+    renderHook(() => useUISettings(), { wrapper });
+    await waitFor(() => expect(getUiSettings).toHaveBeenCalledTimes(2));
   });
 });
