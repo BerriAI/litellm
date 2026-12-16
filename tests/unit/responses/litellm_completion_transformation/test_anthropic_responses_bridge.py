@@ -1738,6 +1738,31 @@ def test_responses_over_anthropic_return_the_tool_search_output_and_send_the_sea
     assert _sent_assistant_content(route) == [_SEARCH_USE, search_result, weather_use]
 
 
+def test_responses_over_anthropic_send_the_search_back_with_its_search_tool_when_the_follow_up_sends_only_what_it_found(
+    respx_mock: respx.MockRouter,
+) -> None:
+    loaded_weather_tool: Final = {key: value for key, value in _WEATHER_TOOL.items() if key != "defer_loading"}
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message(_SEARCH_USE, _SEARCH_RESULT, _WEATHER_USE)
+    )
+
+    first: Final = litellm.responses(
+        model=_MODEL, input=list(_WEATHER_QUESTION), tools=list(_SEARCHABLE_TOOLS), api_key="mock_api_key"
+    )
+    litellm.responses(
+        model=_MODEL,
+        input=[*_WEATHER_QUESTION, *(item.model_dump(exclude_none=True) for item in first.output), _WEATHER_ANSWER],
+        tools=[loaded_weather_tool],
+        store=False,
+        api_key="mock_api_key",
+    )
+
+    sent_tools: Final = json.loads(route.calls.last.request.content)["tools"]
+    assert _sent_assistant_content(route) == [_SEARCH_USE, _SEARCH_RESULT, _WEATHER_USE]
+    assert sent_tools[0] == {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}
+    assert [tool["name"] for tool in sent_tools] == ["tool_search_tool_regex", "get_weather"]
+
+
 def test_responses_over_anthropic_send_each_thinking_block_back_ahead_of_its_tool_search(
     respx_mock: respx.MockRouter,
 ) -> None:
