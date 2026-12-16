@@ -801,7 +801,9 @@ async def test_previous_salt_key_left_set_after_the_migration_writes_nothing_and
 
 @pytest.mark.asyncio
 async def test_values_edited_during_the_salt_key_migration_are_reported_as_still_on_the_previous_key() -> None:
-    tables: Final[Tables] = {"LiteLLM_MCPUserCredentials": [{"id": "cred-row-1", "credential_b64": _encrypted("byok-secret")}]}
+    tables: Final[Tables] = {
+        "LiteLLM_MCPUserCredentials": [{"id": "cred-row-1", "credential_b64": _encrypted("byok-secret")}]
+    }
     stored_before: Final = json.dumps(tables)
 
     class _EveryWriteLosesToAConcurrentEdit(_FakeDatabase):
