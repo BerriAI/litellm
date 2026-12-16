@@ -16305,11 +16305,9 @@ class TestResolveLitellmCallId:
         assert resolved != client_call_id
         assert uuid.UUID(resolved).version == 4
 
-    def test_client_call_id_shaped_like_a_background_response_cost_row_id_gets_a_generated_uuid(self):
+    def test_client_call_id_shaped_like_a_background_response_cost_row_id_is_kept(self):
         cost_row_id: Final = f"resp_abc{BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX}"
-        resolved: Final = resolve_litellm_call_id(cost_row_id)
-        assert resolved != cost_row_id
-        assert uuid.UUID(resolved).version == 4
+        assert resolve_litellm_call_id(cost_row_id) == cost_row_id
 
 
 _EMPTY_OUTPUT_MESSAGE: Final = {"id": "msg_1", "type": "message", "role": "assistant", "status": "in_progress", "content": []}

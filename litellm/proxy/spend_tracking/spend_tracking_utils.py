@@ -418,6 +418,7 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
 
 
 JOB_POLL_GUARDRAIL_COST_REQUEST_ID_SUFFIX: Final = "_guardrail_cost"
+RESERVED_SUFFIX_ESCAPE: Final = "_request"
 
 
 def _cost_row_request_id_suffix(call_type: str, metadata: Mapping[str, object], kwargs: Mapping[str, object]) -> str:
@@ -443,19 +444,17 @@ def get_spend_logs_id(
         kwargs.get("litellm_call_id"),
     )
     cost_row_suffix: Final = _cost_row_request_id_suffix(call_type, metadata, kwargs)
-    reserves_background_cost_suffix: Final = call_type == CallTypes.pass_through.value and not cost_row_suffix
+    named_ids: Final = tuple(candidate for candidate in candidate_ids if isinstance(candidate, str) and candidate)
+    if not named_ids:
+        return None
     resolved_id: Final = next(
         (
             candidate
-            for candidate in candidate_ids
-            if isinstance(candidate, str)
-            and candidate
-            and not (reserves_background_cost_suffix and candidate.endswith(BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX))
+            for candidate in named_ids
+            if cost_row_suffix or not candidate.endswith(BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX)
         ),
-        None,
+        f"{named_ids[0]}{RESERVED_SUFFIX_ESCAPE}",
     )
-    if resolved_id is None:
-        return None
     response_cost: Final = charged_poll_cost(kwargs)
     charged_video: Final = charged_video_id(call_type, kwargs, resolved_id, response_cost)
     if charged_video is not None:

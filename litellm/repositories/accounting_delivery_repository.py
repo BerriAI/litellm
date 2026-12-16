@@ -159,11 +159,11 @@ _CLEAN_UP_APPLIED: Final = """WITH deleted AS (
         WHERE state = 'applied' AND (NOT is_batch OR right(request_id, char_length($3::text)) = $3::text)
         AND applied_at < (NOW() AT TIME ZONE 'UTC') - make_interval(days => $1::integer)
         ORDER BY applied_at, delivery_id LIMIT $2::integer FOR UPDATE SKIP LOCKED)
-    RETURNING request_id
+    RETURNING request_id, is_batch
 ), settled AS (
     INSERT INTO "LiteLLM_BackgroundResponseSettlement" (response_id)
     SELECT left(request_id, -char_length($3::text)) FROM deleted
-    WHERE right(request_id, char_length($3::text)) = $3::text
+    WHERE is_batch AND right(request_id, char_length($3::text)) = $3::text
     ON CONFLICT (response_id) DO NOTHING
 )
 SELECT COUNT(*)::integer AS deleted FROM deleted"""

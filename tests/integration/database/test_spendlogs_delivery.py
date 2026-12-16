@@ -1364,6 +1364,40 @@ async def test_cleaned_up_background_delivery_keeps_its_response_settled(deliver
     assert isinstance(await settlements.claim_outcome("resp_def"), Claimed)
 
 
+@pytest.mark.parametrize(
+    ("call_type", "status"),
+    [("aembedding", "success"), ("anthropic_messages", "success"), ("acompletion", "failure")],
+)
+@pytest.mark.asyncio
+async def test_cleaning_up_another_requests_delivery_named_like_a_settlement_row_settles_no_response(
+    delivery_database, delivery_client, call_type, status
+):
+    from types import SimpleNamespace
+
+    from litellm.proxy.pass_through_endpoints.background_response_settlement import (
+        Claimed,
+        PrismaBackgroundResponseSettlementStore,
+    )
+    from litellm.repositories.spend_logs_repository import SpendLogsRepository
+
+    writer: Final = SpendLogsRepository(SimpleNamespace(db=delivery_client, writer_db=delivery_client))
+    lookalike: Final = {
+        **_row("resp_abc_background_cost"),
+        "call_type": call_type,
+        "status": status,
+        "accounting_delivery_id": "lookalike",
+    }
+    assert await writer.insert_with_deliveries((_with_payload(lookalike),)) == 1
+    delivery_database.execute(
+        "UPDATE \"LiteLLM_SpendLogDelivery\" SET state='applied', applied_at=CURRENT_TIMESTAMP - INTERVAL '2 days'"
+    )
+    assert await AccountingDeliveryRepository(delivery_client).cleanup_applied() == 1
+    settlements: Final = PrismaBackgroundResponseSettlementStore(
+        table=lambda: delivery_client.litellm_backgroundresponsesettlement
+    )
+    assert isinstance(await settlements.claim_outcome("resp_abc"), Claimed)
+
+
 @pytest.mark.parametrize("disabled", [False, True])
 @pytest.mark.asyncio
 async def test_ledger_batch_retrieves_charge_once_in_every_logging_mode(

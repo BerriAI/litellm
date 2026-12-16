@@ -6318,6 +6318,26 @@ def test_a_pass_through_upstream_id_carrying_the_background_cost_suffix_never_na
     assert settlement_id == f"resp_echo{BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX}"
 
 
+@pytest.mark.parametrize(
+    "call_type", ["acompletion", "aembedding", "aimage_generation", "pass_through_endpoint", "aget_responses"]
+)
+def test_a_client_call_id_ending_in_the_background_cost_suffix_never_names_a_settlement_row(call_type: str):
+    client_call_id: Final = f"resp_abc{BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX}"
+    kwargs: Final = {"litellm_call_id": client_call_id, "standard_logging_object": {"id": client_call_id}}
+    row_ids: Final = tuple(get_spend_logs_id(call_type, {}, kwargs) for _ in range(2))
+    answered_row_id: Final = get_spend_logs_id(call_type, {"id": "chatcmpl-own"}, kwargs)
+    settlement_id: Final = get_spend_logs_id(
+        "pass_through_endpoint",
+        {"id": "resp_abc"},
+        {"litellm_call_id": "call-bill", SETTLES_BACKGROUND_RESPONSE_KWARG: BackgroundResponseSettlement.SETTLES},
+    )
+
+    assert row_ids[0] == row_ids[1]
+    assert isinstance(row_ids[0], str) and not row_ids[0].endswith(BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX)
+    assert answered_row_id == "chatcmpl-own"
+    assert settlement_id == client_call_id
+
+
 @pytest.mark.parametrize("call_type", ["aget_responses", "acancel_responses"])
 def test_a_read_or_cancel_row_carries_the_id_its_callbacks_logged(call_type: str):
     row: Final = get_logging_payload(
