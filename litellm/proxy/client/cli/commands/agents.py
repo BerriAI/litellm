@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
@@ -1124,6 +1124,7 @@ def codex_model_sync_args(
 _OPENCODE_STATUS_TIMEOUT_SECONDS: Final = 10.0
 _OPENCODE_RESTART_TIMEOUT_SECONDS: Final = 30.0
 _OPENCODE_CONFIG_LOAD_TIMEOUT_SECONDS: Final = 30.0
+_OPENCODE_MODELS_RETRY_PAUSE_SECONDS: Final = 0.5
 _OPENCODE_SERVER_CONNECT_TIMEOUT_SECONDS: Final = 1.0
 _OPENCODE_SERVERLESS_FLAGS: Final = frozenset(
     {"--standalone", "--server", "--help", "-h", "--version", "-v", "--completions"}
@@ -1347,16 +1348,13 @@ def _lists_litellm_models(listing: subprocess.CompletedProcess[str]) -> bool:
     return any(line.startswith(f"{OPENCODE_PROVIDER_ID}/") for line in (listing.stdout or "").splitlines())
 
 
-def _models_not_loaded(loaded: subprocess.CompletedProcess[str] | str | None) -> str | None:
-    match loaded:
-        case None:
-            return f"they were not listed within {_OPENCODE_CONFIG_LOAD_TIMEOUT_SECONDS:g} s"
-        case str():
-            return loaded
-        case subprocess.CompletedProcess() if loaded.returncode != 0:
-            return f"`opencode models` exited with {loaded.returncode}"
-        case _:
-            return None
+def _model_listing_budgets(
+    deadline: float, clock: Callable[[], float], pause: Callable[[float], None]
+) -> Iterator[float]:
+    yield deadline - clock()
+    while deadline - clock() > _OPENCODE_MODELS_RETRY_PAUSE_SECONDS:
+        pause(_OPENCODE_MODELS_RETRY_PAUSE_SECONDS)
+        yield deadline - clock()
 
 
 def load_opencode_launch_config(
@@ -1370,14 +1368,16 @@ def load_opencode_launch_config(
     fingerprint_path: Callable[[], Path],
     warn: Callable[[str], None],
     clock: Callable[[], float] = time.monotonic,
+    pause: Callable[[float], None] = time.sleep,
 ) -> None:
     """Have OpenCode's background server load the config of the directory the launch opens in.
 
     Until that directory's config is loaded, a server that just started shows
     OpenCode 2.x's built-in default model in a new window, and any server sends
     a `--prompt` with it; `opencode models` run there loads it. A busy server can
-    answer it before the LiteLLM models are loaded, so it runs again until they are
-    listed. An OpenCode without a `service` command (1.x) has no such server and is left alone.
+    answer it before the LiteLLM models are loaded, and one that just started can
+    fail it, so it runs again until they are listed. An OpenCode without a
+    `service` command (1.x) has no such server and is left alone.
     """
     config: Final = _served_config(env, args)
     if config is None or not (server_replaced or _has_opencode_flag(args, _OPENCODE_PROMPT_FLAGS)):
@@ -1386,26 +1386,17 @@ def load_opencode_launch_config(
         return
     waits_for_litellm: Final = _declares_litellm_models(config)
     project: Final = _opencode_project_dir(args)
-    deadline: Final = clock() + _OPENCODE_CONFIG_LOAD_TIMEOUT_SECONDS
     listings: Final = (
-        _run_opencode(
-            binary, ("models",), env, run=run, stdout=subprocess.PIPE, timeout=deadline - clock(), cwd=project
-        )
-        for _ in iter(lambda: clock() < deadline, False)
+        _run_opencode(binary, ("models",), env, run=run, stdout=subprocess.PIPE, timeout=remaining, cwd=project)
+        for remaining in _model_listing_budgets(clock() + _OPENCODE_CONFIG_LOAD_TIMEOUT_SECONDS, clock, pause)
     )
-    loaded: Final = next(
-        (
-            listing
-            for listing in listings
-            if not waits_for_litellm
-            or isinstance(listing, str)
-            or listing.returncode != 0
-            or _lists_litellm_models(listing)
-        ),
-        None,
+    loaded: Final = (
+        next((listing for listing in listings if isinstance(listing, str) or _lists_litellm_models(listing)), None)
+        if waits_for_litellm
+        else next(listings)
     )
-    reason: Final = _models_not_loaded(loaded) if waits_for_litellm else None
-    if reason is not None:
+    if waits_for_litellm and not isinstance(loaded, subprocess.CompletedProcess):
+        reason: Final = loaded or f"they were not listed within {_OPENCODE_CONFIG_LOAD_TIMEOUT_SECONDS:g} s"
         warn(f"litellm: OpenCode may open this window on another model, as the LiteLLM models are not loaded: {reason}")
 
 

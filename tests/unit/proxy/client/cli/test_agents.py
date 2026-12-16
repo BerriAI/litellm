@@ -2940,8 +2940,9 @@ class TestOpencodeServiceRestart:
         assert run.calls == [_STATUS, _RESTART, _MODELS, _MODELS, _MODELS, _MODELS]
         assert _kinds(events) == ["run", "run", "run", "launch"]
 
-    def test_a_restarted_server_is_asked_again_until_it_lists_the_litellm_models(self, fingerprint):
-        run = _OpencodeService(models=[_OPENCODE_ONLY, (0, "litellm/m\n")])
+    @pytest.mark.parametrize("first", [_OPENCODE_ONLY, (1, "Error: Unable to connect\n")], ids=["not_listed", "failed"])
+    def test_a_restarted_server_is_asked_again_until_it_lists_the_litellm_models(self, first, fingerprint):
+        run = _OpencodeService(models=[first, (0, "litellm/m\n")])
         events = _launch_recording_order(["opencode"], run, fingerprint[1], synced=_LITELLM_CONFIG)
         assert run.calls == [_STATUS, _RESTART, _MODELS, _MODELS]
         assert _kinds(events) == ["run", "run", "run", "run", "launch"]
@@ -2957,7 +2958,7 @@ class TestOpencodeServiceRestart:
         [
             (_OPENCODE_ONLY, "they were not listed within 30 s", True),
             (subprocess.TimeoutExpired("opencode", 30), "`opencode models` did not finish", False),
-            ((1, "Error: Unable to connect\n"), "`opencode models` exited with 1", False),
+            ((1, "Error: Unable to connect\n"), "they were not listed within 30 s", True),
         ],
         ids=["never_listed", "timed_out", "failed"],
     )
@@ -2967,6 +2968,7 @@ class TestOpencodeServiceRestart:
         ticks = iter(range(1000))
         run = _OpencodeService(models=models)
         warnings = []
+        pauses = []
         load_opencode_launch_config(
             "/usr/local/bin/opencode",
             _LITELLM_CONFIG,
@@ -2977,9 +2979,11 @@ class TestOpencodeServiceRestart:
             fingerprint_path=fingerprint[1],
             warn=warnings.append,
             clock=lambda: next(ticks),
+            pause=pauses.append,
         )
         assert set(run.calls) == {_MODELS}
         assert (len(run.calls) > 1) == asked_again
+        assert len(pauses) == len(run.calls) - 1
         assert len(warnings) == 1
         assert "not loaded" in warnings[0] and reason in warnings[0]
 
