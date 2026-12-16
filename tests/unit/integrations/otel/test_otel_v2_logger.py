@@ -2940,6 +2940,36 @@ def test_otel_callback_applies_yaml_background_span_setting_to_reused_preset(mon
     assert [span.name for span in exporter.get_finished_spans()] == ([] if yaml_keys else ["postgres query"])
 
 
+@pytest.mark.parametrize(
+    ("yaml_settings", "expected"),
+    [
+        ({}, ("spend_logs_metadata.from_env",)),
+        ({"server_span_metadata_keys": ["spend_logs_metadata.decision"]}, ("spend_logs_metadata.decision",)),
+        ({"LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS": "spend_logs_metadata.decision"}, ("spend_logs_metadata.decision",)),
+    ],
+    ids=["yaml-unset", "yaml-list", "yaml-env-name"],
+)
+def test_otel_callback_applies_yaml_server_span_metadata_keys_to_reused_preset(monkeypatch, yaml_settings, expected):
+    import litellm
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+    from litellm.litellm_core_utils import litellm_logging
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "true")
+    monkeypatch.setenv("LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS", "spend_logs_metadata.from_env")
+    monkeypatch.setattr(litellm, "callback_settings", {"otel": yaml_settings})
+    preset, _ = _logger()
+    preset.callback_name = "langfuse_otel"
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [preset])
+    is_otel_v2_enabled.cache_clear()
+    try:
+        logger = litellm_logging.init_custom_logger_compatible_class_at_startup("otel", None, None)
+    finally:
+        is_otel_v2_enabled.cache_clear()
+
+    assert logger is preset
+    assert preset.config.server_span_metadata_keys == expected
+
+
 def test_internal_service_call_is_internal_kind_without_db_attrs():
     """A genuine internal service (background job) is an INTERNAL span, no db.*."""
     logger, exporter = _logger()

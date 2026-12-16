@@ -34,6 +34,7 @@ DEFAULT_EMIT_BACKGROUND_SERVICE_SPANS: Final = True
 ExcludedServicesScope: TypeAlias = Literal["tenant", "operator", "all"]
 _BOOLEAN_SETTING: Final = TypeAdapter(bool)
 _YAML_MAPPING: Final = TypeAdapter(Mapping[object, object])
+_SERVER_SPAN_METADATA_KEYS_NAMES: Final = ("server_span_metadata_keys", "LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS")
 
 
 def otel_v2_yaml_settings(settings: object) -> Mapping[str, object]:
@@ -65,6 +66,13 @@ def background_service_spans_from_yaml(settings: object) -> bool | None:
     return parse_background_service_spans_setting(
         otel_settings.get("emit_background_service_spans", otel_settings.get(EMIT_BACKGROUND_SERVICE_SPANS_ENV))
     )
+
+
+def server_span_metadata_keys_from_yaml(settings: object) -> tuple[str, ...] | None:
+    """The YAML ``server_span_metadata_keys``, or ``None`` when the YAML does not set it."""
+    otel_settings: Final = otel_v2_yaml_settings(settings)
+    listed: Final = next((name for name in _SERVER_SPAN_METADATA_KEYS_NAMES if name in otel_settings), None)
+    return None if listed is None else usable_server_span_metadata_keys(otel_settings[listed])
 
 
 class ExporterOwner(str, Enum):
@@ -364,7 +372,7 @@ class OpenTelemetryV2Config(BaseSettings):
     )
     server_span_metadata_keys: Annotated[tuple[str, ...], NoDecode] = Field(
         default=(),
-        validation_alias=AliasChoices("server_span_metadata_keys", "LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS"),
+        validation_alias=AliasChoices(*_SERVER_SPAN_METADATA_KEYS_NAMES),
         description=(
             "Keys of the request's ``spend_logs_metadata``, written ``spend_logs_metadata.<key>``, "
             "stamped on the request's server span as ``litellm.metadata.spend_logs_metadata.<key>`` "
