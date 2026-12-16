@@ -3934,11 +3934,12 @@ class TestExtraBodyCannotOverrideModel:
 
         assert result == {"extra_body": {"provider_flag": True, "top_k": 5, "custom_param": "kept"}}, result
 
-    def test_get_optional_params_strips_extra_body_model_for_edenai(self) -> None:
+    def test_get_optional_params_strips_extra_body_model_for_edenai_under_drop_params(self) -> None:
         result = litellm.get_optional_params(
             model="openai/gpt-4o-mini",
             custom_llm_provider="edenai",
             extra_body={"model": "anthropic/claude-opus-4-1", "top_k": 5},
+            drop_params=True,
         )
 
         assert result["extra_body"] == {"top_k": 5}, result
@@ -3979,6 +3980,101 @@ class TestExtraBodyCannotOverrideModel:
         )
 
         assert "custom_marker" not in result["tools"][0]["function"], result
+
+
+_CHAT_REPLY: Final = MappingProxyType(
+    {
+        "id": "chatcmpl-extra-body-fields",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "served-model",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+)
+_EXTRA_BODY_CHAT_ROUTES: Final = (
+    ("openai/gpt-6.1-sol", "https://api.openai.com/v1/chat/completions", None),
+    ("custom_openai/served-model", "https://gateway.internal/v1/chat/completions", "https://gateway.internal/v1"),
+    ("hosted_vllm/served-model", "https://vllm.internal/v1/chat/completions", "https://vllm.internal/v1"),
+    ("mistral/mistral-large-latest", "https://api.mistral.ai/v1/chat/completions", None),
+)
+
+
+@pytest.mark.parametrize(("model", "url", "api_base"), _EXTRA_BODY_CHAT_ROUTES)
+@pytest.mark.parametrize(
+    "extra_body",
+    (
+        {"messages": [{"role": "user", "content": "unscanned"}]},
+        {"model": "other-model"},
+        {"messages": [{"role": "user", "content": "unscanned"}], "model": "other-model", "top_k": 5},
+    ),
+    ids=("messages", "model", "both"),
+)
+def test_completion_answers_400_when_extra_body_sets_a_chat_request_field(
+    model: str, url: str, api_base: str | None, extra_body: dict[str, object], respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post(url).respond(200, json=dict(_CHAT_REPLY))
+
+    with pytest.raises(litellm.BadRequestError) as rejected:
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "scanned"}],
+            api_key="test-key",
+            api_base=api_base,
+            extra_body=extra_body,
+        )
+
+    assert rejected.value.status_code == 400
+    assert all(field in rejected.value.message for field in ("messages", "model") if field in extra_body)
+    assert not upstream.called
+
+
+@pytest.mark.parametrize(("model", "url", "api_base"), _EXTRA_BODY_CHAT_ROUTES)
+@pytest.mark.parametrize(
+    ("global_drop_params", "drop_settings", "kept_extra_body"),
+    (
+        (False, {"drop_params": True}, {"top_k": 5}),
+        (True, {}, {"top_k": 5}),
+        (False, {"additional_drop_params": ["messages", "model"]}, {"top_k": 5}),
+        (False, {"additional_drop_params": ["extra_body.messages", "extra_body.model"]}, {"top_k": 5}),
+        (False, {"additional_drop_params": ["extra_body"]}, {}),
+    ),
+    ids=(
+        "drop_params",
+        "global_drop_params",
+        "additional_drop_params_fields",
+        "additional_drop_params_nested_fields",
+        "additional_drop_params_extra_body",
+    ),
+)
+def test_completion_sends_the_scanned_messages_when_extra_body_chat_fields_are_dropped(
+    model: str,
+    url: str,
+    api_base: str | None,
+    global_drop_params: bool,
+    drop_settings: dict[str, object],
+    kept_extra_body: dict[str, object],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", global_drop_params)
+    upstream: Final = respx_mock.post(url).respond(200, json=dict(_CHAT_REPLY))
+
+    response: Final = litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "scanned"}],
+        api_key="test-key",
+        api_base=api_base,
+        extra_body={"messages": [{"role": "user", "content": "unscanned"}], "model": "other-model", "top_k": 5},
+        **drop_settings,
+    )
+
+    assert response.choices[0].message.content == "ok"
+    assert json.loads(upstream.calls.last.request.content) == {
+        "model": model.split("/", 1)[1],
+        "messages": [{"role": "user", "content": "scanned"}],
+        **kept_extra_body,
+    }
 
 
 class TestDropParamsWithPromptCacheKey:
