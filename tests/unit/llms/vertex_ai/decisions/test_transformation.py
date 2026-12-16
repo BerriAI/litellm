@@ -8,6 +8,7 @@ import pytest
 import respx
 
 import litellm
+from litellm.llms.vertex_ai.decisions import transformation
 from litellm.llms.vertex_ai.decisions.transformation import VertexAIDecisionsConfig
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
@@ -16,6 +17,7 @@ _ANSWER: Final = {
     "answers": {"damaged": {"type": "noul", "noul": 0.9, "confidence": 0.9}},
     "usage": {"total_input_tokens": 200, "total_output_tokens": 0, "total_tokens": 200},
 }
+_CREDENTIALS: Final = {"type": "service_account", "project_id": "credentials-project"}
 _QUESTIONS: Final = [{"type": "predicate", "name": "damaged", "instructions": "Damaged?"}]
 
 
@@ -42,6 +44,8 @@ def _no_ambient_vertex_location(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("VERTEXAI_LOCATION", raising=False)
     monkeypatch.delenv("VERTEX_LOCATION", raising=False)
     monkeypatch.setattr(litellm, "vertex_location", None)
+    monkeypatch.delenv("VERTEXAI_PROJECT", raising=False)
+    monkeypatch.setattr(litellm, "vertex_project", None)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
 
@@ -120,7 +124,7 @@ async def test_a_regional_endpoint_bills_the_row_uplift_over_global(respx_mock: 
 
 def test_without_a_token_the_project_and_token_come_from_the_vertex_credentials() -> None:
     config: Final = VertexAIDecisionsConfig(vertex_auth=_StaticVertexAuth())
-    params: Final[Mapping[str, object]] = {"vertex_location": "us"}
+    params: Final[Mapping[str, object]] = {"vertex_location": "us", "vertex_credentials": _CREDENTIALS}
 
     api_base: Final = config.resolve_call_api_base(None, "gemini-decision-2", params)
 
@@ -131,6 +135,45 @@ def test_without_a_token_the_project_and_token_come_from_the_vertex_credentials(
     headers: Final = config.validate_environment({"Authorization": "Bearer caller"}, "gemini-decision-2", None, params)
     assert headers["Authorization"] == "Bearer sync-minted-token"
     assert headers["x-goog-user-project"] == "credentials-project"
+
+
+class _SyncMintForbidden(_StaticVertexAuth):
+    def ensure_access_token(
+        self,
+        credentials: VERTEX_CREDENTIALS_TYPES | None,
+        project_id: str | None,
+        custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+    ) -> tuple[str, str]:
+        raise AssertionError("the async path minted a token synchronously")
+
+
+@pytest.mark.asyncio
+async def test_an_async_call_with_no_project_reads_it_from_the_credentials_without_a_sync_mint(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(transformation, "_AUTH", _SyncMintForbidden())
+    route: Final = respx_mock.post(
+        "https://aiplatform.us.rep.googleapis.com/v1/projects/credentials-project/locations/us/decisions"
+    ).respond(json=_ANSWER)
+
+    await litellm.adecisions(
+        model="vertex_ai/gemini-decision-2",
+        input="cracked mug",
+        questions=_QUESTIONS,
+        vertex_credentials=_CREDENTIALS,
+        vertex_location="us",
+    )
+
+    sent: Final = route.calls.last.request
+    assert sent.headers["authorization"] == "Bearer async-minted-token"
+    assert sent.headers["x-goog-user-project"] == "credentials-project"
+
+
+def test_no_project_anywhere_is_a_clear_error_not_a_token_mint() -> None:
+    config: Final = VertexAIDecisionsConfig(vertex_auth=_SyncMintForbidden())
+
+    with pytest.raises(ValueError, match="needs a project"):
+        config.resolve_call_api_base(None, "gemini-decision-2", {"vertex_location": "us"})
 
 
 @pytest.mark.asyncio

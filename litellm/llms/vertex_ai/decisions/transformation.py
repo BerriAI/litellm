@@ -9,6 +9,7 @@ from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_a
 from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
 from litellm.llms.gemini.decisions.transformation import GeminiDecisionsConfig, GeminiSystemOneConfig
 from litellm.llms.vertex_ai.common_utils import get_vertex_base_url, validate_vertex_location
+from litellm.llms.vertex_ai.credentials_source import VertexCredentialsJson, load_vertex_credentials_source
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.secret_managers.main import get_secret_str
 
@@ -54,7 +55,12 @@ class VertexAIDecisionsConfig(GeminiDecisionsConfig):
         self, api_base: str | None, model: str, litellm_params: Mapping[str, object]
     ) -> str | None:
         location: Final = self.served_location(model, litellm_params) or _DEFAULT_LOCATION
-        project: Final = self._project(litellm_params) or self._access_token(litellm_params)[1]
+        project: Final = self._project(litellm_params) or self._credentials_project(litellm_params)
+        if project is None:
+            raise ValueError(
+                "Vertex AI Decisions needs a project: set vertex_project, litellm.vertex_project or "
+                "VERTEXAI_PROJECT, or pass vertex_credentials that carry a project_id or quota_project_id"
+            )
         return join_api_base(
             api_base or get_vertex_base_url(location),
             f"v1/projects/{encode_url_path_segment(project, field_name='vertex_project')}/locations/{location}",
@@ -117,6 +123,19 @@ class VertexAIDecisionsConfig(GeminiDecisionsConfig):
             or get_secret_str("VERTEXAI_CREDENTIALS")
         )
         return json.dumps(dict(credentials)) if isinstance(credentials, Mapping) else credentials
+
+    @classmethod
+    def _credentials_project(cls, litellm_params: Mapping[str, object]) -> str | None:
+        """The project named in the credentials JSON, read without minting a token, so the async path never blocks on auth."""
+        credentials: Final = cls._credentials(litellm_params)
+        if credentials is None:
+            return None
+        source: Final = load_vertex_credentials_source(credentials)
+        if not isinstance(source, VertexCredentialsJson):
+            return None
+        return _OPTIONAL_TEXT.validate_python(source.value.get("project_id")) or _OPTIONAL_TEXT.validate_python(
+            source.value.get("quota_project_id")
+        )
 
     def _access_token(self, litellm_params: Mapping[str, object]) -> tuple[str, str]:
         return self._vertex_auth.ensure_access_token(
