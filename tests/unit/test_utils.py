@@ -413,16 +413,33 @@ def test_cost_per_token_prices_responses_routed_model_like_the_plain_model(local
     assert routed_cost == plain_cost
 
 
-def test_get_model_info_keeps_a_row_registered_under_the_responses_routed_name(
-    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("registered_name", "model", "custom_llm_provider"),
+    [
+        ("openai/responses/my-private-model", "openai/responses/my-private-model", None),
+        ("azure/responses/gpt-4o", "azure/responses/gpt-4o", None),
+        ("azure/responses/gpt-4o", "responses/gpt-4o", "azure"),
+        ("openai/chat_completions/gpt-4o", "openai/chat_completions/gpt-4o", None),
+    ],
+)
+def test_get_model_info_prefers_a_row_registered_under_the_routed_name_over_the_plain_model_row(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    registered_name: str,
+    model: str,
+    custom_llm_provider: str | None,
 ) -> None:
-    registered_name: Final = "openai/responses/my-private-model"
     monkeypatch.setitem(
         litellm.model_cost,
         registered_name,
-        {"litellm_provider": "openai", "mode": "responses", "max_input_tokens": 1234, "input_cost_per_token": 0.5},
+        {
+            "litellm_provider": registered_name.split("/", 1)[0],
+            "mode": "responses",
+            "max_input_tokens": 1234,
+            "input_cost_per_token": 0.5,
+        },
     )
-    info: Final = litellm.get_model_info(model=registered_name)
+    info: Final = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
     assert (info["key"], info["max_input_tokens"], info["input_cost_per_token"]) == (registered_name, 1234, 0.5)
 
 
