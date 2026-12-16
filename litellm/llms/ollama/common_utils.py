@@ -12,9 +12,6 @@ from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, require_attributes
 from litellm.litellm_core_utils.model_cost_table import FailedLookup
-from litellm.litellm_core_utils.prompt_templates.common_utils import (
-    _extract_base64_data,
-)
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     convert_url_to_base64,
 )
@@ -130,7 +127,7 @@ def convert_image(image: str) -> str:
 _convert_image = convert_image
 
 
-def prepare_ollama_images(images: list[str]) -> list[str]:
+def prepare_ollama_images(images: Sequence[str]) -> list[str]:  # mutable-ok: OllamaChatCompletionMessage.images
     """
     Ensure each image is the pure base64 data Ollama expects.
 
@@ -138,9 +135,9 @@ def prepare_ollama_images(images: list[str]) -> list[str]:
     cannot fetch URLs itself and would otherwise try to base64-decode the raw
     URL (issue #30313). Data URLs and raw base64 inputs are returned unchanged.
     """
-    # convert_url_to_base64 returns a data URL; strip it to pure base64.
-    return [  # mutable-ok: OllamaChatCompletionMessage.images is a list[str]
-        _extract_base64_data(convert_url_to_base64(image)) if image.startswith(("http://", "https://")) else image
+    # convert_url_to_base64 returns a data URL; keep only its base64 payload.
+    return [
+        convert_url_to_base64(image).split(";base64,", 1)[-1] if image.startswith(("http://", "https://")) else image
         for image in images
     ]
 
