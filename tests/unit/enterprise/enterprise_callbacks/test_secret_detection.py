@@ -1294,9 +1294,21 @@ def test_guardrail_imports_its_own_plugin_file_once(tmp_path: Path) -> None:
         default_on=True,
         detect_secrets_config={"plugins_used": [{"name": "CountedDetector", "path": f"file://{plugin_file}"}]},
     )
+    github_first: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="github-then-counted-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [
+                {"name": "GitHubTokenCustomDetector"},
+                {"name": "CountedDetector", "path": f"file://{plugin_file}"},
+            ]
+        },
+    )
 
     assert guardrail.redact_text("cnt_12345678") == "[REDACTED]"
-    assert guardrail.redact_text("cnt_87654321") == "[REDACTED]"
+    assert github_first.redact_text("cnt_87654321") == "[REDACTED]"
+    assert guardrail.redact_text("cnt_11223344") == "[REDACTED]"
     assert imports.read_text().splitlines() == ["imported"]
 
 

@@ -15,6 +15,7 @@ import ast
 import configparser
 import contextlib
 import hashlib
+import importlib
 import itertools
 import json
 import re
@@ -24,7 +25,7 @@ from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from functools import cache, partial
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, Optional
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
@@ -659,13 +660,31 @@ def _register_plugin_classes() -> None:
 
 @cache
 def _plugin_classes(paths: tuple[str, ...]) -> Mapping[object, object]:
-    """detect-secrets' plugin class lookup for the active settings, whose file plugins are
-    `paths` in order, built once per ordered list of paths."""
+    """detect-secrets' plugin class lookup for the active settings, whose file plugins are `paths` in order, built
+    as detect-secrets builds it, once per ordered list of paths, from each plugin file imported once per worker."""
+    from detect_secrets import plugins
     from detect_secrets.core.plugins.util import (
-        get_mapping_from_secret_type_to_class,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+        get_plugins_from_module,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    )
+    from detect_secrets.util.importlib import (
+        get_modules_from_package,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
     )
 
-    return MappingProxyType(get_mapping_from_secret_type_to_class.__wrapped__())  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
+    bundled: Final = map(importlib.import_module, get_modules_from_package(plugins))  # pyright: ignore[reportUnknownArgumentType]  # detect-secrets is not installed for type checking
+    modules: Final = itertools.chain(bundled, map(_plugin_module, paths))
+    classes: Final = itertools.chain.from_iterable(map(get_plugins_from_module, modules))  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    return MappingProxyType({plugin.secret_type: plugin for plugin in classes})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
+
+
+@cache
+def _plugin_module(path: str) -> ModuleType:
+    """The module of the file at a detect-secrets plugin ``path``, imported once per worker, as detect-secrets
+    imports it once when it first builds its lookup."""
+    from detect_secrets.util.importlib import (
+        import_file_as_module,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    )
+
+    return import_file_as_module(path[len("file://") :])
 
 
 def _scan_lines(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
