@@ -65,7 +65,7 @@ from litellm.litellm_core_utils.core_helpers import (
     unbind_budget_reservation_from_callbacks,
     unpackable_mapping,
     without,
-    with_own_containers,
+    with_own_nested_containers,
 )
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.utils import (
@@ -1348,12 +1348,12 @@ class TestAgentAttributionSurvivesASecondMetadataBucket:
         assert "agent_actor_chain" not in resolved
 
 
-def test_with_own_containers_copies_a_body_nested_past_the_recursion_limit_up_to_its_depth_cap() -> None:
+def test_with_own_nested_containers_copies_a_body_nested_past_the_recursion_limit_up_to_its_depth_cap() -> None:
     original: Final[list[object]] = functools.reduce(
         lambda inner, _: [inner], range(sys.getrecursionlimit() + DEFAULT_MAX_RECURSE_DEPTH), []
     )
 
-    copied: Final = with_own_containers({"messages": original})["messages"]
+    copied: Final = with_own_nested_containers({"messages": original})["messages"]
 
     def levels(top: object) -> tuple[object, ...]:
         return tuple(

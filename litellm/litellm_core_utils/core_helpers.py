@@ -1171,7 +1171,7 @@ def _is_plain_tuple(value: object) -> TypeIs[tuple[object, ...]]:  # guard-ok: a
     return type(value) is tuple
 
 
-def with_own_containers(
+def with_own_nested_containers(
     fields: Mapping[str, object], shared: Iterable[object] = ()
 ) -> dict[str, object]:  # mutable-ok: callers edit the copy
     """``fields`` with every dict and list under it copied and every other object shared, keeping containers that
