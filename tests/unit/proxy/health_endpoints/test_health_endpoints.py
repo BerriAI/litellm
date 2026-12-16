@@ -5268,6 +5268,41 @@ def test_health_test_connection_keeps_error_and_raw_request_through_the_allowlis
     assert not {"api_key", "timeout", "exception"} & set(body["result"])
 
 
+def test_health_test_connection_probes_through_interactions_when_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    app: Final = FastAPI()
+    app.include_router(_health_endpoints_module.router)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    with (
+        patch(  # test-quality-ok: the endpoint reads the proxy-global DB client and 500s when it is None; it has no injection seam
+            "litellm.proxy.proxy_server.prisma_client", MagicMock()
+        ),
+        respx.mock(assert_all_called=True) as respx_mock,
+    ):
+        interactions: Final = respx_mock.post(
+            "https://generativelanguage.googleapis.com/v1beta/interactions"
+        ).respond(
+            json={
+                "id": "int_health",
+                "object": "interaction",
+                "model": "gemini-omni-next",
+                "status": "completed",
+                "outputs": [],
+                "usage": {"total_input_tokens": 2, "total_output_tokens": 3},
+            }
+        )
+        response: Final = TestClient(app).post(
+            "/health/test_connection",
+            json={"mode": "interactions", "litellm_params": {"model": "gemini/gemini-omni-next", "api_key": "test-key"}},
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "success", response.text
+    assert json.loads(interactions.calls[0].request.content)["input"] == "test from litellm"
+
+
 def test_health_test_connection_uses_request_headers_as_secret_fields_and_hides_them() -> None:
     app: Final = FastAPI()
     app.include_router(_health_endpoints_module.router)

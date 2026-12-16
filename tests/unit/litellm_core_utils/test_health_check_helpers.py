@@ -1023,6 +1023,31 @@ def test_health_check_mode_probes_interactions_only_models_through_interactions(
     assert resolve_health_check_mode({}, {"model": model}) == expected
 
 
+@pytest.mark.parametrize(
+    ("deployment_model", "health_check_model", "expected"),
+    (
+        ("gemini/gemini-omni-1.2-flash", "gemini/gemma-4-31b-it", "chat"),
+        ("gemini/*", "gemini/gemini-omni-1.2-flash", "interactions"),
+    ),
+    ids=("omni-deployment-probed-through-a-chat-model", "wildcard-probed-through-an-omni-model"),
+)
+def test_health_check_mode_follows_the_health_check_model(
+    deployment_model: str, health_check_model: str, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            "gemini/gemini-omni-1.2-flash": {**_OMNI_COST_MAP_ROW, "litellm_provider": "gemini"},
+            "gemini/gemma-4-31b-it": {"litellm_provider": "gemini", "mode": "chat"},
+        },
+    )
+
+    assert (
+        resolve_health_check_mode({"health_check_model": health_check_model}, {"model": deployment_model}) == expected
+    )
+
+
 def _interactions_reply(model: str) -> dict[str, object]:
     return {
         "id": "int_health",

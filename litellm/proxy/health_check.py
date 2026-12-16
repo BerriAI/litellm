@@ -99,7 +99,8 @@ def resolve_health_check_mode(model_info: Mapping[str, object], litellm_params: 
     Effective mode for a deployment's health-check probe.
 
     Prefers operator-set `model_info.mode`; then the mode the provider requires for
-    that model family (Bedrock Mantle serves Claude ids on the Messages API only);
+    the model the probe calls (`model_info.health_check_model` when set), e.g. Bedrock
+    Mantle serves Claude ids on the Messages API only and Gemini Omni serves only Interactions;
     otherwise resolves it from the model cost map, which understands `bedrock/` and
     cross-region inference-profile prefixes (`us.`, `eu.`, `apac.`). Without this,
     non-chat Bedrock deployments (e.g. embeddings) are probed as chat, so
@@ -111,7 +112,11 @@ def resolve_health_check_mode(model_info: Mapping[str, object], litellm_params: 
     model: Final = litellm_params.get("model")
     if not isinstance(model, str):
         return None
-    native_mode: Final = _native_health_check_mode(model, litellm_params.get("custom_llm_provider"))
+    health_check_model: Final = model_info.get("health_check_model")
+    native_mode: Final = _native_health_check_mode(
+        health_check_model if isinstance(health_check_model, str) else model,
+        litellm_params.get("custom_llm_provider"),
+    )
     if native_mode is not None:
         return native_mode
     try:
