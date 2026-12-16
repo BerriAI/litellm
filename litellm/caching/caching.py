@@ -933,6 +933,8 @@ class Cache:
         for param, param_value in self._keyed_param_values(kwargs, is_semantic_cache):
             yield f"{param}: "
             yield from _format_fragments(param_value, order_objects=param in _STRUCTURED_CACHE_PARAMS)
+        if (endpoint := kwargs.get(CACHE_KEY_ENDPOINT_KWARG)) is not None:
+            yield f"endpoint: {endpoint}"
         if is_semantic_cache:
             yield self._get_semantic_cache_tenant_scope(kwargs)
         yield _keyed_provider_params_in_extra_body(kwargs)

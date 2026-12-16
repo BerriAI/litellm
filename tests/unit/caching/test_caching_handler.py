@@ -2759,8 +2759,9 @@ async def test_converted_stream_cache_hit_replayed_as_plain_object_logs_at_hit_t
         "role": "assistant",
         "content": [{"type": "text", "text": "hi"}],
     }
-    await litellm.cache.async_add_cache(cached_message, **kwargs)
     handler = LLMCachingHandler(original_function=aanthropic_messages, request_kwargs=kwargs, start_time=datetime.now())
+    await handler.async_set_cache(result=cached_message, original_function=aanthropic_messages, kwargs=kwargs)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
     logging_obj = _build_logging_obj(CallTypes.aanthropic_messages.value, stream=False)
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.handle_sync_success_callbacks_for_async_calls = MagicMock()
@@ -4580,3 +4581,32 @@ def test_chat_completion_does_not_serve_an_anthropic_messages_entry_stored_under
     chunks: Final = list(served) if stream else []
     text: Final = "".join(c.choices[0].delta.content or "" for c in chunks) or served.choices[0].message.content
     assert text == "from the chat endpoint"
+
+
+@pytest.mark.asyncio
+async def test_messages_and_chat_completion_calls_with_the_same_parameters_each_keep_their_own_cached_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    request: Final = {"model": "mistral-small", "messages": _unique_messages(), "max_tokens": 8, "stream": True}
+    messages_reply: Final = {
+        CACHED_STREAM_EVENTS_KEY: [f"event: content_block_delta\ndata: {_MESSAGES_ENDPOINT_DELTA}\n\n"]
+    }
+    chat_reply: Final = {"id": "chatcmpl-1", "choices": [{"message": {"role": "assistant", "content": "chat"}}]}
+    messages_call: Final = LLMCachingHandler(
+        original_function=litellm.anthropic_messages, request_kwargs={}, start_time=_FIXED_START
+    )
+    chat_call: Final = LLMCachingHandler(
+        original_function=litellm.acompletion, request_kwargs={}, start_time=_FIXED_START
+    )
+
+    async def lookup(call: LLMCachingHandler, call_type: CallTypes) -> object:
+        return await call._retrieve_from_cache(call_type=call_type.value, kwargs=dict(request), args=())
+
+    assert await lookup(messages_call, CallTypes.anthropic_messages) is None
+    assert await lookup(chat_call, CallTypes.acompletion) is None
+    await litellm.cache.async_add_cache(messages_reply, cache_key=messages_call.preset_cache_key)
+    await litellm.cache.async_add_cache(chat_reply, cache_key=chat_call.preset_cache_key)
+
+    assert await lookup(messages_call, CallTypes.anthropic_messages) == messages_reply
+    assert await lookup(chat_call, CallTypes.acompletion) == chat_reply
