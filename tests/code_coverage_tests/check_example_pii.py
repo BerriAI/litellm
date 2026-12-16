@@ -148,7 +148,7 @@ def is_real_key_match(match: re.Match[str]) -> bool:
     if prefixed_suffix is not None:
         return is_real_key(prefixed_suffix)
     if slack_suffix is not None:
-        return is_real_key(slack_suffix.rsplit("-", 1)[-1])
+        return not is_placeholder_key(slack_suffix.rsplit("-", 1)[-1])
     return not is_placeholder_key(aws_suffix)
 
 

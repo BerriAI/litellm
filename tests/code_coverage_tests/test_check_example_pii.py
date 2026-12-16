@@ -123,8 +123,9 @@ def test_common_non_sk_key_formats_are_flagged(key: str) -> None:
     assert checks.example_pii_kinds(f'api_key="{key}"') == ("key",)
 
 
-def test_slack_tokens_are_judged_by_their_secret_segment_not_their_numeric_ids() -> None:
+def test_slack_tokens_are_flagged_unless_their_secret_segment_is_a_placeholder() -> None:
     assert checks.example_pii_kinds("token: " + "xoxb-" + "698734563346-8406500001795-VxIhIJM0zP91zlBzgx1kpUtw") == ("key",)
+    assert checks.example_pii_kinds("token: " + "xoxp-" + "900648952705-978578862751-490626953420-" + "e47e0720c0dc64f2bf76fd3e7e0262f1") == ("key",)
     assert checks.example_pii_kinds("token: " + "xoxb-" + "123456789012-1234567890123-" + "yourslacktokenhere000000") == ()
 
 
