@@ -41,6 +41,7 @@ const toModel = (descriptor: ModelDescriptor, gateway: GatewayConfig): LiteLLMMo
   maxInputTokens: descriptor.maxInputTokens,
   maxOutputTokens: descriptor.maxOutputTokens,
   capabilities: { imageInput: descriptor.imageInput, toolCalling: descriptor.toolCalling },
+  ...(descriptor.pricing === undefined ? {} : { pricing: descriptor.pricing }),
   ...(descriptor.configurationSchema === undefined ? {} : { configurationSchema: descriptor.configurationSchema }),
   gateway,
 });

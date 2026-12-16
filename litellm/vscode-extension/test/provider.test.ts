@@ -134,6 +134,7 @@ describe("provideLanguageModelChatInformation", () => {
       expect.objectContaining({
         id: "gpt-5.6",
         detail: "$4.00 in / $20.00 out per 1M tokens",
+        pricing: "$4/$20",
         maxInputTokens: 922000,
         capabilities: { imageInput: true, toolCalling: true },
         configurationSchema: expect.objectContaining({ properties: expect.objectContaining({ reasoningEffort: expect.anything() }) }),

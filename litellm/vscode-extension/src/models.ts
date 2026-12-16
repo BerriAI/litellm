@@ -32,6 +32,7 @@ export interface ModelDescriptor {
   readonly family: string;
   readonly version: string;
   readonly detail: string;
+  readonly pricing: string | undefined;
   readonly tooltip: string;
   readonly maxInputTokens: number;
   readonly maxOutputTokens: number;
@@ -106,6 +107,14 @@ const pricingDetail = (group: ModelGroupInfo): string => {
   return `${input} in / ${output} out per 1M tokens`;
 };
 
+const compactUsd = (costPerToken: number | undefined): string =>
+  costPerToken === undefined ? "-" : formatUsdPerMillionTokens(costPerToken).replace(/\.00$/, "");
+
+const pricingColumn = (group: ModelGroupInfo): string | undefined =>
+  group.inputCostPerToken === undefined && group.outputCostPerToken === undefined
+    ? undefined
+    : `${compactUsd(group.inputCostPerToken)}/${compactUsd(group.outputCostPerToken)}`;
+
 const capitalize = (value: string): string => value.charAt(0).toUpperCase() + value.slice(1);
 
 const effortSchema = (efforts: readonly string[]): ConfigurationSchema | undefined => {
@@ -151,6 +160,7 @@ const describeGroup = (group: ModelGroupInfo): ModelDescriptor => ({
   family: group.modelGroup,
   version: "1.0",
   detail: pricingDetail(group),
+  pricing: pricingColumn(group),
   tooltip: tooltipFor(group),
   maxInputTokens: group.maxInputTokens ?? ASSUMED_MAX_INPUT_TOKENS,
   maxOutputTokens: group.maxOutputTokens ?? ASSUMED_MAX_OUTPUT_TOKENS,

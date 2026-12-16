@@ -155,6 +155,23 @@ describe("describeModels", () => {
     expect(inputOnly?.detail).toBe("$4.00 in / n/a out per 1M tokens");
     expect(free?.detail).toBe("$0.00 in / $0.00 out per 1M tokens");
   });
+
+  it("fits input and output prices per 1M tokens into the narrow Pricing column", () => {
+    const [whole, cents, inputOnly, free, unpriced] = describeModels(
+      parsed(
+        gatewayGroup(),
+        gatewayGroup({ input_cost_per_token: 2.5e-7, output_cost_per_token: 1.25e-6 }),
+        gatewayGroup({ output_cost_per_token: null }),
+        gatewayGroup({ input_cost_per_token: 0, output_cost_per_token: 0 }),
+        gatewayGroup({ input_cost_per_token: null, output_cost_per_token: null }),
+      ),
+    );
+    expect(whole?.pricing).toBe("$4/$20");
+    expect(cents?.pricing).toBe("$0.25/$1.25");
+    expect(inputOnly?.pricing).toBe("$4/-");
+    expect(free?.pricing).toBe("$0/$0");
+    expect(unpriced?.pricing).toBeUndefined();
+  });
 });
 
 describe("formatUsdPerMillionTokens", () => {
