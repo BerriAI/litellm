@@ -140,6 +140,21 @@ class TestGetMetadataVariableName:
 
     @pytest.mark.parametrize(
         "path",
+        [
+            "/v1/systemone",
+            "/systemone",
+            "/v1/decisions",
+            "/decisions",
+            "/v1/extraction",
+            "/extraction",
+        ],
+    )
+    def test_returns_litellm_metadata_for_decision_and_extraction_routes(self, path):
+        request = self._make_request(path)
+        assert get_metadata_variable_name(request) == "litellm_metadata"
+
+    @pytest.mark.parametrize(
+        "path",
         ["/v1beta/interactions", "/interactions", "/v1beta/interactions/v1_abc123", "/interactions/v1_abc123/cancel"],
     )
     def test_returns_litellm_metadata_for_interactions_routes(self, path):
@@ -844,6 +859,64 @@ async def test_interactions_spend_logs_metadata_survives_the_router_metadata_buc
     )
     assert resolved["spend_logs_metadata"] == {"cost_centre": "research"}
     assert resolved["model_group"] == "gemini-3.1-flash-lite"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/systemone", "/v1/decisions", "/v1/extraction"])
+async def test_decision_and_extraction_routes_keep_spend_metadata_in_the_router_metadata_bucket(path: str):
+    """GH#59141: the router plants deployment fields in litellm_metadata on these generic
+    routes, so the proxy must write the request's session, requester, and guardrail metadata
+    to that same bucket for spend logs to see them."""
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    request_mock = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.__str__.return_value = f"http://localhost{path}"
+    request_mock.url.path = path
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {
+        "Content-Type": "application/json",
+        "user-agent": "litellm-tests/1.0",
+        "x-forwarded-for": "203.0.113.9",
+        "x-litellm-session-id": "sess-decision-1",
+        "x-litellm-spend-logs-metadata": '{"cost_centre": "research"}',
+    }
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+    request_mock.state.parent_otel_span = None
+
+    data = await add_litellm_data_to_request(
+        data={"model": "gpt-4o", "input": "hi"},
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={"use_x_forwarded_for": True},
+        version="test-version",
+    )
+    guardrail = CustomGuardrail(guardrail_name="test_guardrail", event_hook=GuardrailEventHooks.pre_call)
+    guardrail.add_standard_logging_guardrail_information_to_request_data(
+        guardrail_json_response={"result": "ok"},
+        request_data=data,
+        guardrail_status="success",
+        start_time=1.0,
+        end_time=2.0,
+        duration=1.0,
+        masked_entity_count={"EMAIL": 1},
+        guardrail_provider="presidio",
+    )
+    data["litellm_metadata"].update({"model_group": "gpt-4o", "deployment": "openai/gpt-4o"})
+    resolved = get_litellm_metadata_from_kwargs(
+        {"litellm_params": {"metadata": data.get("metadata") or {}, "litellm_metadata": data["litellm_metadata"]}}
+    )
+
+    assert resolved["session_id"] == "sess-decision-1"
+    assert resolved["user_agent"] == "litellm-tests/1.0"
+    assert resolved["requester_ip_address"] == "203.0.113.9"
+    assert resolved["spend_logs_metadata"] == {"cost_centre": "research"}
+    assert resolved["standard_logging_guardrail_information"][0]["guardrail_name"] == "test_guardrail"
+    assert resolved["model_group"] == "gpt-4o"
 
 
 @pytest.mark.asyncio
@@ -12244,7 +12317,19 @@ async def test_missing_session_id_omit_body_litellm_session_id_does_not_override
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/v1/responses", "/v1/messages"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/responses",
+        "/v1/messages",
+        "/v1/systemone",
+        "/systemone",
+        "/v1/decisions",
+        "/decisions",
+        "/v1/extraction",
+        "/extraction",
+    ],
+)
 async def test_missing_session_id_omit_keeps_metadata_session_id_on_litellm_metadata_routes(path: str):
     updated = await add_litellm_data_to_request(
         data={
@@ -12264,7 +12349,19 @@ async def test_missing_session_id_omit_keeps_metadata_session_id_on_litellm_meta
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/v1/responses", "/v1/messages"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/responses",
+        "/v1/messages",
+        "/v1/systemone",
+        "/systemone",
+        "/v1/decisions",
+        "/decisions",
+        "/v1/extraction",
+        "/extraction",
+    ],
+)
 async def test_missing_session_id_omit_keeps_body_litellm_session_id_on_litellm_metadata_routes(path: str):
     updated = await add_litellm_data_to_request(
         data={"model": "gpt-4o", "input": "hi", "litellm_session_id": "cust-sess-1"},
