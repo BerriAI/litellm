@@ -22085,7 +22085,7 @@
             },
             "unreachable_fallback": {
               "default": "fail_closed",
-              "description": "Behavior when the headroom compression service is unreachable or errors. 'fail_closed' raises an error (default). 'fail_open' logs a critical error and forwards the request uncompressed instead of blocking it.",
+              "description": "Behavior when the headroom compression service is unreachable or errors. 'fail_closed' raises an error (default). 'fail_open' logs a critical error and forwards the request uncompressed instead of blocking it. On a gateway turn, an outage (unreachable, timed out, or HTTP 5xx) always forwards the request unchanged, since nothing was rewritten yet. Other errors there still follow this setting.",
               "enum": [
                 "fail_closed",
                 "fail_open"

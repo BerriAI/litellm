@@ -33,7 +33,9 @@ class HeadroomGuardrailConfigModel(GuardrailConfigModel[BaseModel]):
         description=(
             "Behavior when the headroom compression service is unreachable or errors. "
             "'fail_closed' raises an error (default). 'fail_open' logs a critical error and "
-            "forwards the request uncompressed instead of blocking it."
+            "forwards the request uncompressed instead of blocking it. On a gateway turn, an outage "
+            "(unreachable, timed out, or HTTP 5xx) always forwards the request unchanged, since nothing "
+            "was rewritten yet. Other errors there still follow this setting."
         ),
     )
     ccr_retrieval: bool = Field(

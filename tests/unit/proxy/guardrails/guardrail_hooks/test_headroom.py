@@ -3615,11 +3615,19 @@ async def test_gateway_turn_fail_open_leaves_the_request_alone():
 
 
 @pytest.mark.asyncio
-async def test_gateway_turn_fail_closed_raises_when_headroom_is_down():
-    data = {"model": "m", "messages": [{"role": "user", "content": "task"}], **_caller()}
-    guardrail = _gateway_guardrail()
+@pytest.mark.parametrize(
+    "outage",
+    [httpx.ConnectError("down"), httpx.ReadTimeout("slow"), _raised_status(502, "bad gateway")],
+    ids=["unreachable", "timeout", "http_5xx"],
+)
+async def test_gateway_turn_forwards_the_request_unchanged_when_headroom_is_down_even_under_fail_closed(outage):
+    data = {"model": "m", "messages": [{"role": "user", "content": "task"}], "tools": [{"name": "Read"}], **_caller()}
+    inputs = GenericGuardrailAPIInputs(structured_messages=data["messages"])
+    guardrail = _gateway_guardrail(unreachable_fallback="fail_closed")
 
-    with _posting(guardrail, side_effect=httpx.ConnectError("down")):
-        with pytest.raises(HTTPException) as raised:
-            await _apply_turn(guardrail, data)
-    assert raised.value.status_code == 502
+    with _posting(guardrail, side_effect=outage):
+        returned = await guardrail.apply_guardrail(inputs=inputs, request_data=data, input_type="request")
+
+    assert returned is inputs
+    assert data["messages"] == [{"role": "user", "content": "task"}]
+    assert data["tools"] == [{"name": "Read"}]

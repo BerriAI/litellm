@@ -382,7 +382,7 @@ class _TurnUnsupported:
 
 @dataclass(frozen=True, slots=True)
 class _TurnFailed:
-    """Headroom failed, and fail_open lets the request through as it was."""
+    """Headroom was down, or failed under fail_open, so the request goes through as it was."""
 
 
 def _is_count(value: object) -> TypeGuard[int | float]:  # guard-ok: isinstance narrows correctly; predicate is trivially correct  # fmt: skip
@@ -876,13 +876,16 @@ class HeadroomGuardrail(CustomGuardrail):
     async def _call_gateway_turn(
         self, payload: Mapping[str, object], affinity: str | None
     ) -> _TurnAnswered | _TurnUnsupported | _TurnFailed:
-        """A failed call goes through the configured fallback, so fail_closed raises here."""
+        """An outage forwards the request as it was. Any other bad answer goes through the configured fallback."""
         first: Final = await self._post_compress(payload, affinity)
         # A 503 means a session's turn lock timed out, and Headroom asks the gateway to retry.
         retry: Final = not isinstance(first, str) and first.status_code == 503
         sent: Final = await self._post_compress(payload, affinity) if retry else first
-        if isinstance(sent, str):
-            _ = self._handle_compress_failure([], "Headroom compression service unreachable", {"detail": sent})
+        if isinstance(sent, str) or sent.status_code >= 500:
+            verbose_proxy_logger.critical(
+                "Headroom unreachable on the gateway turn, forwarding the request unchanged. detail=%s",
+                sent if isinstance(sent, str) else _build_compress_failure_detail(sent.status_code, sent.text),
+            )
             return _TurnFailed()
         answer: Final = _json_or_none(sent)
         if _is_gateway_turn_unsupported(sent, answer):
