@@ -71,6 +71,8 @@ For Linear, set `LITELLM_PROXY_URL` and supply `E2E_MCP_LINEAR_` variables endin
 
 For GitHub, supply `E2E_MCP_GITHUB_` variables ending in `KEY`, `SERVER_ID`, `ALIAS`, `OWNER`, `REPO`, `PATH`, `COMMIT`, and `SHA256`. Use a lowercase owner, a full lowercase commit SHA, and the independently seeded lowercase digest of a tiny UTF-8 file with a trailing newline. Choose a commit where the file differs from the default branch. Confirm the sandbox exposes `get_file_contents` with a commit-pinned text resource before running it.
 
+For Notion, supply `E2E_MCP_NOTION_` variables ending in `KEY`, `SERVER_ID`, `ALIAS`, `PAGE_ID`, and `PARAGRAPH_MARKER`. Use a lowercase page ID and seed one plain-text body paragraph with the marker. Keep the marker out of the title and request. The `notion-fetch` name, `id` argument, and text envelope still need verification in the approved sandbox.
+
 Run `pytest tests/e2e/mcp -m mcp_hosted --reruns 0` with every hosted fixture configured. A matching read proves gateway delivery. Fresh consent and upstream execution need separate observations.
 
 ## Codex compatibility table
