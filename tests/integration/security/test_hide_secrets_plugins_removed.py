@@ -819,6 +819,36 @@ def test_bundled_detector_named_without_a_path_beside_an_own_plugin_file_redacts
             assert first != "fresh-worker" or masked == expected, (call, masked)
 
 
+@pytest.mark.parametrize("first", ("default-guardrail", "fresh-worker"))
+def test_bundled_detector_named_with_a_missing_plugin_file_redacts_with_the_bundled_detector(
+    tmp_path: Path, first: str
+) -> None:
+    missing: Final = Variant(
+        "hs-github-missing-file",
+        {
+            "plugins_used": [
+                {"name": "GitHubTokenCustomDetector", "path": f"file://{tmp_path / 'missing' / 'github_token.py'}"}
+            ]
+        },
+        frozenset(TOKENS),
+    )
+    defaults: Final = (_guardrail(VARIANTS["defaults"], default_on=True),) if first == "default-guardrail" else ()
+    calls: Final = _calls_carrying(missing.guardrail, f"github {GITHUB_TOKEN}")
+    with tool_rig(tmp_path, _peer, configure=_configure((*defaults, _guardrail(missing)))) as rig:
+        rig.wire.drain()
+        responses: Final = _burst(rig.proxy, calls)
+        captured: Final = rig.wire.drain()
+        for call, response in zip(calls, responses):
+            assert response.status_code == 200 and "accepted" in response.text, (call, response.text)
+            attempts = _attempts(captured, call.marker)
+            assert len(attempts) == 1, (call, attempts)
+            assert GITHUB_TOKEN not in json.dumps(attempts[0]), (call, attempts[0])
+        for call in calls:
+            masked = _masked_types(_guardrail_runs(_spend_row(rig, call.marker)), missing.guardrail)
+            assert masked <= {GITHUB_DETECTED_AS}, (call, masked)
+            assert first != "fresh-worker" or masked == {GITHUB_DETECTED_AS}, (call, masked)
+
+
 PLAIN_NAME_PLUGINS: Final = {
     "plugins-used": Variant("hs-plain-names", {"plugins_used": ["AWSKeyDetector"]}, frozenset()),
     "plugins-used-and-removed": Variant(
