@@ -1144,12 +1144,19 @@ async def test_periodic_reload_job_scheduled_without_store_model_in_db(monkeypat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("store_model_in_db", "reloads_on_its_own"), [(False, True), (True, False)])
-async def test_bucket_config_reload_runs_on_its_own_schedule_unless_the_db_model_sync_runs_it(
-    monkeypatch: pytest.MonkeyPatch, store_model_in_db: bool, reloads_on_its_own: bool
+@pytest.mark.parametrize(
+    ("store_model_in_db", "bucket_reload", "reloads"),
+    [(False, None, True), (True, None, True), (False, "false", False), (True, "false", False)],
+)
+async def test_bucket_config_reload_runs_on_its_own_schedule_unless_turned_off(
+    monkeypatch: pytest.MonkeyPatch, store_model_in_db: bool, bucket_reload: str | None, reloads: bool
 ) -> None:
     monkeypatch.delenv("DISABLE_PRISMA_SCHEMA_UPDATE", raising=False)
     monkeypatch.delenv("STORE_MODEL_IN_DB", raising=False)
+    if bucket_reload is None:
+        monkeypatch.delenv("LITELLM_CONFIG_BUCKET_RELOAD", raising=False)
+    else:
+        monkeypatch.setenv("LITELLM_CONFIG_BUCKET_RELOAD", bucket_reload)
     monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "proxy-config")
     monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "prod/config.yaml")
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -1184,7 +1191,7 @@ async def test_bucket_config_reload_runs_on_its_own_schedule_unless_the_db_model
             if reload_job is not None:
                 await reload_job.func()
 
-        assert mock_proxy_config.reload_bucket_config_models.await_count == (1 if reloads_on_its_own else 0)
+        assert mock_proxy_config.reload_bucket_config_models.await_count == (1 if reloads else 0)
         assert (scheduler.get_job("add_deployment_job") is not None) is store_model_in_db
     finally:
         scheduler.shutdown(wait=False)
