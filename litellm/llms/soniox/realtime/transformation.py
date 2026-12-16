@@ -60,6 +60,9 @@ _CONTROL_FRAMES: Final = frozenset((_FINALIZE, _KEEPALIVE, _END_STREAM))
 SESSION_STARTED_FRAME: Final = '{"type":"litellm.soniox.session_started"}'
 _ENDPOINT_TOKEN: Final = "<end>"
 _FINALIZED_TOKEN: Final = "<fin>"
+_SESSION_OPTION_KEYS: Final = frozenset(
+    ("prompt", "context", "enable_speaker_diarization", "enable_language_identification")
+)
 
 
 class SonioxProtocolError(RealtimeTranscriptionProtocolError):
@@ -87,6 +90,15 @@ class SonioxStartRequest(SonioxRealtimeOptions):
     sample_rate: int
     num_channels: int
     enable_endpoint_detection: bool
+
+
+class SonioxSessionOptions(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    prompt: str | None = None
+    context: Mapping[str, JsonValue] | None = None
+    enable_speaker_diarization: bool | None = None
+    enable_language_identification: bool | None = None
 
 
 class SonioxSpeechLabels(TypedDict, total=False):
@@ -157,6 +169,37 @@ def _uses_endpoint_detection(update: TranscriptionSessionUpdate, drop_params: bo
     return uses_server_vad(update, "Soniox realtime", drop_params, SonioxProtocolError)
 
 
+def _session_options(update: TranscriptionSessionUpdate) -> SonioxSessionOptions:
+    try:
+        return SonioxSessionOptions.model_validate(update.transcription_settings)
+    except ValidationError:
+        raise SonioxProtocolError(
+            "Soniox transcription settings need a string prompt, an object context, and boolean enable_* flags"
+        ) from None
+
+
+def _prompt_context(prompt: str | None, configured: JsonValue | None) -> Mapping[str, JsonValue] | None:
+    if not prompt:
+        return None
+    return {**(configured if isinstance(configured, dict) else {}), "text": prompt}
+
+
+def _session_overrides(
+    update: TranscriptionSessionUpdate | None, configured: SonioxRealtimeOptions
+) -> Mapping[str, JsonValue | Mapping[str, JsonValue]]:
+    if update is None:
+        return MappingProxyType({})
+    session: Final = _session_options(update)
+    requested: Final[Mapping[str, JsonValue | Mapping[str, JsonValue]]] = {
+        "context": session.context
+        if session.context is not None
+        else _prompt_context(session.prompt, configured.context),
+        "enable_speaker_diarization": session.enable_speaker_diarization,
+        "enable_language_identification": session.enable_language_identification,
+    }
+    return {key: value for key, value in requested.items() if value is not None}
+
+
 def build_start_request(
     model: str, update: TranscriptionSessionUpdate | None, options: SonioxRealtimeOptions, drop_params: bool = False
 ) -> SonioxStartRequest:
@@ -164,6 +207,7 @@ def build_start_request(
     return SonioxStartRequest.model_validate(
         {
             **configured_options,
+            **_session_overrides(update, options),
             "language_hints": _language_hints(
                 None if update is None else update.language, options.language_hints, options.language_hints_strict
             ),
@@ -205,6 +249,7 @@ def _changes_started_stream(update: TranscriptionSessionUpdate, started: SonioxS
             != started.language_hints
         )
         or (turn_detection_set and _uses_endpoint_detection(update, drop_params) != started.enable_endpoint_detection)
+        or any(getattr(started, key) != value for key, value in _session_overrides(update, started).items())
     )
 
 
@@ -506,7 +551,9 @@ class SonioxRealtimeConfig(BaseRealtimeConfig):
             raise SonioxProtocolError("Soniox realtime takes OpenAI realtime events, and this message has no type")
         if event_type in SESSION_UPDATE_EVENT_TYPES:
             update: Final = parse_transcription_session_update(message, SonioxProtocolError)
-            ignored: Final = ignored_session_settings(update)
+            ignored: Final = tuple(
+                setting for setting in ignored_session_settings(update) if setting not in _SESSION_OPTION_KEYS
+            )
             if ignored:
                 verbose_logger.warning("Soniox realtime: ignoring unsupported session settings %s", ignored)
             return self._start(model, update)
