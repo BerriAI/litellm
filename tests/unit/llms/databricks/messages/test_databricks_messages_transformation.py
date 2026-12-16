@@ -454,16 +454,31 @@ async def test_mid_conversation_effort_change_reaches_the_workspace_with_its_bet
     assert beta in request.headers["anthropic-beta"].split(",")
 
 
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("drop_params", "model_info", "expected_beta"),
+    ("model", "drop_params", "model_info", "expected_beta"),
     [
-        pytest.param(True, {}, None, id="under_drop_params"),
-        pytest.param(False, {}, "per-turn-control-2026-07-01", id="without_drop_params"),
-        pytest.param(True, {"supports_per_turn_effort": True}, "per-turn-control-2026-07-01", id="deployment_turns_it_on"),
+        pytest.param("databricks-claude-opus-4-1", True, {}, None, id="older_model_under_drop_params"),
+        pytest.param("databricks-claude-opus-4-1", False, {}, None, id="older_model_without_drop_params"),
+        pytest.param(
+            "databricks-claude-opus-4-1",
+            True,
+            {"supports_per_turn_effort": True},
+            "per-turn-control-2026-07-01",
+            id="deployment_turns_it_on",
+        ),
+        pytest.param(
+            "databricks-claude-sonnet-5-5",
+            False,
+            {"supports_per_turn_effort": False},
+            None,
+            id="deployment_turns_it_off",
+        ),
     ],
 )
-async def test_per_turn_effort_beta_reaches_an_older_model_unless_drop_params_finds_the_model_lacks_it(
+async def test_per_turn_effort_beta_reaches_the_workspace_only_for_a_model_flagged_to_take_it(
+    model: str,
     drop_params: bool,
     model_info: dict[str, bool],
     expected_beta: str | None,
@@ -476,7 +491,7 @@ async def test_per_turn_effort_beta_reaches_an_older_model_unless_drop_params_fi
     monkeypatch.setattr(litellm, "drop_params", False)
 
     request: Final = await _workspace_request(
-        model="databricks-claude-opus-4-1",
+        model=model,
         messages=EFFORT_CHANGE_TURN,
         drop_params=drop_params,
         model_info=model_info,

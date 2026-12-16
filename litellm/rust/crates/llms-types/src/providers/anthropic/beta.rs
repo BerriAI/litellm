@@ -379,7 +379,9 @@ impl AnthropicBeta {
                 BetaProvider::VertexAi,
                 BetaProvider::Databricks,
             ],
-            Self::ClaudeCode20250219 | Self::ToolExamples20251029 => &[
+            Self::ClaudeCode20250219
+            | Self::PerTurnControl20260701
+            | Self::ToolExamples20251029 => &[
                 BetaProvider::BedrockConverse,
                 BetaProvider::Bedrock,
                 BetaProvider::Databricks,
@@ -397,19 +399,16 @@ impl AnthropicBeta {
             | Self::ThinkingDisplayUpdates20260818 => &[],
             Self::InterleavedThinking20250514
             | Self::Output128k20250219
-            | Self::PerTurnControl20260701
             | Self::TokenEfficientTools20250219
             | Self::WebSearch20250305 => &[BetaProvider::BedrockConverse, BetaProvider::Bedrock],
             Self::Compact20260904
             | Self::InlineTools20260915
+            | Self::MidConversationOutputConfig20260701
             | Self::MidConversationToolChanges20260701 => &[
                 BetaProvider::BedrockConverse,
                 BetaProvider::BedrockMantle,
                 BetaProvider::Databricks,
             ],
-            Self::MidConversationOutputConfig20260701 => {
-                &[BetaProvider::BedrockConverse, BetaProvider::BedrockMantle]
-            }
             Self::StructuredOutputs20251113 => &[BetaProvider::Bedrock],
             Self::Other(_) => BetaProvider::VARIANTS,
         }

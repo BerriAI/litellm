@@ -122,16 +122,6 @@ DROP_SERVER_SIDE_FALLBACK_BETA_WARNING: Final = (
     "server-side fallback support for it. Set model_info.supports_server_side_fallback: true on a deployment whose "
     "model supports it."
 )
-DROP_PER_TURN_EFFORT_BETAS_WARNING: Final = (
-    "Dropping the %s beta(s) for model=%s (drop_params=True): they only unlock output_config on a message, which this "
-    "model is not flagged to take. Set model_info.supports_per_turn_effort: true on a deployment whose model takes it."
-)
-PER_TURN_EFFORT_BETAS: Final = frozenset(
-    {
-        ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01.value,
-        ANTHROPIC_MID_CONVERSATION_OUTPUT_CONFIG_BETA_HEADER,
-    }
-)
 DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING: Final = (
     "Dropping %d advisor block(s) from the message history for model=%s (drop_params=True): their id is not a "
     "non-empty string or matches no other advisor block, so the provider would reject them."
@@ -714,20 +704,6 @@ def without_unsupported_server_side_fallback_beta(
         return tuple(betas)
     litellm.verbose_logger.warning(DROP_SERVER_SIDE_FALLBACK_BETA_WARNING, fallback_beta, model)
     return tuple(beta for beta in betas if beta != fallback_beta)
-
-
-def without_unsupported_per_turn_effort_betas(
-    betas: Sequence[str], model: str, custom_llm_provider: str, litellm_params: object, drop_params: object
-) -> tuple[str, ...]:
-    dropped: Final = PER_TURN_EFFORT_BETAS.intersection(betas)
-    if (
-        not dropped
-        or not drops_unsupported_params(drop_params)
-        or supports_per_turn_effort(model, custom_llm_provider, litellm_params)
-    ):
-        return tuple(betas)
-    litellm.verbose_logger.warning(DROP_PER_TURN_EFFORT_BETAS_WARNING, ",".join(sorted(dropped)), model)
-    return tuple(beta for beta in betas if beta not in dropped)
 
 
 def anthropic_oauth_token_from_header(value: object) -> str | None:
