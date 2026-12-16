@@ -13131,7 +13131,7 @@ class TestStreamingClientDisconnectBilling:
         ],
     )
     @pytest.mark.asyncio
-    async def test_router_stream_keeps_each_choice_finish_reason_held_on_its_content_frame(
+    async def test_router_stream_holds_only_the_closing_choice_finish_reason_and_bills_every_choice_its_own(
         self,
         frames: tuple[tuple[tuple[int, str, str | None], ...], ...],
         expected: Mapping[int, str],
@@ -13146,7 +13146,9 @@ class TestStreamingClientDisconnectBilling:
         stream_iter: Final = routed.__aiter__()
         delivered: Final = [await stream_iter.__anext__() for _ in frames]
         delivered_choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in delivered))
-        assert [choice.finish_reason for choice in delivered_choices] == [None] * sum(map(len, frames))
+        assert [(choice.index, choice.finish_reason) for choice in delivered_choices] == [
+            (index, None if index == 0 else finish_reason) for index, _, finish_reason in chain.from_iterable(frames)
+        ]
 
         billed: Final = await _bill_partial_streamed_spend_on_disconnect(
             {"litellm_logging_obj": routed.logging_obj}, routed
