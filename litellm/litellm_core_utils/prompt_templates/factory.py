@@ -2582,6 +2582,26 @@ def _anthropic_tool_results_for_split_ids(
     )
 
 
+_PROGRAMMATIC_TOOL_CALLER: Final = TypeAdapter(CodeExecutionToolCaller)
+
+
+def _programmatic_tool_caller(tool_call: object) -> CodeExecutionToolCaller | None:
+    try:
+        return _PROGRAMMATIC_TOOL_CALLER.validate_python(message_field(tool_call, "caller"))
+    except ValidationError:
+        return None
+
+
+def _anthropic_tool_use(
+    tool_use_id: str, tool_name: str, tool_input: object, caller: CodeExecutionToolCaller | None
+) -> AnthropicMessagesToolUseParam:
+    if caller is None:
+        return AnthropicMessagesToolUseParam(type="tool_use", id=tool_use_id, name=tool_name, input=tool_input)
+    return AnthropicMessagesToolUseParam(
+        type="tool_use", id=tool_use_id, name=tool_name, input=tool_input, caller=caller
+    )
+
+
 def convert_to_anthropic_tool_invoke(
     tool_calls: Sequence[ChatCompletionAssistantToolCall],
     web_search_results: object = None,
@@ -2683,11 +2703,8 @@ def convert_to_anthropic_tool_invoke(
             )
         else:
             _tool_use_params = [
-                AnthropicMessagesToolUseParam(
-                    type="tool_use",
-                    id=rename_tool_use_id(tool_use_id),
-                    name=tool_name,
-                    input=tool_input,
+                _anthropic_tool_use(
+                    rename_tool_use_id(tool_use_id), tool_name, tool_input, _programmatic_tool_caller(tool)
                 )
                 for tool_use_id, tool_input in tool_inputs
             ]
@@ -3922,8 +3939,7 @@ def anthropic_messages_pt(
                 if text_element is not None:
                     assistant_content.append(text_element)
 
-                # Add regular tool calls, then a paused turn's unrun server tool call, at the end
-                for item in (*regular_tool_uses, *pending_server_tool_uses):
+                for item in (*pending_server_tool_uses, *regular_tool_uses):
                     item_id = item.get("id") if isinstance(item, dict) else getattr(item, "id", None)
                     if item_id and item_id in unique_tool_ids:
                         continue

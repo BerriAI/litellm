@@ -2201,6 +2201,81 @@ def test_anthropic_stream_usage_takes_cache_counts_from_last_event_that_reports_
     )
 
 
+def test_anthropic_stream_keeps_what_a_programmatic_tool_call_replay_needs() -> None:
+    iterator: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
+    caller: Final = {"type": "code_execution_20250825", "tool_id": "srvtoolu_01Code"}
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 10, "output_tokens": 1},
+            },
+        },
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+                "type": "server_tool_use",
+                "id": "srvtoolu_01Code",
+                "name": "code_execution",
+                "input": {},
+            },
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": '{"code": "get_weather(\'Paris\')"}'},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {
+                "type": "tool_use",
+                "id": "toolu_01Paris",
+                "name": "get_weather",
+                "input": {},
+                "caller": caller,
+            },
+        },
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": '{"city": "Paris"}'},
+        },
+        {"type": "content_block_stop", "index": 1},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use", "container": {"id": "container_01"}},
+            "usage": {"output_tokens": 20},
+        },
+        {"type": "message_stop"},
+    )
+
+    response: Final = stream_chunk_builder(
+        chunks=[iterator.chunk_parser(event) for event in events],
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+    )
+
+    message: Final = response.choices[0].message
+    assert [tool_call.to_dict() for tool_call in message.tool_calls] == [
+        {
+            "id": "toolu_01Paris",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+            "caller": caller,
+        }
+    ]
+    assert [call["id"] for call in message.provider_specific_fields["server_tool_calls"]] == ["srvtoolu_01Code"]
+    assert message.provider_specific_fields["container"]["id"] == "container_01"
+
+
 _ZERO_USAGE_TEXT_CHUNKS: Final = (
     _openai_chunk(choices=[{"index": 0, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]),
     _openai_chunk(choices=[{"index": 0, "delta": {"content": " there"}, "finish_reason": None}]),
