@@ -1372,6 +1372,54 @@ async def test_a_short_scan_finishes_while_a_long_scan_is_still_running(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_a_scan_waiting_for_another_config_runs_before_scans_that_arrive_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    first_scan_started: Final = threading.Event()
+    release_first_scan: Final = threading.Event()
+    scanned: Final[list[str]] = []
+
+    def scan(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        if lines[0] == "first":
+            first_scan_started.set()
+            release_first_scan.wait(timeout=2)
+        scanned.append(lines[0])
+        return frozenset()
+
+    monkeypatch.setattr(secret_detection, "_scan_lines", scan)
+    busy_guardrail: Final = _guardrail()
+    other_config_guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets-custom",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": "AWSKeyDetector"}]},
+    )
+
+    def request(guardrail: _ENTERPRISE_SecretDetection, text: str) -> asyncio.Task[None]:
+        return asyncio.create_task(
+            guardrail.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data={"messages": [{"role": "user", "content": text}], "metadata": {}},
+                call_type="completion",
+            )
+        )
+
+    first: Final = request(busy_guardrail, "first")
+    await asyncio.to_thread(first_scan_started.wait, 2)
+    waiting: Final = request(other_config_guardrail, "other config")
+    while not secret_detection._scan_settings._turn.locked():  # pyright: ignore[reportPrivateUsage]  # only signal that the scan is waiting
+        await asyncio.sleep(0)
+    later: Final = request(busy_guardrail, "later")
+    for _ in range(100):
+        await asyncio.sleep(0)
+    release_first_scan.set()
+    _ = await asyncio.gather(first, waiting, later)
+
+    assert scanned == ["first", "other config", "later"]
+
+
+@pytest.mark.asyncio
 async def test_a_parallel_guardrail_never_reads_the_secret_hide_secrets_is_redacting():
     data: Final = {"messages": [{"role": "user", "content": f"my key is {AWS_KEY}"}], "metadata": {}}
     read_by_other_guardrail: Final[list[str]] = []

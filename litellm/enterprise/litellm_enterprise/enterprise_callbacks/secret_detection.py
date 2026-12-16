@@ -68,9 +68,10 @@ _scan_executor: Final = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hi
 class _SharedScanSettings:
     """detect-secrets keeps the active plugins in process-wide settings, so scans that use one config share them
     and take turns on the interpreter, which lets a short scan finish beside a long one. A scan with another
-    config waits until the settings are free."""
+    config waits until the settings are free, and scans that arrive after it wait behind it."""
 
     def __init__(self) -> None:
+        self._turn: Final = threading.Lock()
         self._free: Final = threading.Condition()
         self._config: Mapping[str, object] | None = None
         self._scans = 0
@@ -80,7 +81,7 @@ class _SharedScanSettings:
     def __call__(self, config: Mapping[str, object]) -> Generator[None, None, None]:
         from detect_secrets.settings import transient_settings
 
-        with self._free:
+        with self._turn, self._free:
             _ = self._free.wait_for(lambda: self._scans == 0 or self._config is config)
             if self._scans == 0:
                 _ = self._installed.enter_context(transient_settings(dict(config)))
