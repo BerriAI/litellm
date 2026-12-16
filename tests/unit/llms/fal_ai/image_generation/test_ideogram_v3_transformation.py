@@ -1,3 +1,4 @@
+from typing import Final
 from unittest.mock import Mock
 
 import httpx
@@ -33,13 +34,13 @@ def test_transform_image_generation_response_maps_files_and_seed():
 
 
 def test_transform_image_generation_response_returns_the_single_image_of_an_edit_endpoint():
-    response = _transform({"image": {"url": "https://fal.media/cutout.png", "content_type": "image/png"}})
+    response: Final = _transform({"image": {"url": "https://fal.media/cutout.png", "content_type": "image/png"}})
 
     assert [image.url for image in response.data] == ["https://fal.media/cutout.png"]
 
 
 def test_transform_image_generation_response_keeps_the_output_dimensions_fal_reports():
-    response = _transform({"images": [{"url": "https://fal.media/a.jpg", "width": 1024, "height": 768}]})
+    response: Final = _transform({"images": [{"url": "https://fal.media/a.jpg", "width": 1024, "height": 768}]})
 
     assert [image.provider_specific_fields for image in response.data] == [{"width": 1024, "height": 768}]
 
@@ -98,7 +99,7 @@ def test_map_openai_params_translates_size_to_image_size(size: object, expected:
     ],
 )
 def test_ideogram_models_post_to_the_endpoint_they_name(model: str, expected_url: str) -> None:
-    config = get_fal_ai_image_generation_config(model)
+    config: Final = get_fal_ai_image_generation_config(model)
 
     assert (
         config.get_complete_url(
