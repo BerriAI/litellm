@@ -30,12 +30,9 @@ from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
-from litellm.proxy.common_utils.user_api_key_cache import (
-    end_user_cache_key,
-    end_user_restricted_registry_cache_key,
-)
 from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
 from litellm.proxy.management_endpoints.common_utils import validate_budget_duration
+from litellm.proxy.management_endpoints.key_management_endpoints import require_model_max_budget_license
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     handle_update_object_permission_common,
@@ -44,10 +41,11 @@ from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: 
 from litellm.proxy.management_helpers.utils import validate_scalar_budget_attachment
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.utils import handle_exception_on_proxy
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import end_user_counter
 from litellm.repositories.budget_repository import BudgetRepository
-from litellm.repositories.chunked_in import find_many_in
-from litellm.repositories.table_repositories import EndUserRepository
+from litellm.repositories.chunked_in import find_many_in, update_many_in
+from litellm.repositories.end_user_repository import EndUserRepository
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
     SpendAnalyticsPaginatedResponse,
 )
@@ -58,9 +56,14 @@ from litellm.types.proxy.management_endpoints.customer_endpoints import (
     UnblockUsersResponse,
 )
 
-_RowT_co: Final = TypeVar("_RowT_co", covariant=True)
+_RowT_co = TypeVar("_RowT_co", covariant=True)
 _STR_OBJECT_DICT: Final = TypeAdapter(dict[str, object])
 _CLEARABLE_LIST_FIELDS: Final = frozenset({"models"})
+_LISTED_ENTRIES: Final = TypeAdapter(list[object])
+
+
+def _listed_entries() -> Sequence[object]:
+    return _LISTED_ENTRIES.validate_python(litellm.blocked_user_list or [])
 
 
 def _should_update_field(field: str, value: object, sent_fields: AbstractSet[str]) -> bool:
@@ -130,7 +133,7 @@ async def _evict_end_user_cache_keys(cache_keys: Sequence[str]) -> None:
     customer keeps being served unrestricted until the TTL expires: auth reads end users
     cache-first, and the cached restricted-id registry decides whether the row is read at all.
     """
-    from litellm.proxy.common_utils.auth_cache_invalidation_pubsub import (
+    from litellm.proxy.common_utils.cache_invalidation_pubsub import (
         evict_and_broadcast,
     )
     from litellm.proxy.proxy_server import user_api_key_cache
@@ -140,7 +143,7 @@ async def _evict_end_user_cache_keys(cache_keys: Sequence[str]) -> None:
 
 def _end_user_cache_keys(user_ids: Sequence[str]) -> tuple[str, ...]:
     """The per-id entries plus the registry, which any restriction change can move ids in or out of."""
-    return (*(end_user_cache_key(user_id) for user_id in user_ids), end_user_restricted_registry_cache_key())
+    return (*(AuthObject.end_user(user_id).key for user_id in user_ids), AuthObject.end_user_restricted_registry().key)
 
 
 def _to_customer_response(record: BaseModel) -> CustomerResponse:
@@ -185,7 +188,7 @@ async def block_user(data: BlockUsers):
     from litellm.proxy.proxy_server import prisma_client
 
     try:
-        records: Final = []
+        records: Final[list[PrismaEndUserRow]] = []
         if prisma_client is not None:
             for id in data.user_ids:
                 record = await _typed_table(EndUserRepository(prisma_client)).upsert(
@@ -221,7 +224,7 @@ async def block_user(data: BlockUsers):
     dependencies=[Depends(user_api_key_auth)],
     response_model=UnblockUsersResponse,
 )
-async def unblock_user(data: BlockUsers):
+async def unblock_user(data: BlockUsers) -> UnblockUsersResponse:
     """
     [BETA] Unblock calls with this user id
 
@@ -234,38 +237,33 @@ async def unblock_user(data: BlockUsers):
     }'
     ```
     """
-    try:
-        from litellm.enterprise.enterprise_hooks.blocked_user_list import (
-            ENTERPRISE_BlockedUserList,
-        )
-    except ImportError:
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": "Blocked user check was never set. This call has no effect."
-                + CommonProxyErrors.missing_enterprise_package_docker.value
-            },
-        )
+    from litellm.proxy.proxy_server import prisma_client
 
-    if (
-        not any(isinstance(x, ENTERPRISE_BlockedUserList) for x in litellm.callbacks)
-        or litellm.blocked_user_list is None
-    ):
+    if isinstance(litellm.blocked_user_list, str):
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "`blocked_user_list` must be set as a list. Filepaths can't be updated."},
+        )
+    if prisma_client is None and litellm.blocked_user_list is None:
         raise HTTPException(
             status_code=400,
             detail={"error": "Blocked user check was never set. This call has no effect."},
         )
 
-    if isinstance(litellm.blocked_user_list, list):
-        for id in data.user_ids:
-            litellm.blocked_user_list.remove(id)
-    else:
-        raise HTTPException(
-            status_code=500,
-            detail={"error": "`blocked_user_list` must be set as a list. Filepaths can't be updated."},
+    if prisma_client is not None:
+        _ = await update_many_in(
+            EndUserRepository(prisma_client).table,
+            "user_id",
+            data.user_ids,
+            data={"blocked": False},
+            atomicity="per_chunk_ok",
         )
-
-    return {"blocked_users": litellm.blocked_user_list}
+        await _evict_end_user_cache_keys(_end_user_cache_keys(data.user_ids))
+    unblocked: Final = frozenset(data.user_ids)
+    still_listed: Final = [entry for entry in _listed_entries() if not isinstance(entry, str) or entry not in unblocked]
+    if isinstance(litellm.blocked_user_list, list):
+        litellm.blocked_user_list[:] = still_listed
+    return UnblockUsersResponse(blocked_users=[entry for entry in still_listed if isinstance(entry, str)])
 
 
 def new_budget_request(data: NewCustomerRequest) -> BudgetNewRequest | None:
@@ -432,6 +430,7 @@ async def new_end_user(
         )
     try:
         ## VALIDATION ##
+        require_model_max_budget_license(data.model_max_budget)
         if data.default_model is not None:
             if llm_router is None:
                 raise HTTPException(
@@ -555,10 +554,11 @@ def customer_daily_activity_is_admin(user_api_key_dict: UserAPIKeyAuth) -> bool:
     dependencies=[Depends(user_api_key_auth)],
 )
 async def end_user_info(
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     end_user_id: str = fastapi.Query(description="End User ID in the request parameters"),
 ) -> CustomerResponse:
     """
-    Get information about an end-user. An `end_user` is a customer (external user) of the proxy.
+    [Admin-only] Get information about an end-user. An `end_user` is a customer (external user) of the proxy.
 
     Parameters:
     - end_user_id (str, required): The unique identifier for the end-user
@@ -571,6 +571,12 @@ async def end_user_info(
     """
     try:
         from litellm.proxy.proxy_server import prisma_client
+
+        if not customer_daily_activity_is_admin(user_api_key_dict):
+            raise HTTPException(
+                status_code=401,
+                detail={"error": f"Admin-only endpoint. Your user role={user_api_key_dict.user_role}"},
+            )
 
         if prisma_client is None:
             raise HTTPException(

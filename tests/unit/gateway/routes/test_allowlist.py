@@ -99,6 +99,11 @@ def test_each_gateway_prefix_group_lists_its_shorter_prefix_first(group: tuple[s
     assert len(group[0]) <= len(group[-1]), f"{group} would order its ALB rule by the longer prefix"
 
 
-@pytest.mark.parametrize("route", LiteLLMRoutes.google_routes.value)
+_GOOGLE_GENAI_SDK_ROUTES: Final = tuple(
+    route for route in LiteLLMRoutes.google_routes.value if not route.startswith("/antigravity/")
+)
+
+
+@pytest.mark.parametrize("route", _GOOGLE_GENAI_SDK_ROUTES)
 def test_gateway_keeps_every_google_genai_route(route: str) -> None:
     assert _gateway_keeps(route)

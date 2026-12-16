@@ -60,7 +60,7 @@ pub struct AzureAuthService {
     native: Arc<dyn AzureTokenAcquirer>,
 }
 
-trait AzureTokenAcquirer: Send + Sync {
+pub(crate) trait AzureTokenAcquirer: Send + Sync {
     fn acquire(
         &self,
         request: ValidatedAzureRequest,
@@ -86,7 +86,7 @@ impl Default for AzureAuthService {
 
 impl AzureAuthService {
     #[cfg(test)]
-    fn with_acquirer(native: Arc<dyn AzureTokenAcquirer>) -> Self {
+    pub(crate) fn with_acquirer(native: Arc<dyn AzureTokenAcquirer>) -> Self {
         Self { native }
     }
 
@@ -149,7 +149,9 @@ impl AzureAuthService {
                     assertion_identity: format!("{:?}", reference.value()),
                     scope,
                     authority,
-                })?;
+                })?
+                .with_token_retry(inputs.token_retry)
+                .with_token_transport(inputs.token_transport);
                 let source = request.credential_source();
                 self.native
                     .acquire(request)
@@ -159,9 +161,10 @@ impl AzureAuthService {
                     .map(Some)
             }
             AzureCredentialPlan::Native(request) => {
+                let request = request.with_token_transport(inputs.token_transport);
                 let source = request.credential_source();
                 self.native
-                    .acquire(request)
+                    .acquire(request.with_token_retry(inputs.token_retry))
                     .await
                     .into_result()
                     .map(|credential| Some(Sourced::new(credential, source)))
@@ -169,8 +172,13 @@ impl AzureAuthService {
             AzureCredentialPlan::Chain(requests) => {
                 let mut failures = Vec::new();
                 for request in requests {
+                    let request = request.with_token_transport(inputs.token_transport);
                     let source = request.credential_source();
-                    match self.native.acquire(request).await {
+                    match self
+                        .native
+                        .acquire(request.with_token_retry(inputs.token_retry))
+                        .await
+                    {
                         CredentialAttempt::Resolved(credential) => {
                             return Ok(Some(Sourced::new(credential, source)));
                         }
@@ -238,13 +246,35 @@ fn identity_plan(
                 authority,
             },
         )?)),
-        AzureIdentity::ManagedIdentity { client_id } => Ok(AzureCredentialPlan::Native(
-            ValidatedAzureRequest::new(NativeAzureRequest::ManagedIdentity {
-                client_id: Some(deployment(client_id)),
-                scope,
-                selection_source: InputSource::Deployment,
-            })?,
-        )),
+        AzureIdentity::ManagedIdentity { client_id } => {
+            let client_id = deployment(client_id);
+            let request = match (
+                authority,
+                environment(AzureSecretName::TenantId.into()),
+                environment(AzureSecretName::FederatedTokenFile.into()),
+            ) {
+                (Some(authority), Some(tenant_id), Some(token_file_path))
+                    if environment(AzureSecretName::IdentityEndpoint.into()).is_none()
+                        && environment(AzureSecretName::MsiEndpoint.into()).is_none() =>
+                {
+                    NativeAzureRequest::WorkloadIdentity {
+                        tenant_id,
+                        client_id,
+                        token_file_path,
+                        scope,
+                        authority: Some(authority),
+                    }
+                }
+                _ => NativeAzureRequest::ManagedIdentity {
+                    client_id: Some(client_id),
+                    scope,
+                    selection_source: InputSource::Deployment,
+                },
+            };
+            Ok(AzureCredentialPlan::Native(ValidatedAzureRequest::new(
+                request,
+            )?))
+        }
         AzureIdentity::Default => {
             let tenant_id = environment(AzureSecretName::TenantId.into());
             let client_id = environment(AzureSecretName::ClientId.into());
@@ -1029,6 +1059,45 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::missing_authority("AZURE_AUTHORITY_HOST", None)]
+    #[case::missing_tenant("AZURE_TENANT_ID", None)]
+    #[case::missing_token_file("AZURE_FEDERATED_TOKEN_FILE", None)]
+    #[case::blank_token_file("AZURE_FEDERATED_TOKEN_FILE", Some(" "))]
+    #[case::app_service("IDENTITY_ENDPOINT", Some("http://app-service.test"))]
+    #[case::legacy_msi("MSI_ENDPOINT", Some("http://msi.test"))]
+    #[tokio::test]
+    async fn a_hosted_endpoint_or_incomplete_projection_keeps_managed_identity(
+        #[case] setting: &str,
+        #[case] value: Option<&str>,
+    ) {
+        let environment = |name: &str| match name {
+            _ if name == setting => value.map(str::to_owned),
+            "AZURE_AUTHORITY_HOST" => Some("https://login.test".to_owned()),
+            "AZURE_TENANT_ID" => Some("tenant".to_owned()),
+            "AZURE_FEDERATED_TOKEN_FILE" => Some("/var/run/token".to_owned()),
+            _ => None,
+        };
+        let acquirer = Arc::new(ChainAcquirer {
+            terminal_on: None,
+            requests: Mutex::default(),
+            succeed_on: Some("managed-identity"),
+        });
+        let service = AzureAuthService::with_acquirer(acquirer.clone());
+        let identity = super::AzureIdentity::ManagedIdentity {
+            client_id: "redis-client".to_owned(),
+        };
+
+        let token = service
+            .identity_token(&identity, "https://redis.azure.com/.default", &environment)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(token.secret().expose(), "chain-token");
+        assert_eq!(*acquirer.requests.lock().unwrap(), ["managed-identity"]);
+    }
+
+    #[rstest::rstest]
     #[case::litellm_provider_settings_are_ignored(
         &[("AZURE_AD_TOKEN", "provider-token"), ("AZURE_CREDENTIAL", "ClientSecretCredential")],
         &["managed-identity", "developer-tools"]
@@ -1202,6 +1271,47 @@ mod tests {
             Error::EmptyCallerCredential {
                 caller: "Azure AD token provider"
             }
+        );
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_client_secret_asking_for_python_s_transport_fetches_its_token_through_it() {
+        let pki = crate::test_support::Pki::new();
+        let port = pki.token_endpoint().await;
+        let bundle = pki.ca.display().to_string();
+        let service = AzureAuthService::with_acquirer(Arc::new(
+            crate::native::NativeAzureTokenAcquirer::with_requests_transport(
+                4,
+                crate::requests_transport::RequestsTransport::new(Arc::new(move || {
+                    vec![("REQUESTS_CA_BUNDLE".to_owned(), bundle.clone())]
+                })),
+            ),
+        ));
+        let configured = |value: String| {
+            crate::types::ConfigValue::Value(Sourced::new(value, InputSource::Deployment))
+        };
+        let inputs = AzureAuthInputs {
+            tenant_id: configured("tenant".to_owned()),
+            client_id: configured("client".to_owned()),
+            client_secret: crate::types::ConfigValue::Value(Sourced::new(
+                SecretValue::new("secret"),
+                InputSource::Deployment,
+            )),
+            azure_authority_host: configured(format!("https://127.0.0.1:{port}")),
+            token_transport: crate::types::TokenTransport::PythonRequests,
+            ..AzureAuthInputs::default()
+        };
+
+        let credential = service
+            .get_azure_ad_token(&inputs, &|_| None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            credential.value().secret().expose(),
+            crate::test_support::SERVED_TOKEN
         );
     }
 }
