@@ -1,0 +1,225 @@
+import copy
+from collections.abc import Mapping
+from typing import Final, Literal
+
+import pytest
+
+from litellm.caching.dual_cache import DualCache
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.openai.decisions.guardrail_translation.handler import DecisionsHandler
+from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
+from litellm.types.decisions import DecisionsResponse
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+from litellm.types.utils import GenericGuardrailAPIInputs
+
+_THREAT: Final = "a threat the guardrail blocks"
+
+
+class _Blocked(Exception):
+    pass
+
+
+class _RecordingGuardrail(CustomGuardrail):
+    def __init__(self, blocked: str | None = None, masked: str | None = None) -> None:
+        super().__init__(guardrail_name="recording")
+        self.blocked = blocked
+        self.masked = masked
+        self.seen_texts: tuple[str, ...] | None = None
+        self.seen_images: tuple[str, ...] = ()
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        texts: Final = tuple(inputs.get("texts", []))
+        self.seen_texts = texts
+        self.seen_images = tuple(inputs.get("images", []))
+        if self.blocked is not None and any(self.blocked in text for text in texts):
+            raise _Blocked
+        return GenericGuardrailAPIInputs(
+            texts=[text.replace(self.masked, "[MASKED]") if self.masked else text for text in texts]
+        )
+
+
+def _without_metadata(request: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in request.items() if key != "metadata"}
+
+
+_SYSTEMONE_REQUEST: Final = {
+    "model": "decider",
+    "state": {"ticket": _THREAT},
+    "questions": {"is_refund": {"type": "noul", "instructions": "Is the customer asking for a refund?"}},
+}
+_DECISIONS_REQUEST: Final = {
+    "model": "decider",
+    "input": _THREAT,
+    "questions": [{"type": "predicate", "name": "is_refund", "instructions": "Is the customer asking for a refund?"}],
+}
+
+
+@pytest.mark.parametrize(
+    ("route", "call_type", "request_body"),
+    (
+        ("/v1/systemone", "asystemone", _SYSTEMONE_REQUEST),
+        ("/v1/decisions", "adecisions", _DECISIONS_REQUEST),
+        ("/v1/decisions", "adecisions", _SYSTEMONE_REQUEST),
+    ),
+)
+@pytest.mark.asyncio
+async def test_a_pre_call_guardrail_blocks_a_decision_route_request(
+    route: str, call_type: Literal["asystemone", "adecisions"], request_body: dict[str, object]
+) -> None:
+    guardrail: Final = _RecordingGuardrail(blocked=_THREAT)
+
+    with pytest.raises(_Blocked):
+        await UnifiedLLMGuardrails().async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(request_route=route),
+            cache=DualCache(),
+            data={**request_body, "guardrail_to_apply": guardrail},
+            call_type=call_type,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_systemone_request_is_scanned_and_rewritten_on_a_copy() -> None:
+    guardrail: Final = _RecordingGuardrail(masked="jane@acme.example")
+    data: Final = {
+        "model": "decider",
+        "state": {"ticket": "Refund jane@acme.example", "tags": ["billing", 3]},
+        "questions": {
+            "is_refund": {"type": "noul", "instructions": "Does jane@acme.example want a refund?"},
+            "topic": {"type": "choice", "criteria": {"billing": "About jane@acme.example's bill", "other": None}},
+        },
+        "images": ["data:image/png;base64,AA==", {"content_type": "image/jpeg", "base64": "BB=="}],
+        "assets": {"photo": {"format": "jpg", "data_base64": "CC=="}},
+    }
+    original: Final = copy.deepcopy(data)
+
+    result: Final = await DecisionsHandler().process_input_messages(data, guardrail)
+
+    assert guardrail.seen_texts == (
+        "ticket",
+        "Refund jane@acme.example",
+        "tags",
+        "billing",
+        "Does jane@acme.example want a refund?",
+        "About jane@acme.example's bill",
+        "other",
+    )
+    assert guardrail.seen_images == (
+        "data:image/png;base64,AA==",
+        "data:image/jpeg;base64,BB==",
+        "data:image/jpeg;base64,CC==",
+    )
+    assert _without_metadata(data) == original
+    assert _without_metadata(result) == {
+        **original,
+        "state": {"ticket": "Refund [MASKED]", "tags": ["billing", 3]},
+        "questions": {
+            "is_refund": {"type": "noul", "instructions": "Does [MASKED] want a refund?"},
+            "topic": {"type": "choice", "criteria": {"billing": "About [MASKED]'s bill", "other": None}},
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_openai_format_messages_and_questions_are_scanned_and_rewritten() -> None:
+    guardrail: Final = _RecordingGuardrail(masked="4411")
+    data: Final = {
+        "model": "decider",
+        "input": [
+            {"role": "developer", "content": "Judge order 4411"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Order 4411 arrived broken"},
+                    {"type": "input_json", "data": {"order": "4411"}},
+                    {"type": "input_image", "image_url": "https://images.example.com/4411.png"},
+                ],
+            },
+        ],
+        "questions": [
+            {"type": "predicate", "name": "is_refund", "instructions": "Is order 4411 a refund?"},
+            {
+                "type": "choice",
+                "name": "team",
+                "instructions": "Who owns it?",
+                "choices": [{"value": "billing", "description": "Order 4411's team"}, {"value": True}],
+            },
+            {
+                "type": "score",
+                "instructions": "How angry?",
+                "levels": [{"label": "calm"}, {"label": "angry", "description": "Mentions 4411 twice"}],
+            },
+        ],
+    }
+
+    result: Final = await DecisionsHandler().process_input_messages(data, guardrail)
+
+    assert guardrail.seen_texts == (
+        "Judge order 4411",
+        "Order 4411 arrived broken",
+        "order",
+        "4411",
+        "Is order 4411 a refund?",
+        "Who owns it?",
+        "billing",
+        "Order 4411's team",
+        "How angry?",
+        "calm",
+        "angry",
+        "Mentions 4411 twice",
+    )
+    assert guardrail.seen_images == ("https://images.example.com/4411.png",)
+    assert _without_metadata(result) == {
+        "model": "decider",
+        "input": [
+            {"role": "developer", "content": "Judge order [MASKED]"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Order [MASKED] arrived broken"},
+                    {"type": "input_json", "data": {"order": "[MASKED]"}},
+                    {"type": "input_image", "image_url": "https://images.example.com/4411.png"},
+                ],
+            },
+        ],
+        "questions": [
+            {"type": "predicate", "name": "is_refund", "instructions": "Is order [MASKED] a refund?"},
+            {
+                "type": "choice",
+                "name": "team",
+                "instructions": "Who owns it?",
+                "choices": [{"value": "billing", "description": "Order [MASKED]'s team"}, {"value": True}],
+            },
+            {
+                "type": "score",
+                "instructions": "How angry?",
+                "levels": [{"label": "calm"}, {"label": "angry", "description": "Mentions [MASKED] twice"}],
+            },
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_request_with_no_text_or_images_skips_the_guardrail() -> None:
+    guardrail: Final = _RecordingGuardrail()
+    data: Final = {"model": "decider", "state": "", "questions": {}}
+
+    assert await DecisionsHandler().process_input_messages(data, guardrail) is data
+    assert guardrail.seen_texts is None
+
+
+@pytest.mark.asyncio
+async def test_a_decision_response_is_returned_unscanned() -> None:
+    guardrail: Final = _RecordingGuardrail(blocked="billing")
+    response: Final = DecisionsResponse.model_validate(
+        {"answers": {"topic": {"type": "choice", "choice": "billing", "probabilities": {"billing": 0.9}}}}
+    )
+
+    assert await DecisionsHandler().process_output_response(response, guardrail) is response
+    assert guardrail.seen_texts is None
