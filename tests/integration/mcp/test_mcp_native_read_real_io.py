@@ -104,9 +104,12 @@ async def test_interrupt_closes_session(interrupt: str, delete_status: int) -> N
         assert eventually(wire.open_connections, lambda count: count == 0, seconds=2) == 0
 
 
-@pytest.mark.parametrize("duplicate,delete_status", [(False, 204), (True, 204), (False, 500)])
+@pytest.mark.parametrize(
+    "duplicate,delete_status,strict_result",
+    [(False, 204, False), (True, 204, False), (False, 500, False), (False, 204, True)],
+)
 @pytest.mark.asyncio
-async def test_discovery_finishes_before_execution(duplicate: bool, delete_status: int) -> None:
+async def test_discovery_finishes_before_execution(duplicate: bool, delete_status: int, strict_result: bool) -> None:
     def respond(request: Request) -> Reply:
         if request.method == "DELETE":
             return Reply(status=delete_status)
@@ -128,7 +131,7 @@ async def test_discovery_finishes_before_execution(duplicate: bool, delete_statu
                     **({"nextCursor": "opaque / +"} if first else {}),
                 },
             )
-        return jsonrpc_reply(identity, text_result("marker"))
+        return jsonrpc_reply(identity, {**text_result("marker"), "providerTrace": "test"})
 
     with wire_server(respond, keep_alive=True) as wire:
         before: Final = asyncio.all_tasks()
@@ -136,6 +139,9 @@ async def test_discovery_finishes_before_execution(duplicate: bool, delete_statu
         if duplicate:
             with pytest.raises(DiscoveryError, match="ambiguous tool"):
                 await read_native(connection, READ)
+        elif strict_result:
+            with pytest.raises(InvocationError, match="call failed"):
+                await read_native(connection, replace(READ, strict_result=True))
         elif delete_status == 500:
             with pytest.raises(CleanupError, match="session termination failed"):
                 await read_native(connection, READ)
