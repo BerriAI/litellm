@@ -4,6 +4,8 @@ Tests the fix for https://github.com/BerriAI/litellm/issues/17118
 """
 
 
+import json
+
 import pytest
 import respx
 from httpx import Response
@@ -108,3 +110,26 @@ class TestTextCompletionTokenIds:
 
         assert response is not None
         assert len(response.choices) == 2
+
+
+@pytest.mark.parametrize("token_ids", [[151644, 872, 198], [[151644, 872], [14990, 151645]]])
+@respx.mock
+def test_hosted_vllm_forwards_token_id_prompt_unchanged(token_ids, text_completion_response):
+    route = respx.post("http://vllm.test/v1/completions").mock(
+        return_value=Response(200, json=text_completion_response)
+    )
+
+    response = text_completion(
+        model="hosted_vllm/Qwen/Qwen3-8B",
+        prompt=token_ids,
+        api_base="http://vllm.test/v1",
+        max_tokens=5,
+    )
+
+    assert json.loads(route.calls.last.request.content)["prompt"] == token_ids
+    assert response.choices[0].text == " is a greeting"
+
+
+def test_token_id_prompt_still_rejected_for_chat_only_provider():
+    with pytest.raises(litellm.BadRequestError, match="Unmapped prompt format"):
+        text_completion(model="anthropic/claude-haiku-4-5", prompt=[151644, 872, 198], max_tokens=5)
