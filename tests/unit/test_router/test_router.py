@@ -22573,7 +22573,7 @@ async def test_a_client_base_url_still_reaches_a_deployment_whose_drop_list_name
                 "model_name": "openai-nano",
                 "litellm_params": {
                     "model": "openai/gpt-5.4-nano",
-                    "api_key": "sk-deployment",
+                    "api_key": "<API_KEY>",
                     "additional_drop_params": ["api_base"],
                 },
             }
@@ -22629,7 +22629,7 @@ async def test_an_openai_deployment_setting_its_drop_list_names_stays_out_of_the
                 "model_name": "openai-nano",
                 "litellm_params": {
                     **provider_params,
-                    "api_key": "sk-deployment",
+                    "api_key": "<API_KEY>",
                     "bucket_name": "deployment-bucket",
                     "additional_drop_params": ["bucket_name"],
                 },
@@ -22656,7 +22656,7 @@ async def test_a_region_an_openai_deployment_sets_and_drop_lists_stays_out_of_th
                 "model_name": "openai-nano",
                 "litellm_params": {
                     "model": "openai/gpt-5.4-nano",
-                    "api_key": "sk-deployment",
+                    "api_key": "<API_KEY>",
                     "vertex_location": "eu",
                     "additional_drop_params": ["vertex_location"],
                 },
