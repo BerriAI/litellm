@@ -1413,9 +1413,16 @@ async def test_patch_managed_agent_rate_limit_after_credential_is_removed(echo_p
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("region", "accepted"), (("us-east-1", True), ("us-west-2", False)))
+@pytest.mark.parametrize(
+    ("project", "accepted"),
+    (
+        ("arn:aws:bedrock:us-east-1:123456789012:project/research", True),
+        ("arn:aws:bedrock:us-west-2:123456789012:project/research", False),
+        ("ARN:aws:bedrock:us-west-2:123456789012:project/research", False),
+    ),
+)
 async def test_managed_agent_project_arn_must_use_the_agent_region(
-    monkeypatch: pytest.MonkeyPatch, region: str, accepted: bool
+    monkeypatch: pytest.MonkeyPatch, project: str, accepted: bool
 ) -> None:
     from fastapi import HTTPException
 
@@ -1435,7 +1442,6 @@ async def test_managed_agent_project_arn_must_use_the_agent_region(
         "environment_id": "arn:aws:bedrock:us-east-1:123456789012:project/default/anthropic-self-hosted",
         "litellm_credential_name": "research-bedrock",
     }
-    project: Final = f"arn:aws:bedrock:{region}:123456789012:project/research"
     database: Final = MagicMock()
     database.db.litellm_agentstable.find_unique = AsyncMock(return_value=_stored_agent_row({"litellm_params": params}))
     database.db.litellm_agentstable.update = AsyncMock(return_value=_agent_row_mock([]))

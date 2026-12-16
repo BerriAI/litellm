@@ -520,6 +520,7 @@ _CALLER_ROUTE_ACTIONS: Final[MappingProxyType[str, _CallerAndActions]] = Mapping
                 "bedrock:SendAnthropicSessionEvents",
                 "bedrock:GetAnthropicSessionEvents",
                 "bedrock:GetAnthropicSessionEventsWithResponseStream",
+                "kms:Decrypt",
             ),
         ),
         "bedrock agent runtime passthrough": (
@@ -639,6 +640,7 @@ _KMS_VIA_SERVICE_BY_ROUTE: Final = MappingProxyType(
     {
         "bedrock files": "s3.*",
         "bedrock file download": "s3.*",
+        "bedrock claude managed agents": "bedrock.*",
         "bedrock embeddings": "s3.*",
         "s3 logging": "s3.*",
         "sqs logging": "sqs.*",

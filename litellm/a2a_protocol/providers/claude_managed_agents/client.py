@@ -118,7 +118,7 @@ async def _rejected(response: httpx.Response) -> bool:
 
 def _project_in_region(project: str, region: str) -> bool:
     fields: Final = project.split(":")
-    return fields[0] != "arn" or (len(fields) > 3 and fields[3] == region)
+    return fields[0].lower() != "arn" or (len(fields) > 3 and fields[3] == region)
 
 
 def managed_agent_signer() -> BaseAWSLLM:

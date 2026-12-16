@@ -83,9 +83,11 @@ session, agent and environment resources plus `bedrock:SendAnthropicSessionEvent
 [Bedrock IAM guide](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-security.html)
 for resource scopes. The agent keeps its own execution role. A role that
 federates through web identity (`aws_web_identity_token`) works too, and the
-gateway limits that session to the five actions above. Like other Bedrock calls,
-AWS settings the credential leaves out, such as the web identity token file,
-STS endpoint or external ID, come from the gateway's environment.
+gateway limits that session to the five actions above plus `kms:Decrypt` through
+Bedrock, which a project encrypted with a customer managed key checks on each
+request. Like other Bedrock calls, a role credential takes the AWS settings it
+leaves out, such as the web identity token file, STS endpoint or external ID,
+from the gateway's environment.
 
 ```yaml
 credential_list:
@@ -98,8 +100,11 @@ credential_list:
 ```
 
 Alternatively, supply temporary AWS `aws_access_key_id`, `aws_secret_access_key`
-and `aws_session_token` in the named credential. Rotating that key ID starts a
-new credential scope. Use a named role for continuity across role refreshes.
+and `aws_session_token` in the named credential. The gateway signs with those
+keys exactly as given, even when its environment sets `AWS_ROLE_NAME` or
+`AWS_PROFILE_NAME`, where other Bedrock calls would assume that role or use that
+profile. Rotating that key ID starts a new credential scope. Use a named role
+for continuity across role refreshes.
 
 Enter the following fields in the form or register them through the API with
 an admin key. Use the [Bedrock region and environment](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-api-reference.html)
