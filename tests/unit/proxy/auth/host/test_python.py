@@ -22,7 +22,7 @@ from litellm_enterprise.enterprise_callbacks.send_emails.smtp_email import SMTPE
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_batch import request_redis_batch_scope
-from litellm.caching.redis_cache import RedisCache
+from litellm.caching.redis_cache import RedisCache, RedisCircuitBreakerOpenError
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler
 from litellm.models.team import LiteLLM_TeamTableCachedObj, Member
 from litellm.models.user import LiteLLM_UserTable
@@ -396,6 +396,19 @@ async def test_a_shared_document_read_returns_another_workers_newer_write_and_fa
     after_redis_lost_it: Final = await worker.cached_document("refused", shared=True)
 
     assert (own, newest, after_redis_lost_it) == (1.0, 2.0, 1.0)
+
+
+class _TrippedRedis(_SharedRedis):
+    async def async_get_cache(self, key: str, parent_otel_span: object = None, **kwargs: object) -> object:
+        raise RedisCircuitBreakerOpenError("Redis circuit breaker is open")
+
+
+@pytest.mark.asyncio
+async def test_a_shared_document_read_answers_from_the_workers_own_copy_while_the_redis_breaker_is_open() -> None:
+    worker: Final = _host(jwks_cache=DualCache(in_memory_cache=InMemoryCache(), redis_cache=_TrippedRedis()))
+    await worker.cache_document("refused", 1.0, 600, replace_ttl=True)
+
+    assert await worker.cached_document("refused", shared=True) == 1.0
 
 
 @pytest.mark.asyncio

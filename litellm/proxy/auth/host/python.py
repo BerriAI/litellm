@@ -8,6 +8,7 @@ for and when it leaves Python."""
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -21,6 +22,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
+from litellm.caching.redis_cache import log_redis_failure
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler
 from litellm.models.budget import LiteLLM_BudgetTable
@@ -120,6 +122,7 @@ from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
 
+    from litellm.caching.redis_cache import RedisCache
     from litellm.proxy.common_utils.state_cache import StateCache
     from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
     from litellm.proxy.utils import PrismaClient, ProxyLogging
@@ -129,6 +132,14 @@ JWKS_FETCH_ATTEMPTS: Final = 3
 JWKS_FETCH_RETRY_BACKOFF_SECONDS: Final = 0.25
 OIDC_DISCOVERY_PATH: Final = ".well-known/openid-configuration"
 _DECODED_JSON: Final = TypeAdapter(object)
+
+
+async def _shared_read(redis: RedisCache, key: str) -> object:
+    try:
+        return await redis.async_get_cache(key)
+    except Exception as e:  # noqa: BLE001  # a tripped breaker or client is a miss here, as on every DualCache read
+        log_redis_failure(verbose_proxy_logger, logging.ERROR, "JWT auth could not read the shared auth cache", e)
+        return None
 
 
 class AgentLookup(Protocol):
@@ -576,7 +587,7 @@ class PythonAuthHost:
     @with_service_target(AUTH_OBJECTS_TARGET)
     async def cached_document(self, key: str, shared: bool) -> object:
         redis: Final = self.jwks_cache.redis_cache if shared else None
-        newest: Final = None if redis is None else _DECODED_JSON.validate_python(await redis.async_get_cache(key))
+        newest: Final = None if redis is None else _DECODED_JSON.validate_python(await _shared_read(redis, key))
         if newest is not None:
             return newest
         return _DECODED_JSON.validate_python(await self.jwks_cache.async_get_cache(key, local_only=redis is not None))
