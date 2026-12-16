@@ -587,6 +587,9 @@ LITELLM_METADATA_ROUTES: Final = (
     "responses",
     "files",
     "interactions",
+    "/decisions",
+    "/systemone",
+    "/extraction",
 )
 
 CURSOR_CHAT_COMPLETIONS_ROUTE: Final = "/cursor/chat/completions"

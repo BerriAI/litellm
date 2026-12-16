@@ -10,6 +10,9 @@ import respx
 
 import litellm
 from litellm import Router
+from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired
+from litellm.proxy.auth.model_checks import _under_wildcard_prefix, get_known_models_from_wildcard
+from litellm.types.utils import is_decisions_model_mode
 from litellm.utils import AZURE_MODEL_PLACEHOLDER
 
 
@@ -3450,3 +3453,25 @@ def test_accessible_provider_credentials_keeps_overlapping_wildcards_without_exp
 
     disjoint_auth: Final = UserAPIKeyAuth(models=["openai/*"], team_models=["anthropic/*"], team_id="team-1")
     assert _accessible_provider_credentials(router, disjoint_auth, "openai") is None
+
+
+def test_provider_wildcard_lists_every_decision_model_the_cost_map_prices(local_model_cost_map: None) -> None:
+    decision_models: Final = {
+        (str(row["litellm_provider"]), model)
+        for model, row in litellm.model_cost.items()
+        if (is_decisions_model_mode(row.get("mode")) or "/v1/decisions" in row.get("supported_endpoints", ()))
+        and not is_hidden_as_retired(row)
+    }
+    assert decision_models, "the bundled cost map prices no decision model"
+    listed_by_wildcard: Final = {
+        provider: frozenset(get_known_models_from_wildcard(f"{provider}/*"))
+        for provider in {provider for provider, _model in decision_models}
+    }
+
+    unlisted: Final = sorted(
+        (provider, model)
+        for provider, model in decision_models
+        if _under_wildcard_prefix(model, provider, provider) not in listed_by_wildcard[provider]
+    )
+
+    assert unlisted == [], f"`<provider>/*` does not list these decision models: {unlisted}"

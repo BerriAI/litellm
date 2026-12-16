@@ -39,10 +39,10 @@ vi.mock("@/components/networking", () => ({
 }));
 
 const GARDEN_COST_MAP = {
-  "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "evaluation" },
-  "cloudflare/clef": { litellm_provider: "cloudflare", mode: "evaluation" },
-  "newvendor/decider": { litellm_provider: "newvendor", mode: "evaluation" },
-  "laya/english": { litellm_provider: "laya", mode: "evaluation", supported_endpoints: ["/v1/systemone"] },
+  "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "decisions" },
+  "cloudflare/clef": { litellm_provider: "cloudflare", mode: "decisions" },
+  "newvendor/decider": { litellm_provider: "newvendor", mode: "decisions" },
+  "laya/english": { litellm_provider: "laya", mode: "decisions", supported_endpoints: ["/v1/systemone"] },
   "claude-opus-4-8": { litellm_provider: "anthropic", mode: "chat" },
 };
 
@@ -400,7 +400,7 @@ describe("ModelHubTable", () => {
     };
 
     it("shows a decision model how to call it on /v1/systemone, with the docs and the playground", async () => {
-      const dialog = await openDetails({ model_group: "jev-latest", providers: ["typesafe"], mode: "evaluation" });
+      const dialog = await openDetails({ model_group: "jev-latest", providers: ["typesafe"], mode: "decisions" });
 
       expect(dialog).toHaveTextContent('"http://gateway.local:5000/v1/systemone"');
       expect(dialog).toHaveTextContent('headers={"X-Litellm-Key": "Bearer your_api_key"}');
@@ -417,7 +417,7 @@ describe("ModelHubTable", () => {
 
     it("does not link a view-only session to the Playground it cannot open", async () => {
       const dialog = await openDetails(
-        { model_group: "jev-latest", providers: ["typesafe"], mode: "evaluation" },
+        { model_group: "jev-latest", providers: ["typesafe"], mode: "decisions" },
         false,
       );
 
@@ -595,8 +595,8 @@ describe("ModelHubTable", () => {
       await renderHub(chatOnly, {
         loadProxySettings: async () => ({ decision_model_providers: ["typesafe", "azure_ai"] }),
         costMap: {
-          "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "evaluation" },
-          "azure_ai/Microsoft-Decision-1": { litellm_provider: "azure_ai", mode: "evaluation" },
+          "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "decisions" },
+          "azure_ai/Microsoft-Decision-1": { litellm_provider: "azure_ai", mode: "decisions" },
         },
       });
 
@@ -627,7 +627,6 @@ describe("ModelHubTable", () => {
       const { user, modeSelect } = await renderHub(chatOnly);
       await screen.findByTestId("decision-model-garden");
 
-      expect(within(modeSelect()).queryByRole("option", { name: "evaluation" })).not.toBeInTheDocument();
       await user.selectOptions(modeSelect(), "decisions");
 
       expect(screen.getByTestId("decision-model-garden")).toBeInTheDocument();
@@ -648,15 +647,14 @@ describe("ModelHubTable", () => {
       expect(await screen.findByTestId("decision-model-garden")).toBeInTheDocument();
     });
 
-    it("labels a configured evaluation model as decisions in the table and under the decisions filter", async () => {
+    it("lists a configured decisions model in the table and under the decisions filter", async () => {
       const { user, modeSelect } = await renderHub([
         ...chatOnly,
-        { model_group: "jev-latest", providers: ["typesafe"], mode: "evaluation" },
+        { model_group: "jev-latest", providers: ["typesafe"], mode: "decisions" },
       ]);
 
       const row = screen.getByRole("button", { name: "jev-latest" }).closest("tr");
       expect(row).toHaveTextContent("decisions");
-      expect(row).not.toHaveTextContent("evaluation");
 
       await user.selectOptions(modeSelect(), "decisions");
       expect(screen.getByText("Showing 1 of 2 models")).toBeInTheDocument();
@@ -685,7 +683,7 @@ describe("ModelHubTable", () => {
     it("sorts the Mode column by the label it shows, placing decisions between chat and embedding", async () => {
       const { user } = await renderHub([
         { model_group: "text-embedding-4", providers: ["openai"], mode: "embedding" },
-        { model_group: "jev-latest", providers: ["typesafe"], mode: "evaluation" },
+        { model_group: "jev-latest", providers: ["typesafe"], mode: "decisions" },
         ...chatOnly,
       ]);
 
