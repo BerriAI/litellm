@@ -2601,6 +2601,47 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
 
     #[rstest]
     #[tokio::test]
+    async fn a_running_refresh_serves_the_shared_copy_alone_once_the_own_one_is_past_its_window(
+        settings: JwtSettings,
+    ) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let stale_key = format!("litellm_stale_{keys_key}");
+        let written_at_key = format!("litellm_stale_written_at_{keys_key}");
+        let host = ScriptedHost {
+            shared_cache: HashMap::from([
+                (stale_key.clone(), json!([rsa_jwk("k2", RSA_B_N)])),
+                (written_at_key.clone(), json!(NOW - 100.0)),
+                (
+                    format!("litellm_jwks_refused_{keys_key}"),
+                    json!(NOW - 1000.0),
+                ),
+            ]),
+            ..with_cache(
+                host(&[]),
+                &[
+                    (stale_key, json!([rsa_jwk("k", RSA_A_N)])),
+                    (written_at_key, json!(NOW - 5000.0)),
+                    (format!("litellm_jwks_refreshing_{keys_key}"), json!(true)),
+                ],
+            )
+        };
+
+        let during_refresh = verify(
+            &host,
+            &token(Algorithm::RS256, Signer::RsaB, Some("k2"), json!({})),
+            &settings,
+            AT,
+        )
+        .await;
+
+        assert_eq!(
+            (during_refresh.map(|_| ()), fetches(&host)),
+            (Ok(()), Vec::new())
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn a_refresh_marker_the_shared_cache_cleared_ends_the_grace_of_a_copy_kept_here(
         settings: JwtSettings,
     ) {
