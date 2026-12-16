@@ -271,6 +271,8 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
             params.remove("response_format")
         if model.startswith("gemini") or model.startswith("amazon"):
             params.remove("tool_choice")
+        if not model.startswith("anthropic"):
+            params.remove("thinking")
         return params
 
     def validate_environment(
@@ -325,6 +327,16 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
         # Anthropic models accept strict, so preserve it for them
         if model_name.startswith("gpt") and "strict" in params:
             params.pop("strict")
+
+        # SAP Orchestration only accepts `thinking` on Anthropic Claude models and
+        # rejects `thinking: {"type": "disabled"}`.
+        if not model_name.startswith("anthropic"):
+            params.pop("thinking", None)
+        else:
+            thinking = params.get("thinking")
+            if isinstance(thinking, Mapping) and thinking.get("type") == "disabled":
+                params.pop("thinking", None)
+                params.pop("output_config", None)
 
         model_version: Final = params.pop("model_version", "latest")
 
