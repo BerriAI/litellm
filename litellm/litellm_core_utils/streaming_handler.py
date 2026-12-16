@@ -345,9 +345,10 @@ def _carries_payload(choice: StreamingChoices) -> bool:
     return choice.logprobs is not None or any(choice.delta.model_dump(exclude_none=True, exclude={"role"}).values())
 
 
-def _later_upstream_choice_carries_payload(upstream_chunk: object) -> bool:
+def _later_upstream_choice_carries_payload_its_finish_does_not_relay(upstream_chunk: object) -> bool:
     return any(
-        isinstance(delta := attribute_or_none(choice, "delta"), BaseModel)
+        (not attribute_or_none(choice, "finish_reason") or attribute_or_none(choice, "index") == _CLOSING_CHOICE_INDEX)
+        and isinstance(delta := attribute_or_none(choice, "delta"), BaseModel)
         and any(delta.model_dump(exclude_none=True, exclude={"role"}).values())
         for choice in object_items(attribute_or_none(upstream_chunk, "choices"))[1:]
     )
@@ -1504,7 +1505,7 @@ class CustomStreamWrapper:
             or getattr(model_response.choices[0].delta, "thinking_blocks", None)
             or getattr(model_response.choices[0].delta, "reasoning_details", None)
             or getattr(model_response.choices[0].delta, "refusal", None)
-            or _later_upstream_choice_carries_payload(response_obj.get("original_chunk"))
+            or _later_upstream_choice_carries_payload_its_finish_does_not_relay(response_obj.get("original_chunk"))
         ):
             return True
         else:
