@@ -1,4 +1,5 @@
 import { useMutation } from "@tanstack/react-query";
+import i18n from "@/i18n/i18n";
 import { parseErrorMessage } from "@/components/shared/errorUtils";
 import {
   buildBulkAddMembersRequest,
@@ -9,6 +10,7 @@ import {
   type MemberRole,
 } from "@/components/team/bulkAddTeamMembers";
 import { fetchClient } from "@/lib/http/api";
+import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import type { components } from "@/lib/http/schema";
 
 export type TeamMemberAddRequest = components["schemas"]["TeamMemberAddRequest"];
@@ -38,15 +40,20 @@ const addChunksInOrder = async (
   input: BulkAddMembersInput,
   chunks: readonly (readonly string[])[],
   done: readonly AddedOutcome[],
+  isSameSession: () => boolean,
 ): Promise<AddedOutcome[]> => {
   if (chunks.length === 0) return [...done];
+  if (!isSameSession()) {
+    const error = i18n.t("controlPlane.dataplaneChanged");
+    return [...done, ...chunks.flat().map((email) => ({ email, status: "failed" as const, error }))];
+  }
   const outcomes = [...done, ...(await addChunk(input, chunks[0]))];
   input.onProgress(outcomes.length);
-  return addChunksInOrder(input, chunks.slice(1), outcomes);
+  return addChunksInOrder(input, chunks.slice(1), outcomes, isSameSession);
 };
 
 export const bulkAddTeamMembersInChunks = (input: BulkAddMembersInput): Promise<AddedOutcome[]> =>
-  addChunksInOrder(input, chunkEmails(input.emails, BULK_ADD_MEMBERS_CHUNK_SIZE), []);
+  addChunksInOrder(input, chunkEmails(input.emails, BULK_ADD_MEMBERS_CHUNK_SIZE), [], captureProxySession());
 
 export const useBulkAddTeamMembers = () =>
   useMutation<AddedOutcome[], Error, BulkAddMembersInput>({ mutationFn: bulkAddTeamMembersInChunks });

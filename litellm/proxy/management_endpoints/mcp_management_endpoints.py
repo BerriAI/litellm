@@ -50,6 +50,7 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.proxy.mcp_server.catalog import catalog_operation, public_catalog_operation
+from litellm.proxy.route_metadata import RouteCategory, route_category
 
 try:
     from prisma.errors import RecordNotFoundError, UniqueViolationError
@@ -210,6 +211,7 @@ if MCP_AVAILABLE:
         convert_connector_entries,
     )
     from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
+    from litellm.proxy.mcp_server import hosted_connectors
     from litellm.proxy.mcp_server.contracts import TargetCatalog
     from litellm.proxy.mcp_server.db import (
         McpIdentifierConflict,
@@ -282,6 +284,7 @@ if MCP_AVAILABLE:
         validate_mcp_protocol_transport,
     )
     from litellm.types.mcp_server.mcp_server_manager import MCPServer, PinnedMCPTool
+    from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 
     @dataclass
     class _TemporaryMCPServerEntry:
@@ -1165,6 +1168,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/network/client-ip",
+        openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
         tags=["mcp"],
         dependencies=[Depends(user_api_key_auth)],
         description="Returns the caller's IP address as seen by the proxy.",
@@ -2046,6 +2050,14 @@ if MCP_AVAILABLE:
         """
         Allow users to add a new external mcp server.
         """
+        return await _create_admin_mcp_server(payload, user_api_key_dict)
+
+    async def _create_admin_mcp_server(
+        payload: AdminNewMCPServerRequest,
+        user_api_key_dict: UserAPIKeyAuth,
+        *,
+        personal: bool = False,
+    ) -> LiteLLM_MCPServerTable:
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
 
         # Validate and normalize payload fields
@@ -2085,11 +2097,10 @@ if MCP_AVAILABLE:
 
         # TODO: audit log for create
 
-        # Admin-created servers are always active — clear any submission lifecycle
-        # fields the caller may have provided to prevent fake entries appearing in
-        # the submissions queue.
+        # Only a gateway-created personal connector gets the existing creator grant.
+        # Never trust the payload for ownership or put admin creations in the review queue.
         payload.approval_status = MCPApprovalStatus.active
-        payload.submitted_by = None
+        payload.submitted_by = user_api_key_dict.user_id if personal else None
         payload.submitted_at = None
 
         # The database write is the commit point: if it fails nothing was
@@ -2124,6 +2135,76 @@ if MCP_AVAILABLE:
             )
 
         return _redact_mcp_credentials(new_mcp_server)
+
+    @router.get(
+        "/connectors",
+        description="List the connectors, pending submissions and setup permissions for the signed-in hosted app user.",
+        response_model=hosted_connectors.HostedConnectorCatalog,
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
+    )
+    @catalog_operation(lambda: global_mcp_server_manager)
+    async def hosted_connector_catalog(
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    ) -> hosted_connectors.HostedConnectorCatalog:
+        user_id: Final = hosted_connectors.require(hosted_connectors.hosted_user(user_api_key_dict))
+        db: Final = get_prisma_client_or_throw("Database not connected.")
+        ids: Final = await global_mcp_server_manager.get_allowed_mcp_servers(user_api_key_dict)
+        servers: Final = tuple(
+            global_mcp_server_manager.resolve_oauth2_flow_for_request(server)
+            for server_id in ids
+            if (server := global_mcp_server_manager.get_mcp_server_by_id(server_id)) is not None
+        )
+        return await hosted_connectors.catalog(db, user_api_key_dict, servers, user_id)
+
+    @router.post(
+        "/connectors",
+        description="Submit a new connector for approval or configure a personal or shared connector as an administrator.",
+        response_model=hosted_connectors.HostedConnectorReceipt,
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
+    )
+    async def setup_hosted_connector(
+        payload: hosted_connectors.HostedConnectorSetup,
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    ) -> hosted_connectors.HostedConnectorReceipt:
+        from prisma.errors import PrismaError
+
+        from litellm.proxy.auth.auth_checks import effective_user_role
+        from litellm.proxy.management_endpoints.access_group_endpoints import create_access_group
+        from litellm.proxy.mcp_server.bridge_token_flow import load_active_user_by_id
+        from litellm.types.access_group import AccessGroupCreateRequest
+
+        user_id: Final = hosted_connectors.require(hosted_connectors.hosted_user(user_api_key_dict))
+        user: Final = await load_active_user_by_id(user_id, source="database")
+        if isinstance(user, str) or (user_api_key_dict.team_id and user_api_key_dict.team_id not in user.teams):
+            raise HTTPException(403, "Sign in again.")
+        if effective_user_role(user.user_role) != user_api_key_dict.user_role:
+            raise HTTPException(403, "Your role changed. Sign in again.")
+        db: Final = get_prisma_client_or_throw("Database not connected.")
+        teams: Final = hosted_connectors.require(
+            hosted_connectors.audience(payload, await hosted_connectors.available_teams(db, user_api_key_dict))
+        )
+        server: Final = hosted_connectors.require(hosted_connectors.server_request(payload, user_api_key_dict, teams))
+        if payload.action == "request":
+            submission: Final = await register_mcp_server(server, user_api_key_dict)
+            return hosted_connectors.HostedConnectorReceipt(status="pending", id=submission.server_id)
+
+        personal: Final = payload.audience == "personal"
+        created: Final = await _create_admin_mcp_server(server, user_api_key_dict, personal=personal)
+        if personal:
+            await global_mcp_server_manager.invalidate_byom_submitted_servers_cache(user_id)
+        if teams:
+            try:
+                await create_access_group(
+                    AccessGroupCreateRequest(
+                        access_group_name=f"Connector {created.alias} {created.server_id}",
+                        access_mcp_server_ids=[created.server_id],
+                        assigned_team_ids=list(teams),
+                    ),
+                    user_api_key_dict,
+                )
+            except (HTTPException, PrismaError, OSError, ValueError):
+                return hosted_connectors.HostedConnectorReceipt(status="sharing_failed", id=created.server_id)
+        return hosted_connectors.HostedConnectorReceipt(status="created", id=created.server_id)
 
     @router.post(
         "/server/import",
@@ -2239,6 +2320,7 @@ if MCP_AVAILABLE:
 
     @router.post(
         "/server/oauth/session",
+        openapi_extra=route_category(RouteCategory.AUTH),
         description="Temporarily cache an MCP server in memory without writing to the database",
         dependencies=[Depends(user_api_key_auth)],
         status_code=status.HTTP_200_OK,
@@ -2321,6 +2403,7 @@ if MCP_AVAILABLE:
         """
         import jwt as _jwt
 
+        from litellm.proxy.auth.auth_utils import enforce_request_key_ip_allowlist
         from litellm.proxy.proxy_server import master_key
 
         auth_header: Final = request.headers.get("Authorization", "")
@@ -2389,20 +2472,20 @@ if MCP_AVAILABLE:
                             # no key supplied).
                             pass
                         else:
-                            return UserAPIKeyAuth()
+                            return MCPUnsignedCaller()
                     else:
                         # /authorize and other PKCE-flow GETs are safe to
                         # bypass: PKCE binds the upstream issuer's ``code``
                         # to the original ``code_challenge`` so no anonymous
                         # token can be minted via the redirect alone.
-                        return UserAPIKeyAuth()
+                        return MCPUnsignedCaller()
 
         request_data = await read_request_body(  # rebind-ok: pre-existing rebinding on a rename-only line
             request=request
         )
         request_data = populate_request_with_path_params(request_data=request_data, request=request)
 
-        return await user_api_key_auth_builder(
+        authenticated: Final = await user_api_key_auth_builder(
             request=request,
             api_key=api_key,
             azure_api_key_header="",
@@ -2411,6 +2494,8 @@ if MCP_AVAILABLE:
             azure_apim_header=None,
             request_data=request_data,
         )
+        enforce_request_key_ip_allowlist(authenticated.allowed_ips, request)
+        return authenticated
 
     async def _get_cached_temporary_mcp_server_or_404(
         server_id: str,
@@ -2452,6 +2537,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/server/oauth/{server_id}/authorize",
+        openapi_extra=route_category(RouteCategory.AUTH),
         include_in_schema=False,
         dependencies=[Depends(_mcp_oauth_user_api_key_auth)],
     )
@@ -2511,6 +2597,7 @@ if MCP_AVAILABLE:
 
     @router.post(
         "/server/oauth/{server_id}/token",
+        openapi_extra=route_category(RouteCategory.AUTH),
         include_in_schema=False,
         dependencies=[Depends(_mcp_oauth_user_api_key_auth)],
     )
@@ -2574,6 +2661,7 @@ if MCP_AVAILABLE:
 
     @router.post(
         "/server/oauth/{server_id}/register",
+        openapi_extra=route_category(RouteCategory.AUTH),
         include_in_schema=False,
         dependencies=[Depends(user_api_key_auth)],
     )
@@ -2642,6 +2730,16 @@ if MCP_AVAILABLE:
                 },
             )
 
+        from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
+
+        if server_id == ARTIFACTS_MCP_ID:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": "The built-in artifacts MCP server cannot be deleted. Set general_settings.artifacts_enabled to false to disable it."
+                },
+            )
+
         # try to delete the mcp server
         mcp_server_record_deleted: Final = await delete_mcp_server(prisma_client, server_id)
 
@@ -2669,6 +2767,7 @@ if MCP_AVAILABLE:
 
     @router.post(
         "/server/{server_id}/user-credential",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description="Store or update the calling user's API key for a BYOK MCP server",
         dependencies=[Depends(user_api_key_auth)],
         response_model=MCPUserCredentialResponse,
@@ -2706,6 +2805,7 @@ if MCP_AVAILABLE:
 
     @router.delete(
         "/server/{server_id}/user-credential",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description=(
             "Delete the calling user's stored API key for a BYOK MCP server. "
             "A proxy admin may pass user_id to revoke another user's stored key."
@@ -2737,6 +2837,7 @@ if MCP_AVAILABLE:
 
     @router.post(
         "/server/{server_id}/oauth-user-credential",
+        openapi_extra=route_category(RouteCategory.AUTH),
         description="Store the calling user's OAuth2 token for an OpenAPI MCP server",
         dependencies=[Depends(user_api_key_auth)],
         response_model=MCPOAuthUserCredentialStatus,
@@ -2801,6 +2902,7 @@ if MCP_AVAILABLE:
 
     @router.delete(
         "/server/{server_id}/oauth-user-credential",
+        openapi_extra=route_category(RouteCategory.AUTH),
         description=(
             "Revoke the calling user's stored OAuth2 token for an MCP server. "
             "A proxy admin may pass user_id to revoke another user's stored token."
@@ -2848,6 +2950,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/server/{server_id}/oauth-user-credential/status",
+        openapi_extra=route_category(RouteCategory.AUTH),
         description="Check whether the calling user has a stored OAuth2 credential for this MCP server",
         dependencies=[Depends(user_api_key_auth)],
         response_model=MCPOAuthUserCredentialStatus,
@@ -2888,6 +2991,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/user-credentials",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description="List all OAuth2 MCP credentials stored for the calling user",
         dependencies=[Depends(user_api_key_auth)],
         response_model=list[MCPUserCredentialListItem],
@@ -3080,6 +3184,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/server/{server_id}/user-env-vars",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description="Return the calling user's per-user MCP env var status for this server.",
         dependencies=[Depends(user_api_key_auth)],
         response_model=MCPUserEnvVarsStatus,
@@ -3102,6 +3207,7 @@ if MCP_AVAILABLE:
 
     @router.post(
         "/server/{server_id}/user-env-vars",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description=(
             "Store the calling user's per-user MCP env var values for this "
             "server. Submitted values are merged over any previously stored "
@@ -3144,6 +3250,7 @@ if MCP_AVAILABLE:
 
     @router.delete(
         "/server/{server_id}/user-env-vars",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description="Clear the calling user's per-user MCP env var values for this server.",
         dependencies=[Depends(user_api_key_auth)],
         response_model=MCPUserEnvVarsStatus,
@@ -3171,6 +3278,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/user-env-vars/status",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description="Per-user MCP env var status across every server the user can access. "
         "Used by the dashboard to highlight servers with missing per-user vars.",
         dependencies=[Depends(user_api_key_auth)],
@@ -3268,6 +3376,16 @@ if MCP_AVAILABLE:
                     "error": "Call not allowed to update MCP server. User is not a proxy admin. route={}".format(
                         "PUT /v1/mcp/server"
                     )
+                },
+            )
+
+        from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
+
+        if payload.server_id == ARTIFACTS_MCP_ID:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": "The built-in artifacts MCP server cannot be edited. Set general_settings.artifacts_enabled to false to disable it."
                 },
             )
 

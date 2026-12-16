@@ -301,6 +301,14 @@ def _whole_float_as_int(value: object) -> object:
     return int(value) if isinstance(value, float) and value.is_integer() else value
 
 
+def _reject_bool_keepalive_timeout(value: object) -> object:
+    if isinstance(value, bool):
+        raise ValueError(  # noqa: TRY004  # Pydantic BeforeValidator only converts ValueError to ValidationError
+            "keepalive_timeout must be a non-negative number, not a boolean"
+        )
+    return value
+
+
 class ModelInfo(MirroredPricingParams):
     enforce_supported_endpoints: bool | None = None
     id: str | None  # Allow id to be optional on input, but it will always be present as a str in the model instance
@@ -440,6 +448,7 @@ class CredentialLiteLLMParams(LiteLLMBaseModel):
     vertex_credentials: str | dict | None = None
     ## UNIFIED PROJECT/REGION ##
     region_name: str | None = None
+    workspace_id: str | None = None
 
     ## OBJECT STORAGE (files / batches) ##
     gcs_bucket_name: str | None = None
@@ -624,11 +633,20 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     tpd: int | None = None
     rpd: int | None = None
     daily_reset_time: str | None = None
+    tpm_counts_cached_tokens: bool | None = None
     timeout: float | str | httpx.Timeout | SDKTimeout | None = None  # if str, pass in as os.environ/
     # read timeout of a live stream, a faked stream takes the longer of this and timeout. If str, pass in as os.environ/
     stream_timeout: float | str | None = None
     # time to first model output on async streams, excluding lifecycle and keepalive frames
     stream_ttft_timeout: float | str | None = None
+    keepalive_timeout: (
+        Annotated[
+            float,
+            BeforeValidator(_reject_bool_keepalive_timeout),
+            Field(ge=0, allow_inf_nan=False),
+        ]
+        | None
+    ) = None
     # per service_tier overrides of timeout / stream_timeout, used when the request's service_tier matches a key
     timeout_by_service_tier: Mapping[str, float] | None = None
     stream_timeout_by_service_tier: Mapping[str, float] | None = None
@@ -846,6 +864,7 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     tpd: ReadOnly[int | None]
     rpd: ReadOnly[int | None]
     daily_reset_time: ReadOnly[str | None]
+    tpm_counts_cached_tokens: ReadOnly[bool | None]
     order: int | None
     weight: int | None
     max_parallel_requests: int | None
@@ -1127,11 +1146,6 @@ class ModelGroupInfo(LiteLLMBaseModel):
             if field_type is bool and data.get(field_name) is None:
                 data[field_name] = False
         super().__init__(**data)
-
-
-class AssistantsTypedDict(TypedDict):
-    custom_llm_provider: Literal["azure", "openai"]
-    litellm_params: LiteLLMParamsTypedDict
 
 
 class SearchToolLiteLLMParams(TypedDict, total=False):

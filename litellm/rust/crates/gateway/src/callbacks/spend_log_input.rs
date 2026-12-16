@@ -114,6 +114,10 @@ struct Metadata<'a> {
     model_group: &'a str,
     model_info: ModelInfo<'a>,
     deployment: &'a str,
+    /// The deployment whose request the gateway put cache breakpoints on, which the savings
+    /// report credits to the gateway.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    litellm_gateway_injected_cache: Option<&'a str>,
     /// The tags Python logs and charges the call under. A served request names none of its own,
     /// since `admit` sends one that does to Python, so these are the tags of the deployments it
     /// was attempted on, which Python adds as it picks each one, and then its user agent's.
@@ -186,6 +190,8 @@ pub(super) struct Served<'a> {
     pub(super) call: &'a ServedCall,
     /// The key of the cached answer the call was served from.
     pub(super) cache_key: Option<&'a str>,
+    /// The deployment whose request the gateway put cache breakpoints on.
+    pub(super) injected_cache: Option<&'a str>,
 }
 
 /// The `spend_log_input` document of `served`.
@@ -222,6 +228,7 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
             model_group: &served.call.model_group,
             model_info: ModelInfo { id: &deployment.id },
             deployment: model,
+            litellm_gateway_injected_cache: served.injected_cache,
             tags: served
                 .deployment_tags
                 .iter()
@@ -344,7 +351,15 @@ mod tests {
         call: &ServedCall,
         stream: bool,
     ) -> Value {
-        served(deployment_tags, user_agent, charged, call, stream, None)
+        served(
+            deployment_tags,
+            user_agent,
+            charged,
+            call,
+            stream,
+            None,
+            None,
+        )
     }
 
     fn served(
@@ -354,6 +369,7 @@ mod tests {
         call: &ServedCall,
         stream: bool,
         cache_key: Option<&str>,
+        injected_cache: Option<&str>,
     ) -> Value {
         success(&Served {
             call_type: CallType::AnthropicMessages,
@@ -369,6 +385,7 @@ mod tests {
             deployment_tags,
             call,
             cache_key,
+            injected_cache,
         })
         .unwrap()
     }
@@ -407,7 +424,7 @@ mod tests {
             ..call(None)
         };
 
-        let row = row(&served(&[], None, &charged, &call, false, hit_key));
+        let row = row(&served(&[], None, &charged, &call, false, hit_key, None));
 
         let named = match row.request_id.split_once("_cache_hit") {
             Some((answer, _)) => (answer, true),
@@ -586,6 +603,35 @@ mod tests {
                 ("t1", "o1", "e1"),
                 (Some("team one"), Some("p1")),
             )
+        );
+    }
+
+    /// Python's savings report credits a row's caching to the gateway when this marker names
+    /// the row's deployment (`marks_gateway_injection`).
+    #[rstest]
+    #[case::the_gateway_put_breakpoints_on_it(Some("claude-a"), Some("claude-a"))]
+    #[case::the_gateway_put_none(None, None)]
+    fn the_row_names_the_deployment_the_gateway_put_cache_breakpoints_on(
+        #[case] injected_cache: Option<&str>,
+        #[case] marker: Option<&str>,
+    ) {
+        let row = row(&served(
+            &[],
+            None,
+            &key(),
+            &call(None),
+            false,
+            None,
+            injected_cache,
+        ));
+        let metadata: Value = serde_json::from_str(&row.metadata).unwrap();
+
+        assert_eq!(
+            (
+                metadata["litellm_gateway_injected_cache"].as_str(),
+                row.model_id.as_str()
+            ),
+            (marker, "claude-a")
         );
     }
 }

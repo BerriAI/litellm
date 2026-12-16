@@ -10,6 +10,7 @@ from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from functools import cached_property, partial
 from itertools import accumulate, chain, islice
 from types import MappingProxyType
@@ -30,6 +31,7 @@ from litellm.constants import (
     ANTHROPIC_IMAGE_MAX_LONG_EDGE_PX,
     ANTHROPIC_IMAGE_MAX_PIXELS,
     ANTHROPIC_IMAGE_PIXELS_PER_TOKEN,
+    COST_MAP_KEY_MAX_SEGMENTS,
     DEFAULT_IMAGE_HEIGHT,
     DEFAULT_IMAGE_TOKEN_COUNT,
     DEFAULT_IMAGE_WIDTH,
@@ -45,6 +47,7 @@ from litellm.constants import (
     PDF_DATA_URL_PREFIX,
     PDF_MAX_FORM_XOBJECT_DEPTH,
     PDF_MAX_XOBJECT_DRAWS_PER_PAGE,
+    TEXT_READ_PDF_DOCUMENT_TOKENS,
     TIKTOKEN_ENCODE_CHUNK_SIZE_CHARS,
     TOKEN_COUNTER_MAX_CONCURRENT_COUNTS,
     TOKEN_COUNTER_MAX_EXACT_CHARS,
@@ -67,7 +70,7 @@ from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEnc
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding, HuggingFace
-from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models, deployment_pricing_models
+from litellm.litellm_core_utils.deployment_pricing import deployment_media_models, deployment_pricing_models
 from litellm.litellm_core_utils.url_utils import safe_get
 from litellm.llms.custom_httpx.http_handler import get_httpx_client, header_value
 from litellm.rust_bridge.tokenizer import get_encoding
@@ -412,6 +415,9 @@ def calculate_img_tokens(
 
 
 _IMAGE_HEADER_BASE64_CHARS: Final = 65_536
+_JPEG_MAX_MARKERS_PAST_HEADER: Final = 1024
+_VOYAGE_PIXELS_PER_TOKEN: Final = 560
+_VOYAGE_BILLED_PIXEL_RANGE: Final = (50_000, 2_000_000)
 _MAX_IMAGE_PATCHES: Final = 30_000
 _ANTHROPIC_IMAGE_LIMITS: Final = MappingProxyType(
     {"claude-standard": (ANTHROPIC_IMAGE_MAX_LONG_EDGE_PX, 1568), "claude-high": (2576, 4784)}
@@ -444,6 +450,59 @@ _PATCH_IMAGE_MULTIPLIERS: Final = MappingProxyType(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _CohereImagePolicy:
+    patch_px: int
+    overhead_patches: int
+    tokens_per_patch: Fraction = Fraction(1)
+
+
+_COHERE_IMAGE_MIN_PIXELS: Final = 3136
+_COHERE_IMAGE_MAX_PIXELS: Final = 2_458_624
+_COHERE_EMBED_IMAGE_POLICIES: Final = MappingProxyType(
+    {
+        "cohere/embed-v4.0": _CohereImagePolicy(28, 2),
+        "cohere/embed-v5.0-pro": _CohereImagePolicy(32, 2),
+        "cohere/embed-v5.0-fast": _CohereImagePolicy(32, 4),
+        "bedrock/cohere.embed-v4:0": _CohereImagePolicy(28, 2, Fraction(98, 25)),
+        "azure_ai/embed-v-4-0": _CohereImagePolicy(28, 2, Fraction(98, 25)),
+    }
+)
+
+
+def _base64_bytes(data: str, payload_start: int, offset: int, length: int) -> bytes:
+    first_group: Final = offset // 3
+    end_group: Final = -(-(offset + length) // 3)
+    decoded: Final = base64.b64decode(
+        data[payload_start + first_group * 4 : payload_start + end_group * 4], validate=True
+    )
+    return decoded[offset - first_group * 3 : offset - first_group * 3 + length]
+
+
+def _jpeg_bytes(data: str, payload_start: int, header: bytes, offset: int, length: int) -> bytes:
+    if offset + length <= len(header):
+        return header[offset : offset + length]
+    return _base64_bytes(data, payload_start, offset, length)
+
+
+def _jpeg_frame_dimensions(data: str, payload_start: int, header: bytes) -> tuple[int, int] | None:
+    offset: int = 2  # rebind-ok: each segment's length says where the next marker starts, recursion is banned
+    markers_past_header: int = 0  # rebind-ok: each marker past the header costs its own base64 decode
+    for _ in range(len(header) + _JPEG_MAX_MARKERS_PAST_HEADER):
+        if offset + 4 > len(header):
+            markers_past_header = markers_past_header + 1
+        if markers_past_header > _JPEG_MAX_MARKERS_PAST_HEADER:
+            return None
+        marker, marker_type, segment_length = _unpack_ints(">BBH", _jpeg_bytes(data, payload_start, header, offset, 4))
+        if marker != 0xFF:
+            return None
+        if 0xC0 <= marker_type <= 0xCF and marker_type not in (0xC4, 0xC8, 0xCC):
+            height, width = _unpack_ints(">HH", _jpeg_bytes(data, payload_start, header, offset + 5, 4))
+            return width, height
+        offset = offset + 1 if marker_type == 0xFF else offset + 2 + segment_length
+    return None
+
+
 def _inline_image_dimensions(data: str) -> tuple[int, int] | None:
     separator: Final = data.find(",", 0, 256)
     if not data.startswith("data:") or separator < 0 or not data[:separator].endswith(";base64"):
@@ -456,8 +515,14 @@ def _inline_image_dimensions(data: str) -> tuple[int, int] | None:
             return None
         if image_type == "webp" and header[12:16] not in (b"VP8X", b"VP8 ", b"VP8L"):
             return None
-        dimensions: Final = _image_dimensions_from_bytes(header)
+        dimensions: Final = (
+            _jpeg_frame_dimensions(data, separator + 1, header)
+            if image_type == "jpeg"
+            else _image_dimensions_from_bytes(header)
+        )
     except (ValueError, TypeError, struct.error):
+        return None
+    if dimensions is None:
         return None
     width, height = dimensions
     return (width, height) if width > 0 and height > 0 else None
@@ -521,6 +586,7 @@ def _anthropic_image_family(model: str) -> str | None:
     provider, separator, _ = model.partition("/")
     if separator and provider not in (
         "anthropic",
+        "anthropic_google_cloud",
         "bedrock",
         "bedrock_converse",
         "bedrock_mantle",
@@ -562,22 +628,81 @@ def _anthropic_image_tokens(dimensions: tuple[int, int] | None, limits: tuple[in
     return tokens_at_edge(max(fitted_edge, 1))
 
 
+def _cohere_embed_family_name(name: str, provider: str) -> str | None:
+    from litellm.llms.bedrock.common_utils import BedrockModelInfo
+
+    if provider != "bedrock":
+        return f"{provider}/{name}"
+    if "." not in name:
+        return None
+    return f"bedrock/{BedrockModelInfo.get_base_model(name)}"
+
+
+def _cohere_embed_image_family(model: str) -> str | None:
+    provider, separator, provider_model = model.partition("/")
+    providers: Final = (provider,) if separator else ("cohere", "bedrock")
+    families: Final = map(partial(_cohere_embed_family_name, provider_model if separator else model), providers)
+    return next((family for family in families if family in _COHERE_EMBED_IMAGE_POLICIES), None)
+
+
+def _round_half_up_to_patch(length: int, patch_px: int) -> int:
+    return (2 * length + patch_px) // (2 * patch_px) * patch_px
+
+
+def _cohere_image_patches(width: int, height: int, patch_px: int) -> int:
+    rounded_width: Final = max(patch_px, _round_half_up_to_patch(width, patch_px))
+    rounded_height: Final = max(patch_px, _round_half_up_to_patch(height, patch_px))
+    if rounded_width * rounded_height >= _COHERE_IMAGE_MAX_PIXELS:
+        shrink: Final = math.sqrt(width * height / _COHERE_IMAGE_MAX_PIXELS)
+        return max(1, math.floor(width / shrink / patch_px)) * max(1, math.floor(height / shrink / patch_px))
+    if rounded_width * rounded_height < _COHERE_IMAGE_MIN_PIXELS:
+        grow: Final = math.sqrt(_COHERE_IMAGE_MIN_PIXELS / (width * height))
+        return math.ceil(width * grow / patch_px) * math.ceil(height * grow / patch_px)
+    return (rounded_width // patch_px) * (rounded_height // patch_px)
+
+
+def _cohere_image_tokens(dimensions: tuple[int, int] | None, policy: _CohereImagePolicy) -> int:
+    max_patches: Final = _COHERE_IMAGE_MAX_PIXELS // policy.patch_px**2
+    patches: Final = (
+        max_patches if dimensions is None else min(max_patches, _cohere_image_patches(*dimensions, policy.patch_px))
+    )
+    return math.ceil((patches + policy.overhead_patches) * policy.tokens_per_patch)
+
+
+def _provider_image_family(model: str) -> str | None:
+    return _anthropic_image_family(model) or _cohere_embed_image_family(model)
+
+
 def _image_model_family(model: str) -> str | None:
+    if model.startswith("voyage/"):
+        return "voyage"
     provider_model: Final = _image_policy_model_name(model)
     if provider_model is None:
-        return _anthropic_image_family(model)
+        return _provider_image_family(model)
     family: Final = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", provider_model)
     canonical: Final = litellm.azure_llms.get(f"azure/{family}", family) if model.startswith("azure/") else family
     return (
         canonical
         if canonical in _TILE_IMAGE_TOKEN_COSTS or canonical in _PATCH_IMAGE_MULTIPLIERS
-        else _anthropic_image_family(model)
+        else _provider_image_family(model)
     )
 
 
-def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None, detail: str) -> int:
+def _voyage_image_tokens(dimensions: tuple[int, int] | None, inline: bool) -> int:
+    fewest, most = _VOYAGE_BILLED_PIXEL_RANGE
+    unread_pixels: Final = most if inline else fewest
+    pixels: Final = unread_pixels if dimensions is None else min(max(dimensions[0] * dimensions[1], fewest), most)
+    return math.ceil(pixels / _VOYAGE_PIXELS_PER_TOKEN)
+
+
+def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None, detail: str, inline: bool) -> int:
     if family is None:
         return DEFAULT_IMAGE_TOKEN_COUNT
+    if family == "voyage":
+        return _voyage_image_tokens(dimensions, inline)
+    cohere_policy: Final = _COHERE_EMBED_IMAGE_POLICIES.get(family)
+    if cohere_policy is not None:
+        return _cohere_image_tokens(dimensions, cohere_policy)
     anthropic_limits: Final = _ANTHROPIC_IMAGE_LIMITS.get(family)
     if anthropic_limits is not None:
         return _anthropic_image_tokens(dimensions, anthropic_limits)
@@ -610,7 +735,7 @@ def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None,
 def estimate_image_tokens(
     model: str | Sequence[str], data: str, detail: str = "auto", *, fallback_model: str | None = None
 ) -> int:
-    """Estimate image policies from at most 48 KiB of inline headers, without fetching media."""
+    """Estimate image policies from inline image headers, without fetching media."""
     if detail not in ("low", "high", "auto", "original"):
         return DEFAULT_IMAGE_TOKEN_COUNT
     models: Final = (model,) if isinstance(model, str) else model
@@ -621,7 +746,8 @@ def estimate_image_tokens(
     if all(family is None for family in families):
         return DEFAULT_IMAGE_TOKEN_COUNT
     dimensions: Final = _inline_image_dimensions(data)
-    return max(_image_policy_tokens(family, dimensions, detail) for family in families)
+    inline: Final = data.startswith("data:")
+    return max(_image_policy_tokens(family, dimensions, detail, inline) for family in families)
 
 
 _MEDIA_FILE_CHARS_PER_TOKEN: Final = 4
@@ -671,7 +797,7 @@ def estimate_media_block_tokens(block: Mapping[str, object], models: Sequence[st
             )
 
 
-_PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS: Final = frozenset({"vertex_ai", "gemini", "azure_ai"})
+_PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS: Final = frozenset({"vertex_ai", "gemini", "azure_ai", "voyage"})
 
 _DataUriMediaScope: TypeAlias = Literal["per_item", "whole_batch"]
 
@@ -680,14 +806,19 @@ def _is_pdf_block(block: Mapping[str, object]) -> bool:
     return (_block_str_field(block, "file", "file_data") or "").startswith("data:application/pdf")
 
 
+def _bedrock_base_model(resolved_model: str) -> str:
+    from litellm.llms.bedrock.common_utils import BedrockModelInfo
+
+    return BedrockModelInfo.get_base_model(resolved_model.removeprefix("async_invoke/"))
+
+
 def _bedrock_data_uri_media_scope(
     resolved_model: str, media: Sequence[Mapping[str, object]], input_type: str | None
 ) -> _DataUriMediaScope | None:
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
-    from litellm.llms.bedrock.common_utils import BedrockModelInfo
     from litellm.utils import supports_embedding_image_input
 
-    base_model: Final = BedrockModelInfo.get_base_model(resolved_model.removeprefix("async_invoke/"))
+    base_model: Final = _bedrock_base_model(resolved_model)
     if not supports_embedding_image_input(f"bedrock/{base_model}"):
         return None
     match BaseAWSLLM.get_bedrock_embedding_provider(base_model):
@@ -701,14 +832,40 @@ def _bedrock_data_uri_media_scope(
             return "per_item"
 
 
-def _data_uri_media_scope(
-    model: str, media: Sequence[Mapping[str, object]], input_type: str | None
-) -> _DataUriMediaScope | None:
-    from litellm.utils import supports_embedding_image_input
-
+def _embedding_provider(model: str) -> tuple[str, str] | None:
     try:
         resolved_model, provider, _, _ = litellm.get_llm_provider(model=model)
     except litellm.exceptions.BadRequestError:
+        return None
+    return resolved_model, provider
+
+
+def _is_twelvelabs_embedding_model(model: str) -> bool:
+    from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+
+    resolved: Final = _embedding_provider(model)
+    return (
+        resolved is not None
+        and resolved[1] == "bedrock"
+        and BaseAWSLLM.get_bedrock_embedding_provider(_bedrock_base_model(resolved[0])) == "twelvelabs"
+    )
+
+
+def _is_voyage_embedding_model(model: str) -> bool:
+    resolved: Final = _embedding_provider(model)
+    return resolved is not None and resolved[1] == "voyage"
+
+
+def _data_uri_media_scope(
+    model: str, media: Sequence[Mapping[str, object]], input_type: str | None, media_only_in_content: bool
+) -> _DataUriMediaScope | None:
+    from litellm.utils import supports_embedding_image_input
+
+    resolved: Final = _embedding_provider(model)
+    if resolved is None:
+        return None
+    resolved_model, provider = resolved
+    if media_only_in_content != (provider == "voyage"):
         return None
     if provider == "bedrock":
         return _bedrock_data_uri_media_scope(resolved_model, media, input_type)
@@ -724,21 +881,64 @@ def count_embedding_input_tokens(
     media_models: Callable[[], Sequence[str]],
     fallback_model: str | None = None,
     input_type: str | None = None,
+    source_images: Sequence[Mapping[str, object]] = (),
 ) -> tuple[_EmbeddingInputT, int, bool]:
     """The input left to count as text, the tokens of the media priced out of it, and whether it holds media
     no deployment prices, which stays in the text."""
+    from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_item_count
+
+    text, media_tokens, unpriced = _count_embedding_input(value, media_models, fallback_model, input_type)
+    if not source_images:
+        return text, media_tokens, unpriced
+    models: Final = tuple(media_models())
+    if not models or not all(map(_is_twelvelabs_embedding_model, models)):
+        return text, media_tokens, unpriced
+    source_tokens: Final = sum(estimate_media_block_tokens(image, models, fallback_model) for image in source_images)
+    return text, media_tokens + source_tokens * embedding_item_count(value), unpriced
+
+
+def _count_embedding_input(
+    value: _EmbeddingInputT,
+    media_models: Callable[[], Sequence[str]],
+    fallback_model: str | None,
+    input_type: str | None,
+) -> tuple[_EmbeddingInputT, int, bool]:
+    from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_strings_as_images
+
+    images: Final = embedding_strings_as_images(value) if input_type == "image" else None
+    if images is None:
+        return _count_embedding_media(value, media_models, fallback_model, input_type)
+    models: Final = tuple(media_models())
+    if not models or not all(map(_is_twelvelabs_embedding_model, models)):
+        return _count_embedding_media(value, lambda: models, fallback_model, input_type)
+    text, media = images
+    media_tokens: Final = sum(estimate_media_block_tokens(block, models, fallback_model) for block in media)
+    return cast(_EmbeddingInputT, text), media_tokens, False  # cast-ok: the projection keeps the input's shape
+
+
+def _count_embedding_media(
+    value: _EmbeddingInputT,
+    media_models: Callable[[], Sequence[str]],
+    fallback_model: str | None,
+    input_type: str | None,
+) -> tuple[_EmbeddingInputT, int, bool]:
     from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
         embedding_input_holds_media_read_as_text,
+        embedding_media_only_in_content,
+        split_embedding_content_media_for_tpm,
         split_embedding_media_for_tpm,
     )
 
     if embedding_input_holds_media_read_as_text(value, input_type):
         return value, 0, True
-    text, media = split_embedding_media_for_tpm(value)
-    if not media:
+    projection: Final = split_embedding_media_for_tpm(value)
+    if not projection[1]:
         return value, 0, False
     models: Final = tuple(media_models())
-    if not _prices_embedding_media(value, media, models, input_type):
+    voyage_only: Final = bool(models) and all(map(_is_voyage_embedding_model, models))
+    text, media = split_embedding_content_media_for_tpm(value) if voyage_only else projection
+    in_content: Final = voyage_only or embedding_media_only_in_content(value)
+    if not media or not _prices_embedding_media(value, media, models, input_type, in_content):
         return value, 0, True
     media_tokens: Final = sum(estimate_media_block_tokens(block, models, fallback_model) for block in media)
     return cast(_EmbeddingInputT, text), media_tokens, False  # cast-ok: the projection keeps the input's shape
@@ -749,17 +949,22 @@ def split_embedding_input_tokens(
     media_models: Callable[[], Sequence[str]],
     fallback_model: str | None = None,
     input_type: str | None = None,
+    source_images: Sequence[Mapping[str, object]] = (),
 ) -> tuple[_EmbeddingInputT, int]:
-    text, media_tokens, _ = count_embedding_input_tokens(value, media_models, fallback_model, input_type)
+    text, media_tokens, _ = count_embedding_input_tokens(value, media_models, fallback_model, input_type, source_images)
     return text, media_tokens
 
 
 def _prices_embedding_media(
-    value: object, media: Sequence[Mapping[str, object]], models: Sequence[str], input_type: str | None
+    value: object,
+    media: Sequence[Mapping[str, object]],
+    models: Sequence[str],
+    input_type: str | None,
+    in_content: bool,
 ) -> bool:
     from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_input_is_all_media
 
-    scopes: Final = frozenset(_data_uri_media_scope(model, media, input_type) for model in models)
+    scopes: Final = frozenset(_data_uri_media_scope(model, media, input_type, in_content) for model in models)
     return bool(models) and None not in scopes and ("whole_batch" not in scopes or embedding_input_is_all_media(value))
 
 
@@ -769,9 +974,7 @@ def deployment_input_tokens(
     deployments: Sequence[object],
 ) -> Callable[[object], int]:
     try:
-        embedding_text, media_tokens = split_embedding_input_tokens(
-            text, partial(deployment_backend_models, deployments)
-        )
+        embedding_text, media_tokens = split_embedding_input_tokens(text, partial(deployment_media_models, deployments))
         shared: Final = litellm.token_counter(messages=messages, text=embedding_text) + media_tokens
         clips: Final = input_audio_durations(messages)
     except Exception:
@@ -800,7 +1003,7 @@ TokenCounterFunction = Callable[[str], int]
 Type for a function that counts tokens in a string.
 """
 
-PdfPagePricing: TypeAlias = Literal["openai", "claude"]
+PdfPagePricing: TypeAlias = Literal["openai", "claude", "text"]
 PdfDocumentPricing: TypeAlias = PdfPagePricing | Literal["single_image"]
 
 
@@ -974,7 +1177,9 @@ def _is_openai_or_azure_model(model: str) -> bool:
 
 
 def pdf_page_pricing(model: str | None) -> PdfPagePricing:
-    return "openai" if _is_openai_or_azure_model(model or "") else "claude"
+    if _is_openai_or_azure_model(model or ""):
+        return "openai"
+    return "text" if _reads_pdf_pages_as_text(model or "") else "claude"
 
 
 @dataclass(frozen=True, slots=True)
@@ -992,11 +1197,22 @@ def message_count_framing(model: str) -> MessageCountFraming:
     )
 
 
+def _cost_map_name_suffixes(model: str) -> Iterator[str]:
+    segments: Final = model.rsplit("/", COST_MAP_KEY_MAX_SEGMENTS)
+    return ("/".join(segments[start:]) for start in range(len(segments)))
+
+
+def _stated_capability(model: str, capability: str) -> object:
+    stated: Final = (_cost_map_entry(name).get(capability) for name in _cost_map_name_suffixes(model))
+    return next((support for support in stated if support is not None), None)
+
+
 def reads_pdf_pages(model: str) -> bool:
-    segments: Final = model.split("/")
-    names: Final = ("/".join(segments[start:]) for start in range(len(segments)))
-    stated: Final = (_cost_map_entry(name).get("supports_pdf_input") for name in names)
-    return next((support for support in stated if support is not None), False) is True
+    return _stated_capability(model, "supports_pdf_input") is True
+
+
+def _reads_pdf_pages_as_text(model: str) -> bool:
+    return reads_pdf_pages(model) and _stated_capability(model, "supports_vision") is False
 
 
 def token_counter(
@@ -1523,6 +1739,12 @@ def deployment_openai_model(deployment: object) -> str | None:
     return _as_openai_model(_served_model(deployment))
 
 
+def deployment_openai_models(deployments: Mapping[str, object]) -> Mapping[str, str | None]:
+    served: Final = {key: _served_model(deployment) for key, deployment in deployments.items()}
+    openai_models: Final = {model: _as_openai_model(model) for model in frozenset(served.values())}
+    return {key: openai_models[model] for key, model in served.items()}
+
+
 def served_openai_models(deployments: Iterable[object]) -> tuple[str | None, ...]:
     """The distinct OpenAI models `deployments` serve, with None standing for any deployment serving another model."""
     served: Final = dict.fromkeys(_served_model(deployment) for deployment in deployments)
@@ -1564,12 +1786,11 @@ def _tiktoken_o200k_model_name(model: str) -> str | None:
 
 
 def _listed_openai_model_name(model: str) -> str | None:
-    segments: Final = model.split("/")
-    suffixes: Final = ("/".join(segments[start:]) for start in range(len(segments)))
     listed: Final = any(
-        _is_openai_cost_map_model(suffix) or _is_openai_cost_map_model(f"azure/{suffix}") for suffix in suffixes
+        _is_openai_cost_map_model(suffix) or _is_openai_cost_map_model(f"azure/{suffix}")
+        for suffix in _cost_map_name_suffixes(model)
     )
-    return segments[-1] if listed else None
+    return model.rpartition("/")[2] if listed else None
 
 
 def _is_openai_cost_map_model(model: str) -> bool:
@@ -1869,6 +2090,12 @@ def _pdf_page_tokens(page: _PdfPage, count_function: TokenCounterFunction, pdf_p
             return _openai_pdf_page_tokens(page, count_function)
         case "claude":
             return _claude_pdf_page_tokens(page, count_function)
+        case "text":
+            return count_function(page.extract_text() or "")
+
+
+def _pdf_document_framing_tokens(pdf_pricing: PdfPagePricing) -> int:
+    return TEXT_READ_PDF_DOCUMENT_TOKENS if pdf_pricing == "text" else 0
 
 
 def _pdf_or_none(operation: Callable[[], T_Retval]) -> T_Retval | None:
@@ -1905,7 +2132,12 @@ def _count_inline_pdf_tokens(
     reader: Final = _inline_pdf_reader(data_url)
     if reader is None:
         return None
-    return _pdf_or_none(lambda: sum(_pdf_page_tokens(page, count_function, pdf_pricing) for page in reader.pages))
+    return _pdf_or_none(
+        lambda: (
+            sum(_pdf_page_tokens(page, count_function, pdf_pricing) for page in reader.pages)
+            + _pdf_document_framing_tokens(pdf_pricing)
+        )
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1941,12 +2173,16 @@ def _read_page_tokens(page: _ReadPdfPage, pdf_pricing: PdfPagePricing) -> int:
             return page.text_tokens + OPENAI_PDF_TEXT_PAGE_FRAMING_TOKENS if page.has_text else 0
         case "openai" | "claude":
             return _read_claude_page_tokens(page)
+        case "text":
+            return page.text_tokens
 
 
 def _read_pdf_tokens(pages: tuple[_ReadPdfPage, ...] | None, pdf_pricing: PdfDocumentPricing) -> int | None:
     if pages is None or pdf_pricing == "single_image":
         return None
-    return _pdf_or_none(lambda: sum(_read_page_tokens(page, pdf_pricing) for page in pages))
+    return _pdf_or_none(
+        lambda: sum(_read_page_tokens(page, pdf_pricing) for page in pages) + _pdf_document_framing_tokens(pdf_pricing)
+    )
 
 
 def _inline_pdf_prices(
@@ -2257,7 +2493,7 @@ def _count_anthropic_content(
     )
     tokens = 0
 
-    skip_fields: Final = {"type", "id", "tool_use_id", "cache_control", "is_error"}
+    skip_fields: Final = {"type", "id", "tool_use_id", "cache_control", "citations", "is_error"}
 
     for field_name in fields:
         if field_name in skip_fields:
@@ -2573,7 +2809,7 @@ def _format_object_parameters(parameters: Mapping[str, object], indent: int) -> 
     if not isinstance(properties, Mapping) or not properties:
         return ""
     required: Final = parameters.get("required")
-    required_params: Final = tuple(as_object_list(required) or ())
+    required_params: Final = frozenset(item for item in as_object_list(required) or () if isinstance(item, str))
     lines: Final[list[str]] = []
     for key, props in properties.items():
         description = props.get("description") if isinstance(props, Mapping) else None
