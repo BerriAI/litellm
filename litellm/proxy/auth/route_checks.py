@@ -8,6 +8,7 @@ import httpx
 from fastapi import HTTPException, Request, status
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.file_id_codec import is_base64_encoded_unified_file_id
 from litellm.proxy._types import (
     MODEL_LIST_ROUTES,
     UI_TEAM_ID,
@@ -201,12 +202,14 @@ class RouteChecks:
         return valid_token.metadata.get("password_reset_required") is True
 
     @staticmethod
-    def key_lists_route(route: str, valid_token: UserAPIKeyAuth) -> bool:
-        listed_routes: Final = (r for r in valid_token.allowed_routes or () if isinstance(r, str))
-        return any(
-            RouteChecks._route_matches_allowed_route(route=route, allowed_route=allowed_route)
-            or RouteChecks.route_matches_wildcard_pattern(route=route, pattern=allowed_route)
-            for allowed_route in listed_routes
+    def is_raw_provider_fine_tuning_job_route(route: str) -> bool:
+        return (
+            "/fine_tuning/jobs/" in route
+            and any(
+                RouteChecks._route_matches_pattern(route=route, pattern=pattern)
+                for pattern in ("/fine_tuning/jobs/{fine_tuning_job_id}", "/v1/fine_tuning/jobs/{fine_tuning_job_id}")
+            )
+            and not is_base64_encoded_unified_file_id(route.rpartition("/")[2])
         )
 
     @staticmethod
@@ -489,7 +492,18 @@ class RouteChecks:
         ):
             pass
         elif valid_token.allowed_routes is not None:
-            if not RouteChecks.key_lists_route(route=route, valid_token=valid_token):
+            # check if route is in allowed_routes (exact match or prefix match)
+            route_allowed = False
+            for allowed_route in valid_token.allowed_routes:
+                if RouteChecks._route_matches_allowed_route(route=route, allowed_route=allowed_route):
+                    route_allowed = True
+                    break
+
+                if RouteChecks.route_matches_wildcard_pattern(route=route, pattern=allowed_route):
+                    route_allowed = True
+                    break
+
+            if not route_allowed:
                 RouteChecks._raise_admin_only_route_exception(user_obj=user_obj, route=route)
         else:
             RouteChecks._raise_admin_only_route_exception(user_obj=user_obj, route=route)
@@ -549,6 +563,9 @@ class RouteChecks:
         """
         # Ensure route is a string before performing checks
         if not isinstance(route, str):
+            return False
+
+        if RouteChecks.is_raw_provider_fine_tuning_job_route(route=route):
             return False
 
         if route in LiteLLMRoutes.openai_routes.value:

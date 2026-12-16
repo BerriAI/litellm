@@ -22,13 +22,13 @@ import pytest
 import respx
 
 
-from fastapi import Request, Response
+from fastapi import Response
 from fastapi.testclient import TestClient
 
 import litellm
 import litellm.proxy.fine_tuning_endpoints.endpoints as endpoints
 import litellm.proxy.proxy_server as proxy_server
-from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.utils import ProxyLogging
 from litellm.router import Router
@@ -172,20 +172,13 @@ async def _create(training_file: str, validation_file: str | None = None):
     )
 
 
-def _get_request(path: str) -> Request:
-    async def receive() -> dict[str, object]:
-        return {"type": "http.request", "body": b"", "more_body": False}
-
-    return Request({"type": "http", "method": "GET", "path": path, "headers": [], "query_string": b""}, receive)
-
-
-async def _retrieve(job_id: str, key: UserAPIKeyAuth | None = None):
+async def _retrieve(job_id: str):
     return await endpoints.retrieve_fine_tuning_job(
-        request=_get_request(f"/v1/fine_tuning/jobs/{job_id}"),
+        request=FakeRequest(),
         fastapi_response=Response(),
         fine_tuning_job_id=job_id,
         custom_llm_provider="openai",
-        user_api_key_dict=key or UserAPIKeyAuth(api_key="sk-test"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
     )
 
 
@@ -302,40 +295,9 @@ async def test_retrieve__unified_job_id_allowed_when_managed_files_required(seam
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "key",
-    [
-        UserAPIKeyAuth(api_key="sk-test"),
-        UserAPIKeyAuth(api_key="sk-test", user_role=LitellmUserRoles.INTERNAL_USER),
-        UserAPIKeyAuth(api_key="sk-test", allowed_routes=["openai_routes"]),
-        UserAPIKeyAuth(api_key="sk-test", allowed_routes=["llm_api_routes"]),
-        UserAPIKeyAuth(api_key="sk-test", allowed_routes=["/v1/files"]),
-    ],
-    ids=["no_role", "internal_user", "openai_routes_group", "llm_api_routes_group", "other_route"],
-)
-async def test_retrieve__raw_job_id_refused_for_keys_the_route_was_closed_to(seams, key):
+async def test_retrieve__raw_job_id_reaches_the_provider_for_a_caller_without_a_role(seams):
     with patch.object(litellm, "require_managed_files", False):
-        with pytest.raises(ProxyException) as exc:
-            await _retrieve(RAW_JOB_ID, key)
-
-    assert exc.value.code == "403"
-    seams.assert_no_provider_call()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "key",
-    [
-        UserAPIKeyAuth(api_key="sk-test", user_role=LitellmUserRoles.PROXY_ADMIN),
-        UserAPIKeyAuth(api_key="sk-test", user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY),
-        UserAPIKeyAuth(api_key="sk-test", allowed_routes=["/v1/fine_tuning/jobs"]),
-        UserAPIKeyAuth(api_key="sk-test", allowed_routes=["/v1/fine_tuning/*"]),
-    ],
-    ids=["proxy_admin", "proxy_admin_viewer", "allowed_routes_prefix", "allowed_routes_wildcard"],
-)
-async def test_retrieve__raw_job_id_reaches_the_provider_for_callers_the_route_was_open_to(seams, key):
-    with patch.object(litellm, "require_managed_files", False):
-        response: Final = await _retrieve(RAW_JOB_ID, key)
+        response: Final = await _retrieve(RAW_JOB_ID)
 
     assert seams.litellm_calls["aretrieve_fine_tuning_job"].call_count == 1
     assert response.id == RAW_JOB_ID

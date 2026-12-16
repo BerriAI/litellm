@@ -16,8 +16,6 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.proxy._types import *
-from litellm.proxy.auth.auth_utils import get_request_route
-from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  # legacy module exports
@@ -239,22 +237,6 @@ async def create_fine_tuning_job(
         raise handle_exception_on_proxy(e)
 
 
-def _require_raw_job_id_access(fine_tuning_job_id: str, request: Request, user_api_key_dict: UserAPIKeyAuth) -> None:
-    if is_base64_encoded_unified_file_id(fine_tuning_job_id):
-        return
-    if user_api_key_has_admin_view(user_api_key_dict):
-        return
-    if RouteChecks.key_lists_route(route=get_request_route(request), valid_token=user_api_key_dict):
-        return
-    raise HTTPException(
-        status_code=403,
-        detail=(
-            "Only a proxy admin, or a key whose allowed_routes include this route, can retrieve a fine-tuning job "
-            "by its raw provider id. Use the LiteLLM managed job id returned when the job was created."
-        ),
-    )
-
-
 @router.get(
     "/v1/fine_tuning/jobs/{fine_tuning_job_id:path}",
     dependencies=[Depends(user_api_key_auth)],
@@ -301,7 +283,6 @@ async def retrieve_fine_tuning_job(
             user_api_key_dict=user_api_key_dict,
             managed_files_obj=proxy_logging_obj.get_proxy_hook("managed_files"),
         )
-        _require_raw_job_id_access(fine_tuning_job_id, request, user_api_key_dict)
         # Include original request and headers in the data
         base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
         (
