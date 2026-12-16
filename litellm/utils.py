@@ -6761,7 +6761,12 @@ def get_optional_params(
                     drop_params=bool(drop_params),
                 )
         elif provider_config is not None:
-            optional_params = provider_config.map_openai_params(
+            from litellm.llms.bedrock.chat.mantle.transformation import AmazonMantleConfig
+
+            route_config: Final = (
+                AmazonMantleConfig(model_info=model_info) if bedrock_route == "mantle" else provider_config
+            )
+            optional_params = route_config.map_openai_params(
                 non_default_params=non_default_params,
                 optional_params=optional_params,
                 model=model,
@@ -6915,7 +6920,7 @@ def get_optional_params(
             drop_params=bool(drop_params),
         )
     elif custom_llm_provider == "bedrock_mantle":
-        optional_params = ProviderConfigManager.get_bedrock_mantle_config(model).map_openai_params(
+        optional_params = ProviderConfigManager.get_bedrock_mantle_config(model, model_info).map_openai_params(
             non_default_params=non_default_params,
             optional_params=optional_params,
             model=model,
@@ -11017,10 +11022,10 @@ class ProviderConfigManager:
         return go_chat_config(model)
 
     @staticmethod
-    def get_bedrock_mantle_config(model: str) -> BaseConfig:
+    def get_bedrock_mantle_config(model: str, model_info: Mapping[str, object] | None = None) -> BaseConfig:
         from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
 
-        return bedrock_mantle_chat_config(model)
+        return bedrock_mantle_chat_config(model, model_info)
 
     _get_bedrock_mantle_config = get_bedrock_mantle_config
 

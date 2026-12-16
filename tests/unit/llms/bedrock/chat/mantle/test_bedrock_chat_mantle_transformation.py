@@ -1,6 +1,7 @@
 import base64
 import json
 import uuid
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock
@@ -282,32 +283,87 @@ def test_mantle_claude_that_cannot_force_a_tool_keeps_json_schema_on_the_json_to
     ] == [(None, ["json_tool_call"])]
 
 
-@pytest.mark.usefixtures("local_model_cost_map")
-def test_each_mantle_route_takes_the_output_path_its_own_row_sets() -> None:
-    from litellm.llms.bedrock.chat.mantle.transformation import AmazonMantleConfig
-    from litellm.llms.bedrock_mantle.chat.claude_transformation import BedrockMantleClaudeChatConfig
-
-    def own_flag(key: str) -> object:
-        return litellm.model_cost[key].get("supports_bedrock_native_structured_output_by_default")
-
-    def goes_native(key: str) -> bool:
-        if key.startswith("bedrock/mantle/"):
-            return AmazonMantleConfig().chat_uses_native_structured_output(
-                f"mantle/{key.removeprefix('bedrock/mantle/')}", {}, None
-            )
-        return BedrockMantleClaudeChatConfig().chat_uses_native_structured_output(
-            key.removeprefix("bedrock_mantle/"), {}, None
-        )
-
-    flagged: Final = tuple(
-        key
-        for key in litellm.model_cost
-        if key.startswith(("bedrock/mantle/anthropic.claude", "bedrock_mantle/anthropic.claude"))
-        and isinstance(own_flag(key), bool)
+def _text_answer(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "anthropic.claude-opus-5-5",
+            "content": [{"type": "text", "text": json.dumps(RISK_ANSWER)}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 9},
+        },
     )
 
-    assert flagged
-    assert [key for key in flagged if goes_native(key) is not own_flag(key)] == []
+
+def _sent_mantle_body(
+    model: str, respond: Callable[[httpx.Request], httpx.Response], **request: object
+) -> dict[str, object]:
+    sent: Final = MagicMock(wraps=respond)
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "Assess the risk"}],
+        aws_access_key_id="AKIAEXAMPLE",
+        aws_secret_access_key="fake-secret",
+        aws_region_name="us-east-1",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(sent))),
+        **request,
+    )
+    return json.loads(sent.call_args.args[0].content)
+
+
+RISK_SCHEMA: Final = _json_schema_stream_kwargs("")["response_format"]["json_schema"]["schema"]
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    "request_shape",
+    (
+        {"response_format": {"type": "json_schema", "json_schema": {"name": "Risk", "schema": RISK_SCHEMA}}},
+        {"output_config": {"format": {"type": "json_schema", "schema": RISK_SCHEMA}}},
+    ),
+    ids=("response_format", "raw_output_config"),
+)
+def test_every_mantle_claude_row_routes_structured_output_the_way_the_row_says(
+    request_shape: dict[str, object],
+) -> None:
+    flags: Final = {
+        key: row.get("supports_bedrock_native_structured_output_by_default")
+        for key, row in litellm.model_cost.items()
+        if key.startswith(("bedrock/mantle/", "bedrock_mantle/")) and "anthropic.claude" in key
+    }
+    routed: Final = {
+        key: "format" in _sent_mantle_body(key, _text_answer, **request_shape).get("output_config", {})
+        for key, flag in flags.items()
+        if isinstance(flag, bool)
+    }
+
+    assert any(key.startswith("bedrock_mantle/us-gov-west-1/") for key in routed)
+    assert {key: native for key, native in routed.items() if native is not flags[key]} == {}
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    "model", ("bedrock_mantle/anthropic.claude-opus-4-8", "bedrock/mantle/anthropic.claude-haiku-4-5")
+)
+def test_mantle_deployment_that_opts_out_of_native_output_keeps_the_json_tool(model: str) -> None:
+    respond: Final = MagicMock(wraps=_json_tool_message)
+
+    response: Final = litellm.completion(
+        **{**_json_schema_stream_kwargs(model), "stream": False},
+        model_info={"supports_native_structured_output": False},
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+    )
+
+    body: Final = json.loads(respond.call_args.args[0].content)
+    assert json.loads(response.choices[0].message.content) == RISK_ANSWER
+    assert (body.get("output_config", {}).get("format"), [tool["name"] for tool in body["tools"]]) == (
+        None,
+        ["json_tool_call"],
+    )
 
 
 @pytest.mark.usefixtures("local_model_cost_map")

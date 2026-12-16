@@ -65,6 +65,9 @@ class AmazonMantleConfig(AmazonAnthropicClaudeConfig):
         provider: Final = "bedrock" if model.startswith("mantle/") else "bedrock_mantle"
         return bedrock_takes_native_output(model, provider, model_info)
 
+    def native_output_route_model(self, model: str) -> str:
+        return model if self.custom_llm_provider == "bedrock_mantle" else f"mantle/{model}"
+
     def uses_native_structured_output_for_schema(
         self,
         model: str,

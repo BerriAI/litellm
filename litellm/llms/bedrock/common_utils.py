@@ -364,19 +364,28 @@ def _bedrock_native_output_flag(
         return deprecated_flag
 
     provider_model: Final = model if model.startswith(f"{custom_llm_provider}/") else f"{custom_llm_provider}/{model}"
+    if custom_llm_provider == "bedrock_mantle":
+        return _map_native_output_flag((provider_model,)) is True
     routed_model: Final = strip_bedrock_routing_prefix(model)
-    map_keys: Final = tuple(
-        dict.fromkeys(
-            (
-                provider_model,
-                f"bedrock/{routed_model}",
-                routed_model,
-                split_bedrock_region_path(routed_model)[1],
+    map_flag: Final = _map_native_output_flag(
+        tuple(
+            dict.fromkeys(
+                (
+                    provider_model,
+                    f"bedrock/{routed_model}",
+                    routed_model,
+                    split_bedrock_region_path(routed_model)[1],
+                )
             )
         )
     )
-    map_entries: Final = tuple(_model_cost_entry(key) for key in map_keys)
-    for entry in map_entries:
+    if map_flag is not None:
+        return map_flag
+    return True if _bedrock_model_supports(model, "supports_native_structured_output", custom_llm_provider) else None
+
+
+def _map_native_output_flag(map_keys: tuple[str, ...]) -> bool | None:
+    for entry in (_model_cost_entry(key) for key in map_keys):
         if entry is None:
             continue
         default_flag = entry.get("supports_bedrock_native_structured_output_by_default")
@@ -384,7 +393,7 @@ def _bedrock_native_output_flag(
             return default_flag
         if entry.get("supports_native_structured_output") is True:
             return True
-    return True if _bedrock_model_supports(model, "supports_native_structured_output", custom_llm_provider) else None
+    return None
 
 
 def _bedrock_map_flag(model: str, key: str) -> bool | None:
@@ -427,9 +436,12 @@ def for_bedrock_json_tool_retry(litellm_params: Mapping[str, object]) -> Mapping
     }
 
 
-_BEDROCK_NATIVE_OUTPUT_UNSUPPORTED: Final = "output_config.format: Extra inputs are not permitted"
+_BEDROCK_NATIVE_OUTPUT_UNSUPPORTED: Final = (
+    "output_config.format: Extra inputs are not permitted",
+    "output_config: Extra inputs are not permitted",
+)
 _BEDROCK_NATIVE_OUTPUT_REJECTIONS: Final = (
-    _BEDROCK_NATIVE_OUTPUT_UNSUPPORTED,
+    *_BEDROCK_NATIVE_OUTPUT_UNSUPPORTED,
     "compilation exceeded limits: Schema is too complex",
     "The compiled grammar is too large",
     "output_config.format.schema:",
@@ -450,7 +462,7 @@ def warn_bedrock_native_output_rejected(
 ) -> None:
     opt_out_advice: Final = (
         " Set `supports_native_structured_output: false` in this deployment's model_info to skip the rejected call."
-        if _BEDROCK_NATIVE_OUTPUT_UNSUPPORTED in error_text
+        if any(unsupported in error_text for unsupported in _BEDROCK_NATIVE_OUTPUT_UNSUPPORTED)
         else ""
     )
     verbose_logger.warning(

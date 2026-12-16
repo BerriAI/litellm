@@ -163,6 +163,9 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
     ) -> bool:
         return bedrock_chat_uses_native_structured_output(model, "bedrock", model_info)
 
+    def native_output_route_model(self, model: str) -> str:
+        return model
+
     def uses_native_output(
         self, model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
     ) -> bool:
@@ -393,7 +396,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         anthropic_request.pop("stream", None)
         model_info: Final = deployment_model_info(_LITELLM_PARAMS.validate_python(litellm_params))
         apply_bedrock_invoke_structured_output(
-            model=model,
+            model=self.native_output_route_model(model),
             request_body=anthropic_request,
             model_info=model_info,
             custom_llm_provider=self.custom_llm_provider or "bedrock",

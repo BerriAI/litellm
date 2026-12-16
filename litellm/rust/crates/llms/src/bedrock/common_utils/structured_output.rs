@@ -608,15 +608,24 @@ pub(crate) fn sent_output_config_format(body: &Value) -> bool {
     body.as_object().is_some_and(requests_output_config_format)
 }
 
-pub(crate) const NATIVE_OUTPUT_UNSUPPORTED: &str =
-    "output_config.format: Extra inputs are not permitted";
+const NATIVE_OUTPUT_UNSUPPORTED: [&str; 2] = [
+    "output_config.format: Extra inputs are not permitted",
+    "output_config: Extra inputs are not permitted",
+];
 
-const NATIVE_OUTPUT_REJECTIONS: [&str; 4] = [
-    NATIVE_OUTPUT_UNSUPPORTED,
+const NATIVE_OUTPUT_REJECTIONS: [&str; 5] = [
+    NATIVE_OUTPUT_UNSUPPORTED[0],
+    NATIVE_OUTPUT_UNSUPPORTED[1],
     "compilation exceeded limits: Schema is too complex",
     "The compiled grammar is too large",
     "output_config.format.schema:",
 ];
+
+pub(crate) fn is_native_output_unsupported(error_text: &str) -> bool {
+    NATIVE_OUTPUT_UNSUPPORTED
+        .iter()
+        .any(|unsupported| error_text.contains(unsupported))
+}
 
 /// Port of Python's `is_bedrock_native_output_rejection`.
 pub(crate) fn is_bedrock_native_output_rejection(status: u16, error_text: &str) -> bool {
@@ -873,6 +882,7 @@ mod tests {
 
     #[rstest]
     #[case::extra_inputs(400, "output_config.format: Extra inputs are not permitted", true)]
+    #[case::output_config_extra_input(400, "errors: output_config: Extra inputs are not permitted", true)]
     #[case::too_complex(400, "compilation exceeded limits: Schema is too complex", true)]
     #[case::grammar_too_large(400, "The compiled grammar is too large", true)]
     #[case::schema_error(400, "output_config.format.schema: bad", true)]

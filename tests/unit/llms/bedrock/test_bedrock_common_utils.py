@@ -2602,6 +2602,8 @@ def test_bedrock_capability_model_reads_base_model_only_for_application_profile_
 _FORMAT_REJECTION: Final = (
     "The model returned the following errors: output_config.format: Extra inputs are not permitted"
 )
+# Bedrock Converse answered this for anthropic.claude-opus-4-1 with outputConfig set, seen live 2026-12-16
+_CONFIG_REJECTION: Final = "The model returned the following errors: output_config: Extra inputs are not permitted"
 _COMPILE_REJECTION: Final = (
     "The model returned the following errors: compilation exceeded limits: Schema is too complex."
 )
@@ -2620,6 +2622,7 @@ _SCHEMA_PATTERN_REJECTION: Final = (
     ("status_code", "error_text", "expected"),
     [
         (400, f'{{"message":"{_FORMAT_REJECTION}"}}', True),
+        (400, f'{{"message":"{_CONFIG_REJECTION}"}}', True),
         (400, f'{{"message":"{_COMPILE_REJECTION}"}}', True),
         (400, _GRAMMAR_REJECTION, True),
         (400, f'{{"message":"{_SCHEMA_PATTERN_REJECTION}"}}', True),
@@ -2630,6 +2633,7 @@ _SCHEMA_PATTERN_REJECTION: Final = (
     ],
     ids=[
         "format_not_permitted",
+        "config_not_permitted",
         "schema_too_complex",
         "compiled_grammar_too_large",
         "schema_pattern_too_complex",

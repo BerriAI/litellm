@@ -90,12 +90,12 @@ _SCHEMA: Final = {
 @pytest.mark.parametrize(
     ("backend", "native_output"),
     [
-        ("us.anthropic.claude-sonnet-5-5", False),
+        ("us.anthropic.claude-sonnet-4-20250514-v1:0", False),
         ("us.anthropic.claude-haiku-5-5", True),
-        ("us.anthropic.claude-opus-4-7", False),
+        ("us.anthropic.claude-opus-4-7", True),
         ("us.anthropic.claude-opus-4-8", True),
     ],
-    ids=["opt_in_native_output_model", "native_output_model", "opus_4_7", "opus_4_8"],
+    ids=["json_tool_model", "native_output_model", "opus_4_7", "opus_4_8"],
 )
 def test_json_schema_batch_record_with_thinking_uploads_native_output_only_on_models_that_always_take_it(
     gateway: Gateway, backend: str, native_output: bool
