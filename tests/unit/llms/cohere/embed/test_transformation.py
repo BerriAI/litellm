@@ -522,7 +522,9 @@ async def test_cohere_embed_sends_a_base64_data_uri_of_any_media_type_as_an_imag
 
 @pytest.mark.usefixtures("_cohere_httpx_transport")
 @pytest.mark.respx(assert_all_called=True)
-@pytest.mark.parametrize("data_text", ["data: name,john", "data:2024,abcd", "data:image/png,iVBORw0KGgo="])
+@pytest.mark.parametrize(
+    "data_text", ["data: name,john", "data:2024,abcd", "data:image/png,iVBORw0KGgo=", "image/png;base64,aGVsbG8="]
+)
 @pytest.mark.parametrize("model", ["embed-v4.0", "embed-english-v3.0"])
 async def test_cohere_embed_sends_text_that_is_no_base64_data_uri_as_text(
     respx_mock: respx.MockRouter, data_text: str, model: str

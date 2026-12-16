@@ -179,7 +179,7 @@ _BASE64_PAYLOAD: Final = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 
 def is_base64_data_uri(value: str) -> bool:
     header_end: Final = value.find(",", 0, 256)
-    if header_end < 0 or not value[:header_end].endswith(";base64"):
+    if header_end < 0 or not value.startswith("data:") or not value[:header_end].endswith(";base64"):
         return False
     payload_start: Final = header_end + 1
     if (len(value) - payload_start) % 4 or _BASE64_PAYLOAD.fullmatch(value, payload_start) is None:
