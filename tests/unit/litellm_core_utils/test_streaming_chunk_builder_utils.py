@@ -1743,6 +1743,33 @@ def test_calculate_usage_estimates_only_when_no_chunk_reported_usage() -> None:
     assert usage.total_tokens == 77 + usage.completion_tokens
 
 
+@pytest.mark.parametrize(
+    "unformattable_property",
+    [{"type": "array"}, "string"],
+    ids=["array_without_items", "property_that_is_not_an_object"],
+)
+def test_calculate_usage_still_counts_the_messages_when_a_tool_schema_cannot_be_counted(
+    unformattable_property: object,
+) -> None:
+    chunks: Final = list(_ZERO_USAGE_TEXT_CHUNKS)
+    messages: Final = [{"role": "user", "content": "tell me a story about the orchard"}]
+    tools: Final = [
+        {
+            "type": "function",
+            "function": {
+                "name": "orchard_fact",
+                "parameters": {"type": "object", "properties": {"fruits": unformattable_property}},
+            },
+        }
+    ]
+
+    usage: Final = ChunkProcessor(chunks=chunks).calculate_usage(
+        chunks=chunks, model="gpt-5.4-mini", completion_output="Hi there", messages=messages, tools=tools
+    )
+
+    assert usage.prompt_tokens >= litellm.token_counter(model="gpt-5.4-mini", messages=messages) > 0
+
+
 def test_calculate_usage_keeps_a_reported_count_over_a_later_chunks_zero() -> None:
     chunks: Final = [
         _openai_chunk(

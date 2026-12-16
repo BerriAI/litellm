@@ -58,9 +58,11 @@ GROUPS_SQL: Final = """
     SELECT
         CASE WHEN sl."call_type" = '' THEN 'Unknown' ELSE sl."call_type" END AS call_type,
         (COUNT(*)
-            - SUM(CASE WHEN COALESCE(sl."cache_hit", '') = 'True' THEN 1 ELSE 0 END)
-            - SUM(CASE WHEN sl."status" = 'failure' THEN 1 ELSE 0 END))::int AS api_requests,
-        SUM(CASE WHEN COALESCE(sl."cache_hit", '') = 'True' THEN 1 ELSE 0 END)::int AS cache_hits,
+            - SUM(CASE WHEN COALESCE(sl."cache_hit", '') = 'True' OR sl."status" = 'failure' THEN 1 ELSE 0 END)
+        )::int AS api_requests,
+        SUM(
+            CASE WHEN COALESCE(sl."cache_hit", '') = 'True' AND sl."status" IS DISTINCT FROM 'failure' THEN 1 ELSE 0 END
+        )::int AS cache_hits,
         SUM(CASE WHEN sl."status" = 'failure' THEN 1 ELSE 0 END)::int AS failed_requests,
         SUM(CASE WHEN COALESCE(sl."cache_hit", '') = 'True' THEN sl."completion_tokens" ELSE 0 END)::int
             AS cached_completion_tokens,
