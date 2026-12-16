@@ -33,6 +33,7 @@ from litellm.types.llms.azure import (
     API_VERSION_YEAR_SUPPORTED_RESPONSE_FORMAT,
 )
 from litellm.types.utils import ModelResponse
+from litellm.utils import supports_service_tier
 
 from ....exceptions import UnsupportedParamsError
 from ....types.llms.openai import AllMessageValues
@@ -161,13 +162,8 @@ class AzureOpenAIConfig(BaseConfig):
             "web_search_options",
             "prompt_cache_key",
             "store",
-            *(["service_tier"] if self._is_known_openai_model(model) else []),
+            *(["service_tier"] if supports_service_tier(model=model, custom_llm_provider="azure") else []),
         ]
-
-    @staticmethod
-    def _is_known_openai_model(model: str) -> bool:
-        openai_name: Final = model.rsplit("/", 1)[-1].replace("gpt-35", "gpt-3.5")
-        return openai_name in litellm.open_ai_chat_completion_models
 
     @classmethod
     def requires_max_completion_tokens(cls, model: str) -> bool:

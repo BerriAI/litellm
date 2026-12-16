@@ -462,15 +462,24 @@ class TestAzureToolSchemaCombinatorFlattening:
     ("model", "base_model", "forwarded_tier"),
     [
         ("gpt-4.1", None, "priority"),
-        ("gpt-35-turbo", None, "priority"),
-        ("my-deployment", "gpt-4.1", "priority"),
-        ("my-mistral-deployment", None, None),
+        ("tier-flagged-model", None, "priority"),
+        ("my-deployment", "tier-flagged-model", "priority"),
+        ("my-deployment", "azure/tier-flagged-model", "priority"),
+        ("tier-unflagged-model", None, None),
+        ("tier-flagged-model", "tier-unflagged-model", None),
         ("my-deployment", None, None),
     ],
 )
-def test_azure_chat_forwards_service_tier_only_for_known_openai_models(
-    model: str, base_model: str | None, forwarded_tier: str | None
+def test_azure_chat_forwards_service_tier_only_for_models_flagged_in_cost_map(
+    monkeypatch: pytest.MonkeyPatch, model: str, base_model: str | None, forwarded_tier: str | None
 ) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "azure/tier-flagged-model",
+        {"litellm_provider": "azure", "mode": "chat", "supports_service_tier": True},
+    )
+    monkeypatch.setitem(litellm.model_cost, "azure/tier-unflagged-model", {"litellm_provider": "azure", "mode": "chat"})
+
     optional_params: Final = get_optional_params(
         model=model,
         custom_llm_provider="azure",
