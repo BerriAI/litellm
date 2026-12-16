@@ -28821,7 +28821,7 @@
     },
     "sail/zai-org/GLM-5.3": {
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
+        "max_output_tokens": 131072,
         "input_cost_per_token": 9.8e-07,
         "output_cost_per_token": 3.08e-06,
         "cache_read_input_token_cost": 1.8e-07,
@@ -28842,7 +28842,7 @@
     },
     "sail/zai-org/GLM-5.3-Flash": {
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
+        "max_output_tokens": 131072,
         "input_cost_per_token": 1.1e-07,
         "output_cost_per_token": 5e-07,
         "cache_read_input_token_cost": 2e-08,
@@ -28905,7 +28905,7 @@
     },
     "sail/deepseek-ai/DeepSeek-V4.1-Flash": {
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
+        "max_output_tokens": 384000,
         "input_cost_per_token": 9e-08,
         "output_cost_per_token": 3e-07,
         "cache_read_input_token_cost": 6e-09,
@@ -28926,7 +28926,7 @@
     },
     "sail/deepseek-ai/DeepSeek-V4.1-Flash-1017": {
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
+        "max_output_tokens": 384000,
         "input_cost_per_token": 9e-08,
         "output_cost_per_token": 3e-07,
         "cache_read_input_token_cost": 6e-09,
@@ -28947,7 +28947,7 @@
     },
     "sail/deepseek-ai/DeepSeek-V4.1-Flash-1214": {
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
+        "max_output_tokens": 384000,
         "input_cost_per_token": 9e-08,
         "output_cost_per_token": 3e-07,
         "cache_read_input_token_cost": 6e-09,
