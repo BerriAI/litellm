@@ -545,7 +545,7 @@ API_BASE_CHAT_PROVIDERS: Final = (
     "moonshot", "morph", "nadir", "nano-gpt", "nebius", "neosantara", "novita", "nscale", "nvidia_nim", "ollama",
     "ollama_chat", "oobabooga", "openai", "opencode_go", "openinfer", "openrouter", "ovhcloud", "parasail",
     "perplexity", "perplexity_orchestrator", "petals",
-    "pinstripes", "poe", "prism", "publicai", "qwen_ai_platform", "qwencloud", "refuseless", "reka", "resetdata", "sail",
+    "pinstripes", "poe", "prism", "proxpod", "publicai", "qwen_ai_platform", "qwencloud", "refuseless", "reka", "resetdata", "sail",
     "sambanova", "sarvam", "scaleway", "scx-ai", "snowflake", "streamlake", "synthetic", "tencent", "tensormesh",
     "text-completion-codestral", "text-completion-inception", "text-completion-openai", "together_ai", "v0",
     "vercel_ai_gateway", "vispark", "volcengine", "wally", "wandb", "xai", "xiaomi_mimo", "xinference", "zai",
@@ -611,7 +611,7 @@ EMBEDDING_ROUTES: Final = MappingProxyType(
                 "azure_ai", "cohere", "cohere_chat", "cometapi", "dashscope", "databricks", "edenai", "empiriolabs",
                 "fireworks_ai", "gemini", "hosted_vllm", "hostinger_router", "infinity", "jina_ai", "litellm_proxy",
                 "llamafile", "lm_studio", "lyceum", "mistral", "nebius", "nvidia_nim", "ollama", "oobabooga", "openai",
-                "openai_like", "openrouter", "ovhcloud", "perplexity", "qwen_ai_platform", "qwencloud", "sambanova",
+                "openai_like", "openrouter", "ovhcloud", "perplexity", "proxpod", "qwen_ai_platform", "qwencloud", "sambanova",
                 "snowflake", "together_ai", "triton", "vercel_ai_gateway", "volcengine", "voyage", "wandb",
                 "xinference",
             )
