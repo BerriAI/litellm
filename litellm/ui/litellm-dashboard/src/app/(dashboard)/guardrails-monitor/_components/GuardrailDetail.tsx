@@ -39,6 +39,14 @@ function usePageForRange(startDate: string, endDate: string) {
   return [page, setPage] as const;
 }
 
+function useLastKnownTotal(logsResponse: { total: number } | undefined) {
+  const [lastKnown, setLastKnown] = useState(0);
+  if (logsResponse !== undefined && logsResponse.total !== lastKnown) {
+    setLastKnown(logsResponse.total);
+  }
+  return logsResponse?.total ?? lastKnown;
+}
+
 export function GuardrailDetail({ guardrailId, onBack, accessToken = null, startDate, endDate }: GuardrailDetailProps) {
   const { t } = useTranslation();
   const [activeTab, setActiveTab] = useState("overview");
@@ -68,6 +76,7 @@ export function GuardrailDetail({ guardrailId, onBack, accessToken = null, start
     enabled: !!accessToken && !!guardrailId,
     placeholderData: keepPreviousData,
   });
+  const logsTotal = useLastKnownTotal(logsData);
 
   const logs: LogEntry[] = useMemo(() => {
     const list = logsData?.logs ?? [];
@@ -142,7 +151,7 @@ export function GuardrailDetail({ guardrailId, onBack, accessToken = null, start
       filterAction={filterAction}
       logs={logs}
       logsLoading={logsLoading}
-      totalLogs={logsData?.total ?? 0}
+      totalLogs={logsTotal}
       accessToken={accessToken}
       startDate={startDate}
       endDate={endDate}

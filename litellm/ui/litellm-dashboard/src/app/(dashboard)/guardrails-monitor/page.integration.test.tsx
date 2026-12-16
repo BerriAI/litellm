@@ -179,4 +179,27 @@ describe("Guardrails Monitor guardrail logs", () => {
     expect(screen.getByTestId("pagination-page")).toHaveTextContent("Page 1 of 12");
     expect(logsQueries().at(-1)).toEqual(expect.objectContaining({ page: "1", page_size: "10" }));
   });
+
+  it("keeps the pager on a page that fails to load so the user can page back", async () => {
+    const user = userEvent.setup();
+    const respond = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) =>
+      new URL(requestUrl(input), "http://dashboard.test").searchParams.get("page") === "2"
+        ? new Response(JSON.stringify({ detail: "page 2 failed" }), { status: 500 })
+        : respond(input),
+    );
+    renderWithProviders(<GuardrailsMonitor />, { searchParams: `?guardrail=${GUARDRAIL_ID}` });
+
+    await user.click(await screen.findByRole("tab", { name: "Logs" }));
+    expect(await screen.findByText("prompt 1")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Go to next page" }));
+    await waitFor(() => expect(screen.queryByText("prompt 1")).not.toBeInTheDocument());
+    expect(screen.getByTestId("pagination-page")).toHaveTextContent("Page 2 of 3");
+    expect(screen.getByTestId("pagination-next")).toBeEnabled();
+
+    await user.click(screen.getByTestId("pagination-prev"));
+    expect(await screen.findByText("prompt 1")).toBeInTheDocument();
+    expect(screen.getByTestId("pagination-page")).toHaveTextContent("Page 1 of 3");
+  });
 });
