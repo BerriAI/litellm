@@ -15,9 +15,20 @@ from litellm.proxy.auth.model_checks import get_provider_models
 OPTIQ_CLOUD_API_BASE: Final = "https://cloud.mlx-optiq.com/api/v1"
 
 OPTIQ_CLOUD_MODELS: Final = (
+    "deepseek-v4-pro",
     "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-1214",
     "glm-5.3",
     "glm-5.3-flash",
+    "glm-5.4",
+    "hy4-flash",
+    "inkling-2-mini",
+    "kimi-k3.1-pro",
+    "mimo-v2.6-flash",
+    "mimo-v2.6-pro",
+    "minimax-m3",
+    "qwen3.8-27b",
+    "qwen4-35b-a3b",
 )
 
 WEATHER_TOOL: Final = {
