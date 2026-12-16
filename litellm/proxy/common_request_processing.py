@@ -115,6 +115,7 @@ from litellm.litellm_core_utils.core_helpers import (
     finite_cost,
     get_or_create_metadata_bucket,
     has_attributes,
+    http_error_status,
     independent_snapshot,
     is_expected_client_error,
     map_finish_reason,
@@ -6083,32 +6084,34 @@ class ProxyBaseLLMRequestProcessing:
 
             raise ProxyHeadersHTTPException(
                 status_code=http_status_error.response.status_code,
-                detail={"error": error_text},
+                detail={"error": redact_internal_details_from_client_message(error_text)},
                 headers=response_headers,
             )
         error_msg: Final = f"{failure}"
-        # Check for AttributeError in the exception chain.
-        # The AttributeError may be wrapped in multiple layers
-        # (e.g. AttributeError -> OpenAIException -> APIConnectionError),
-        # so walk __cause__, __context__, and original_exception recursively.
-        has_attribute_error: Final = _has_attribute_error_in_chain(failure)
-
-        if has_attribute_error and created is None:
-            raise ProxyException(
-                message=f"Invalid request format: {error_msg}",
-                type="invalid_request_error",
-                param=None,
-                code=status.HTTP_400_BAD_REQUEST,
-                headers=response_headers,
-            )
         # Extract status_code from the exception if it carries one.
         # Provider exceptions (NotFoundError, BadRequestError, GeminiError,
         # VertexAIError, etc.) all have a status_code attribute reflecting
         # the upstream API response. Use it to return the correct HTTP code
         # instead of defaulting to 500.
         _exc_status_code: Final = getattr(failure, "status_code", None)
-        if _exc_status_code is not None and isinstance(_exc_status_code, int) and 400 <= _exc_status_code <= 599:
-            _code = _exc_status_code
+        own_status: Final = http_error_status(_exc_status_code) if isinstance(_exc_status_code, int) else None
+        # An AttributeError anywhere in the chain (e.g. AttributeError -> OpenAIException -> APIConnectionError)
+        # means a malformed request, unless the failure already carries a specific status of its own.
+        if (
+            created is None
+            and own_status in (None, status.HTTP_500_INTERNAL_SERVER_ERROR)
+            and _has_attribute_error_in_chain(failure)
+        ):
+            raise ProxyException(
+                message="Invalid request format: "
+                + redact_internal_details_from_client_message(strip_bug_report_notice(error_msg)),
+                type="invalid_request_error",
+                param=None,
+                code=status.HTTP_400_BAD_REQUEST,
+                headers=response_headers,
+            )
+        if own_status is not None:
+            _code = own_status
         else:
             _code = status.HTTP_500_INTERNAL_SERVER_ERROR
             if should_report_bug(failure):

@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
-from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_ObjectPermissionTable, ProxyException, UserAPIKeyAuth
 from litellm.types.agents import AgentCaller, AgentResponse
 
 AddLiteLLMData = Callable[..., Awaitable[dict[str, object]]]
@@ -325,6 +325,84 @@ def test_a_jsonrpc_refusal_answers_its_status_without_the_headers_http_cannot_ca
     assert response.headers["retry-after"] == "3"
     assert "x-busy-reason" not in response.headers
     assert response.json()["error"]["code"] == -32000
+
+
+def test_a_jsonrpc_refusal_raised_without_a_status_answers_500() -> None:
+    from fastapi import APIRouter, FastAPI
+
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.agent_endpoints.a2a_endpoints import (
+        _JsonRpcRefusalRoute,  # pyright: ignore[reportPrivateUsage]  # the JSON-RPC refusal shape is only reachable through this route class
+    )
+
+    router: Final = APIRouter(route_class=_JsonRpcRefusalRoute)
+
+    @router.post("/a2a/guarded")
+    async def guarded() -> None:
+        raise ProxyException(message="guardrail backend unavailable", type="guardrail_error", param=None)
+
+    app: Final = FastAPI()
+    app.include_router(router)
+
+    response: Final = TestClient(app).post(
+        "/a2a/guarded", json={"jsonrpc": "2.0", "id": "req-1", "method": "message/send"}
+    )
+
+    assert response.status_code == 500
+    assert response.json() == {
+        "jsonrpc": "2.0",
+        "id": "req-1",
+        "error": {
+            "code": -32000,
+            "message": "guardrail backend unavailable",
+            "data": {"type": "guardrail_error", "param": None, "code": "500"},
+        },
+    }
+
+
+def _jsonrpc_refusal_to(raised: ProxyException) -> httpx.Response:
+    from fastapi import APIRouter, FastAPI
+
+    from litellm.proxy.agent_endpoints.a2a_endpoints import (
+        _JsonRpcRefusalRoute,  # pyright: ignore[reportPrivateUsage]  # the JSON-RPC refusal shape is only reachable through this route class
+    )
+
+    router: Final = APIRouter(route_class=_JsonRpcRefusalRoute)
+
+    @router.post("/a2a/guarded")
+    async def guarded() -> None:
+        raise raised
+
+    app: Final = FastAPI()
+    app.include_router(router)
+    return TestClient(app, follow_redirects=False).post(
+        "/a2a/guarded", json={"jsonrpc": "2.0", "id": "req-1", "method": "message/send"}
+    )
+
+
+def test_a_jsonrpc_refusal_keeps_a_redirect_custom_auth_raised() -> None:
+    response: Final = _jsonrpc_refusal_to(
+        ProxyException(
+            message="sign in first",
+            type="auth_error",
+            param=None,
+            code=302,
+            headers={"location": "https://sso.example.com/login"},
+        )
+    )
+
+    assert response.status_code == 302
+    assert response.headers["location"] == "https://sso.example.com/login"
+    assert response.json()["error"]["data"]["code"] == "302"
+
+
+def test_a_jsonrpc_refusal_echoes_the_raised_code_like_chat_does() -> None:
+    response: Final = _jsonrpc_refusal_to(
+        ProxyException(message="slow down", type="rate_limit_error", param=None, code=" 429")
+    )
+
+    assert response.status_code == 429
+    assert response.json()["error"]["data"]["code"] == " 429"
 
 
 @pytest.mark.parametrize(
