@@ -111,10 +111,8 @@ class TestMetaReasoningParams:
         assert mapped["reasoning_effort"] == "xhigh"
 
     def test_reasoning_effort_gated_on_capability(self):
-        """A meta model without reasoning metadata must not advertise reasoning_effort."""
-        params = litellm.get_supported_openai_params(
-            model="some-non-reasoning-model", custom_llm_provider="meta"
-        )
+        """A listed meta model without reasoning metadata must not advertise reasoning_effort."""
+        params = litellm.get_supported_openai_params(model="sam-3.1", custom_llm_provider="meta")
         assert params is not None
         assert "reasoning_effort" not in params
 
