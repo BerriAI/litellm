@@ -3,6 +3,7 @@ from collections.abc import Mapping
 from typing import Final, Literal
 
 import pytest
+from fastapi import HTTPException
 
 from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
@@ -21,10 +22,18 @@ class _Blocked(Exception):
 
 
 class _RecordingGuardrail(CustomGuardrail):
-    def __init__(self, blocked: str | None = None, masked: str | None = None) -> None:
+    def __init__(
+        self,
+        blocked: str | None = None,
+        masked: str | None = None,
+        joins_texts: bool = False,
+        masked_image: str | None = None,
+    ) -> None:
         super().__init__(guardrail_name="recording")
         self.blocked = blocked
         self.masked = masked
+        self.joins_texts = joins_texts
+        self.masked_image = masked_image
         self.seen_texts: tuple[str, ...] | None = None
         self.seen_images: tuple[str, ...] = ()
 
@@ -40,8 +49,10 @@ class _RecordingGuardrail(CustomGuardrail):
         self.seen_images = tuple(inputs.get("images", []))
         if self.blocked is not None and any(self.blocked in text for text in texts):
             raise _Blocked
+        masked: Final = [text.replace(self.masked, "[MASKED]") if self.masked else text for text in texts]
         return GenericGuardrailAPIInputs(
-            texts=[text.replace(self.masked, "[MASKED]") if self.masked else text for text in texts]
+            texts=[" ".join(masked)] if self.joins_texts else masked,
+            **({"images": [self.masked_image]} if self.masked_image else {}),
         )
 
 
@@ -102,12 +113,16 @@ async def test_a_systemone_request_is_scanned_and_rewritten_on_a_copy() -> None:
     result: Final = await DecisionsHandler().process_input_messages(data, guardrail)
 
     assert guardrail.seen_texts == (
-        "ticket",
         "Refund jane@acme.example",
-        "tags",
         "billing",
         "Does jane@acme.example want a refund?",
         "About jane@acme.example's bill",
+        "ticket",
+        "tags",
+        "3",
+        "is_refund",
+        "topic",
+        "billing",
         "other",
     )
     assert guardrail.seen_images == (
@@ -163,16 +178,18 @@ async def test_openai_format_messages_and_questions_are_scanned_and_rewritten() 
     assert guardrail.seen_texts == (
         "Judge order 4411",
         "Order 4411 arrived broken",
-        "order",
         "4411",
         "Is order 4411 a refund?",
         "Who owns it?",
-        "billing",
         "Order 4411's team",
         "How angry?",
         "calm",
         "angry",
         "Mentions 4411 twice",
+        "order",
+        "is_refund",
+        "team",
+        "billing",
     )
     assert guardrail.seen_images == ("https://images.example.com/4411.png",)
     assert _without_metadata(result) == {
@@ -203,6 +220,60 @@ async def test_openai_format_messages_and_questions_are_scanned_and_rewritten() 
             },
         ],
     }
+
+
+@pytest.mark.parametrize(
+    "request_body",
+    (
+        {"state": {"jane@acme.example": "refund"}, "questions": {}},
+        {"state": "refund", "questions": {"jane@acme.example": {"type": "noul", "instructions": "Refund?"}}},
+        {"state": "refund", "questions": {"owner": {"type": "choice", "criteria": {"jane@acme.example": None}}}},
+        {"input": "refund", "questions": [{"type": "predicate", "name": "jane@acme.example", "instructions": "?"}]},
+        {
+            "input": "refund",
+            "questions": [
+                {
+                    "type": "choice",
+                    "instructions": "Who?",
+                    "choices": [{"value": "jane@acme.example"}, {"value": "nobody"}],
+                }
+            ],
+        },
+    ),
+)
+@pytest.mark.asyncio
+async def test_a_mask_on_a_key_name_or_choice_value_blocks_the_request(request_body: dict[str, object]) -> None:
+    guardrail: Final = _RecordingGuardrail(masked="jane@acme.example")
+
+    with pytest.raises(HTTPException) as blocked:
+        await DecisionsHandler().process_input_messages({"model": "decider", **request_body}, guardrail)
+
+    assert blocked.value.status_code == 400
+    assert "non-rewritable field" in str(blocked.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_returning_fewer_texts_than_it_scanned_blocks_the_request() -> None:
+    guardrail: Final = _RecordingGuardrail(masked="jane@acme.example", joins_texts=True)
+
+    with pytest.raises(HTTPException) as blocked:
+        await DecisionsHandler().process_input_messages(copy.deepcopy(_SYSTEMONE_REQUEST), guardrail)
+
+    assert blocked.value.status_code == 400
+    assert "cannot be mapped back" in str(blocked.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_rewriting_an_image_blocks_the_request() -> None:
+    guardrail: Final = _RecordingGuardrail(masked_image="data:image/png;base64,MASKED")
+
+    with pytest.raises(HTTPException) as blocked:
+        await DecisionsHandler().process_input_messages(
+            {**_SYSTEMONE_REQUEST, "images": ["data:image/png;base64,AA=="]}, guardrail
+        )
+
+    assert blocked.value.status_code == 400
+    assert "rewrote an image" in str(blocked.value.detail)
 
 
 @pytest.mark.asyncio
