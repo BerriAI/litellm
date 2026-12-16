@@ -4765,6 +4765,9 @@ class BedrockImageProcessor:
 
         Returns:
             The document format
+
+        Raises:
+            litellm.BadRequestError: The model takes no document of this MIME type
         """
         valid_extensions: list[str] | None = None
         potential_extensions: Final = mimetypes.guess_all_extensions(mime_type, strict=False)
@@ -4785,8 +4788,12 @@ class BedrockImageProcessor:
                 pass
 
         if not valid_extensions:
-            raise ValueError(
-                f"No supported extensions for MIME type: {mime_type}. Supported formats: {supported_doc_formats}"
+            # A document the model cannot take is a mistake in the request: a 400, not the
+            # APIConnectionError an unmapped error becomes.
+            raise litellm.BadRequestError(
+                message=f"No supported extensions for MIME type: {mime_type}. Supported formats: {supported_doc_formats}",
+                model="",
+                llm_provider="bedrock",
             )
 
         # Use first valid extension instead of provided image_format
