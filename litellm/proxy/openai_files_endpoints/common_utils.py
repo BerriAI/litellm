@@ -22,11 +22,14 @@ from typing import (
 )
 from urllib.parse import unquote, urlparse
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import MAX_FILE_LIST_LIMIT
-from litellm.litellm_core_utils.batch_utils import batch_cost_is_final
+from litellm.batches.batch_utils import RecordedBatchCost
+from litellm.constants import MAX_FILE_LIST_LIMIT, UNPOLLED_BATCH_STATUSES
+from litellm.cost.shared.guardrail_cost import guardrail_share_of_spend
+from litellm.litellm_core_utils import file_id_codec
+from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX, batch_cost_is_final
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
@@ -41,18 +44,20 @@ from litellm.llms.gemini.files.utils import gemini_file_id
 from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_V1_URI_PREFIX
 from litellm.proxy._types import ProxyException
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.spend_tracking.customer_cost_margin import customer_margin_share_of_spend
 from litellm.repositories.managed_file_repository import ManagedFileRepository
+from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.repositories.table_repositories import (
     ManagedObjectRepository,
 )
 from litellm.router_api import RoutingContext
 from litellm.types.llms.openai import OpenAIFilesPurpose
-from litellm.types.utils import SpecialEnums
+from litellm.types.utils import CallTypes, SpecialEnums
 
 if TYPE_CHECKING:
     from fastapi import Request
     from opentelemetry.trace import Span
-    from prisma.models import LiteLLM_ManagedObjectTable
+    from prisma.models import LiteLLM_ManagedObjectTable, LiteLLM_SpendLogs
 
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.utils import PrismaClient
@@ -243,32 +248,12 @@ async def managed_file_ids_for_provider_file_ids(
     )
 
 
-def is_base64_encoded_unified_file_id(b64_uid: object) -> str | Literal[False]:
-    # Ensure b64_uid is a string and not a mock object
-    if not isinstance(b64_uid, str):
-        return False
-    # Add padding back if needed
-    padded: Final = b64_uid + "=" * (-len(b64_uid) % 4)
-    # Decode from base64
-    try:
-        decoded: Final = base64.urlsafe_b64decode(padded).decode()
-        if decoded.startswith(SpecialEnums.LITELM_MANAGED_FILE_ID_PREFIX.value):
-            return decoded
-        else:
-            return False
-    except Exception:
-        return False
-
-
+convert_b64_uid_to_unified_uid: Final = file_id_codec.convert_b64_uid_to_unified_uid
+decode_model_from_file_id: Final = file_id_codec.decode_model_from_file_id
+get_original_file_id: Final = file_id_codec.get_original_file_id
+is_base64_encoded_unified_file_id: Final = file_id_codec.is_base64_encoded_unified_file_id
+is_model_embedded_id: Final = file_id_codec.is_model_embedded_id
 _is_base64_encoded_unified_file_id: Final = is_base64_encoded_unified_file_id
-
-
-def convert_b64_uid_to_unified_uid(b64_uid: str) -> str:
-    is_base64_unified_file_id: Final = is_base64_encoded_unified_file_id(b64_uid)
-    if is_base64_unified_file_id:
-        return is_base64_unified_file_id
-    else:
-        return b64_uid
 
 
 def resolve_managed_output_file_model_name(
@@ -403,65 +388,6 @@ def encode_batch_response_ids(response, model: str) -> None:
             )
 
 
-def decode_model_from_file_id(encoded_id: str) -> str | None:
-    """
-    Extract model name from an encoded file/batch ID.
-    Handles IDs that start with "file-" or "batch_" prefix.
-    """
-    try:
-        if not isinstance(encoded_id, str):
-            return None
-
-        # Remove prefix if present (file-, batch_, etc.)
-        if encoded_id.startswith("file-"):
-            b64_part = encoded_id[5:]  # Remove "file-"
-        elif encoded_id.startswith("batch_"):
-            b64_part = encoded_id[6:]  # Remove "batch_"
-        else:
-            b64_part = encoded_id
-
-        padded: Final = b64_part + "=" * (-len(b64_part) % 4)
-        decoded: Final = base64.urlsafe_b64decode(padded).decode()
-        if decoded.startswith("litellm:") and ";model," in decoded:
-            match: Final = re.search(r";model,([^;]+)", decoded)
-            if match:
-                return match.group(1).strip()
-
-        return None
-    except Exception:
-        return None
-
-
-def get_original_file_id(encoded_id: str) -> str:
-    """
-    Extract the original provider file/batch ID from an encoded ID.
-    Handles IDs that start with "file-" or "batch_" prefix.
-    """
-    try:
-        if not isinstance(encoded_id, str):
-            return encoded_id
-
-        # Remove prefix if present (file-, batch_, etc.)
-        if encoded_id.startswith("file-"):
-            b64_part = encoded_id[5:]  # Remove "file-"
-        elif encoded_id.startswith("batch_"):
-            b64_part = encoded_id[6:]  # Remove "batch_"
-        else:
-            b64_part = encoded_id
-
-        padded: Final = b64_part + "=" * (-len(b64_part) % 4)
-        decoded: Final = base64.urlsafe_b64decode(padded).decode()
-
-        if decoded.startswith("litellm:") and ";model," in decoded:
-            match: Final = re.search(r"litellm:([^;]+);model,", decoded)
-            if match:
-                return match.group(1)
-
-        return encoded_id
-    except Exception:
-        return encoded_id
-
-
 def provider_upload_model_id(custom_llm_provider: str) -> str:
     return f"_provider_upload_{custom_llm_provider}"
 
@@ -511,13 +437,6 @@ def provider_file_id_spellings(file_id: str) -> tuple[str, ...]:
     )
     bare_ids: Final = tuple(dict.fromkeys(bare for bare in reductions if bare))
     return tuple(dict.fromkeys((file_id, *_iter_stored_forms(bare_ids))))
-
-
-def is_model_embedded_id(file_id: str) -> bool:
-    """
-    Check if a file/batch ID has model routing information embedded.
-    """
-    return decode_model_from_file_id(file_id) is not None
 
 
 # ============================================================================
@@ -2101,6 +2020,77 @@ async def batch_cost_poller_owns_unmanaged_batch(batch_id: str, prisma_client: "
     return batch_row is not None and poller.owns_unmanaged_batch_cost(batch_row)
 
 
+class _CostRowBreakdown(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    input_cost: float | None = None
+    output_cost: float | None = None
+
+
+class _CostRowMetadata(BaseModel):
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+    usage_object: Mapping[str, object] | None = None
+    batch_successful_requests: int | None = None
+    batch_failed_requests: int | None = None
+
+
+def _charge_held_by_cost_row(cost_row: "LiteLLM_SpendLogs") -> RecordedBatchCost | None:
+    row_metadata: Final = _CostRowMetadata.model_validate(cost_row.metadata or {})
+    surcharges: Final = row_metadata.model_extra or {}
+    cost_breakdown: Final = _CostRowBreakdown.model_validate(surcharges.get("cost_breakdown") or {})
+    batch_cost: Final = (
+        cost_row.spend
+        - customer_margin_share_of_spend(surcharges, cost_row.spend)
+        - guardrail_share_of_spend(surcharges, cost_row.spend)
+    )
+    if batch_cost <= 0:
+        return None
+    return RecordedBatchCost(
+        cost=batch_cost,
+        model=cost_row.model,
+        prompt_tokens=cost_row.prompt_tokens,
+        completion_tokens=cost_row.completion_tokens,
+        total_tokens=cost_row.total_tokens,
+        usage_object=row_metadata.usage_object or None,
+        successful_requests=row_metadata.batch_successful_requests,
+        failed_requests=row_metadata.batch_failed_requests,
+        prompt_cost=cost_breakdown.input_cost,
+        completion_cost=cost_breakdown.output_cost,
+    )
+
+
+async def recorded_unmanaged_batch_cost(
+    batch_id: str, prisma_client: "PrismaClient | None", team_id: str | None
+) -> RecordedBatchCost | None:
+    if prisma_client is None:
+        return None
+    try:
+        cost_row: Final = await SpendLogsRepository(prisma_client).table.find_unique(
+            where={"request_id": f"{batch_id}{BATCH_COST_REQUEST_ID_SUFFIX}"}
+        )
+    except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to price the batch as before
+        verbose_proxy_logger.warning(
+            "Could not read the batch cost row, so its retrieve prices it (%s)", type(e).__name__
+        )
+        return None
+    if cost_row is None or cost_row.call_type != CallTypes.aretrieve_batch.value or cost_row.status != "success":
+        return None
+    if cost_row.model == "" or cost_row.total_tokens <= 0:
+        return None
+    if (cost_row.team_id or None) != (team_id or None):
+        return None
+    try:
+        return _charge_held_by_cost_row(cost_row)
+    except ValidationError as e:
+        verbose_proxy_logger.warning(
+            "Could not read the cost row metadata of batch %s, so its retrieve prices it (%d validation errors)",
+            batch_id,
+            e.error_count(),
+        )
+        return None
+
+
 def created_batch_endpoint(provider_batch: "LiteLLMBatch", stored_batch: "LiteLLMBatch | None") -> str:
     if stored_batch is None or not stored_batch.endpoint:
         return provider_batch.endpoint
@@ -2198,13 +2188,15 @@ async def update_batch_in_database(
         # Normalize status for database storage
         db_status: Final = response.status if response.status != "completed" else "complete"
 
+        poller_owns: Final = batch_cost_poller_is_active() if poller_owns_accounting is None else poller_owns_accounting
+        keep_stored_status: Final = poller_owns and db_status in UNPOLLED_BATCH_STATUSES
+
         update_data: Final[dict[str, object]] = {
-            "status": db_status,
+            **({} if keep_stored_status else {"status": db_status}),
             "file_object": response.model_dump_json(),
             "updated_at": litellm.utils.get_utc_datetime(),
         }
 
-        poller_owns: Final = batch_cost_poller_is_active() if poller_owns_accounting is None else poller_owns_accounting
         if db_status == "complete" and not poller_owns and _completed_batch_safe_to_retire(response):
             update_data["batch_processed"] = True
 

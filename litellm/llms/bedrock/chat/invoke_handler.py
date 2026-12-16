@@ -45,6 +45,7 @@ from litellm.llms.custom_httpx.stream_close import (
 from litellm.types.llms.bedrock import *
 from litellm.types.llms.openai import (
     AllMessageValues,
+    ChatCompletionAnnotation,
     ChatCompletionRedactedThinkingBlock,
     ChatCompletionThinkingBlock,
     ChatCompletionToolCallChunk,
@@ -665,6 +666,11 @@ class AWSEventStreamDecoder:
         self._thinking_content_block_index: int | None = None
         self._provider_reasoning_tokens: int | None = None
         self._llama_prompt_tokens: int | None = None
+        self._streamed_content_length = 0
+        self._content_block_index: int | None = None
+        self._content_block_start = 0
+        self._content_block_citations: tuple[CitationReferenceBlock, ...] = ()
+        self._last_text_span = (0, 0)
 
     def check_empty_tool_call_args(self) -> bool:
         """
@@ -830,6 +836,8 @@ class AWSEventStreamDecoder:
             thinking_blocks = self.translate_thinking_blocks(delta_obj["reasoningContent"], index)
             if thinking_blocks and len(thinking_blocks) > 0 and reasoning_content is None:
                 reasoning_content = ""  # set to non-empty string to ensure consistency with Anthropic
+        elif "citation" in delta_obj:
+            self._content_block_citations += (delta_obj["citation"],)
         elif "citationsContent" in delta_obj:
             # Handle Nova grounding citations in streaming responses
             provider_specific_fields = {
@@ -867,6 +875,18 @@ class AWSEventStreamDecoder:
             }
         return tool_use
 
+    def _flush_content_block_annotations(self) -> tuple[ChatCompletionAnnotation, ...]:
+        citations: Final = self._content_block_citations
+        self._content_block_citations = ()
+        if self._streamed_content_length > self._content_block_start:
+            self._last_text_span = (self._content_block_start, self._streamed_content_length)
+        return tuple(
+            AmazonConverseConfig.citation_to_annotation(
+                citation, start_index=self._last_text_span[0], end_index=self._last_text_span[1]
+            )
+            for citation in citations
+        )
+
     def converse_chunk_parser(self, chunk_data: dict) -> ModelResponseStream:
         try:
             # Capture the conversationId from the first messageStart event
@@ -881,6 +901,7 @@ class AWSEventStreamDecoder:
             provider_specific_fields: dict[str, object] = {}
             reasoning_content: str | None = None
             thinking_blocks: list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] | None = None
+            annotations: tuple[ChatCompletionAnnotation, ...] = ()
 
             content_block_index: Final = int(chunk_data.get("contentBlockIndex", 0))
             if "start" in chunk_data:
@@ -891,7 +912,12 @@ class AWSEventStreamDecoder:
                     thinking_blocks,
                 ) = self._handle_converse_start_event(start_obj, content_block_index)
             elif "delta" in chunk_data:
-                delta_obj: Final = ContentBlockDeltaEvent(**chunk_data["delta"])
+                if content_block_index != self._content_block_index:
+                    self._content_block_index = content_block_index
+                    self._content_block_start = self._streamed_content_length
+                delta_obj: Final = ContentBlockDeltaEvent(
+                    **chunk_data["delta"]  # pyright: ignore[reportUnknownArgumentType]  # untyped Bedrock stream JSON
+                )
                 (
                     text,
                     tool_use,
@@ -901,6 +927,7 @@ class AWSEventStreamDecoder:
                 ) = self._handle_converse_delta_event(delta_obj, content_block_index)
             elif "contentBlockIndex" in chunk_data:  # stop block, no 'start' or 'delta' object
                 tool_use = self._handle_converse_stop_event(content_block_index)
+                annotations = self._flush_content_block_annotations()
             elif "stopReason" in chunk_data:
                 finish_reason = map_finish_reason(chunk_data.get("stopReason", "stop"))
                 self._provider_reasoning_tokens = AmazonConverseConfig.thinking_tokens_from_additional_fields(
@@ -914,6 +941,7 @@ class AWSEventStreamDecoder:
                 )
             if thinking_blocks:
                 self._thinking_ran = True
+            self._streamed_content_length += len(text)
 
             trace: Final = chunk_data.get("trace")
             carries_message_content: Final = bool(trace) or any(
@@ -933,6 +961,7 @@ class AWSEventStreamDecoder:
                             provider_specific_fields=(provider_specific_fields if provider_specific_fields else None),
                             thinking_blocks=thinking_blocks,
                             reasoning_content=reasoning_content,
+                            annotations=list(annotations) or None,
                         ),
                     )
                 ],

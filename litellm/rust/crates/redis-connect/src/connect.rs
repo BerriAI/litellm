@@ -1,6 +1,9 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
-use litellm_circuit_breaker::{Breaker, Config as BreakerConfig};
+use litellm_circuit_breaker::{Breaker, Config as BreakerConfig, Phase};
 use litellm_env::Lookup;
 use litellm_redis_client::{
     Credentials, CredentialsProvider, DEFAULT_TIMEOUT, Namespace, RedisClient, RedisConfig,
@@ -27,11 +30,17 @@ pub struct HostServices {
 // litellm/constants.py REDIS_CLUSTER_HEALTH_CHECK_INTERVAL, the default _redis.py sets for cluster clients only
 const CLUSTER_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(25);
 
-/// A breaker whose transitions reach `events`, for every client that talks to one Redis.
-pub(crate) fn breaker(config: BreakerConfig, events: Option<Arc<dyn RedisEvents>>) -> Breaker {
+/// A breaker whose transitions are mirrored into `phase` and then reach `events`, for every client
+/// that talks to one Redis.
+pub(crate) fn breaker(
+    config: BreakerConfig,
+    events: Option<Arc<dyn RedisEvents>>,
+    phase: Arc<Mutex<Phase>>,
+) -> Breaker {
     Breaker::new(
         config,
         Box::new(move |transition| {
+            *phase.lock().unwrap_or_else(PoisonError::into_inner) = transition.to.phase();
             if let Some(events) = &events {
                 events.breaker(transition);
             }
