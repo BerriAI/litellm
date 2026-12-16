@@ -624,7 +624,6 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF10
     check_file_size_under_limit,
     decode_form_fallbacks,
     dispatches_url_model,
-    form_labelled_model_body_error,
     get_form_data,
     parse_json_route_body,
     read_json_route_body,
@@ -2893,9 +2892,6 @@ async def otel_request_validation_exception_handler(request: Request, exc: Reque
         problem: Final = request_validation_problem(public_errors)
         _close_dangling_otel_server_span(request, problem.status, exc=public_exc)
         return problem_response(problem)
-    form_labelled: Final = form_labelled_model_body_error(request, public_errors)
-    if form_labelled is not None:
-        return await openai_exception_handler(request, form_labelled)
     _close_dangling_otel_server_span(request, 422, exc=public_exc)
     otlp_response: Final = tracing_endpoints.otlp_error_response(request, 422)
     if otlp_response is not None:

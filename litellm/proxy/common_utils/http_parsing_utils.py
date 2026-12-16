@@ -44,7 +44,6 @@ from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_utils.callback_utils import (
     get_metadata_variable_name_from_kwargs,
 )
-from litellm.proxy.common_utils.validation_error_body import ValidationErrorDetail
 from litellm.types.router import Deployment
 
 _FORM_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"application/x-www-form-urlencoded", "multipart/form-data"})
@@ -249,31 +248,17 @@ def request_body_kind(content_type: str) -> RequestBodyKind:
     return "form" if is_form_content_type(content_type) else "json"
 
 
-def _form_labelled_json_refusal() -> ProxyException:
+def form_labelled_body_error(request: Request, error: Exception) -> Exception:
+    """The error for a JSON route whose own body read failed. Key auth parses a form-labelled body with
+    ``request.form()``, which drains the stream, so that failure is the caller's label and gets a 415."""
+    if request_body_kind(_request_content_type(request)) != "form":
+        return error
     return ProxyException(
         message="Send the request body as JSON with the header 'Content-Type: application/json'",
         type="invalid_request_error",
         param="content-type",
         code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
     )
-
-
-def form_labelled_body_error(request: Request, error: Exception) -> Exception:
-    """The error for a JSON route whose own body read failed. Key auth parses a form-labelled body with
-    ``request.form()``, which drains the stream, so that failure is the caller's label and gets a 415."""
-    if request_body_kind(_request_content_type(request)) != "form":
-        return error
-    return _form_labelled_json_refusal()
-
-
-def form_labelled_model_body_error(request: Request, errors: Sequence[ValidationErrorDetail]) -> ProxyException | None:
-    """The 415 for a route with a JSON model body that FastAPI validated as raw bytes because the caller
-    labelled the body as a form."""
-    if request_body_kind(_request_content_type(request)) != "form":
-        return None
-    if not any(error["type"] == "model_attributes_type" and error["loc"] == ("body",) for error in errors):
-        return None
-    return _form_labelled_json_refusal()
 
 
 async def parse_json_route_body(request: Request) -> Any:  # noqa: ANN401  # any JSON value

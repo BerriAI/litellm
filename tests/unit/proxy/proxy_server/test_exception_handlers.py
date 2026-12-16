@@ -753,21 +753,6 @@ async def test_otel_request_validation_exception_handler_answers_a_bad_control_p
 
 
 @pytest.mark.asyncio
-async def test_otel_request_validation_exception_handler_keeps_the_problem_shape_for_a_form_labelled_control_plane_body():
-    errors = [{"loc": ("body",), "msg": "Input should be a valid dictionary", "type": "model_attributes_type"}]
-    request = _make_request(
-        path="/management/v1/apps/app-1", headers=[(b"content-type", b"application/x-www-form-urlencoded")]
-    )
-
-    response = await otel_request_validation_exception_handler(request=request, exc=RequestValidationError(errors))
-    body = json.loads(response.body)
-
-    assert response.status_code == 422, response.body
-    assert response.media_type == "application/problem+json"
-    assert body["type"] == "urn:litellm:error:invalid-request-body"
-
-
-@pytest.mark.asyncio
 async def test_otel_request_validation_exception_handler_leaves_other_routes_on_422():
     """The problem+json branch is scoped by path prefix. A route that merely contains
     the word management, or sits above the prefix, keeps the shape its callers parse."""
