@@ -275,6 +275,7 @@
     },
     "abliteration/abliterated-model-large": {
         "cache_read_input_token_cost": 3e-07,
+        "deprecation_date": "2026-12-24",
         "input_cost_per_token": 3e-06,
         "litellm_provider": "abliteration",
         "max_input_tokens": 1000000,
@@ -282,6 +283,7 @@
         "mode": "chat",
         "output_cost_per_token": 5e-06,
         "source": "https://abliteration.ai/pricing",
+        "successor_model": "abliteration/abliterated-model-large-v2",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -12943,7 +12945,7 @@
     },
     "azure/tts-1": {
         "successor_model": "azure/gpt-4o-mini-tts",
-        "deprecation_date": "2026-12-15",
+        "deprecation_date": "2027-01-20",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
         "input_cost_per_character": 1.5e-05,
         "litellm_provider": "azure",
@@ -12952,7 +12954,7 @@
     },
     "azure/tts-1-hd": {
         "successor_model": "azure/gpt-4o-mini-tts",
-        "deprecation_date": "2026-12-15",
+        "deprecation_date": "2027-01-20",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
         "input_cost_per_character": 3.3e-05,
         "litellm_provider": "azure",
@@ -71023,6 +71025,56 @@
             "/v1/audio/transcriptions"
         ]
     },
+    "zoom_ai/voice-agent": {
+        "input_cost_per_second": 0.000416666666667,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.025/60 seconds = $0.00041667 per second of session time",
+            "original_pricing_per_minute": 0.025,
+            "pricing_tier": "Voice Agent Standard"
+        },
+        "mode": "realtime",
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/realtime"
+        ],
+        "supported_modalities": [
+            "text",
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text",
+            "audio"
+        ],
+        "supports_audio_input": true,
+        "supports_audio_output": true,
+        "supports_function_calling": true
+    },
+    "zoom_ai/voice-agent-byol": {
+        "input_cost_per_second": 0.0003,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.018/60 seconds = $0.00030000 per second of session time",
+            "original_pricing_per_minute": 0.018,
+            "pricing_tier": "Voice Agent Bring your own LLM"
+        },
+        "mode": "realtime",
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/realtime"
+        ],
+        "supported_modalities": [
+            "text",
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text",
+            "audio"
+        ],
+        "supports_audio_input": true,
+        "supports_audio_output": true,
+        "supports_function_calling": true
+    },
     "zoom_ai/whisper": {
         "input_cost_per_second": 9.667e-05,
         "litellm_provider": "zoom_ai",
@@ -75732,7 +75784,7 @@
         "input_cost_per_token": 5e-07,
         "output_cost_per_token": 2.15e-06,
         "cache_read_input_token_cost": 1e-07,
-        "deprecation_date": "2027-01-11",
+        "deprecation_date": "2026-12-21",
         "deprecation_source": "https://docs.wandb.ai/inference/lifecycle",
         "supports_prompt_caching": true,
         "litellm_provider": "wandb",
@@ -91747,7 +91799,8 @@
     "azure_ai/MAI-Code-1.1-Flash": {
         "cache_read_input_token_cost": 2e-08,
         "successor_model": "azure_ai/MAI-Cyber-1-Flash",
-        "deprecation_date": "2026-12-09",
+        "deprecation_date": "2027-02-09",
+        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
         "input_cost_per_token": 2e-07,
         "litellm_provider": "azure_ai",
         "max_input_tokens": 256000,
@@ -134954,6 +135007,38 @@
         "tpm": 500000.0,
         "web_search_billing_unit": "per_query"
     },
+    "azure_ai/FW-Kimi-K3.1-Pro": {
+        "cache_read_input_token_cost": 2.5e-07,
+        "input_cost_per_token": 2.5e-06,
+        "litellm_provider": "azure_ai",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 1.25e-05,
+        "reasoning_effort_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_pdf_input": false,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
     "vertex_ai/gemini-robotics-er-2-streaming-preview": {
         "input_cost_per_audio_token": 1e-06,
         "input_cost_per_token": 1e-06,
@@ -136740,5 +136825,29 @@
         "output_cost_per_second_1080p": 0.197,
         "output_cost_per_second_480p": 0.049,
         "source": "https://replicate.com/kwaivgi/kling-v4.5-preview"
+    },
+    "databricks/databricks-deepseek-v4-1-flash-1214": {
+        "cache_creation_input_token_cost": 3e-07,
+        "cache_read_input_token_cost": 6e-09,
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "databricks",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 384000,
+        "metadata": {"notes":"Databricks has not published a rate for DeepSeek V4.1 Flash (1214) yet, so the prices are DeepSeek's own peak rates for DeepSeek-V4.1-Flash-1214 ($0.30 input, $1.20 output, $0.006 cache hit per 1M tokens) until the Databricks pricing page lists the model. Cache writes are billed at the input rate, as on every Databricks row with no published cache write DBU."},
+        "mode": "chat",
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://api-docs.deepseek.com/quick_start/pricing",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
     }
 }
