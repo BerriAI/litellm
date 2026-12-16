@@ -307,6 +307,13 @@ class TestArizeProjectName:
         )
         assert tuple(logging_metadata_config_error({"logging": [entry]}) for entry in entries) == (None, None)
 
+    @pytest.mark.parametrize("value", [123, True, ["a", "b"], {"x": 1}], ids=["int", "bool", "list", "dict"])
+    def test_a_non_string_project_is_rejected(self, value: object) -> None:
+        entry: Final = {**_arize_project_entry("success"), "callback_vars": {"arize_project_name": value}}
+        assert logging_metadata_config_error({"logging": [entry]}) == (
+            f"arize_project_name must be a string, got {type(value).__name__}"
+        )
+
     def test_a_second_entry_cannot_move_the_project_another_entry_holds(self) -> None:
         stored: Final = [{"arize_api_key": "k1", "arize_space_id": "s1", "arize_project_name": "proj-a"}]
         assert cross_entry_family_error({"arize_project_name": "proj-b"}, stored) is not None

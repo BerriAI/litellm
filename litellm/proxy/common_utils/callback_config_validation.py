@@ -418,6 +418,9 @@ def _logging_entry_error(entry: object) -> str | None:
     )
     if destination_var_error is not None:
         return destination_var_error
+    project: Final = callback_vars.get(_ARIZE_PROJECT_NAME_VAR)
+    if project is not None and not isinstance(project, str):
+        return f"{_ARIZE_PROJECT_NAME_VAR} must be a string, got {type(project).__name__}"
     callback_type_raw: Final = typed_entry.get("callback_type")
     return callback_config_error(
         callback_name,
