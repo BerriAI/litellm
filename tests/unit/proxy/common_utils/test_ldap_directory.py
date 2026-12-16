@@ -406,21 +406,27 @@ def test_ldap_attribute_names_are_case_insensitive():
 
 
 @pytest.mark.parametrize(
-    ("member_attribute", "alice", "server"),
+    "object_classes",
+    [
+        ["top", "person", "organizationalPerson", "user", "computer"],
+        ["top", "person", "organizationalPerson", "contact"],
+        ["Top", "Person", "OrganizationalPerson", "Contact"],
+    ],
+    ids=["computer", "contact", "contact_in_another_case"],
+)
+@pytest.mark.parametrize(
+    ("member_attribute", "alice", "other"),
     [("member", ALICE, f"cn=srv01,{PEOPLE}"), ("memberUid", "alice", "srv01")],
 )
-def test_computer_account_member_is_not_a_user_and_its_group_keeps_the_other_members(
-    member_attribute: str, alice: str, server: str
+def test_computer_or_contact_member_is_not_a_user_and_its_group_keeps_the_other_members(
+    member_attribute: str, alice: str, other: str, object_classes: list[str]
 ):
     settings: Final = SETTINGS.model_copy(update={"member_attribute": member_attribute})
-    computer: Final = entry(
-        f"cn=srv01,{PEOPLE}",
-        cn=["srv01"],
-        uid=["srv01"],
-        objectClass=["top", "person", "organizationalPerson", "user", "computer"],
+    not_an_account: Final = entry(
+        f"cn=srv01,{PEOPLE}", cn=["srv01"], uid=["srv01"], mail=["srv01@example.org"], objectClass=object_classes
     )
-    connection: Final = Connection([group(**{member_attribute: [alice, server]})], [person("alice"), computer])
-    assert read_directory(settings, connection) == (team("project-a", "alice", ignored=(server,)),)
+    connection: Final = Connection([group(**{member_attribute: [alice, other]})], [person("alice"), not_an_account])
+    assert read_directory(settings, connection) == (team("project-a", "alice", ignored=(other,)),)
 
 
 @pytest.mark.parametrize(("member_attribute", "members"), [("member", [ALICE, BOB]), ("memberUid", ["alice", "bob"])])

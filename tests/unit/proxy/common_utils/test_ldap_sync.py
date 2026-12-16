@@ -1276,6 +1276,25 @@ async def test_user_two_groups_found_missing_before_either_wrote_is_created_and_
 
 
 @pytest.mark.asyncio
+async def test_directory_contact_in_a_group_is_neither_provisioned_nor_added_to_the_team():
+    zoe: Final = f"uid=zoe,{PEOPLE}"
+    prisma: Final = ProvisioningPrisma(existing("alice", TEAM))
+    connection: Final = Connection(
+        [group(TEAM, member=[ALICE, CAROL, zoe])],
+        [
+            person("alice"),
+            person("carol"),
+            person(
+                "zoe", mail=["zoe@partner.example"], objectClass=["top", "person", "organizationalPerson", "contact"]
+            ),
+        ],
+    )
+    await job_for(prisma, connection, PROVISIONING).run()
+    assert set(prisma.created()) == {"carol"}
+    assert prisma.roster() == ["alice", "carol"]
+
+
+@pytest.mark.asyncio
 async def test_seat_check_for_each_group_counts_users_created_for_earlier_groups(caplog: pytest.LogCaptureFixture):
     prisma: Final = ProvisioningPrisma(existing("alice", TEAM))
     connection: Final = Connection(

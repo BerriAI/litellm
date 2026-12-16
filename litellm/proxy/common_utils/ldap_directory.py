@@ -18,6 +18,7 @@ _ITEMS: Final = TypeAdapter(Iterable[object])
 _STRINGS: Final = TypeAdapter(tuple[StrictStr, ...])
 _GROUP_CLASSES: Final = frozenset({"group", "groupofnames", "groupofuniquenames", "posixgroup"})
 _PERSON_CLASSES: Final = frozenset({"person", "organizationalperson", "inetorgperson", "user", "posixaccount"})
+_NON_ACCOUNT_CLASSES: Final = frozenset({"computer", "contact"})
 _PAGE_SIZE: Final = 1000
 _VALUES_PER_FILTER: Final = 100
 _DN_AVA: Final = re.compile(
@@ -472,8 +473,8 @@ def _user_attributes(settings: LDAPSyncSettings) -> tuple[str, ...]:
     return (*(attribute for attribute in attributes if attribute is not None), "objectClass")
 
 
-def _is_computer(entry: _Entry) -> bool:
-    return any(value.casefold() == "computer" for value in _values(entry, "objectClass"))
+def _is_computer_or_contact(entry: _Entry) -> bool:
+    return any(value.casefold() in _NON_ACCOUNT_CLASSES for value in _values(entry, "objectClass"))
 
 
 def _optional_one(entry: _Entry, attribute: str | None) -> str | None:
@@ -533,7 +534,7 @@ def _uid_batch(
     keyed: Final = tuple(
         (frozenset(value.casefold() for value in _values(entry, lookup)), entry)
         for entry in entries
-        if not _is_computer(entry)
+        if not _is_computer_or_contact(entry)
     )
     return MappingProxyType(
         {
@@ -565,7 +566,7 @@ def _dn_member(
     if dn.key in groups:
         return _Subgroup(dn.key)
     user: Final = users.get(dn.key)
-    if isinstance(user, _Entry) and not _is_computer(user):
+    if isinstance(user, _Entry) and not _is_computer_or_contact(user):
         return _user(settings, user)
     return next((failure for failure in (user, found_groups.get(dn.key)) if isinstance(failure, DirectoryError)), None)
 
