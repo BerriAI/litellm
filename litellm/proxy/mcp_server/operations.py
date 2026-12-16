@@ -1047,6 +1047,40 @@ async def reject_disabled_mcp_target(
         raise MCPServerDisabledError()
 
 
+def enabled_mcp_servers_from_scope(
+    authorized_scope: Sequence[MCPServer],
+    mcp_servers: Sequence[str] | None,
+) -> tuple[MCPServer, ...]:
+    enabled: Final = tuple(server for server in authorized_scope if not server.disabled)
+    if mcp_servers is not None and authorized_scope and not enabled:
+        raise MCPServerDisabledError()
+    return enabled
+
+
+async def _get_usable_and_authorized_mcp_servers(
+    user_api_key_auth: UserAPIKeyAuth | None,
+    mcp_servers: Sequence[str] | None,
+    client_ip: str | None = None,
+    *,
+    preflight_token: bool = True,
+) -> tuple[tuple[MCPServer, ...], tuple[MCPServer, ...]]:
+    authorized: Final = tuple(
+        await _get_allowed_mcp_servers(
+            user_api_key_auth=user_api_key_auth,
+            mcp_servers=mcp_servers,
+            client_ip=client_ip,
+            include_disabled=True,
+        )
+    )
+    enabled: Final = enabled_mcp_servers_from_scope(authorized, mcp_servers)
+    usable: Final = tuple(
+        (
+            await resolve_effective_servers(enabled, user_api_key_auth, preflight_token=preflight_token)
+        ).usable_or_refuse()
+    )
+    return usable, authorized
+
+
 async def get_usable_mcp_servers(
     user_api_key_auth: UserAPIKeyAuth | None,
     mcp_servers: Sequence[str] | None,
@@ -1372,11 +1406,13 @@ async def find_mcp_proxy_tool(
     from litellm.proxy.mcp_server.catalog import get_filtered_server_tools
     from litellm.proxy.mcp_server.tool_search import mcp_proxy_tool_id
 
-    authorized_mcp_servers: Final = await _get_allowed_mcp_servers(
+    authorized_scope: Final = await _get_allowed_mcp_servers(
         user_api_key_auth=user_api_key_auth,
         mcp_servers=mcp_servers,
         client_ip=client_ip,
+        include_disabled=True,
     )
+    authorized_mcp_servers: Final = enabled_mcp_servers_from_scope(authorized_scope, mcp_servers)
     allowed_mcp_servers: Final = list(
         (
             await resolve_effective_servers(authorized_mcp_servers, user_api_key_auth, preflight_token=False)
@@ -1411,7 +1447,7 @@ async def find_mcp_proxy_tool(
         page, _ = await get_filtered_server_tools(
             server,
             context=context,
-            allowed_mcp_servers=authorized_mcp_servers,
+            allowed_mcp_servers=authorized_scope,
             prefetched_oauth_creds=prefetched_oauth_creds,
             use_tool_list_cache=False,
         )
@@ -1551,11 +1587,13 @@ async def _get_tools_from_mcp_servers(
             litellm_logging_obj = None
 
     try:
-        all_allowed_servers: Final = await _get_allowed_mcp_servers(
+        authorized_scope: Final = await _get_allowed_mcp_servers(
             user_api_key_auth=user_api_key_auth,
             mcp_servers=mcp_servers,
             client_ip=client_ip,
+            include_disabled=True,
         )
+        all_allowed_servers: Final = enabled_mcp_servers_from_scope(authorized_scope, mcp_servers)
         if mcp_servers and not all_allowed_servers:
             await raise_denied_scoped_mcp_access(
                 requested_names=mcp_servers,
@@ -1599,7 +1637,7 @@ async def _get_tools_from_mcp_servers(
             page, outcome = await get_filtered_server_tools(
                 server,
                 context=context,
-                allowed_mcp_servers=all_allowed_servers,
+                allowed_mcp_servers=authorized_scope,
                 prefetched_oauth_creds=_prefetched_oauth_creds,
                 record_listing=record_listing,
                 use_tool_list_cache=use_tool_list_cache,
@@ -1637,6 +1675,7 @@ async def _get_tools_from_mcp_servers(
                 params,
                 allowed_mcp_servers,
                 _prefetched_oauth_creds,
+                credential_scope=authorized_scope,
                 record_listing=record_listing,
                 enforce_rate_limits=enforce_rate_limits,
                 use_tool_list_cache=use_tool_list_cache,
@@ -1726,7 +1765,7 @@ async def _get_prompts_from_mcp_servers(
         List[Prompt]: Combined list of prompts from filtered servers
     """
 
-    allowed_mcp_servers: Final = await get_usable_mcp_servers(
+    allowed_mcp_servers, authorized_scope = await _get_usable_and_authorized_mcp_servers(
         user_api_key_auth=user_api_key_auth,
         mcp_servers=mcp_servers,
         client_ip=client_ip,
@@ -1745,7 +1784,7 @@ async def _get_prompts_from_mcp_servers(
             oauth2_headers=oauth2_headers,
             raw_headers=raw_headers,
             user_api_key_auth=user_api_key_auth,
-            scope_servers=allowed_mcp_servers,
+            scope_servers=authorized_scope,
         )
 
         try:
@@ -1782,7 +1821,7 @@ async def _get_resources_from_mcp_servers(
 ) -> list[Resource]:
     """Fetch resources from allowed MCP servers."""
 
-    allowed_mcp_servers: Final = await get_usable_mcp_servers(
+    allowed_mcp_servers, authorized_scope = await _get_usable_and_authorized_mcp_servers(
         user_api_key_auth=user_api_key_auth,
         mcp_servers=mcp_servers,
         client_ip=client_ip,
@@ -1800,7 +1839,7 @@ async def _get_resources_from_mcp_servers(
             oauth2_headers=oauth2_headers,
             raw_headers=raw_headers,
             user_api_key_auth=user_api_key_auth,
-            scope_servers=allowed_mcp_servers,
+            scope_servers=authorized_scope,
         )
 
         try:
@@ -1835,7 +1874,7 @@ async def _get_resource_templates_from_mcp_servers(
 ) -> list[ResourceTemplate]:
     """Fetch resource templates from allowed MCP servers."""
 
-    allowed_mcp_servers: Final = await get_usable_mcp_servers(
+    allowed_mcp_servers, authorized_scope = await _get_usable_and_authorized_mcp_servers(
         user_api_key_auth=user_api_key_auth,
         mcp_servers=mcp_servers,
         client_ip=client_ip,
@@ -1853,7 +1892,7 @@ async def _get_resource_templates_from_mcp_servers(
             oauth2_headers=oauth2_headers,
             raw_headers=raw_headers,
             user_api_key_auth=user_api_key_auth,
-            scope_servers=allowed_mcp_servers,
+            scope_servers=authorized_scope,
         )
 
         try:

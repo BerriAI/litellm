@@ -2383,13 +2383,15 @@ if MCP_AVAILABLE:
 
         # Use the authorized server set, not the raw user-supplied names, so that
         # a caller cannot force a probe to a server their key is not allowed to use.
+        authorized_scope: Final = await operations._get_allowed_mcp_servers(
+            user_api_key_auth=user_api_key_auth,
+            mcp_servers=mcp_servers,
+            client_ip=client_ip,
+            include_disabled=True,
+        )
         allowed_servers: Final = (
             await resolve_effective_servers(
-                await operations._get_allowed_mcp_servers(
-                    user_api_key_auth=user_api_key_auth,
-                    mcp_servers=mcp_servers,
-                    client_ip=client_ip,
-                ),
+                operations.enabled_mcp_servers_from_scope(authorized_scope, mcp_servers),
                 user_api_key_auth,
                 preflight_token=False,
             )
@@ -2416,7 +2418,7 @@ if MCP_AVAILABLE:
                     oauth2_headers=dict(oauth2_headers) if oauth2_headers is not None else None,
                     raw_headers=dict(raw_headers) if raw_headers is not None else None,
                     user_api_key_auth=user_api_key_auth,
-                    scope_servers=allowed_servers,
+                    scope_servers=authorized_scope,
                 ),
             )
             for srv in allowed_servers
@@ -2508,12 +2510,17 @@ if MCP_AVAILABLE:
             if context.mcp_servers is not None
             else None
         )
-        allowed: Final = await operations._get_allowed_mcp_servers(
-            user_api_key_auth=context.user_api_key_auth, mcp_servers=targets, client_ip=context.client_ip
+        allowed_scope: Final = await operations._get_allowed_mcp_servers(
+            user_api_key_auth=context.user_api_key_auth,
+            mcp_servers=targets,
+            client_ip=context.client_ip,
+            include_disabled=True,
         )
+        allowed: Final = operations.enabled_mcp_servers_from_scope(allowed_scope, targets)
         if state is not None and not any(target.server_id == state.target_id for target in allowed):
             raise HTTPException(status_code=403, detail="MCP continuation target is no longer authorized")
         authorized_names: Final = [target.alias or target.name for target in allowed]
+        authorized_scope_names: Final = [target.alias or target.name for target in allowed_scope]
         await _raise_preemptive_401_for_unauthenticated_servers(
             scope=scope,
             mcp_servers=list(context.mcp_servers) if context.mcp_servers is not None else authorized_names,
@@ -2529,7 +2536,7 @@ if MCP_AVAILABLE:
         await _check_passthrough_upstream_auth(
             scope,
             context.user_api_key_auth,
-            authorized_names,
+            authorized_scope_names,
             context.client_ip,
             oauth2_headers=context.oauth2_headers,
             mcp_server_auth_headers={key: dict(value) for key, value in context.mcp_server_auth_headers.items()}

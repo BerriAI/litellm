@@ -1199,6 +1199,7 @@ async def aggregate_gateway_tools(
     allowed: Sequence[MCPServer],
     prefetched: Mapping[str, OAuthCredentialPayload],
     *,
+    credential_scope: Sequence[MCPServer] | None = None,
     record_listing: bool = False,
     enforce_rate_limits: bool = True,
     use_tool_list_cache: bool = True,
@@ -1246,7 +1247,7 @@ async def aggregate_gateway_tools(
             result, outcome = await get_filtered_server_tools(
                 servers[server_id],
                 context=context,
-                allowed_mcp_servers=allowed,
+                allowed_mcp_servers=credential_scope if credential_scope is not None else allowed,
                 prefetched_oauth_creds=prefetched,
                 params=PaginatedRequestParams(cursor=cursor),
                 record_listing=record_listing,
@@ -1357,6 +1358,7 @@ async def list_gateway_catalog(
     from litellm.proxy.mcp_server.faults.list_outcomes import ServerListFault
     from litellm.proxy.mcp_server.operations import (
         _get_allowed_mcp_servers,
+        enabled_mcp_servers_from_scope,
         global_mcp_server_manager,
         raise_denied_scoped_mcp_access,
     )
@@ -1369,9 +1371,10 @@ async def list_gateway_catalog(
     scope: Final = context.mcp_servers
     client_ip: Final = context.client_ip
     async with global_mcp_server_manager.catalog.operation() as snapshot:
-        all_allowed: Final = await _get_allowed_mcp_servers(
-            user_api_key_auth=caller, mcp_servers=scope, client_ip=client_ip
+        authorized_scope: Final = await _get_allowed_mcp_servers(
+            user_api_key_auth=caller, mcp_servers=scope, client_ip=client_ip, include_disabled=True
         )
+        all_allowed: Final = enabled_mcp_servers_from_scope(authorized_scope, scope)
         if scope and not all_allowed:
             await raise_denied_scoped_mcp_access(
                 requested_names=list(scope), user_api_key_auth=caller, client_ip=client_ip
@@ -1414,7 +1417,7 @@ async def list_gateway_catalog(
 
             try:
                 await verify_profile_token(server, caller)
-                page: Final = await fetch_optional_catalog_page(context, request, server, all_allowed, cursor)
+                page: Final = await fetch_optional_catalog_page(context, request, server, authorized_scope, cursor)
                 page_meta: Final[Mapping[str, object]] = page.meta or {}
                 return page.model_copy(
                     update={"meta": {key: value for key, value in page_meta.items() if key != SERVER_OUTCOMES_META_KEY}}

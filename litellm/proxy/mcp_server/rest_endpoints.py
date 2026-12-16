@@ -1205,7 +1205,7 @@ if MCP_AVAILABLE:
                                 caller_oauth2_headers,
                                 raw_headers_from_request,
                                 user_api_key_dict,
-                                scope_servers=queried_servers,
+                                scope_servers=authorized_servers,
                             ),
                             apply_tool_filters=apply_tool_filters,
                             client_ip=_rest_client_ip,
@@ -1219,11 +1219,12 @@ if MCP_AVAILABLE:
                         return (), classify_list_exception(e)
                     return tools_result, ServerListOk(tool_count=len(tools_result))
 
-                registered_servers: Final = tuple(
+                authorized_servers: Final = tuple(
                     server
                     for server in map(global_mcp_server_manager.get_mcp_server_by_id, allowed_server_ids)
-                    if server is not None and not server.disabled
+                    if server is not None
                 )
+                registered_servers: Final = tuple(server for server in authorized_servers if not server.disabled)
                 resolutions: Final = await resolve_effective_servers(
                     registered_servers, user_api_key_dict, preflight_token=False
                 )
