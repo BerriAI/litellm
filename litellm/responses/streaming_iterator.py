@@ -444,11 +444,16 @@ def _error_event_error_object(event: object) -> object:
     }
 
 
-def _mid_stream_fallback_eligible(mapped_exception: Exception) -> bool:
+_CONTINUED_BY_A_FALLBACK_AFTER_OUTPUT: Final = frozenset({401, 404, 408})
+
+
+def _mid_stream_fallback_eligible(mapped_exception: Exception, output_started: bool) -> bool:
     if isinstance(mapped_exception, litellm.ContentPolicyViolationError):
         return True
     status_code: Final = getattr(mapped_exception, "status_code", None)
-    return not isinstance(status_code, int) or status_code >= 500 or status_code == 429
+    if not isinstance(status_code, int) or status_code >= 500 or status_code == 429:
+        return True
+    return output_started and status_code in _CONTINUED_BY_A_FALLBACK_AFTER_OUTPUT
 
 
 PRE_OUTPUT_LIFECYCLE_EVENT_TYPES: Final = frozenset({"response.created", "response.in_progress", "response.queued"})
@@ -885,7 +890,7 @@ class BaseResponsesAPIStreamingIterator:
         )
 
         mapped_exception: Final = self._map_error_event_exception(error_obj)
-        if not _mid_stream_fallback_eligible(mapped_exception):
+        if not _mid_stream_fallback_eligible(mapped_exception, self._output_started):
             raise mapped_exception
         mapped_status: Final[object] = getattr(mapped_exception, "status_code", None)
         raise MidStreamFallbackError(
