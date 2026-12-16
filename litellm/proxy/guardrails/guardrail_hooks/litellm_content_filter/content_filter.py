@@ -925,8 +925,11 @@ class ContentFilterGuardrail(CustomGuardrail):
             elif pattern_config.pattern_type == "regex":
                 if not pattern_config.pattern:
                     raise ValueError("pattern is required for regex patterns")
-                compiled = re.compile(pattern_config.pattern, re.IGNORECASE)
                 pattern_name = pattern_config.name or "custom_regex"
+                try:
+                    compiled = re.compile(pattern_config.pattern, re.IGNORECASE)
+                except re.error as e:
+                    raise re.error(f"Invalid regex for pattern '{pattern_name}': {e.msg}", e.pattern, e.pos) from e
             else:
                 raise ValueError(f"Unknown pattern_type: {pattern_config.pattern_type}")
 

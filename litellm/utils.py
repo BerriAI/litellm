@@ -7397,30 +7397,6 @@ def is_region_allowed(litellm_params: LiteLLM_Params, allowed_model_region: str)
     return False
 
 
-def get_model_region(litellm_params: LiteLLM_Params, mode: str | None) -> str | None:
-    """
-    Pass the litellm params for an azure model, and get back the region
-    """
-    if (
-        "azure" in litellm_params.model
-        and isinstance(litellm_params.api_key, str)
-        and isinstance(litellm_params.api_base, str)
-    ):
-        _model: Final = litellm_params.model.replace("azure/", "")
-        response: Final[dict] = litellm.AzureChatCompletion().get_headers(
-            model=_model,
-            api_key=litellm_params.api_key,
-            api_base=litellm_params.api_base,
-            api_version=litellm_params.api_version or litellm.AZURE_DEFAULT_API_VERSION,
-            timeout=10,
-            mode=mode or "chat",
-        )
-
-        region: Final[str | None] = response.get("x-ms-region", None)
-        return region
-    return None
-
-
 def get_first_chars_messages(kwargs: object) -> str:
     request: Final = as_str_mapping(kwargs)
     messages: Final = None if request is None else request.get("messages")
@@ -7497,7 +7473,7 @@ def get_response_string(response_obj: ModelResponse | ModelResponseStream) -> st
 
 def _answer_texts(payload: Message | Delta) -> tuple[str, ...]:
     content: Final = () if payload.content is None else (str(payload.content),)
-    refusal: Final = getattr(payload, "refusal", None)
+    refusal: Final = attribute_or_none(payload, "refusal")
     return (*content, refusal) if isinstance(refusal, str) else content
 
 
