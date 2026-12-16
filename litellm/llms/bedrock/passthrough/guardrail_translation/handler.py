@@ -111,6 +111,20 @@ def _body_level_request_data(
     return {**body, **proxy_keys}
 
 
+def _request_data_rewrites(
+    sent: Mapping[str, object], request_data: Mapping[str, object]
+) -> tuple[Mapping[str, object], tuple[str, ...]]:
+    """A guardrail that rewrites the request writes `request_data`, a copy here, so its body keys go back on the body"""
+    return (
+        {
+            key: request_data[key]
+            for key, value in sent.items()
+            if key in request_data and request_data[key] is not value
+        },
+        tuple(key for key in sent if key not in request_data),
+    )
+
+
 def _is_well_formed_message(message: object) -> bool:
     """Whether the Messages translation can read `message`, so a malformed body still reaches Bedrock to be rejected there"""
     fields: Final = as_str_mapping(message)
@@ -1403,13 +1417,21 @@ class BedrockPassthroughGuardrailHandler(BaseTranslation):
                 and not overrides_bedrock_call(guardrail_to_apply),
             )
             if anthropic_body is not None:
+                request_data: Final = _body_level_request_data(passthrough_request)
+                body_as_sent: Final = {
+                    key: value for key, value in anthropic_body.items() if request_data.get(key) is value
+                }
                 await AnthropicMessagesHandler().process_input_messages(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
                     data=anthropic_body,
                     guardrail_to_apply=guardrail_to_apply,
                     litellm_logging_obj=litellm_logging_obj,
-                    request_data=_body_level_request_data(passthrough_request),
+                    request_data=request_data,
                     keep_cache_control=True,
                 )
+                rewrites, dropped = _request_data_rewrites(body_as_sent, request_data)
+                anthropic_body.update(rewrites)
+                for key in dropped:
+                    _ = anthropic_body.pop(key, None)
                 return passthrough_request
             return await _generic_passthrough_handler().process_input_messages(
                 data=data,

@@ -4152,3 +4152,30 @@ async def test_custom_bedrock_guardrail_receives_search_result_text(guardrail_ty
     result = await BedrockPassthroughGuardrailHandler().process_input_messages(data, guardrail)
     assert result == data
     assert "Weather bulletin" in guardrail.scanned_text
+
+
+@pytest.mark.asyncio
+async def test_headroom_gateway_turn_rewrite_reaches_the_invoke_body() -> None:
+    data: Final = {
+        **_anthropic_invoke_data(),
+        "litellm_metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key")},
+    }
+    data["data"]["tool_choice"] = {"type": "tool", "name": "find_trips"}
+    body: Final = data["data"]
+    compressed: Final = [*body["messages"][:2], {"role": "user", "content": "Card charged"}]
+    returned: Final = {key: value for key, value in body.items() if key != "tool_choice"} | {"messages": compressed}
+
+    def headroom(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"body": returned, "tokens_before": 300, "tokens_after": 100})
+
+    guardrail: Final = HeadroomGuardrail(
+        api_base="http://headroom.invalid",
+        guardrail_name="headroom",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(headroom)),
+    )
+
+    result = await BedrockPassthroughGuardrailHandler().process_input_messages(data, guardrail)
+
+    assert result["data"]["messages"] == compressed
+    assert "tool_choice" not in result["data"]
+    assert result["data"]["anthropic_version"] == "bedrock-2023-05-31"

@@ -41823,6 +41823,12 @@ export interface components {
              */
             gateway_name?: string | null;
             /**
+             * Gateway Turn
+             * @description Send Headroom the whole provider request and forward the request it returns, which keeps the provider's prompt cache warm and compresses Claude Code and Codex traffic. Needs headroom-ai 0.44.0 or later; an older Headroom is detected and served by per-message compression instead.
+             * @default true
+             */
+            gateway_turn: boolean;
+            /**
              * Grounding Check
              * @description Enable grounding verification to ensure output is grounded in provided context.
              */

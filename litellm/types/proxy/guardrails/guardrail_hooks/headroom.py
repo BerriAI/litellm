@@ -40,6 +40,14 @@ class HeadroomGuardrailConfigModel(GuardrailConfigModel[BaseModel]):
         default=True,
         description="Inject the Headroom retrieval tool for hashes declared by the compression service.",
     )
+    gateway_turn: bool = Field(
+        default=True,
+        description=(
+            "Send Headroom the whole provider request and forward the request it returns, which keeps the "
+            "provider's prompt cache warm and compresses Claude Code and Codex traffic. Needs headroom-ai 0.44.0 "
+            "or later; an older Headroom is detected and served by per-message compression instead."
+        ),
+    )
 
     @staticmethod
     def ui_friendly_name() -> str:
