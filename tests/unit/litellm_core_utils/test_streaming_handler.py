@@ -12504,6 +12504,56 @@ def test_openai_stream_finishes_a_later_choice_packed_behind_a_choice_with_nothi
         for choice in chain.from_iterable(chunk.choices for chunk in emitted)
         if choice.finish_reason
     ) == [(0, "stop"), (1, "stop"), (2, "length")], emitted
+    assert "".join(
+        choice.delta.content or ""
+        for choice in chain.from_iterable(chunk.choices for chunk in emitted)
+        if choice.index == 2
+    ) == "Hi" + sibling_delta.get("content", ""), emitted
+
+
+@pytest.mark.parametrize(
+    ("choice_zero_final_content", "packed_chunk_usage"),
+    [
+        pytest.param("!", None, id="while-choice-0-waits-for-its-closing-chunk"),
+        pytest.param("", {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}, id="on-a-usage-chunk"),
+    ],
+)
+def test_openai_stream_finishes_a_later_choice_packed_behind_a_silent_choice_once_choice_0_has_finished(
+    logging_obj: Logging, choice_zero_final_content: str, packed_chunk_usage: dict[str, int] | None
+) -> None:
+    packed_choices: Final = [
+        {"index": 1, "delta": {}, "finish_reason": None},
+        {"index": 2, "delta": {"content": "?"}, "finish_reason": "length"},
+    ]
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]
+                )
+                for index in (0, 1, 2)
+            ),
+            _openai_chat_chunk(
+                [{"index": 0, "delta": {"content": choice_zero_final_content}, "finish_reason": "stop"}]
+            ),
+            ChatCompletionChunk.model_validate(
+                {**_openai_chat_chunk(packed_choices).model_dump(), "usage": packed_chunk_usage}
+            ),
+            _openai_chat_chunk([{"index": 1, "delta": {}, "finish_reason": "stop"}]),
+        ),
+    )
+
+    assert sorted(
+        (choice.index, choice.finish_reason)
+        for choice in chain.from_iterable(chunk.choices for chunk in emitted)
+        if choice.finish_reason
+    ) == [(0, "stop"), (1, "stop"), (2, "length")], emitted
+    assert "".join(
+        choice.delta.content or ""
+        for choice in chain.from_iterable(chunk.choices for chunk in emitted)
+        if choice.index == 2
+    ) == "Hi?", emitted
 
 
 def _completion_chunk(

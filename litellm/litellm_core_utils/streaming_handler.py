@@ -280,6 +280,25 @@ def _finish_reasons_by_index(upstream_chunk: object) -> Mapping[int, str]:
     return MappingProxyType(dict(filter(None, map(_indexed_finish_reason, object_items(choices)))))
 
 
+def _sibling_choice_with_its_upstream_delta(upstream_chunk: object, index: int) -> StreamingChoices:
+    upstream_delta: Final = next(
+        (
+            attribute_or_none(choice, "delta")
+            for choice in object_items(attribute_or_none(upstream_chunk, "choices"))
+            if attribute_or_none(choice, "index") == index
+        ),
+        None,
+    )
+    return StreamingChoices(
+        index=index,
+        delta=(
+            Delta(**_keyword_fields(upstream_delta.model_dump(exclude_none=True)))
+            if isinstance(upstream_delta, BaseModel)
+            else Delta(content=None)
+        ),
+    )
+
+
 def _upstream_first_choice(upstream_chunk: object) -> BaseModel | None:
     match getattr(upstream_chunk, "choices", None):
         case [BaseModel() as first_choice, *_]:
@@ -1757,7 +1776,9 @@ class CustomStreamWrapper:
                     if not payload_choices and self.custom_llm_provider == LlmProviders.BEDROCK.value:
                         self._record_usage_only_chunk(model_response)
                         return
-                    return model_response.model_copy(update={"choices": payload_choices})
+                    return model_response.model_copy(
+                        update={"choices": [*payload_choices, *self._batched_sibling_finish_choices(response_obj)]}
+                    )
                 return self._batched_sibling_finish_chunk(model_response, response_obj)
             # flush any remaining holding chunk
             if len(self.holding_chunk) > 0:
@@ -1804,7 +1825,7 @@ class CustomStreamWrapper:
                     and _response_choice_index(response_obj) == model_response.choices[0].index
                 ):
                     _apply_choice_fields(model_response.choices[0], chunk_choice_fields)
-                    self._finish_batched_sibling_choices(model_response, response_obj)
+                self._finish_batched_sibling_choices(model_response, response_obj)
 
                 self.sent_last_chunk = True
 
@@ -2605,7 +2626,7 @@ class CustomStreamWrapper:
         }
         emitted_indices: Final = frozenset(choice.index for choice in model_response.choices)
         model_response.choices.extend(
-            StreamingChoices(index=index, delta=Delta(content=None))
+            _sibling_choice_with_its_upstream_delta(response_obj.get("original_chunk"), index)
             for index in sibling_finish_reasons
             if index not in emitted_indices
         )
@@ -2613,21 +2634,26 @@ class CustomStreamWrapper:
             if choice.index in sibling_finish_reasons:
                 self._finish_sibling_choice(choice, sibling_finish_reasons[choice.index])
 
-    def _batched_sibling_finish_chunk(
-        self, model_response: ModelResponseStream, response_obj: Mapping[str, object]
-    ) -> ModelResponseStream | None:
+    def _batched_sibling_finish_choices(self, response_obj: Mapping[str, object]) -> Sequence[StreamingChoices]:
         sibling_finish_reasons: Final = {
             index: finish_reason
             for index, finish_reason in _finish_reasons_by_index(response_obj.get("original_chunk")).items()
             if index != _CLOSING_CHOICE_INDEX
         }
-        if not sibling_finish_reasons:
-            return None
         finished_choices: Final = [
-            StreamingChoices(index=index, delta=Delta(content=None)) for index in sibling_finish_reasons
+            _sibling_choice_with_its_upstream_delta(response_obj.get("original_chunk"), index)
+            for index in sibling_finish_reasons
         ]
         for choice in finished_choices:
             self._finish_sibling_choice(choice, sibling_finish_reasons[choice.index])
+        return finished_choices
+
+    def _batched_sibling_finish_chunk(
+        self, model_response: ModelResponseStream, response_obj: Mapping[str, object]
+    ) -> ModelResponseStream | None:
+        finished_choices: Final = self._batched_sibling_finish_choices(response_obj)
+        if not finished_choices:
+            return None
         return model_response.model_copy(update={"choices": finished_choices})
 
     def _streams_past_the_pending_finish(
