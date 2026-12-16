@@ -46,7 +46,6 @@ from litellm.interactions.streaming_iterator import (
 from litellm.litellm_core_utils.asyncify import can_block_current_thread, wait_for_a_human
 from litellm.litellm_core_utils.audio_utils.transcription_streaming import LoggingAsyncTranscriptionStream
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicStreamIterator
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
@@ -2092,49 +2091,6 @@ async def test_an_async_text_stream_missing_its_first_output_deadline_raises_a_m
     with anyio.fail_after(5):
         await failure_log.logged.wait()
     assert failure_log.failures == ((litellm.Timeout, 7),)
-
-
-def _text_stream_logged_by_its_request(
-    chunks: AsyncIterator[ModelResponseStream], logging_obj: Logging
-) -> TextCompletionStreamWrapper:
-    return TextCompletionStreamWrapper(
-        completion_stream=_AsyncTextCompletionStream(
-            chunks, "claude", "text-completion-openai", {"litellm_logging_obj": logging_obj}
-        ),
-        model="claude",
-        custom_llm_provider="text-completion-openai",
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "text_stream", (_text_stream, _text_stream_logged_by_its_request), ids=("chat-backed", "text-completion")
-)
-async def test_an_async_text_stream_missing_its_first_output_deadline_without_shared_logging_logs_once_through_its_own(
-    stream_attempt: StreamAttempt,
-    text_stream: Callable[[AsyncIterator[ModelResponseStream], Logging], TextCompletionStreamWrapper],
-) -> None:
-    async def held_before_output() -> AsyncIterator[ModelResponseStream]:
-        yield _chat_chunk(role="assistant")
-        await anyio.sleep_forever()
-
-    failure_log: Final = _AsyncFailureLog()
-    logging_obj: Final = _text_logging(failure_log)
-    request: Final = MappingProxyType({"stream": True, "model": "claude", "stream_ttft_timeout": 0.05})
-    attempt: Final = replace(stream_attempt, op="atext_completion", kwargs=request, request=request)
-
-    with pytest.raises(litellm.Timeout, match="stream_ttft_timeout"):
-        await open_attempt_stream(
-            attempt,
-            text_stream(held_before_output(), logging_obj),
-            first_output_deadline("atext_completion", request, request),
-        )
-    with anyio.fail_after(5):
-        await failure_log.logged.wait()
-    await logging_obj.dispatch_attempt_failure_handlers(RuntimeError("the stream failed after its deadline"), "")
-    await GLOBAL_LOGGING_WORKER.flush()
-
-    assert tuple(kind for kind, _ in failure_log.failures) == (litellm.Timeout,)
 
 
 @pytest.mark.asyncio

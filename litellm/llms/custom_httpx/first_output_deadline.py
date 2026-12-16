@@ -81,11 +81,14 @@ class _OpenedResponses:
         with self._guard:
             self._open = tuple(opened for opened in self._open if opened is not response)
 
-    def record_stream(self, cancel: Callable[[], None]) -> bool:
+    def record_stream(self, cancel: Callable[[], None], due_at: float) -> bool:
         with self._guard:
-            if not self._settled:
-                self._cancels = (*self._cancels, cancel)
-            return self._cut
+            if self._settled:
+                return self._cut
+            if time.monotonic() >= due_at:
+                return True
+            self._cancels = (*self._cancels, cancel)
+            return False
 
     def settle(self) -> None:
         with self._guard:
@@ -122,7 +125,7 @@ class FirstOutputDue:
         self._opened.record(response)
 
     def record_stream(self, cancel: Callable[[], None]) -> None:
-        if self._opened.record_stream(cancel):
+        if self._opened.record_stream(cancel, self.at):
             cancel()
 
     def settle(self) -> None:

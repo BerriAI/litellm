@@ -45,6 +45,7 @@ class _AttemptLog(CustomLogger):
         super().__init__()
         self.successes: tuple[tuple[object, object, object], ...] = ()
         self.failures: tuple[tuple[object, str], ...] = ()
+        self.router_misses: tuple[bool, ...] = ()
 
     async def async_log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
@@ -59,7 +60,9 @@ class _AttemptLog(CustomLogger):
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
         payload: Final = as_str_mapping(kwargs.get("standard_logging_object")) or {}
-        self.failures = (*self.failures, (payload.get("model_id"), type(kwargs.get("exception")).__name__))
+        exception: Final = kwargs.get("exception")
+        self.failures = (*self.failures, (payload.get("model_id"), type(exception).__name__))
+        self.router_misses = (*self.router_misses, _router_miss(exception))
 
 
 def _router_miss(exception: object) -> bool:
@@ -503,14 +506,16 @@ def _text_of(chunk: object) -> str:
     return _TEXT.validate_python(chunk.choices[0].model_dump().get("text")) or ""
 
 
-async def _served_async(router: Router, call: str) -> str:
+async def _served_async(router: Router, call: str, **request: object) -> str:
     if call == "atext_completion":
-        text_stream: Final = await router.atext_completion(model="primary", prompt="hi", max_tokens=10, stream=True)
+        text_stream: Final = await router.atext_completion(
+            model="primary", prompt="hi", max_tokens=10, stream=True, **request
+        )
         assert isinstance(text_stream, AsyncIterable), text_stream
         chunks: Final = cast("AsyncIterable[object]", text_stream)  # cast-ok: the router's text stream wrapper is untyped
         return "".join([_text_of(chunk) async for chunk in chunks])
     chat_stream: Final = await router.acompletion(
-        model="primary", messages=[{"role": "user", "content": "hi"}], max_tokens=10, stream=True
+        model="primary", messages=[{"role": "user", "content": "hi"}], max_tokens=10, stream=True, **request
     )
     return "".join([_chunk_text(chunk) async for chunk in chat_stream])
 
@@ -612,22 +617,26 @@ def test_a_failure_callback_sending_a_request_after_a_sync_chat_streams_first_ou
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("before_headers", (False, True), ids=("silent-after-headers", "headers-held"))
+@pytest.mark.parametrize("shared_logging", (False, True), ids=("own-logging", "shared-logging"))
 @pytest.mark.parametrize(("call", "provider"), (("acompletion", "openai"), ("atext_completion", "openai-text")))
-async def test_an_async_stream_cut_at_its_first_output_deadline_without_shared_logging_logs_one_primary_timeout(
-    call: str, provider: str, monkeypatch: pytest.MonkeyPatch
+async def test_an_async_stream_cut_at_its_first_output_deadline_logs_one_marked_primary_timeout_only_when_shared(
+    call: str, provider: str, shared_logging: bool, before_headers: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await GLOBAL_LOGGING_WORKER.flush()
     attempt_log: Final = _AttemptLog()
     monkeypatch.setattr(litellm, "_async_success_callback", [attempt_log])
     monkeypatch.setattr(litellm, "_async_failure_callback", [attempt_log])
-    with _upstream_silent(silent_requests=1) as upstream:
+    logging_kwargs: Final = {"litellm_logging_obj": request_logging("primary")} if shared_logging else {}
+    with _upstream_silent(silent_requests=1, before_headers=before_headers) as upstream:
         router: Final = _router_over_silent_primary(provider, upstream)
-        text: Final = await _served_async(router, call)
+        text: Final = await _served_async(router, call, **logging_kwargs)
         await asyncio.sleep(_SETTLE)
         await GLOBAL_LOGGING_WORKER.flush()
     assert text == "ttft-fallback"
     assert tuple(model_id for model_id, _, _ in attempt_log.successes) == ("ttft-fallback",)
-    assert attempt_log.failures == (("ttft-primary", "Timeout"),)
+    assert attempt_log.failures == ((("ttft-primary", "Timeout"),) if shared_logging else ())
+    assert attempt_log.router_misses == ((True,) if shared_logging else ())
 
 
 @pytest.mark.parametrize("provider", ("openai", "anthropic"))

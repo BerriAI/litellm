@@ -3269,24 +3269,16 @@ def _log_first_output_miss(attempt: StreamAttempt, timeout: Exception, cut_strea
     before it fails, so nothing else logs this attempt's failure."""
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 
-    shared_logging: Final = attempt.kwargs.get("litellm_logging_obj")
-    chat_stream: Final = _cut_chat_stream(cut_stream)
-    logging_obj: Final = (
-        shared_logging
-        if isinstance(shared_logging, LiteLLMLogging)
-        else _stream_logging(cut_stream) or _stream_logging(chat_stream)
-    )
-    if logging_obj is None:
+    logging_obj: Final = attempt.kwargs.get("litellm_logging_obj")
+    if not isinstance(logging_obj, LiteLLMLogging):
         return
+    chat_stream: Final = _cut_chat_stream(cut_stream)
     partial: Final = chat_stream.partial_response() if chat_stream is not None else None
     if isinstance(partial, ModelResponse):
         logging_obj.record_assembled_response_for_failure(partial)
     logging_obj.clear_completion_start_time()
-    traceback_text: Final = "".join(traceback.format_exception_only(timeout))
     _ = _record_in_background(
-        logging_obj.dispatch_attempt_failure_handlers(timeout, traceback_text)
-        if logging_obj is shared_logging
-        else logging_obj.dispatch_failure_handlers(timeout, traceback_text, prefer_async_handlers=True)
+        logging_obj.dispatch_attempt_failure_handlers(timeout, "".join(traceback.format_exception_only(timeout)))
     )
 
 
@@ -3454,10 +3446,9 @@ async def _open_text_completion_stream(
         return _reported_text_completion_stream(attempt, response)
     chunks: Final = cast("AsyncIterable[object]", response.completion_stream)  # cast-ok: an untyped attribute
     source: Final = chunks.source_stream if isinstance(chunks, _ReadsSourceStream) else None
-    cut_stream: Final = source if isinstance(source, CustomStreamWrapper) else chunks
 
     def expired() -> MidStreamFallbackError:
-        return _first_output_expired(attempt, first_output.seconds, cut_stream)
+        return _first_output_expired(attempt, first_output.seconds, source)
 
     try:
         first_chunk: Final = await _aread_first_chunk(chunks, first_output.at, expired)

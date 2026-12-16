@@ -7,7 +7,7 @@ import socket
 import threading
 import time
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Final, TypeAlias
 
@@ -284,6 +284,7 @@ class _Http2Peer:
         self._answering_at_once: Final = answering_at_once
         self.requests: Final = queue.SimpleQueue[int]()
         self.resets: Final = queue.SimpleQueue[tuple[int, int]]()
+        self.bodies: Final = queue.SimpleQueue[tuple[int, bytes]]()
         threading.Thread(target=self._serve, args=(listener,), daemon=True).start()
 
     def answer(self, stream_id: int, body: bytes) -> None:
@@ -314,6 +315,8 @@ class _Http2Peer:
                 with self._guard:
                     events = self._h2.receive_data(data)  # rebind-ok: one batch of frames per read
                 for event in events:
+                    if isinstance(event, h2.events.DataReceived):
+                        self.bodies.put((event.stream_id, event.data))
                     if isinstance(event, h2.events.StreamEnded):
                         self._headers_for(event.stream_id)
                     if isinstance(event, h2.events.StreamReset):
@@ -353,13 +356,16 @@ def _listening(path: Path) -> socket.socket:
     return listener
 
 
-def _client_at(path: Path, *, http2: bool) -> httpx.Client:
+def _client_at(
+    path: Path, *, http2: bool, later_request_hooks: tuple[Callable[[httpx.Request], None], ...] = ()
+) -> httpx.Client:
     if http2:
         drain_http2_connections_on_graceful_goaway()
+    hooks: Final = first_output_deadline_hooks()
     return httpx.Client(
         transport=httpx.HTTPTransport(uds=str(path), http1=not http2, http2=http2),
         timeout=_CALLERS_TIMEOUTS,
-        event_hooks=first_output_deadline_hooks(),
+        event_hooks={"request": [*hooks["request"], *later_request_hooks], "response": hooks["response"]},
     )
 
 
@@ -463,6 +469,86 @@ def test_a_request_left_waiting_for_a_stream_on_a_full_http2_connection_past_its
         assert after.read() == b"later answer"
         assert after_stream_id == holding_stream_id + 2, "the request queued past its deadline reached the provider"
         assert after.extensions["network_stream"] is holding.extensions["network_stream"]
+
+
+def _drained(arrivals: "queue.SimpleQueue[tuple[int, bytes]]") -> tuple[tuple[int, bytes], ...]:
+    return tuple(arrivals.get_nowait() for _ in range(arrivals.qsize()))
+
+
+def _reset_within(peer: _Http2Peer, seconds: float) -> tuple[int, int] | None:
+    try:
+        return peer.resets.get(timeout=seconds)
+    except queue.Empty:
+        return None
+
+
+def _headers_written_after(hold: Callable[[], None]) -> Callable[[httpx.Request], None]:
+    def hold_the_headers_write(request: httpx.Request) -> None:
+        checked: Final[object] = request.extensions.get("trace")
+        if not callable(checked):
+            return
+
+        def trace(event: str, info: Mapping[str, object]) -> None:
+            _ = checked(event, info)
+            if event == "http2.send_request_headers.started":
+                hold()
+
+        request.extensions["trace"] = trace  # rebind-ok: an httpx request hook works by editing its request
+
+    return hold_the_headers_write
+
+
+def _past_the_deadline_of(due: FirstOutputDue) -> Callable[[], None]:
+    def wait() -> None:
+        _ = threading.Event().wait(due.at - time.monotonic() + 0.1)
+
+    return wait
+
+
+def test_a_request_whose_http2_headers_go_out_after_its_first_output_deadline_resets_its_stream_before_its_body(
+    socket_dir: Path,
+) -> None:
+    path: Final = socket_dir / "provider.sock"
+    due: Final = _due(time.monotonic() + 0.5)
+    late_write: Final = _headers_written_after(_past_the_deadline_of(due))
+    with _listening(path) as listener, _client_at(path, http2=True, later_request_hooks=(late_write,)) as client:
+        peer: Final = _Http2Peer(listener, lambda: None, answering_at_once=b"whole answer")
+        sent: Final = _on_a_daemon_thread(
+            lambda: call_due_by(due, lambda: client.post(_PROVIDER_URL, content=b"the prompt").content)
+        )
+        outcome: Final = sent.exception(timeout=5)
+        reset: Final = _reset_within(peer, 5)
+
+    assert _drained(peer.bodies) == (), "the request whose headers went out after its deadline sent its body"
+    assert reset == (1, h2.errors.ErrorCodes.CANCEL)
+    assert isinstance(outcome, httpx.TransportError), outcome
+
+
+@pytest.mark.parametrize("ended_by", ("settle", "waive"), ids=("first-output-arrived", "waived-for-a-device-login"))
+def test_a_request_whose_http2_headers_go_out_after_its_first_output_deadline_streams_whole_once_its_call_ended(
+    socket_dir: Path, ended_by: str
+) -> None:
+    path: Final = socket_dir / "provider.sock"
+    due: Final = _due(time.monotonic() + 0.5)
+    wait_past_the_deadline: Final = _past_the_deadline_of(due)
+
+    def end_then_wait_past_the_deadline() -> None:
+        match ended_by:
+            case "settle":
+                due.settle()
+            case _:
+                due.waive()
+        wait_past_the_deadline()
+
+    late_write: Final = _headers_written_after(end_then_wait_past_the_deadline)
+    with _listening(path) as listener, _client_at(path, http2=True, later_request_hooks=(late_write,)) as client:
+        peer: Final = _Http2Peer(listener, lambda: None, answering_at_once=b"whole answer")
+        answer: Final = call_due_by(due, lambda: client.post(_PROVIDER_URL, content=b"the prompt").content)
+        reset: Final = _reset_within(peer, 0)
+
+    assert answer == b"whole answer"
+    assert b"".join(chunk for _, chunk in _drained(peer.bodies)) == b"the prompt"
+    assert reset is None
 
 
 def _on_a_daemon_thread(call: Callable[[], object]) -> "concurrent.futures.Future[object]":
