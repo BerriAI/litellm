@@ -119,6 +119,7 @@ from litellm.litellm_core_utils.core_helpers import (
     independent_snapshot,
     is_expected_client_error,
     map_finish_reason,
+    process_response_headers,
     proxy_request_headers,
     redact_nested_match_and_regex_keys,
     require_attributes,
@@ -2850,6 +2851,22 @@ def _anthropic_messages_cache_key_header(response_cache_key: object, logging_obj
     return logging_obj.get_preset_cache_key() or response_cache_key
 
 
+_RESPONSE_HEADERS: Final = TypeAdapter(Mapping[str, object])
+
+
+def _anthropic_messages_provider_headers(response: object, logging_obj: LiteLLMLoggingObj) -> Mapping[str, str]:
+    if not isinstance(response, dict) or logging_obj.call_type not in _ANTHROPIC_MESSAGES_CALL_TYPES:
+        return {}
+    recorded: Final = logging_obj.model_call_details.get("response_headers")
+    if not isinstance(recorded, Mapping):
+        return {}
+    return {
+        name: sendable
+        for name, value in process_response_headers(_RESPONSE_HEADERS.validate_python(recorded)).items()
+        if (sendable := _sendable_header_value(str(value))) is not None
+    }
+
+
 def _get_cost_breakdown_from_logging_obj(
     litellm_logging_obj: LiteLLMLoggingObj | None,
     response_cost: float | str | None = None,
@@ -5069,6 +5086,7 @@ class ProxyBaseLLMRequestProcessing:
                 ),
             )
 
+        fastapi_response.headers.update(_anthropic_messages_provider_headers(response, logging_obj))
         fastapi_response.headers.update(
             ProxyBaseLLMRequestProcessing.get_custom_headers(
                 user_api_key_dict=user_api_key_dict,
