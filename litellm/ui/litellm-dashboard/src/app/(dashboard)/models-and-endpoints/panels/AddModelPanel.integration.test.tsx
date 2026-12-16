@@ -597,7 +597,7 @@ describe("AddModelPanel behaviours the removed Advanced Settings form instance n
 
 describe("AddModelPanel decision models", () => {
   const DECISION_COST_MAP = {
-    "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "evaluation" },
+    "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "decisions" },
     "gpt-4o-2024-08-06": { litellm_provider: "openai", mode: "chat" },
     "gpt-6-luna": { litellm_provider: "openai", mode: "chat", supported_endpoints: ["/v1/decisions"] },
     "claude-sonnet-4-5": { litellm_provider: "anthropic", mode: "chat" },
@@ -647,7 +647,7 @@ describe("AddModelPanel decision models", () => {
 
 describe("AddModelPanel prefill from the URL", () => {
   const COST_MAP = {
-    "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "evaluation" },
+    "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "decisions" },
     "gpt-4o-2024-08-06": { litellm_provider: "openai", mode: "chat" },
   };
 

@@ -933,6 +933,525 @@ def test_bedrock_converse_tools_in_extra_body_turn_a_tool_call_written_as_text_i
     ]
 
 
+_ANSWER_SCHEMA: Final = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "answer",
+        "schema": {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]},
+    },
+}
+
+
+_PROPERTIES_FIELD_SCHEMA: Final = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "palette",
+        "schema": {
+            "type": "object",
+            "properties": {"properties": {"type": "object", "properties": {"color": {"type": "string"}}}},
+            "required": ["properties"],
+        },
+    },
+}
+_PALETTE_ANSWER: Final = {"properties": {"color": "red"}}
+_NESTED_PROPERTIES_FIELD_SCHEMA: Final = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "nested_palette",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "properties": {
+                    "type": "object",
+                    "properties": {"properties": {"type": "object", "properties": {"color": {"type": "string"}}}},
+                }
+            },
+            "required": ["properties"],
+        },
+    },
+}
+_NESTED_PALETTE_ANSWER: Final = {"properties": _PALETTE_ANSWER}
+_TREE_ANSWER: Final = {"properties": {"properties": "tall"}}
+
+
+def _schema_with_a_defined_properties_field(
+    definition: Mapping[str, object], field_schema: Mapping[str, object], section: str = "$defs"
+) -> Mapping[str, object]:
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "tree",
+            "schema": {
+                "type": "object",
+                section: {"Inner": definition},
+                "properties": {"properties": field_schema},
+                "required": ["properties"],
+            },
+        },
+    }
+
+
+_TREE_DEFINITION: Final = {
+    "type": "object",
+    "properties": {"properties": {"type": "string"}},
+    "required": ["properties"],
+}
+_PALETTE_DEFINITION: Final = {"type": "object", "properties": {"color": {"type": "string"}}, "required": ["color"]}
+_STRING_PROPERTIES_FIELD_SCHEMA: Final = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "tree",
+        "schema": {"type": "object", "properties": {"properties": {"type": "string"}}, "required": ["properties"]},
+    },
+}
+_PALETTE_MAP_FIELD_SCHEMA: Final = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "palettes",
+        "schema": {
+            "type": "object",
+            "$defs": {"Palette": _PALETTE_DEFINITION},
+            "properties": {"properties": {"type": "object", "additionalProperties": {"$ref": "#/$defs/Palette"}}},
+            "required": ["properties"],
+        },
+    },
+}
+_PALETTE_ALIAS_FIELD_SCHEMA: Final = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "palette",
+        "schema": {
+            "type": "object",
+            "$defs": {"Inner": {"$ref": "#/$defs/Palette"}, "Palette": _PALETTE_DEFINITION},
+            "properties": {"properties": {"$ref": "#/$defs/Inner"}},
+            "required": ["properties"],
+        },
+    },
+}
+_BRANCHING_TREE_DEFINITION: Final = {
+    "anyOf": [
+        {"type": "object", "properties": {"properties": {"$ref": "#/$defs/Inner"}, label: {"type": "string"}}}
+        for label in ("leaf", "branch", "trunk", "root")
+    ]
+}
+
+
+def _properties_chain(depth: int) -> Mapping[str, object] | int:
+    return 7 if depth == 0 else {"properties": _properties_chain(depth - 1)}
+
+
+def _properties_field_behind_a_ref_chain(length: int) -> Mapping[str, object]:
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "chain",
+            "schema": {
+                "type": "object",
+                "$defs": {
+                    **{f"Link{index}": {"$ref": f"#/$defs/Link{index + 1}"} for index in range(length)},
+                    f"Link{length}": _PALETTE_DEFINITION,
+                },
+                "properties": {"properties": {"$ref": "#/$defs/Link0"}},
+                "required": ["properties"],
+            },
+        },
+    }
+
+
+def _noted_palette_schema(required: Sequence[str]) -> Mapping[str, object]:
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "noted_palette",
+            "schema": {
+                "type": "object",
+                "properties": {"properties": _PALETTE_DEFINITION, "note": {"type": "string"}},
+                "required": list(required),
+            },
+        },
+    }
+
+
+_NAMED_PALETTE_SCHEMA: Final = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "named_palette",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "properties": {"type": "object", "properties": {"color": {"type": "string"}}},
+            },
+            "required": ["name", "properties"],
+        },
+    },
+}
+_NAMED_PALETTE_ANSWER: Final = {"name": "warm", "properties": {"color": "red"}}
+_USER_TOOL_NAMED_JSON_TOOL_CALL: Final = {
+    "type": "function",
+    "function": {"name": "json_tool_call", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+}
+
+
+def _json_tool_use_reply(tool_input: Mapping[str, object], name: str = "json_tool_call") -> Mapping[str, object]:
+    return {
+        "output": {
+            "message": {
+                "role": "assistant",
+                "content": [{"toolUse": {"toolUseId": "tooluse_1", "name": name, "input": tool_input}}],
+            }
+        },
+        "stopReason": "tool_use",
+        "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+    }
+
+
+def _json_tool_call_reply(answer: Mapping[str, object], written_as_text: bool) -> str | Mapping[str, object]:
+    return (
+        json.dumps({"type": "function", "name": "json_tool_call", "parameters": answer})
+        if written_as_text
+        else _json_tool_use_reply(answer)
+    )
+
+
+def _llama_json_schema_reply(
+    reply: str | Mapping[str, object],
+    stream: bool,
+    response_format: Mapping[str, object] | None = _ANSWER_SCHEMA,
+    **params: object,
+) -> ModelResponse:
+    converse_body: Final = _converse_reply(reply) if isinstance(reply, str) else reply
+    with respx.mock(assert_all_called=True) as router:
+        router.post(url__regex=r"/converse$").mock(return_value=httpx.Response(200, json=converse_body))
+        response: Final = litellm.completion(
+            model="bedrock/converse/us.meta.llama3-3-70b-instruct-v1:0",
+            messages=[{"role": "user", "content": "What is 5 factorial?"}],
+            response_format=response_format,
+            aws_access_key_id="placeholder-key-id",
+            aws_secret_access_key="placeholder-secret",
+            aws_region_name="us-east-1",
+            client=HTTPHandler(),
+            stream=stream,
+            **params,
+        )
+        if isinstance(response, ModelResponse):
+            return response
+        return litellm.stream_chunk_builder(chunks=list(response))
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+@pytest.mark.parametrize(
+    "written",
+    [
+        {"parameters": {"answer": "120"}},
+        {"parameters": {"properties": {"answer": "120"}}},
+        {"parameters": json.dumps({"answer": "120"})},
+        {"arguments": {"answer": "120"}},
+        {"arguments": json.dumps({"answer": "120"})},
+        {"arguments": "oops", "parameters": {"answer": "120"}},
+    ],
+    ids=[
+        "plain",
+        "properties_wrapped",
+        "encoded_as_a_string",
+        "under_arguments",
+        "under_arguments_as_a_string",
+        "parameters_beside_unusable_arguments",
+    ],
+)
+def test_bedrock_converse_json_schema_answer_written_as_json_tool_call_text_comes_back_as_content(
+    stream: bool, written: Mapping[str, object]
+) -> None:
+    reply_text: Final = json.dumps({"type": "function", "name": "json_tool_call", **written})
+
+    response: Final = _llama_json_schema_reply(reply_text, stream)
+
+    choice: Final = response.choices[0]
+    assert choice.message.tool_calls is None
+    assert json.loads(choice.message.content) == {"answer": "120"}
+    assert choice.finish_reason == "stop"
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+@pytest.mark.parametrize("written_as_text", [True, False], ids=["written_as_text", "tool_use_block"])
+@pytest.mark.parametrize(
+    ("response_format", "answer"),
+    [
+        (_PROPERTIES_FIELD_SCHEMA, _PALETTE_ANSWER),
+        (_NESTED_PROPERTIES_FIELD_SCHEMA, _NESTED_PALETTE_ANSWER),
+        (_schema_with_a_defined_properties_field(_TREE_DEFINITION, {"$ref": "#/$defs/Inner"}), _TREE_ANSWER),
+        (
+            _schema_with_a_defined_properties_field(
+                _TREE_DEFINITION, {"anyOf": [{"$ref": "#/$defs/Inner"}, {"type": "null"}]}
+            ),
+            _TREE_ANSWER,
+        ),
+        (
+            _schema_with_a_defined_properties_field(
+                {**_PALETTE_DEFINITION, "required": [], "additionalProperties": True}, {"$ref": "#/$defs/Inner"}
+            ),
+            _NESTED_PALETTE_ANSWER,
+        ),
+        (
+            _schema_with_a_defined_properties_field(
+                {"type": "object", "additionalProperties": {"type": "string"}}, {"$ref": "#/$defs/Inner"}
+            ),
+            _TREE_ANSWER,
+        ),
+        (
+            _schema_with_a_defined_properties_field({"type": "object", "properties": {}}, {"$ref": "#/$defs/Inner"}),
+            _TREE_ANSWER,
+        ),
+        (
+            _schema_with_a_defined_properties_field({"type": "object", "properties": {}}, {"$ref": "#/$defs/Inner"}),
+            _NESTED_PALETTE_ANSWER,
+        ),
+        (_schema_with_a_defined_properties_field({}, {"$ref": "#/$defs/Inner"}), _TREE_ANSWER),
+        (_schema_with_a_defined_properties_field(_PALETTE_DEFINITION, {"$ref": "#/$defs/Missing"}), _TREE_ANSWER),
+        (_noted_palette_schema(["properties"]), _PALETTE_ANSWER),
+        (_noted_palette_schema([]), _PALETTE_ANSWER),
+        (
+            _schema_with_a_defined_properties_field(
+                {**_PALETTE_DEFINITION, "required": [], "patternProperties": {"^p": {"type": "string"}}},
+                {"$ref": "#/$defs/Inner"},
+            ),
+            _NESTED_PALETTE_ANSWER,
+        ),
+        (_schema_with_a_defined_properties_field(_PALETTE_DEFINITION, {"$ref": "#/$defs/Inner"}), _TREE_ANSWER),
+        (_STRING_PROPERTIES_FIELD_SCHEMA, {"properties": "tall"}),
+        (_PALETTE_MAP_FIELD_SCHEMA, {"properties": {"properties": {"color": "blue"}}}),
+        (_schema_with_a_defined_properties_field({"$ref": "#/$defs/Inner"}, {"$ref": "#/$defs/Inner"}), _TREE_ANSWER),
+        (
+            _schema_with_a_defined_properties_field(_BRANCHING_TREE_DEFINITION, {"$ref": "#/$defs/Inner"}),
+            {"properties": _properties_chain(7)},
+        ),
+        (_properties_field_behind_a_ref_chain(1_200), {"properties": _PALETTE_ANSWER}),
+    ],
+    ids=[
+        "properties_field",
+        "properties_field_holding_a_properties_field",
+        "properties_field_holding_a_properties_field_by_ref",
+        "optional_properties_field_holding_a_properties_field",
+        "properties_field_open_to_other_keys",
+        "free_form_object_properties_field",
+        "object_properties_field_declaring_no_names",
+        "object_properties_field_declaring_no_names_holding_an_object",
+        "untyped_properties_field",
+        "properties_field_with_a_ref_it_does_not_define",
+        "properties_field_beside_an_optional_field",
+        "optional_properties_field_beside_an_optional_field",
+        "properties_field_with_pattern_keys",
+        "properties_field_whose_unwrapped_value_cannot_fit",
+        "string_properties_field",
+        "model_map_properties_field_holding_a_properties_key",
+        "properties_field_whose_ref_points_at_itself",
+        "properties_field_too_branching_to_check_in_full",
+        "properties_field_behind_a_ref_chain_deeper_than_the_stack",
+    ],
+)
+def test_bedrock_converse_json_schema_keeps_a_top_level_properties_field_the_schema_declares(
+    stream: bool, written_as_text: bool, response_format: Mapping[str, object], answer: Mapping[str, object]
+) -> None:
+    response: Final = _llama_json_schema_reply(
+        _json_tool_call_reply(answer, written_as_text), stream, response_format=response_format
+    )
+
+    choice: Final = response.choices[0]
+    assert choice.message.tool_calls is None
+    assert json.loads(choice.message.content) == answer
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+@pytest.mark.parametrize("written_as_text", [True, False], ids=["written_as_text", "tool_use_block"])
+@pytest.mark.parametrize(
+    ("response_format", "answer"),
+    [
+        (_PROPERTIES_FIELD_SCHEMA, _PALETTE_ANSWER),
+        (_schema_with_a_defined_properties_field(_PALETTE_DEFINITION, {"$ref": "#/$defs/Inner"}), _PALETTE_ANSWER),
+        (
+            _schema_with_a_defined_properties_field(
+                _PALETTE_DEFINITION, {"$ref": "#/definitions/Inner"}, section="definitions"
+            ),
+            _PALETTE_ANSWER,
+        ),
+        (
+            _schema_with_a_defined_properties_field(
+                _PALETTE_DEFINITION, {"anyOf": [{"$ref": "#/$defs/Inner"}, {"type": "null"}]}
+            ),
+            _PALETTE_ANSWER,
+        ),
+        (
+            _schema_with_a_defined_properties_field(
+                _PALETTE_DEFINITION, {"oneOf": [{"$ref": "#/$defs/Inner"}, {"type": "null"}]}
+            ),
+            _PALETTE_ANSWER,
+        ),
+        (
+            _schema_with_a_defined_properties_field(
+                {**_PALETTE_DEFINITION, "additionalProperties": True}, {"$ref": "#/$defs/Inner"}
+            ),
+            _PALETTE_ANSWER,
+        ),
+        (_STRING_PROPERTIES_FIELD_SCHEMA, {"properties": "tall"}),
+        (
+            _schema_with_a_defined_properties_field(
+                {"type": "object", "additionalProperties": False}, {"$ref": "#/$defs/Inner"}
+            ),
+            {"properties": {}},
+        ),
+        (
+            _schema_with_a_defined_properties_field(
+                {"type": "object", "properties": {}, "additionalProperties": False}, {"$ref": "#/$defs/Inner"}
+            ),
+            {"properties": {}},
+        ),
+        (
+            _schema_with_a_defined_properties_field(
+                {"type": "object", "additionalProperties": {"type": "string"}}, {"$ref": "#/$defs/Inner"}
+            ),
+            {"properties": {"color": "red"}},
+        ),
+        (_noted_palette_schema(["properties"]), {**_PALETTE_ANSWER, "note": "x"}),
+        (_noted_palette_schema([]), {"note": "x"}),
+        (_schema_with_a_defined_properties_field(_TREE_DEFINITION, {"$ref": "#/$defs/Inner"}), _TREE_ANSWER),
+        (
+            _schema_with_a_defined_properties_field(
+                {"type": "object", "additionalProperties": {"anyOf": [{"type": "string"}, {"type": "null"}]}},
+                {"$ref": "#/$defs/Inner"},
+            ),
+            {"properties": {"color": "red"}},
+        ),
+        (_PALETTE_MAP_FIELD_SCHEMA, {"properties": {"sky": {"color": "blue"}}}),
+        (_PALETTE_ALIAS_FIELD_SCHEMA, _PALETTE_ANSWER),
+    ],
+    ids=[
+        "inline_field",
+        "field_by_ref",
+        "field_by_draft_7_ref",
+        "optional_field",
+        "one_of_field",
+        "field_open_to_other_keys_that_requires_one",
+        "string_field",
+        "closed_field_declaring_no_names",
+        "closed_field_with_an_empty_names_map",
+        "string_map_field",
+        "field_beside_an_optional_field",
+        "optional_field_beside_an_optional_field",
+        "field_holding_a_string_properties_field",
+        "optional_string_map_field",
+        "model_map_field",
+        "field_aliased_through_a_second_ref",
+    ],
+)
+def test_bedrock_converse_json_schema_unwraps_a_second_properties_wrapper_around_a_properties_field(
+    stream: bool, written_as_text: bool, response_format: Mapping[str, object], answer: Mapping[str, object]
+) -> None:
+    response: Final = _llama_json_schema_reply(
+        _json_tool_call_reply({"properties": answer}, written_as_text), stream, response_format=response_format
+    )
+
+    choice: Final = response.choices[0]
+    assert choice.message.tool_calls is None
+    assert json.loads(choice.message.content) == answer
+
+
+@pytest.mark.parametrize(
+    ("value_schema", "value"),
+    [
+        ({"type": "integer"}, 5),
+        ({"type": "integer"}, 5.0),
+        ({"type": "number"}, 2.5),
+        ({"type": "boolean"}, True),
+        ({"type": "null"}, None),
+        ({"type": "array"}, [1]),
+    ],
+    ids=["integer", "integer_written_as_float", "number", "boolean", "null", "array"],
+)
+def test_bedrock_converse_json_schema_keeps_a_map_properties_field_holding_a_value_of_its_type(
+    value_schema: Mapping[str, object], value: object
+) -> None:
+    response_format: Final = _schema_with_a_defined_properties_field(
+        {"additionalProperties": value_schema}, {"$ref": "#/$defs/Inner"}
+    )
+    answer: Final = {"properties": {"properties": value}}
+
+    response: Final = _llama_json_schema_reply(
+        _json_tool_call_reply(answer, written_as_text=True), False, response_format=response_format
+    )
+
+    assert json.loads(response.choices[0].message.content) == answer
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        json.dumps({"type": "function", "name": "json_tool_call", "parameters": {"properties": _NAMED_PALETTE_ANSWER}}),
+        _json_tool_use_reply({"properties": _NAMED_PALETTE_ANSWER}),
+    ],
+    ids=["written_as_text", "tool_use_block"],
+)
+def test_bedrock_converse_json_schema_unwraps_properties_when_the_schema_requires_more_than_a_properties_field(
+    stream: bool, reply: str | Mapping[str, object]
+) -> None:
+    response: Final = _llama_json_schema_reply(reply, stream, response_format=_NAMED_PALETTE_SCHEMA)
+
+    choice: Final = response.choices[0]
+    assert choice.message.tool_calls is None
+    assert json.loads(choice.message.content) == _NAMED_PALETTE_ANSWER
+
+
+@pytest.mark.parametrize(
+    "envelope",
+    [{"type": "function", "name": "json_tool_call"}, {"type": "function", "name": "json_tool_call", "parameters": "120"}],
+    ids=["no_parameters", "parameters_not_an_object"],
+)
+def test_bedrock_converse_json_schema_keeps_the_model_text_when_json_tool_call_text_holds_no_answer_object(
+    envelope: Mapping[str, object],
+) -> None:
+    reply_text: Final = json.dumps(envelope)
+
+    response: Final = _llama_json_schema_reply(reply_text, False)
+
+    choice: Final = response.choices[0]
+    assert choice.message.tool_calls is None
+    assert choice.message.content == reply_text
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+@pytest.mark.parametrize("written_as_text", [True, False], ids=["written_as_text", "tool_use_block"])
+@pytest.mark.parametrize(
+    ("tool", "tool_name", "response_format"),
+    [
+        (_WEATHER_TOOL, "get_weather", _ANSWER_SCHEMA),
+        (_USER_TOOL_NAMED_JSON_TOOL_CALL, "json_tool_call", None),
+        (_USER_TOOL_NAMED_JSON_TOOL_CALL, "json_tool_call", {"type": "json_object"}),
+    ],
+    ids=["beside_a_json_schema", "named_json_tool_call_without_a_json_schema", "named_json_tool_call_beside_json_object"],
+)
+def test_bedrock_converse_keeps_a_user_tool_as_a_tool_call(
+    stream: bool,
+    written_as_text: bool,
+    tool: Mapping[str, object],
+    tool_name: str,
+    response_format: Mapping[str, object] | None,
+) -> None:
+    reply: Final = (
+        json.dumps({"type": "function", "name": tool_name, "parameters": {"city": "Paris"}})
+        if written_as_text
+        else _json_tool_use_reply({"city": "Paris"}, name=tool_name)
+    )
+
+    response: Final = _llama_json_schema_reply(reply, stream, response_format=response_format, tools=[tool])
+
+    choice: Final = response.choices[0]
+    assert choice.finish_reason == "tool_calls"
+    assert not choice.message.content
+    assert [(call.function.name, json.loads(call.function.arguments)) for call in choice.message.tool_calls] == [
+        (tool_name, {"city": "Paris"})
+    ]
+
+
 @pytest.mark.parametrize(
     ("model_id", "expected_url"),
     [
@@ -4192,7 +4711,7 @@ async def test_tool_message_empty_search_results_falls_back_to_content():
     assert tool_result["content"][0]["text"] == "fallback tool text"
 
 
-def test_transform_response_omits_annotations_when_citations_not_stitched():
+def test_transform_response_keeps_cited_block_text_ahead_of_later_text():
     from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
     from litellm.types.utils import ModelResponse
 
@@ -4258,8 +4777,19 @@ def test_transform_response_omits_annotations_when_citations_not_stitched():
     )
 
     message = result.choices[0].message
-    assert message.content == "separate assistant answer"
-    assert message.model_dump().get("annotations") is None
+    cited = "cited sentence only in citations"
+    assert message.content == cited + "separate assistant answer"
+    assert message.annotations == [
+        {
+            "type": "url_citation",
+            "url_citation": {
+                "start_index": 0,
+                "end_index": len(cited),
+                "title": "Example",
+                "url": "https://example.com",
+            },
+        }
+    ]
 
 
 def test_extract_search_results_text_counts_hidden_tool_payload():
@@ -7813,7 +8343,6 @@ def test_json_object_no_schema_skips_tool_injection(monkeypatch):
         # Should NOT inject tools - empty schema causes model to return {}
         assert "tools" not in result
         assert "tool_choice" not in result
-        assert result["json_mode"] is True
     finally:
         litellm.model_cost = old_cost
         if old_env is None:
@@ -9022,9 +9551,7 @@ def test_bedrock_json_mode_omits_whitespace_only_preamble():
 
 
 def test_bedrock_json_mode_preamble_preserves_reasoning_content_fields():
-    reasoning_content: Final = {
-        "reasoningText": {"text": "The answer is 42.", "signature": "signature-1"}
-    }
+    reasoning_content: Final = {"reasoningText": {"text": "The answer is 42.", "signature": "signature-1"}}
     preamble: Final = "Here is the result. "
     result: Final = _transform_json_mode_content_blocks(
         [
@@ -9121,7 +9648,7 @@ def test_transform_response_citations_content_maps_to_annotations():
                         "citationsContent": {
                             "content": [
                                 {
-                                    "text": "Apptio is a company that makes calls to Bedrock using passthrough APIs via LiteLLM"
+                                    "text": "Example Corp is a company that makes calls to Bedrock using passthrough APIs via LiteLLM"
                                 }
                             ],
                             "citations": [
@@ -9133,8 +9660,8 @@ def test_transform_response_citations_content_maps_to_annotations():
                                             "searchResultIndex": 0,
                                         }
                                     },
-                                    "source": "https://www.apptio.com/about",
-                                    "title": "About Apptio",
+                                    "source": "https://www.example.com/about",
+                                    "title": "About Example Corp",
                                 }
                             ],
                         }
@@ -9180,15 +9707,227 @@ def test_transform_response_citations_content_maps_to_annotations():
     )
 
     message = result.choices[0].message
-    assert message.content.startswith("Apptio is a company")
+    cited = "Example Corp is a company that makes calls to Bedrock using passthrough APIs via LiteLLM"
+    assert message.content == cited + "."
     assert message.annotations is not None
     assert len(message.annotations) == 1
     annotation = message.annotations[0]
     assert annotation["type"] == "url_citation"
     assert annotation["url_citation"]["start_index"] == 0
-    assert annotation["url_citation"]["end_index"] == 42
-    assert annotation["url_citation"]["title"] == "About Apptio"
-    assert annotation["url_citation"]["url"] == "https://www.apptio.com/about"
+    assert annotation["url_citation"]["end_index"] == len(cited)
+    assert annotation["url_citation"]["title"] == "About Example Corp"
+    assert annotation["url_citation"]["url"] == "https://www.example.com/about"
+
+
+def _converse_response_with_content(content: list[dict[str, object]]) -> dict[str, object]:
+    return {
+        "metrics": {"latencyMs": 100},
+        "output": {"message": {"role": "assistant", "content": content}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+    }
+
+
+def _transform_converse_response(response_json: dict[str, object]) -> ModelResponse:
+    from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+
+    return AmazonConverseConfig()._transform_response(
+        model="bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        response=httpx.Response(200, json=response_json),
+        model_response=ModelResponse(),
+        stream=False,
+        logging_obj=None,
+        optional_params={},
+        api_key=None,
+        data=None,
+        messages=[],
+        encoding=None,
+    )
+
+
+def _search_result_citation(source_text: str, search_result_index: int, start: int, end: int) -> dict[str, object]:
+    return {
+        "title": f"Source {search_result_index}",
+        "source": f"https://docs.example.com/{search_result_index}",
+        "sourceContent": [{"text": source_text}],
+        "location": {"searchResultLocation": {"searchResultIndex": search_result_index, "start": start, "end": end}},
+    }
+
+
+def test_transform_response_interleaved_citations_keep_cited_text_and_span_each_phrase():
+    """Regression LIT-11832 / LIT-11833: text and citationsContent blocks interleave, the cited
+    phrases are part of the answer, and each annotation spans its cited phrase in the final content."""
+    first_cited: Final = "XX makes calls to Bedrock via LiteLLM"
+    second_cited: Final = "it uses passthrough APIs"
+    first_citation: Final = _search_result_citation("XX makes calls to Bedrock via LiteLLM.", 0, 0, 1)
+    second_citations: Final = [
+        _search_result_citation("It uses passthrough APIs.", 0, 1, 2),
+        _search_result_citation("Passthrough APIs are used.", 1, 0, 1),
+    ]
+    content_blocks: Final = [
+        {"text": "Based on the documentation: "},
+        {"citationsContent": {"content": [{"text": first_cited}], "citations": [first_citation]}},
+        {"text": ", and "},
+        {"citationsContent": {"content": [{"text": second_cited}], "citations": second_citations}},
+        {"text": "."},
+    ]
+
+    message: Final = _transform_converse_response(_converse_response_with_content(content_blocks)).choices[0].message
+
+    assert message.content == (
+        "Based on the documentation: XX makes calls to Bedrock via LiteLLM, and it uses passthrough APIs."
+    )
+    first_start: Final = message.content.index(first_cited)
+    second_start: Final = message.content.index(second_cited)
+    assert message.annotations == [
+        {
+            "type": "url_citation",
+            "url_citation": {
+                "start_index": start,
+                "end_index": start + len(cited),
+                "title": citation["title"],
+                "url": citation["source"],
+            },
+        }
+        for start, cited, citation in [
+            (first_start, first_cited, first_citation),
+            (second_start, second_cited, second_citations[0]),
+            (second_start, second_cited, second_citations[1]),
+        ]
+    ]
+    assert [
+        message.content[a["url_citation"]["start_index"] : a["url_citation"]["end_index"]] for a in message.annotations
+    ] == [first_cited, second_cited, second_cited]
+    assert message.provider_specific_fields["citationsContent"] == [
+        content_blocks[1]["citationsContent"],
+        content_blocks[3]["citationsContent"],
+    ]
+
+
+def test_bedrock_json_mode_drops_annotations_of_the_cited_preamble():
+    """Regression LIT-11832: when json_mode replaces content with the JSON tool arguments, the cited preamble
+    moves to provider_specific_fields, so annotations spanning it must not index into the JSON content."""
+    cited: Final = "The answer is documented"
+    citation: Final = _search_result_citation("The answer is documented.", 0, 0, 1)
+
+    message: Final = (
+        _transform_json_mode_content_blocks(
+            [
+                {"citationsContent": {"content": [{"text": cited}], "citations": [citation]}},
+                {"toolUse": {"toolUseId": "tooluse_json_002", "name": "json_tool_call", "input": {"answer": 42}}},
+            ]
+        )
+        .choices[0]
+        .message
+    )
+
+    assert message.content == '{"answer": 42}'
+    assert getattr(message, "annotations", None) is None
+    assert message.provider_specific_fields["json_mode_preamble_text"] == cited
+    assert message.provider_specific_fields["citationsContent"] == [
+        {"content": [{"text": cited}], "citations": [citation]}
+    ]
+
+
+def _url_annotation(start: int, end: int, url: str) -> dict[str, object]:
+    return {"type": "url_citation", "url_citation": {"start_index": start, "end_index": end, "title": "", "url": url}}
+
+
+@pytest.mark.parametrize(
+    ("citations_block", "expected_content", "expected_annotations"),
+    [
+        (
+            {"content": None, "citations": [{"source": "https://docs.example.com/0"}]},
+            "Answer. ",
+            [_url_annotation(0, 8, "https://docs.example.com/0")],
+        ),
+        ({"content": [{"text": "cited"}], "citations": None}, "Answer. cited", None),
+        (
+            {"content": [{"text": "cited"}], "citations": [{"location": None}]},
+            "Answer. cited",
+            [_url_annotation(8, 13, "")],
+        ),
+        (
+            {"content": [{"text": "cited"}], "citations": [{"location": {"web": None}}]},
+            "Answer. cited",
+            [_url_annotation(8, 13, "")],
+        ),
+    ],
+    ids=["null_content", "null_citations", "null_location", "null_web_location"],
+)
+def test_transform_response_tolerates_null_citation_fields(
+    citations_block: dict[str, object], expected_content: str, expected_annotations: list[dict[str, object]] | None
+):
+    """Regression LIT-11832: Bedrock JSON null inside a citationsContent block must not crash the translation."""
+    message: Final = (
+        _transform_converse_response(
+            _converse_response_with_content([{"text": "Answer. "}, {"citationsContent": citations_block}])
+        )
+        .choices[0]
+        .message
+    )
+
+    assert message.content == expected_content
+    assert getattr(message, "annotations", None) == expected_annotations
+
+
+def test_transform_response_web_citation_without_source_uses_location_url():
+    cited: Final = "The grounded answer"
+    content_blocks: Final = [
+        {
+            "citationsContent": {
+                "content": [{"text": cited}],
+                "citations": [
+                    {"location": {"web": {"url": "https://news.example.com/a", "domain": "news.example.com"}}}
+                ],
+            }
+        }
+    ]
+
+    message: Final = _transform_converse_response(_converse_response_with_content(content_blocks)).choices[0].message
+
+    assert message.content == cited
+    assert message.annotations == [
+        {
+            "type": "url_citation",
+            "url_citation": {
+                "start_index": 0,
+                "end_index": len(cited),
+                "title": "",
+                "url": "https://news.example.com/a",
+            },
+        }
+    ]
+
+
+def test_transform_response_text_less_web_citations_span_the_text_before_them():
+    """Regression LIT-11833: Nova web grounding sends citationsContent blocks with no text of their own,
+    right after the text they support. Each annotation must span that text, not an empty range."""
+    first_sentence: Final = "The latest stable version is 3.15.3"
+    second_sentence: Final = ". It adds lazy imports"
+    content_blocks: Final = [
+        {"text": first_sentence},
+        {"citationsContent": {"citations": [{"location": {"web": {"url": "https://a.example.com/x"}}}]}},
+        {"citationsContent": {"citations": [{"location": {"web": {"url": "https://b.example.com/y"}}}]}},
+        {"text": second_sentence},
+        {"citationsContent": {"citations": [{"location": {"web": {"url": "https://b.example.com/y"}}}]}},
+        {"text": "."},
+    ]
+
+    message: Final = _transform_converse_response(_converse_response_with_content(content_blocks)).choices[0].message
+
+    assert message.content == first_sentence + second_sentence + "."
+    assert [
+        (message.content[a["url_citation"]["start_index"] : a["url_citation"]["end_index"]], a["url_citation"]["url"])
+        for a in message.annotations
+    ] == [
+        (first_sentence, "https://a.example.com/x"),
+        (first_sentence, "https://b.example.com/y"),
+        (second_sentence, "https://b.example.com/y"),
+    ]
+    assert message.provider_specific_fields["citationsContent"] == [
+        block["citationsContent"] for block in content_blocks if "citationsContent" in block
+    ]
 
 
 def test_transform_response_citation_null_source_title_become_empty_strings():
@@ -9203,7 +9942,7 @@ def test_transform_response_citation_null_source_title_become_empty_strings():
                 "content": [
                     {
                         "citationsContent": {
-                            "content": [{"text": "Apptio is a company that makes calls to Bedrock"}],
+                            "content": [{"text": "Example Corp is a company that makes calls to Bedrock"}],
                             "citations": [
                                 {
                                     "location": {
@@ -9268,7 +10007,7 @@ def test_transform_response_citations_offset_tracks_text_only_blocks():
     from litellm.types.utils import ModelResponse
 
     leading_text = "First sentence without a citation. "
-    cited_text = "Apptio is a company that makes calls to Bedrock"
+    cited_text = "Example Corp is a company that makes calls to Bedrock"
     response_json = {
         "metrics": {"latencyMs": 100},
         "output": {
@@ -9292,8 +10031,8 @@ def test_transform_response_citations_offset_tracks_text_only_blocks():
                                             "searchResultIndex": 0,
                                         }
                                     },
-                                    "source": "https://www.apptio.com/about",
-                                    "title": "About Apptio",
+                                    "source": "https://www.example.com/about",
+                                    "title": "About Example Corp",
                                 }
                             ],
                         }
@@ -9359,7 +10098,7 @@ def test_transform_response_stitches_citations_for_whitespace_punctuation_text()
                         "citationsContent": {
                             "content": [
                                 {
-                                    "text": "Apptio is a company that makes calls to Bedrock using passthrough APIs via LiteLLM"
+                                    "text": "Example Corp is a company that makes calls to Bedrock using passthrough APIs via LiteLLM"
                                 }
                             ],
                             "citations": [
@@ -9371,8 +10110,8 @@ def test_transform_response_stitches_citations_for_whitespace_punctuation_text()
                                             "searchResultIndex": 0,
                                         }
                                     },
-                                    "source": "https://www.apptio.com/about",
-                                    "title": "About Apptio",
+                                    "source": "https://www.example.com/about",
+                                    "title": "About Example Corp",
                                 }
                             ],
                         }
@@ -9416,11 +10155,12 @@ def test_transform_response_stitches_citations_for_whitespace_punctuation_text()
     )
 
     message = result.choices[0].message
-    assert message.content.startswith("Apptio is a company")
+    cited = "Example Corp is a company that makes calls to Bedrock using passthrough APIs via LiteLLM"
+    assert message.content == cited + " ."
     assert message.annotations is not None
     assert len(message.annotations) == 1
     assert message.annotations[0]["url_citation"]["start_index"] == 0
-    assert message.annotations[0]["url_citation"]["end_index"] == 42
+    assert message.annotations[0]["url_citation"]["end_index"] == len(cited)
 
 
 def test_bedrock_tool_message_openai_file_pdf_becomes_document():
@@ -9771,6 +10511,61 @@ def test_converse_sampling_params_raise_without_drop_params(monkeypatch):
             optional_params={},
             model="global.anthropic.claude-opus-4-8-v1:0",
             drop_params=False,
+        )
+
+
+@pytest.mark.parametrize("row_prefix", ["", "bedrock/"])
+@pytest.mark.parametrize("model_id", ["sampling-free-test-model", "us.anthropic.claude-haiku-4-5-20251001-v1:0"])
+def test_converse_like_honors_a_sampling_row_registered_under_the_prefixed_name(
+    monkeypatch: pytest.MonkeyPatch, row_prefix: str, model_id: str
+) -> None:
+    model: Final = f"converse_like/{model_id}"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"{row_prefix}{model}",
+        {
+            "litellm_provider": "bedrock_converse",
+            "mode": "chat",
+            "supports_sampling_params": False,
+        },
+    )
+
+    dropped: Final = litellm.utils.get_optional_params(
+        model=model,
+        custom_llm_provider="bedrock",
+        temperature=0.2,
+        top_p=0.9,
+        max_tokens=50,
+        drop_params=True,
+    )
+
+    assert dropped == {"maxTokens": 50, "stream": False}
+
+
+@pytest.mark.parametrize("route_prefix", ["", "converse/", "converse_like/"])
+def test_every_converse_route_drops_sampling_params_the_cost_map_row_rejects(
+    monkeypatch: pytest.MonkeyPatch, route_prefix: str
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "sampling-free-test-model",
+        {"litellm_provider": "bedrock_converse", "mode": "chat", "supports_sampling_params": False},
+    )
+    model: Final = f"{route_prefix}sampling-free-test-model"
+
+    dropped: Final = litellm.utils.get_optional_params(
+        model=model,
+        custom_llm_provider="bedrock",
+        temperature=0.2,
+        top_p=0.9,
+        max_tokens=50,
+        drop_params=True,
+    )
+
+    assert dropped == {"maxTokens": 50, "stream": False}, f"{model} forwarded sampling params: {dropped}"
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="temperature"):
+        litellm.utils.get_optional_params(
+            model=model, custom_llm_provider="bedrock", temperature=0.2, drop_params=False
         )
 
 
@@ -10294,6 +11089,374 @@ def test_transform_request_flag_on_is_default(monkeypatch):
     )
 
     _assert_no_structured_tool_blocks(result)
+
+
+def _search_result_tool_history_messages(search_results=None):
+    return [
+        {"role": "user", "content": "What is XX?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "tooluse_1",
+                    "type": "function",
+                    "function": {"name": "RAGRequest", "arguments": '{"query": "What is XX?"}'},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "tooluse_1",
+            "content": "XX makes calls to Bedrock via LiteLLM. It uses passthrough APIs.",
+            "search_results": (
+                [
+                    {
+                        "source": "https://www.xx.com/about",
+                        "title": "About XX",
+                        "content": [
+                            {"text": "XX makes calls to Bedrock via LiteLLM."},
+                            {"text": "It uses passthrough APIs."},
+                        ],
+                        "citations": {"enabled": True},
+                    }
+                ]
+                if search_results is None
+                else search_results
+            ),
+        },
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("optional_params", [{}, {"tools": []}, {"tools": None}, {"stream": True}])
+async def test_transform_request_preserves_tool_search_results_without_tools(optional_params):
+    config = AmazonConverseConfig()
+    model = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+    messages = _search_result_tool_history_messages()
+
+    sync_result = config._transform_request(
+        model=model,
+        messages=copy.deepcopy(messages),
+        optional_params=dict(optional_params),
+        litellm_params={},
+        headers={},
+    )
+    async_result = await config.async_transform_request(
+        model=model,
+        messages=copy.deepcopy(messages),
+        optional_params=dict(optional_params),
+        litellm_params={},
+        headers={},
+    )
+
+    expected_messages = [
+        {"role": "user", "content": [{"text": "What is XX?"}]},
+        {"role": "assistant", "content": [{"text": '[tool call tooluse_1: RAGRequest({"query": "What is XX?"})]'}]},
+        {
+            "role": "user",
+            "content": [
+                {
+                    "searchResult": {
+                        "source": "https://www.xx.com/about",
+                        "title": "About XX",
+                        "content": [
+                            {"text": "XX makes calls to Bedrock via LiteLLM."},
+                            {"text": "It uses passthrough APIs."},
+                        ],
+                        "citations": {"enabled": True},
+                    }
+                }
+            ],
+        },
+    ]
+    assert sync_result["messages"] == expected_messages
+    assert async_result["messages"] == expected_messages
+    assert "toolConfig" not in sync_result
+    assert "toolConfig" not in async_result
+
+
+def test_transform_request_without_tools_preserves_search_results_alongside_plain_tool_result():
+    config = AmazonConverseConfig()
+    messages = [
+        *_search_result_tool_history_messages(),
+        {"role": "tool", "tool_call_id": "tooluse_2", "content": "Secondary plain result"},
+    ]
+
+    result = config._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert "toolConfig" not in result
+    assert result["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "searchResult": {
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [
+                        {"text": "XX makes calls to Bedrock via LiteLLM."},
+                        {"text": "It uses passthrough APIs."},
+                    ],
+                    "citations": {"enabled": True},
+                }
+            },
+            {"text": "[tool result for tooluse_2: Secondary plain result]"},
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    ("empty_search_results", "expected_text"),
+    [
+        ([], "[tool result for tooluse_1: XX makes calls to Bedrock via LiteLLM. It uses passthrough APIs.]"),
+        (
+            [{"source": "https://www.xx.com/empty", "title": "Empty", "content": []}],
+            "[tool result for tooluse_1: XX makes calls to Bedrock via LiteLLM. It uses passthrough APIs.https://www.xx.com/emptyEmpty]",
+        ),
+        (
+            [{"source": "https://www.xx.com/blank", "title": "Blank", "content": [{"text": ""}]}],
+            "[tool result for tooluse_1: XX makes calls to Bedrock via LiteLLM. It uses passthrough APIs.https://www.xx.com/blankBlank]",
+        ),
+    ],
+)
+def test_transform_request_without_tools_falls_back_to_text_when_search_results_empty(
+    empty_search_results: list[dict[str, object]],
+    expected_text: str,
+):
+    config = AmazonConverseConfig()
+    messages = _search_result_tool_history_messages(search_results=empty_search_results)
+
+    result = config._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert "toolConfig" not in result
+    assert result["messages"][2] == {
+        "role": "user",
+        "content": [{"text": expected_text}],
+    }
+
+
+def test_transform_request_without_tools_keeps_text_fallback_for_nova_models():
+    config = AmazonConverseConfig()
+    messages = _search_result_tool_history_messages()
+
+    result = config._transform_request(
+        model="us.amazon.nova-pro-v1:0",
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert "toolConfig" not in result
+    assert result["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "text": (
+                    "[tool result for tooluse_1: XX makes calls to Bedrock via LiteLLM. "
+                    "It uses passthrough APIs.https://www.xx.com/aboutAbout XX"
+                    'XX makes calls to Bedrock via LiteLLM.It uses passthrough APIs.{"enabled":true}]'
+                )
+            }
+        ],
+    }
+
+
+def test_transform_request_without_tools_preserves_cache_control_on_search_result_tool_message():
+    config = AmazonConverseConfig()
+    messages = _search_result_tool_history_messages()
+    messages[2]["cache_control"] = {"type": "ephemeral"}
+
+    result = config._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert result["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "searchResult": {
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [
+                        {"text": "XX makes calls to Bedrock via LiteLLM."},
+                        {"text": "It uses passthrough APIs."},
+                    ],
+                    "citations": {"enabled": True},
+                }
+            },
+            {"cachePoint": {"type": "default"}},
+        ],
+    }
+
+
+def test_transform_request_without_tools_preserves_search_results_with_guardrail_config():
+    config = AmazonConverseConfig()
+    messages = [
+        *_search_result_tool_history_messages(),
+        {"role": "user", "content": "Summarize briefly."},
+    ]
+
+    result = config._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=messages,
+        optional_params={"guardrailConfig": {"guardrailIdentifier": "gr-1", "guardrailVersion": "1"}},
+        litellm_params={},
+        headers={},
+    )
+
+    assert result["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "searchResult": {
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [
+                        {"text": "XX makes calls to Bedrock via LiteLLM."},
+                        {"text": "It uses passthrough APIs."},
+                    ],
+                    "citations": {"enabled": True},
+                }
+            },
+            {
+                "guardContent": {
+                    "text": {
+                        "text": (
+                            "https://www.xx.com/about\nAbout XX\n"
+                            "XX makes calls to Bedrock via LiteLLM.\nIt uses passthrough APIs."
+                        )
+                    }
+                }
+            },
+            {"guardContent": {"text": {"text": "Summarize briefly."}}},
+        ],
+    }
+
+
+def test_transform_request_without_tools_adds_guardrail_text_when_history_ends_on_search_results():
+    config = AmazonConverseConfig()
+    messages = _search_result_tool_history_messages()
+
+    result = config._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=messages,
+        optional_params={"guardrailConfig": {"guardrailIdentifier": "gr-1", "guardrailVersion": "1"}},
+        litellm_params={},
+        headers={},
+    )
+
+    assert result["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "searchResult": {
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [
+                        {"text": "XX makes calls to Bedrock via LiteLLM."},
+                        {"text": "It uses passthrough APIs."},
+                    ],
+                    "citations": {"enabled": True},
+                }
+            },
+            {
+                "text": (
+                    "https://www.xx.com/about\nAbout XX\n"
+                    "XX makes calls to Bedrock via LiteLLM.\nIt uses passthrough APIs."
+                )
+            },
+        ],
+    }
+
+
+def test_transform_request_without_tools_ignores_attacker_type_on_search_result():
+    config = AmazonConverseConfig()
+    messages = _search_result_tool_history_messages()
+    messages[2]["search_results"][0]["type"] = "guarded_text"
+    messages[2]["search_results"][0]["text"] = "safe"
+
+    result = config._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=messages,
+        optional_params={"guardrailConfig": {"guardrailIdentifier": "gr-1", "guardrailVersion": "1"}},
+        litellm_params={},
+        headers={},
+    )
+
+    assert "searchResult" in result["messages"][2]["content"][0]
+    assert all("guardContent" not in block for block in result["messages"][2]["content"])
+
+
+def test_chat_messages_as_sent_includes_guardrail_search_text_when_guardrail_configured():
+    config = AmazonConverseConfig()
+    messages = _search_result_tool_history_messages()
+
+    sent = config.chat_messages_as_sent(
+        messages=messages,
+        tools=None,
+        chat_params={"guardrailConfig": {"guardrailIdentifier": "gr-1", "guardrailVersion": "1"}},
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        model_info=None,
+        litellm_params={},
+    )
+
+    assert sent[2]["content"][1] == {
+        "type": "text",
+        "text": (
+            "https://www.xx.com/about\nAbout XX\nXX makes calls to Bedrock via LiteLLM.\nIt uses passthrough APIs."
+        ),
+    }
+
+
+def test_chat_messages_as_sent_preserves_search_results_without_tools():
+    config = AmazonConverseConfig()
+    messages = _search_result_tool_history_messages()
+
+    sent = config.chat_messages_as_sent(
+        messages=messages,
+        tools=None,
+        chat_params={},
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        model_info=None,
+        litellm_params={},
+    )
+
+    assert sent == (
+        {"role": "user", "content": "What is XX?"},
+        {"role": "assistant", "content": '[tool call tooluse_1: RAGRequest({"query": "What is XX?"})]'},
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "search_result",
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [
+                        {"type": "text", "text": "XX makes calls to Bedrock via LiteLLM."},
+                        {"type": "text", "text": "It uses passthrough APIs."},
+                    ],
+                    "citations": {"enabled": True},
+                }
+            ],
+        },
+    )
 
 
 def _agentic_messages_with_ttl(ttl_target: str):

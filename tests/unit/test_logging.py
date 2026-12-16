@@ -338,6 +338,24 @@ def test_json_formatter_extra_component_not_overwritten():
     assert obj["component"] == "auth-service", f"User-supplied component was overwritten, got {obj['component']!r}"
 
 
+@pytest.mark.parametrize("level", (logging.DEBUG, logging.INFO, logging.WARNING, logging.ERROR, logging.CRITICAL))
+def test_json_formatter_severity_is_the_record_level(level: int):
+    """Cloud Run promotes a top-level `severity` to the entry's severity, so it must be the record's own level
+    even when the message or an extra carries a `severity` key of its own."""
+    record: Final = logging.LogRecord(
+        name="LiteLLM",
+        level=level,
+        pathname="",
+        lineno=0,
+        msg='{"severity": "NOTICE"}',
+        args=(),
+        exc_info=None,
+    )
+    record.severity = "ALERT"
+    obj: Final = json.loads(JsonFormatter().format(record))
+    assert (obj["level"], obj["severity"]) == (logging.getLevelName(level), logging.getLevelName(level))
+
+
 def test_initialize_loggers_with_handler_sets_propagate_false():
     """
     Test that the initialize_loggers_with_handler function sets propagate to False for all loggers

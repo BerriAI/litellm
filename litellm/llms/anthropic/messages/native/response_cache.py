@@ -71,9 +71,6 @@ class AnthropicMessagesStreamCacheWriter:
             self.stream, drain=drain, drain_timeout_seconds=drain_timeout_seconds
         )
 
-    def partial_response_on_disconnect(self) -> "ResponseIncompleteEvent | None":
-        return partial_responses_incomplete_event_on_disconnect(self.stream)
-
     @property
     def litellm_logging_obj(self) -> "LiteLLMLoggingObj | None":
         return self.stream.litellm_logging_obj if isinstance(self.stream, AnthropicMessagesStreamingResponse) else None
@@ -99,6 +96,9 @@ class AnthropicMessagesStreamCacheWriter:
         return cast(  # cast-ok: model is a str on the inner stream
             "str | None", getattr(self.stream, "model", None)
         )
+
+    def partial_response_on_disconnect(self) -> "ResponseIncompleteEvent | None":
+        return partial_responses_incomplete_event_on_disconnect(self.stream)
 
     def __aiter__(self) -> "AnthropicMessagesStreamCacheWriter":
         return self
