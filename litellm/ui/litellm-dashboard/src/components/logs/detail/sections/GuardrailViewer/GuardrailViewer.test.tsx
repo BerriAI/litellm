@@ -69,6 +69,13 @@ const ranPostCall: Partial<GuardrailInformation> = {
   duration: 0.25,
 };
 
+const redactedContentFilter: Partial<GuardrailInformation> = {
+  guardrail_name: "cf-precall",
+  guardrail_provider: "litellm_content_filter",
+  guardrail_response: "redacted-by-litellm",
+  masked_entity_count: { blocked_word: 1 },
+};
+
 describe("GuardrailViewer", () => {
   beforeEach(() => {
     vi.resetModules();
@@ -238,6 +245,38 @@ describe("GuardrailViewer", () => {
     await waitFor(() => {
       expect(screen.queryByText("EMAIL_ADDRESS: 2")).not.toBeInTheDocument();
     });
+  });
+
+  it("expands a content-filter entry whose match_details and classification were redacted to a string", async () => {
+    const user = userEvent.setup();
+    const data = {
+      ...makeGuardrailInformation(redactedContentFilter),
+      match_details: "redacted-by-litellm",
+      classification: "redacted-by-litellm",
+    };
+    renderWithProviders(<GuardrailViewer data={data} />);
+
+    await user.click(screen.getByText("cf-precall"));
+
+    expect(screen.getByText("blocked_word: 1")).toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.queryByText("Classification")).not.toBeInTheDocument();
+  });
+
+  it("still renders structured match_details and classification after expanding", async () => {
+    const user = userEvent.setup();
+    const data = {
+      ...makeGuardrailInformation({ guardrail_name: "cf-precall", guardrail_provider: "litellm_content_filter" }),
+      match_details: [{ type: "blocked_word", detection_method: "keyword", action_taken: "MASK", snippet: "projectx" }],
+      classification: { category: "trade-secret", confidence: 0.9 },
+    };
+    renderWithProviders(<GuardrailViewer data={data} />);
+
+    await user.click(screen.getByText("cf-precall"));
+
+    expect(within(screen.getByRole("table")).getByText("MASK")).toBeInTheDocument();
+    expect(screen.getByText("trade-secret")).toBeInTheDocument();
+    expect(screen.getByText("90%")).toBeInTheDocument();
   });
 
   it("defaults to presidio provider when guardrail_provider is undefined", async () => {

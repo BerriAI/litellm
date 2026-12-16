@@ -871,6 +871,7 @@ class JsonFormatter(Formatter):
         json_record: Final[dict[str, object]] = {
             "message": message_str,
             "level": record.levelname,
+            "severity": record.levelname,
             "timestamp": self.formatTime(record),
         }
 
