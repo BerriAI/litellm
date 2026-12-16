@@ -1402,3 +1402,66 @@ class TestStreamGeminiThoughtSignatures:
         from litellm.llms.sap.chat.reasoning import normalize_reasoning_blocks
 
         assert normalize_reasoning_blocks(result, "delta") == result
+
+
+class TestSAPThinkingParamHandling:
+    """Unit tests for `thinking` parameter scoping and disabled-thinking stripping."""
+
+    def test_thinking_supported_only_for_anthropic_models(self):
+        from litellm.llms.sap.chat.transformation import GenAIHubOrchestrationConfig
+
+        config: Final = GenAIHubOrchestrationConfig()
+        assert "thinking" in config.get_supported_openai_params("anthropic--claude-4.5-sonnet")
+        assert "thinking" not in config.get_supported_openai_params("gpt-4o")
+        assert "thinking" not in config.get_supported_openai_params("gemini-2.5-pro")
+        assert "thinking" not in config.get_supported_openai_params("amazon--nova-pro")
+
+    def test_enabled_thinking_preserved_for_anthropic(self):
+        from litellm.llms.sap.chat.transformation import GenAIHubOrchestrationConfig
+
+        config: Final = GenAIHubOrchestrationConfig()
+        thinking: Final = {"type": "enabled", "budget_tokens": 2048}
+        body: Final = config.transform_request(
+            model="anthropic--claude-4.5-sonnet",
+            messages=[{"role": "user", "content": "Solve this."}],
+            optional_params={"thinking": thinking, "max_tokens": 4096},
+            litellm_params={},
+            headers={},
+        )
+        model_params: Final = body["config"]["modules"]["prompt_templating"]["model"]["params"]
+        assert model_params["thinking"] == thinking
+
+    def test_disabled_thinking_and_output_config_stripped_for_anthropic(self):
+        from litellm.llms.sap.chat.transformation import GenAIHubOrchestrationConfig
+
+        config: Final = GenAIHubOrchestrationConfig()
+        body: Final = config.transform_request(
+            model="anthropic--claude-4.5-sonnet",
+            messages=[{"role": "user", "content": "Hi"}],
+            optional_params={
+                "thinking": {"type": "disabled"},
+                "output_config": {"effort": "low"},
+                "max_tokens": 100,
+            },
+            litellm_params={},
+            headers={},
+        )
+        model_params: Final = body["config"]["modules"]["prompt_templating"]["model"]["params"]
+        assert "thinking" not in model_params
+        assert "output_config" not in model_params
+        assert model_params["max_tokens"] == 100
+
+    def test_thinking_stripped_for_non_anthropic_models(self):
+        from litellm.llms.sap.chat.transformation import GenAIHubOrchestrationConfig
+
+        config: Final = GenAIHubOrchestrationConfig()
+        body: Final = config.transform_request(
+            model="gpt-4o",
+            messages=[{"role": "user", "content": "Hi"}],
+            optional_params={"thinking": {"type": "enabled", "budget_tokens": 2048}, "max_tokens": 100},
+            litellm_params={},
+            headers={},
+        )
+        model_params: Final = body["config"]["modules"]["prompt_templating"]["model"]["params"]
+        assert "thinking" not in model_params
+        assert model_params["max_tokens"] == 100
