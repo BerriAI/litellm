@@ -6834,7 +6834,7 @@ def test_get_logging_payload_fills_success_attribution_from_catalog_and_deployme
 def test_a_cache_hit_row_id_gets_one_fresh_cache_hit_suffix(
     response_obj: object, litellm_call_id: str, logging_id: str, expected: str
 ):
-    now: Final = datetime.datetime.now(timezone.utc)
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
     payload: Final = get_logging_payload(
         kwargs={
             "model": "openai/gpt-4.1-mini",

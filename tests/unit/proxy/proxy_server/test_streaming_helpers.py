@@ -3151,7 +3151,7 @@ async def _hang_up_on_a_refused_responses_stream(
         messages=[{"role": "user", "content": "name four trees"}],
         stream=True,
         call_type="aresponses",
-        start_time=datetime.now(timezone.utc),
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
         litellm_call_id="refused-responses-hang-up",
         function_id="refused-responses-hang-up",
     )
