@@ -690,9 +690,9 @@ def test_vertex_gemini_flash_rows_carry_the_documented_retirement_date(prices: d
     assert prices[f"{prefix}{model}"]["deprecation_date"] == VERTEX_GEMINI_FLASH_RETIREMENT_DATES[model]
 
 
-# https://developers.openai.com/api/docs/deprecations, the 2026-10-14 GPT-4 series notice. The search previews'
-# snapshots retire 2026-07-23 there, and GET https://api.openai.com/v1/models/<alias> gave the undated aliases the
-# same shutdown_date on 2026-12-15
+# https://developers.openai.com/api/docs/deprecations dates the GPT-4 series snapshots in its 2026-10-14 notice and
+# the search preview snapshots (2026-07-23) in its 2026-04-22 one. GET https://api.openai.com/v1/models/<alias> gave
+# the undated search preview aliases the same shutdown_date on 2026-12-15
 OPENAI_GPT_4_SERIES_SNAPSHOTS: Final = MappingProxyType(
     {
         "gpt-4o": ("gpt-4o-2024-08-06", "gpt-4o-2024-11-20"),
