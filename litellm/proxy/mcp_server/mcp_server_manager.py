@@ -6565,6 +6565,12 @@ class MCPServerManager:
         listed: Final = self._upstream_tool_names_by_server_id.get(server.server_id, MappingProxyType({})).get(
             self._listed_tools_identity(server, caller, None)
         )
+        if listed is not None:
+            self._register_tool_spellings(
+                tuple(MCPTool(name=listed_name, input_schema={}) for listed_name in listed),
+                server,
+                register_bare_names=True,
+            )
         if listed is not None or listings_left <= 1:
             return listed or frozenset()
         return await self._upstream_tool_names_listed_for_call(

@@ -1579,6 +1579,52 @@ async def test_a_plain_tool_the_listing_guardrail_hides_stays_blocked_by_the_gua
 
 
 @pytest.mark.asyncio
+async def test_a_tool_the_listing_guardrail_hid_from_an_mcp_apps_listing_is_blocked_by_the_guardrail_for_a_plain_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    called_tools: Final[list[str]] = []
+    manager: Final = MCPServerManager(
+        upstream_transport=httpx2.MockTransport(
+            _upstream_listing_a_ui_tool_for_ui_clients([], called_tools, ("report", "dashboard"))
+        )
+    )
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    manager.registry[_STATIC.server_id] = _STATIC
+    monkeypatch.setattr(litellm, "callbacks", [_ReportHidingGuardrail()])
+    ProxyLogging._callback_capabilities_cache.clear()
+    proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=DualCache())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging_obj)
+    context: Final = mcp_operations.prepare_context(UserAPIKeyAuth(token="h", user_id="u1"))
+    gate: Final = OAuthScopeResponse(AsyncMock(), _GATEWAY, "/docs/mcp", reauthorize_as="docs")
+    token: Final = active_mcp_request_ctx_var.set(
+        _request_context(gate, "tools/list", ClientCapabilities(extensions=_UI_EXTENSION))
+    )
+    another_key: Final = UserAPIKeyAuth(token="h2", user_id="u2")
+
+    try:
+        try:
+            await catalog.get_filtered_server_tools(
+                _STATIC, context=context, allowed_mcp_servers=[_STATIC], prefetched_oauth_creds={}
+            )
+        finally:
+            active_mcp_request_ctx_var.reset(token)
+        await manager.call_tool(
+            "docs", "dashboard", {}, user_api_key_auth=another_key, proxy_logging_obj=proxy_logging_obj
+        )
+        manager.guardrails_for_tool_call("docs", "report")
+        with pytest.raises(HTTPException) as hidden_tool_call:
+            await manager.call_tool(
+                "docs", "report", {}, user_api_key_auth=another_key, proxy_logging_obj=proxy_logging_obj
+            )
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+    assert hidden_tool_call.value.status_code == 403
+    assert called_tools == ["dashboard"]
+
+
+@pytest.mark.asyncio
 async def test_a_refused_ui_only_call_does_not_record_a_tool_the_listing_guardrail_hides(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
