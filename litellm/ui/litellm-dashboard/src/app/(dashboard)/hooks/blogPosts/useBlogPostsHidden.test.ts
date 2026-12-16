@@ -1,4 +1,5 @@
 import { getUiSettings } from "@/components/networking";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { shouldRetry } from "@/contexts/ReactQueryProvider";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
@@ -12,6 +13,8 @@ vi.mock("@/components/networking", () => ({
   getProxyBaseUrl: () => "http://localhost",
   getUiSettings: vi.fn(),
 }));
+
+vi.mock("@/contexts/ControlPlaneContext", () => ({ useControlPlane: vi.fn(() => null) }));
 
 const BLOG_POSTS_URL = "http://localhost/public/litellm_blog_posts";
 
@@ -27,6 +30,8 @@ describe("useBlogPostsHidden", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.mocked(useControlPlane).mockReturnValue(null);
+    window.localStorage.clear();
   });
 
   const renderBlogHooks = () =>
@@ -61,5 +66,20 @@ describe("useBlogPostsHidden", () => {
     await act(() => result.current.settings.refetch());
     await waitFor(() => expect(result.current.settings.isError).toBe(true));
     expect(result.current.hidden).toBe(false);
+  });
+
+  it("follows only the per-browser switch in control-plane mode, where the UI settings are never requested", async () => {
+    vi.mocked(useControlPlane).mockReturnValue({} as NonNullable<ReturnType<typeof useControlPlane>>);
+    const { result } = renderBlogHooks();
+    await waitFor(() => expect(result.current.blog.isSuccess).toBe(true));
+    expect(result.current.hidden).toBe(false);
+    expect(fetchMock).toHaveBeenCalledWith(BLOG_POSTS_URL);
+
+    act(() => {
+      window.localStorage.setItem("disableBlogPosts", "true");
+      window.dispatchEvent(new StorageEvent("storage", { key: "disableBlogPosts" }));
+    });
+    expect(result.current.hidden).toBe(true);
+    expect(getUiSettings).not.toHaveBeenCalled();
   });
 });
