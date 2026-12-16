@@ -4733,7 +4733,7 @@ async def _relay_on_a_persistent_deployment(
                 "model_name": "astra-persistent",
                 "litellm_params": {
                     "model": "openai/gpt-6.3-astra",
-                    "api_key": "sk-fake",
+                    "api_key": "<API_KEY>",
                     "reasoning_effort": {"experimental": {"persistent": {"deadline": "24h"}}},
                 },
             }
@@ -4968,7 +4968,7 @@ class TestNativeWebSocketDeploymentDefaults:
                     "model_name": "astra-persistent",
                     "litellm_params": {
                         "model": model,
-                        "api_key": "sk-fake",
+                        "api_key": "<API_KEY>",
                         "drop_params": True,
                         "reasoning_effort": {"experimental": {"persistent": {"deadline": "24h"}}},
                     },
@@ -5033,7 +5033,7 @@ class TestNativeWebSocketDeploymentDefaults:
                     "model_name": "grok",
                     "litellm_params": {
                         "model": "xai/grok-4.7-latest",
-                        "api_key": "xai-fake",
+                        "api_key": "<API_KEY>",
                         "reasoning_effort": deployment_effort,
                     },
                 }

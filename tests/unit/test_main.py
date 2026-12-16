@@ -26,6 +26,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import respx
+import time_machine
 from openai import APIError, APITimeoutError, AsyncOpenAI, OpenAI
 from openai._legacy_response import LegacyAPIResponse
 from openai.types.chat.chat_completion import ChatCompletion
@@ -3293,26 +3294,23 @@ def test_chat_continues_persistent_reasoning_with_a_fresh_deadline_before_the_fi
     persistent_reasoning_routes: tuple[respx.Route, respx.Route],
 ):
     responses_route, _ = persistent_reasoning_routes
-    started: Final = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
 
-    litellm.completion(
-        model="openai/gpt-6.3-persistent",
-        messages=messages,
-        reasoning_effort=_PERSISTENT_REASONING,
-        tools=[_FUNCTION_TOOL],
-        api_key="fake-key",
-    )
+    with time_machine.travel(datetime(2026, 12, 16, 10, 7, 30, tzinfo=timezone.utc), tick=False):
+        litellm.completion(
+            model="openai/gpt-6.3-persistent",
+            messages=messages,
+            reasoning_effort=_PERSISTENT_REASONING,
+            tools=[_FUNCTION_TOOL],
+            api_key="fake-key",
+        )
 
-    finished: Final = datetime.now(timezone.utc)
     items: Final = json.loads(responses_route.calls[0].request.content)["input"]
     deadline, reminder = _timing_items(items)
     assert items[0]["role"] == "user"
     assert items[1:3] == [deadline, reminder]
     assert first_answer.items() <= items[3].items()
     assert (deadline["type"], deadline["reason"]) == ("reasoning_deadline", "activated")
-    now: Final = datetime.fromisoformat(reminder["current_time"])
-    assert started <= now <= finished
-    assert datetime.fromisoformat(deadline["deadline"]) - now == timedelta(hours=24)
+    assert (reminder["current_time"], deadline["deadline"]) == ("2026-12-16T10:05:00Z", "2026-12-17T10:05:00Z")
 
 
 def test_chat_starts_persistent_reasoning_without_timing_items(

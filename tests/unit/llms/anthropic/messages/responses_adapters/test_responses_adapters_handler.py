@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 import respx
+import time_machine
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../../..")))
 
@@ -2536,19 +2537,18 @@ async def test_messages_continues_persistent_reasoning_with_a_fresh_deadline_bef
     first_answer: dict[str, object],
 ) -> None:
     _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
-    started: Final = datetime.datetime.now(datetime.timezone.utc).replace(minute=0, second=0, microsecond=0)
 
-    body: Final = await _body_sent_upstream(
-        respx_mock,
-        monkeypatch,
-        model="gpt-6.3-persistent",
-        messages=messages,
-        tools=[LOOKUP_TOOL],
-        thinking={"type": "adaptive"},
-        reasoning_effort=PERSISTENT_REASONING,
-    )
+    with time_machine.travel(datetime.datetime(2026, 12, 16, 10, 7, 30, tzinfo=datetime.timezone.utc), tick=False):
+        body: Final = await _body_sent_upstream(
+            respx_mock,
+            monkeypatch,
+            model="gpt-6.3-persistent",
+            messages=messages,
+            tools=[LOOKUP_TOOL],
+            thinking={"type": "adaptive"},
+            reasoning_effort=PERSISTENT_REASONING,
+        )
 
-    finished: Final = datetime.datetime.now(datetime.timezone.utc)
     items: Final = cast(list[dict[str, object]], body["input"])
     timing: Final = [item for item in items if item.get("type") in ("reasoning_deadline", "current_time_reminder")]
     deadline, reminder = timing
@@ -2556,9 +2556,7 @@ async def test_messages_continues_persistent_reasoning_with_a_fresh_deadline_bef
     assert items[1:3] == timing
     assert first_answer.items() <= items[3].items()
     assert (deadline["type"], deadline["reason"]) == ("reasoning_deadline", "activated")
-    now: Final = datetime.datetime.fromisoformat(cast(str, reminder["current_time"]))
-    assert started <= now <= finished
-    assert datetime.datetime.fromisoformat(cast(str, deadline["deadline"])) - now == datetime.timedelta(hours=24)
+    assert (reminder["current_time"], deadline["deadline"]) == ("2026-12-16T10:05:00Z", "2026-12-17T10:05:00Z")
 
 
 OPENAI_DEADLINE: Final = {

@@ -10436,7 +10436,7 @@ async def test_chat_count_sends_the_persistent_setup_only_when_chat_inference_se
                 "model_name": "astra",
                 "litellm_params": {
                     "model": "openai/gpt-6.3-astra",
-                    "api_key": "sk-test",
+                    "api_key": "<API_KEY>",
                     "reasoning_effort": _PERSISTENT_SETTING,
                 },
             }
