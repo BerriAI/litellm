@@ -996,14 +996,15 @@ def test_vertex_reported_api_base_keeps_the_guess_when_the_call_logged_no_url() 
     assert reported == get_api_base(model="vertex_ai/chat-bison", optional_params=deployment)
 
 
-def test_vertex_reported_api_base_names_no_url_on_a_cache_hit_without_a_deployment_api_base() -> None:
+def test_vertex_reported_api_base_keeps_the_guess_on_a_cache_hit_without_a_deployment_api_base() -> None:
     deployment: Final = {"vertex_project": "proj", "vertex_location": "us-central1"}
 
     reported, _ = _call_reported_api_base(
         "vertex_ai/gemini-3.8-flash", "acompletion", deployment, None, cache_hit=True
     )
 
-    assert reported is None
+    assert reported is not None
+    assert reported == get_api_base(model="vertex_ai/gemini-3.8-flash", optional_params=deployment)
 
 
 @pytest.mark.parametrize("base_key", ["api_base", "base_url"])
@@ -1041,26 +1042,44 @@ _GLOBAL_FLASH_URL: Final = (
             "vertex_ai",
             _GLOBAL_FLASH_URL,
         ),
-        (
-            "openai/gpt-5.4-mini",
-            {},
-            "bedrock/us.openai.gpt-6.1-sol",
-            "bedrock",
-            "https://bedrock-runtime.us-east-1.amazonaws.com/model/us.openai.gpt-6.1-sol/converse",
-        ),
     ],
 )
+@pytest.mark.parametrize("fastest_response", [True, "true", 1])
 def test_reported_api_base_of_a_fastest_response_racer_ignores_the_url_another_racer_logged(
-    model: str, deployment: dict[str, str], racer_model: str, racer_provider: str, racer_url: str
+    model: str,
+    deployment: dict[str, str],
+    racer_model: str,
+    racer_provider: str,
+    racer_url: str,
+    fastest_response: object,
 ) -> None:
     shared_logging_obj: Final = _logged_call(racer_model, "acompletion", {}, racer_url, racer_provider)
     shared_logging_obj.pre_call(input=[], api_key="", additional_args={"api_base": racer_url})
-    request: Final[dict[str, object]] = {**deployment, "fastest_response": True}
+    request: Final[dict[str, object]] = {**deployment, "fastest_response": fastest_response}
 
     reported: Final = _reported_api_base_of(shared_logging_obj, model, request)
 
     assert reported is not None
     assert reported == get_api_base(model=model, optional_params=request)
+
+
+@pytest.mark.parametrize("fastest_response", [True, "true", 1])
+def test_bedrock_reported_api_base_of_a_fastest_response_request_names_the_runtime_host_called(
+    fastest_response: object,
+) -> None:
+    model: Final = "bedrock/us.openai.gpt-6.1-sol"
+    deployment: Final = {
+        "api_base": "https://gateway.example.com",
+        "aws_bedrock_runtime_endpoint": "https://runtime.example.com",
+    }
+    logging_obj: Final = _logged_call(model, "acompletion", deployment, None, "bedrock")
+    logging_obj.pre_call(
+        input=[], api_key="", additional_args={"api_base": f"https://runtime.example.com/model/{model}/converse"}
+    )
+
+    reported: Final = _reported_api_base_of(logging_obj, model, {**deployment, "fastest_response": fastest_response})
+
+    assert reported == "https://runtime.example.com"
 
 
 def test_reported_api_base_of_a_provider_without_a_called_url_rule_stays_the_configured_one() -> None:
