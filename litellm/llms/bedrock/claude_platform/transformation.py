@@ -2,7 +2,8 @@ from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import TYPE_CHECKING, Final
 
 import litellm
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig, JsonModeRequest
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig, JsonModeRequest, request_extra_body
+from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
@@ -106,10 +107,13 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
         model: str,
         litellm_params: Mapping[str, object],
     ) -> Mapping[str, object]:
+        fields: Final = request_extra_body(extra_body)
+        if isinstance(fields, AnthropicError):
+            raise fields
         return super().transform_extra_body(
             extra_body=filter_claude_platform_request_body(
-                extra_body,
-                unsupported_override=resolve_unsupported_override(litellm_params, optional_params=extra_body),
+                fields,
+                unsupported_override=resolve_unsupported_override(litellm_params, optional_params=fields),
             ),
             request=request,
             model=model,
