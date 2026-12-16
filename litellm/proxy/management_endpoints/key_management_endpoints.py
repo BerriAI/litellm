@@ -3837,6 +3837,14 @@ async def _write_prepared_key_update_object_permission(
         where={"object_permission_id": upsert.object_permission_id},
         data={"create": upsert.record, "update": upsert.record},
     )
+    return _key_update_pointing_at_object_permission(data_json, upsert)
+
+
+def _key_update_pointing_at_object_permission(
+    data_json: Mapping[str, object], upsert: ObjectPermissionUpsert | None
+) -> Mapping[str, object]:
+    if upsert is None:
+        return data_json
     return MappingProxyType({**data_json, "object_permission_id": upsert.object_permission_id})
 
 
@@ -7433,11 +7441,7 @@ async def _execute_virtual_key_regeneration(
                 prisma_client=prisma_client,
                 user_api_key_cache=user_api_key_cache,
             )
-    update_values: Final = await _write_prepared_key_update_object_permission(
-        data_json=key_update_values,
-        upsert=object_permission_upsert,
-        prisma_client=prisma_client,
-    )
+    update_values: Final = _key_update_pointing_at_object_permission(key_update_values, object_permission_upsert)
     aliasless_key_id: Final = (
         str(uuid.uuid4())
         if key_in_db.key_id is None
@@ -7465,6 +7469,11 @@ async def _execute_virtual_key_regeneration(
 
     async with prisma_client.tx() as tx:
         key_tx: Final = cast("_KeyUpdateTx", tx)  # cast-ok: transaction exposes the same table actions
+        if object_permission_upsert is not None:
+            await key_tx.litellm_objectpermissiontable.upsert(
+                where={"object_permission_id": object_permission_upsert.object_permission_id},
+                data={"create": object_permission_upsert.record, "update": object_permission_upsert.record},
+            )
         updated_token: Final = await _write_key_update_in_tx(
             key_tx,
             hashed_api_key,

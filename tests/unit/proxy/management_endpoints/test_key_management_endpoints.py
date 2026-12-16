@@ -21249,8 +21249,16 @@ async def test_regenerate_key_rejects_an_unusable_soft_budget_before_writing(req
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "request_body",
-    [RegenerateKeyRequest(soft_budget=3.0), RegenerateKeyRequest(grace_period="1h"), None],
-    ids=["soft_budget", "grace_period", "no_body"],
+    [
+        RegenerateKeyRequest(soft_budget=3.0),
+        RegenerateKeyRequest(grace_period="1h"),
+        RegenerateKeyRequest(
+            grace_period="1h",
+            object_permission=LiteLLM_ObjectPermissionBase(vector_stores=["store-from-losing-request"]),
+        ),
+        None,
+    ],
+    ids=["soft_budget", "grace_period", "object_permission", "no_body"],
 )
 async def test_regenerate_key_that_lost_a_concurrent_rotation_writes_nothing(
     request_body: RegenerateKeyRequest | None,
@@ -21263,6 +21271,7 @@ async def test_regenerate_key_that_lost_a_concurrent_rotation_writes_nothing(
     database.tx.return_value.__aexit__ = AsyncMock(return_value=None)
     tx.litellm_verificationtoken.update = AsyncMock(return_value=None)
     tx.litellm_budgettable.create = AsyncMock(return_value=SimpleNamespace(budget_id="new-budget"))
+    database.db.litellm_objectpermissiontable.find_unique = AsyncMock(return_value=None)
 
     with (
         patch(  # test-quality-ok: deterministic token setup, the grace-period and archive writes run for real
@@ -21289,12 +21298,13 @@ async def test_regenerate_key_that_lost_a_concurrent_rotation_writes_nothing(
     grace_table: Final = database.db.litellm_deprecatedverificationtoken
     archive_table: Final = database.db.litellm_deletedverificationtoken
     writes_outside_the_transaction: Final = (
+        database.db.litellm_objectpermissiontable.upsert,
         grace_table.upsert,
         grace_table.create,
         archive_table.create,
         archive_table.create_many,
     )
-    assert [write.await_count for write in writes_outside_the_transaction] == [0, 0, 0, 0]
+    assert [write.await_count for write in writes_outside_the_transaction] == [0, 0, 0, 0, 0]
     assert tx.litellm_deprecatedverificationtoken.upsert.await_count == 0
     assert tx.litellm_deletedverificationtoken.create_many.await_count == 0
 

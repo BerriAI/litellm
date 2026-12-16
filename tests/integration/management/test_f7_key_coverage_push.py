@@ -861,18 +861,32 @@ async def test_regenerate_with_grace_period_inserts_deprecated_row(
 
 async def _race_two_regenerates_with_grace_period(
     client: httpx.AsyncClient, db: ManagementDatabase, seeder: str, cleartext: str
-) -> tuple[list[int], bool, int, int]:
+) -> tuple[list[int], bool, bool, int, int]:
     old_hash: Final = hash_token(cleartext)
+    stores: Final = [f"{old_hash[:12]}-store-from-request-{request}" for request in range(2)]
+    permission: Final = await db.db.litellm_objectpermissiontable.create(data={"vector_stores": []})
+    await db.db.litellm_verificationtoken.update(
+        where={"token": old_hash},
+        data={"object_permission_id": permission.object_permission_id},
+    )
     responses: Final = await asyncio.gather(
         *(
             client.post(
                 "/key/regenerate",
                 headers={"Authorization": f"Bearer {seeder}"},
-                json={"key": cleartext, "grace_period": "1h"},
+                json={
+                    "key": cleartext,
+                    "grace_period": "1h",
+                    "object_permission": {"vector_stores": [store]},
+                },
             )
-            for _ in range(2)
+            for store in stores
         )
     )
+    permission_rows: Final = await db.db.litellm_objectpermissiontable.find_many(
+        where={"vector_stores": {"hasSome": stores}}
+    )
+    await db.db.litellm_objectpermissiontable.delete_many(where={"vector_stores": {"hasSome": stores}})
     rotated: Final = [hash_token(resp.json()["key"]) for resp in responses if resp.status_code == 200]
     grace_row: Final = await db.db.litellm_deprecatedverificationtoken.find_unique(where={"token": old_hash})
     archived: Final = await db.db.litellm_deletedverificationtoken.count(where={"token": old_hash})
@@ -882,6 +896,8 @@ async def _race_two_regenerates_with_grace_period(
     return (
         sorted(resp.status_code for resp in responses),
         grace_row is not None and [grace_row.active_token_id] == rotated,
+        [row.vector_stores for row in permission_rows]
+        == [[store] for store, resp in zip(stores, responses) if resp.status_code == 200],
         archived,
         old_key_call.status_code,
     )
@@ -902,7 +918,7 @@ async def test_concurrent_regenerates_with_grace_period_keep_the_old_key_usable(
             for attempt in range(5)
         ]
 
-    assert outcomes == [([200, 404], True, 1, 200)] * 5
+    assert outcomes == [([200, 404], True, True, 1, 200)] * 5
 
 
 async def test_regenerate_with_invalid_grace_period_format(
