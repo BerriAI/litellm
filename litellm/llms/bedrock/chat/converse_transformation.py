@@ -1341,7 +1341,8 @@ class AmazonConverseConfig(BaseConfig):
                 )
             ) is not None:
                 return flag
-        return True
+        routed_model: Final = model.removeprefix("converse_like/")
+        return routed_model == model or cls._supports_sampling_params(routed_model)
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         from litellm.utils import supports_function_calling
