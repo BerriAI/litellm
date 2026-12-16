@@ -26,7 +26,7 @@ from litellm.types.utils import LlmProviders, TranscriptionResponse, Transcripti
 from litellm.utils import ProviderConfigManager, get_optional_params_transcription
 
 AUDIO_BYTES = b"fake-audio-bytes"
-MALFORMED_DIARIZE_VALUES = ["maybe", "2", 2, 1.5, ["true"], " "]
+MALFORMED_DIARIZE_VALUES = ["maybe", "2", 2, 1.5, ["true"]]
 TRANSCRIPT_TEXT = (
     "Four score and seven years ago our fathers brought forth on this continent, a new nation, "
     "conceived in Liberty, and dedicated to the proposition that all men are created equal. "
@@ -227,25 +227,26 @@ class TestTransformRequest:
             ({"timestamp_granularities": ["segment"]}, {}),
             ({"timestamp_granularities": None, "language": "en"}, {"languageCodes": ("en-US",)}),
             ({"timestamp_granularities": ["word"], "diarize": True}, {"wordTimestamp": True, "diarization": True}),
-            ({"diarize": "TRUE"}, {"wordTimestamp": True, "diarization": True}),
-            ({"diarize": "1"}, {"wordTimestamp": True, "diarization": True}),
-            ({"diarize": 1}, {"wordTimestamp": True, "diarization": True}),
+            ({"timestamp_granularities": ["word"], "diarize": "TRUE"}, {"wordTimestamp": True, "diarization": True}),
+            ({"timestamp_granularities": ["word"], "diarize": 1}, {"wordTimestamp": True, "diarization": True}),
             (
-                {"timestamp_granularities": ["segment"], "language": "en", "diarize": "true"},
+                {"timestamp_granularities": ["word", "segment"], "language": "en", "diarize": "1"},
                 {"languageCodes": ("en-US",), "wordTimestamp": True, "diarization": True},
             ),
+            ({"diarize": "TRUE"}, {}),
+            ({"diarize": 1}, {}),
+            ({"timestamp_granularities": ["segment"], "language": "en", "diarize": "true"}, {"languageCodes": ("en-US",)}),
             ({"timestamp_granularities": ["word"], "diarize": False}, {"wordTimestamp": True}),
             ({"timestamp_granularities": ["word"], "diarize": "False"}, {"wordTimestamp": True}),
             ({"diarize": "false"}, {}),
             ({"timestamp_granularities": ["word"], "diarize": "0"}, {"wordTimestamp": True}),
             ({"diarize": "no"}, {}),
             ({"timestamp_granularities": ["word"], "diarize": ""}, {"wordTimestamp": True}),
+            ({"timestamp_granularities": ["word"], "diarize": " "}, {"wordTimestamp": True}),
             ({"response_format": "text", "diarize": True}, {}),
             ({"response_format": "text", "timestamp_granularities": ["word"], "diarize": "1"}, {"wordTimestamp": True}),
-            (
-                {"response_format": "json", "diarize": True},
-                {"wordTimestamp": True, "diarization": True},
-            ),
+            ({"response_format": "json", "diarize": True}, {}),
+            ({"response_format": "verbose_json", "diarize": True}, {}),
         ],
     )
     def test_word_timestamps_request_diarization_only_when_diarize_is_on(
@@ -573,9 +574,13 @@ class TestDiarizeThroughHandler:
 
     @pytest.mark.parametrize("diarize", [True, "true"])
     def test_diarize_reaches_vertex_as_word_timestamps_with_diarization(self, diarize):
-        body = self._sent_body(diarize=diarize)
+        body = self._sent_body(diarize=diarize, timestamp_granularities=["word"])
         assert set(body) == {"contents", "generationConfig"}
         assert body["generationConfig"] == {"audioTranscriptionConfig": {"wordTimestamp": True, "diarization": True}}
+
+    def test_diarize_on_a_json_reply_reaches_vertex_as_plain_transcription(self):
+        body = self._sent_body(diarize=True, response_format="json")
+        assert body["generationConfig"] == {"audioTranscriptionConfig": {}}
 
     def test_word_timestamps_alone_reach_vertex_without_diarization(self):
         body = self._sent_body(timestamp_granularities=["word"])

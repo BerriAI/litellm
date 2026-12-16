@@ -188,7 +188,7 @@ class _MalformedTranscriptionDiarize:
 
 
 def _transcription_diarize_flag(value: object, drop_params: bool) -> bool | None | _MalformedTranscriptionDiarize:
-    if value is None or value == "":
+    if value is None or (isinstance(value, str) and not value.strip()):
         return None
     parsed: Final = lax_bool(value)
     if parsed is not None or drop_params:
@@ -201,25 +201,25 @@ def _transcription_diarize_flag(value: object, drop_params: bool) -> bool | None
     )
 
 
-def _diarized_json_with_word_timestamps(optional_params: Mapping[str, object]) -> bool:
-    timestamp_granularities: Final = optional_params.get("timestamp_granularities")
-    return (
-        optional_params.get("response_format") == "diarized_json"
-        and isinstance(timestamp_granularities, list)
-        and "word" in timestamp_granularities
-    )
+def requests_word_timestamps(timestamp_granularities: object) -> bool:
+    return isinstance(timestamp_granularities, list) and "word" in timestamp_granularities
 
 
 def requested_transcription_diarization(
-    optional_params: Mapping[str, object], litellm_params: Mapping[str, object], llm_provider: str
+    optional_params: Mapping[str, object],
+    litellm_params: Mapping[str, object],
+    llm_provider: str,
+    word_timestamps: bool,
 ) -> bool:
     flag: Final = _transcription_diarize_flag(
         optional_params.get("diarize"), drop_params=drops_unsupported_params(litellm_params.get("drop_params"))
     )
     if isinstance(flag, _MalformedTranscriptionDiarize):
         raise UnsupportedParamsError(message=flag.message, llm_provider=llm_provider)
-    diarize: Final = _diarized_json_with_word_timestamps(optional_params) if flag is None else flag
-    return diarize and optional_params.get("response_format") != "text"
+    response_format: Final = optional_params.get("response_format")
+    if not word_timestamps or response_format == "text":
+        return False
+    return response_format == "diarized_json" if flag is None else flag
 
 
 class _NamedFile(Protocol):
