@@ -52,6 +52,7 @@ from litellm.proxy.guardrails.guardrail_hooks.headroom.gateway_turn import (
     Failed,
     GatewayOutcome,
     Rewritten,
+    TimedOut,
     Unsupported,
     carries_tool_credentials,
     client_anthropic_beta,
@@ -431,8 +432,6 @@ def _session_affinity(request_data: Mapping[str, object]) -> str | None:
 
 
 def _json_or_none(response: HttpxResponse) -> object:
-    if response.status_code != 200:
-        return None
     try:
         return _json_body(response)
     except ValueError:
@@ -576,7 +575,7 @@ class HeadroomGuardrail(CustomGuardrail):
         unreachable_fallback: str | None = None,
         timeout: float | None = None,
         ccr_retrieval: bool = True,
-        gateway_turn: bool = True,
+        gateway_turn: bool = False,
         compression_mode: HeadroomCompressionMode = "lossless",
         async_handler: AsyncHTTPHandler | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -798,10 +797,12 @@ class HeadroomGuardrail(CustomGuardrail):
         """Sends Headroom the provider request as the caller sent it and applies the request Headroom returns.
 
         None sends the request down the row path: a request with no caller is the auto-router's scratch
-        request, a Headroom that 4xxs the turn predates it, and a guardrail scoped away from system or tool
-        rows, or a tool carrying credentials, must not reach Headroom whole. A failed turn goes to the row path
-        too, which blocks or forwards it as a failed row call would, without calling Headroom again. A 4xx or a
-        failed turn sends later requests down the row path for a while, so a hung Headroom stalls one request
+        request, a Headroom that 4xxs the turn predates it (a 413 rejects only that request), and a guardrail
+        scoped away from system or tool rows, or a tool carrying credentials, must not reach Headroom whole. A
+        failed turn goes to the row path too, which blocks or forwards it as a failed row call would, without
+        calling Headroom again. A turn Headroom timed out compressing twice goes on uncompressed, as Headroom's
+        per-message compression answers a timeout. A 4xx, a timed out, or a failed turn sends later requests
+        down the row path for a while, so a hung Headroom stalls one request
         per pause instead of every one, and when the pause ends one request tries the turn while the rest wait
         for its answer on the row path. The inputs returned keep the same structured_messages object and carry
         no texts or tools, so no translation handler writes over the rewritten request.
@@ -831,6 +832,8 @@ class HeadroomGuardrail(CustomGuardrail):
         outcome: Final = await self._gateway_turn(payload, _session_affinity(request_data), row_key)
         end_time: Final = time.time()
         match outcome:
+            case Unsupported(status_code=413):
+                return None
             case Unsupported(status_code=status_code):
                 self._gateway_turn_retry_at = self._clock() + _GATEWAY_TURN_RETRY_SECONDS
                 verbose_proxy_logger.warning(
@@ -851,6 +854,22 @@ class HeadroomGuardrail(CustomGuardrail):
                     _GATEWAY_TURN_RETRY_SECONDS,
                 )
                 return _GatewayTurnFailed(outcome, start_time, end_time)
+            case TimedOut(detail=detail):
+                self._gateway_turn_retry_at = self._clock() + _GATEWAY_TURN_RETRY_SECONDS
+                verbose_proxy_logger.warning(
+                    "Headroom at %s timed out compressing the gateway turn, so the request goes on uncompressed "
+                    "and requests use row compression for the next %d seconds.",
+                    self.headroom_api_base,
+                    _GATEWAY_TURN_RETRY_SECONDS,
+                )
+                self._record_outcome(
+                    request_data,
+                    "success",
+                    {"compression_skipped": True, "skip_reason": "compression_timeout", **detail},
+                    start_time,
+                    end_time,
+                )
+                return GenericGuardrailAPIInputs(structured_messages=inputs["structured_messages"])
             case Rewritten(body=body, anthropic_beta=anthropic_beta, stats=stats):
                 self._gateway_turn_retry_at = 0.0
                 rewrites, dropped = request_rewrites(payload, body)

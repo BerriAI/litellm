@@ -43,19 +43,22 @@ class HeadroomGuardrailConfigModel(GuardrailConfigModel[BaseModel]):
         description="Inject the Headroom retrieval tool for hashes declared by the compression service.",
     )
     gateway_turn: bool = Field(
-        default=True,
+        default=False,
         description=(
-            "Send Headroom the whole provider request and forward the request it returns, which keeps the "
-            "provider's prompt cache warm and reaches Claude Code and Codex traffic. Needs headroom-ai 0.44.0 "
-            "or later; an older Headroom is detected and served by per-message compression instead."
+            "Off by default. Send Headroom the whole provider request and forward the request it returns, which "
+            "keeps the provider's prompt cache warm and reaches Claude Code and Codex traffic, so it suits routes "
+            "with prompt caching. Every request then calls Headroom, so a hung Headroom delays each worker's "
+            "requests by `timeout` until the call is paused. Needs headroom-ai 0.44.0 or later; an older Headroom "
+            "is detected and served by per-message compression instead."
         ),
     )
     compression_mode: HeadroomCompressionMode = Field(
         default="lossless",
         description=(
-            "How Headroom compresses the gateway turn. 'lossless' never loses information, so it mostly shrinks "
-            "tool schemas and leaves tool output as is. 'lossy_inline' also summarizes tool output, saving far "
-            "more, with no way for the model to get the original back."
+            "How Headroom compresses the gateway turn. 'lossless' keeps messages and tool output as sent and "
+            "shrinks tool definitions by removing annotations such as examples, titles and deprecation flags. "
+            "'lossy_inline' also summarizes tool output, saving far more but able to change answers, with no way "
+            "for the model to get the original back."
         ),
     )
 

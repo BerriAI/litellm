@@ -48,7 +48,12 @@ class Failed:
     detail: Mapping[str, object]
 
 
-GatewayOutcome: TypeAlias = Rewritten | Unsupported | Failed
+@dataclass(frozen=True, slots=True)
+class TimedOut:
+    detail: Mapping[str, object]
+
+
+GatewayOutcome: TypeAlias = Rewritten | Unsupported | Failed | TimedOut
 
 
 def _count(value: object) -> int | float | None:
@@ -146,7 +151,14 @@ def _anthropic_beta(headers: object) -> str | None:
     return next((value for value in values if isinstance(value, str) and value.strip()), None)
 
 
+def _error_type(answer: object) -> object:
+    error: Final = as_str_mapping((as_str_mapping(answer) or {}).get("error"))
+    return error.get("type") if error else None
+
+
 def read_answer(status_code: int, text: str, answer: object, row_key: str) -> GatewayOutcome:
+    if status_code == 503 and _error_type(answer) == "compression_timeout":
+        return TimedOut({"status_code": status_code, "body": text[:500]})
     if status_code >= 500 or 300 <= status_code < 400:
         return Failed("Headroom compression service returned an error", {"status_code": status_code, "body": text})
     if status_code >= 400:
@@ -159,16 +171,18 @@ def read_answer(status_code: int, text: str, answer: object, row_key: str) -> Ga
     body: Final = as_str_mapping(fields.get("body"))
     rows: Final = body.get(row_key) if body else None
     if body is None or not isinstance(rows, list) or not rows:
-        return Failed("Headroom gateway turn answered without the request's rows", {"body": text[:500]})
+        return Unsupported(status_code)
     return Rewritten(body, _anthropic_beta(fields.get("headers")), compression_stats(fields))
 
 
 def request_rewrites(
     payload: Mapping[str, object], body: Mapping[str, object]
 ) -> tuple[Mapping[str, object], tuple[str, ...]]:
-    """Headroom leaves out a key it dropped on purpose, such as a tool_choice naming a tool it deferred."""
+    """Headroom leaves out a tool_choice naming a tool it deferred. Any other key it leaves out stays as sent."""
     sent: Final = tuple(key for key in _REWRITABLE_KEYS if key in payload)
-    return {key: body[key] for key in sent if key in body}, tuple(key for key in sent if key not in body)
+    return {key: body[key] for key in sent if key in body}, tuple(
+        key for key in sent if key == "tool_choice" and key not in body
+    )
 
 
 def extra_headers_with_beta(existing: object, beta: str | None) -> Mapping[str, object] | None:

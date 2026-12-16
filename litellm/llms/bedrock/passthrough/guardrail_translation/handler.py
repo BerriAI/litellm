@@ -14,7 +14,7 @@ from pydantic import InstanceOf, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object, subscript
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, decoded_json_object, subscript
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
@@ -38,6 +38,7 @@ from litellm.llms.bedrock.chat.converse_to_openai import (
     converse_tools,
     parse_converse_request,
 )
+from litellm.llms.bedrock.common_utils import get_anthropic_beta_from_headers
 from litellm.llms.bedrock.passthrough.guardrail_translation.structured_edits import (
     Edit,
     ReplacedTools,
@@ -123,6 +124,15 @@ def _request_data_rewrites(
         },
         tuple(key for key in sent if key not in request_data),
     )
+
+
+def _anthropic_betas_with(body_betas: object, extra_headers: object) -> tuple[str, ...] | None:
+    """Bedrock invoke reads Anthropic betas from the body, so a beta a guardrail adds as a header goes there"""
+    added: Final = tuple(beta for beta in get_anthropic_beta_from_headers(as_str_mapping(extra_headers) or {}) if beta)
+    if not added:
+        return None
+    existing: Final = (beta for beta in as_object_list(body_betas) or () if isinstance(beta, str))
+    return tuple(dict.fromkeys((*existing, *added)))
 
 
 def _is_well_formed_message(message: object) -> bool:
@@ -1421,6 +1431,7 @@ class BedrockPassthroughGuardrailHandler(BaseTranslation):
                 body_as_sent: Final = {
                     key: value for key, value in anthropic_body.items() if request_data.get(key) is value
                 }
+                headers_as_sent: Final = request_data.get("extra_headers")
                 await AnthropicMessagesHandler().process_input_messages(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
                     data=anthropic_body,
                     guardrail_to_apply=guardrail_to_apply,
@@ -1429,7 +1440,12 @@ class BedrockPassthroughGuardrailHandler(BaseTranslation):
                     keep_cache_control=True,
                 )
                 rewrites, dropped = _request_data_rewrites(body_as_sent, request_data)
-                anthropic_body.update(rewrites)
+                betas: Final = (
+                    _anthropic_betas_with(anthropic_body.get("anthropic_beta"), request_data.get("extra_headers"))
+                    if request_data.get("extra_headers") is not headers_as_sent
+                    else None
+                )
+                anthropic_body.update({**rewrites, **({"anthropic_beta": list(betas)} if betas else {})})
                 for key in dropped:
                     _ = anthropic_body.pop(key, None)
                 return passthrough_request
