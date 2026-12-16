@@ -8,7 +8,7 @@ import json
 import time
 import traceback
 import uuid
-from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
@@ -3861,6 +3861,8 @@ _MANAGED_WS_SKIP_KWARGS: Final[frozenset[str]] = frozenset(
 )
 
 _WARMUP_RESPONSE_ID_PREFIX: Final = "resp_warmup_"
+# A warmup is answered without a provider call, so no quota or rate limit slows a client that keeps sending them.
+_MAX_RETAINED_WARMUP_FRAME_CHARS: Final = 8_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -3951,6 +3953,7 @@ class ManagedResponsesWebSocketHandler:
         self._session_history: dict[str, list[dict[str, object]]] = {}
         self._cut_off_call_ids: Mapping[str, frozenset[str]] = MappingProxyType({})
         self._warmup_turns: Mapping[str, _WarmupTurn] = MappingProxyType({})
+        self._retained_warmup_frame_chars: int = 0
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -4111,6 +4114,22 @@ class ManagedResponsesWebSocketHandler:
             return nested
         return {k: v for k, v in msg_obj.items() if k != "type"}
 
+    def _warmup_chain(self, response_id: str | None) -> _WarmupTurn:
+        """Everything the warmups ending at *response_id* carried, oldest first, and the response the first of them
+        continued from."""
+        newest_first: Final = tuple(self._warmups_ending_at(response_id))
+        return _WarmupTurn(
+            input=tuple(chain.from_iterable(warmup.input for warmup in reversed(newest_first))),
+            previous_response_id=newest_first[-1].previous_response_id if newest_first else response_id,
+        )
+
+    def _warmups_ending_at(self, response_id: str | None) -> Iterator[_WarmupTurn]:
+        link: str | None = response_id  # rebind-ok: walks back one warmup per pass
+        while link is not None and self._is_warmup_response_id(link):
+            warmup = self._warmup_turns.get(_original_response_id(link), _WarmupTurn())
+            yield warmup
+            link = warmup.previous_response_id
+
     def _without_warmup_link(self, msg_obj: _MutableJsonObject) -> _MutableJsonObject:
         """Swap a ``previous_response_id`` naming a warmup for what that warmup carried: its input, ahead of this
         frame's own, and the response it continued from. The frame then gets the same quota, guardrail, and history
@@ -4119,7 +4138,7 @@ class ManagedResponsesWebSocketHandler:
         previous_response_id: Final = _optional_str(params.get("previous_response_id"))
         if previous_response_id is None or not self._is_warmup_response_id(previous_response_id):
             return msg_obj
-        warmup: Final = self._warmup_turns.get(_original_response_id(previous_response_id), _WarmupTurn())
+        warmup: Final = self._warmup_chain(previous_response_id)
         turn: Final[Mapping[str, object]] = {
             **{key: value for key, value in params.items() if key != "previous_response_id"},
             **({"previous_response_id": warmup.previous_response_id} if warmup.previous_response_id else {}),
@@ -4418,19 +4437,27 @@ class ManagedResponsesWebSocketHandler:
         parsed: Final = await self._parse_message(raw_message)
         if parsed is None:
             return
-        msg_obj: Final = self._without_warmup_link(parsed)
 
         # generate=false is a prompt-cache warmup hint (sent by codex prewarm).
         # Native provider sockets handle it server-side, but there is no HTTP
         # equivalent. Managed providers must synthesize a completion so clients
         # like Codex can proceed.
-        if self._is_warmup_frame(msg_obj):
+        if self._is_warmup_frame(parsed):
+            if self._retained_warmup_frame_chars + len(raw_message) > _MAX_RETAINED_WARMUP_FRAME_CHARS:
+                await self._send_error(
+                    400,
+                    "This connection already holds as much generate=false input as it can. Open a new connection.",
+                    "invalid_request_error",
+                )
+                return
+            self._retained_warmup_frame_chars += len(raw_message)
             try:
-                await self._send_warmup_ack(msg_obj)
+                await self._send_warmup_ack(parsed)
             except Exception as exc:
                 verbose_logger.debug("ManagedResponsesWS: error sending warmup ack: %s", exc)
             return
 
+        msg_obj: Final = self._without_warmup_link(parsed)
         turn_message: Final = raw_message if msg_obj is parsed else json.dumps(msg_obj)
         try:
             quota_refunds: Final = await _enforce_frame_project_quota(

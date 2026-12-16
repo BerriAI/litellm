@@ -63,7 +63,7 @@ if TYPE_CHECKING:
 
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.responses.streaming_iterator import GuardedResponsesWsFrame, ResponsesWsTurnAdmission
+    from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler, ResponsesWsTurnAdmission
     from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
 
 
@@ -225,32 +225,16 @@ _USER_TURN: Final[dict[str, object]] = {
 }
 
 
-async def _provider_call_after_warmups(
-    monkeypatch: pytest.MonkeyPatch,
-    warmups: list[dict[str, object]],
-    guard: "Callable[[str], Awaitable[GuardedResponsesWsFrame]]",
-) -> dict[str, object]:
-    """Send each warmup chained to the one before it, then one generating turn chained to the last, and return what
-    that turn passed to ``litellm.aresponses``."""
-    import litellm
+async def _no_events() -> AsyncIterator[object]:
+    return
+    yield
+
+
+def _managed_handler_on(websocket: MagicMock, guard: AsyncMock | None = None) -> "ManagedResponsesWebSocketHandler":
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
 
-    sent_to_provider: Final[dict[str, object]] = {}
-
-    async def fake_aresponses(*args: object, **kwargs: object) -> AsyncIterator[object]:
-        sent_to_provider.update(kwargs)
-
-        async def _empty() -> AsyncIterator[object]:
-            return
-            yield
-
-        return _empty()
-
-    monkeypatch.setattr(litellm, "aresponses", fake_aresponses)
-    websocket: Final = MagicMock()
-    websocket.send_text = AsyncMock()
-    handler: Final = ManagedResponsesWebSocketHandler(
+    return ManagedResponsesWebSocketHandler(
         websocket=websocket,
         model="bedrock_mantle/openai.gpt-5.5",
         logging_obj=Logging(
@@ -266,29 +250,17 @@ async def _provider_call_after_warmups(
         frame_guard=guard,
     )
 
-    def chained_to_last_ack(params: dict[str, object]) -> dict[str, object]:
+
+def _frame_chained_to_last_ack(websocket: MagicMock, params: Mapping[str, object]) -> str:
+    def chained(turn: Mapping[str, object]) -> Mapping[str, object]:
         if not websocket.send_text.call_args_list:
-            return params
-        return {
-            "previous_response_id": json.loads(websocket.send_text.call_args_list[-1].args[0])["response"]["id"],
-            **params,
-        }
+            return turn
+        return {"previous_response_id": json.loads(websocket.send_text.call_args.args[0])["response"]["id"], **turn}
 
-    def frame(params: dict[str, object]) -> str:
-        nested: Final = params.get("response")
-        chained: Final = (
-            {"response": chained_to_last_ack(nested)} if isinstance(nested, dict) else chained_to_last_ack(params)
-        )
-        return json.dumps({"type": "response.create", **chained})
-
-    for warmup in warmups:
-        nested = warmup.get("response")
-        await handler._process_response_create(
-            frame({"response": {**nested, "generate": False}} if isinstance(nested, dict) else {**warmup, "generate": False})
-        )
-    turn: Final[dict[str, object]] = {"input": [_USER_TURN]}
-    await handler._process_response_create(frame({"response": turn} if "response" in warmups[-1] else turn))
-    return sent_to_provider
+    nested: Final = params.get("response")
+    return json.dumps(
+        {"type": "response.create", **({"response": chained(nested)} if isinstance(nested, dict) else chained(params))}
+    )
 
 
 class TestManagedWebSocketHandlerIntegration:
@@ -1210,19 +1182,53 @@ class TestManagedWebSocketHandlerIntegration:
         expected_input: list[dict[str, object]],
         expected_previous_response_id: str | None,
     ) -> None:
+        import litellm
         from litellm.responses.streaming_iterator import GuardedResponsesWsFrame
 
-        guarded_frames: Final[list[dict[str, object]]] = []
+        aresponses: Final = AsyncMock(side_effect=lambda **_: _no_events())
+        monkeypatch.setattr(litellm, "aresponses", aresponses)
+        guard: Final = AsyncMock(side_effect=lambda frame: GuardedResponsesWsFrame(frame=frame))
+        websocket: Final = MagicMock(send_text=AsyncMock())
+        handler: Final = _managed_handler_on(websocket, guard)
 
-        async def guard(frame: str) -> GuardedResponsesWsFrame:
-            guarded_frames.append(json.loads(frame))
-            return GuardedResponsesWsFrame(frame=frame)
+        for warmup in warmups:
+            nested = warmup.get("response")
+            await handler._process_response_create(
+                _frame_chained_to_last_ack(
+                    websocket,
+                    {"response": {**nested, "generate": False}}
+                    if isinstance(nested, dict)
+                    else {**warmup, "generate": False},
+                )
+            )
+        turn: Final[dict[str, object]] = {"input": [_USER_TURN]}
+        await handler._process_response_create(
+            _frame_chained_to_last_ack(websocket, {"response": turn} if "response" in warmups[-1] else turn)
+        )
 
-        sent_to_provider: Final = await _provider_call_after_warmups(monkeypatch, warmups, guard)
-
+        sent_to_provider: Final = aresponses.call_args.kwargs
         assert sent_to_provider.get("input") == expected_input
         assert sent_to_provider.get("previous_response_id") == expected_previous_response_id
-        assert [(frame.get("response") or frame)["input"] for frame in guarded_frames] == [expected_input]
+        guarded: Final = [json.loads(call.args[0]) for call in guard.call_args_list]
+        assert [(frame.get("response") or frame)["input"] for frame in guarded] == [expected_input]
+
+    @pytest.mark.asyncio
+    async def test_warmups_stop_being_acknowledged_once_the_connection_holds_its_limit_of_them(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.responses import streaming_iterator
+
+        warmup: Final = json.dumps({"type": "response.create", "generate": False, "input": [_BASE_INSTRUCTIONS]})
+        monkeypatch.setattr(streaming_iterator, "_MAX_RETAINED_WARMUP_FRAME_CHARS", 2 * len(warmup))
+        websocket: Final = MagicMock(send_text=AsyncMock())
+        handler: Final = _managed_handler_on(websocket)
+
+        for _ in range(3):
+            await handler._process_response_create(warmup)
+
+        sent: Final = [json.loads(call.args[0]) for call in websocket.send_text.call_args_list]
+        assert [event["type"] for event in sent] == [*["response.created", "response.completed"] * 2, "error"]
+        assert sent[-1]["status"] == 400
 
 
 class TestChunkTransformation:
