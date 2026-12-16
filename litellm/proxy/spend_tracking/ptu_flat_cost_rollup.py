@@ -36,6 +36,7 @@ from litellm.constants import (
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.ptu_pricing import ptu_terms
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import POD_LOCK_TARGET
+from litellm.proxy.db.db_transaction_queue.spend_log_cleanup import daily_spend_rollups_pruned_before
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner
 from litellm.proxy.spend_tracking.ptu_feature_flag import is_ptu_cost_attribution_enabled
 from litellm.repositories.model_repository import ModelRepository
@@ -603,6 +604,16 @@ def _backfill_window(ptu_models: tuple[PTUModel, ...], end: date) -> tuple[date,
     return tuple(start + timedelta(days=offset) for offset in range((end - start).days + 1))
 
 
+def _days_not_pruned(days: tuple[date, ...], pruned_before: str | None) -> tuple[date, ...]:
+    """``days`` from ``pruned_before`` on, the day before which ``maximum_daily_spend_retention_period``
+    deleted the daily rows: a day with no sentinel row there may have been priced and pruned, and pricing
+    it again would restate it under today's config every night."""
+    if pruned_before is None:
+        return days
+    kept_from: Final = date.fromisoformat(pruned_before)
+    return tuple(day for day in days if day >= kept_from)
+
+
 def _unpriced_deployment_days(
     ptu_models: tuple[PTUModel, ...], days: tuple[date, ...], priced: frozenset[tuple[str, str]]
 ) -> Iterator[_DeploymentDay]:
@@ -663,12 +674,19 @@ async def run_ptu_flat_cost_backfill(
         return BackfillResult(start=end, end=end, days_scanned=0, rows_written=0)
 
     ptu_models: Final = (await _load_ptu_models(prisma_client, router=router)).models
-    days: Final = _backfill_window(ptu_models, end)
+    window: Final = _backfill_window(ptu_models, end)
+
+    if not window:
+        return BackfillResult(start=end, end=end, days_scanned=0, rows_written=0)
+
+    # The cleanup records the pruned-before day before it deletes a row, so reading that day after the sentinel
+    # rows sees the day of every delete this lookup could have seen.
+    priced: Final = await _existing_sentinel_keys(prisma_client, start=window[0], end=window[-1])
+    days: Final = _days_not_pruned(window, await daily_spend_rollups_pruned_before(prisma_client))
 
     if not days:
         return BackfillResult(start=end, end=end, days_scanned=0, rows_written=0)
 
-    priced: Final = await _existing_sentinel_keys(prisma_client, start=days[0], end=days[-1])
     missing: Final = tuple(_unpriced_deployment_days(ptu_models, days, priced))
     if not missing:
         return BackfillResult(start=days[0], end=days[-1], days_scanned=len(days), rows_written=0)

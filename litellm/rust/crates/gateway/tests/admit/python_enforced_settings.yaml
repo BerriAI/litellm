@@ -15,6 +15,7 @@ config:
     maximum_autorouter_session_retention_period: 7d
     maximum_health_check_retention_period: 7d
     maximum_daily_tag_spend_retention_period: 90d
+    maximum_daily_spend_retention_period: 90d
     maximum_spend_logs_size: 10GB
     maximum_spend_logs_cleanup_cron: 0 3 * * *
     maximum_spend_logs_cleanup_target_size: 5GB

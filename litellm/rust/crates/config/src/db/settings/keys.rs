@@ -88,6 +88,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "max_request_size_mb",
     "max_response_size_mb",
     "maximum_autorouter_session_retention_period",
+    "maximum_daily_spend_retention_period",
     "maximum_daily_tag_spend_retention_period",
     "maximum_health_check_retention_period",
     "maximum_spend_logs_cleanup_batch_size",
