@@ -331,7 +331,7 @@ def test_plugin_proxy_copies_the_callers_trace_context_only_while_the_proxy_hono
     is_otel_v2_enabled.cache_clear()
     litellm.in_memory_llm_clients_cache.flush_cache()
     register_plugins_from_config({"plugins": [{"name": "p", "url": "http://plugin.example"}]})
-    upstream = respx_mock.post("http://plugin.example/items?page=2").respond(text="plugin says hi")
+    upstream: Final = respx_mock.post("http://plugin.example/items?page=2").respond(text="plugin says hi")
     trace_context: Final = {
         "traceparent": "00-11111111111111111111111111111111-2222222222222222-01",
         "tracestate": "vendor=caller",
@@ -339,7 +339,7 @@ def test_plugin_proxy_copies_the_callers_trace_context_only_while_the_proxy_hono
     }
 
     try:
-        response = asyncio.run(
+        response: Final = asyncio.run(
             plugin_proxy(
                 "p",
                 "items",
@@ -352,7 +352,7 @@ def test_plugin_proxy_copies_the_callers_trace_context_only_while_the_proxy_hono
         litellm.in_memory_llm_clients_cache.flush_cache()
         is_otel_v2_enabled.cache_clear()
 
-    forwarded = upstream.calls[0].request
+    forwarded: Final = upstream.calls[0].request
     assert response.status_code == 200
     assert forwarded.headers["x-trace-id"] == "t-1"
     assert {name: forwarded.headers[name] for name in trace_context if name in forwarded.headers} == (
@@ -376,7 +376,7 @@ def test_plugin_proxy_sends_the_proxy_trace_in_place_of_a_caller_trace_it_ignore
     is_otel_v2_enabled.cache_clear()
     litellm.in_memory_llm_clients_cache.flush_cache()
     register_plugins_from_config({"plugins": [{"name": "p", "url": "http://plugin.example"}]})
-    upstream = respx_mock.post("http://plugin.example/items?page=2").respond(text="plugin says hi")
+    upstream: Final = respx_mock.post("http://plugin.example/items?page=2").respond(text="plugin says hi")
     request_span: Final = TracerProvider().get_tracer("plugin-proxy-test").start_span("POST /plugin-proxy")
     caller_trace: Final = {
         "traceparent": "00-11111111111111111111111111111111-2222222222222222-01",
@@ -386,7 +386,7 @@ def test_plugin_proxy_sends_the_proxy_trace_in_place_of_a_caller_trace_it_ignore
 
     try:
         with trace.use_span(request_span, end_on_exit=True):
-            response = asyncio.run(
+            response: Final = asyncio.run(
                 plugin_proxy(
                     "p",
                     "items",
@@ -400,7 +400,7 @@ def test_plugin_proxy_sends_the_proxy_trace_in_place_of_a_caller_trace_it_ignore
         is_otel_v2_enabled.cache_clear()
 
     proxy: Final = request_span.get_span_context()
-    forwarded = upstream.calls[0].request
+    forwarded: Final = upstream.calls[0].request
     assert response.status_code == 200
     assert {name: forwarded.headers[name] for name in caller_trace if name in forwarded.headers} == {
         "traceparent": f"00-{proxy.trace_id:032x}-{proxy.span_id:016x}-{proxy.trace_flags:02x}"

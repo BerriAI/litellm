@@ -336,9 +336,10 @@ async def plugin_proxy(
     # Strip caller credentials and hop-by-hop headers from forwarded request
     strip: Final = _request_strip_headers()
     copied: Final = without_ignored_caller_trace_context(request.headers)
-    forward_headers: Final = {k: v for k, v in copied.items() if k.lower() not in strip}
-    if "traceparent" in request.headers and "traceparent" not in copied:
-        forward_headers.update(the_proxy_trace_context())
+    proxy_trace: Final[Mapping[str, str]] = (
+        the_proxy_trace_context() if "traceparent" in request.headers and "traceparent" not in copied else {}
+    )
+    forward_headers: Final = {**{k: v for k, v in copied.items() if k.lower() not in strip}, **proxy_trace}
 
     # Inject plugin's own credential as upstream auth (if configured)
     plugin_key: Final = plugin.plugin_key
