@@ -78,7 +78,7 @@ describe("EntityUsageExportModal PDF export", () => {
       />,
     );
 
-    await user.click(screen.getByRole("radio", { name: /Day-by-day by team and model/i }));
+    await user.click(screen.getByRole("radio", { name: /Day-by-day by team and model Daily/i }));
     await user.click(screen.getByRole("checkbox", { name: /Include key and user metadata/i }));
     await user.click(screen.getByRole("combobox"));
     await user.click(await screen.findByRole("option", { name: /PDF/ }));

@@ -17,6 +17,7 @@ import pytest
 from fastapi import FastAPI
 from integration.spend._daily_activity_fixtures import (
     seed_daily_activity_fixture,
+    seed_daily_model_group_fixture,
     seed_daily_tag_activity_fixture,
     seed_daily_tag_float_tie_fixture,
     seed_daily_team_exclusion_fixture,
@@ -49,6 +50,7 @@ from litellm.types.repositories.daily_activity import (
     DailyActivityProxyReads,
     DailyActivityScope,
     DailyActivityTable,
+    ExportRow,
     ExportType,
     KeyMetadataRow,
     SpendLogsWindow,
@@ -115,6 +117,7 @@ async def _daily_activity_database(
     include_team_unassigned_activity: bool = False,
     include_team_exclusion_activity: bool = False,
     include_user_page_activity: bool = False,
+    include_model_group_activity: bool = False,
 ) -> AsyncIterator[Prisma]:
     schema: Final = f"integration_{uuid.uuid4().hex}"
     url: Final = os.environ["DATABASE_URL"]
@@ -139,6 +142,8 @@ async def _daily_activity_database(
                     seed_daily_team_exclusion_fixture(connection, schema=schema)
                 if include_user_page_activity:
                     seed_daily_user_page_fixture(connection, schema=schema)
+                if include_model_group_activity:
+                    seed_daily_model_group_fixture(connection, schema=schema)
             scoped_url: Final = _scoped_url(url, schema)
             database: Final = Prisma(
                 datasource={"url": scoped_url + ("&connection_limit=1" if single_connection else "")}, http=http
@@ -810,6 +815,43 @@ async def test_team_exclusion_keeps_null_and_empty_entity_rows() -> None:
         daily: Final = await repository.daily_rows(scope, page=1, page_size=10)
         assert daily.total_count == 3
         assert {row.api_key for row in daily.rows} == {"key-excluded-null", "key-excluded-empty", "key-excluded-normal"}
+
+
+@pytest.mark.asyncio
+async def test_model_group_export_sums_each_group_per_day_across_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(constants, "USAGE_EXPORT_BATCH_SIZE", 2)
+    async with _daily_activity_database(include_model_group_activity=True) as database:
+        scope: Final = DailyActivityScope(
+            table=DailyActivityTable.USER,
+            entity_id_field="user_id",
+            entity_ids=None,
+            exclude_entity_ids=(),
+            api_keys=None,
+            start_date="2026-06-01",
+            end_date="2026-06-02",
+            model=None,
+            timezone_offset_minutes=None,
+        )
+
+        async def collect() -> tuple[ExportRow, ...]:
+            return tuple(
+                [
+                    row
+                    async for row in _repository(database).export_rows(
+                        scope, export_type=ExportType.DAILY_WITH_MODEL_GROUPS
+                    )
+                ]
+            )
+
+        rows: Final = await asyncio.wait_for(collect(), timeout=30)
+
+    assert tuple((row.date, row.entity_id, row.model_group, row.model, row.spend) for row in rows) == (
+        ("2026-06-01", "user-1", "chat", None, 33.0),
+        ("2026-06-01", "user-1", "fast", None, 4.0),
+        ("2026-06-01", "user-2", "chat", None, 2.0),
+        ("2026-06-01", "user-2", "embed-x", None, 8.0),
+        ("2026-06-02", "user-1", "chat", None, 16.0),
+    )
 
 
 @pytest.mark.asyncio

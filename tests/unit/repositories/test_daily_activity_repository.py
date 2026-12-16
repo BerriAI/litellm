@@ -117,6 +117,7 @@ def _export_row(api_key: str | None) -> dict[str, object]:
         "user_id": None,
         "user_email": None,
         "model": None,
+        "model_group": None,
         "spend": 1.0,
         "flat_cost": 0.0,
         "prompt_tokens": 10,

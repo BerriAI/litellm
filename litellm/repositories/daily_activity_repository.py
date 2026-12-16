@@ -272,18 +272,25 @@ def _with_redacted_metadata(row: ExportRow) -> ExportRow:
     )
 
 
+def _export_group_key(row: ExportRow, export_type: ExportType) -> str | None:
+    match export_type:
+        case ExportType.DAILY:
+            return None
+        case ExportType.DAILY_WITH_KEYS:
+            return row.api_key
+        case ExportType.DAILY_WITH_MODELS:
+            return row.model
+        case ExportType.DAILY_WITH_MODEL_GROUPS:
+            return row.model_group
+        case ExportType.DAILY_WITH_USERS:
+            return row.user_id
+        case _:
+            assert_never(export_type)
+
+
 def _next_export_cursor(batch: tuple[ExportRow, ...], export_type: ExportType) -> ExportCursor:
     last: Final = batch[-1]
-    cursor_key: Final = (
-        last.api_key
-        if export_type is ExportType.DAILY_WITH_KEYS
-        else last.model
-        if export_type is ExportType.DAILY_WITH_MODELS
-        else last.user_id
-        if export_type is ExportType.DAILY_WITH_USERS
-        else ""
-    )
-    return ExportCursor(date=last.date, entity_id=last.entity_id, group_key=cursor_key or "")
+    return ExportCursor(date=last.date, entity_id=last.entity_id, group_key=_export_group_key(last, export_type) or "")
 
 
 @dataclass(frozen=True, slots=True)

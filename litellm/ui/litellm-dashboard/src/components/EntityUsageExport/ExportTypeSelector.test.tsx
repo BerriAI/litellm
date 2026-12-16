@@ -17,7 +17,8 @@ describe("ExportTypeSelector", () => {
     renderWithProviders(<ExportTypeSelector value="daily" onChange={vi.fn()} entityType="team" />);
     expect(screen.getByText(/Day-by-day breakdown by team$/)).toBeInTheDocument();
     expect(screen.getByText(/Day-by-day breakdown by team and key/)).toBeInTheDocument();
-    expect(screen.getByText(/Day-by-day by team and model/)).toBeInTheDocument();
+    expect(screen.getByText(/Day-by-day by team and model$/)).toBeInTheDocument();
+    expect(screen.getByText(/Day-by-day by team and model group$/)).toBeInTheDocument();
   });
 
   it("should display the correct entity type for different entities", () => {
@@ -48,7 +49,17 @@ describe("ExportTypeSelector", () => {
 
   it("should have the correct radio checked", () => {
     renderWithProviders(<ExportTypeSelector value="daily_with_models" onChange={vi.fn()} entityType="team" />);
-    expect(screen.getByRole("radio", { name: /Day-by-day by team and model/i })).toBeChecked();
+    expect(screen.getByRole("radio", { name: /Day-by-day by team and model Daily/i })).toBeChecked();
+  });
+
+  it("should call onChange with daily_with_model_groups when the model group scope is selected", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    renderWithProviders(<ExportTypeSelector value="daily" onChange={onChange} entityType="user" />);
+
+    await user.click(screen.getByRole("radio", { name: /Day-by-day by user and model group/i }));
+
+    expect(onChange).toHaveBeenCalledWith("daily_with_model_groups");
   });
 
   it("should offer the per-user scope for teams and call onChange with daily_with_users", async () => {
@@ -71,7 +82,7 @@ describe("ExportTypeSelector", () => {
       screen.getByRole("radio", { name: /Day-by-day breakdown by user Daily metrics for each user$/i }),
     ).toBeInTheDocument();
     expect(screen.getByRole("radio", { name: /Day-by-day breakdown by user and key/i })).toBeInTheDocument();
-    expect(screen.getByRole("radio", { name: /Day-by-day by user and model/i })).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: /Day-by-day by user and model Daily/i })).toBeInTheDocument();
   });
 
   it("should offer the per-user scope for tags", () => {
