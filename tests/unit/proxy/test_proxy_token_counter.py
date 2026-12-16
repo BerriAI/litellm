@@ -6590,6 +6590,56 @@ class _CountTokensPeer:
         return httpx.Response(self._status_code, json=dict(self._reply), request=request)
 
 
+@pytest.mark.asyncio
+async def test_a_claude_on_google_cloud_count_is_googles_count_for_the_deployments_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.proxy.anthropic_endpoints.endpoints as anthropic_endpoints
+    import litellm.proxy.proxy_server as proxy_server
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "<ANTHROPIC_API_KEY>")
+    google: Final = _CountTokensPeer({"input_tokens": 17})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-gcp",
+                "litellm_params": {
+                    "model": "anthropic_google_cloud/claude-opus-5-5",
+                    "api_key": "<GOOGLE_ACCESS_TOKEN>",
+                    "vertex_project": "claude-project",
+                    "workspace_id": "wrkspc_01TEST",
+                },
+            }
+        ]
+    )
+    mock_request: Final = MagicMock(spec=Request)
+    mock_request.headers = {}
+
+    with (
+        patch.object(proxy_server, "llm_router", router),
+        patch.object(
+            anthropic_endpoints,
+            "read_request_body",
+            AsyncMock(return_value={"model": "claude-gcp", "messages": [{"role": "user", "content": "Hello"}]}),
+        ),
+        patch.object(
+            anthropic_count_tokens_handler,
+            "get_async_httpx_client",
+            return_value=AsyncHTTPHandler(transport=httpx.MockTransport(google)),
+        ),
+    ):
+        response: Final = await anthropic_count_tokens(mock_request, Response(), MagicMock())
+
+    assert response == {"input_tokens": 17, "litellm_count_source": "provider"}
+    (sent,) = google.requests
+    assert str(sent.url) == (
+        "https://claude.googleapis.com/v1/projects/claude-project/locations/global/workspaces/wrkspc_01TEST"
+        "/invoke/v1/messages/count_tokens"
+    )
+    assert sent.headers["authorization"] == "Bearer <GOOGLE_ACCESS_TOKEN>"
+    assert "x-api-key" not in sent.headers
+
+
 class _BedrockInvokeModel(BaseModel):
     model_config = ConfigDict(frozen=True)
     body: str
@@ -10629,16 +10679,16 @@ async def test_messages_count_on_a_bedrock_mantle_claude_deployment_is_one_count
 
 @pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
 @pytest.mark.asyncio
-@pytest.mark.parametrize("denied_status", [401, 403])
-async def test_a_bedrock_mantle_claude_count_mantle_denies_answers_the_local_estimate_it_answered_before(
-    monkeypatch: pytest.MonkeyPatch, denied_status: int
+@pytest.mark.parametrize("failed_status", [400, 401, 403, 404, 429, 500, 503])
+async def test_a_bedrock_mantle_claude_count_mantle_cannot_answer_falls_back_to_the_local_estimate_it_answered_before(
+    monkeypatch: pytest.MonkeyPatch, failed_status: int
 ) -> None:
     response, sent = await _count_on_one_bedrock_deployment(
         monkeypatch,
         {**_AWS_TEST_CREDENTIALS, "model": "bedrock_mantle/anthropic.claude-opus-5-5", "aws_region_name": "us-east-1"},
         {"messages": [_PARIS_WEATHER_TURN]},
-        {"message": "User is not authorized to perform: bedrock-mantle:CountTokens"},
-        peer_status=denied_status,
+        {"message": "Mantle could not count"},
+        peer_status=failed_status,
     )
 
     assert [str(request.url) for request in sent] == [_MANTLE_US_EAST_1_COUNT_URL]
@@ -10649,23 +10699,16 @@ async def test_a_bedrock_mantle_claude_count_mantle_denies_answers_the_local_est
 
 @pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("model_info", "peer_status"),
-    [
-        ({"token_count_model": {"model": "anthropic.claude-opus-5-5", "litellm_provider": "bedrock_mantle"}}, 403),
-        (None, 404),
-    ],
-    ids=["configured-count-model-denied", "model-not-served"],
-)
-async def test_a_bedrock_mantle_claude_count_answers_mantle_failures_the_local_estimate_does_not_stand_in_for(
-    monkeypatch: pytest.MonkeyPatch, model_info: Mapping[str, JsonValue] | None, peer_status: int
+@pytest.mark.parametrize("peer_status", [403, 503])
+async def test_a_bedrock_mantle_claude_count_with_a_configured_count_model_answers_mantle_failures(
+    monkeypatch: pytest.MonkeyPatch, peer_status: int
 ) -> None:
     response, sent = await _count_on_one_bedrock_deployment(
         monkeypatch,
         {**_AWS_TEST_CREDENTIALS, "model": "bedrock_mantle/anthropic.claude-opus-5-5", "aws_region_name": "us-east-1"},
         {"messages": [_PARIS_WEATHER_TURN]},
         {"message": "Mantle refused the count"},
-        model_info=model_info,
+        model_info={"token_count_model": {"model": "anthropic.claude-opus-5-5", "litellm_provider": "bedrock_mantle"}},
         peer_status=peer_status,
     )
 

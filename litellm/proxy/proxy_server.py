@@ -14805,6 +14805,7 @@ async def live_sessions_websocket_endpoint(
 from litellm.litellm_core_utils.tool_fields import DropPolicy, drop_policy
 from litellm.llms.anthropic.count_tokens.token_counter import AnthropicTokenCounter
 from litellm.llms.anthropic.count_tokens.transformation import COUNT_TOKEN_OPTION_NAMES, without_dropped_paths
+from litellm.llms.anthropic_google_cloud.count_tokens import anthropic_google_cloud_token_counter
 from litellm.llms.base_llm.base_utils import BaseTokenCounter
 from litellm.llms.mistral.count_tokens.token_counter import MistralTokenCounter
 from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter, chat_ends_in_responses
@@ -14838,7 +14839,7 @@ def _with_client_oauth_token(
 ) -> BaseTokenCounter | None:
     if client_oauth_token is None or not isinstance(counter, AnthropicTokenCounter):
         return counter
-    return AnthropicTokenCounter(client_oauth_token=client_oauth_token)
+    return counter.with_client_oauth_token(client_oauth_token)
 
 
 def _count_model_counter(settings: TokenCountSettings) -> BaseTokenCounter | None:
@@ -14904,6 +14905,8 @@ def _get_provider_token_counter(
         llm_provider_enum: Final = LlmProviders(custom_llm_provider)
         # Add more provider mappings as needed
 
+        if llm_provider_enum == LlmProviders.ANTHROPIC_GOOGLE_CLOUD:
+            return anthropic_google_cloud_token_counter(), model, custom_llm_provider
         if llm_provider_enum not in _PROVIDERS_WITH_LISTING_ONLY_MODEL_INFO:
             provider_model_info: Final = ProviderConfigManager.get_provider_token_counter_model_info(
                 model=full_model, provider=llm_provider_enum
@@ -15136,7 +15139,7 @@ async def _provider_token_count(
     added_framing: int = 0,
     forwards_request_fields: bool = False,
     estimates_on_any_failure: bool = False,
-    estimates_when_denied: bool = False,
+    falls_back_to_estimate: bool = False,
 ) -> Union["TokenCountResponse", ProviderCountFailure, None]:
     """Count with the provider, using the token_count_model in its region when one is set.
 
@@ -15175,22 +15178,12 @@ async def _provider_token_count(
         or (estimates_on_any_failure and not failure.rejected_before_provider_call)
         or (pinned_count_model is not None and failure.denied_in_region)
     )
-    estimate_stands_in_for_denial: Final = (
-        estimates_when_denied and count_model_unconfigured and failure.denied_in_region
-    )
     estimate_stands_in: Final = local_estimate_allowed and (
-        (framing_can_stand_in and settings.frames_counts) or estimate_stands_in_for_denial
+        (framing_can_stand_in and settings.frames_counts) or (falls_back_to_estimate and count_model_unconfigured)
     )
     if not estimate_stands_in:
         raise failure.to_proxy_exception()
-    if estimate_stands_in_for_denial:
-        verbose_proxy_logger.warning(
-            "Token count for %s answered %s from Bedrock Mantle, so it falls back to the local estimate. "
-            "Allow bedrock-mantle:CountTokens to count on Mantle",
-            request_model,
-            failure.status_code,
-        )
-    elif pinned_count_model is not None:
+    if pinned_count_model is not None:
         verbose_proxy_logger.warning(
             "Token count for %s answered %s from %s in %s, so it falls back to the framed local estimate",
             request_model,
@@ -16520,7 +16513,7 @@ async def _count_request_tokens(
             forwards_request_fields=(context_edits is not None and edited_request is None)
             or bool(forwarded_count_options),
             estimates_on_any_failure=provider_counter.estimates_on_any_failure,
-            estimates_when_denied=is_bedrock_mantle_deployment(count_litellm_params),
+            falls_back_to_estimate=is_bedrock_mantle_deployment(count_litellm_params),
         )
     )
     if isinstance(ladder, TokenCountResponse):
