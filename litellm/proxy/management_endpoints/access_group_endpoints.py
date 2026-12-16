@@ -513,14 +513,15 @@ async def _detach_access_group_from_agents(tx: _AccessGroupTx, access_group_id: 
     agents_with_group: Final = await tx.litellm_agentstable.find_many(
         where=_AgentAccessGroupsWhere(access_group_ids=_HasSomeFilter(hasSome=(access_group_id,)))
     )
-    for agent in agents_with_group:
+    ordered_agents: Final = sorted(agents_with_group, key=lambda agent: agent.agent_id)
+    for agent in ordered_agents:
         await tx.litellm_agentstable.update(
             where=_AgentIdWhere(agent_id=agent.agent_id),
             data=_AgentAccessGroupsData(
                 access_group_ids=_without_access_group(agent.access_group_ids, access_group_id)
             ),
         )
-    return tuple(agent.agent_id for agent in agents_with_group)
+    return tuple(agent.agent_id for agent in ordered_agents)
 
 
 def _detach_access_group_from_agent_registry(agent_ids: Sequence[str], access_group_id: str) -> None:
