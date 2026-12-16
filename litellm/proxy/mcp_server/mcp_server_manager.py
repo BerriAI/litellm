@@ -6539,8 +6539,7 @@ class MCPServerManager:
         proxy_logging_obj: ProxyLogging | None,
     ) -> MCPTool | None:
         """A call without the MCP Apps UI capability (REST, chat, responses, a plain MCP session) reaches the
-        upstream as a plain client, so a tool only MCP Apps clients were listed is refused. When the upstream cannot
-        be listed as a plain client the call goes through unchecked, as it did before this check existed."""
+        upstream as a plain client, so a tool only MCP Apps clients were listed is refused."""
         listed: Final = self.get_listed_tool(server, name, caller) if served is ... else served
         if (
             listed is not None
@@ -6548,13 +6547,7 @@ class MCPServerManager:
             or name not in self._tool_names_listed_to_mcp_apps_clients.get(server.server_id, frozenset())
         ):
             return listed
-        try:
-            upstream_names: Final = await self._upstream_tool_names_listed_for_call(
-                server, caller, context, proxy_logging_obj
-            )
-        except MCPServerListError:
-            return listed
-        if name not in upstream_names:
+        if name not in await self._upstream_tool_names_listed_for_call(server, caller, context, proxy_logging_obj):
             raise ValueError(f"Tool {name} not found")
         return self.get_listed_tool(server, name, caller) if served is ... else served
 
