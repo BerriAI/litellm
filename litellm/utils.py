@@ -4858,13 +4858,15 @@ def registration_base(key: str, value: Mapping[str, object], custom_llm_provider
     builtin_model_info: Final = _get_builtin_model_info_for_registration(
         model=key, custom_llm_provider=custom_llm_provider
     )
-    if (
-        not isinstance(builtin_model_info, ModelInfoLookupMiss)
-        and not _is_prefixed_bedrock_arn_of(key, builtin_model_info["key"])
-        and not _is_plain_row_of_routed_name(key, builtin_model_info["key"], custom_llm_provider)
+    if not isinstance(builtin_model_info, ModelInfoLookupMiss) and not _is_prefixed_bedrock_arn_of(
+        key, builtin_model_info["key"]
     ):
         return Landing(
-            key=builtin_model_info["key"],
+            key=(
+                key
+                if _is_plain_row_of_routed_name(key, builtin_model_info["key"], custom_llm_provider)
+                else builtin_model_info["key"]
+            ),
             base=dict(_without_synthesized_costs(builtin_model_info, key=key, value=value)),
             matched_builtin=True,
         )

@@ -471,6 +471,30 @@ def test_register_model_under_a_routed_name_prices_only_that_name(
     assert litellm.cost_per_token(model=plain_model, prompt_tokens=1000, completion_tokens=1000) == plain_cost_before
 
 
+def test_register_model_under_a_routed_name_keeps_the_plain_model_fields_it_does_not_set(
+    local_model_cost_map: None,
+) -> None:
+    plain_info: Final = litellm.get_model_info(model="openai/gpt-4o")
+
+    litellm.register_model({"openai/responses/gpt-4o": {"litellm_provider": "openai", "input_cost_per_token": 0.5}})
+
+    routed_info: Final = litellm.get_model_info(model="openai/responses/gpt-4o")
+    assert plain_info["output_cost_per_token"] > 0
+    assert (
+        routed_info["key"],
+        routed_info["input_cost_per_token"],
+        routed_info["output_cost_per_token"],
+        routed_info["cache_read_input_token_cost"],
+        routed_info["max_input_tokens"],
+    ) == (
+        "openai/responses/gpt-4o",
+        0.5,
+        plain_info["output_cost_per_token"],
+        plain_info["cache_read_input_token_cost"],
+        plain_info["max_input_tokens"],
+    )
+
+
 def test_get_model_info_still_raises_for_an_unmapped_responses_routed_model(local_model_cost_map: None) -> None:
     with pytest.raises(litellm.utils.ModelNotMappedError):
         litellm.get_model_info(model="openai/responses/not-a-mapped-model")
