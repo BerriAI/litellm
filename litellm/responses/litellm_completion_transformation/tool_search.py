@@ -115,8 +115,12 @@ class ToolSearchRouting:
         return None
 
 
-def tool_search_routing(tools: Sequence[object] | None) -> ToolSearchRouting:
-    return ToolSearchRouting(server=has_server_tool_search(tools), client=has_client_tool_search(tools))
+def tool_search_routing(
+    tools: Sequence[object] | None, *, input_holds_tool_searches: bool = False
+) -> ToolSearchRouting:
+    return ToolSearchRouting(
+        server=input_holds_tool_searches or has_server_tool_search(tools), client=has_client_tool_search(tools)
+    )
 
 
 def anthropic_tool_search_chat_tool() -> AnthropicToolSearchToolRegex:
