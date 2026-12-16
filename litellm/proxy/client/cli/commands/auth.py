@@ -89,7 +89,7 @@ class CliTokenData(TypedDict):
     auth_header_name: str
     jwt_token: str
     timestamp: float
-    expires_at: ReadOnly[NotRequired[float]]
+    expires_at: ReadOnly[NotRequired[float | None]]
     refresh_token: ReadOnly[NotRequired[str]]
     client_id: ReadOnly[NotRequired[str]]
     token_endpoint: ReadOnly[NotRequired[str]]
@@ -139,6 +139,7 @@ class CliPollData(TypedDict, total=False):
     team_details: object
     requires_team_selection: bool
     team_id: str
+    expires_in: ReadOnly[object]
 
 
 class CliSsoStartData(TypedDict):
@@ -153,6 +154,13 @@ class CliAuthResult(TypedDict):
     user_id: str | None
     teams: list[str]
     team_id: str | None
+    expires_in: ReadOnly[int | None]
+
+
+@dataclass(frozen=True, slots=True)
+class CliIssuedKey:
+    key: str
+    expires_in: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -761,6 +769,17 @@ def _get_cli_sso_poll_headers(poll_secret: str) -> dict[str, str]:
     return {"x-litellm-cli-poll-secret": poll_secret}
 
 
+def _issued_key(data: CliPollData) -> CliIssuedKey | None:
+    """The key in a poll reply, with the lifetime in seconds the proxy reports for it, if any."""
+    key: Final = data.get("key")
+    if not key:
+        return None
+    expires_in: Final = data.get("expires_in")
+    if isinstance(expires_in, int) and not isinstance(expires_in, bool) and expires_in > 0:
+        return CliIssuedKey(key=key, expires_in=expires_in)
+    return CliIssuedKey(key=key, expires_in=None)
+
+
 def _poll_for_authentication(base_url: str, key_id: str, poll_secret: str) -> CliAuthResult | CliLoginFailure:
     """Poll the server for authentication completion and handle team selection."""
     poll_url: Final = f"{base_url}/sso/cli/poll/{key_id}"
@@ -777,38 +796,40 @@ def _poll_for_authentication(base_url: str, key_id: str, poll_secret: str) -> Cl
         normalized_teams: Final[list[CliTeam]] = _normalize_teams(teams, data.get("team_details"))
         if not normalized_teams:
             return CliLoginFailure("The proxy asked you to pick a team but sent no teams to pick from.")
-        jwt_with_team: Final = _handle_team_selection_during_polling(
+        issued_for_team: Final = _handle_team_selection_during_polling(
             base_url=base_url,
             key_id=key_id,
             poll_secret=poll_secret,
             teams=normalized_teams,
         )
-        if isinstance(jwt_with_team, CliLoginFailure):
-            return jwt_with_team
+        if isinstance(issued_for_team, CliLoginFailure):
+            return issued_for_team
         return {
-            "api_key": jwt_with_team,
+            "api_key": issued_for_team.key,
             "user_id": user_id,
             "teams": teams,
             "team_id": None,
+            "expires_in": issued_for_team.expires_in,
         }
 
-    api_key: Final = data.get("key")
+    issued: Final = _issued_key(data)
     team_id: Final = data.get("team_id")
     if team_id and len(teams) == 1:
         click.echo(f"\nAutomatically assigned to team: {team_id}")
-    if not api_key:
+    if issued is None:
         return CliLoginFailure("The proxy reported the sign-in as finished but sent no key.")
     return {
-        "api_key": api_key,
+        "api_key": issued.key,
         "user_id": user_id,
         "teams": teams,
         "team_id": team_id,
+        "expires_in": issued.expires_in,
     }
 
 
 def _handle_team_selection_during_polling(
     base_url: str, key_id: str, poll_secret: str, teams: list[CliTeam]
-) -> str | CliLoginFailure:
+) -> CliIssuedKey | CliLoginFailure:
     """Let the user pick one of their teams, then poll for the key the proxy mints for that team."""
     click.echo("\n" + "=" * 60)
     click.echo("Select a team for your CLI session...")
@@ -828,11 +849,11 @@ def _handle_team_selection_during_polling(
     )
     if not data:
         return CliLoginFailure(f"Timed out waiting for the proxy to issue a key for team {team_id}.")
-    jwt_token: Final = data.get("key")
-    if not jwt_token:
+    issued: Final = _issued_key(data)
+    if issued is None:
         return CliLoginFailure(f"The proxy sent no key for team {team_id}.")
     click.echo(f"Successfully generated JWT for team: {team_id}")
-    return jwt_token
+    return issued
 
 
 def _render_and_prompt_for_team_selection(teams: list[CliTeam]) -> str | CliLoginFailure:
@@ -1114,6 +1135,8 @@ def login(ctx: click.Context, config_claude: bool, pkce: bool | None) -> None:
             raise click.ClickException(auth_result.reason)
 
         api_key: Final = auth_result["api_key"]
+        expires_in: Final = auth_result["expires_in"]
+        issued_at: Final = time.time()
         # Save token data. base_url is stored so we can verify origin
         # before reusing the key on a subsequent CLI invocation.
         vault: Final = context_secret_vault(ctx)
@@ -1125,7 +1148,8 @@ def login(ctx: click.Context, config_claude: bool, pkce: bool | None) -> None:
             "user_role": "cli",
             "auth_header_name": "Authorization",
             "jwt_token": "",
-            "timestamp": time.time(),
+            "timestamp": issued_at,
+            "expires_at": None if expires_in is None else issued_at + expires_in,
         }
         stored, saved = _replace_stored_token(record, requests.Session(), vault)
         _finish_login(base_url, record, config_claude, stored, saved=saved, renews=False, guided=guided, vault=vault)
@@ -1226,10 +1250,12 @@ def print_token(ctx: click.Context, otel_headers: bool = False):
 
     Designed to be used as Claude Code's `apiKeyHelper`
     (https://docs.claude.com/en/docs/claude-code/settings): stdout must
-    contain only the token, so all diagnostics go to stderr. A token younger
-    than `LITELLM_CLI_JWT_EXPIRATION_HOURS` (default 24h) is printed without
-    asking the proxy. An older one is checked against the proxy and refused
-    only if the proxy rejects it. A `lite login --pkce`
+    contain only the token, so all diagnostics go to stderr. A token whose
+    expiry the proxy reported at login is printed until that expiry, without
+    asking the proxy. A login with no saved expiry falls back to the client's
+    `LITELLM_CLI_JWT_EXPIRATION_HOURS` (default 24h): a younger token is
+    printed without asking the proxy, and an older one is checked against the
+    proxy and refused only if the proxy rejects it. A `lite login --pkce`
     token renews itself here first, and once a token has expired for good,
     run the same `lite login` command again.
     """
@@ -1317,8 +1343,9 @@ def whoami(ctx: click.Context):
 def token_expired(token_data: Mapping[str, object]) -> bool:
     if is_cli_token_fresh(token_data):
         return False
-    if isinstance(token_data.get("expires_at"), (int, float)):
-        return True
+    expires_at: Final = token_data.get("expires_at")
+    if isinstance(expires_at, (int, float)):
+        return time.time() >= expires_at
     return _proxy_rejects_key(token_data)
 
 

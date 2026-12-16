@@ -9,6 +9,7 @@ import requests
 from unittest.mock import patch, Mock, call
 from litellm.proxy.client.cli.commands.auth import (
     LOGIN_TIMED_OUT,
+    CliIssuedKey,
     CliLoginFailure,
     _normalize_teams,
     _poll_for_ready_data,
@@ -242,7 +243,7 @@ async def test_poll_for_authentication_no_teams(click_mock, poll_mock, handle_mo
 @pytest.mark.asyncio
 @patch(
     "litellm.proxy.client.cli.commands.auth._handle_team_selection_during_polling",
-    return_value="jwt-123",
+    return_value=CliIssuedKey(key="jwt-123", expires_in=None),
 )
 @patch(
     "litellm.proxy.client.cli.commands.auth._poll_for_ready_data",
@@ -263,6 +264,7 @@ async def test_poll_for_authentication_team_selection_success(
         "user_id": "user-123",
         "teams": [1, 2],
         "team_id": None,
+        "expires_in": None,
     }
     poll_mock.assert_called_once_with(
         "https://litellm.com/sso/cli/poll/key-123",
@@ -337,6 +339,7 @@ async def test_poll_for_authentication_auto_assigned_team(
         "user_id": "user-456",
         "teams": ["team-1"],
         "team_id": "team-1",
+        "expires_in": None,
     }
     poll_mock.assert_called_once_with(
         "https://litellm.com/sso/cli/poll/key-123",
