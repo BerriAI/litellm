@@ -2146,7 +2146,7 @@ if MCP_AVAILABLE:
     async def hosted_connector_catalog(
         user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     ) -> hosted_connectors.HostedConnectorCatalog:
-        hosted_connectors.hosted_user(user_api_key_dict)
+        user_id: Final = hosted_connectors.require(hosted_connectors.hosted_user(user_api_key_dict))
         db: Final = get_prisma_client_or_throw("Database not connected.")
         ids: Final = await global_mcp_server_manager.get_allowed_mcp_servers(user_api_key_dict)
         servers: Final = tuple(
@@ -2154,7 +2154,7 @@ if MCP_AVAILABLE:
             for server_id in ids
             if (server := global_mcp_server_manager.get_mcp_server_by_id(server_id)) is not None
         )
-        return await hosted_connectors.catalog(db, user_api_key_dict, servers)
+        return await hosted_connectors.catalog(db, user_api_key_dict, servers, user_id)
 
     @router.post(
         "/connectors",
@@ -2173,21 +2173,21 @@ if MCP_AVAILABLE:
         from litellm.proxy.mcp_server.bridge_token_flow import load_active_user_by_id
         from litellm.types.access_group import AccessGroupCreateRequest
 
-        user_id: Final = hosted_connectors.hosted_user(user_api_key_dict)
+        user_id: Final = hosted_connectors.require(hosted_connectors.hosted_user(user_api_key_dict))
         user: Final = await load_active_user_by_id(user_id, source="database")
         if isinstance(user, str) or (user_api_key_dict.team_id and user_api_key_dict.team_id not in user.teams):
             raise HTTPException(403, "Sign in again.")
         if effective_user_role(user.user_role) != user_api_key_dict.user_role:
             raise HTTPException(403, "Your role changed. Sign in again.")
-        server: Final = hosted_connectors.server_request(payload, user_api_key_dict)
+        db: Final = get_prisma_client_or_throw("Database not connected.")
+        teams: Final = hosted_connectors.require(
+            hosted_connectors.audience(payload, await hosted_connectors.available_teams(db, user_api_key_dict))
+        )
+        server: Final = hosted_connectors.require(hosted_connectors.server_request(payload, user_api_key_dict, teams))
         if payload.action == "request":
             submission: Final = await register_mcp_server(server, user_api_key_dict)
             return hosted_connectors.HostedConnectorReceipt(status="pending", id=submission.server_id)
 
-        db: Final = get_prisma_client_or_throw("Database not connected.")
-        teams: Final = hosted_connectors.audience(
-            payload, await hosted_connectors.available_teams(db, user_api_key_dict)
-        )
         personal: Final = payload.audience == "personal"
         created: Final = await _create_admin_mcp_server(server, user_api_key_dict, personal=personal)
         if personal:

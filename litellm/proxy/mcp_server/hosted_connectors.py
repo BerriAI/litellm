@@ -1,13 +1,16 @@
 """Connector setup for signed-in hosted clients. Only the gateway chooses upstreams and grants."""
 
 import hashlib
+import json
 import re
 from collections.abc import Sequence
-from typing import Final, Literal, TypeAlias
+from dataclasses import dataclass
+from typing import Final, Literal, TypeAlias, TypeVar
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, attribute_or_none
 from litellm.proxy._types import (
     AdminNewMCPServerRequest,
@@ -55,6 +58,11 @@ class HostedConnectorSetup(BaseModel):
     teams: tuple[str, ...] = Field(default=(), max_length=500)
     read_only: bool = True
     token: SecretStr | None = None
+    request_id: str = Field(
+        default_factory=lambda: str(uuid.uuid4()),
+        pattern=r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$",
+        description="Use a fresh UUID for each shared account and reuse it for retries.",
+    )
 
 
 class HostedConnectorReceipt(BaseModel, frozen=True):
@@ -62,7 +70,23 @@ class HostedConnectorReceipt(BaseModel, frozen=True):
     id: str
 
 
-def hosted_user(auth: UserAPIKeyAuth) -> str:
+@dataclass(frozen=True, slots=True)
+class SetupFailure:
+    status: Literal[403, 422]
+    detail: str
+
+
+_T = TypeVar("_T")
+
+
+def require(value: _T | SetupFailure) -> _T:
+    """Translate the connector validation result at the HTTP boundary."""
+    if isinstance(value, SetupFailure):
+        raise HTTPException(value.status, value.detail)
+    return value
+
+
+def hosted_user(auth: UserAPIKeyAuth) -> str | SetupFailure:
     metadata: Final = as_str_mapping(attribute_or_none(auth, "metadata"))
     routes: Final = as_object_list(attribute_or_none(auth, "allowed_routes"))
     if not (
@@ -72,7 +96,7 @@ def hosted_user(auth: UserAPIKeyAuth) -> str:
         and metadata.get(DPOP_JKT_METADATA_KEY)
         and "hosted_connector_routes" in (routes or ())
     ):
-        raise HTTPException(403, "Sign in through the connected application.")
+        return SetupFailure(403, "Sign in through the connected application.")
     return auth.user_id
 
 
@@ -93,7 +117,7 @@ async def available_teams(db: PrismaClient, auth: UserAPIKeyAuth) -> tuple[Hoste
         SELECT t.team_id AS id, COALESCE(NULLIF(t.team_alias, ''), t.team_id) AS name,
                COALESCE(t.organization_id = current_team.organization_id, false) AS in_organization
         FROM "LiteLLM_TeamTable" t
-        LEFT JOIN "LiteLLM_TeamTable" current_team ON current_team.team_id = $1
+        JOIN "LiteLLM_TeamTable" current_team ON current_team.team_id = $1 AND NOT current_team.blocked
         WHERE NOT t.blocked AND (t.team_id = $1 OR t.organization_id = current_team.organization_id)
         ORDER BY name, id
         """,
@@ -121,8 +145,9 @@ def connector(server: MCPServer, authorized: frozenset[str]) -> HostedConnector:
     )
 
 
-async def catalog(db: PrismaClient, auth: UserAPIKeyAuth, servers: Sequence[MCPServer]) -> HostedConnectorCatalog:
-    user_id: Final = hosted_user(auth)
+async def catalog(
+    db: PrismaClient, auth: UserAPIKeyAuth, servers: Sequence[MCPServer], user_id: str
+) -> HostedConnectorCatalog:
     authorized: Final = frozenset(
         grant.get("server_id", "")
         for grant in await list_user_oauth_credentials(db, user_id)
@@ -141,31 +166,35 @@ async def catalog(db: PrismaClient, auth: UserAPIKeyAuth, servers: Sequence[MCPS
     )
 
 
-def audience(setup: HostedConnectorSetup, teams: Sequence[HostedConnectorTeam]) -> tuple[str, ...]:
+def audience(setup: HostedConnectorSetup, teams: Sequence[HostedConnectorTeam]) -> tuple[str, ...] | SetupFailure:
     if setup.audience != "teams" and setup.teams:
-        raise HTTPException(422, "Unexpected teams.")
+        return SetupFailure(422, "Unexpected teams.")
     if setup.audience == "personal":
         return ()
     if setup.audience == "organization":
         selected: Final = tuple(team.id for team in teams if team.in_organization)
         if not selected:
-            raise HTTPException(403, "Select a team with an organization first.")
+            return SetupFailure(403, "Select a team with an organization first.")
         return selected
     if not setup.teams or not set(setup.teams).issubset(team.id for team in teams):
-        raise HTTPException(403, "Select an available team.")
+        return SetupFailure(403, "Select an available team.")
     return tuple(dict.fromkeys(setup.teams))
 
 
-def server_request(setup: HostedConnectorSetup, auth: UserAPIKeyAuth) -> AdminNewMCPServerRequest:
+def server_request(
+    setup: HostedConnectorSetup, auth: UserAPIKeyAuth, team_ids: Sequence[str] = ()
+) -> AdminNewMCPServerRequest | SetupFailure:
     user_id: Final = hosted_user(auth)
+    if isinstance(user_id, SetupFailure):
+        return user_id
     if setup.action != action_for(auth):
-        raise HTTPException(403, "Connector action is not available.")
+        return SetupFailure(403, "Connector action is not available.")
     if setup.provider == "linear" and setup.region != "us":
-        raise HTTPException(422, "Unexpected region.")
+        return SetupFailure(422, "Unexpected region.")
     if setup.action == "request" and any(
         (setup.token is not None, setup.audience != "personal", setup.teams, not setup.read_only)
     ):
-        raise HTTPException(403, "Requests cannot include credentials or grants.")
+        return SetupFailure(403, "Requests cannot include credentials or grants.")
 
     pylon: Final = setup.provider == "pylon"
     url: Final = (
@@ -181,14 +210,20 @@ def server_request(setup: HostedConnectorSetup, auth: UserAPIKeyAuth) -> AdminNe
     writes: Final = ["create_issue_thread", "send_issue_note", "link_product_issue"] if pylon else ["save_issue"]
     token: Final = setup.token.get_secret_value() if setup.token is not None else None
     if token is not None and not re.fullmatch(r"[!-~]{1,4096}", token):
-        raise HTTPException(422, "Invalid API token.")
+        return SetupFailure(422, "Invalid API token.")
     if token is not None and setup.audience == "personal":
-        raise HTTPException(422, "Personal connections use OAuth.")
+        return SetupFailure(422, "Personal connections use OAuth.")
     if setup.audience != "personal" and not token:
-        raise HTTPException(422, "Shared connections require an API token.")
-    # Identifiers are gateway-wide. Keep personal registrations distinct and retries idempotent.
-    owner: Final = hashlib.sha256(f"{setup.provider}:{user_id}".encode()).hexdigest()[:12]
-    label: Final = f"{setup.provider}_shared" if token else f"{setup.provider}_personal_{owner}"
+        return SetupFailure(422, "Shared connections require an API token.")
+    if bool(team_ids) != (setup.audience != "personal"):
+        return SetupFailure(403, "Select an available team.")
+    # Identifiers are gateway-wide. Bind shared setups to the resolved audience,
+    # never the credential, so a retry cannot silently replace an account.
+    scope: Final = json.dumps((setup.request_id, sorted(set(team_ids))) if team_ids else user_id)
+    owner: Final = hashlib.sha256(f"{setup.provider}:{scope}".encode()).hexdigest()[:12]
+    access: Final = "ro" if setup.read_only else "rw"
+    kind: Final = "shared" if team_ids else "personal"
+    label: Final = f"{setup.provider}_{setup.region}_{access}_{kind}_{owner}"
     return AdminNewMCPServerRequest(
         alias=label,
         server_name=label,

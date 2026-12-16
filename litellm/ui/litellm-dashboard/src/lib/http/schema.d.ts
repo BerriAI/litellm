@@ -38168,6 +38168,11 @@ export interface components {
              */
             region: "us" | "eu";
             /**
+             * Request Id
+             * @description Use a fresh UUID for each shared account and reuse it for retries.
+             */
+            request_id?: string;
+            /**
              * Teams
              * @default []
              */

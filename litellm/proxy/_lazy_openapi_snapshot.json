@@ -45950,6 +45950,12 @@
               "title": "Region",
               "type": "string"
             },
+            "request_id": {
+              "description": "Use a fresh UUID for each shared account and reuse it for retries.",
+              "pattern": "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$",
+              "title": "Request Id",
+              "type": "string"
+            },
             "teams": {
               "default": [],
               "items": {
