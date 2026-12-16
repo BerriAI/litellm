@@ -95,11 +95,25 @@ pub fn is_cooldown_required(failure: &AttemptError) -> bool {
     }
 }
 
-fn shared_by_every_pod(kind: FailureKind) -> bool {
+fn caller_owned(failure: &AttemptError) -> bool {
     matches!(
-        kind,
+        failure.kind,
+        FailureKind::Declined
+            | FailureKind::CallerCredentialAuthentication
+            | FailureKind::CallerCredentialRateLimit
+    ) || failure.caller_scoped
+}
+
+fn says_nothing_about_the_pod(failure: &AttemptError) -> bool {
+    caller_owned(failure)
+        || (matches!(failure.cooldown_status(), 400..500) && !is_cooldown_required(failure))
+}
+
+fn shared_by_every_pod(failure: &AttemptError) -> bool {
+    matches!(
+        failure.kind,
         FailureKind::Authentication | FailureKind::PermissionDenied | FailureKind::NotFound
-    )
+    ) || failure.cooldown_status() == 402
 }
 
 /// `SensitiveDataMasker(visible_prefix=50, visible_suffix=0, mask_short_values=False)`.
@@ -296,19 +310,13 @@ fn skips_cooldown_logic(
     failure: &AttemptError,
     cooldown: Duration,
 ) -> bool {
-    let caller_owned = matches!(
-        failure.kind,
-        FailureKind::Declined
-            | FailureKind::CallerCredentialAuthentication
-            | FailureKind::CallerCredentialRateLimit
-    ) || failure.caller_scoped;
     let policy = deployment.model_info.allowed_fails_policy.as_ref();
     let status_cools =
         is_cooldown_required(failure) || deployment_allowed_fails(policy, failure).is_some();
     let provider_default = settings
         .provider_default_deployment_ids
         .contains(&deployment.id);
-    caller_owned
+    caller_owned(failure)
         || cooldown.is_zero()
         || settings.disable_cooldowns
         || !status_cools
@@ -511,8 +519,8 @@ impl<'a, C: RouterCache> Health<'a, C> {
     ) -> Result<(), Error> {
         self.count_failure(id).await?;
         match &failure.pod {
-            Some(pod) => self.count_failure(&pod.id).await,
-            None => Ok(()),
+            Some(pod) if !says_nothing_about_the_pod(failure) => self.count_failure(&pod.id).await,
+            _ => Ok(()),
         }
     }
 
@@ -578,7 +586,7 @@ impl<'a, C: RouterCache> Health<'a, C> {
         let pod = failure
             .pod
             .as_deref()
-            .filter(|_| !shared_by_every_pod(failure.kind));
+            .filter(|_| !shared_by_every_pod(failure));
         let pod_shape = GroupShape {
             single_deployment: false,
             batch_calls_only: false,
@@ -1512,12 +1520,16 @@ mod tests {
     const THIRD_POD: &str = "kubernetes_pod:vllm:8000:10.0.0.5";
 
     #[rstest]
-    #[case::another_pod_not_yet_tried(&[SIBLING], 0, false)]
-    #[case::every_other_pod_failed(&[SIBLING, THIRD_POD], 0, true)]
-    #[case::every_other_pod_failed_but_one_answered_earlier(&[SIBLING, THIRD_POD], 1, false)]
+    #[case::another_pod_not_yet_tried(&[SIBLING], server_error(), 0, false)]
+    #[case::every_other_pod_failed(&[SIBLING, THIRD_POD], server_error(), 0, true)]
+    #[case::every_other_pod_failed_but_one_answered_earlier(&[SIBLING, THIRD_POD], server_error(), 1, false)]
+    #[case::every_other_pod_got_a_bad_request(&[SIBLING, THIRD_POD], failed(FailureKind::BadRequest, 400), 0, false)]
+    #[case::every_other_pod_hit_the_callers_own_rate_limit(&[SIBLING, THIRD_POD], failed(FailureKind::CallerCredentialRateLimit, 429), 0, false)]
+    #[case::every_other_pod_timed_out(&[SIBLING, THIRD_POD], failed(FailureKind::Timeout, 408), 0, true)]
     #[tokio::test]
     async fn a_pod_failure_cools_the_deployment_once_every_pod_failed_and_none_answered(
         #[case] failed_siblings: &[&str],
+        #[case] sibling_failure: AttemptError,
         #[case] deployment_successes: u32,
         #[case] deployment_cooled: bool,
     ) {
@@ -1528,7 +1540,12 @@ mod tests {
             health.count_success("a").await.unwrap();
         }
         for sibling in failed_siblings {
-            health.count_failure(sibling).await.unwrap();
+            let mut failure = sibling_failure.clone();
+            failure.pod = Some(Arc::new(FailedPod {
+                id: (*sibling).into(),
+                siblings: [POD.to_owned()].into(),
+            }));
+            health.count_attempt_failure("a", &failure).await.unwrap();
         }
 
         let cooled = health
@@ -1554,12 +1571,16 @@ mod tests {
     }
 
     #[rstest]
-    #[case::a_rejected_key(FailureKind::Authentication, 401)]
-    #[case::a_model_no_pod_serves(FailureKind::NotFound, 404)]
+    #[case::a_rejected_key(FailureKind::Authentication, 401, AMONG_OTHERS, true)]
+    #[case::a_model_no_pod_serves(FailureKind::NotFound, 404, AMONG_OTHERS, true)]
+    #[case::an_unpaid_bill(FailureKind::Other, 402, AMONG_OTHERS, true)]
+    #[case::an_unpaid_bill_on_the_groups_only_deployment(FailureKind::Other, 402, ALONE, false)]
     #[tokio::test]
-    async fn a_failure_every_pod_shares_cools_the_deployment_while_other_pods_are_up(
+    async fn a_failure_every_pod_shares_is_judged_on_the_deployment_while_other_pods_are_up(
         #[case] kind: FailureKind,
         #[case] status: u16,
+        #[case] shape: GroupShape,
+        #[case] deployment_cools: bool,
     ) {
         let cache = InMemoryRouterCache::default();
         let health = health(&cache);
@@ -1569,14 +1590,17 @@ mod tests {
             .record_failure(
                 &defaults(),
                 &deployment,
-                AMONG_OTHERS,
+                shape,
                 None,
                 &pod_failure(kind, status, &[SIBLING]),
             )
             .await
             .unwrap();
 
-        assert_eq!(cooled, Some(Cooled::Deployment(defaults().cooldown_time)));
+        assert_eq!(
+            cooled,
+            deployment_cools.then(|| Cooled::Deployment(defaults().cooldown_time))
+        );
     }
 
     #[rstest]
