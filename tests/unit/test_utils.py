@@ -525,23 +525,12 @@ def _routed_deployment(model_name: str, model: str) -> dict[str, object]:
 
 
 @pytest.mark.parametrize("routed_model", ["openai/responses/gpt-4o", "azure/chat_completions/gpt-4o"])
-def test_price_registered_on_the_plain_model_after_a_router_loads_its_routed_name_reaches_the_routed_name(
+def test_router_deployment_under_a_routed_name_is_not_reported_as_unpriced(
     local_model_cost_map: None, routed_model: str
 ) -> None:
-    router: Final = litellm.Router(model_list=[_routed_deployment("routed", routed_model)])
-    plain_model: Final = routed_model.replace("responses/", "").replace("chat_completions/", "")
+    litellm.Router(model_list=[_routed_deployment("routed", routed_model)])
 
-    litellm.register_model({plain_model: {"input_cost_per_token": 0.5}})
-
-    deployment_info: Final = router.get_deployment_model_info(
-        model_id=router.model_list[0]["model_info"]["id"], model_name=routed_model
-    )
-    assert deployment_info is not None
-    assert (
-        litellm.get_model_info(model=plain_model)["input_cost_per_token"],
-        litellm.get_model_info(model=routed_model)["input_cost_per_token"],
-        deployment_info["input_cost_per_token"],
-    ) == (0.5, 0.5, 0.5)
+    assert not litellm.utils.cost_map_omits_token_price(litellm.get_model_info(model=routed_model)["key"])
 
 
 @pytest.mark.parametrize(

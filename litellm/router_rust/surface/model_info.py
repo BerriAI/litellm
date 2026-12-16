@@ -71,7 +71,7 @@ from litellm.types.router import (
 )
 from litellm.types.utils import COST_MAP_LOOKUP_KEY, ModelInfo, echoed_cost_map_fields
 from litellm.types.utils import ModelInfo as ModelMapInfo
-from litellm.utils import cost_entry_over_its_plain_model_row, get_utc_datetime, is_generalized_model_info
+from litellm.utils import get_utc_datetime, is_generalized_model_info
 
 if TYPE_CHECKING:
     from litellm.router_rust.surface.registry import GroupCounters
@@ -648,11 +648,7 @@ class HostModelInfo:
                 key: Final = str(step["key"])
                 model_cost: Final = litellm.model_cost if step["process"] else self._host.dynamic().model_cost
                 return (
-                    {
-                        "entry": wire.to_wire(
-                            _without_unpriced_bedrock_base_model(cost_entry_over_its_plain_model_row(key, model_cost))
-                        )
-                    }
+                    {"entry": wire.to_wire(_without_unpriced_bedrock_base_model(model_cost[key]))}
                     if key in model_cost
                     else None
                 )
