@@ -6,7 +6,13 @@ import type { components } from "@/lib/http/schema";
 import { useQuery } from "@tanstack/react-query";
 import { apiClient } from "@/components/networking";
 import { Button } from "@/components/ui/button";
-import { readAgentIdentity } from "./agent_identity";
+import { readAgentIdentity, spiffeTrustDomain, type AgentIdentity } from "./agent_identity";
+
+const EVIDENCE_NOTES = {
+  microsoft_entra: "agents.identityDetails.evidenceNote",
+  okta: "agents.identityDetails.okta.evidenceNote",
+  spiffe: "agents.identityDetails.spiffe.evidenceNote",
+} as const satisfies Record<AgentIdentity["provider"], string>;
 
 const authenticationMessage = (t: TFunction, error: boolean, lastAuthenticated?: string | null): string => {
   if (error) return t("agents.identityDetails.evidence.loadFailed");
@@ -49,43 +55,7 @@ export const AgentIdentityDetails = ({
       aria-label={t("agents.identityDetails.regionLabel")}
       className="mb-6 space-y-2 rounded-lg border border-border p-4"
     >
-      {identity.provider === "okta" ? (
-        <>
-          <h3 className="font-medium">{t("agents.identityDetails.okta.title")}</h3>
-          <p className="text-sm">
-            {t("agents.identityDetails.okta.issuer")} <span className="font-mono">{identity.issuer}</span>
-          </p>
-          <p className="text-sm">
-            {t("agents.identityDetails.okta.clientId")} <span className="font-mono">{identity.client_id}</span>
-          </p>
-          <p className="text-sm">
-            {t("agents.identityDetails.okta.workloadPrincipalId")}{" "}
-            {identity.workload_principal_id ? (
-              <span className="font-mono">{identity.workload_principal_id}</span>
-            ) : (
-              t("agents.identityDetails.notConfigured")
-            )}
-          </p>
-          <p className="text-sm">
-            {t("agents.identityDetails.okta.requiredScopes")}{" "}
-            {identity.required_scopes?.join(", ") || t("agents.identityDetails.okta.anyScope")}
-          </p>
-        </>
-      ) : (
-        <>
-          <h3 className="font-medium">{t("agents.identityDetails.title")}</h3>
-          <p className="text-sm">
-            {t("agents.identityDetails.tenant")} <span className="font-mono">{identity.tenant_id}</span>
-          </p>
-          <p className="text-sm">
-            {t("agents.identityDetails.clientId")} <span className="font-mono">{identity.client_id}</span>
-          </p>
-          <p className="text-sm">
-            {t("agents.identityDetails.servicePrincipal")}{" "}
-            {identity.service_principal_id || t("agents.identityDetails.notConfigured")}
-          </p>
-        </>
-      )}
+      <BindingSummary identity={identity} />
       <p className="text-sm">
         {t("agents.identityDetails.executionSummary", {
           execution: data ? executionLabel : t("agents.identityDetails.loading"),
@@ -97,11 +67,7 @@ export const AgentIdentityDetails = ({
           ? t("agents.identityDetails.evidence.unbound")
           : authenticationMessage(t, isError, data?.last_authenticated_at)}
       </p>
-      <p className="text-xs text-muted-foreground">
-        {identity.provider === "okta"
-          ? t("agents.identityDetails.okta.evidenceNote")
-          : t("agents.identityDetails.evidenceNote")}
-      </p>
+      <p className="text-xs text-muted-foreground">{t(EVIDENCE_NOTES[identity.provider])}</p>
       <div className="flex items-center gap-4">
         <Button
           variant="outline"
@@ -118,5 +84,64 @@ export const AgentIdentityDetails = ({
         </a>
       </div>
     </section>
+  );
+};
+
+const BindingSummary = ({ identity }: { identity: AgentIdentity }) => {
+  const { t } = useTranslation();
+  if (identity.provider === "okta")
+    return (
+      <>
+        <h3 className="font-medium">{t("agents.identityDetails.okta.title")}</h3>
+        <p className="text-sm">
+          {t("agents.identityDetails.okta.issuer")} <span className="font-mono">{identity.issuer}</span>
+        </p>
+        <p className="text-sm">
+          {t("agents.identityDetails.okta.clientId")} <span className="font-mono">{identity.client_id}</span>
+        </p>
+        <p className="text-sm">
+          {t("agents.identityDetails.okta.workloadPrincipalId")}{" "}
+          {identity.workload_principal_id ? (
+            <span className="font-mono">{identity.workload_principal_id}</span>
+          ) : (
+            t("agents.identityDetails.notConfigured")
+          )}
+        </p>
+        <p className="text-sm">
+          {t("agents.identityDetails.okta.requiredScopes")}{" "}
+          {identity.required_scopes?.join(", ") || t("agents.identityDetails.okta.anyScope")}
+        </p>
+      </>
+    );
+  if (identity.provider === "spiffe")
+    return (
+      <>
+        <h3 className="font-medium">{t("agents.identityDetails.spiffe.title")}</h3>
+        <p className="text-sm">
+          {t("agents.identityDetails.spiffe.spiffeId")} <span className="font-mono">{identity.spiffe_id}</span>
+        </p>
+        <p className="text-sm">
+          {t("agents.identityDetails.spiffe.trustDomain")}{" "}
+          <span className="font-mono">{spiffeTrustDomain(identity.spiffe_id)}</span>
+        </p>
+        <p className="text-sm">
+          {t("agents.identityDetails.spiffe.issuer")} <span className="font-mono">{identity.issuer}</span>
+        </p>
+      </>
+    );
+  return (
+    <>
+      <h3 className="font-medium">{t("agents.identityDetails.title")}</h3>
+      <p className="text-sm">
+        {t("agents.identityDetails.tenant")} <span className="font-mono">{identity.tenant_id}</span>
+      </p>
+      <p className="text-sm">
+        {t("agents.identityDetails.clientId")} <span className="font-mono">{identity.client_id}</span>
+      </p>
+      <p className="text-sm">
+        {t("agents.identityDetails.servicePrincipal")}{" "}
+        {identity.service_principal_id || t("agents.identityDetails.notConfigured")}
+      </p>
+    </>
   );
 };

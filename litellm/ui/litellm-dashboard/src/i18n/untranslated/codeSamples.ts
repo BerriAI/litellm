@@ -1,6 +1,7 @@
 export const codeSamples = {
   agents: {
     identityScope: "Agent.Invoke",
+    spiffeId: "spiffe://example.org/agents/research-bot",
     killSwitchAuthHeader: "X-API-Key",
     killSwitchPayloadJson: '{"reason": "manual kill switch"}',
   },
