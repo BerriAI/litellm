@@ -438,6 +438,52 @@ async def test_delete_mcp_server_returns_none_without_cleanup_when_server_missin
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("submitted_at", [datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc), None])
+async def test_delete_quarantined_submission_preserves_config_server_credentials(
+    submitted_at: datetime | None,
+):
+    """Deleting a quarantined submission on a config.yaml server_id must not wipe the
+    live config server's credentials, env vars, OAuth client, or cached tokens; deleting
+    an admin-created row on that id still cleans them up."""
+    from unittest.mock import patch
+
+    from litellm.proxy.mcp_server.db import delete_mcp_server
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    deleted_row = MagicMock(
+        server_id="docs",
+        server_name="docs",
+        alias=None,
+        submitted_at=submitted_at,
+    )
+    prisma = MagicMock()
+    prisma.db.litellm_mcpservertable.delete = AsyncMock(return_value=deleted_row)
+    prisma.db.litellm_mcpusercredentials.find_many = AsyncMock(return_value=[_oauth_row("alice")])
+    prisma.db.litellm_mcpusercredentials.delete_many = AsyncMock(return_value=1)
+    prisma.db.litellm_mcpuserenvvars.delete_many = AsyncMock(return_value=1)
+    prisma.db.litellm_mcpserveroauthclient.delete_many = AsyncMock(return_value=1)
+    invalidator = AsyncMock()
+    config_server = MCPServer(server_id="docs", name="docs", server_name="docs", transport=MCPTransport.http)
+
+    with patch.object(global_mcp_server_manager, "config_mcp_servers", {"docs": config_server}):
+        deleted = await delete_mcp_server(prisma, "docs", invalidate_token_cache=invalidator)
+
+    assert deleted is deleted_row
+    if submitted_at is not None:
+        prisma.db.litellm_mcpusercredentials.delete_many.assert_not_awaited()
+        prisma.db.litellm_mcpuserenvvars.delete_many.assert_not_awaited()
+        prisma.db.litellm_mcpserveroauthclient.delete_many.assert_not_awaited()
+        invalidator.assert_not_awaited()
+    else:
+        prisma.db.litellm_mcpusercredentials.delete_many.assert_awaited_once_with(where={"server_id": "docs"})
+        prisma.db.litellm_mcpuserenvvars.delete_many.assert_awaited_once_with(where={"server_id": "docs"})
+        prisma.db.litellm_mcpserveroauthclient.delete_many.assert_awaited_once_with(where={"server_id": "docs"})
+        invalidator.assert_awaited_once_with("alice", "docs")
+
+
+@pytest.mark.asyncio
 async def test_purge_user_oauth_credentials_for_server_noop_when_empty():
     from litellm.proxy.mcp_server.db import purge_user_oauth_credentials_for_server
 

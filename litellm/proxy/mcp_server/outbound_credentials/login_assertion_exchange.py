@@ -62,6 +62,8 @@ class LoginExchangeCatalog(Protocol):
     @property
     def config_mcp_servers(self) -> Mapping[str, MCPServer]: ...
 
+    def quarantines_submission(self, row: LiteLLM_MCPServerTable) -> bool: ...
+
     async def build_mcp_server_from_table(
         self,
         mcp_server: LiteLLM_MCPServerTable,
@@ -89,8 +91,11 @@ async def login_exchange_servers(
 ) -> tuple[MCPServer, ...]:
     """Every server the exchange has to consider: the config-declared ones plus the approved ID-JAG rows
     in the DB, built the same way the catalog builds them so their credentials are decrypted. A DB row
-    hides a config server with the same ``server_id``, exactly as the live catalog serves them."""
-    id_jag_rows: Final = tuple(row for row in db_rows if _is_runtime_id_jag_row(row))
+    hides a config server with the same ``server_id``, exactly as the live catalog serves them, unless
+    the catalog holds it back as a submission reusing a config server's name."""
+    id_jag_rows: Final = tuple(
+        row for row in db_rows if _is_runtime_id_jag_row(row) and not catalog.quarantines_submission(row)
+    )
     db_servers: Final = tuple([await _built_or_skipped(catalog, row) for row in id_jag_rows])
     db_by_id: Final = {server.server_id: server for server in db_servers if server is not None}
     return tuple({**catalog.config_mcp_servers, **db_by_id}.values())
