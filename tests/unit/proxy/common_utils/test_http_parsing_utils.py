@@ -6,6 +6,7 @@ import io
 import json
 import math
 import os
+import sys
 import tracemalloc
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Final, Literal, get_type_hints
@@ -152,6 +153,10 @@ async def test_json_body_nested_past_the_limit_is_rejected_by_the_fallback_parse
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(
+    sys.version_info < (3, 12),
+    reason="json.loads counts nesting against the Python recursion limit before 3.12 (What's New in Python 3.12)",
+)
 async def test_json_body_at_the_nesting_limit_still_parses_through_the_fallback() -> None:
     depth: Final = http_parsing_utils.MAX_JSON_NESTING
     request: Final = _starlette_request(_json_body_nested(depth, b'"n":NaN,'), "application/json")
