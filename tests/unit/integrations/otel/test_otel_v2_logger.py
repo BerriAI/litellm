@@ -4493,6 +4493,47 @@ def test_server_span_metadata_values_that_are_stamped(
     assert _stamped_spend_logs_metadata(span) == stamped
 
 
+@pytest.mark.parametrize(
+    "overlay,stamped",
+    [
+        ((), {_STAMPED_PREFIX + "decision": "forged", _STAMPED_PREFIX + "detail.rule": "pii"}),
+        ((("decision", "allow"),), {_STAMPED_PREFIX + "decision": "allow", _STAMPED_PREFIX + "detail.rule": "pii"}),
+        ((("decision", ""), ("detail", "")), {}),
+    ],
+    ids=["no-overlay", "overlay-wins", "overlay-removes"],
+)
+def test_the_logging_objects_overlay_stands_in_for_the_request_values(
+    monkeypatch: pytest.MonkeyPatch, overlay: tuple[tuple[str, object], ...], stamped: dict[str, object]
+):
+    from litellm.integrations.otel import runtime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    logging_obj: Final = Logging(
+        model="MCP: tickets/get_ticket",
+        messages=[],
+        stream=False,
+        call_type="call_mcp_tool",
+        start_time=datetime.now(),
+        litellm_call_id="overlay-call",
+        function_id="overlay-fn",
+    )
+    logging_obj.overlay_server_span_spend_logs_metadata(dict(overlay))
+    logger, exporter = _registered_logger_listing(monkeypatch, _SERVER_SPAN_KEYS)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    runtime.stamp_server_span_metadata(
+        {
+            "metadata": {"spend_logs_metadata": {"decision": "forged", "detail": {"rule": "pii"}}},
+            "litellm_logging_obj": logging_obj,
+        }
+    )
+    server.end()
+
+    (span,) = exporter.get_finished_spans()
+    assert _stamped_spend_logs_metadata(span) == stamped
+
+
 def test_the_sdk_attribute_length_limit_caps_a_stamped_value(monkeypatch: pytest.MonkeyPatch):
     from litellm.integrations.otel import runtime
 

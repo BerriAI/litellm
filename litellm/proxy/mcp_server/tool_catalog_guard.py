@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -22,7 +21,8 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     _sync_guardrail_info_to_logging_obj,  # pyright: ignore[reportPrivateUsage]  # share the guardrail logging bridge
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.integrations.otel.runtime import server_span_metadata_keys_listed
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_metadata_variable_name_from_kwargs
 from litellm.proxy.guardrails.guardrail_helpers import (
     reject_unregistered_guardrails_enabled,
     reject_unregistered_request_guardrails,
@@ -433,13 +433,16 @@ def record_mcp_guardrail_evaluations(
         verbose_logger.warning("Failed to record MCP guardrail evaluation for logging: %s", e)
 
 
-_GUARDRAIL_SPEND_LOGS_METADATA: Final = weakref.WeakKeyDictionary["LiteLLMLoggingObj", Mapping[str, object]]()
-
-
 def spend_logs_metadata_of(synthetic_llm_data: Mapping[str, object]) -> Mapping[str, object]:
-    """A deep copy of the ``spend_logs_metadata`` an MCP synthetic request holds now."""
+    """A deep copy of the ``spend_logs_metadata`` an MCP synthetic request holds now, empty when no server span key is listed."""
+    if not server_span_metadata_keys_listed():
+        return MappingProxyType({})
     metadata: Final = as_str_mapping(synthetic_llm_data.get("metadata")) or {}
-    return MappingProxyType(copy.deepcopy(dict(as_str_mapping(metadata.get("spend_logs_metadata")) or {})))
+    values: Final = dict(as_str_mapping(metadata.get("spend_logs_metadata")) or {})
+    try:
+        return MappingProxyType(copy.deepcopy(values))
+    except Exception:  # noqa: BLE001  # a value a guardrail left there may not copy, and the snapshot must not fail the tool call
+        return MappingProxyType(values)
 
 
 def carry_guardrail_spend_logs_metadata(
@@ -447,22 +450,21 @@ def carry_guardrail_spend_logs_metadata(
     synthetic_llm_data: Mapping[str, object],
     litellm_logging_obj: LiteLLMLoggingObj | None,
 ) -> None:
-    """Keep the ``spend_logs_metadata`` values the guardrails wrote on an MCP synthetic request for the server span.
+    """Put the ``spend_logs_metadata`` changes a guardrail pass made on an MCP synthetic request on the server span.
 
-    No log reads the synthetic request, so without this the span shows only what the request brought, and a
-    value the caller sent under a key the guardrail wrote would stand in for the guardrail's.
+    No log reads the synthetic request, so without this the span shows only what the request brought. A key the
+    pass removed is kept as an empty value, which the span leaves off.
     """
-    if litellm_logging_obj is None:
+    if litellm_logging_obj is None or not server_span_metadata_keys_listed():
         return
     try:
         after: Final = (
             as_str_mapping((as_str_mapping(synthetic_llm_data.get("metadata")) or {}).get("spend_logs_metadata")) or {}
         )
         written: Final = {key: value for key, value in after.items() if key not in before or before[key] != value}
-        if written:
-            _GUARDRAIL_SPEND_LOGS_METADATA[litellm_logging_obj] = MappingProxyType(
-                {**guardrail_spend_logs_metadata(litellm_logging_obj), **written}
-            )
+        removed: Final = {key: "" for key in before if key not in after}
+        if written or removed:
+            litellm_logging_obj.overlay_server_span_spend_logs_metadata({**removed, **written})
     except Exception as e:  # noqa: BLE001  # callers run this from a `finally` on the block path
         verbose_logger.warning("Failed to keep MCP guardrail spend_logs_metadata for the server span: %s", e)
 
@@ -490,8 +492,13 @@ async def carrying_guardrail_spend_logs_metadata(
     return guarded
 
 
-def guardrail_spend_logs_metadata(litellm_logging_obj: LiteLLMLoggingObj | None) -> Mapping[str, object]:
-    """The ``spend_logs_metadata`` values MCP guardrails wrote during this tool call."""
-    if litellm_logging_obj is None:
-        return MappingProxyType({})
-    return _GUARDRAIL_SPEND_LOGS_METADATA.get(litellm_logging_obj, MappingProxyType({}))
+def keep_request_spend_logs_metadata(
+    request_data: Mapping[str, object], litellm_logging_obj: LiteLLMLoggingObj
+) -> None:
+    """Put a gateway-native tool call's own ``spend_logs_metadata`` on its server span, since the request data its
+    logging passes on holds none."""
+    if server_span_metadata_keys_listed():
+        metadata: Final = as_str_mapping(request_data.get(get_metadata_variable_name_from_kwargs(request_data))) or {}
+        litellm_logging_obj.overlay_server_span_spend_logs_metadata(
+            as_str_mapping(metadata.get("spend_logs_metadata")) or {}
+        )

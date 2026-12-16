@@ -165,7 +165,7 @@ from litellm.proxy.mcp_server.result_conversion import (
 from litellm.proxy.mcp_server.stdio_gate import is_mcp_stdio_blocked
 from litellm.proxy.mcp_server.tool_catalog_guard import (
     carrying_guardrail_spend_logs_metadata,
-    guardrail_spend_logs_metadata,
+    keep_request_spend_logs_metadata,
 )
 from litellm.proxy.mcp_server.tool_registry import (
     global_mcp_tool_registry,
@@ -3167,7 +3167,6 @@ async def _log_mcp_tool_result(
         await logging_obj.async_success_handler(result=result, start_time=start_time, end_time=end_time)
         if user_api_key_auth is not None:
             stamp_server_span_metadata(request_data)
-            _stamp_guardrail_spend_logs_metadata(logging_obj)
         return result
 
     logging_obj.mark_logging_complete(event_type="sync_success")
@@ -3189,14 +3188,7 @@ async def _log_mcp_tool_result(
             user_api_key_dict=user_api_key_auth,
             route="/mcp/call_tool",
         )
-        _stamp_guardrail_spend_logs_metadata(logging_obj)
     return result
-
-
-def _stamp_guardrail_spend_logs_metadata(logging_obj: LiteLLMLoggingObj | None) -> None:
-    written: Final = guardrail_spend_logs_metadata(logging_obj)
-    if written:
-        stamp_server_span_metadata({"metadata": {"spend_logs_metadata": dict(written)}})
 
 
 @dataclass(frozen=True)
@@ -3236,17 +3228,19 @@ async def call_gateway_native_tool(
 
     start_time: Final = datetime.now()  # noqa: DTZ005  # logging pipeline uses naive datetimes
     called: Final = {"name": name, "arguments": dict(logged_arguments), "litellm_call_id": str(uuid.uuid4())}
+    prepared: Final = await add_litellm_data_to_request(  # pyright: ignore[reportUnknownVariableType]  # untyped legacy request setup
+        data=dict(called),
+        request=build_synthetic_mcp_request(path="/mcp/tools/call", raw_headers=raw_headers, client_ip=client_ip),
+        user_api_key_dict=user_api_key_auth,
+        proxy_config=proxy_config,
+    )
     logging_obj, _ = function_setup(
         original_function=CallTypes.call_mcp_tool.value,
         rules_obj=Rules(),
         start_time=start_time,
-        **await add_litellm_data_to_request(  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request setup
-            data=dict(called),
-            request=build_synthetic_mcp_request(path="/mcp/tools/call", raw_headers=raw_headers, client_ip=client_ip),
-            user_api_key_dict=user_api_key_auth,
-            proxy_config=proxy_config,
-        ),
+        **prepared,  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request setup
     )
+    keep_request_spend_logs_metadata(prepared, logging_obj)  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request setup
     request_data: Final = {**called, "litellm_logging_obj": logging_obj}
     logging_obj.model = f"MCP: {name}"
     logging_obj.model_call_details["model"] = f"MCP: {name}"
@@ -3422,7 +3416,6 @@ async def fire_mcp_tool_call_failure_logging(
         route="/mcp/call_tool",
         traceback_str=traceback_str,
     )
-    _stamp_guardrail_spend_logs_metadata(logging_obj)
 
 
 def _single_scoped_server(

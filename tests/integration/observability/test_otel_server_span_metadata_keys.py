@@ -55,6 +55,8 @@ BLOCK: Final = "block-"
 CLEAR: Final = "clear-"
 STREAM_END: Final = "stream-end-"
 RETURNED: Final = "returned-"
+STRIP: Final = "strip-"
+BLANK: Final = "blank-"
 FAIL_UPSTREAM: Final = "fail-upstream-"
 STALL: Final = "stall-"
 BAD_JSON: Final = "bad-json-"
@@ -141,6 +143,14 @@ class McpDecisionGuardrail(CustomGuardrail):
         if call_type != "call_mcp_tool":
             return data
         text = str((data.get("mcp_arguments") or {{}}).get("text", ""))
+        if text.startswith(("{STRIP}", "{BLANK}")):
+            values = _spend_logs_metadata(data)
+            if text.startswith("{STRIP}"):
+                values.pop("gr_decision", None)
+            else:
+                values["gr_decision"] = ""
+            values["gr_detail"] = {{"rule": "mcp"}}
+            return data
         blocked = text.startswith("{BLOCK}")
         decided = {{"gr_decision": ("block:" if blocked else "allow:") + text, "gr_detail": {{"rule": "mcp"}}}}
         if text.startswith("{RETURNED}"):
@@ -249,6 +259,7 @@ def _write_config(directory: Path, sink: str, keys: tuple[str, ...] | None, upst
         **config,
         "general_settings": {
             **general,
+            "artifacts_enabled": True,
             "pass_through_endpoints": [
                 {"path": PASS_THROUGH_ROUTE, "target": upstream + "/v1/chat/completions", "auth": True}
             ],
@@ -1019,8 +1030,8 @@ def _refusing_tool(params: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
 
 @pytest.mark.parametrize(
     ("tool", "tag_prefix"),
-    [("echo", "tag-"), ("refuse", "tag-"), ("echo", BLOCK), ("echo", RETURNED)],
-    ids=["echo", "refuse", "blocked", "returned"],
+    [("echo", "tag-"), ("refuse", "tag-"), ("echo", BLOCK), ("echo", RETURNED), ("echo", STRIP), ("echo", BLANK)],
+    ids=["echo", "refuse", "blocked", "returned", "stripped", "blanked"],
 )
 def test_mcp_tool_call_stamps_the_values_on_the_post_that_carries_it(rig: Rig, tool: str, tag_prefix: str) -> None:
     alias: Final = "spanmeta" + uuid.uuid4().hex[:8]
@@ -1062,13 +1073,46 @@ def test_mcp_tool_call_stamps_the_values_on_the_post_that_carries_it(rig: Rig, t
 
     carrier: Final = _tool_call_post(spans)
     assert carrier is not None
-    decided: Final = {
-        CALLER_TAG: tag,
-        DECISION: ("block:" if tag_prefix == BLOCK else "allow:") + tag,
-        RULE: "mcp",
-    }
+    decided: Final = (
+        {CALLER_TAG: tag, RULE: "mcp"}
+        if tag_prefix in (STRIP, BLANK)
+        else {CALLER_TAG: tag, DECISION: ("block:" if tag_prefix == BLOCK else "allow:") + tag, RULE: "mcp"}
+    )
     stamps: Final = {span["span_id"]: _stamped(span) for span in _server_spans(spans)}
     assert stamps == {span_id: decided if span_id == carrier["span_id"] else {} for span_id in stamps}
+
+
+def test_a_gateway_native_mcp_tool_call_stamps_the_values_the_request_brought(rig: Rig) -> None:
+    with rig.proxy.scenario() as scenario:
+        key: Final = scenario.key(user_id=scenario.user())
+        tag: Final = "tag-" + uuid.uuid4().hex
+        trace_id: Final = uuid.uuid4().hex
+        since: Final = recorded_spans(rig.sink)[0]
+        caller: Final = McpCaller(
+            rig.proxy,
+            key,
+            "mcp",
+            None,
+            {
+                "traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01",
+                "x-litellm-spend-logs-metadata": json.dumps({"caller_tag": tag, "gr_decision": "forged:" + tag}),
+            },
+        )
+        outcome: Final = caller.call("litellm_list_artifacts", {"litellm_tool_target": "litellm_artifacts"})
+        assert (outcome.status, outcome.error) == (200, None), outcome
+        spans: Final = eventually(
+            lambda: rig.spans(since, trace_id, with_model_call=False),
+            lambda found: _tool_call_post(found) is not None,
+            seconds=40,
+        )
+
+    carrier: Final = _tool_call_post(spans)
+    assert carrier is not None
+    stamps: Final = {span["span_id"]: _stamped(span) for span in _server_spans(spans)}
+    assert stamps == {
+        span_id: {CALLER_TAG: tag, DECISION: "allow:", RULE: "mcp"} if span_id == carrier["span_id"] else {}
+        for span_id in stamps
+    }
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["sync", "stream"])

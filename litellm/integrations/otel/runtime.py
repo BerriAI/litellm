@@ -32,6 +32,7 @@ def _otel_runtime() -> (
         Callable[[PhaseAttributes], None],
         Callable[[str, float | None, Span | None, bool], AbstractContextManager[None]],
         Callable[[object], None],
+        Callable[[], bool],
     ]
     | None
 ):
@@ -52,6 +53,7 @@ def _otel_runtime() -> (
         logger.phase_attributes,
         logger.background_job_span,
         logger.stamp_server_span_metadata,
+        logger.server_span_metadata_keys_listed,
     )
 
 
@@ -122,3 +124,9 @@ def stamp_server_span_metadata(request_data: object) -> None:
     if runtime is None:
         return
     runtime[5](request_data)
+
+
+def server_span_metadata_keys_listed() -> bool:
+    """Whether the v2 logger lists any ``server_span_metadata_keys`` (False without V2)."""
+    runtime: Final = _otel_runtime()
+    return runtime is not None and runtime[6]()
