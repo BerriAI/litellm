@@ -21140,7 +21140,6 @@ async def test_execute_virtual_key_regeneration_stamps_settings_updated_at():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("send_invite_email", [True, False])
 async def test_regenerate_key_update_leaves_send_invite_email_out_of_the_key_row(send_invite_email: bool) -> None:
-    """send_invite_email is a request flag with no column on the key table, so writing it fails the rotation."""
     updated: Final = await prepare_key_update_data(
         data=RegenerateKeyRequest(max_budget=42.0, send_invite_email=send_invite_email),
         existing_key_row=LiteLLM_VerificationToken(token="hashed"),
