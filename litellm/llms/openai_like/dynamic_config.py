@@ -53,6 +53,17 @@ def web_search_requests_from_tool_usage(payload: object) -> int | None:
     return calls if calls > 0 else None
 
 
+def _forwards_reasoning_effort_unlisted(model: str, provider: SimpleProviderConfig) -> bool:
+    from litellm.utils import has_catalog_entry, is_explicitly_disabled_factory
+
+    return (
+        "reasoning_effort" not in provider.unsupported_params
+        and provider.provider_info.get("supports_reasoning") is None
+        and not has_catalog_entry(model, provider.slug)
+        and not is_explicitly_disabled_factory(model, provider.slug, "supports_reasoning")
+    )
+
+
 def _flattened_messages(
     messages: Sequence[AllMessageValues], handling: Mapping[str, bool]
 ) -> Sequence[AllMessageValues]:
@@ -341,7 +352,9 @@ def create_config_class(provider: SimpleProviderConfig):
                     provider.slug,
                 )
 
-            _supports_reasoning: Final = supports_reasoning(model=model, custom_llm_provider=provider.slug)
+            _supports_reasoning: Final = supports_reasoning(
+                model=model, custom_llm_provider=provider.slug
+            ) or _forwards_reasoning_effort_unlisted(model, provider)
             if _supports_reasoning and "reasoning_effort" not in supported_params:
                 supported_params.append("reasoning_effort")
 

@@ -4,10 +4,11 @@ from typing import Final
 import pytest
 from pydantic import ValidationError
 
+import litellm
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.llms.openai_like import dynamic_config
 from litellm.llms.openai_like.dynamic_config import create_config_class, create_responses_config_class
-from litellm.llms.openai_like.json_loader import SimpleProviderConfig
+from litellm.llms.openai_like.json_loader import JSONProviderRegistry, SimpleProviderConfig
 from litellm.types.router import GenericLiteLLMParams
 
 _BASE = {"base_url": "https://api.example.com/v1", "api_key_env": "EXAMPLE_API_KEY"}
@@ -290,3 +291,50 @@ class TestReasoningEffortRounding:
         )["reasoning_effort"]
 
         assert (sent in declared) if rounds else (sent == "medium")
+
+
+def _sent_reasoning_effort(provider: SimpleProviderConfig, model: str) -> object:
+    return create_config_class(provider)().map_openai_params(
+        non_default_params={"reasoning_effort": "high"}, optional_params={}, model=model, drop_params=True
+    ).get("reasoning_effort")
+
+
+class TestReasoningEffortForUnlistedModels:
+    def test_a_model_with_no_cost_map_row_keeps_reasoning_effort(self) -> None:
+        assert _sent_reasoning_effort(_provider("unlisted_reasoning"), "brand-new-model") == "high"
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [{"provider_info": {"supports_reasoning": False}}, {"unsupported_params": ["reasoning_effort"]}],
+        ids=["provider_info_says_no", "provider_lists_it_unsupported"],
+    )
+    def test_a_provider_that_rules_reasoning_out_drops_it(self, overrides: dict[str, object]) -> None:
+        assert _sent_reasoning_effort(_provider("unlisted_reasoning_off", **overrides), "brand-new-model") is None
+
+    def test_a_deployment_that_sets_supports_reasoning_false_drops_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+        litellm.register_model(
+            {
+                "unlisted_reasoning_opt_out/brand-new-model": {
+                    "litellm_provider": "unlisted_reasoning_opt_out",
+                    "mode": "chat",
+                    "supports_reasoning": False,
+                }
+            }
+        )
+
+        assert _sent_reasoning_effort(_provider("unlisted_reasoning_opt_out"), "brand-new-model") is None
+
+    def test_a_listed_row_that_leaves_supports_reasoning_unset_still_drops_it(self) -> None:
+        key, row = next(
+            (key, row)
+            for key, row in GetModelCostMap.loaded_model_cost_map().items()
+            if row.get("mode") == "chat"
+            and "supports_reasoning" not in row
+            and key.startswith(f"{row.get('litellm_provider')}/")
+            and JSONProviderRegistry.get(row["litellm_provider"]) is not None
+        )
+        provider: Final = JSONProviderRegistry.get(row["litellm_provider"])
+        assert provider is not None
+
+        assert _sent_reasoning_effort(provider, key.removeprefix(f"{provider.slug}/")) is None, key
