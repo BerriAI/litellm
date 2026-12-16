@@ -41830,7 +41830,7 @@ export interface components {
             gateway_name?: string | null;
             /**
              * Gateway Turn
-             * @description Headroom only. Send Headroom the whole provider request (messages, system, tools) on its gateway contract, so history stays byte-stable for the prompt cache and server-side plugins can rewrite tools and skills. With false, or against an older headroom-ai (asked again every 5 minutes), the guardrail compresses a subset of rows instead.
+             * @description Headroom only. Send Headroom the whole provider request (messages, system, tools) on its gateway contract, so history stays byte-stable for the prompt cache and server-side plugins can rewrite tools and skills. On by default because it degrades on its own: when Headroom doesn't answer in the gateway shape (an older headroom-ai rejects config.mode or replies with messages only), that request falls back to compressing a subset of rows, and Headroom is asked again every 5 minutes. With false, the guardrail always compresses a subset of rows.
              * @default true
              */
             gateway_turn: boolean;
