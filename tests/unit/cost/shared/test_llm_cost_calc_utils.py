@@ -3679,14 +3679,14 @@ _IMAGE_CACHE_PRICES: Final[ModelInfo] = {
     "output_cost_per_token": 1e-5,
     "output_cost_per_image_token": _IMAGE_CACHE_OUTPUT_IMAGE_RATE,
 }
-_UNDISCOUNTED_IMAGE_INPUT: Final = 4 * _IMAGE_CACHE_TEXT_RATE + 6 * _IMAGE_CACHE_IMAGE_RATE
+_UNSPLIT_PARTIAL_CACHE_INPUT: Final = 5 * _IMAGE_CACHE_IMAGE_RATE + 5 * _IMAGE_CACHE_CACHED_TEXT_RATE
 
 
 @pytest.mark.parametrize("details_as_dict", [False, True])
 @pytest.mark.parametrize(
     ("cached_tokens", "cached_details", "expected_input_cost"),
     (
-        (0, None, _UNDISCOUNTED_IMAGE_INPUT),
+        (0, None, 4 * _IMAGE_CACHE_TEXT_RATE + 6 * _IMAGE_CACHE_IMAGE_RATE),
         (10, None, 4 * _IMAGE_CACHE_CACHED_TEXT_RATE + 6 * _IMAGE_CACHE_CACHED_IMAGE_RATE),
         (
             5,
@@ -3696,9 +3696,9 @@ _UNDISCOUNTED_IMAGE_INPUT: Final = 4 * _IMAGE_CACHE_TEXT_RATE + 6 * _IMAGE_CACHE
             + 2 * _IMAGE_CACHE_CACHED_TEXT_RATE
             + 3 * _IMAGE_CACHE_CACHED_IMAGE_RATE,
         ),
-        (5, None, _UNDISCOUNTED_IMAGE_INPUT),
-        (5, {}, _UNDISCOUNTED_IMAGE_INPUT),
-        (5, {"text_tokens": 2}, _UNDISCOUNTED_IMAGE_INPUT),
+        (5, None, _UNSPLIT_PARTIAL_CACHE_INPUT),
+        (5, {}, _UNSPLIT_PARTIAL_CACHE_INPUT),
+        (5, {"text_tokens": 2}, _UNSPLIT_PARTIAL_CACHE_INPUT),
     ),
     ids=(
         "uncached",
@@ -3709,7 +3709,7 @@ _UNDISCOUNTED_IMAGE_INPUT: Final = 4 * _IMAGE_CACHE_TEXT_RATE + 6 * _IMAGE_CACHE
         "partial_cache_incomplete_split",
     ),
 )
-def test_image_response_discounts_only_a_fully_accounted_cache_split(
+def test_image_response_bills_cached_input_at_its_modality_rate_and_an_unsplit_cache_at_the_text_rate(
     details_as_dict: bool,
     cached_tokens: int,
     cached_details: dict[str, int] | None,
@@ -3773,13 +3773,11 @@ def _image_cache_cost(input_details: dict[str, object]) -> float:
     return cost
 
 
-def test_image_response_does_not_infer_a_full_cache_when_modality_counts_fall_short() -> None:
+def test_image_response_bills_a_full_cache_at_the_text_rate_when_modality_counts_fall_short() -> None:
     cost: Final = _image_cache_cost(
         {"text_tokens": 3, "image_tokens": 3, "cached_tokens": 10},
     )
-    assert cost == pytest.approx(
-        3 * _IMAGE_CACHE_TEXT_RATE + 3 * _IMAGE_CACHE_IMAGE_RATE + 10 * _IMAGE_CACHE_OUTPUT_IMAGE_RATE
-    )
+    assert cost == pytest.approx(10 * _IMAGE_CACHE_CACHED_TEXT_RATE + 10 * _IMAGE_CACHE_OUTPUT_IMAGE_RATE)
 
 
 def test_image_response_discounts_a_complete_image_only_cache_split() -> None:

@@ -247,7 +247,7 @@ _CACHE_PROBE_PRICES: Final[ModelInfo] = {
     ("cached_tokens", "cached_details", "expected_input_cost"),
     (
         (10, None, 4 * 1.25e-6 + 6 * 2e-6),
-        (5, None, 4 * 5e-6 + 6 * 8e-6),
+        (5, None, 5 * 8e-6 + 5 * 1.25e-6),
         (5, {"text_tokens": 2, "image_tokens": 3}, 2 * 5e-6 + 3 * 8e-6 + 2 * 1.25e-6 + 3 * 2e-6),
     ),
     ids=("fully_cached", "partial_cache_without_split", "partial_modality_cache"),
