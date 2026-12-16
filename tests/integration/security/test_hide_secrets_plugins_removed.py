@@ -747,6 +747,78 @@ def test_bundled_detector_named_without_a_path_redacts_once_the_own_plugin_file_
             assert _masked_types(runs, github.guardrail) == {GITHUB_DETECTED_AS}, (call, runs)
 
 
+OPENAI_KEY: Final = "s" + "k-" + hashlib.sha256(b"openai").hexdigest()[:40]
+
+
+@dataclass(frozen=True, slots=True)
+class OwnPluginFile:
+    file_name: str
+    class_name: str
+    source: Callable[[], str]
+    token: str
+    detected_as: str
+
+
+OWN_PLUGIN_FILES: Final = {
+    "own-class": OwnPluginFile(
+        "own.py",
+        "OwnDetector",
+        lambda: (
+            "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
+            "class OwnDetector(RegexBasedDetector):\n    secret_type = 'Own Token'\n"
+            "    denylist = (re.compile(r'owntok_[0-9a-f]{20}'),)\n"
+        ),
+        OWN_TOKEN,
+        "Own Token",
+    ),
+    "bundled-openai-copy": OwnPluginFile(
+        "openai_api_key.py",
+        "OpenAIApiKeyDetector",
+        lambda: (BUNDLED_PLUGINS / "openai_api_key.py").read_text(),
+        OPENAI_KEY,
+        "Strict OpenAI API Key",
+    ),
+}
+
+
+@pytest.mark.parametrize("own", tuple(OWN_PLUGIN_FILES))
+@pytest.mark.parametrize("first", ("legacy-callback", "default-guardrail", "fresh-worker"))
+def test_bundled_detector_named_without_a_path_beside_an_own_plugin_file_redacts(
+    tmp_path: Path, first: str, own: str
+) -> None:
+    spec: Final = OWN_PLUGIN_FILES[own]
+    plugin: Final = tmp_path / spec.file_name
+    plugin.write_text(spec.source())
+    mixed: Final = Variant(
+        "hs-github-own",
+        {
+            "plugins_used": [
+                {"name": "GitHubTokenCustomDetector"},
+                {"name": spec.class_name, "path": f"file://{plugin}"},
+            ]
+        },
+        frozenset(TOKENS),
+    )
+    defaults: Final = (_guardrail(VARIANTS["defaults"], default_on=True),) if first == "default-guardrail" else ()
+    callbacks: Final = ("hide_secrets",) if first == "legacy-callback" else ()
+    calls: Final = _calls_carrying(mixed.guardrail, f"github {GITHUB_TOKEN}\nown {spec.token}")
+    with tool_rig(tmp_path, _peer, configure=_configure((*defaults, _guardrail(mixed)), callbacks=callbacks)) as rig:
+        rig.wire.drain()
+        responses: Final = _burst(rig.proxy, calls)
+        captured: Final = rig.wire.drain()
+        for call, response in zip(calls, responses):
+            assert response.status_code == 200 and "accepted" in response.text, (call, response.text)
+            attempts = _attempts(captured, call.marker)
+            assert len(attempts) == 1, (call, attempts)
+            sent = json.dumps(attempts[0])
+            assert GITHUB_TOKEN not in sent and spec.token not in sent, (call, sent)
+        expected: Final = frozenset({GITHUB_DETECTED_AS, spec.detected_as})
+        for call in calls:
+            masked = _masked_types(_guardrail_runs(_spend_row(rig, call.marker)), mixed.guardrail)
+            assert masked <= expected, (call, masked)
+            assert first != "fresh-worker" or masked == expected, (call, masked)
+
+
 PLAIN_NAME_PLUGINS: Final = {
     "plugins-used": Variant("hs-plain-names", {"plugins_used": ["AWSKeyDetector"]}, frozenset()),
     "plugins-used-and-removed": Variant(
