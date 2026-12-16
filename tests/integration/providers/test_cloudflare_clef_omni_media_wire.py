@@ -597,7 +597,7 @@ def _expected_backend_body(backend: str, marker: str, **media: JsonValue) -> dic
 def test_a_deployment_advertising_only_audio_forwards_audio_and_refuses_or_drops_video(gateway: Gateway) -> None:
     marker: Final = uuid.uuid4().hex
     backend: Final = _unique_backend("audio")
-    advertised: Final[dict[str, JsonValue]] = {"mode": "evaluation", "supports_audio_input": True}
+    advertised: Final[dict[str, JsonValue]] = {"mode": "decisions", "supports_audio_input": True}
     with wire_server(_echo) as wire, gateway.scenario() as scenario:
         strict: Final = scenario.model(
             model=f"cloudflare/{backend}", api_base=wire.url, api_key=_API_KEY, model_info=advertised

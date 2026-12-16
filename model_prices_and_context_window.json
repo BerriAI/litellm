@@ -18334,7 +18334,7 @@
         "input_cost_per_token": 1.5e-07,
         "litellm_provider": "cloudflare",
         "max_input_tokens": 64000,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://developers.cloudflare.com/workers-ai/models/clef-omni/",
         "supports_audio_input": true,
@@ -18345,7 +18345,7 @@
         "input_cost_per_token": 1.5e-07,
         "litellm_provider": "cloudflare",
         "max_input_tokens": 64000,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://developers.cloudflare.com/workers-ai/models/clef-omni/",
         "supports_audio_input": true,
@@ -18356,7 +18356,7 @@
         "input_cost_per_token": 2.4e-07,
         "litellm_provider": "cloudflare",
         "max_input_tokens": 65536,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
         "supports_vision": true
@@ -18365,7 +18365,7 @@
         "input_cost_per_token": 3.8e-08,
         "litellm_provider": "cloudflare",
         "max_input_tokens": 24576,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
         "supports_vision": true
@@ -18374,7 +18374,7 @@
         "input_cost_per_token": 2.4e-07,
         "litellm_provider": "cloudflare",
         "max_input_tokens": 65536,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
         "supports_vision": true
@@ -18383,7 +18383,7 @@
         "input_cost_per_token": 3.8e-08,
         "litellm_provider": "cloudflare",
         "max_input_tokens": 24576,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
         "supports_vision": true
@@ -27024,7 +27024,7 @@
         "metadata": {
             "notes": "Pay-per-token Foundation Model API decision endpoint (OpenJev, Qwen 3.5 4B) queried through the System One API. The serving-endpoints API lists it at 0.6 DBUs per 1M input tokens (input_price on the foundation_model entry, read 2026-10-27); input_cost_per_token is that dbu cost * $0.070, the same conversion as the other databricks rows. Output is free. Databricks publishes no cache rates for it, so cache tokens bill at the input rate."
         },
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "output_cost_per_token_priority": 0.0,
         "output_dbu_cost_per_token": 0.0,
@@ -27039,7 +27039,7 @@
         "metadata": {
             "notes": "TypeSafe AI Jev 1.14.0, provider-hosted by TypeSafe AI and served through Unity Gateway, queried through the System One API. The proprietary pricing page lists 'Jev 1.14' at 0.600 DBU per 1M input tokens; input_cost_per_token is that times $0.070 per DBU. Output is free. No cache rates are published, so cache tokens bill at the input rate."
         },
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "output_dbu_cost_per_token": 0.0,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
@@ -27057,7 +27057,7 @@
         "metadata": {
             "notes": "The ai_decide AI Function (Beta), called through POST /api/2.0/ai-functions/ai-decide. Its response carries no token usage, so LiteLLM records no spend for it."
         },
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.databricks.com/api/ai-functions/v1/ai-decide"
     },
@@ -52561,7 +52561,7 @@
         "output_cost_per_token": 0.0,
         "litellm_provider": "parallel_ai",
         "max_input_tokens": 32000,
-        "mode": "evaluation",
+        "mode": "decisions",
         "source": "https://docs.parallel.ai/getting-started/pricing#decisions-api",
         "supported_endpoints": [
             "/v1/decisions",
@@ -52682,7 +52682,7 @@
         "input_cost_per_token": 2e-08,
         "litellm_provider": "perplexity",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.perplexity.ai/api-reference/decisions-post"
     },
@@ -52690,7 +52690,7 @@
         "input_cost_per_token": 2e-08,
         "litellm_provider": "perplexity",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.perplexity.ai/docs/getting-started/pricing"
     },
@@ -52698,7 +52698,7 @@
         "input_cost_per_token": 2e-08,
         "litellm_provider": "perplexity",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.perplexity.ai/docs/decisions/quickstart"
     },
@@ -52709,7 +52709,7 @@
         "input_cost_per_token": 1e-08,
         "litellm_provider": "perplexity",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.perplexity.ai/docs/decisions/quickstart"
     },
@@ -58878,7 +58878,7 @@
         "input_cost_per_token_above_272k_tokens": 2e-07,
         "litellm_provider": "vercel_ai_gateway",
         "max_input_tokens": 1050000,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://ai-gateway.vercel.sh/v1/models"
     },
@@ -59000,7 +59000,7 @@
         "metadata": {
             "notes": "Vercel AI Gateway model list entry typesafe-ai/jev, read 2026-11-09: input 0.000000042 per token, output 0, context window 32000. A direct /v1/decisions probe with a 768x768 input_image answered 200 on 2026-11-10, while a 96x96 one answered 400 invalid request body."
         },
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://ai-gateway.vercel.sh/v1/models",
         "supported_modalities": [
@@ -59017,7 +59017,7 @@
         "metadata": {
             "notes": "Vercel AI Gateway model list entry typesafe-ai/jev-1.13.0, read 2026-11-09: input 0.000000042 per token, output 0, context window 32000. Direct /v1/decisions probes on 2026-11-10 asking whether a 768x768 picture is a smooth gradient answered 0.99 for a gradient and 0.12 for solid gray."
         },
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://ai-gateway.vercel.sh/v1/models",
         "supported_modalities": [
@@ -59033,7 +59033,7 @@
         "metadata": {
             "notes": "Vercel AI Gateway model list entry typesafe-ai/jev-1.14.0, read 2026-11-09: input 0.000000042 per token, output 0, context window 32000. Direct /v1/decisions probes on 2026-11-10 asking whether a 768x768 picture is a smooth gradient answered 0.84 for a gradient and 0.13 for solid gray."
         },
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://ai-gateway.vercel.sh/v1/models",
         "supported_modalities": [
@@ -84909,7 +84909,7 @@
         "input_cost_per_token": 0.0,
         "litellm_provider": "bespoke",
         "max_input_tokens": 8192,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://github.com/bespokelabsai/nimble",
         "supported_endpoints": [
@@ -84923,7 +84923,7 @@
         "input_cost_per_token": 0.0,
         "litellm_provider": "bespoke",
         "max_input_tokens": 8192,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://ollama.com/library/nimble",
         "supported_endpoints": [
@@ -84937,7 +84937,7 @@
         "input_cost_per_token": 0.0,
         "litellm_provider": "bespoke",
         "max_input_tokens": 8192,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://github.com/bespokelabsai/nimble",
         "supported_endpoints": [
@@ -84950,7 +84950,7 @@
     "laya/english": {
         "input_cost_per_token": 0.0,
         "litellm_provider": "laya",
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://github.com/NandhaKishorM/laya",
         "supported_endpoints": [
@@ -84963,7 +84963,7 @@
     "laya/multilingual": {
         "input_cost_per_token": 0.0,
         "litellm_provider": "laya",
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://github.com/NandhaKishorM/laya",
         "supported_endpoints": [
@@ -84976,7 +84976,7 @@
     "laya/typed-decisions": {
         "input_cost_per_token": 0.0,
         "litellm_provider": "laya",
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://github.com/NandhaKishorM/laya",
         "supported_endpoints": [
@@ -84989,7 +84989,7 @@
     "strands_decider/strands-decider-2B-hobson-v19": {
         "input_cost_per_token": 0.0,
         "litellm_provider": "strands_decider",
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://huggingface.co/StrandsAgents/strands-decider-2B-hobson-v19",
         "metadata": {
@@ -85000,7 +85000,7 @@
         "input_cost_per_token": 3e-08,
         "litellm_provider": "nace",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://console.nace.ai/docs/drex/reference/models",
         "supports_vision": true
@@ -85009,7 +85009,7 @@
         "input_cost_per_token": 3e-08,
         "litellm_provider": "nace",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://console.nace.ai/docs/drex/reference/models",
         "supports_vision": true
@@ -85018,7 +85018,7 @@
         "input_cost_per_token": 3e-08,
         "litellm_provider": "nace",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://console.nace.ai/docs/drex/reference/models"
     },
@@ -85026,7 +85026,7 @@
         "input_cost_per_token": 3e-08,
         "litellm_provider": "nace",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://console.nace.ai/docs/drex/reference/models",
         "supports_vision": true
@@ -85035,7 +85035,7 @@
         "input_cost_per_token": 3e-08,
         "litellm_provider": "nace",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://console.nace.ai/docs/drex/guides/drex-max",
         "supports_vision": true
@@ -85044,7 +85044,7 @@
         "input_cost_per_token": 3e-08,
         "litellm_provider": "nace",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://console.nace.ai/docs/drex/guides/drex-max",
         "supports_vision": true
@@ -85080,7 +85080,7 @@
         "input_cost_per_token": 4.2e-08,
         "litellm_provider": "typesafe",
         "max_input_tokens": 65536,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.typesafe.ai/models",
         "supports_vision": true
@@ -85089,7 +85089,7 @@
         "input_cost_per_token": 4.2e-08,
         "litellm_provider": "typesafe",
         "max_input_tokens": 65536,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.typesafe.ai/models",
         "supports_box_questions": true,
@@ -85099,7 +85099,7 @@
         "input_cost_per_token": 4.2e-08,
         "litellm_provider": "typesafe",
         "max_input_tokens": 65536,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.typesafe.ai/models",
         "supports_box_questions": true,
@@ -85109,7 +85109,7 @@
         "input_cost_per_token": 4.2e-08,
         "litellm_provider": "typesafe",
         "max_input_tokens": 65536,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.typesafe.ai/models",
         "supports_box_questions": true,
@@ -85119,7 +85119,7 @@
         "input_cost_per_token": 4.15e-08,
         "litellm_provider": "eu_jev",
         "max_input_tokens": 32768,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://eu-jev.com/docs",
         "supported_endpoints": [
@@ -85130,7 +85130,7 @@
         "input_cost_per_token": 4.15e-08,
         "litellm_provider": "eu_jev",
         "max_input_tokens": 32768,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://eu-jev.com/docs",
         "supported_endpoints": [
@@ -86252,7 +86252,7 @@
         "input_cost_per_token": 4.2e-08,
         "litellm_provider": "fireworks_ai",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.fireworks.ai"
     },
@@ -90819,7 +90819,7 @@
         "input_cost_per_token": 4.2e-08,
         "litellm_provider": "azure_ai",
         "max_input_tokens": 32768,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure"
     },
@@ -116841,7 +116841,7 @@
         "input_cost_per_token": 1.92e-07,
         "litellm_provider": "openrouter",
         "max_input_tokens": 65537,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/cloudflare/clef"
     },
@@ -116849,7 +116849,7 @@
         "input_cost_per_token": 1.9e-08,
         "litellm_provider": "openrouter",
         "max_input_tokens": 24576,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/cloudflare/clef-flash"
     },
@@ -116857,7 +116857,7 @@
         "input_cost_per_token": 2e-08,
         "litellm_provider": "openrouter",
         "max_input_tokens": 65536,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/inception/mercury-decide"
     },
@@ -116865,7 +116865,7 @@
         "input_cost_per_token": 0.0,
         "litellm_provider": "openrouter",
         "max_input_tokens": 65536,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/inception/mercury-decide:free"
     },
@@ -116873,7 +116873,7 @@
         "input_cost_per_token": 4.2e-08,
         "litellm_provider": "openrouter",
         "max_input_tokens": 8192,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/jaredpalmer/kev-4b"
     },
@@ -116881,7 +116881,7 @@
         "input_cost_per_token": 2e-08,
         "litellm_provider": "openrouter",
         "max_input_tokens": 65536,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/liquid/d1"
     },
@@ -116889,7 +116889,7 @@
         "input_cost_per_token": 1e-07,
         "litellm_provider": "openrouter",
         "max_input_tokens": 1050000,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/openai/gpt-6-luna-decisions"
     },
@@ -116897,28 +116897,28 @@
         "input_cost_per_token": 2e-08,
         "litellm_provider": "openrouter",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/perplexity/pplx-decider-v1.1-27b"
     },
     "openrouter/respan/span-01": {
         "input_cost_per_token": 2e-08,
         "litellm_provider": "openrouter",
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/respan/span-01"
     },
     "openrouter/respan/span-01-lite": {
         "input_cost_per_token": 0.0,
         "litellm_provider": "openrouter",
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/respan/span-01-lite"
     },
     "openrouter/respan/span-01-lite:free": {
         "input_cost_per_token": 0.0,
         "litellm_provider": "openrouter",
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/respan/span-01-lite:free"
     },
@@ -116926,7 +116926,7 @@
         "input_cost_per_token": 4.2e-08,
         "litellm_provider": "openrouter",
         "max_input_tokens": 32768,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/togethercomputer/tev1-4b-experimental"
     },
@@ -116934,7 +116934,7 @@
         "input_cost_per_token": 5e-08,
         "litellm_provider": "openrouter",
         "max_input_tokens": 524288,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/upstage/solar-decide"
     },
@@ -116942,7 +116942,7 @@
         "input_cost_per_token": 5e-08,
         "litellm_provider": "openrouter",
         "max_input_tokens": 524288,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/upstage/solar-decide-flash"
     },
@@ -116950,7 +116950,7 @@
         "input_cost_per_token": 4.2e-08,
         "litellm_provider": "openrouter",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/~typesafe/jev-latest"
     },
@@ -133240,7 +133240,7 @@
         "input_cost_per_token": 2e-08,
         "litellm_provider": "perplexity",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.perplexity.ai/docs/decisions/decisions"
     },
@@ -133248,7 +133248,7 @@
         "input_cost_per_token": 1e-08,
         "litellm_provider": "perplexity",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.perplexity.ai/docs/decisions/decisions"
     },

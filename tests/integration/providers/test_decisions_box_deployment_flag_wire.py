@@ -336,7 +336,7 @@ async def test_a_router_deployment_flagged_false_refuses_boxes_even_when_its_bac
                 {
                     "model_name": "box-on",
                     "litellm_params": params,
-                    "model_info": {"supports_box_questions": True, "mode": "evaluation"},
+                    "model_info": {"supports_box_questions": True, "mode": "decisions"},
                 },
                 {"model_name": "box-unset", "litellm_params": params},
             ]

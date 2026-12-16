@@ -56,7 +56,6 @@ import {
   DECISIONS_DOCS_URL,
   DECISIONS_MODE,
   SYSTEM_ONE_PLAYGROUND_ROUTE,
-  displayMode,
   isDecisionMode,
 } from "@/lib/decisionModels";
 import DecisionModelGarden from "@/components/AIHub/DecisionModelGarden";
@@ -769,7 +768,7 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
                   </div>
                   <div>
                     <p className="font-medium">{t("aiHub.modelHubTable.modelDialog.mode")}</p>
-                    <p>{displayMode(selectedModel.mode) ?? t("aiHub.modelHubTable.modelDialog.notSpecified")}</p>
+                    <p>{selectedModel.mode ?? t("aiHub.modelHubTable.modelDialog.notSpecified")}</p>
                   </div>
                   <div>
                     <p className="font-medium">{t("aiHub.modelHubTable.modelDialog.providers")}</p>

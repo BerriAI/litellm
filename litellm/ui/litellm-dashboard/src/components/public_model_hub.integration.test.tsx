@@ -398,27 +398,8 @@ describe("PublicModelHub", () => {
     await waitFor(() => expect(lastModelQuery()["filter[mode][in]"]).toBe("embedding"));
   });
 
-  it("shows decision models as decisions and filters on every spelling the route stores", async () => {
-    respondWith([model({ model_group: "jev-latest", providers: ["typesafe"], mode: "evaluation" })], 1, 50, {
-      ...FACET_VALUES,
-      [`${MODEL_HUB_PATH}/modes`]: ["chat", "evaluation", "decisions"],
-    });
-    const user = userEvent.setup();
-    renderHub();
-    const row = (await screen.findByText("jev-latest")).closest("tr");
-    expect(row).toHaveTextContent("decisions");
-    expect(row).not.toHaveTextContent("evaluation");
-
-    await user.click(screen.getByPlaceholderText("Select modes"));
-    expect(screen.getAllByRole("option", { name: "decisions" })).toHaveLength(1);
-    expect(screen.queryByRole("option", { name: "evaluation" })).not.toBeInTheDocument();
-    await user.click(screen.getByRole("option", { name: "decisions" }));
-
-    await waitFor(() => expect(lastModelQuery()["filter[mode][in]"]).toBe("evaluation,decisions"));
-  });
-
   it("shows a decision model's usage example on /v1/systemone instead of chat completions", async () => {
-    respondWith([model({ model_group: "jev-latest", providers: ["typesafe"], mode: "evaluation" })]);
+    respondWith([model({ model_group: "jev-latest", providers: ["typesafe"], mode: "decisions" })]);
     renderHub();
 
     fireEvent.click(await screen.findByRole("row", { name: "Open model jev-latest" }));

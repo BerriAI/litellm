@@ -221,7 +221,6 @@ from litellm.types.utils import (
     ProviderRoutingHints,
     RawRequestTypedDict,
     StreamingChoices,
-    is_decisions_model_mode,
 )
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
 from litellm.utils import (
@@ -10443,7 +10442,7 @@ async def ahealth_check(
             "decisions": "asystemone",
             "extraction": "aextraction",
             "batch": ("alist_batches" if custom_llm_provider in LIST_BATCHES_SUPPORTED_PROVIDERS else "acompletion"),
-        }.get("decisions" if is_decisions_model_mode(mode) else mode, "acompletion")
+        }.get(mode, "acompletion")
         if "*" in model:
             with without_global_fallbacks():
                 return await HealthCheckHelpers.ahealth_check_wildcard_models(
@@ -10461,10 +10460,9 @@ async def ahealth_check(
             input=input,
         )
 
-        handler_mode: Final = "decisions" if is_decisions_model_mode(mode) else mode
-        if handler_mode in mode_handlers:
+        if mode in mode_handlers:
             with without_global_fallbacks():
-                _response: Final = await mode_handlers[handler_mode]()
+                _response: Final = await mode_handlers[mode]()
             _response_headers: Final = cast(  # cast-ok: provider headers are stored as a string-keyed mapping
                 Mapping[str, object], (get_hidden_params(_response) or {}).get("headers", {}) or {}
             )

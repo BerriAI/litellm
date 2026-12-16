@@ -62,7 +62,6 @@ from litellm.types.decisions import (
     UnsupportedDecisionsRequest,
     systemone_choice_key,
 )
-from litellm.types.utils import is_decisions_model_mode
 from litellm.utils import get_model_info_helper
 
 _PAYLOAD_ADAPTER: Final[TypeAdapter[object]] = TypeAdapter(object)
@@ -634,7 +633,7 @@ def _is_decisions_model(model: str, custom_llm_provider: str) -> bool:
         ).get("mode")
     except Exception:  # noqa: BLE001  # the lookup raises bare Exception for an unmapped model, which has no mode
         return False
-    return is_decisions_model_mode(model_mode)
+    return model_mode == "decisions"
 
 
 def usage_reported_cost(response: DecisionsIRResponse) -> float | None:

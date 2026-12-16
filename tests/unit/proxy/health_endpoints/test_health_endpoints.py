@@ -1006,8 +1006,7 @@ async def test_test_model_connection_request_mode_wins_over_resolved_mode():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ("decisions", "evaluation"), ids=("decisions", "legacy-evaluation"))
-async def test_test_model_connection_decision_modes_are_forwarded(mode: str):
+async def test_test_model_connection_decisions_mode_is_forwarded():
     deployment: Final = MappingProxyType(
         {
             "model_name": "typesafe/jev-latest",
@@ -1018,14 +1017,14 @@ async def test_test_model_connection_decision_modes_are_forwarded(mode: str):
     with _test_connection_probe(deployment) as ahealth_check:
         result: Final = await health_test_model_connection(
             request=MagicMock(),
-            mode=mode,
+            mode="decisions",
             litellm_params={"model": "typesafe/jev-latest"},
             model_info={"id": "typesafe-jev-id"},
             user_api_key_dict=UserAPIKeyAuth(user_id="test-user", token="test-token"),
         )
 
     assert result["status"] == "success"
-    assert ahealth_check.call_args.kwargs["mode"] == mode
+    assert ahealth_check.call_args.kwargs["mode"] == "decisions"
 
 
 @pytest.mark.asyncio
@@ -6252,14 +6251,13 @@ _CLAIRIC_TEST_CONNECTION: Final = (
     ("mode", "litellm_params", "upstream_url", "upstream_json"),
     (
         ("decisions", *_TYPESAFE_TEST_CONNECTION),
-        ("evaluation", *_TYPESAFE_TEST_CONNECTION),
         ("extraction", *_CLAIRIC_TEST_CONNECTION),
     ),
-    ids=("decisions", "legacy-evaluation", "extraction"),
+    ids=("decisions", "extraction"),
 )
 def test_test_model_connection_accepts_decision_and_extraction_modes(
     monkeypatch,
-    mode: Literal["evaluation", "decisions", "extraction"],
+    mode: Literal["decisions", "extraction"],
     litellm_params: Mapping[str, str],
     upstream_url: str,
     upstream_json: Mapping[str, object],
