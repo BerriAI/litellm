@@ -2056,6 +2056,13 @@ async def test_each_chunk_of_a_contextualized_embedding_counts_toward_itpm() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("field", "value"), [("input", ["hi"]), ("input", "hi"), ("prompt", ["hi"])])
+async def test_a_chat_request_counts_its_messages_toward_itpm_whatever_else_it_carries(field: str, value: object) -> None:
+    messages: Final = [{"role": "user", "content": "word " * 400}]
+    await _itpm_350_refusal(_memory_usage(), {"messages": messages, field: value}, opens_responses_socket=False)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "embedding_input",
     [

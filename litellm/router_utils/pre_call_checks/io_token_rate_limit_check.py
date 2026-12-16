@@ -261,7 +261,8 @@ def _estimate_input_tokens(
 ) -> int:
     if not request_kwargs:
         return 0
-    request_input: Final = request_kwargs.get("prompt") or request_kwargs.get("input")
+    messages: Final = request_kwargs.get("messages")
+    request_input: Final = None if messages is not None else request_kwargs.get("prompt") or request_kwargs.get("input")
     pretokenized: Final = count_pretokenized_input(request_input)
     if pretokenized is not None:
         return pretokenized
@@ -283,7 +284,7 @@ def _estimate_input_tokens(
         )
         texts: Final = _countable_texts(text)
         text_tokens: Final = (
-            int(token_counter(model=model, messages=request_kwargs.get("messages"), text=text))
+            int(token_counter(model=model, messages=messages, text=text))
             if texts is None
             else sum(int(token_counter(model=model, text=item)) for item in texts)
         )
