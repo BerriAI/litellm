@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import subprocess
 import time
 from collections.abc import Mapping
@@ -96,9 +95,12 @@ def test_a_turn_that_times_out_takes_the_processes_it_started_down_with_it(tmp_p
 def _gone_within(pid: int, *, seconds: float) -> bool:
     deadline: Final = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+        if _state(pid) in ("", "Z"):
             return True
         time.sleep(0.1)
     return False
+
+
+def _state(pid: int) -> str:
+    listed: Final = subprocess.run(("ps", "-o", "stat=", "-p", str(pid)), capture_output=True, text=True, check=False)
+    return listed.stdout.strip()[:1]
