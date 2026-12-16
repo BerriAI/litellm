@@ -3711,6 +3711,9 @@ def anthropic_messages_pt(
                                 ),
                             )
                             user_content.append(_document_content_element)
+                        elif str(m.get("type", "")) == "search_result":
+                            _search_result_content_element = _build_anthropic_search_result_param(m)
+                            user_content.append(_search_result_content_element)
                         elif m.get("type", "") == "file":
                             _file_content_element = anthropic_process_openai_file_message(
                                 cast(ChatCompletionFileObject, m)
@@ -5221,6 +5224,93 @@ def _parse_bedrock_tool_result_content_list(
     return tool_result_content_blocks
 
 
+_SEARCH_RESULT_CACHE_CONTROL: Final = TypeAdapter(ChatCompletionCachedContent)
+
+
+def _build_anthropic_search_result_param(element: Mapping[str, object]) -> AnthropicSearchResultParam:
+    raw_content: Final = as_object_list(element.get("content"))
+    content_blocks: Final[tuple[AnthropicMessagesTextParam, ...]] = (
+        tuple(
+            AnthropicMessagesTextParam(type="text", text=str(parsed["text"]))
+            for block in raw_content
+            if (parsed := as_str_mapping(block)) is not None and "text" in parsed
+        )
+        if raw_content is not None
+        else ()
+    )
+    citations_mapping: Final = as_str_mapping(element.get("citations"))
+    citations_enabled: Final[object] = citations_mapping.get("enabled") if citations_mapping is not None else None
+    citations_block: Final[CitationsObject | None] = (
+        CitationsObject(enabled=citations_enabled) if isinstance(citations_enabled, bool) else None
+    )
+    raw_cache_control: Final = as_str_mapping(element.get("cache_control"))
+    cache_block: Final[ChatCompletionCachedContent | None] = (
+        _SEARCH_RESULT_CACHE_CONTROL.validate_python(raw_cache_control) if raw_cache_control is not None else None
+    )
+    if citations_block is not None and cache_block is not None:
+        return AnthropicSearchResultParam(
+            type="search_result",
+            source=str(element.get("source", "")),
+            title=str(element.get("title", "")),
+            content=list(content_blocks),
+            citations=citations_block,
+            cache_control=cache_block,
+        )
+    if citations_block is not None:
+        return AnthropicSearchResultParam(
+            type="search_result",
+            source=str(element.get("source", "")),
+            title=str(element.get("title", "")),
+            content=list(content_blocks),
+            citations=citations_block,
+        )
+    if cache_block is not None:
+        return AnthropicSearchResultParam(
+            type="search_result",
+            source=str(element.get("source", "")),
+            title=str(element.get("title", "")),
+            content=list(content_blocks),
+            cache_control=cache_block,
+        )
+    return AnthropicSearchResultParam(
+        type="search_result",
+        source=str(element.get("source", "")),
+        title=str(element.get("title", "")),
+        content=list(content_blocks),
+    )
+
+
+def _convert_search_result_part_to_bedrock_block(element: Mapping[str, object]) -> BedrockContentBlock:
+    raw_content: Final = as_object_list(element.get("content"))
+    bedrock_content: Final[tuple[Mapping[str, str], ...]] = (
+        tuple(
+            {"text": str(parsed["text"])}
+            for block in raw_content
+            if (parsed := as_str_mapping(block)) is not None and "text" in parsed
+        )
+        if raw_content is not None
+        else ()
+    )
+    citations_mapping: Final = as_str_mapping(element.get("citations"))
+    citations_enabled: Final[object] = citations_mapping.get("enabled") if citations_mapping is not None else None
+    if isinstance(citations_enabled, bool):
+        return BedrockContentBlock(
+            searchResult=SearchResultBlock(
+                source=str(element.get("source", "")),
+                title=str(element.get("title", "")),
+                content=[dict(block) for block in bedrock_content],
+                citations={"enabled": citations_enabled},
+            )
+        )
+    return BedrockContentBlock(
+        searchResult=SearchResultBlock(
+            source=str(element.get("source", "")),
+            title=str(element.get("title", "")),
+            content=[dict(block) for block in bedrock_content],
+        )
+    )
+
+
 def _build_bedrock_tool_result_content_blocks(
     message: ChatCompletionToolMessage | ChatCompletionFunctionMessage,
     *,
@@ -5986,6 +6076,9 @@ class BedrockConverseMessagesProcessor:
                             elif element["type"] == "document":
                                 _part = BedrockConverseMessagesProcessor._process_document_message(element)
                                 _parts.append(_part)
+                            elif str(element.get("type", "")) == "search_result":
+                                _part = _convert_search_result_part_to_bedrock_block(element)
+                                _parts.append(_part)
                             _cache_point_block = litellm.AmazonConverseConfig().get_cache_point_block(
                                 message_block=element,
                                 block_type="content_block",
@@ -6469,6 +6562,9 @@ def _bedrock_converse_messages_pt(
                             _parts.append(_part)
                         elif element["type"] == "document":
                             _part = BedrockConverseMessagesProcessor._process_document_message(element)
+                            _parts.append(_part)
+                        elif str(element.get("type", "")) == "search_result":
+                            _part = _convert_search_result_part_to_bedrock_block(element)
                             _parts.append(_part)
                         _cache_point_block = litellm.AmazonConverseConfig().get_cache_point_block(
                             message_block=element,

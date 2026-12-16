@@ -18,6 +18,7 @@ from litellm._logging import redact_internal_details_from_client_message, verbos
 from litellm._uuid import uuid
 from litellm.constants import (
     BEDROCK_REALTIME_PENDING_OPENING_MESSAGE_SCOPE_KEY,
+    REALTIME_GUARDRAIL_EVENT_ID_PREFIX,
     REALTIME_LAZY_SETUP_CONTENT_GRACE_SECONDS,
     REALTIME_LAZY_SETUP_DEADLINE_SECONDS,
     REALTIME_METERED_USAGE_KEY,
@@ -106,6 +107,7 @@ class BackendClose:
     code: int
     reason: str
     ended_by_token_limit: bool = False
+    refused_request: bool = False
     upstream_closed: bool = True
 
     @property
@@ -113,8 +115,12 @@ class BackendClose:
         return self.code == 1000 or self.ended_by_token_limit
 
     @property
+    def error_type(self) -> str:
+        return "invalid_request_error" if self.refused_request else "server_error"
+
+    @property
     def message(self) -> str:
-        if not self.upstream_closed:
+        if self.refused_request or not self.upstream_closed:
             return self.reason
         if not self.reason:
             return f"upstream websocket closed with code {self.code}"
@@ -263,7 +269,6 @@ _GUARDRAIL_TURN_DETECTION_GATE: Final[Mapping[str, object]] = MappingProxyType(
 )
 _EMPTY_SESSION: Final[Mapping[str, object]] = MappingProxyType({})
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
-_GUARDRAIL_EVENT_ID_PREFIX: Final = "litellm_guardrail_"
 
 
 def _json_object(value: object) -> Mapping[str, object] | None:
@@ -362,7 +367,7 @@ def beta_item_to_ga(item: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def _guardrail_event_id() -> str:
-    return f"{_GUARDRAIL_EVENT_ID_PREFIX}{uuid.uuid4().hex}"
+    return f"{REALTIME_GUARDRAIL_EVENT_ID_PREFIX}{uuid.uuid4().hex}"
 
 
 def _error_event_id(event: Mapping[str, object]) -> str | None:
@@ -1663,7 +1668,9 @@ class RealTimeStreaming:
 
     def _make_disable_auto_response_message(self) -> str:
         """Return a session.update that disables VAD auto-response."""
-        return json.dumps(self._make_turn_detection_update(self._gate_turn_detection(None)))
+        return json.dumps(
+            {**self._make_turn_detection_update(self._gate_turn_detection(None)), "event_id": _guardrail_event_id()}
+        )
 
     async def _send_guardrail_cancel(self, response_id: str | None = None) -> bool:
         event_id: Final = _guardrail_event_id()
@@ -1995,21 +2002,22 @@ class RealTimeStreaming:
         )
         if not isinstance(block, RealtimeGuardrailBlock):
             return block
-        await self._send_blocked_turn_to_backend(pre_block_backend_message, item_id)
-        await self.websocket.send_text(guardrail_violation_error_event(block.message))
-        if not self._is_transcription_session:
-            await self._send_proxy_response_create(guardrail_voice_prompt_events(block.message))
-
         self._violation_count += 1
-        if block.ends_session(self._violation_count):
-            verbose_logger.warning("[realtime guardrail] ending session after violation %d", self._violation_count)
-            await self.backend_ws.close()
-
         verbose_logger.warning(
             "[realtime guardrail] BLOCKED transcript (violation %d): %r",
             self._violation_count,
             " ".join(texts)[:80],
         )
+        try:
+            await self._send_blocked_turn_to_backend(pre_block_backend_message, item_id)
+        finally:
+            await self.websocket.send_text(guardrail_violation_error_event(block.message))
+        if not self._is_transcription_session:
+            await self._send_proxy_response_create(guardrail_voice_prompt_events(block.message))
+
+        if block.ends_session(self._violation_count):
+            verbose_logger.warning("[realtime guardrail] ending session after violation %d", self._violation_count)
+            await self.backend_ws.close()
         return block
 
     async def _handle_provider_config_message(self, raw_response: str) -> None:
@@ -2380,6 +2388,10 @@ class RealTimeStreaming:
                 else self._end_backend_session(self._refusal_before_relay_ended())
             )
             raise
+        except RealtimeTranscriptionProtocolError as e:
+            verbose_logger.warning("Ended a realtime session the provider cannot serve as asked: %s", e)
+            await self._end_backend_session(self._refusal_before_relay_ended())
+            return BackendClose(code=1008, reason=str(e), refused_request=True)
         except WebSocketDisconnect as e:
             verbose_logger.debug("Client disconnected while the proxy relayed a provider event: %s", e)
             await self._end_backend_session_after_open_responses(self._refusal_before_relay_ended())
@@ -2948,7 +2960,7 @@ class RealTimeStreaming:
         redacted_reason: Final = redact_internal_details_from_client_message(close.reason)
         try:
             if notify and not close.ended_cleanly:
-                await self.websocket.send_text(realtime_error_event(redacted_message, error_type="server_error"))
+                await self.websocket.send_text(realtime_error_event(redacted_message, error_type=close.error_type))
             await self.websocket.close(
                 code=client_close_code(close.code),
                 reason=websocket_close_reason(redacted_reason, fallback=redacted_message),
@@ -2957,6 +2969,6 @@ class RealTimeStreaming:
             verbose_logger.debug("Could not relay the upstream close to the client: %s", e)
 
 
-def client_sent_openai_beta_realtime_header(websocket: ScopedWebSocket) -> bool:
+def client_sent_openai_beta_realtime_header(websocket: object) -> bool:
     """True when the client WebSocket includes ``OpenAI-Beta: realtime=v1``."""
     return RealTimeStreaming.detect_beta_header(websocket)
