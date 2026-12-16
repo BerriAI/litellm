@@ -405,4 +405,32 @@ mod tests {
         io.cache_document("jwks:3", &doc, Duration::ZERO).await;
         assert_eq!(io.cached_document("jwks:3").await, None);
     }
+
+    async fn userinfo_for_new_callers(io: &JwtIo, round: u64) {
+        for caller in 0..2 * MAX_CACHED_DOCUMENTS {
+            let key = format!("oidc_userinfo_{round}_{caller}");
+            for _ in 0..2 {
+                if io.cached_document(&key).await.is_none() {
+                    io.cache_document(&key, &json!({"sub": caller}), Duration::from_secs(300))
+                        .await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn userinfo_cached_for_many_callers_never_pushes_out_a_provider_document() {
+        let io = JwtIo::new(litellm_http::Client::for_test());
+        let refusal = "litellm_jwks_refused_litellm_jwt_auth_keys_https://idp.example/jwks";
+
+        userinfo_for_new_callers(&io, 0).await;
+        io.cache_document(refusal, &json!(1_700_000_000.0), Duration::from_secs(600))
+            .await;
+        userinfo_for_new_callers(&io, 1).await;
+
+        assert_eq!(
+            io.cached_document(refusal).await,
+            Some(json!(1_700_000_000.0))
+        );
+    }
 }

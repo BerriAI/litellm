@@ -2463,6 +2463,116 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
 
     #[rstest]
     #[tokio::test]
+    async fn a_refusal_newer_than_the_shared_copy_time_ends_the_grace_of_a_newer_copy_kept_here(
+        settings: JwtSettings,
+    ) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let stale_key = format!("litellm_stale_{keys_key}");
+        let written_at_key = format!("litellm_stale_written_at_{keys_key}");
+        let host = ScriptedHost {
+            shared_cache: HashMap::from([
+                (stale_key.clone(), json!([rsa_jwk("k", RSA_A_N)])),
+                (written_at_key.clone(), json!(NOW - 300.0)),
+                (
+                    format!("litellm_jwks_refused_{keys_key}"),
+                    json!(NOW - 200.0),
+                ),
+            ]),
+            ..with_cache(
+                host(&[]),
+                &[
+                    (stale_key, json!([rsa_jwk("k", RSA_A_N)])),
+                    (written_at_key, json!(NOW - 100.0)),
+                    (format!("litellm_jwks_refreshing_{keys_key}"), json!(true)),
+                ],
+            )
+        };
+
+        let during_refresh = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
+
+        assert_eq!(
+            (during_refresh.map(|_| ()), fetches(&host)),
+            (Err(Error::HostFailed), vec![format!("fetch {JWKS}")])
+        );
+    }
+
+    #[rstest]
+    #[case::signed_with_the_key_the_shared_copy_replaced(
+        token(Algorithm::RS256, Signer::RsaA, Some("k"), json!({})),
+        Err(Some("k"))
+    )]
+    #[case::signed_with_the_key_of_the_shared_copy(
+        token(Algorithm::RS256, Signer::RsaB, Some("k2"), json!({})),
+        Ok(())
+    )]
+    #[tokio::test]
+    async fn a_running_refresh_serves_the_shared_copy_over_an_older_one_kept_here(
+        settings: JwtSettings,
+        #[case] jwt: String,
+        #[case] expected: Result<(), Option<&str>>,
+    ) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let host = ScriptedHost {
+            shared_cache: HashMap::from([
+                (
+                    format!("litellm_stale_{keys_key}"),
+                    json!([rsa_jwk("k2", RSA_B_N)]),
+                ),
+                (
+                    format!("litellm_stale_written_at_{keys_key}"),
+                    json!(NOW - 100.0),
+                ),
+            ]),
+            ..with_cache(
+                host(&[]),
+                &[
+                    usable_copy(&keys_key).to_vec(),
+                    vec![(format!("litellm_jwks_refreshing_{keys_key}"), json!(true))],
+                ]
+                .concat(),
+            )
+        };
+
+        let during_refresh = verify(&host, &jwt, &settings, AT).await;
+
+        let expected = expected.map_err(|kid| {
+            VerifyDenial::Key(KeyFailure::NoMatch {
+                keys: Searched::Urls(vec![JWKS.to_owned()]),
+                kid: kid.map(str::to_owned),
+            })
+            .into()
+        });
+        assert_eq!(
+            (during_refresh.map(|_| ()), fetches(&host)),
+            (expected, Vec::new())
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_refresh_marker_the_shared_cache_cleared_ends_the_grace_of_a_copy_kept_here(
+        settings: JwtSettings,
+    ) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let marker = format!("litellm_jwks_refreshing_{keys_key}");
+        let host = ScriptedHost {
+            shared_cache: HashMap::from([(marker.clone(), json!(false))]),
+            ..with_cache(
+                host(&[]),
+                &[usable_copy(&keys_key).to_vec(), vec![(marker, json!(true))]].concat(),
+            )
+        };
+
+        let after_the_refresh = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
+
+        assert_eq!(
+            (after_the_refresh.map(|_| ()), fetches(&host)),
+            (Err(Error::HostFailed), vec![format!("fetch {JWKS}")])
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn a_refreshing_request_dropped_mid_fetch_leaves_the_next_request_to_refetch(
         settings: JwtSettings,
     ) {

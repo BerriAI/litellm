@@ -22,6 +22,7 @@ from tests.integration._support.redis_process import OwnedRedis, owned_redis
 from tests.integration._support.wire import Reply, Request, Wire, wire_server
 
 _KEY_ID: Final = "stale-fallback-signing-key"
+_ROTATED_KEY_ID: Final = "rotated-signing-key"
 _PUBLIC_KEY_TTL_SECONDS: Final = 2
 _REFRESH_WINDOW_TTL_SECONDS: Final = 5
 _DURING_REFRESH_TIMEOUT_SECONDS: Final = 3
@@ -55,9 +56,9 @@ def _proxy_config(
 _DISCOVERY_TARGET: Final = "/.well-known/openid-configuration"
 
 
-def _signing_keys(private_key: rsa.RSAPrivateKey) -> bytes:
+def _signing_keys(private_key: rsa.RSAPrivateKey, key_id: str = _KEY_ID) -> bytes:
     public_jwk: Final = _JWK.validate_json(RSAAlgorithm.to_jwk(private_key.public_key()))
-    return json.dumps({"keys": [{**public_jwk, "kid": _KEY_ID, "use": "sig", "alg": "RS256"}]}).encode()
+    return json.dumps({"keys": [{**public_jwk, "kid": key_id, "use": "sig", "alg": "RS256"}]}).encode()
 
 
 def _idp_respond(
@@ -76,10 +77,10 @@ def _idp_respond(
     return respond
 
 
-def _admin_jwt(private_key: rsa.RSAPrivateKey) -> str:
+def _admin_jwt(private_key: rsa.RSAPrivateKey, key_id: str = _KEY_ID) -> str:
     now: Final = int(time.time())
     claims: Final = {"sub": "stale-fallback-admin", "scope": "litellm_proxy_admin", "iat": now, "exp": now + 600}
-    return jwt.encode(claims, private_key, algorithm="RS256", headers={"kid": _KEY_ID})
+    return jwt.encode(claims, private_key, algorithm="RS256", headers={"kid": key_id})
 
 
 def test_jwks_5xx_after_expiry_serves_stale_keys_and_backs_off(tmp_path: Path) -> None:
@@ -297,6 +298,130 @@ def test_jwt_request_on_a_peer_during_a_shared_jwks_refresh_is_served_the_stale_
         assert during.status_code == 200, during.text
         assert fetches_during == fetched + 1
         assert refreshed.status_code == 200, refreshed.text
+
+
+@dataclass(frozen=True, slots=True)
+class _RotatingIdp:
+    holding: threading.Event
+    refresh_held: threading.Event
+    released: threading.Event
+    rotated: threading.Event
+
+
+def _rotating_idp_respond(
+    private_key: rsa.RSAPrivateKey, rotated_key: rsa.RSAPrivateKey, idp: _RotatingIdp
+) -> Callable[[Request], Reply]:
+    keys: Final = _signing_keys(private_key)
+    rotated_keys: Final = _signing_keys(rotated_key, _ROTATED_KEY_ID)
+
+    def respond(request: Request) -> Reply:
+        assert request.target == "/jwks"
+        if idp.holding.is_set():
+            idp.refresh_held.set()
+            _ = idp.released.wait(timeout=_DURING_REFRESH_TIMEOUT_SECONDS * 5)
+        return Reply(body=rotated_keys if idp.rotated.is_set() else keys)
+
+    return respond
+
+
+def _until_redis_holds_no_live_jwks(redis: OwnedRedis) -> None:
+    with Redis(host=redis.host, port=redis.port) as client:
+        _ = eventually(
+            lambda: (*client.scan_iter("litellm_jwks_refreshing_*"), *client.scan_iter("litellm_jwt_auth_keys_*")),
+            lambda left: not left,
+            _REFRESH_WINDOW_TTL_SECONDS * 3,
+        )
+
+
+def test_jwt_request_on_a_peer_after_a_shared_jwks_refresh_it_saw_running_is_verified_with_the_rotated_keys(
+    tmp_path: Path,
+) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    rotated_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    token: Final = _admin_jwt(private_key)
+    idp: Final = _RotatingIdp(*(threading.Event() for _ in range(4)))
+    with (
+        _peers_sharing_the_auth_cache(tmp_path, _rotating_idp_respond(private_key, rotated_key, idp)) as (
+            first,
+            peer,
+            jwks,
+            redis,
+        ),
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+
+        def models_then_fetches() -> tuple[httpx.Response, int]:
+            response: Final = first.request("GET", "/v1/models", key=token)
+            return response, jwks.received.qsize()
+
+        warm, fetched = models_then_fetches()
+        assert warm.status_code == 200, warm.text
+        idp.holding.set()
+        refreshing: Final = pool.submit(
+            eventually, models_then_fetches, lambda seen: seen[1] > fetched, _REFRESH_WINDOW_TTL_SECONDS * 15
+        )
+        try:
+            assert idp.refresh_held.wait(timeout=_REFRESH_WINDOW_TTL_SECONDS * 15), "the JWKS was never refetched"
+            during: Final = pool.submit(peer.request, "GET", "/v1/models", key=token)
+            _ = wait([during], timeout=_DURING_REFRESH_TIMEOUT_SECONDS)
+        finally:
+            idp.holding.clear()
+            idp.released.set()
+        refreshed, _ = refreshing.result()
+        assert (refreshed.status_code, during.result().status_code) == (200, 200), refreshed.text
+        idp.rotated.set()
+        _until_redis_holds_no_live_jwks(redis)
+
+        current: Final = peer.request("GET", "/v1/models", key=_admin_jwt(rotated_key, _ROTATED_KEY_ID))
+        rotated_out: Final = peer.request("GET", "/v1/models", key=token)
+
+        assert (current.status_code, rotated_out.status_code) == (200, 401), current.text
+
+
+def test_jwt_request_during_a_peers_jwks_refresh_is_denied_for_a_key_the_newer_shared_copy_rotated_out(
+    tmp_path: Path,
+) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    rotated_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    token: Final = _admin_jwt(private_key)
+    rotated_token: Final = _admin_jwt(rotated_key, _ROTATED_KEY_ID)
+    idp: Final = _RotatingIdp(*(threading.Event() for _ in range(4)))
+    with (
+        _peers_sharing_the_auth_cache(tmp_path, _rotating_idp_respond(private_key, rotated_key, idp)) as (
+            first,
+            peer,
+            jwks,
+            redis,
+        ),
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        warm: Final = first.request("GET", "/v1/models", key=token)
+        assert warm.status_code == 200, warm.text
+        idp.rotated.set()
+        _until_redis_holds_no_live_jwks(redis)
+        rotated: Final = peer.request("GET", "/v1/models", key=rotated_token)
+        assert rotated.status_code == 200, rotated.text
+        _until_redis_holds_no_live_jwks(redis)
+        fetched: Final = jwks.received.qsize()
+
+        def peer_models_then_fetches() -> tuple[httpx.Response, int]:
+            response: Final = peer.request("GET", "/v1/models", key=rotated_token)
+            return response, jwks.received.qsize()
+
+        idp.holding.set()
+        refreshing: Final = pool.submit(
+            eventually, peer_models_then_fetches, lambda seen: seen[1] > fetched, _REFRESH_WINDOW_TTL_SECONDS * 15
+        )
+        try:
+            assert idp.refresh_held.wait(timeout=_REFRESH_WINDOW_TTL_SECONDS * 15), "the JWKS was never refetched"
+            during: Final = pool.submit(first.request, "GET", "/v1/models", key=token)
+            _ = wait([during], timeout=_DURING_REFRESH_TIMEOUT_SECONDS)
+        finally:
+            idp.holding.clear()
+            idp.released.set()
+        refreshed, _ = refreshing.result()
+
+        assert (refreshed.status_code, during.result().status_code) == (200, 401), during.result().text
 
 
 def test_jwt_request_on_a_peer_after_a_shared_jwks_refresh_was_refused_is_denied(tmp_path: Path) -> None:
