@@ -34,6 +34,7 @@ class RateBucket(StrEnum):
     ANTHROPIC = "anthropic"
     AZURE = "azure"
     VERTEX_AI = "vertex_ai"
+    GEMINI = "gemini"
     BEDROCK_CONVERSE = "bedrock_converse"
     BEDROCK_INVOKE = "bedrock_invoke"
     OPENAI = "openai"
