@@ -163,15 +163,17 @@ def _guardrail(variant: Variant, *, default_on: bool = False) -> JsonValue:
 
 
 def _configure(
-    guardrails: Sequence[JsonValue], general: Mapping[str, JsonValue] | None = None
+    guardrails: Sequence[JsonValue], general: Mapping[str, JsonValue] | None = None, callbacks: Sequence[str] = ()
 ) -> Callable[[dict[str, JsonValue]], None]:  # mutable-ok: harness hooks edit the config in place
     def configure(configuration: dict[str, JsonValue]) -> None:  # mutable-ok: harness hooks edit the config in place
         settings: Final = configuration["general_settings"]
         router: Final = configuration["router_settings"]
-        assert isinstance(settings, dict) and isinstance(router, dict)
+        callback_settings: Final = configuration["litellm_settings"]
+        assert isinstance(settings, dict) and isinstance(router, dict) and isinstance(callback_settings, dict)
         configuration["guardrails"] = list(guardrails)  # rebind-ok: harness hooks edit the config in place
         settings.update(general or {})
         router["disable_cooldowns"] = True
+        callback_settings.update({"callbacks": list(callbacks)} if callbacks else {})
 
     return configure
 
@@ -565,6 +567,88 @@ def test_guardrails_whose_plugin_files_share_a_class_name_each_use_their_own_det
         for call in calls:
             runs = _guardrail_runs(_spend_row(rig, call.marker))
             assert _masked_types(runs, call.guardrails[0]) == {detects[call.guardrails[0]]}, (call, runs)
+
+
+GITHUB_TOKEN: Final = "gh" + "p_" + hashlib.sha256(b"github").hexdigest()[:36]
+GITHUB_DETECTED_AS: Final = "GitHub Token"
+GITHUB_WITHOUT_PATH: Final = {
+    "plugins-used": Variant(
+        "hs-github",
+        {"plugins_used": [{"name": "AWSKeyDetector"}, {"name": "GitHubTokenCustomDetector"}]},
+        frozenset({"opaque", "beamer", "bittrex"}),
+    ),
+    "plugins-used-and-removed": Variant(
+        "hs-github",
+        {
+            "plugins_used": [
+                {"name": "AWSKeyDetector"},
+                {"name": "GitHubTokenCustomDetector"},
+                {"name": "Base64HighEntropyString", "limit": 4.5},
+            ],
+            "plugins_removed": [{"name": "Base64HighEntropyString"}],
+        },
+        frozenset({"opaque", "beamer", "bittrex"}),
+    ),
+}
+
+
+def _calls_carrying(guardrail: str, line: str) -> tuple[Call, ...]:
+    return tuple(
+        Call(endpoint, (guardrail,), stream, _marker(), line)
+        for _, (endpoint, stream) in itertools.product(range(2), SHAPES)
+    )
+
+
+def _assert_withheld(rig: Rig, calls: Sequence[Call], kept: frozenset[str], token: str) -> None:
+    responses: Final = _burst(rig.proxy, calls)
+    captured: Final = rig.wire.drain()
+    for call, response in zip(calls, responses):
+        assert response.status_code == 200 and "accepted" in response.text, (call, response.text)
+        attempts = _attempts(captured, call.marker)
+        assert len(attempts) == 1, (call, attempts)
+        _assert_kept(call.endpoint, attempts[0], kept)
+        assert token not in json.dumps(attempts[0]), (call, attempts[0])
+
+
+@pytest.mark.parametrize("first", ("legacy-callback", "default-guardrail"))
+def test_bundled_detector_named_without_a_path_redacts_after_the_default_list_scans(tmp_path: Path, first: str) -> None:
+    github: Final = GITHUB_WITHOUT_PATH["plugins-used"]
+    defaults: Final = () if first == "legacy-callback" else (_guardrail(VARIANTS["defaults"], default_on=True),)
+    callbacks: Final = ("hide_secrets",) if first == "legacy-callback" else ()
+    calls: Final = _calls_carrying(github.guardrail, f"github {GITHUB_TOKEN}")
+    with tool_rig(tmp_path, _peer, configure=_configure((*defaults, _guardrail(github)), callbacks=callbacks)) as rig:
+        rig.wire.drain()
+        _assert_withheld(rig, calls, frozenset(), GITHUB_TOKEN)
+        for call in calls:
+            runs = _guardrail_runs(_spend_row(rig, call.marker))
+            assert runs[github.guardrail]["guardrail_status"] == "success", (call, runs)
+
+
+@pytest.mark.parametrize("config", tuple(GITHUB_WITHOUT_PATH))
+def test_bundled_detector_named_without_a_path_redacts_when_it_scans_first(tmp_path: Path, config: str) -> None:
+    github: Final = GITHUB_WITHOUT_PATH[config]
+    calls: Final = _calls_carrying(github.guardrail, f"github {GITHUB_TOKEN}")
+    with tool_rig(tmp_path, _peer, configure=_configure((_guardrail(github),))) as rig:
+        rig.wire.drain()
+        _assert_withheld(rig, calls, github.kept, GITHUB_TOKEN)
+        for call in calls:
+            runs = _guardrail_runs(_spend_row(rig, call.marker))
+            assert _masked_types(runs, github.guardrail) == {DETECTED_AS["aws"], GITHUB_DETECTED_AS}, (call, runs)
+
+
+def test_builtin_detector_name_shared_with_a_bundled_file_keeps_the_builtin_detector(tmp_path: Path) -> None:
+    slack: Final = Variant(
+        "hs-slack",
+        {"plugins_used": [{"name": "AWSKeyDetector"}, {"name": "SlackDetector"}]},
+        frozenset({"opaque", "beamer", "bittrex"}),
+    )
+    calls: Final = _calls_carrying(slack.guardrail, f"slack {SHORT_SLACK_TOKEN}")
+    with tool_rig(tmp_path, _peer, configure=_configure((_guardrail(slack),))) as rig:
+        rig.wire.drain()
+        _assert_withheld(rig, calls, slack.kept, SHORT_SLACK_TOKEN)
+        for call in calls:
+            runs = _guardrail_runs(_spend_row(rig, call.marker))
+            assert _masked_types(runs, slack.guardrail) == {DETECTED_AS["aws"], "Slack Token"}, (call, runs)
 
 
 def test_upstream_outage_while_scanning_keeps_values_redacted_and_recovers(tmp_path: Path) -> None:
