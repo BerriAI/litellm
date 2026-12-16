@@ -5253,7 +5253,7 @@ def test_a_routers_cached_deployment_price_follows_a_scheduled_switch_of_its_bac
             }
         }
     )
-    router = Router(
+    router: Final = Router(
         model_list=[
             {
                 "model_name": "scheduled-group",
@@ -5264,15 +5264,15 @@ def test_a_routers_cached_deployment_price_follows_a_scheduled_switch_of_its_bac
     )
 
     def shown() -> tuple[object, object]:
-        deployment = router.registry().deployment_model_info("lit-scheduled-id", "azure/lit-deployment", cached=True)
-        group = router.registry().group("scheduled-group")
+        deployment: Final = router.registry().deployment_model_info("lit-scheduled-id", "azure/lit-deployment", cached=True)
+        group: Final = router.registry().group("scheduled-group")
         assert deployment is not None and group is not None
         return deployment["input_cost_per_token"], group.input_cost_per_token
 
-    switch = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    switch: Final = datetime(2026, 12, 1, tzinfo=timezone.utc)
     with time_machine.travel(switch - timedelta(hours=1), tick=False):
-        before = shown()
+        before: Final = shown()
     with time_machine.travel(switch, tick=False):
-        after = shown()
+        after: Final = shown()
 
     assert (before, after) == ((1.0, 1.0), (2.0, 2.0))

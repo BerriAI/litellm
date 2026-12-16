@@ -209,3 +209,38 @@ def test_a_schedule_the_customer_registered_changes_the_prices_registered_with_i
         after: Final = _billed()
 
     assert (before, after) == (_PROMO, _REGULAR)
+
+
+def test_a_flat_rate_the_customer_registered_is_still_billed_after_scheduled_tiers_apply() -> None:
+    tiers: Final = [{"range": [0, 1000000], "input_cost_per_token": 5.0, "output_cost_per_token": 5.0}]
+    publish(
+        {
+            **litellm.model_cost,
+            _MODEL: _scheduled_row({"effective_at": "2026-12-01T00:00:00Z", "tiered_pricing": tiers}),
+        }
+    )
+    litellm.register_model({_MODEL: {**_row(3.0)}})
+
+    with time_machine.travel(_SWITCH - timedelta(hours=1), tick=False):
+        before: Final = _billed()
+    with time_machine.travel(_SWITCH, tick=False):
+        after: Final = _billed()
+
+    assert (before, after) == (3.0, 3.0)
+
+
+def test_scheduled_tiers_are_billed_when_the_customer_registered_no_flat_rate() -> None:
+    tiers: Final = [{"range": [0, 1000000], "input_cost_per_token": 5.0, "output_cost_per_token": 5.0}]
+    publish(
+        {
+            **litellm.model_cost,
+            _MODEL: _scheduled_row({"effective_at": "2026-12-01T00:00:00Z", "tiered_pricing": tiers}),
+        }
+    )
+
+    with time_machine.travel(_SWITCH - timedelta(hours=1), tick=False):
+        before: Final = _billed()
+    with time_machine.travel(_SWITCH, tick=False):
+        after: Final = _billed()
+
+    assert (before, after) == (_PROMO, 5.0)
