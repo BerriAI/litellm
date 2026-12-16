@@ -22,6 +22,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.constants import AZURE_FINE_TUNING_API_VERSION
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, require_attributes
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.llms.azure.common_utils import resolve_azure_api_key
@@ -56,7 +57,7 @@ def _prepare_azure_extra_body(
     Prepare extra_body for Azure fine-tuning API by combining Azure-specific parameters.
 
     Azure fine-tuning API accepts additional parameters beyond the standard OpenAI spec:
-    - trainingType: Type of training (e.g., 1 for supervised fine-tuning)
+    - trainingType: Training tier (Standard, GlobalStandard, or Developer)
     - prompt_loss_weight: Weight for prompt loss in training
 
     These parameters must be passed in the extra_body field when calling the Azure OpenAI SDK.
@@ -75,6 +76,16 @@ def _prepare_azure_extra_body(
         **{param: kwargs[param] for param in azure_specific_params if param in kwargs},
         **azure_specific_hyperparams,
     }
+
+
+def _operator_set_azure_api_version_env() -> str | None:
+    env_version: Final = get_secret_str("AZURE_API_VERSION")
+    # the proxy CLI writes AZURE_DEFAULT_API_VERSION here on every boot, so that value is not an operator's choice
+    return None if env_version == litellm.AZURE_DEFAULT_API_VERSION else env_version
+
+
+def _azure_fine_tuning_api_version(requested: str | None) -> str:
+    return requested or litellm.api_version or _operator_set_azure_api_version_env() or AZURE_FINE_TUNING_API_VERSION
 
 
 @client
@@ -277,7 +288,7 @@ def create_fine_tuning_job(
         elif custom_llm_provider == "azure":
             api_base = optional_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
 
-            api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
+            api_version: Final = _azure_fine_tuning_api_version(optional_params.api_version)
 
             api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
@@ -471,7 +482,7 @@ def cancel_fine_tuning_job(
         elif custom_llm_provider == "azure":
             api_base = optional_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
 
-            api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
+            api_version: Final = _azure_fine_tuning_api_version(optional_params.api_version)
 
             api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
@@ -614,7 +625,7 @@ def list_fine_tuning_jobs(
         elif custom_llm_provider == "azure":
             api_base = optional_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
 
-            api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
+            api_version: Final = _azure_fine_tuning_api_version(optional_params.api_version)
 
             api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
@@ -740,7 +751,7 @@ def retrieve_fine_tuning_job(
         elif custom_llm_provider == "azure":
             api_base = optional_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
 
-            api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
+            api_version: Final = _azure_fine_tuning_api_version(optional_params.api_version)
 
             api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
