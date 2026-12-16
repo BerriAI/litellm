@@ -9,10 +9,16 @@ from typing import Final, TypeVar
 
 from pydantic import TypeAdapter, ValidationError
 
-from litellm._internal_context import billed_separately, internal_sub_call, is_internal_call
+from litellm._internal_context import (
+    applying_global_retries,
+    billed_separately,
+    internal_sub_call,
+    is_internal_call,
+)
 from litellm._logging import verbose_logger
 from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
+from litellm.cost.shared.response_usage import served_service_tier
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.agentic_followup_failure import (
     ServedRound,
@@ -41,6 +47,7 @@ from litellm.litellm_core_utils.get_litellm_params import AGENTIC_LOOP_TOOL_CHOI
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend, UncachedPrice
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
+from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.responses.mcp.parked_stream_dispatch import SERVED_FROM_CACHE
 from litellm.responses.mcp.round_billing import billed_for_every_round, spend_of_both_rounds, summed_cost_breakdown
@@ -99,7 +106,7 @@ async def bill_first_round_on_failure(
     dispatch: Awaitable[_DispatchResult], *, logging_obj: object, response: object, stream: bool
 ) -> _DispatchResult:
     try:
-        with later_round_failures_marked():
+        with later_round_failures_marked(), applying_global_retries():
             return await dispatch
     except Exception as error:
         earlier_rounds: Final = rounds_served_before(error)
@@ -123,7 +130,10 @@ def _spend_of_rounds(rounds: tuple[ServedRound, ...], cost_breakdown: CostBreakd
     usage: Final = (
         rounds[0][0]
         if len(rounds) == 1
-        else BaseTokenUsageProcessor.combine_usage_objects(usage_objects=[usage for usage, _ in rounds])
+        else usage_with_service_tier(
+            BaseTokenUsageProcessor.combine_usage_objects(usage_objects=[usage for usage, _ in rounds]),
+            served_service_tier(None, rounds[-1][0]),
+        )
     )
     return BilledRoundsSpend(usage, sum(cost for _, cost in rounds), cost_breakdown)
 
