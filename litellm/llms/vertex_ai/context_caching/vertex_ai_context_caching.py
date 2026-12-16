@@ -1,9 +1,10 @@
 import asyncio
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as DownloadTimeoutError
+from contextlib import contextmanager
 from functools import partial
 from types import MappingProxyType
 from typing import Final, Literal
@@ -362,6 +363,20 @@ def _cache_create_error(
             f"Vertex AI refused the cache with the downloaded web media: {error.response.text}"
         )
     return VertexAIError(status_code=error.response.status_code, message=error.response.text)
+
+
+@contextmanager
+def _cache_create_failures(carries_downloads: Callable[[], bool]) -> Generator[None]:
+    try:
+        yield
+    except (httpx.HTTPStatusError, httpx.TimeoutException) as error:
+        raise _cache_create_error(error, carries_downloads) from error
+    except litellm.Timeout as error:
+        if not carries_downloads():
+            raise
+        raise _CacheCannotDownloadWebMediaError(
+            f"Vertex AI did not finish the cache with the downloaded web media in time: {error}"
+        ) from error
 
 
 def _fallback_seconds(ttl: str | None) -> float:
@@ -902,17 +917,15 @@ class ContextCachingEndpoints(VertexBase):
                 },
             )
 
-            try:
+            with _cache_create_failures(
+                partial(_carries_cache_downloads, cached_messages, model, custom_llm_provider, cache_inlines)
+            ):
                 response: Final = client.post(
                     url=url,
                     headers=headers,
                     json=cached_content_request_body,
                 )
                 response.raise_for_status()
-            except (httpx.HTTPStatusError, httpx.TimeoutException) as err:
-                raise _cache_create_error(
-                    err, partial(_carries_cache_downloads, cached_messages, model, custom_llm_provider, cache_inlines)
-                ) from err
 
             raw_response_cached: Final = _CreatedCachedContentRoot.model_validate(response.json()).root
             _record_cache_creation_tokens(logging_obj, raw_response_cached)
@@ -1133,17 +1146,15 @@ class ContextCachingEndpoints(VertexBase):
                 },
             )
 
-            try:
+            with _cache_create_failures(
+                partial(_carries_cache_downloads, cached_messages, model, custom_llm_provider, cache_inlines)
+            ):
                 response: Final = await client.post(
                     url=url,
                     headers=headers,
                     json=cached_content_request_body,
                 )
                 response.raise_for_status()
-            except (httpx.HTTPStatusError, httpx.TimeoutException) as err:
-                raise _cache_create_error(
-                    err, partial(_carries_cache_downloads, cached_messages, model, custom_llm_provider, cache_inlines)
-                ) from err
 
             raw_response_cached: Final = _CreatedCachedContentRoot.model_validate(response.json()).root
             _record_cache_creation_tokens(logging_obj, raw_response_cached)
