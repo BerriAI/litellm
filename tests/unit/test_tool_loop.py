@@ -832,6 +832,55 @@ def test_programmatic_tool_calls_replay_their_code_run_its_result_and_its_contai
     assert bodies[2]["messages"][3]["content"] == [_code_run_result("srvtoolu_01Code", "sunny\n"), *rome_turn]
 
 
+
+_PARIS_FROM_CODE: Final = [
+    _code_run_call("srvtoolu_01Code", "for city in cities: print(get_weather(city))"),
+    _tool_call_from_code("toolu_01Paris", "Paris", "srvtoolu_01Code"),
+]
+_ROME_DIRECT: Final = {"type": "tool_use", "id": "toolu_02Rome", "name": "get_weather", "input": {"city": "Rome"}}
+
+
+@pytest.mark.parametrize(
+    ("second_turn", "third_turn", "containers"),
+    [
+        pytest.param(
+            [_tool_call_from_code("toolu_02Rome", "Rome", "srvtoolu_01Code")],
+            [_code_run_result("srvtoolu_01Code", "sunny\nrainy\n"), {"type": "text", "text": "Sunny, then rainy"}],
+            [None, "container_01", "container_01"],
+            id="code-calls-the-tool-twice-in-one-run",
+        ),
+        pytest.param(
+            [_code_run_result("srvtoolu_01Code", "sunny\n"), _ROME_DIRECT],
+            [{"type": "text", "text": "Sunny, then rainy"}],
+            [None, "container_01", None],
+            id="code-finishes-then-claude-calls-the-tool-directly",
+        ),
+    ],
+)
+def test_a_reply_without_a_new_code_run_keeps_its_code_result_and_container(
+    respx_mock: respx.MockRouter, second_turn: list[dict], third_turn: list[dict], containers: list[str | None]
+) -> None:
+    respx_mock.post(ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=_code_run_response(_PARIS_FROM_CODE, "tool_use")),
+            httpx.Response(200, json=_code_run_response(second_turn, "tool_use")),
+            httpx.Response(200, json=_code_run_response(third_turn, "end_turn")),
+        ]
+    )
+
+    answer: Final = litellm.run_tool_loop(
+        model="anthropic/claude-sonnet-5-5",
+        messages=[{"role": "user", "content": "weather in Paris, then Rome?"}],
+        tools=[*WEATHER_TOOLS, {"type": "code_execution_20260120", "name": "code_execution"}],
+        execute_tool=_tool_result,
+        api_key="sk-ant-test",
+    )
+
+    assert answer == "Sunny, then rainy"
+    bodies: Final = _request_bodies(respx_mock)
+    assert [body.get("container") for body in bodies] == containers
+    assert bodies[2]["messages"][3]["content"] == second_turn
+
 async def test_arun_tool_loop_answers_after_a_search_that_found_nothing(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
