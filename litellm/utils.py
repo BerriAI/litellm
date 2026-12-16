@@ -621,7 +621,6 @@ s3Logger: Final = None
 greenscaleLogger: Final = None
 lunaryLogger: Final = None
 aispendLogger: Final = None
-supabaseClient: Final = None
 callback_list: list[str] | None = []
 user_logger_fn = None
 additional_details: Final[dict[str, str] | None] = {}
