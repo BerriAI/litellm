@@ -8,10 +8,14 @@ NON_SDK_SOURCE_DIRS: Final = frozenset(
 )
 
 IGNORE_FUNCTIONS = [
+    "_with_turns_before_missed_lookups",  # DEFAULT_MAX_RECURSE_DEPTH bound, and each call grows the path it has read.
     "_with_original_numbers",  # DEFAULT_MAX_RECURSE_DEPTH bound, deeper values keep the guardrail's decoded JSON.
     "with_sanitized_schema_at",  # depth is len(path), a literal tuple of at most two keys at every call site.
+    "_with_setting",  # depth is len(path), a literal tuple of at most four keys in zoom_ai's _ZOOM_SETTINGS.
     "check_opaque_inference_controls",  # DEFAULT_MAX_RECURSE_DEPTH bound, rejects unchecked nesting with HTTP 403.
     "_json_cost",  # bounded at depth 32 and consumed under byte/node limits.
+    "_without_path",  # depth is len(loc) of a ResponseAPIUsage validation error, at most its three nesting levels.
+    "_usage_keeping_valid_fields",  # each call drops at least one key the usage mapping holds, so it ends once valid.
     "_ids_to_walk",  # cache key walker, bounded at _REPR_WALK_MAX_DEPTH (32) with a cycle guard.
     "_level_holds_large_str",  # cache key walker, bounded at _REPR_WALK_MAX_DEPTH (32) with a cycle guard.
     "_compact_actor_value",
@@ -45,7 +49,8 @@ IGNORE_FUNCTIONS = [
     "_value_with_masks",  # walks a tree _node_blocks already admitted within the depth bound.
     "_extract_media_nodes",  # max depth set (_MAX_DEPTH, 10).
     "remove_json_schema_refs",  # max depth set.,
-    "_convert_schema_types",  # max depth set.,
+    "_convert_schema_types_within",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH) and anyOf merge growth capped.
+    "_narrowed_schema",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH).
     "_fix_enum_empty_strings",  # max depth set.,
     "get_access_token",  # max depth set.,
     "_redact_base64",  # max depth set.

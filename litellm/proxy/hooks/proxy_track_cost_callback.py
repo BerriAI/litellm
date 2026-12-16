@@ -97,6 +97,8 @@ from litellm.proxy.utils import (
     GUARDRAIL_ENDPOINT_FAILURE_KEY,
     REJECTED_BEFORE_REQUEST_SETUP,
     REJECTED_BEFORE_REQUEST_SETUP_KEY,
+    STREAM_SUCCESS_BILLS_THE_FAILURE,
+    STREAM_SUCCESS_BILLS_THE_FAILURE_KEY,
     BilledFailedAttempt,
     ProxyUpdateSpend,
 )
@@ -531,6 +533,8 @@ def tracks_failure_spend(
     request_fields: Final = _str_keyed_fields(request_data)
     # The endpoint already wrote its own failure row.
     if request_fields.get(FAILURE_ROW_ALREADY_WRITTEN_KEY) is FAILURE_ROW_ALREADY_WRITTEN:
+        return False
+    if request_fields.get(STREAM_SUCCESS_BILLS_THE_FAILURE_KEY) is STREAM_SUCCESS_BILLS_THE_FAILURE:
         return False
     # Error rows are off and the failure billed nothing.
     if (
