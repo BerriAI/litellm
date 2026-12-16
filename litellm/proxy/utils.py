@@ -5341,6 +5341,8 @@ class ProxyLogging:
         upstream: object,
         fail_request: Callable[[], Awaitable[HTTPException | None]],
     ) -> None:
+        if not isinstance(error, _STREAM_REFUSAL_ERRORS):
+            ProxyLogging.drop_unfinished_chat_stream_dispatch(request_data, upstream)
         unlogged_billing: Final = ProxyLogging._refuse_unparked_stream(request_data, error, read_tap, upstream)
         if unlogged_billing is not None or ProxyLogging._discard_deferred_stream_logging_for_failure(
             request_data, error, upstream

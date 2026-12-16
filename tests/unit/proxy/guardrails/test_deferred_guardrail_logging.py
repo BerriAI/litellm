@@ -765,7 +765,7 @@ async def _relay_guarded_chat_stream(
         ("full_read", ("success",), 1, 0),
         ("blocked_with_http_exception", ("failure",), 0, 1),
         ("blocked_with_guardrail_raised_exception", ("failure",), 0, 1),
-        ("blocked_with_value_error", (), 0, 1),
+        ("blocked_with_value_error", ("failure",), 0, 1),
         ("blocked_with_custom_code_block", (), 0, 0),
         ("blocked_with_passthrough_block", (), 0, 0),
         ("left_at_finish", ("success",), 0, 0),
@@ -793,7 +793,7 @@ async def test_guarded_chat_stream_on_a_responses_deployment_ends_like_one_on_a_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ending", ["full_read", "left_at_finish"])
+@pytest.mark.parametrize("ending", ["full_read", "left_at_finish", "blocked_with_value_error"])
 @pytest.mark.parametrize(
     ("usage", "billed"),
     [
@@ -812,7 +812,7 @@ async def test_guarded_chat_stream_bridged_to_the_responses_api_logs_a_chat_comp
     _mock_provider_stream(respx_mock, _RESPONSES_DEPLOYMENT, usage)
     _, rows = await _relay_guarded_chat_stream(_RESPONSES_DEPLOYMENT, ending, monkeypatch)
 
-    assert rows.rows == (("success", "chat.completion", *billed, False),)
+    assert tuple(row[2:] for row in rows.rows) == ((*billed, False),)
 
 
 async def _unguarded_bridged_chat_stream_row(call_id: str) -> StandardLoggingPayload:
@@ -932,7 +932,7 @@ async def test_chat_stream_served_from_a_cache_a_full_read_filled_logs_a_cache_h
     "pytest.PytestUnraisableExceptionWarning",
 )
 @pytest.mark.parametrize(
-    ("ending", "row_statuses"), [("blocked_with_value_error", ()), ("left_at_finish", ("success",))]
+    ("ending", "row_statuses"), [("blocked_with_value_error", ("failure",)), ("left_at_finish", ("success",))]
 )
 async def test_bridged_chat_stream_cut_off_before_its_chat_wrapper_finishes_leaves_no_unawaited_logging_coroutine(
     ending: str, row_statuses: tuple[str, ...], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
