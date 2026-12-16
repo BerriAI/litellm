@@ -256,6 +256,13 @@ export async function makeOpenAIResponsesRequest(
     for await (const event of events) {
       // Use a type-safe approach to handle events
       if (typeof event === "object" && event !== null) {
+        if (event.type === "response.failed") {
+          const message = event.response?.error?.message;
+          throw new Error(
+            typeof message === "string" && message ? message : i18n.t("playground.chat.conversation.requestFailed"),
+          );
+        }
+
         // Handle MCP events first
         if (
           event.type?.startsWith("response.mcp_") ||
