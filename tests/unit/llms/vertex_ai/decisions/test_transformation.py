@@ -1,6 +1,7 @@
 import base64
 import json
 from collections.abc import Iterator, Mapping
+from pathlib import Path
 from typing import Final
 from uuid import uuid4
 
@@ -90,7 +91,7 @@ def test_vertex_decisions_translates_openai_questions_and_uses_adc(
 
     request: Final = route.calls.last.request
     assert request.headers["authorization"] == f"Bearer {credentials.token}"
-    assert request.headers["x-goog-user-project"] == project
+    assert request.headers["x-goog-user-project"] == "other"
     assert request.headers["x-trace"] == "trace"
     assert "x-goog-api-key" not in request.headers
     assert json.loads(request.content) == {
@@ -134,33 +135,54 @@ async def test_vertex_systemone_uses_the_deployment_location_for_routing_and_cos
     )
 
 
-@pytest.mark.parametrize(
-    ("param", "value"),
-    (
-        ("api_base", "https://example.invalid"),
-        ("base_url", "https://example.invalid"),
-        ("vertex_project", "bad/project"),
-        ("vertex_location", "bad location"),
-    ),
-)
-def test_vertex_decisions_rejects_invalid_destinations_before_authentication(
-    param: str, value: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_vertex_decisions_rejects_an_invalid_project_before_authentication(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VERTEXAI_PROJECT", "test-project")
-    with pytest.raises(litellm.BadRequestError, match="api_base" if param == "base_url" else param):
+    with pytest.raises(litellm.BadRequestError, match="vertex_project"):
         litellm.decisions(
             model=_MODEL,
             input=_TEXT,
             questions=[{"type": "predicate", "instructions": _QUESTION}],
-            **{param: value},
+            vertex_project="bad/project",
         )
 
 
-def test_vertex_decisions_reports_how_to_supply_the_missing_project(monkeypatch: pytest.MonkeyPatch) -> None:
+def _default_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, credentials: _Credentials, project: str | None
+) -> None:
+    key_file: Final = tmp_path / f"{uuid4().hex}.json"
+    key_file.write_text(json.dumps({"type": "service_account", "project_id": project}))
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(key_file))
+    monkeypatch.setattr(google.auth, "default", lambda scopes: (credentials, project))
     monkeypatch.delenv("VERTEXAI_PROJECT", raising=False)
     monkeypatch.setattr(litellm, "vertex_project", None)
+
+
+@pytest.mark.parametrize("default_credentials", (False, True))
+def test_vertex_decisions_reports_how_to_supply_the_missing_project(
+    default_credentials: bool, credentials: _Credentials, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _default_credentials(monkeypatch, tmp_path, credentials, None)
+    explicit: Final = {} if default_credentials else {"vertex_credentials": _user_credentials("")}
     with pytest.raises(litellm.BadRequestError, match="VERTEXAI_PROJECT"):
-        litellm.systemone(model=_MODEL, state=_TEXT, questions={"damage": {"type": "noul", "instructions": _QUESTION}})
+        litellm.systemone(
+            model=_MODEL, state=_TEXT, questions={"damage": {"type": "noul", "instructions": _QUESTION}}, **explicit
+        )
+
+
+def test_vertex_decisions_takes_the_project_from_default_credentials(
+    credentials: _Credentials, tmp_path: Path, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project: Final = f"test-{uuid4().hex[:12]}"
+    _default_credentials(monkeypatch, tmp_path, credentials, project)
+    route: Final = _endpoint(respx_mock, "aiplatform.googleapis.com", project, "global")
+
+    litellm.decisions(
+        model=_MODEL, input=_TEXT, questions=[{"name": "damage", "type": "predicate", "instructions": _QUESTION}]
+    )
+
+    request: Final = route.calls.last.request
+    assert request.headers["authorization"] == f"Bearer {credentials.token}"
+    assert request.headers["x-goog-user-project"] == project
 
 
 @pytest.mark.parametrize("project", ("plain-project-123", "example.com:domain-project"))
@@ -220,6 +242,33 @@ def test_vertex_decisions_sends_explicit_credentials_to_a_custom_api_base(
 
 
 @pytest.mark.asyncio
+async def test_router_vertex_deployment_api_base_uses_the_deployment_default_credentials(
+    credentials: _Credentials, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    project: Final = f"test-{uuid4().hex[:12]}"
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "vertex-decisions",
+                "litellm_params": {"model": _MODEL, "vertex_project": project, "api_base": "https://psc.example"},
+            }
+        ],
+        num_retries=0,
+    )
+    route: Final = _endpoint(respx_mock, "psc.example", project, "global")
+
+    await router.adecisions(
+        model="vertex-decisions",
+        input=_TEXT,
+        questions=[{"name": "damage", "type": "predicate", "instructions": _QUESTION}],
+    )
+
+    assert route.calls.last.request.headers["authorization"] == f"Bearer {credentials.token}"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("systemone", (False, True))
 async def test_router_vertex_custom_base_cannot_receive_deployment_credentials(
     systemone: bool, credentials: _Credentials, respx_mock: respx.MockRouter
@@ -240,7 +289,7 @@ async def test_router_vertex_custom_base_cannot_receive_deployment_credentials(
     )
     destination: Final = respx_mock.post(url__startswith="https://gateway.example")
     if systemone:
-        with pytest.raises(litellm.BadRequestError, match="explicit vertex_credentials"):
+        with pytest.raises(litellm.BadRequestError, match="your own vertex_credentials"):
             await router.asystemone(
                 model="vertex-decisions",
                 state=_TEXT,
@@ -248,7 +297,7 @@ async def test_router_vertex_custom_base_cannot_receive_deployment_credentials(
                 api_base="https://gateway.example",
             )
     else:
-        with pytest.raises(litellm.BadRequestError, match="explicit vertex_credentials"):
+        with pytest.raises(litellm.BadRequestError, match="your own vertex_credentials"):
             await router.adecisions(
                 model="vertex-decisions",
                 input=_TEXT,
@@ -258,23 +307,69 @@ async def test_router_vertex_custom_base_cannot_receive_deployment_credentials(
     assert destination.call_count == 0
 
 
-def test_vertex_decisions_rejects_a_location_the_model_is_not_served_in(
-    credentials: _Credentials, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_param", ("vertex_ai_credentials", "vertex_credentials"))
+async def test_router_vertex_caller_credentials_must_be_their_own_to_reach_a_custom_base(
+    caller_param: str, credentials: _Credentials, tmp_path: Path, respx_mock: respx.MockRouter
 ) -> None:
-    monkeypatch.setitem(litellm.model_cost[_MODEL], "supported_regions", ["global", "eu"])
-    provider: Final = respx_mock.post(url__regex=r".*/decisions$")
+    project: Final = f"test-{uuid4().hex[:12]}"
+    deployment_key_file: Final = tmp_path / "deployment.json"
+    deployment_key_file.write_text(_user_credentials(project))
+    caller_credentials: Final = (
+        _user_credentials(project) if caller_param == "vertex_ai_credentials" else str(deployment_key_file)
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "vertex-decisions",
+                "litellm_params": {
+                    "model": _MODEL,
+                    "vertex_project": project,
+                    "vertex_credentials": _user_credentials(project),
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    destination: Final = respx_mock.post(url__startswith="https://gateway.example")
 
-    with pytest.raises(litellm.BadRequestError, match="global, eu") as raised:
-        litellm.systemone(
-            model=_MODEL,
-            state=_TEXT,
-            questions={"damage": {"type": "noul", "instructions": _QUESTION}},
-            vertex_project="test-project",
-            vertex_location="us",
-        )
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as google:
+        google.post(_TOKEN_URI, json={"access_token": uuid4().hex, "expires_in": 3600, "token_type": "Bearer"})
+        with pytest.raises(litellm.BadRequestError, match="your own vertex_credentials as inline JSON"):
+            await router.adecisions(
+                model="vertex-decisions",
+                input=_TEXT,
+                questions=[{"name": "damage", "type": "predicate", "instructions": _QUESTION}],
+                api_base="https://gateway.example",
+                **{caller_param: caller_credentials},
+            )
+        assert len(google.calls) == 0
+    assert destination.call_count == 0
 
-    assert "vertex_location" in str(raised.value)
-    assert provider.call_count == 0
+
+@pytest.mark.parametrize("from_environment", (False, True))
+def test_vertex_decisions_moves_an_unserved_location_to_the_first_served_one(
+    from_environment: bool, credentials: _Credentials, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(litellm.model_cost[_MODEL], "supported_regions", ["eu", "global"])
+    monkeypatch.setenv("VERTEXAI_LOCATION", "us-central1")
+    project: Final = f"test-{uuid4().hex[:12]}"
+    route: Final = _endpoint(respx_mock, "aiplatform.eu.rep.googleapis.com", project, "eu")
+    location: Final = {} if from_environment else {"vertex_location": "us-central1"}
+
+    response: Final = litellm.systemone(
+        model=_MODEL,
+        state=_TEXT,
+        questions={"damage": {"type": "noul", "instructions": _QUESTION}},
+        vertex_project=project,
+        **location,
+    )
+
+    assert route.call_count == 1
+    rates: Final = litellm.model_cost[_MODEL]
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        _TOKENS * rates["input_cost_per_token"] * rates["regional_endpoint_uplift_multiplier"]
+    )
 
 
 class _PreCallInputs(CustomLogger):

@@ -15,7 +15,6 @@ from litellm.llms.vertex_ai.credentials_source import (
     raise_vertex_credentials_failure,
 )
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase, graft_default_vertex_path
-from litellm.utils import get_supported_regions
 
 _VERTEX: Final = VertexBase()
 _PROJECT_ID: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9.:_-]*")
@@ -38,6 +37,10 @@ def _project_in_credentials(credentials: object) -> str | None:
     return None
 
 
+def _is_inline_credentials(credentials: object) -> bool:
+    return isinstance(credentials, dict) or (isinstance(credentials, str) and credentials.lstrip().startswith("{"))
+
+
 class VertexAIDecisionsConfig(GeminiSystemOneConfig):
     path = "/decisions"
     api_key_required = False
@@ -49,23 +52,26 @@ class VertexAIDecisionsConfig(GeminiSystemOneConfig):
         self.project: Final = VertexBase.safe_get_vertex_ai_project(  # pyright: ignore[reportUnknownMemberType]  # untyped VertexBase parameter
             dict(params)
         )
-        self.location: Final = VertexBase.safe_get_vertex_ai_location(params) or "global"
+        self.location: Final = VertexBase.get_vertex_region(
+            VertexBase.safe_get_vertex_ai_location(params) or "global", model
+        )
         self.credentials: Final = VertexBase.safe_get_vertex_ai_credentials(  # pyright: ignore[reportUnknownMemberType]  # untyped VertexBase parameter
             dict(params)
         )
-        self.has_explicit_credentials: Final = bool(
-            params.get("vertex_credentials") or params.get("vertex_ai_credentials")
-        )
+        self.caller_credentials: Final = params.get("vertex_credentials")
 
     def systemone_config(self) -> BaseDecisionsConfig:
         return self
 
     def validate_client_connection(self, api_base: str | None, api_key: str | None) -> None:
-        if api_base and not self.has_explicit_credentials:
+        if api_base and not _is_inline_credentials(self.caller_credentials):
             raise ValueError(
-                "When overriding api_base for Vertex AI Decisions, supply explicit vertex_credentials "
-                "to prevent sending the environment's Google credentials to a custom host"
+                "When sending api_base to Vertex AI Decisions, also send your own vertex_credentials as inline JSON "
+                "so the deployment's Google credentials never reach a custom host"
             )
+
+    def resolve_connection(self, api_base: str | None, api_key: str | None) -> tuple[str | None, str | None]:
+        return self.resolve_api_base(api_base), self.resolve_api_key(api_key)
 
     def resolve_api_base(self, api_base: str | None) -> str:
         if not api_base:
@@ -78,36 +84,45 @@ class VertexAIDecisionsConfig(GeminiSystemOneConfig):
         return api_base
 
     def get_default_api_base(self) -> str:
-        project: Final = self.project or _project_in_credentials(self.credentials)
+        project: Final = (
+            self.project or _project_in_credentials(self.credentials) or self._project_in_default_credentials()
+        )
         if not project:
             raise ValueError(
-                "Vertex AI Decisions requires vertex_project, VERTEXAI_PROJECT, or a project_id in vertex_credentials"
+                "Vertex AI Decisions requires vertex_project, VERTEXAI_PROJECT, a project_id in vertex_credentials, "
+                "or default credentials that name a project"
             )
         if _PROJECT_ID.fullmatch(project) is None:
             raise ValueError("Invalid vertex_project format")
-        supported: Final = get_supported_regions(self.model, "vertex_ai")
-        if supported is not None and self.location not in supported:
-            raise ValueError(
-                f"Vertex AI serves {self.model} only in {', '.join(supported)}, "
-                f"so set vertex_location to one of them instead of {self.location}"
-            )
         host: Final = get_vertex_base_url(self.location)
         return f"{host}/v1/projects/{project}/locations/{self.location}"
+
+    def _project_in_default_credentials(self) -> str | None:
+        if self.credentials is not None:
+            return None
+        try:
+            return _VERTEX.ensure_access_token(None, None, "vertex_ai")[1]
+        except ValueError:
+            return None
 
     def get_complete_url(self, api_base: str, model: str) -> str:
         return join_api_base(api_base, self.path)
 
     @staticmethod
     def _headers(headers: Mapping[str, str], token: str, project: str) -> Mapping[str, str]:
+        configured: Final = {
+            key: value
+            for key, value in headers.items()
+            if key.lower() not in {"authorization", "content-type", "host", "x-goog-api-key"}
+        }
+        billing: Final = (
+            {} if any(key.lower() == "x-goog-user-project" for key in configured) else {"X-Goog-User-Project": project}
+        )
         return {
-            **{
-                key: value
-                for key, value in headers.items()
-                if key.lower() not in {"authorization", "content-type", "host", "x-goog-api-key", "x-goog-user-project"}
-            },
+            **billing,
+            **configured,
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
-            "X-Goog-User-Project": project,
         }
 
     def validate_environment(
