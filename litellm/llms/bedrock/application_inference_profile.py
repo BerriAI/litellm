@@ -44,6 +44,7 @@ FIRST_LOOKUP_WAIT_SECONDS: Final = PROFILE_LOOKUP_TIMEOUT + PROFILE_LOOKUP_CONNE
 FAILED_PROFILE_LOOKUP_RETRY_SECONDS: Final = 300
 TRANSIENT_PROFILE_LOOKUP_RETRY_SECONDS: Final = 60
 PROFILE_LOOKUP_WORKERS: Final = 32
+FOUND_PROFILE_MODELS_CAP: Final = 10_000
 PROFILE_LOOKUP_FAILED_WARNING: Final = (
     "Could not look up the model behind Bedrock application inference profile %s (%s), so its thinking shape "
     "is picked from the profile ARN alone. Grant the deployment's AWS credentials bedrock:GetInferenceProfile on "
@@ -139,6 +140,7 @@ class _ProcessLookupPool:
 
 
 PROFILE_LOOKUPS: Final = InMemoryCache()
+FOUND_PROFILE_MODELS: Final = InMemoryCache(max_size_in_memory=FOUND_PROFILE_MODELS_CAP)
 PROFILE_LOOKUP_POOL: Final = _ProcessLookupPool()
 
 
@@ -287,19 +289,25 @@ def mark_first_lookup_awaited(cache_key: str) -> None:
     _FIRST_LOOKUP_AWAITED.set(cache_key)
 
 
+def found_profile_model(model: str, found_models: ProfileLookupCache = FOUND_PROFILE_MODELS) -> str | None:
+    return _model_id(_found_model(found_models, strip_bedrock_routing_prefix(model)))
+
+
 async def await_first_profile_lookup(
     model: str,
     aws_params: Mapping[str, object],
     *,
     client: HTTPHandler | None = None,
     lookups: ProfileLookupCache = PROFILE_LOOKUPS,
+    found_models: ProfileLookupCache = FOUND_PROFILE_MODELS,
     lookup_pool: ProfileLookupPool = PROFILE_LOOKUP_POOL,
     clock: Callable[[], float] = time.monotonic,
     first_lookup_wait_seconds: float = FIRST_LOOKUP_WAIT_SECONDS,
 ) -> str | None:
-    lookup: Final = _profile_lookup(model, aws_params, client)
-    if lookup is None:
+    arn_match: Final = _application_profile_arn(model)
+    if arn_match is None or _found_model(found_models, arn_match.group(0)) is not None:
         return None
+    lookup: Final = _profile_lookup(arn_match, aws_params, client)
     entry: Final = _cache_entry(lookups, lookup.cache_key)
     match entry if entry is not None else _claim_first_lookup(lookups, lookup.cache_key):
         case FoundationModelFound() | _CachedFailure():
@@ -308,7 +316,7 @@ async def await_first_profile_lookup(
             await _owner_settles(looked_up, first_lookup_wait_seconds)
             return lookup.cache_key
         case _ClaimedLookup(looked_up=looked_up):
-            _start_first_lookup(lookup, lookups, lookup_pool, clock, looked_up)
+            _start_first_lookup(lookup, lookups, found_models, lookup_pool, clock, looked_up)
             await _owner_settles(looked_up, first_lookup_wait_seconds)
             return lookup.cache_key
 
@@ -319,16 +327,21 @@ def foundation_model_behind_profile(
     *,
     client: HTTPHandler | None = None,
     lookups: ProfileLookupCache = PROFILE_LOOKUPS,
+    found_models: ProfileLookupCache = FOUND_PROFILE_MODELS,
     refreshes: ProfileLookupPool = PROFILE_LOOKUP_POOL,
     clock: Callable[[], float] = time.monotonic,
     first_lookup_wait_seconds: float = FIRST_LOOKUP_WAIT_SECONDS,
 ) -> str | None:
-    lookup: Final = _profile_lookup(model, aws_params, client)
-    if lookup is None:
+    arn_match: Final = _application_profile_arn(model)
+    if arn_match is None:
         return None
+    found: Final = _found_model(found_models, arn_match.group(0))
+    if found is not None:
+        return found.model_id
+    lookup: Final = _profile_lookup(arn_match, aws_params, client)
     entry: Final = _cache_entry(lookups, lookup.cache_key)
     if _is_due(entry, clock):
-        _start_refresh(lookup, lookups, refreshes, clock)
+        _start_refresh(lookup, lookups, found_models, refreshes, clock)
     if _FIRST_LOOKUP_AWAITED.get() == lookup.cache_key:
         return _model_id(entry)
     match entry if entry is not None else _claim_first_lookup(lookups, lookup.cache_key):
@@ -337,18 +350,26 @@ def foundation_model_behind_profile(
         case _PendingLookup(looked_up=looked_up):
             return _model_id(_wait_for_owner(looked_up, first_lookup_wait_seconds))
         case _ClaimedLookup(looked_up=looked_up):
-            return _model_id(_own_first_lookup(lookup, lookups, clock, looked_up))
+            return _model_id(_own_first_lookup(lookup, lookups, found_models, clock, looked_up))
+
+
+def _application_profile_arn(model: str) -> re.Match[str] | None:
+    return _APPLICATION_INFERENCE_PROFILE_ARN.fullmatch(strip_bedrock_routing_prefix(model))
+
+
+def _found_model(found_models: ProfileLookupCache, profile_arn: str) -> FoundationModelFound | None:
+    match found_models.get_cache(profile_arn):
+        case FoundationModelFound() as found:
+            return found
+        case _:
+            return None
 
 
 def _profile_lookup(
-    model: str, aws_params: Mapping[str, object], client: HTTPHandler | None
-) -> ApplicationInferenceProfileLookup | None:
-    profile_arn: Final = strip_bedrock_routing_prefix(model)
-    arn_match: Final = _APPLICATION_INFERENCE_PROFILE_ARN.fullmatch(profile_arn)
-    if arn_match is None:
-        return None
+    arn_match: re.Match[str], aws_params: Mapping[str, object], client: HTTPHandler | None
+) -> ApplicationInferenceProfileLookup:
     return ApplicationInferenceProfileLookup(
-        profile_arn,
+        arn_match.group(0),
         arn_match.group("region"),
         aws_params,
         client if client is not None else litellm.module_level_client,
@@ -393,6 +414,7 @@ async def _owner_settles(looked_up: Future[_CachedLookup], wait_seconds: float) 
 def _start_first_lookup(
     lookup: ApplicationInferenceProfileLookup,
     lookups: ProfileLookupCache,
+    found_models: ProfileLookupCache,
     lookup_pool: ProfileLookupPool,
     clock: Callable[[], float],
     looked_up: Future[_CachedLookup],
@@ -400,24 +422,36 @@ def _start_first_lookup(
     try:
         _ = lookup_pool.submit(
             functools.partial(
-                _on_the_pool, lookup, functools.partial(_own_first_lookup, lookup, lookups, clock, looked_up)
+                _on_the_pool,
+                lookup,
+                functools.partial(_own_first_lookup, lookup, lookups, found_models, clock, looked_up),
             )
         )
     except RuntimeError:
-        _ = _settle(looked_up, _store(lookup, lookups, clock, _LOOKUP_POOL_SHUT_DOWN, previous_reason=None))
+        _ = _settle(
+            looked_up,
+            _store(lookup, lookups, found_models, clock, _LOOKUP_POOL_SHUT_DOWN, previous_reason=None),
+        )
 
 
 def _own_first_lookup(
     lookup: ApplicationInferenceProfileLookup,
     lookups: ProfileLookupCache,
+    found_models: ProfileLookupCache,
     clock: Callable[[], float],
     looked_up: Future[_CachedLookup],
 ) -> _CachedLookup:
     try:
-        return _settle(looked_up, _store(lookup, lookups, clock, lookup.foundation_model(), previous_reason=None))
+        return _settle(
+            looked_up,
+            _store(lookup, lookups, found_models, clock, lookup.foundation_model(), previous_reason=None),
+        )
     finally:
         if not looked_up.done():
-            _settle(looked_up, _store(lookup, lookups, clock, _UNEXPECTED_LOOKUP_FAILURE, previous_reason=None))
+            _settle(
+                looked_up,
+                _store(lookup, lookups, found_models, clock, _UNEXPECTED_LOOKUP_FAILURE, previous_reason=None),
+            )
 
 
 def _settle(looked_up: Future[_CachedLookup], stored: _CachedLookup) -> _CachedLookup:
@@ -428,6 +462,7 @@ def _settle(looked_up: Future[_CachedLookup], stored: _CachedLookup) -> _CachedL
 def _start_refresh(
     lookup: ApplicationInferenceProfileLookup,
     lookups: ProfileLookupCache,
+    found_models: ProfileLookupCache,
     refreshes: ProfileLookupPool,
     clock: Callable[[], float],
 ) -> None:
@@ -441,7 +476,9 @@ def _start_refresh(
     with contextlib.suppress(RuntimeError):
         refreshes.submit(
             functools.partial(
-                _on_the_pool, lookup, functools.partial(_refresh, lookup, lookups, clock, cached.failure.reason)
+                _on_the_pool,
+                lookup,
+                functools.partial(_refresh, lookup, lookups, found_models, clock, cached.failure.reason),
             )
         )
 
@@ -458,15 +495,17 @@ def _on_the_pool(lookup: ApplicationInferenceProfileLookup, look_up: Callable[[]
 def _refresh(
     lookup: ApplicationInferenceProfileLookup,
     lookups: ProfileLookupCache,
+    found_models: ProfileLookupCache,
     clock: Callable[[], float],
     previous_reason: str,
 ) -> None:
-    _ = _store(lookup, lookups, clock, lookup.foundation_model(), previous_reason=previous_reason)
+    _ = _store(lookup, lookups, found_models, clock, lookup.foundation_model(), previous_reason=previous_reason)
 
 
 def _store(
     lookup: ApplicationInferenceProfileLookup,
     lookups: ProfileLookupCache,
+    found_models: ProfileLookupCache,
     clock: Callable[[], float],
     looked_up: ProfileLookup,
     *,
@@ -474,6 +513,7 @@ def _store(
 ) -> _CachedLookup:
     match looked_up:
         case FoundationModelFound():
+            found_models.set_cache(lookup.profile_arn, looked_up, ttl=math.inf)
             lookups.set_cache(lookup.cache_key, looked_up, ttl=math.inf)
             return looked_up
         case ProfileLookupFailed(reason=reason, retry_after_seconds=retry_after_seconds):

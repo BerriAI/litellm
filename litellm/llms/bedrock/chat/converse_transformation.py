@@ -163,6 +163,7 @@ from litellm.utils import (
     token_counter,
 )
 
+from ..application_inference_profile import found_profile_model
 from ..common_utils import (
     DROP_DISABLED_REASONING_EFFORT_WARNING,
     BedrockError,
@@ -1136,7 +1137,16 @@ class AmazonConverseConfig(BaseConfig):
         drops_unsupported_effort: bool,
     ) -> Mapping[str, object] | None:
         if is_bedrock_application_inference_profile_arn(model):
-            return output_config
+            profile_model: Final = found_profile_model(model)
+            if profile_model is None:
+                return output_config
+            return AmazonConverseConfig._anthropic_output_config_to_send(
+                model=profile_model,
+                base_model=BedrockModelInfo.get_base_model(profile_model),
+                output_config=output_config,
+                already_normalized=already_normalized,
+                drops_unsupported_effort=drops_unsupported_effort,
+            )
         if not base_model.startswith("anthropic"):
             return None
         model_lists_effort: Final = AnthropicConfig.model_supports_effort_param(model, "bedrock")

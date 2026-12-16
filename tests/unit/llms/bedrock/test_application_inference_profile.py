@@ -29,6 +29,7 @@ from litellm.llms.bedrock.application_inference_profile import (
     FIRST_LOOKUP_WAIT_SECONDS,
     ApplicationInferenceProfileLookup,
     ProfileLookupCache,
+    ProfileLookupPool,
     await_first_profile_lookup,
     foundation_model_behind_profile,
     mark_first_lookup_awaited,
@@ -716,6 +717,170 @@ def test_slow_first_lookup_for_one_profile_does_not_hold_up_another_profile() ->
     assert (sonnet_while_haiku_waits, haiku.result(timeout=10)) == (SONNET_4_5, HAIKU_5_5)
 
 
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_model_one_credential_finds_serves_another_credential_at_once_with_no_lookup(asynchronous: bool) -> None:
+    control_plane: Final = Mock(side_effect=_control_plane_denying(DENIED_ACCESS_KEY))
+    client: Final = _client(control_plane)
+    lookups: Final = InMemoryCache()
+    never_runs: Final = _Refreshes()
+    foundation_model_behind_profile(HAIKU_PROFILE_ARN, STATIC_KEYS, client=client, lookups=lookups)
+
+    resolved: Final = (
+        asyncio.run(
+            asyncio.wait_for(
+                _resolve_after_awaiting_the_first_lookup(
+                    DENIED_KEYS,
+                    client=client,
+                    lookups=lookups,
+                    lookup_pool=never_runs,
+                    first_lookup_wait_seconds=60,
+                    sync_wait_seconds=60,
+                ),
+                timeout=5,
+            )
+        )
+        if asynchronous
+        else foundation_model_behind_profile(
+            HAIKU_PROFILE_ARN, DENIED_KEYS, client=client, lookups=lookups, refreshes=never_runs
+        )
+    )
+
+    assert (resolved, control_plane.call_count, never_runs.pending) == (HAIKU_5_5, 1, [])
+
+
+def test_denied_lookup_still_in_flight_neither_holds_up_nor_erases_the_model_another_credential_found() -> None:
+    denied_in_flight: Final = threading.Event()
+    release_denied: Final = threading.Event()
+    permitted: Final = _control_plane_denying(DENIED_ACCESS_KEY)
+
+    def deny_once_released(request: httpx.Request) -> httpx.Response:
+        if _signing_access_key(request) == DENIED_ACCESS_KEY:
+            denied_in_flight.set()
+            release_denied.wait(timeout=10)
+        return permitted(request)
+
+    control_plane: Final = Mock(side_effect=deny_once_released)
+    client: Final = _client(control_plane)
+    lookups: Final = InMemoryCache()
+
+    def resolve(credentials: Mapping[str, object]) -> str | None:
+        return foundation_model_behind_profile(
+            HAIKU_PROFILE_ARN, credentials, client=client, lookups=lookups, first_lookup_wait_seconds=60
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as requests:
+        denied_owner: Final = requests.submit(resolve, DENIED_KEYS)
+        try:
+            assert denied_in_flight.wait(timeout=10)
+            found: Final = resolve(STATIC_KEYS)
+            denied_while_its_lookup_waits: Final = requests.submit(resolve, DENIED_KEYS).result(timeout=5)
+        finally:
+            release_denied.set()
+        denied_owner_answer: Final = denied_owner.result(timeout=10)
+
+    assert (found, denied_while_its_lookup_waits, denied_owner_answer) == (HAIKU_5_5, HAIKU_5_5, None)
+    assert (resolve(DENIED_KEYS), resolve(STATIC_KEYS)) == (HAIKU_5_5, HAIKU_5_5)
+    assert sorted(_signing_access_key(call.args[0]) for call in control_plane.call_args_list) == sorted(
+        (ACCESS_KEY, DENIED_ACCESS_KEY)
+    )
+
+
+def _answers_by_access_key(
+    answers: Mapping[str, tuple[Callable[[httpx.Request], httpx.Response], ...]],
+) -> Callable[[httpx.Request], httpx.Response]:
+    remaining: Final = {access_key: iter(in_turn) for access_key, in_turn in answers.items()}
+    return lambda request: next(remaining[_signing_access_key(request)])(request)
+
+
+def test_each_credential_keeps_its_own_retry_schedule_until_one_of_them_finds_the_model() -> None:
+    profile: Final = _respond(200, json.dumps(PROFILES[HAIKU_PROFILE_ARN]).encode())
+    control_plane: Final = Mock(
+        side_effect=_answers_by_access_key(
+            {DENIED_ACCESS_KEY: (_respond(403, b"{}"), profile), ACCESS_KEY: (_respond(503, b"{}"),) * 2}
+        )
+    )
+    client: Final = _client(control_plane)
+    clock: Final = _Clock()
+    lookups: Final = InMemoryCache(clock=clock)
+    refreshes: Final = _Refreshes()
+
+    def resolve_at(now: float, credentials: Mapping[str, object]) -> str | None:
+        clock.now = now
+        return foundation_model_behind_profile(
+            HAIKU_PROFILE_ARN, credentials, client=client, lookups=lookups, refreshes=refreshes, clock=clock
+        )
+
+    def refreshes_started_at(now: float) -> int:
+        answers: Final = (resolve_at(now, DENIED_KEYS), resolve_at(now, STATIC_KEYS))
+        assert answers == (None, None)
+        started: Final = len(refreshes.pending)
+        refreshes.run_pending()
+        return started
+
+    first_answers: Final = (resolve_at(0, DENIED_KEYS), resolve_at(0, STATIC_KEYS))
+    started_inside_both_waits: Final = refreshes_started_at(59)
+    started_once_the_throttled_wait_is_up: Final = refreshes_started_at(61)
+    started_inside_both_waits_again: Final = refreshes_started_at(119)
+    denied_refresh_once_its_wait_is_up: Final = resolve_at(301, DENIED_KEYS)
+    started_once_the_denied_wait_is_up: Final = len(refreshes.pending)
+    refreshes.run_pending()
+
+    assert first_answers == (None, None)
+    assert (started_inside_both_waits, started_once_the_throttled_wait_is_up, started_inside_both_waits_again) == (
+        0,
+        1,
+        0,
+    )
+    assert (denied_refresh_once_its_wait_is_up, started_once_the_denied_wait_is_up) == (None, 1)
+    assert (resolve_at(301, STATIC_KEYS), resolve_at(301, DENIED_KEYS), refreshes.pending) == (
+        HAIKU_5_5,
+        HAIKU_5_5,
+        [],
+    )
+    assert [_signing_access_key(call.args[0]) for call in control_plane.call_args_list] == [
+        DENIED_ACCESS_KEY,
+        ACCESS_KEY,
+        ACCESS_KEY,
+        DENIED_ACCESS_KEY,
+    ]
+
+
+@pytest.mark.parametrize("filler", ["failed", "pending"])
+def test_filling_the_lookup_cache_past_its_cap_never_evicts_a_found_model(filler: str) -> None:
+    control_plane: Final = Mock(side_effect=_control_plane())
+    client: Final = _client(control_plane)
+    lookups: Final = InMemoryCache(max_size_in_memory=4)
+    never_runs: Final = _Refreshes()
+    foundation_model_behind_profile(HAIKU_PROFILE_ARN, STATIC_KEYS, client=client, lookups=lookups)
+    fillers: Final = tuple(
+        f"arn:aws:bedrock:{PROFILE_REGION}:{ACCOUNT}:application-inference-profile/filler{n}" for n in range(8)
+    )
+
+    async def leave_pending(profile_arn: str) -> None:
+        await await_first_profile_lookup(
+            profile_arn,
+            STATIC_KEYS,
+            client=client,
+            lookups=lookups,
+            lookup_pool=never_runs,
+            first_lookup_wait_seconds=0,
+        )
+
+    for profile_arn in fillers:
+        if filler == "failed":
+            assert foundation_model_behind_profile(profile_arn, STATIC_KEYS, client=client, lookups=lookups) is None
+        else:
+            asyncio.run(leave_pending(profile_arn))
+    calls_after_filling: Final = control_plane.call_count
+
+    resolved: Final = foundation_model_behind_profile(
+        HAIKU_PROFILE_ARN, STATIC_KEYS, client=client, lookups=lookups, refreshes=never_runs
+    )
+
+    assert len(never_runs.pending) == (len(fillers) if filler == "pending" else 0)
+    assert (resolved, control_plane.call_count) == (HAIKU_5_5, calls_after_filling)
+
+
 def _crc32_stripe_of_64(profile_arn: str, client: HTTPHandler) -> int:
     cache_key: Final = ApplicationInferenceProfileLookup(profile_arn, PROFILE_REGION, STATIC_KEYS, client).cache_key
     return zlib.crc32(cache_key.encode()) % 64
@@ -775,7 +940,7 @@ async def _resolve_after_awaiting_the_first_lookup(
     *,
     client: HTTPHandler,
     lookups: ProfileLookupCache,
-    lookup_pool: ThreadPoolExecutor,
+    lookup_pool: ProfileLookupPool,
     first_lookup_wait_seconds: float = FIRST_LOOKUP_WAIT_SECONDS,
     sync_wait_seconds: float = FIRST_LOOKUP_WAIT_SECONDS,
 ) -> str | None:
@@ -1211,14 +1376,15 @@ def test_bedrock_api_key_deployment_looks_up_with_its_bearer_token(router: respx
     assert [_thinking_type(body) for body in bedrock.converse_bodies()] == ["adaptive"]
 
 
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_denied_lookup_keeps_the_budget_shape_and_warns_once_across_requests(
-    router: respx.MockRouter, caplog: pytest.LogCaptureFixture
+    router: respx.MockRouter, caplog: pytest.LogCaptureFixture, asynchronous: bool
 ) -> None:
     bedrock: Final = _bedrock(router, _respond(403, b'{"message":"AccessDeniedException"}'))
 
     with caplog.at_level(logging.WARNING, logger="LiteLLM"):
-        _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", reasoning_effort="high")
-        _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", reasoning_effort="high")
+        _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", asynchronous=asynchronous, reasoning_effort="high")
+        _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", asynchronous=asynchronous, reasoning_effort="high")
 
     assert bedrock.lookups.call_count == 1
     assert [_thinking_type(body) for body in bedrock.converse_bodies()] == ["enabled", "enabled"]
@@ -1232,23 +1398,31 @@ def _thinking_shape(body: Mapping[str, object]) -> tuple[object, object]:
     return _thinking_type(body), output_config.get("effort") if isinstance(output_config, dict) else None
 
 
-@pytest.mark.parametrize("denied_first", [True, False], ids=["denied_first", "permitted_first"])
-def test_deployments_sharing_a_profile_arn_each_get_the_lookup_their_own_credentials_get(
-    router: respx.MockRouter, denied_first: bool
+@pytest.mark.parametrize(
+    ("deployments", "shapes", "looked_up_with"),
+    [
+        pytest.param(
+            (DENIED_KEYS, STATIC_KEYS),
+            [("enabled", None), ("adaptive", "high"), ("adaptive", "high"), ("adaptive", "high")],
+            [DENIED_ACCESS_KEY, ACCESS_KEY],
+            id="denied_first",
+        ),
+        pytest.param((STATIC_KEYS, DENIED_KEYS), [("adaptive", "high")] * 4, [ACCESS_KEY], id="permitted_first"),
+    ],
+)
+def test_deployments_sharing_a_profile_arn_all_get_the_model_once_one_deployments_credentials_find_it(
+    router: respx.MockRouter,
+    deployments: tuple[Mapping[str, object], ...],
+    shapes: list[tuple[object, object]],
+    looked_up_with: list[str],
 ) -> None:
     bedrock: Final = _bedrock(router, _control_plane_denying(DENIED_ACCESS_KEY))
-    deployments: Final = (DENIED_KEYS, STATIC_KEYS) if denied_first else (STATIC_KEYS, DENIED_KEYS)
 
     for credentials in (*deployments, *deployments):
         _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", reasoning_effort="high", **credentials)
 
-    shape_by_access_key: Final = {ACCESS_KEY: ("adaptive", "high"), DENIED_ACCESS_KEY: ("enabled", None)}
-    assert [_thinking_shape(body) for body in bedrock.converse_bodies()] == [
-        shape_by_access_key[credentials["aws_access_key_id"]] for credentials in (*deployments, *deployments)
-    ]
-    assert sorted(_signing_access_key(call.request) for call in bedrock.lookups.calls) == sorted(
-        (ACCESS_KEY, DENIED_ACCESS_KEY)
-    )
+    assert [_thinking_shape(body) for body in bedrock.converse_bodies()] == shapes
+    assert [_signing_access_key(call.request) for call in bedrock.lookups.calls] == looked_up_with
 
 
 @pytest.mark.parametrize(
@@ -1284,7 +1458,7 @@ def _assumed_role_keys_by_team(**assume_role: object) -> Mapping[str, object]:
     }
 
 
-def test_role_sessions_tagged_from_the_caller_each_get_their_own_lookup(
+def test_role_sessions_tagged_from_the_caller_share_the_model_the_first_permitted_session_finds(
     router: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "bedrock_session_tag_fields", ["user_api_key_team_alias"])
@@ -1293,7 +1467,12 @@ def test_role_sessions_tagged_from_the_caller_each_get_their_own_lookup(
     bedrock: Final = _bedrock(router, _control_plane_denying(DENIED_ACCESS_KEY))
 
     with patch("boto3.client", return_value=sts):
-        for request_id, team in (("one", "team-one"), ("two", "team-two"), ("three", "team-one"), ("four", "team-two")):
+        for request_id, team in (
+            ("one", "team-one"),
+            ("two", "team-two"),
+            ("three", "team-three"),
+            ("four", "team-one"),
+        ):
             _complete(
                 f"bedrock/converse/{HAIKU_PROFILE_ARN}",
                 reasoning_effort="high",
@@ -1301,10 +1480,13 @@ def test_role_sessions_tagged_from_the_caller_each_get_their_own_lookup(
                 metadata={"request_id": request_id, "user_api_key_team_alias": team},
             )
 
-    assert [_thinking_type(body) for body in bedrock.converse_bodies()] == ["enabled", "adaptive"] * 2
-    assert sorted(_signing_access_key(call.request) for call in bedrock.lookups.calls) == sorted(
-        (ACCESS_KEY, DENIED_ACCESS_KEY)
-    )
+    assert [_thinking_type(body) for body in bedrock.converse_bodies()] == [
+        "enabled",
+        "adaptive",
+        "adaptive",
+        "adaptive",
+    ]
+    assert [_signing_access_key(call.request) for call in bedrock.lookups.calls] == [DENIED_ACCESS_KEY, ACCESS_KEY]
 
 
 @pytest.mark.parametrize(
