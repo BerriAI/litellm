@@ -2,19 +2,21 @@ import asyncio
 import json
 import os
 import threading
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 
 import httpx
 import pytest
 import yaml
-from integration._support.client import Gateway, Scenario, eventually
+from integration._support.client import Gateway, Scenario, eventually, until_asserted
 from integration._support.database import scratch_database
 from integration._support.mcp import (
+    EntryPoint,
     McpCaller,
     McpPeer,
     call_tool,
@@ -26,7 +28,7 @@ from integration._support.mcp import (
 )
 from integration._support.process import owned_proxy
 from integration._support.redis_process import OwnedRedis, owned_redis
-from integration._support.wire import Reply, Request, wire_server
+from integration._support.wire import Reply, Request, Wire, wire_server
 from mcp import ClientSession, MCPError
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import CallToolResult, ListToolsResult, PaginatedRequestParams, TextContent
@@ -343,6 +345,7 @@ class SamplingRig:
     gateway: Gateway
     server_id: str
     provider: SamplingProvider
+    upstream: Wire
 
     def key(self, scenario: Scenario, **limits: int) -> str:
         return scenario.key(object_permission={"mcp_servers": [self.server_id]}, **limits)
@@ -365,10 +368,17 @@ def _sampled(response: httpx.Response) -> bool:
     return response.status_code == 200 and not response.json().get("isError") and "sampled:ok" in response.text
 
 
-@pytest.fixture(scope="module")
-def sampling_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SamplingRig]:
+@contextmanager
+def _sampling_rig(
+    directory: Path,
+    name: str,
+    *,
+    deployment: Mapping[str, object] = MappingProxyType({}),
+    server: Mapping[str, object] = MappingProxyType({}),
+    settings: Mapping[str, object] = MappingProxyType({}),
+    environment: Mapping[str, str] = MappingProxyType({}),
+) -> Iterator[SamplingRig]:
     assert os.environ.get("DATABASE_URL"), "This integration case requires disposable-database access"
-    directory: Final = tmp_path_factory.mktemp("sampling-slot")
     provider: Final = SamplingProvider(threading.Event(), threading.Event(), threading.Event())
     with (
         pytest.MonkeyPatch.context() as patch,
@@ -379,7 +389,7 @@ def sampling_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SamplingR
         httpx.Client() as client,
     ):
         patch.setenv("DATABASE_URL", database_url)
-        seed: Final = Gateway(client, "sk-mcp-sampling-parallel-slot", peer.url)
+        seed: Final = Gateway(client, f"sk-{name}", peer.url)
         config: Final = directory / "proxy.yaml"
         config.write_text(
             yaml.safe_dump(
@@ -391,11 +401,12 @@ def sampling_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SamplingR
                                 "model": f"openai/{SAMPLING_MODEL}",
                                 "api_base": upstream.url + "/v1",
                                 "api_key": "synthetic-provider-key",
+                                **deployment,
                             },
                         }
                     ],
-                    "mcp_servers": {"sampler": {**peer.registration(), "allow_sampling": True}},
-                    "litellm_settings": {"default_mcp_sampling_model": SAMPLING_MODEL},
+                    "mcp_servers": {"sampler": {**peer.registration(), "allow_sampling": True, **server}},
+                    "litellm_settings": {"default_mcp_sampling_model": SAMPLING_MODEL, **settings},
                     "general_settings": {
                         "master_key": seed.key,
                         "coordination_redis": {"host": redis.host, "port": redis.port},
@@ -406,7 +417,7 @@ def sampling_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SamplingR
         with owned_proxy(
             seed,
             directory / "proxy",
-            {"DATABASE_URL": database_url, "LITELLM_SALT_KEY": "mcp-sampling-parallel-slot"},
+            {"DATABASE_URL": database_url, "LITELLM_SALT_KEY": name, **environment},
             config=config,
             remove_environment=("DATABASE_URL_READ_REPLICA", "LITELLM_LICENSE", "LITELLM_LICENSE_PATH"),
         ) as gateway:
@@ -415,7 +426,14 @@ def sampling_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SamplingR
                 gateway,
                 next(server["server_id"] for server in servers if server["server_name"] == "sampler"),
                 provider,
+                upstream,
             )
+
+
+@pytest.fixture(scope="module")
+def sampling_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SamplingRig]:
+    with _sampling_rig(tmp_path_factory.mktemp("sampling-slot"), "mcp-sampling-parallel-slot") as rig:
+        yield rig
 
 
 @pytest.fixture
@@ -498,3 +516,76 @@ def test_sampling_tokens_count_against_the_keys_tpm_limit(sampling_rig: Sampling
         lambda: sampling_rig.chat(key), lambda response: response.status_code == 429, seconds=20
     )
     assert "Limit type: tokens" in refused.text, refused.text
+
+
+SAMPLING_TOOL_TIMEOUT: Final = 6
+SAMPLING_TOKEN_LIMIT: Final = 50
+CHAT_MAX_TOKENS: Final = 32
+
+
+@pytest.fixture(scope="module")
+def borrowing_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SamplingRig]:
+    with _sampling_rig(
+        tmp_path_factory.mktemp("sampling-timeout"),
+        "mcp-sampling-timeout",
+        deployment={"tpm": 1_000_000, "rpm": 1_000},
+        server={"timeout": SAMPLING_TOOL_TIMEOUT},
+        settings={
+            "callbacks": ["dynamic_rate_limiter_v3"],
+            "priority_reservation": {"interactive": 0.6, "batch": 0.4},
+            "priority_reservation_settings": {
+                "default_priority": 1.0,
+                "saturation_threshold": 0.0,
+                "model_limit_borrowing_config": {"borrow_idle_capacity": ["team"]},
+            },
+        },
+        environment={"LITELLM_RATE_LIMIT_WINDOW_SIZE": "600"},
+    ) as rig:
+        yield rig
+
+
+@pytest.fixture
+def borrowing_scenario(borrowing_rig: SamplingRig) -> Iterator[Scenario]:
+    with borrowing_rig.gateway.scenario() as owned:
+        yield owned
+
+
+@pytest.mark.parametrize("entry", ("rest", "mcp"))
+@pytest.mark.parametrize("limit", ("team-model-tpm", "key-model-tpm"))
+def test_sampling_cut_off_by_its_tool_call_timeout_gives_back_its_reserved_tokens(
+    borrowing_rig: SamplingRig, borrowing_scenario: Scenario, entry: EntryPoint, limit: str
+) -> None:
+    permission: Final = {"mcp_servers": [borrowing_rig.server_id]}
+    model_limit: Final = {"model_tpm_limit": {SAMPLING_MODEL: SAMPLING_TOKEN_LIMIT}}
+    key: Final = (
+        borrowing_scenario.key(
+            team_id=borrowing_scenario.team(metadata=model_limit, object_permission=permission),
+            object_permission=permission,
+        )
+        if limit == "team-model-tpm"
+        else borrowing_scenario.key(metadata=model_limit, object_permission=permission)
+    )
+    tool: Final = (
+        "sample" if entry == "rest" else tool_names(borrowing_rig.gateway, key, borrowing_rig.server_id)["sample"]
+    )
+    prompt: Final = f"hold {entry} {limit}"
+    borrowing_rig.upstream.drain()
+    timed_out: Final = McpCaller(borrowing_rig.gateway, key, entry).call(
+        tool, {"prompt": prompt}, borrowing_rig.server_id
+    )
+    assert "timeout" in (timed_out.error or ""), timed_out.raw
+    assert any(prompt.encode() in request.body for request in borrowing_rig.upstream.drain()), timed_out.raw
+
+    def chat_fits_the_limit() -> None:
+        chat: Final = borrowing_rig.gateway.client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={
+                "model": SAMPLING_MODEL,
+                "messages": [{"role": "user", "content": "after the timeout"}],
+                "max_tokens": CHAT_MAX_TOKENS,
+            },
+        )
+        assert chat.status_code == 200, chat.text
+
+    until_asserted(chat_fits_the_limit, seconds=20)

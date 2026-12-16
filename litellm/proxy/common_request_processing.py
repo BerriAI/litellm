@@ -3211,7 +3211,7 @@ def _fallback_pricing_admits(requested_model: str, fallback_model: str, llm_rout
     )
 
 
-async def _release_pre_call_hold(
+async def release_pre_call_hold(
     proxy_logging_obj: ProxyLogging,
     request_data: Mapping[str, object],
     refusal: Exception,
@@ -4129,7 +4129,7 @@ class ProxyBaseLLMRequestProcessing:
                 fallback_models,
             )
             group_alias: Final = router_settings.get("model_group_alias") if router_settings is not None else None
-            await _release_pre_call_hold(
+            await release_pre_call_hold(
                 proxy_logging_obj, _REQUEST_FIELDS.validate_python(rate_limited_data), original_exc, user_api_key_dict
             )
             attempt_numbers: Final[Iterator[int]] = itertools.count(1)
@@ -4205,7 +4205,7 @@ class ProxyBaseLLMRequestProcessing:
                         user_api_key_dict.matched_model_access_groups = requested_groups  # rebind-ok: undo the fallback
                         if _fallback_refusal_ends_the_walk(fallback_exc, at_saturation, general_settings_view):
                             raise
-                        await _release_pre_call_hold(
+                        await release_pre_call_hold(
                             proxy_logging_obj,
                             self.data,  # pyright: ignore[reportUnknownMemberType]  # caller-defined request-payload shape
                             fallback_exc,

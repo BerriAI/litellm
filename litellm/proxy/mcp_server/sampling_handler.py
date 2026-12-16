@@ -10,6 +10,7 @@ MCP Spec Reference:
     https://modelcontextprotocol.io/specification/2025-11-25/client/sampling
 """
 
+import asyncio
 import typing
 from collections.abc import Mapping, Sequence
 from itertools import chain
@@ -35,6 +36,7 @@ if typing.TYPE_CHECKING:
     from litellm.proxy.hooks.parallel_request_limiter_v3 import RequestRateLimiterStash
     from litellm.types.utils import ModelResponse
 
+import anyio
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 
@@ -1130,6 +1132,29 @@ async def _run_guardrails_and_call_llm(
         return await _AcompletionCall(fn=litellm.acompletion).fn(**completion_kwargs)
 
 
+async def _call_llm_releasing_holds_if_cancelled(
+    completion_kwargs: dict[str, object],
+    user_api_key_auth: "UserAPIKeyAuth",
+) -> "ModelResponse | CustomStreamWrapper":
+    try:
+        return await _run_guardrails_and_call_llm(
+            completion_kwargs=completion_kwargs,
+            user_api_key_auth=user_api_key_auth,
+        )
+    except asyncio.CancelledError:
+        from litellm.proxy.common_request_processing import release_pre_call_hold
+        from litellm.proxy.proxy_server import proxy_logging_obj
+
+        with anyio.CancelScope(shield=True):
+            await release_pre_call_hold(
+                proxy_logging_obj,
+                completion_kwargs,
+                HTTPException(status_code=499, detail="MCP sampling was cancelled before it finished"),
+                user_api_key_auth,
+            )
+        raise
+
+
 async def handle_sampling_create_message(
     context: "ClientRequestContext",
     params: "CreateMessageRequestParams",
@@ -1219,10 +1244,7 @@ async def handle_sampling_create_message(
 
         with borrowing_request_slot(slot_lender):
             response: Final = require_attributes(
-                await _run_guardrails_and_call_llm(
-                    completion_kwargs=completion_kwargs,
-                    user_api_key_auth=user_api_key_auth,
-                ),
+                await _call_llm_releasing_holds_if_cancelled(completion_kwargs, user_api_key_auth),
                 _SamplingCompletionResponse,
                 "choices",
             )
