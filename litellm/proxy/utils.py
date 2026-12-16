@@ -125,7 +125,6 @@ from litellm.types.utils import (
     CallTypes,
     CallTypesLiteral,
     ModelInfo,
-    ModelInfoBase,
     Usage,
 )
 
@@ -12144,10 +12143,8 @@ async def get_available_models_for_user(
     return capped
 
 
-def _safe_get_model_info(model: str, get_model_info: Callable[[str], ModelInfo]) -> ModelInfoBase | None:
+def _safe_get_model_info(model: str, get_model_info: Callable[[str], ModelInfo]) -> ModelInfo | None:
     try:
-        if get_model_info is litellm.get_model_info:
-            return litellm.utils.get_model_info_helper(model=model, catalog_only=True)
         return get_model_info(model)
     except Exception as e:
         verbose_proxy_logger.debug(
@@ -12161,9 +12158,9 @@ def _safe_get_model_info(model: str, get_model_info: Callable[[str], ModelInfo])
 def _resolve_listing_model_info(
     deployment_model: str | None,
     listed_model: str,
-    listed_info: ModelInfoBase | None,
+    listed_info: ModelInfo | None,
     get_model_info: Callable[[str], ModelInfo],
-) -> tuple[ModelInfoBase, ...]:
+) -> tuple[ModelInfo, ...]:
     """
     Cost-map entries describing one deployment behind a listed model, best source first.
 
@@ -12199,14 +12196,14 @@ def _resolve_listing_model_info(
     return (deployment_info, listed_info)
 
 
-def _first_token_limit(candidates: tuple[ModelInfoBase, ...], field: str) -> int | None:
+def _first_token_limit(candidates: tuple[ModelInfo, ...], field: str) -> int | None:
     return next(
         (limit for limit in (coerce_token_limit(info.get(field)) for info in candidates) if limit is not None),
         None,
     )
 
 
-def _group_token_limit(candidate_sets: tuple[tuple[ModelInfoBase, ...], ...], field: str) -> int | None:
+def _group_token_limit(candidate_sets: tuple[tuple[ModelInfo, ...], ...], field: str) -> int | None:
     """The widest limit any deployment behind the listed name declares for ``field``.
 
     A model group is normally one model behind several interchangeable deployments, so
