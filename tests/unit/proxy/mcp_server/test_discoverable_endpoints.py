@@ -8552,7 +8552,9 @@ async def test_resolve_active_litellm_key_rejects_blocked_key(proxy_globals, rus
 
 
 @pytest.mark.asyncio
-async def test_resolve_active_litellm_key_fails_closed_on_malformed_expiry(proxy_globals, rust_auth_stores: RustAuthStores):
+async def test_resolve_active_litellm_key_fails_closed_on_malformed_expiry(
+    proxy_globals, rust_auth_stores: RustAuthStores
+):
     """A key whose stored expires string does not parse must fail closed to no-hash (the mint then
     returns invalid_request), not surface an unhandled 500. The active-state check runs outside the
     resolver's try, so it must be total over a bad expires rather than letting datetime.fromisoformat
@@ -8614,7 +8616,9 @@ async def test_resolve_active_litellm_key_db_outage_is_unavailable(proxy_globals
 
 
 @pytest.mark.asyncio
-async def test_resolve_active_litellm_key_permanent_engine_fault_is_faulted(proxy_globals, rust_auth_stores: RustAuthStores):
+async def test_resolve_active_litellm_key_permanent_engine_fault_is_faulted(
+    proxy_globals, rust_auth_stores: RustAuthStores
+):
     """A query engine that is missing or version-skewed cannot resolve any key until the deployment is
     repaired, so the resolver reports "faulted" (still statused 503 by the mint) rather than "unavailable",
     whose wording promises the outage is transient and asks the client to retry."""
@@ -8626,7 +8630,9 @@ async def test_resolve_active_litellm_key_permanent_engine_fault_is_faulted(prox
         _resolve_active_litellm_key,
     )
 
-    rust_auth_stores.key.rows[hash_token("sk-during-engine-fault")] = BinaryNotFoundError("query engine binary not found")
+    rust_auth_stores.key.rows[hash_token("sk-during-engine-fault")] = BinaryNotFoundError(
+        "query engine binary not found"
+    )
 
     proxy_globals.user_api_key_cache = UserApiKeyCache()
     proxy_globals.prisma_client = object()
@@ -12386,7 +12392,7 @@ def test_gateway_connect_complete_reads_each_picked_server(
 
     from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
     from litellm.models.user import LiteLLM_UserTable
-    from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_bearer_token
     from litellm.proxy.mcp_server.gateway_dcr_flow import GATEWAY_AUTH_CODE_PREFIX
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
     from litellm.proxy.proxy_server import user_api_key_cache
@@ -12429,9 +12435,7 @@ def test_gateway_connect_complete_reads_each_picked_server(
     )
     assert response.status_code == 303, response.text
     code: Final = parse_qs(urlparse(response.headers["location"]).query)["code"][0]
-    sealed: Final = decrypt_value_helper(
-        code.removeprefix(GATEWAY_AUTH_CODE_PREFIX), "gateway_authorization_code", return_original_value=False
-    )
+    sealed: Final = decrypt_bearer_token(code, prefix=GATEWAY_AUTH_CODE_PREFIX)
     assert isinstance(sealed, str)
     granted: Final = json.loads(sealed).get("resource_server_ids")
     assert (None if granted is None else tuple(granted)) == sealed_ids
