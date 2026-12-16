@@ -11,6 +11,7 @@ from litellm.caching.redis_cache import RedisCache, log_redis_failure
 from litellm.constants import DEFAULT_CRON_JOB_LOCK_TTL_SECONDS
 from litellm.litellm_core_utils.core_helpers import has_attributes, int_of
 from litellm.proxy.db.db_transaction_queue.base_update_queue import service_logger_obj
+from litellm.redis.lock_scripts import EXTEND_IF_OWNER
 from litellm.types.services import ServiceTypes
 
 POD_LOCK_TARGET: Final = "pod_lock"
@@ -46,6 +47,7 @@ end
         self.pod_id = str(uuid.uuid4())
         self.redis_cache = redis_cache
         self._release_lock_script: Callable[..., Awaitable[object]] | None = None
+        self._extend_lock_script: Callable[..., Awaitable[object]] | None = None
 
     @staticmethod
     def get_redis_lock_key(cronjob_id: str) -> str:
@@ -165,6 +167,46 @@ end
                 )
         except Exception as e:
             log_redis_failure(verbose_proxy_logger, logging.ERROR, f"Error releasing Redis lock for {cronjob_id}", e)
+
+    @with_service_target(POD_LOCK_TARGET)
+    async def extend_lock(self, cronjob_id: str, ttl: int) -> bool:
+        redis_cache: Final = self.redis_cache
+        if redis_cache is None:
+            return False
+        lock_key: Final = PodLockManager.get_redis_lock_key(cronjob_id)
+        try:
+            extended: Final = await self._extend_by_script(redis_cache, lock_key, ttl)
+            if extended is not None:
+                return extended
+            current: Final = await redis_cache.async_get_cache(lock_key)
+            if (current.decode("utf-8") if isinstance(current, bytes) else current) != self.pod_id:
+                return False
+            return await redis_cache.async_refresh_ttl(lock_key, ttl)
+        except Exception as e:  # noqa: BLE001  # any Redis failure while renewing must read as a lost lock
+            log_redis_failure(verbose_proxy_logger, logging.ERROR, f"Error extending Redis lock for {cronjob_id}", e)
+            return False
+
+    async def _extend_by_script(self, redis_cache: RedisCache, lock_key: str, ttl: int) -> bool | None:
+        script_register: Final = (
+            redis_cache.async_register_script
+            if has_attributes(redis_cache, _LuaScriptRegistry, "async_register_script")
+            else None
+        )
+        if not callable(script_register):
+            return None
+        try:
+            if self._extend_lock_script is None:
+                self._extend_lock_script = script_register(EXTEND_IF_OWNER)
+            extended: Final = await self._extend_lock_script(
+                keys=[lock_key], args=[json.dumps(self.pod_id), ttl * 1000]
+            )
+        except Exception:  # noqa: BLE001  # same GET fallback as release when scripting is unavailable
+            self._extend_lock_script = None
+            verbose_proxy_logger.warning(
+                "Lua compare-and-expire failed for lock_key=%s, falling back to GET+EXPIRE", lock_key
+            )
+            return None
+        return int_of(extended or 0) == 1
 
     @with_service_target(POD_LOCK_TARGET)
     async def _compare_and_delete_lock(self, lock_key: str) -> int:

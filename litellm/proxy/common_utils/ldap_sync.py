@@ -2,9 +2,10 @@ import asyncio
 import math
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Executor, ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from itertools import chain
 from threading import Event
+from types import MappingProxyType
 from typing import Final, Protocol, TypeVar
 
 from fastapi import Request
@@ -53,8 +54,9 @@ from litellm.types.proxy.management_endpoints.internal_user_endpoints import (
 
 LDAP_SYNC_JOB_ID: Final = "ldap_team_sync"
 _DIRECTORY_READERS: Final = 4
-_WRITE_RESERVE_SECONDS: Final = 2 * ROSTER_TX_TIMEOUT.total_seconds()
-_OUT_OF_BUDGET: Final = "LDAP group read did not finish within the sync time budget; retrying next interval"
+_STUCK_RUN_SECONDS: Final = 3600.0
+_LONGEST_TEAM_WRITE_SECONDS: Final = 2 * ROSTER_TX_TIMEOUT.total_seconds()
+_STUCK: Final = "LDAP group read did not finish within 1 hour; retrying next interval"
 _T = TypeVar("_T")
 
 
@@ -112,9 +114,8 @@ async def resolve_user_ids(
     return frozenset(row.user_id for row in rows)
 
 
-def _one_per_identity(settings: LDAPSyncSettings, groups: Sequence[DirectoryGroup]) -> tuple[DirectoryUser, ...]:
-    users: Final = chain.from_iterable(group.users for group in groups)
-    return tuple({_match_key(settings, user.identity): user for user in users}.values())
+def _one_per_identity(settings: LDAPSyncSettings, group: DirectoryGroup) -> tuple[DirectoryUser, ...]:
+    return tuple({_match_key(settings, user.identity): user for user in group.users}.values())
 
 
 def _new_user_id(settings: LDAPSyncSettings, user: DirectoryUser) -> str | None:
@@ -149,6 +150,15 @@ async def _in_thread(call: Callable[[Event], _T], timeout: float, executor: Exec
         cancellation.set()
 
 
+@dataclass(frozen=True, slots=True)
+class _Run:
+    directory_settings: LDAPSyncSettings
+    deadline: float
+    readers: Executor
+    filter_reader: Executor
+    writer: asyncio.Lock
+
+
 class LDAPSync:
     def __init__(
         self,
@@ -167,7 +177,8 @@ class LDAPSync:
         self.litellm_proxy_admin_name = litellm_proxy_admin_name
         self.settings = settings
         self.lease_seconds = math.ceil(settings.interval_minutes * 60) - 1
-        self.time_budget_seconds = min(600, self.lease_seconds / 2)
+        self.lock_held_until = -math.inf
+        self.synced_at: Mapping[str, float] = MappingProxyType({})
         self.prisma_client = prisma_client
         self.pod_lock_manager = pod_lock_manager
         self.user_api_key_cache = user_api_key_cache
@@ -175,7 +186,7 @@ class LDAPSync:
         self.teams = TeamRepository(prisma_client, use_writer=True)
         self.users = UserRepository(prisma_client, use_writer=True)
 
-    async def sync_group(self, group: DirectoryGroup, deadline: float) -> None:
+    async def sync_group(self, group: DirectoryGroup) -> bool:
         if group.ignored_members:
             verbose_proxy_logger.info(
                 "LDAP sync group_dn=%s ignored_members=%d", group.group_dn, len(group.ignored_members)
@@ -186,7 +197,7 @@ class LDAPSync:
         member_ids: Final = await resolve_user_ids(self.users, group, self.settings)
         if isinstance(member_ids, DirectoryError):
             verbose_proxy_logger.warning("LDAP sync skipped team_id=%s: %s", group.team_id, member_ids.reason)
-            return
+            return False
         team: Final = await self.teams.find_by_id(group.team_id, id_field="team_id")
         existing: Final[frozenset[str]] = (
             frozenset(member.user_id for member in team.members_with_roles if member.user_id is not None)
@@ -201,7 +212,7 @@ class LDAPSync:
                 group.team_id,
                 len(existing),
             )
-            return
+            return False
         if self.settings.dry_run:
             verbose_proxy_logger.info(
                 "LDAP sync dry_run team_id=%s create_team=%s add=%s remove=%s",
@@ -210,13 +221,12 @@ class LDAPSync:
                 sorted(member_ids - existing),
                 sorted(existing - member_ids),
             )
-            return
-        # Like spend log cleanup, issue no write once the run budget is spent; the lock outlives the budget.
-        if asyncio.get_running_loop().time() >= deadline:
+            return True
+        if not self._holds_lock_for_a_write():
             verbose_proxy_logger.warning(
-                "LDAP sync reached its time budget before updating team_id=%s; retrying next interval", group.team_id
+                "LDAP sync cannot update team_id=%s before its job lock expires; retrying next interval", group.team_id
             )
-            return
+            return False
         actor: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
         if team is None:
             await new_team(
@@ -241,12 +251,13 @@ class LDAPSync:
                 len(outcome.added),
                 len(outcome.removed),
             )
-            return
+            return True
         verbose_proxy_logger.warning(
             "LDAP sync skipped team_id=%s: %s",
             group.team_id,
             "user disappeared before membership update" if isinstance(outcome, MembersMissing) else "team disappeared",
         )
+        return False
 
     async def _over_seat_limit(self, new_users: int) -> bool:
         if self.license_check.user_seat_limit() is None:
@@ -254,24 +265,17 @@ class LDAPSync:
         return self.license_check.is_over_limit(total_users=await self.users.count_billable_users() + new_users)
 
     async def _passing_provision_filter(
-        self,
-        candidates: tuple[DirectoryUser, ...],
-        directory_settings: LDAPSyncSettings,
-        deadline: float,
+        self, candidates: tuple[DirectoryUser, ...], run: _Run
     ) -> tuple[DirectoryUser, ...] | None:
         required: Final = self.settings.provision_filter
         if required is None or not candidates:
             return candidates
         dns: Final = tuple(user.dn for user in candidates)
-        filter_reader: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ldap-sync-provision")
-        try:
-            matched: Final = await _in_thread(
-                lambda stop: users_matching(directory_settings, required, dns, self.connect, stop),
-                deadline - asyncio.get_running_loop().time(),
-                filter_reader,
-            )
-        finally:
-            filter_reader.shutdown(wait=False, cancel_futures=True)
+        matched: Final = await _in_thread(
+            lambda stop: users_matching(run.directory_settings, required, dns, self.connect, stop),
+            run.deadline - asyncio.get_running_loop().time(),
+            run.filter_reader,
+        )
         if not isinstance(matched, frozenset):
             verbose_proxy_logger.warning(
                 "LDAP sync skipped provisioning: provision_filter search failed (%s); existing users still sync",
@@ -294,14 +298,12 @@ class LDAPSync:
             and (item.user_email is None or item.user_email.casefold() not in taken_emails)
         )
 
-    async def _create_users(
-        self, items: Sequence[BulkNewUserItem], deadline: float
-    ) -> AsyncIterator[BulkNewUserResponse]:
-        loop: Final = asyncio.get_running_loop()
+    async def _create_users(self, items: Sequence[BulkNewUserItem]) -> AsyncIterator[BulkNewUserResponse]:
         for start in range(0, len(items), MAX_BULK_NEW_USERS):
-            if loop.time() >= deadline:
+            if not self._holds_lock_for_a_write():
                 verbose_proxy_logger.warning(
-                    "LDAP sync reached its time budget while provisioning; remaining users are created next interval"
+                    "LDAP sync cannot provision more users before its job lock expires; remaining users are created "
+                    "next interval"
                 )
                 return
             try:
@@ -320,16 +322,13 @@ class LDAPSync:
                 return
             yield response
 
-    async def _provision(
-        self,
-        groups: Sequence[DirectoryGroup],
-        directory_settings: LDAPSyncSettings,
-        deadline: float,
-    ) -> None:
-        users: Final = _one_per_identity(self.settings, groups)
+    async def _unknown(self, users: Sequence[DirectoryUser]) -> tuple[DirectoryUser, ...]:
         _, matched = await _matching_rows(self.users, tuple(user.identity for user in users), self.settings)
         known: Final = frozenset(matched)
-        unmatched: Final = tuple(user for user in users if _match_key(self.settings, user.identity) not in known)
+        return tuple(user for user in users if _match_key(self.settings, user.identity) not in known)
+
+    async def _provisionable(self, group: DirectoryGroup, run: _Run) -> tuple[DirectoryUser, ...]:
+        unmatched: Final = await self._unknown(_one_per_identity(self.settings, group))
         candidates: Final = tuple(user for user in unmatched if _new_user_id(self.settings, user) is not None)
         if len(candidates) < len(unmatched):
             verbose_proxy_logger.warning(
@@ -337,11 +336,14 @@ class LDAPSync:
                 len(unmatched) - len(candidates),
                 self.settings.user_id_attribute,
             )
-        allowed: Final = await self._passing_provision_filter(candidates, directory_settings, deadline)
-        if not allowed:
+        return await self._passing_provision_filter(candidates, run) or ()
+
+    async def _provision(self, allowed: tuple[DirectoryUser, ...]) -> None:
+        missing: Final = await self._unknown(allowed) if allowed else ()
+        if not missing:
             return
         role: Final = _default_internal_user_params().get("user_role") or LitellmUserRoles.INTERNAL_USER
-        valid: Final = tuple(new for user in allowed if (new := _new_user(self.settings, user, role)) is not None)
+        valid: Final = tuple(new for user in missing if (new := _new_user(self.settings, user, role)) is not None)
         items: Final = await self._without_conflicts(valid)
         if items and await self._over_seat_limit(len(items)):
             verbose_proxy_logger.warning(
@@ -357,54 +359,91 @@ class LDAPSync:
                 sorted(item.user_id for item in items if item.user_id is not None),
             )
             return
-        responses: Final = tuple([response async for response in self._create_users(items, deadline)])
+        responses: Final = tuple([response async for response in self._create_users(items)])
         verbose_proxy_logger.info(
             "LDAP sync provisioning created=%d skipped=%d",
             sum(response.meta.created for response in responses),
-            sum(response.meta.failed for response in responses) + len(allowed) - len(items),
+            sum(response.meta.failed for response in responses) + len(missing) - len(items),
         )
 
-    async def _provision_with_half_the_budget(
-        self,
-        groups: Sequence[DirectoryGroup],
-        directory_settings: LDAPSyncSettings,
-        deadline: float,
-    ) -> None:
-        started: Final = asyncio.get_running_loop().time()
+    async def _provision_safely(self, group: DirectoryGroup, run: _Run) -> None:
         try:
-            await self._provision(groups, directory_settings, started + (deadline - started) / 2)
+            allowed: Final = await self._provisionable(group, run)
+            async with run.writer:
+                await self._provision(allowed)
         except Exception as exc:  # noqa: BLE001  # a provisioning failure must not stop existing users from syncing
             verbose_proxy_logger.warning(
                 "LDAP sync skipped provisioning (%s); existing users still sync", type(exc).__name__
             )
 
-    async def _read_within_budget(
-        self,
-        group: SelectedGroup | DirectoryError,
-        directory_settings: LDAPSyncSettings,
-        read_deadline: float,
-        executor: Executor,
-    ) -> DirectoryGroup | DirectoryError:
+    def _holds_lock_for_a_write(self) -> bool:
+        return asyncio.get_running_loop().time() + _LONGEST_TEAM_WRITE_SECONDS <= self.lock_held_until
+
+    async def _renewed_after(self, seconds: float) -> bool:
+        await asyncio.sleep(seconds)
+        asked: Final = asyncio.get_running_loop().time()
+        if await self.pod_lock_manager.extend_lock(LDAP_SYNC_JOB_ID, self.lease_seconds):
+            self.lock_held_until = asked + self.lease_seconds
+            return True
+        self.lock_held_until = -math.inf
+        verbose_proxy_logger.warning("LDAP sync lost its job lock; teams not yet updated retry next interval")
+        return False
+
+    async def _keep_lock(self) -> None:
+        while await self._renewed_after(self.lease_seconds / 3):
+            pass
+
+    async def _end_lock_at_interval(self, started: float) -> None:
+        remaining: Final = math.floor(started + self.lease_seconds - asyncio.get_running_loop().time())
+        if remaining > 0:
+            _ = await self.pod_lock_manager.extend_lock(LDAP_SYNC_JOB_ID, remaining)
+            return
+        await self.pod_lock_manager.release_lock(LDAP_SYNC_JOB_ID)
+
+    def _last_synced(self, group: SelectedGroup | DirectoryError) -> float:
+        return self.synced_at.get(group.dn, -math.inf) if isinstance(group, SelectedGroup) else -math.inf
+
+    async def _read_before(self, group: SelectedGroup | DirectoryError, run: _Run) -> DirectoryGroup | DirectoryError:
         if isinstance(group, DirectoryError):
             return group
-        remaining: Final = read_deadline - asyncio.get_running_loop().time()
-        if remaining <= 0:
-            return DirectoryError(_OUT_OF_BUDGET, group.dn)
         read: Final = await _in_thread(
-            lambda stop: read_group(directory_settings, group, self.connect, stop), remaining, executor
+            lambda stop: read_group(run.directory_settings, group, self.connect, stop),
+            run.deadline - asyncio.get_running_loop().time(),
+            run.readers,
         )
-        return read if read is not None else DirectoryError(_OUT_OF_BUDGET, group.dn)
+        return read if read is not None else DirectoryError(_STUCK, group.dn)
 
-    async def _sync(self, started: float, executor: Executor) -> None:
-        loop: Final = asyncio.get_running_loop()
-        read_deadline: Final = started + self.time_budget_seconds
-        run_deadline: Final = started + self.lease_seconds - _WRITE_RESERVE_SECONDS
-        directory_settings: Final = self.settings.model_copy(
-            update={"timeout_seconds": min(self.settings.timeout_seconds, max(1, self.lease_seconds // 4))}
+    async def _read_then_write(self, group: SelectedGroup | DirectoryError, run: _Run) -> tuple[str, float] | None:
+        read: Final = await self._read_before(group, run)
+        if isinstance(read, DirectoryError):
+            verbose_proxy_logger.warning("LDAP sync skipped group_dn=%s: %s", read.group_dn, read.reason)
+            return None
+        if self.settings.provision_users:
+            await self._provision_safely(read, run)
+        async with run.writer:
+            try:
+                synced: Final = await self.sync_group(read)
+            except Exception as exc:  # noqa: BLE001  # isolate failed groups so other groups can still synchronize
+                verbose_proxy_logger.warning(
+                    "LDAP sync failed team_id=%s (%s); retrying next interval", read.team_id, type(exc).__name__
+                )
+                return None
+            return (read.group_dn, asyncio.get_running_loop().time()) if synced else None
+
+    async def _sync(self, started: float, readers: Executor, filter_reader: Executor) -> None:
+        run: Final = _Run(
+            directory_settings=self.settings.model_copy(
+                update={"timeout_seconds": min(self.settings.timeout_seconds, max(1, self.lease_seconds // 4))}
+            ),
+            deadline=started + _STUCK_RUN_SECONDS,
+            readers=readers,
+            filter_reader=filter_reader,
+            writer=asyncio.Lock(),
         )
-        # Only reads are cut off at the budget; they perform no writes.
         selection: Final = await _in_thread(
-            lambda stop: select_groups(directory_settings, self.connect, stop), read_deadline - loop.time(), executor
+            lambda stop: select_groups(run.directory_settings, self.connect, stop),
+            run.deadline - asyncio.get_running_loop().time(),
+            readers,
         )
         if selection is None:
             verbose_proxy_logger.warning("LDAP sync timed out reading the directory; retrying next interval")
@@ -412,32 +451,10 @@ class LDAPSync:
         if isinstance(selection, DirectoryError):
             verbose_proxy_logger.warning("LDAP sync aborted: %s", selection.reason)
             return
-        snapshot: Final = tuple(
-            await asyncio.gather(
-                *(self._read_within_budget(group, directory_settings, read_deadline, executor) for group in selection)
-            )
+        synced: Final = await asyncio.gather(
+            *(self._read_then_write(group, run) for group in sorted(selection, key=self._last_synced))
         )
-        write_deadline: Final = min(loop.time() + self.time_budget_seconds, run_deadline)
-        if self.settings.provision_users:
-            await self._provision_with_half_the_budget(
-                tuple(group for group in snapshot if isinstance(group, DirectoryGroup)),
-                directory_settings,
-                write_deadline,
-            )
-        for group in snapshot:
-            # Stop between teams rather than cancelling a team's write midway.
-            if loop.time() >= write_deadline:
-                verbose_proxy_logger.warning("LDAP sync reached its time budget; remaining groups retry next interval")
-                return
-            if isinstance(group, DirectoryError):
-                verbose_proxy_logger.warning("LDAP sync skipped group_dn=%s: %s", group.group_dn, group.reason)
-                continue
-            try:
-                await self.sync_group(group, write_deadline)
-            except Exception as exc:  # noqa: BLE001  # isolate failed groups so later groups can still synchronize
-                verbose_proxy_logger.warning(
-                    "LDAP sync failed team_id=%s (%s); retrying next interval", group.team_id, type(exc).__name__
-                )
+        self.synced_at = MappingProxyType({**self.synced_at, **dict(done for done in synced if done is not None)})
 
     async def run(self) -> None:
         started: Final = asyncio.get_running_loop().time()
@@ -449,13 +466,20 @@ class LDAPSync:
             )
             is not True
         ):
+            verbose_proxy_logger.info("LDAP sync skipped: a run is already in progress or finished this interval")
             return
-        # The lock is left to expire, so one replica syncs per interval; others firing within it skip.
-        executor: Final = ThreadPoolExecutor(max_workers=_DIRECTORY_READERS, thread_name_prefix="ldap-sync")
+        self.lock_held_until = started + self.lease_seconds
+        renewal: Final = asyncio.create_task(self._keep_lock())
+        readers: Final = ThreadPoolExecutor(max_workers=_DIRECTORY_READERS, thread_name_prefix="ldap-sync")
+        filter_reader: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ldap-sync-provision")
         try:
-            await self._sync(started, executor)
+            await self._sync(started, readers, filter_reader)
         finally:
-            executor.shutdown(wait=False, cancel_futures=True)
+            _ = renewal.cancel()
+            readers.shutdown(wait=False, cancel_futures=True)
+            filter_reader.shutdown(wait=False, cancel_futures=True)
+            _ = await asyncio.gather(renewal, return_exceptions=True)
+            await self._end_lock_at_interval(started)
 
 
 class _EnabledFlag(BaseModel):
