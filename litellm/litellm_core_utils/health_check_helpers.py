@@ -36,9 +36,7 @@ IMAGE_EDIT_HEALTH_CHECK_PROMPT: Final = (
 ANTHROPIC_MESSAGES_HEALTH_CHECK_MAX_TOKENS: Final = 16
 RESPONSES_HEALTH_CHECK_MIN_OUTPUT_TOKENS: Final = 16
 INTERACTIONS_ENDPOINT: Final = "/v1beta/interactions"
-INTERACTIONS_VIDEO_HEALTH_CHECK_RESPONSE_FORMAT: Final[Mapping[str, str]] = MappingProxyType(
-    {"type": "video", "duration": "3s", "resolution": "360p"}
-)
+INTERACTIONS_HEALTH_CHECK_PROMPT: Final = "Reply with only the word OK."
 WILDCARD_HEALTH_CHECK_SERVED_MODEL_COUNT: Final = 2
 WILDCARD_HEALTH_CHECK_PROVIDER_MODEL_COUNT: Final = 3
 BEDROCK_ANY_MODEL_ROUTES: Final = frozenset({"converse", "invoke"})
@@ -63,14 +61,8 @@ def _cost_map_list(model: str, custom_llm_provider: str, field: str) -> Sequence
     return (as_object_list(row.get(field)) if row is not None else None) or ()
 
 
-def interactions_health_check_params(
-    model: str, custom_llm_provider: str, model_params: Mapping[str, object]
-) -> Mapping[str, object]:
-    defaults: Final = (
-        {"store": False, "response_format": dict(INTERACTIONS_VIDEO_HEALTH_CHECK_RESPONSE_FORMAT)}
-        if "video" in _cost_map_list(model, custom_llm_provider, "supported_output_modalities")
-        else {"store": False}
-    )
+def interactions_health_check_params(model_params: Mapping[str, object]) -> Mapping[str, object]:
+    defaults: Final = {"store": False, "input": INTERACTIONS_HEALTH_CHECK_PROMPT}
     return {k: v for k, v in {**defaults, **model_params}.items() if k != "messages"}
 
 
@@ -316,9 +308,9 @@ class HealthCheckHelpers:
 
     @staticmethod
     async def _interactions_health_check(
-        create_interaction: Callable[..., Awaitable[object]], params: Mapping[str, object], prompt: str | None
+        create_interaction: Callable[..., Awaitable[object]], params: Mapping[str, object]
     ) -> object:
-        return await create_interaction(**params, input=prompt or "test")
+        return await create_interaction(**params)
 
     @staticmethod
     async def _image_generation_health_check(
@@ -466,8 +458,7 @@ class HealthCheckHelpers:
             ),
             "interactions": lambda: HealthCheckHelpers._interactions_health_check(
                 create_interaction=litellm.interactions.acreate,
-                params=interactions_health_check_params(model, custom_llm_provider, typed_params),
-                prompt=prompt,
+                params=interactions_health_check_params(typed_params),
             ),
             "anthropic_messages": lambda: litellm.anthropic_messages(
                 **{

@@ -21,7 +21,7 @@ from prisma.errors import ClientNotConnectedError, HTTPClientClosedError, Prisma
 
 import litellm
 import litellm.proxy.health_endpoints._health_endpoints as _health_endpoints_module
-from litellm.litellm_core_utils.health_check_helpers import TEST_IMAGE_BASE64
+from litellm.litellm_core_utils.health_check_helpers import INTERACTIONS_HEALTH_CHECK_PROMPT, TEST_IMAGE_BASE64
 from litellm.models.credentials import CredentialItem
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -5300,7 +5300,7 @@ def test_health_test_connection_probes_through_interactions_when_asked(monkeypat
 
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "success", response.text
-    assert json.loads(interactions.calls[0].request.content)["input"] == "test from litellm"
+    assert json.loads(interactions.calls[0].request.content)["input"] == INTERACTIONS_HEALTH_CHECK_PROMPT
 
 
 def test_health_test_connection_uses_request_headers_as_secret_fields_and_hides_them() -> None:

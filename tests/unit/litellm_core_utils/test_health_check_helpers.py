@@ -18,6 +18,7 @@ import litellm
 from litellm.constants import LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME
 from litellm.litellm_core_utils.health_check_helpers import (
     IMAGE_EDIT_HEALTH_CHECK_PROMPT,
+    INTERACTIONS_HEALTH_CHECK_PROMPT,
     HealthCheckHelpers,
     default_health_check_mode,
     native_health_check_mode,
@@ -1061,37 +1062,27 @@ def _interactions_reply(model: str) -> dict[str, object]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("output_modalities", "health_check_params", "expected_response_format"),
+    ("health_check_params", "expected_input", "expected_response_format"),
     (
-        (["text", "video"], {}, {"type": "video", "duration": "3s", "resolution": "360p"}),
-        (["text"], {}, None),
+        ({}, INTERACTIONS_HEALTH_CHECK_PROMPT, None),
+        ({"input": "ping"}, "ping", None),
         (
-            ["text", "video"],
             {"response_format": {"type": "video", "duration": "5s", "resolution": "720p"}},
+            INTERACTIONS_HEALTH_CHECK_PROMPT,
             {"type": "video", "duration": "5s", "resolution": "720p"},
         ),
     ),
-    ids=("video-model-gets-shortest-clip", "text-model-gets-no-format", "operator-format-wins"),
+    ids=("video-model-gets-a-text-prompt", "operator-input-wins", "operator-format-wins"),
 )
 async def test_ahealth_check_sends_interactions_only_models_a_cheap_interaction(
-    output_modalities: list[str],
     health_check_params: dict[str, object],
+    expected_input: str,
     expected_response_format: dict[str, str] | None,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
 ) -> None:
     model: Final = "gemini/gemini-omni-1.2-flash"
-    monkeypatch.setattr(
-        litellm,
-        "model_cost",
-        {
-            model: {
-                **_OMNI_COST_MAP_ROW,
-                "litellm_provider": "gemini",
-                "supported_output_modalities": output_modalities,
-            }
-        },
-    )
+    monkeypatch.setattr(litellm, "model_cost", {model: {**_OMNI_COST_MAP_ROW, "litellm_provider": "gemini"}})
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
     upstream: Final = respx_mock.post("https://generativelanguage.googleapis.com/v1beta/interactions").respond(
@@ -1104,7 +1095,7 @@ async def test_ahealth_check_sends_interactions_only_models_a_cheap_interaction(
     assert "error" not in result, result
     assert upstream.call_count == 1
     sent: Final = json.loads(upstream.calls[0].request.content)
-    assert sent["input"] == "test from litellm"
+    assert sent["input"] == expected_input
     assert sent["store"] is False
     assert sent.get("response_format") == expected_response_format
     assert "generation_config" not in sent
@@ -1128,7 +1119,7 @@ async def test_ahealth_check_interactions_mode_works_for_a_model_the_cost_map_do
     assert "error" not in result, result
     assert upstream.call_count == 1
     sent: Final = json.loads(upstream.calls[0].request.content)
-    assert sent["input"] == "ping"
+    assert sent["input"] == INTERACTIONS_HEALTH_CHECK_PROMPT
     assert sent["store"] is False
     assert "response_format" not in sent
 
