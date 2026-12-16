@@ -4412,7 +4412,7 @@ async def test_mcp_tool_call_inside_admitted_request_reuses_its_parallel_slot() 
 async def test_sampling_inside_a_tool_call_runs_on_the_tool_calls_slot_and_settles_its_own_tokens(
     sampling_succeeds: bool, tokens_added: int
 ) -> None:
-    api_key: Final = hash_token("sk-mcp-sampling")
+    api_key: Final = hash_token("mcp-sampling-key")
     local_cache: Final = DualCache()
     handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(local_cache))
     user_api_key_dict: Final = UserAPIKeyAuth(api_key=api_key, max_parallel_requests=1, tpm_limit=10**6)
