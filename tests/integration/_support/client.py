@@ -3,11 +3,12 @@ from __future__ import annotations
 import os
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
+from itertools import repeat
 from typing import Final, TypeVar
 
 import httpx
@@ -50,7 +51,7 @@ def eventually(
 ) -> T:
     deadline: Final = time.monotonic() + seconds
     while True:
-        observed: Final = read()
+        observed = read()
         if satisfied(observed):
             return observed
         if return_last_on_timeout and time.monotonic() >= deadline:
@@ -74,8 +75,8 @@ def held(read: Callable[[], T], satisfied: Callable[[T], bool], *, holding: floa
     """`eventually`, and then `satisfied` must hold on every read for `holding` more seconds; a miss restarts the hold."""
     deadline: Final = time.monotonic() + seconds
     while True:
-        converged: Final = eventually(read, satisfied, seconds=max(deadline - time.monotonic(), 0.0))
-        misses: Final = _misses_within(read, satisfied, holding)
+        converged = eventually(read, satisfied, seconds=max(deadline - time.monotonic(), 0.0))
+        misses = _misses_within(read, satisfied, holding)
         if not misses:
             return converged
         assert time.monotonic() < deadline, f"State did not hold: {misses[0]!r}"
@@ -86,7 +87,7 @@ def _misses_within(read: Callable[[], T], satisfied: Callable[[T], bool], holdin
     until: Final = time.monotonic() + holding
     while time.monotonic() < until:
         time.sleep(0.1)
-        observed: Final = read()
+        observed = read()
         if not satisfied(observed):
             return (observed,)
     return ()
@@ -158,7 +159,7 @@ class Gateway:
         )
 
     @contextmanager
-    def scenario(self) -> Iterator[Scenario]:
+    def scenario(self) -> Generator[Scenario]:
         with ExitStack() as cleanups:
             yield Scenario(self, cleanups)
 
@@ -308,14 +309,16 @@ class Scenario:
 
         eventually(
             lambda: self._deployment_ids_by_worker(name),
-            lambda answers: len({pid for pid, _ in answers}) >= self.gateway.workers
-            and all(identity in model_ids for _, model_ids in answers),
+            lambda answers: (
+                len({pid for pid, _ in answers}) >= self.gateway.workers
+                and all(identity in model_ids for _, model_ids in answers)
+            ),
             seconds=2 * PROXY_CONFIG_RELOAD_INTERVAL_SECONDS,
         )
 
     def _deployment_ids_by_worker(self, name: str) -> tuple[tuple[str, frozenset[str]], ...]:
         with ThreadPoolExecutor(max_workers=8) as pool:
-            return tuple(pool.map(lambda _: self._deployment_ids_on_a_worker(name), range(16)))
+            return tuple(pool.map(self._deployment_ids_on_a_worker, repeat(name, 16)))
 
     def _deployment_ids_on_a_worker(self, name: str) -> tuple[str, frozenset[str]]:
         response: Final = self.gateway.request(
@@ -331,11 +334,12 @@ class Scenario:
 
 
 @contextmanager
-def gateway_from_environment() -> Iterator[Gateway]:
-    url: Final = os.environ["INTEGRATION_PROXY_URL"]
-    upstream: Final = os.environ["INTEGRATION_UPSTREAM_URL"]
+def gateway_from_environment(*, environment: Mapping[str, str] | None = None) -> Generator[Gateway]:
+    env: Final = os.environ if environment is None else environment
+    url: Final = env["INTEGRATION_PROXY_URL"]
+    upstream: Final = env["INTEGRATION_UPSTREAM_URL"]
     with httpx.Client(base_url=url, timeout=15, trust_env=False, limits=GATEWAY_LIMITS) as client:
-        yield Gateway(client, os.environ["INTEGRATION_MASTER_KEY"], upstream)
+        yield Gateway(client, env["INTEGRATION_MASTER_KEY"], upstream)
 
 
 def _set_team_admin_permissions(gateway: Gateway, fields: Sequence[str]) -> None:
@@ -344,7 +348,7 @@ def _set_team_admin_permissions(gateway: Gateway, fields: Sequence[str]) -> None
 
 
 @contextmanager
-def team_admin_permissions(gateway: Gateway, fields: Sequence[str]) -> Iterator[None]:
+def team_admin_permissions(gateway: Gateway, fields: Sequence[str]) -> Generator[None]:
     """Grant team admins ``fields`` proxy-wide for the block, then restore the prior grant."""
     original: Final = object_value(gateway.get("/get/ui_settings")["values"]).get("team_admin_editable_team_fields")
     _set_team_admin_permissions(gateway, fields)
