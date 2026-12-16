@@ -1335,6 +1335,78 @@ async def test_a_download_with_a_byte_limit_refuses_a_stacked_body_whose_inner_l
         await _convert_url(mode, url, max_bytes=2 * len(inner_layer))
 
 
+@dataclass
+class _CpuClock:
+    seconds: float = 0.0
+    per_reading: float = 0.0
+
+    def thread_time(self) -> float:
+        self.seconds += self.per_reading
+        return self.seconds
+
+    def spend(self, seconds: float) -> None:
+        self.seconds += seconds
+
+
+def _decode_on_cpu_clock(monkeypatch, clock: _CpuClock) -> None:
+    monkeypatch.setattr(
+        image_handling, "time", SimpleNamespace(monotonic=time.monotonic, thread_time=clock.thread_time)
+    )
+
+
+def _pieces(data: bytes, size: int) -> Iterator[bytes]:
+    return (data[start : start + size] for start in range(0, len(data), size))
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_download_with_a_byte_limit_decodes_a_body_sent_in_small_reads_that_each_cost_cpu(monkeypatch, mode):
+    image: Final = PNG_BODY + os.urandom(4 * 1024 * 1024)
+    body: Final = gzip.compress(image, compresslevel=1)
+    url, _ = _serve_streamed_png(monkeypatch, mode, "gzip", lambda: _pieces(body, 256))
+    _decode_on_cpu_clock(monkeypatch, _CpuClock(per_reading=40e-6))
+
+    assert await _convert_url(mode, url, max_bytes=len(image)) == (
+        f"data:image/png;base64,{base64.b64encode(image).decode()}"
+    )
+
+
+_ZERO_FILL_SECONDS_PER_BYTE: Final = 0.2e-9
+
+
+def _brotli_binding_that_zero_fills_its_output_limit(clock: _CpuClock) -> SimpleNamespace:
+    brotli: Final = pytest.importorskip("brotli")
+
+    def decompressor() -> SimpleNamespace:
+        real: Final = brotli.Decompressor()
+
+        def process(data: bytes, output_buffer_limit: int = -1) -> bytes:
+            clock.spend(output_buffer_limit * _ZERO_FILL_SECONDS_PER_BYTE)
+            return real.process(data, output_buffer_limit=output_buffer_limit)
+
+        return SimpleNamespace(process=process, is_finished=real.is_finished)
+
+    return SimpleNamespace(error=brotli.error, Decompressor=decompressor)
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_download_with_a_byte_limit_decodes_br_from_a_binding_that_zero_fills_its_whole_output_limit(
+    monkeypatch, mode
+):
+    clock: Final = _CpuClock()
+    binding: Final = _brotli_binding_that_zero_fills_its_output_limit(clock)
+    image: Final = PNG_BODY + os.urandom(2 * 1024 * 1024) + bytes(2 * 1024 * 1024)
+    body: Final = pytest.importorskip("brotli").compress(image, quality=0)
+    monkeypatch.setitem(sys.modules, "brotli", None)
+    monkeypatch.setitem(sys.modules, "brotlicffi", binding)
+    monkeypatch.setattr(image_handling, "_LAYER_DECODERS", image_handling._layer_decoders())
+    url, _ = _serve_streamed_png(monkeypatch, mode, "br", lambda: _pieces(body, 4096))
+    _decode_on_cpu_clock(monkeypatch, clock)
+
+    assert await _convert_url(mode, url, max_bytes=50 * 1024 * 1024) == (
+        f"data:image/png;base64,{base64.b64encode(image).decode()}"
+    )
+
+
 def test_inline_remote_media_stops_a_budgeted_download_still_arriving_when_its_timeout_passes(monkeypatch):
     dripping: Final = Response(200, content=_drip(PNG_BODY, 0.05), headers={"content-type": "image/png"})
     links, _ = _serve_png_links(monkeypatch, dripping, f"http://img.example/{uuid.uuid4()}.png")
