@@ -16,6 +16,7 @@ from litellm.responses.litellm_completion_transformation.streaming_iterator impo
 from litellm.responses.mcp.request_context import MCPRequestContext
 from litellm.responses.mcp.stream_round_billing import StreamedRoundBilling
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
+from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import (
     BaseLiteLLMOpenAIResponseObject,
     ErrorEvent,
@@ -28,6 +29,7 @@ from litellm.types.llms.openai import (
     MCPListToolsCompletedEvent,
     MCPListToolsFailedEvent,
     MCPListToolsInProgressEvent,
+    ResponseAPIUsage,
     ResponseInputParam,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
@@ -161,10 +163,7 @@ async def create_mcp_list_tools_events(
         verbose_logger.debug("Created %s MCP discovery events", len(events))
 
     except Exception as e:
-        verbose_logger.error("Error creating MCP list tools events: %s", e)
-        import traceback
-
-        traceback.print_exc()
+        verbose_logger.exception("Error creating MCP list tools events: %s", e)
 
         # Emit failed event on error
         failed_event: Final = MCPListToolsFailedEvent(
@@ -392,11 +391,9 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
             MCPRequestHandler,
         )
 
-        # Extract headers from secret_fields in original_request_params
-        raw_headers_from_request: dict[str, str] | None = None
-        secret_fields: Final = self.original_request_params.get("secret_fields")
-        if secret_fields and isinstance(secret_fields, dict):
-            raw_headers_from_request = secret_fields.get("raw_headers")
+        raw_headers_from_request: Final = ResponsesAPIRequestUtils.mcp_raw_headers(
+            self.original_request_params.get("secret_fields"), self.user_api_key_auth
+        )
 
         # Extract MCP-specific headers
         self.mcp_auth_header: str | None = None
@@ -489,6 +486,10 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
         if isinstance(round_billing, StreamedRoundBilling):
             round_billing.release_abandoned()
 
+    def record_relayed_reasoning(self, reasoning: str) -> None:
+        if isinstance(self.base_iterator, BaseResponsesAPIStreamingIterator):
+            self.base_iterator.record_relayed_reasoning(reasoning)
+
     def _bill_rounds_on_one_row(self) -> StreamedRoundBilling | None:
         if not self.should_auto_execute:
             return None
@@ -503,6 +504,18 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
             return
         if isinstance(self.base_iterator, BaseResponsesAPIStreamingIterator):
             self.base_iterator._restore_provider_response_headers(logged_event)
+
+    def usage_with_missing_counts_filled(self, usage: object) -> ResponseAPIUsage | None:
+        base: Final = self.base_iterator
+        return (
+            base.usage_with_missing_counts_filled(usage)
+            if isinstance(base, BaseResponsesAPIStreamingIterator)
+            else None
+        )
+
+    def _with_billed_usage(self, response: ResponsesAPIResponse) -> ResponsesAPIResponse:
+        filled: Final = self.usage_with_missing_counts_filled(response.usage)
+        return response if filled is None else response.model_copy(update={"usage": filled})
 
     def _round_billed_early(self) -> bool:
         return self._bridged_round_billed is not None and self._bridged_round_billed is self.base_iterator
@@ -726,7 +739,7 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
             if self._round_billing is not None and not self._round_billed_early():
                 self._round_billing.complete_round(
                     chunk,
-                    response_obj,
+                    self._with_billed_usage(response_obj),
                     (*self._composed_output, *_output_items(response_obj)),
                     self._restore_round_headers,
                 )
@@ -761,7 +774,7 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
             return chunk
         if not self._round_billed_early():
             self._round_billing.complete_round(
-                chunk, response_obj, _output_items(response_obj), self._restore_round_headers
+                chunk, self._with_billed_usage(response_obj), _output_items(response_obj), self._restore_round_headers
             )
         client_response: Final = self._round_billing.charge_final_round(
             chunk, response_obj, self._restore_round_headers
@@ -836,10 +849,7 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
                 self.phase = "finished"
 
         except Exception as e:
-            verbose_logger.error("Error creating initial response iterator: %s", e)
-            import traceback
-
-            traceback.print_exc()
+            verbose_logger.exception("Error creating initial response iterator: %s", e)
             self.base_iterator = None
             self._initial_creation_error = e
             self._stream_error = e
@@ -1001,13 +1011,11 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
             self._tool_results_for_response = self.collected_response
 
         except Exception as e:
-            verbose_logger.error("Error in tool execution: %s", e)
-            if LiteLLM_Proxy_MCP_Handler.should_raise_mcp_guardrail_block(e):
+            is_guardrail_block: Final = LiteLLM_Proxy_MCP_Handler.should_raise_mcp_guardrail_block(e)
+            verbose_logger.error("Error in tool execution: %s", e, exc_info=not is_guardrail_block)
+            if is_guardrail_block:
                 self._stream_error = e
                 return
-            import traceback
-
-            traceback.print_exc()
             self.tool_results = []
             self._tool_results_for_response = self.collected_response
 
@@ -1083,10 +1091,7 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
                     self._round_billing.record_billed_rounds(follow_up_response)
 
         except Exception as e:
-            verbose_logger.error("Error creating follow-up iterator: %s", e)
-            import traceback
-
-            traceback.print_exc()
+            verbose_logger.exception("Error creating follow-up iterator: %s", e)
             self.base_iterator = None
             self._stream_error = e
 

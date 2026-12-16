@@ -14,9 +14,10 @@ Requires:
 * `pip install boto3>=1.28.57`
 """
 
+import asyncio
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final
 
@@ -53,6 +54,15 @@ class _SecretStringResponse(TypedDict):
 _SECRET_STRING_RESPONSE: Final = TypeAdapter(_SecretStringResponse)
 _AWS_SECRET_MANAGER_RESPONSE: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True))
 _PRIMARY_SECRET_JSON: Final = TypeAdapter(object)
+AWS_BOOTSTRAP_ENV_VARS: Final = frozenset(
+    {
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_REGION_NAME",
+        "AWS_REGION",
+        "AWS_BEDROCK_RUNTIME_ENDPOINT",
+    }
+)
 
 
 class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
@@ -139,7 +149,7 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
     async def async_read_secret(
         self,
         secret_name: str,
-        optional_params: dict | None = None,
+        optional_params: dict[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
         primary_secret_name: str | None = None,
     ) -> str | None:
@@ -156,7 +166,8 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
                 secret_name=secret_name, primary_secret_name=primary_secret_name
             )
 
-        endpoint_url, headers, body = self._prepare_request(
+        endpoint_url, headers, body = await asyncio.to_thread(
+            self._prepare_request,
             action="GetSecretValue",
             secret_name=secret_name,
             optional_params=optional_params,
@@ -184,7 +195,7 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
     def sync_read_secret(
         self,
         secret_name: str,
-        optional_params: dict | None = None,
+        optional_params: dict[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
         primary_secret_name: str | None = None,
     ) -> str | None:
@@ -194,13 +205,7 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         Done for backwards compatibility with existing codebase, since get_secret is a sync function
         """
         # self._prepare_request uses these env vars, we cannot read them from AWS Secrets Manager. If we do we'd get stuck in an infinite loop
-        if secret_name in [
-            "AWS_ACCESS_KEY_ID",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_REGION_NAME",
-            "AWS_REGION",
-            "AWS_BEDROCK_RUNTIME_ENDPOINT",
-        ]:
+        if secret_name in AWS_BOOTSTRAP_ENV_VARS:
             return os.getenv(secret_name)
 
         if primary_secret_name:
@@ -272,9 +277,9 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         secret_name: str,
         secret_value: str,
         description: str | None = None,
-        optional_params: dict | None = None,
+        optional_params: dict[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
-        tags: dict | list | None = None,
+        tags: Mapping[str, object] | Sequence[object] | None = None,
     ) -> dict[str, object]:
         """
         Async function to write a secret to AWS Secrets Manager
@@ -508,7 +513,7 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         self,
         secret_name: str,
         secret_value: str,
-        optional_params: dict | None = None,
+        optional_params: dict[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
     ) -> dict[str, object]:
         """
@@ -561,7 +566,7 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         current_secret_name: str,
         new_secret_name: str,
         new_secret_value: str,
-        optional_params: dict | None = None,
+        optional_params: dict[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
     ) -> dict[str, object]:
         """
@@ -594,7 +599,7 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         self,
         secret_name: str,
         recovery_window_in_days: int | None = 7,
-        optional_params: dict | None = None,
+        optional_params: dict[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
     ) -> dict[str, object]:
         """

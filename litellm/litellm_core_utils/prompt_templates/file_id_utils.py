@@ -9,6 +9,12 @@ from typing import Final, Protocol, cast  # noqa: TID251  # Existing casts retai
 from litellm import verbose_logger
 from litellm.litellm_core_utils.batch_utils import InMemoryFile
 from litellm.litellm_core_utils.core_helpers import json_contains, require_attributes
+from litellm.litellm_core_utils.file_id_codec import (
+    convert_b64_uid_to_unified_uid,
+    get_original_file_id,
+    is_base64_encoded_unified_file_id,
+    is_model_embedded_id,
+)
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionFileObject,
@@ -40,10 +46,6 @@ def get_format_from_file_id(file_id: str | None) -> str | None:
     unified_file_id = litellm_proxy:{};unified_id,{}
     If not a unified file id, returns 'file' as default format
     """
-    from litellm.proxy.openai_files_endpoints.common_utils import (
-        convert_b64_uid_to_unified_uid,
-    )
-
     if not file_id:
         return None
     try:
@@ -80,13 +82,6 @@ def update_messages_with_model_file_ids(
         }
     }
     """
-    from litellm.proxy.openai_files_endpoints.common_utils import (
-        convert_b64_uid_to_unified_uid,
-        get_original_file_id,
-        is_base64_encoded_unified_file_id,
-        is_model_embedded_id,
-    )
-
     for message in messages:
         if message.get("role") == "user":
             content = message.get("content")
@@ -149,20 +144,13 @@ def update_responses_input_with_model_file_ids(
         model_file_id_mapping: Dictionary mapping litellm file IDs to provider file IDs
                                Format: {"litellm_file_id": {"model_id": "provider_file_id"}}
     """
-    from litellm.proxy.openai_files_endpoints.common_utils import (
-        convert_b64_uid_to_unified_uid,
-        get_original_file_id,
-        is_base64_encoded_unified_file_id,
-        is_model_embedded_id,
-    )
-
     if isinstance(input, str):
         return input
 
     if not isinstance(input, list):
         return input
 
-    updated_input: Final = []
+    updated_input: Final[list[object]] = []
     for item in input:
         if not isinstance(item, dict):
             updated_input.append(item)
@@ -234,7 +222,7 @@ def _decode_vector_store_ids_in_tools(
         parse_unified_id,
     )
 
-    updated_tools: Final = []
+    updated_tools: Final[list[dict[str, object]]] = []
     for tool in tools:
         if not isinstance(tool, dict) or tool.get("type") != "file_search":
             updated_tools.append(tool)
@@ -245,7 +233,7 @@ def _decode_vector_store_ids_in_tools(
             updated_tools.append(tool)
             continue
 
-        decoded_ids = []
+        decoded_ids: list[object] = []
         for vs_id in vector_store_ids:
             if not isinstance(vs_id, str) or not is_base64_encoded_unified_id(vs_id):
                 decoded_ids.append(vs_id)
@@ -297,7 +285,7 @@ def update_responses_tools_with_model_file_ids(
     if not model_file_id_mapping or not model_id:
         return tools
 
-    updated_tools: Final = []
+    updated_tools: Final[list[dict[str, object]]] = []
     for tool in tools:
         if not isinstance(tool, dict):
             updated_tools.append(tool)
@@ -311,7 +299,7 @@ def update_responses_tools_with_model_file_ids(
             if isinstance(container, dict):
                 container_file_ids = container.get("file_ids")
                 if isinstance(container_file_ids, list):
-                    updated_file_ids = []
+                    updated_file_ids: list[object] = []
                     for file_id in container_file_ids:
                         if isinstance(file_id, str):
                             # Check if we have a mapping for this file ID
@@ -657,7 +645,7 @@ def get_file_ids_from_messages(messages: list[AllMessageValues]) -> list[str]:
     """
     Gets file ids from messages
     """
-    file_ids: Final = []
+    file_ids: Final[list[str]] = []
     for message in messages:
         if message.get("role") == "user":
             content = message.get("content")

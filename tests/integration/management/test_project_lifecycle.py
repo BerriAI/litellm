@@ -4,6 +4,7 @@ import re
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
 from typing import Final
@@ -1101,6 +1102,79 @@ def test_project_update_persists_real_state(gateway: Gateway) -> None:
         assert object_value(blocked.json()["error"])["type"] == "auth_error"
         gateway.post("/project/update", {"project_id": project, "blocked": False})
         assert object_value(gateway.chat(model, key=key)["usage"])["total_tokens"] == 40
+
+
+def test_project_update_copies_budget_row_shared_with_another_project(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        team_a: Final = scenario.team(models=[model])
+        team_b: Final = scenario.team(models=[model])
+        shared_budget: Final = scenario.budget(max_budget=50, rpm_limit=40)
+        untouched_project: Final = scenario.project(team_b, budget_id=shared_budget, models=[model])
+        own_budget_cleanup: Final = scenario.cleanups.enter_context(ExitStack())
+        edited_project: Final = scenario.project(team_a, budget_id=shared_budget, models=[model])
+        shared_before: Final = _budget_rows(shared_budget)
+
+        gateway.post("/project/update", {"project_id": edited_project, "max_budget": 9})
+        edited: Final = _project_rows(edited_project)
+        own_budget: Final = string_value(edited[0]["budget_id"])
+        if own_budget != shared_budget:
+            own_budget_cleanup.callback(scenario.delete_budget, own_budget)
+        gateway.post("/project/update", {"project_id": edited_project, "max_budget": 12})
+
+        assert _budget_rows(shared_budget) == shared_before, "the edit rewrote the row another project shares"
+        assert own_budget != shared_budget
+        assert edited[0]["max_budget"] == 9.0
+        assert object_value(_budget_rows(own_budget)[0]["row"])["rpm_limit"] == 40
+        assert [(row["budget_id"], row["max_budget"]) for row in _project_rows(edited_project)] == [(own_budget, 12.0)]
+        assert [(row["budget_id"], row["max_budget"]) for row in _project_rows(untouched_project)] == [
+            (shared_budget, 50.0)
+        ]
+
+
+def test_concurrent_project_budget_edits_on_a_shared_row_all_land_on_one_copy(gateway: Gateway) -> None:
+    edits: Final[tuple[dict[str, JsonValue], ...]] = (
+        {"max_budget": 9},
+        {"rpm_limit": 7},
+        {"tpm_limit": 700},
+        {"max_parallel_requests": 3},
+    )
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        team_a: Final = scenario.team(models=[model])
+        team_b: Final = scenario.team(models=[model])
+        shared_budget: Final = scenario.budget(max_budget=50, rpm_limit=40)
+        scenario.project(team_b, budget_id=shared_budget, models=[model])
+        copies_cleanup: Final = scenario.cleanups.enter_context(ExitStack())
+        edited_project: Final = scenario.project(team_a, budget_id=shared_budget, models=[model])
+        shared_before: Final = _budget_rows(shared_budget)
+
+        with ThreadPoolExecutor(max_workers=len(edits)) as pool:
+            responses: Final = tuple(
+                pool.map(
+                    lambda edit: gateway.request("POST", "/project/update", {"project_id": edited_project, **edit}),
+                    edits,
+                )
+            )
+        copies: Final = read_rows(
+            'SELECT budget_id FROM "LiteLLM_BudgetTable" WHERE created_at >= %s AND budget_id <> %s',
+            (object_value(shared_before[0]["row"])["created_at"], shared_budget),
+        )
+        own_budget: Final = string_value(_project_rows(edited_project)[0]["budget_id"])
+        for copy in copies:
+            copies_cleanup.callback(scenario.delete_budget, string_value(copy["budget_id"]))
+
+        assert [response.status_code for response in responses] == [200] * len(edits), [r.text for r in responses]
+        assert _budget_rows(shared_budget) == shared_before, "an edit rewrote the row another project shares"
+        own_row: Final = object_value(_budget_rows(own_budget)[0]["row"])
+        assert {
+            field: own_row[field] for field in ("max_budget", "rpm_limit", "tpm_limit", "max_parallel_requests")
+        } == {
+            "max_budget": 9,
+            "rpm_limit": 7,
+            "tpm_limit": 700,
+            "max_parallel_requests": 3,
+        }
 
 
 @pytest.mark.covers("mgmt.project.delete.attached_key_refusal_preserves_state")

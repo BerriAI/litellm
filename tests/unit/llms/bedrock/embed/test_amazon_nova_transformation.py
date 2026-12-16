@@ -33,9 +33,7 @@ def test_nova_provider_detection():
     """Test that Nova provider is correctly detected."""
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 
-    provider = BaseAWSLLM.get_bedrock_embedding_provider(
-        "amazon.nova-2-multimodal-embeddings-v1:0"
-    )
+    provider = BaseAWSLLM.get_bedrock_embedding_provider("amazon.nova-2-multimodal-embeddings-v1:0")
 
     # Should detect "amazon" as provider since "nova" is in the model name
     # but the provider detection looks at the first part before the dot
@@ -66,9 +64,7 @@ def test_audio_embedding_request():
     assert params["embeddingPurpose"] == "AUDIO_RETRIEVAL"
     assert params["embeddingDimension"] == 1024
     assert params["audio"]["format"] == "mp3"
-    assert (
-        params["audio"]["source"]["s3Location"]["uri"] == "s3://my-bucket/audio.mp3"
-    )
+    assert params["audio"]["source"]["s3Location"]["uri"] == "s3://my-bucket/audio.mp3"
 
 
 @pytest.mark.usefixtures("fake_provider_credentials")
@@ -148,10 +144,7 @@ def test_data_url_png_image_parsing():
     params = request["singleEmbeddingParams"]
     assert "image" in params
     assert params["image"]["format"] == "png"
-    assert (
-        params["image"]["source"]["bytes"]
-        == "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
-    )
+    assert params["image"]["source"]["bytes"] == "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
 
 
 @pytest.mark.usefixtures("fake_provider_credentials")
@@ -327,9 +320,7 @@ def test_video_embedding_request():
     assert params["embeddingDimension"] == 3072
     assert params["video"]["format"] == "mp4"
     assert params["video"]["embeddingMode"] == "AUDIO_VIDEO_COMBINED"
-    assert (
-        params["video"]["source"]["s3Location"]["uri"] == "s3://my-bucket/video.mp4"
-    )
+    assert params["video"]["source"]["s3Location"]["uri"] == "s3://my-bucket/video.mp4"
 
 
 @pytest.mark.usefixtures("fake_provider_credentials")
@@ -347,10 +338,7 @@ def test_async_invoke_response():
     assert result.usage.total_tokens == 0
     assert hasattr(result, "_hidden_params")
     assert hasattr(result._hidden_params, "_invocation_arn")
-    assert (
-        result._hidden_params._invocation_arn
-        == "arn:aws:bedrock:us-east-1:123456789012:async-invoke/abc123"
-    )
+    assert result._hidden_params._invocation_arn == "arn:aws:bedrock:us-east-1:123456789012:async-invoke/abc123"
 
 
 @pytest.mark.usefixtures("fake_provider_credentials")
@@ -638,7 +626,6 @@ def test_nova_embedding_with_a_base64_encoding_format_returns_each_vector_as_bas
     ]
 
 
-
 def test_nova_embedding_with_a_base64_encoding_format_passes_an_upstream_base64_vector_through_unchanged(
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -704,6 +691,4 @@ async def test_async_nova_embedding_with_a_base64_encoding_format_returns_the_ve
     (sent,) = requests
     assert sent.url.path.endswith("/invoke")
     assert SENT_BODY.validate_json(sent.content) == NOVA_REQUEST_WITHOUT_ENCODING_FORMAT
-    assert [_decoded_like_the_openai_sdk(item.embedding) for item in response.data] == [
-        pytest.approx([0.3, 0.2, 0.1])
-    ]
+    assert [_decoded_like_the_openai_sdk(item.embedding) for item in response.data] == [pytest.approx([0.3, 0.2, 0.1])]

@@ -28,6 +28,7 @@ from litellm.types.utils import (
     Choices,
     Message,
     ModelResponse,
+    ModelResponseStream,
     TextCompletionResponse,
 )
 
@@ -249,7 +250,7 @@ def build_complete_streaming_response_legacy(
         sync_stream=False,
         speed=speed,
     )
-    all_openai_chunks: Final = []
+    all_openai_chunks: Final[list[ModelResponseStream]] = []
 
     # Process each chunk - a chunk may contain multiple SSE events
     for _chunk_str in all_chunks:
@@ -384,7 +385,7 @@ def build_usage_only_response_from_chunks(
     # build usage via the same AnthropicConfig.calculate_usage path the success
     # cases use, so prompt_tokens are cache-inclusive and cache / server_tool_use /
     # inference_geo tokens are priced instead of left at $0
-    usage_object: Final[dict] = {
+    usage_object: Final[dict[str, object]] = {
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
     }
@@ -398,7 +399,7 @@ def build_usage_only_response_from_chunks(
             "ephemeral_1h_input_tokens": cache_creation_1h or 0,
         }
     if web_search_requests is not None or tool_search_requests is not None:
-        _server_tool_use: Final[dict] = {}
+        _server_tool_use: Final[dict[str, object]] = {}
         if web_search_requests is not None:
             _server_tool_use["web_search_requests"] = web_search_requests
         if tool_search_requests is not None:
@@ -706,6 +707,13 @@ def anthropic_sse_error_events(all_chunks: Sequence[object]) -> tuple[str, ...]:
     return tuple(_plain_error_event(event) for event in _error_events(_joined_sse_stream(all_chunks) or ""))
 
 
+def anthropic_sse_events_before_upstream_error(all_chunks: Sequence[str | bytes]) -> Sequence[str | bytes]:
+    """The stream without its upstream ``error`` events, so what arrived before the failure still assembles."""
+    events: Final = tuple(chain.from_iterable(map(split_sse_chunk_into_events, all_chunks)))
+    received: Final = tuple(event for event in events if "error" not in event or not _is_error_event(event))
+    return all_chunks if len(received) == len(events) else received
+
+
 @dataclass(frozen=True, slots=True)
 class AnthropicSseFrame:
     """A frame of the stream, with the Anthropic event a client reads in it and the data of an error one raises on."""
@@ -792,10 +800,23 @@ def _content_events_before_upstream_error(
     """
     if not _error_events(sse_stream):
         return events
-    cut_off: Final = frozenset(
-        index for index, block in _unfinished_blocks(events).items() if block.get("type") != "text"
+    cut_off: Final = _cut_off_blocks(events)
+    return tuple(event for event in events if _is_read_before_upstream_error(event, cut_off))
+
+
+def _cut_off_blocks(events: Sequence[Mapping[str, object]]) -> frozenset[int]:
+    return frozenset(index for index, block in _unfinished_blocks(events).items() if block.get("type") != "text")
+
+
+def _is_read_before_upstream_error(event: Mapping[str, object], cut_off: frozenset[int]) -> bool:
+    return event.get("type") != "error" and _block_index(event) not in cut_off
+
+
+def _content_items_before_upstream_error(items: Sequence[_StreamItem]) -> tuple[_StreamItem, ...]:
+    cut_off: Final = _cut_off_blocks(tuple(item for item in items if isinstance(item, Mapping)))
+    return tuple(
+        item for item in items if isinstance(item, _UnappliedFrame) or _is_read_before_upstream_error(item, cut_off)
     )
-    return tuple(event for event in events if event.get("type") != "error" and _block_index(event) not in cut_off)
 
 
 def _streamed_input_index(event: Mapping[str, object]) -> int | None:
@@ -952,12 +973,20 @@ def anthropic_sse_frames_as_read(all_chunks: Sequence[object]) -> tuple[bytes, .
     """The stream as assembly reads it, one ``event:`` and one ``data:`` line a frame, each block's events together.
 
     Every field the upstream sent stays except a ``__json_buf`` the TypeScript SDK would read as tool input, and a
-    frame no client applies, like an unknown event or ``[DONE]``, stays as sent.
+    frame no client applies, like an unknown event or ``[DONE]``, stays as sent. A stream an upstream ``error`` event
+    ended keeps what assembly reads through the failure and then ends with that error, as
+    ``anthropic_sse_error_events`` gives it.
     """
     sse_stream: Final = _joined_sse_stream(all_chunks)
     if sse_stream is None:
         return ()
-    return tuple(frame.encode() for frame in _canonical_sse_frames(_stream_items(sse_stream)))
+    error_events: Final = _error_events(sse_stream)
+    items: Final = _stream_items(sse_stream)
+    read_items: Final = _content_items_before_upstream_error(items) if error_events else items
+    return (
+        *(frame.encode() for frame in _canonical_sse_frames(read_items)),
+        *(f"{_plain_error_event(event)}\n\n".encode() for event in error_events),
+    )
 
 
 def assemble_anthropic_sse_stream(

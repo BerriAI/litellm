@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use litellm_inference_testing::RecordingSecrets;
 use litellm_inference_transcription::{Error, types::AudioTranscriptionRequest};
 use rstest::{fixture, rstest};
 use serde_json::{Map, Value, json};
@@ -72,6 +75,40 @@ async fn bedrock_converse_request_is_signed_for_the_requested_region(
     );
     assert!(sent.header("x-amz-date").is_some());
     assert!(!sent.body_text().contains("secret-key"));
+}
+
+#[rstest]
+#[case::an_explicit_key(Some("caller-key"), None, "Bearer caller-key")]
+#[case::the_env_token(None, Some("env-token"), "Bearer env-token")]
+#[case::an_explicit_key_outranks_the_env_token(
+    Some("caller-key"),
+    Some("env-token"),
+    "Bearer caller-key"
+)]
+#[tokio::test]
+async fn a_bedrock_api_key_is_sent_as_a_bearer_token_instead_of_signing(
+    request: AudioTranscriptionRequest<'static>,
+    #[case] api_key: Option<&'static str>,
+    #[case] env_token: Option<&'static str>,
+    #[case] authorization: &str,
+) {
+    let upstream = upstream([transcript_response("hello")]).await;
+    let base = upstream.uri();
+    let secrets = RecordingSecrets::new(env_token.map(|token| ("AWS_BEARER_TOKEN_BEDROCK", token)));
+
+    let response = audio_transcription_route_with(Arc::new(secrets))
+        .execute(AudioTranscriptionRequest {
+            api_key,
+            api_base: Some(&base),
+            ..request
+        })
+        .await
+        .expect("transcription");
+
+    assert_eq!(response, json!({"text": "hello"}));
+    let sent = only_request(&upstream).await;
+    assert_eq!(sent.header("authorization"), Some(authorization));
+    assert_eq!(sent.header("x-amz-date"), None);
 }
 
 #[rstest]

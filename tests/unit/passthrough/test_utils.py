@@ -55,6 +55,20 @@ def test_pass_through_prefixed_headers_select_exactly_the_headers_forwarded_upst
     assert {name[len("x-pass-") :].lower(): value for name, value in selected.items()} == forwarded
 
 
+def test_client_header_text_reads_client_header_bytes_as_utf8_and_keeps_other_bytes_as_latin1() -> None:
+    asgi_decoded: Final = {
+        "x-pass-x-label": "café ☕".encode().decode("latin-1"),
+        "x-pass-x-name": b"Jos\xe9".decode("latin-1"),
+        "x-pass-x-plain": "plain",
+    }
+
+    assert BasePassthroughUtils.client_header_text(asgi_decoded) == {
+        "x-pass-x-label": "café ☕",
+        "x-pass-x-name": "José",
+        "x-pass-x-plain": "plain",
+    }
+
+
 @pytest.mark.parametrize(
     ("default_query_params", "expected"),
     [
