@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from functools import partial, wraps
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Generic, ParamSpec, Protocol, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Final, Generic, Literal, ParamSpec, Protocol, TypeAlias, TypeVar, cast
 
 from mcp.shared.exceptions import MCPError
 from mcp.types import CacheableResult
@@ -47,6 +47,8 @@ if TYPE_CHECKING:
     from litellm.proxy.mcp_server.db import OAuthCredentialPayload
     from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing, ServerOutcome
     from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+    from litellm.proxy.mcp_server.outbound_credentials.result import Result
+    from litellm.proxy.mcp_server.state_tokens import StateTokenError
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
     from litellm.types.mcp_server.tool_registry import MCPTool
 
@@ -677,6 +679,14 @@ class _RestartListing(MCPError):
     """The returned page cannot be used to advance this listing."""
 
 
+# At 1,000 pages the chance of an accidental repeat is below 7e-15 per server.
+_COMPACT_FINGERPRINT_LENGTH: Final = 11  # 66 bits for cycle detection
+
+
+def _cursor_fingerprint(cursor: str) -> str:
+    return base64.urlsafe_b64encode(hashlib.sha256(cursor.encode()).digest()).decode("ascii").rstrip("=")
+
+
 async def paginate_catalog(
     *,
     method: str,
@@ -691,12 +701,11 @@ async def paginate_catalog(
 ) -> tuple[tuple[_Page, ...], str | None, Mapping[str, JsonValue]]:
     from mcp.shared.exceptions import MCPError
     from mcp.types import INVALID_PARAMS
-    from pydantic import ValidationError
 
     from litellm.constants import MCP_TOOL_LISTING_CURSOR_TTL_SECONDS, MCP_TOOL_LISTING_MAX_PAGES
     from litellm.proxy.mcp_server.faults.list_outcomes import SERVER_OUTCOMES_META_KEY
     from litellm.proxy.mcp_server.outbound_credentials.result import Error
-    from litellm.proxy.mcp_server.state_tokens import open_state, seal_state
+    from litellm.proxy.mcp_server.state_tokens import open_state
 
     ordered: Final = tuple(sorted(server_ids))
     purpose: Final = "mcp.catalog.list.v1:" + method
@@ -712,8 +721,8 @@ async def paginate_catalog(
         if isinstance(opened, Error):
             raise MCPError(code=INVALID_PARAMS, message=opened.error.value)
         try:
-            state = _ListingState.model_validate_json(json.dumps(opened.ok))
-        except ValidationError as error:
+            state = _ListingState.from_payload(opened.ok, ordered)
+        except (TypeError, ValueError) as error:
             raise MCPError(code=INVALID_PARAMS, message="Invalid pagination state; start a fresh listing") from error
         if (
             not state.matches_caller(caller_scope, portable_caller_scope)
@@ -765,15 +774,13 @@ async def paginate_catalog(
             )
         revision: Final = (result.meta or {}).get("revision")
         available_revision: Final = revision if isinstance(revision, (str, int)) else None
-        if position.revision is not None and position.revision != available_revision:
+        if not position.matches_revision(available_revision):
             raise _RestartListing(code=INVALID_PARAMS, message="Upstream snapshot changed; start a fresh listing")
         following: Final = result.next_cursor or None
-        fingerprint: Final = (
-            base64.urlsafe_b64encode(hashlib.sha256(following.encode()).digest()).decode("ascii").rstrip("=")
-            if following is not None
-            else None
-        )
-        if fingerprint in position.seen:
+        fingerprint: Final = _cursor_fingerprint(following) if following is not None else None
+        if fingerprint is not None and (
+            fingerprint in position.seen or fingerprint[:_COMPACT_FINGERPRINT_LENGTH] in position.seen
+        ):
             raise _RestartListing(
                 code=INVALID_PARAMS, message="Upstream repeated a pagination cursor; start a fresh listing"
             )
@@ -830,14 +837,7 @@ async def paginate_catalog(
         raise MCPError(code=INVALID_PARAMS, message="Upstream continuation failed; start a fresh listing")
     next_cursor: str | None = None
     if any(not position.complete for position in following_state.positions):
-        retained: Final = any(p.session_id is not None for p in following_state.positions)
-        payload: Final = following_state.model_dump_json(by_alias=retained, exclude_defaults=True, exclude_none=True)
-        sealed: Final = seal_state(
-            _JSON_VALUE.validate_json(payload),
-            purpose=purpose,
-            expires_at=following_state.expires_at,
-            now=now,
-        )
+        sealed: Final = following_state.seal(purpose, now)
         if isinstance(sealed, Error):
             _release_abandoned_sessions(sessions, max_delay=ttl if cursor is not None else 0.0)
             raise MCPError(code=INVALID_PARAMS, message=sealed.error.value)
@@ -882,6 +882,21 @@ async def list_tools_page(
     )
 
 
+# A one-element array distinguishes a revision digest from any literal upstream revision.
+_Revision: TypeAlias = str | int | tuple[str] | None
+_PackedPosition: TypeAlias = tuple[str, str | int | None, str | Literal[0] | None, _Revision, str]
+_PACKED_POSITION: Final = TypeAdapter(_PackedPosition)
+_REVISION_DIGEST_LENGTH: Final = 22  # 132 bits
+
+
+def _packed_revision(revision: _Revision) -> JsonValue:
+    if isinstance(revision, tuple):
+        return list(revision)
+    if isinstance(revision, str) and len(revision) > _REVISION_DIGEST_LENGTH:
+        return [_cursor_fingerprint(revision)[:_REVISION_DIGEST_LENGTH]]
+    return revision
+
+
 class _UpstreamPosition(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True, populate_by_name=True)
 
@@ -889,10 +904,46 @@ class _UpstreamPosition(BaseModel):
     cursor: str | None = None
     complete: bool = False
     failed: bool = False
-    revision: str | int | None = None
+    revision: _Revision = None
     seen: tuple[str, ...] = Field(default=(), validation_alias="s", serialization_alias="s")
     session_id: str | None = Field(default=None, repr=False, validation_alias="sid", serialization_alias="sid")
     protocol_version: str | None = Field(default=None, validation_alias="pv", serialization_alias="pv")
+
+    @staticmethod
+    def unpack(value: JsonValue, common_protocol: JsonValue, server_id: str) -> JsonValue:
+        if not isinstance(value, list):
+            return value
+        cursor, sid, protocol, revision, history = _PACKED_POSITION.validate_json(json.dumps(value), strict=True)
+        width: Final = _COMPACT_FINGERPRINT_LENGTH
+        seen: Final = [history[i : i + width] for i in range(0, len(history), width)]
+        return {
+            "server_id": server_id,
+            "cursor": cursor,
+            "session_id": cursor[:sid] if isinstance(sid, int) else sid,
+            "protocol_version": common_protocol if protocol == 0 else protocol,
+            "revision": _packed_revision(revision),
+            "seen": [*seen, _cursor_fingerprint(cursor)],
+        }
+
+    def matches_revision(self, revision: str | int | None) -> bool:
+        if isinstance(self.revision, tuple):
+            return list(self.revision) == _packed_revision(revision)
+        return self.revision is None or self.revision == revision
+
+    def packed(self, common_protocol: str | None) -> JsonValue:
+        if not self.cursor:
+            return _JSON_VALUE.validate_json(self.model_dump_json(exclude_none=True, exclude_defaults=True))
+        revision: Final = self.revision
+        sid: Final = self.session_id
+        # Reconstruct the latest digest from the complete cursor, and the ID
+        # from its prefix when possible. Portable peers have no session ID.
+        return [
+            self.cursor,
+            len(sid) if sid and self.cursor.startswith(sid) else sid,
+            0 if self.protocol_version == common_protocol else self.protocol_version,
+            _packed_revision(revision),
+            "".join(value[:_COMPACT_FINGERPRINT_LENGTH] for value in self.seen[:-1]),
+        ]
 
 
 class _ListingState(BaseModel):
@@ -909,6 +960,46 @@ class _ListingState(BaseModel):
             return True
         # Only a walk without retained sessions can use the legacy portable hash.
         return self.caller_scope == portable_caller_scope and all(p.session_id is None for p in self.positions)
+
+    @classmethod
+    def from_payload(cls, value: JsonValue, ordered: tuple[str, ...]) -> Self:
+        if not isinstance(value, dict) or "common_protocol" not in value:
+            return cls.model_validate_json(json.dumps(value))
+        positions: Final = value.get("positions")
+        if value.get("server_order") != _cursor_fingerprint(json.dumps(ordered)):
+            raise ValueError("Server order changed")
+        if not isinstance(positions, list):
+            raise TypeError("Expected listing positions")
+        expanded: Final = {
+            **{key: item for key, item in value.items() if key not in ("common_protocol", "server_order")},
+            "positions": [
+                _UpstreamPosition.unpack(position, value["common_protocol"], server)
+                for position, server in zip(positions, ordered, strict=True)
+            ],
+        }
+        return cls.model_validate_json(json.dumps(expanded))
+
+    def seal(self, purpose: str, now: int) -> Result[str, StateTokenError]:
+        from litellm.proxy.mcp_server.outbound_credentials.result import Error
+        from litellm.proxy.mcp_server.state_tokens import StateTokenError, seal_state
+
+        retained: Final = any(p.session_id is not None for p in self.positions)
+        payload: Final = self.model_dump_json(by_alias=retained, exclude_none=True, exclude_defaults=True)
+        value: Final = _JSON_VALUE.validate_json(payload)
+        sealed: Final = seal_state(value, purpose=purpose, expires_at=self.expires_at, now=now)
+        if isinstance(sealed, Error) and sealed.error == StateTokenError.TOO_LARGE and isinstance(value, dict):
+            protocol: Final = next((p.protocol_version for p in self.positions if p.session_id), None)
+            compact: Final[JsonValue] = {
+                **value,
+                "common_protocol": protocol,
+                "server_order": _cursor_fingerprint(json.dumps([p.server_id for p in self.positions])),
+                "positions": [p.packed(protocol) for p in self.positions],
+            }
+            packed: Final = seal_state(compact, purpose=purpose, expires_at=self.expires_at, now=now)
+            if isinstance(packed, Error) and packed.error == StateTokenError.TOO_LARGE:
+                return seal_state(compact, purpose=purpose, expires_at=self.expires_at, now=now, compact_listing=True)
+            return packed
+        return sealed
 
 
 async def prepare_tool_listing_headers(

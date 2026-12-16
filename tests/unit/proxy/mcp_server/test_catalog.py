@@ -1,5 +1,6 @@
 import asyncio
 import json
+import random
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
@@ -2693,6 +2694,165 @@ async def test_rolling_upgrade_finishes_portable_walks_without_adding_session_fi
 
 
 @pytest.mark.asyncio
+async def test_realistic_session_cursors_fit_and_walk_all_catalog_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.mcp_client.client import ToolListingSession
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "realistic-session-cursor-test")
+    server_ids: Final = tuple(f"server-{index:02d}" for index in range(40))
+    page_count: Final = 24
+    protocol_version: Final = "2025-11-25"
+    alphabet: Final = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+    def session_id_for(server_id: str) -> str:
+        index: Final = int(server_id.rsplit("-", 1)[1])
+        return f"{index:08d}-0000-4000-8000-{index:012d}"
+
+    def cursor_for(server_id: str, page_index: int) -> str:
+        session_id: Final = session_id_for(server_id)
+        opaque: Final = "".join(random.Random(f"{session_id}:{page_index}").choices(alphabet, k=100))
+        return f"{session_id}:{page_index:03d}:{opaque}"
+
+    async def fetch(server_id: str, cursor: str | None) -> ListToolsResult:
+        raise AssertionError("session-aware fetch should be used")
+
+    async def session_fetch(server_id: str, cursor: str | None, session: ToolListingSession) -> ListToolsResult:
+        session_id: Final = session_id_for(server_id)
+        page_index: Final = int(cursor.split(":", 2)[1]) if cursor is not None else 0
+        if cursor is None:
+            session.session_id = session_id
+            session.protocol_version = protocol_version
+        else:
+            assert cursor == cursor_for(server_id, page_index)
+            assert session.session_id == session_id
+            assert session.protocol_version == protocol_version
+        following: Final = cursor_for(server_id, page_index + 1) if page_index + 1 < page_count else None
+        return page(f"{server_id}-{page_index}", following)
+
+    cursor: str | None = None
+    cursor_lengths: list[int] = []
+    names: list[str] = []
+    for page_index in range(page_count):
+        result: Final = await catalog.list_tools_page(
+            cursor=cursor,
+            caller_scope="realistic-session-cursor-caller",
+            snapshot="catalog-snapshot-realistic-cursors",
+            server_ids=server_ids,
+            fetch=fetch,
+            session_fetch=session_fetch,
+            now=1_700_000_000,
+        )
+        names.extend(tool.name for tool in result.tools)
+        cursor = result.next_cursor
+        assert bool(cursor) == (page_index < page_count - 1)
+        if cursor is not None:
+            cursor_lengths.append(len(cursor))
+            assert len(cursor) <= 65536, f"catalog cursor length was {len(cursor)}"
+
+    expected: Final = tuple(
+        chain.from_iterable(
+            tuple(f"{server_id}-{page_index}" for server_id in server_ids) for page_index in range(page_count)
+        )
+    )
+    assert tuple(names) == expected
+    assert len(names) == len(set(names)) == 960
+    assert cursor_lengths and max(cursor_lengths) <= 65536
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed_during_fetch", (False, True), ids=("closed-before-start", "closed-in-flight"))
+async def test_closed_unfinished_catalog_peer_expires_the_whole_request(
+    monkeypatch: pytest.MonkeyPatch, closed_during_fetch: bool
+) -> None:
+    from litellm.mcp_client.client import MCPToolListingSessionExpired, ToolListingSession, listing_session_tracker
+
+    closed_markers: Final[set[str]] = set()
+    namespace: Final = "catalog-marker-test:"
+
+    class _MarkerRedisClient:
+        async def set(self, name: str, value: str, *, ex: int) -> bool:
+            closed_markers.add(name)
+            return True
+
+    class _MarkerRedisCache:
+        def check_and_fix_namespace(self, key: str) -> str:
+            return namespace + key
+
+        def init_async_client(self) -> _MarkerRedisClient:
+            return _MarkerRedisClient()
+
+        async def async_batch_get_counts(self, keys: Sequence[str]) -> tuple[int | None, ...]:
+            return tuple(1 if namespace + key in closed_markers else None for key in keys)
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "closed-unfinished-catalog-test")
+    coordinator: Final = catalog._RedisToolListingSessionLeaseCoordinator(_MarkerRedisCache())
+    monkeypatch.setattr(catalog, "_runtime_listing_session_lease_coordinator", lambda: coordinator)
+    server_ids: Final = ("server-x", "server-y")
+    server_urls: Final = {server_id: f"https://{server_id}.example/mcp" for server_id in server_ids}
+    session_ids: Final = {"server-x": "catalog-session-x", "server-y": "catalog-session-y"}
+    fetch_started: Final = asyncio.Event()
+    resume_fetch: Final = asyncio.Event()
+
+    async def fetch(server_id: str, cursor: str | None) -> ListToolsResult:
+        raise AssertionError("session-aware fetch should be used")
+
+    async def session_fetch(server_id: str, cursor: str | None, session: ToolListingSession) -> ListToolsResult:
+        session_id: Final = session_ids[server_id]
+        if cursor is None:
+            session.session_id = session_id
+            session.protocol_version = "2025-11-25"
+            return page(f"{server_id}-first", f"{server_id}-cursor-2")
+
+        key: Final = (server_urls[server_id], session_id)
+        session.pause_expiration(key)
+        try:
+            if server_id == "server-x" and closed_during_fetch:
+                fetch_started.set()
+                await resume_fetch.wait()
+            session.retain_for_page(had_cursor=True, has_next_cursor=server_id == "server-x")
+            following: Final = "server-x-cursor-3" if server_id == "server-x" else None
+            return page(f"{server_id}-second", following)
+        finally:
+            listing_session_tracker().release_active(key)
+
+    initial: Final = await catalog.paginate_catalog(
+        method="tools/list",
+        cursor=None,
+        caller_scope="closed-peer-caller",
+        snapshot="closed-peer-snapshot",
+        server_ids=server_ids,
+        fetch=fetch,
+        session_fetch=session_fetch,
+        now=100,
+    )
+    assert initial[1] is not None
+
+    server_x_key: Final = (server_urls["server-x"], session_ids["server-x"])
+    if not closed_during_fetch:
+        await coordinator.mark_closed(*server_x_key, 60.0)
+
+    async def resume() -> None:
+        await catalog.paginate_catalog(
+            method="tools/list",
+            cursor=initial[1],
+            caller_scope="closed-peer-caller",
+            snapshot="closed-peer-snapshot",
+            server_ids=server_ids,
+            fetch=fetch,
+            session_fetch=session_fetch,
+            now=101,
+        )
+
+    request: Final = asyncio.create_task(resume())
+    if closed_during_fetch:
+        await asyncio.wait_for(fetch_started.wait(), 2.0)
+        await coordinator.mark_closed(*server_x_key, 60.0)
+        resume_fetch.set()
+    with pytest.raises(MCPToolListingSessionExpired):
+        await request
+    assert await coordinator.filter_closed((server_x_key,)) == frozenset({server_x_key})
+
+
+@pytest.mark.asyncio
 async def test_session_bound_large_listing_returns_every_tool_before_cursor_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2739,3 +2899,132 @@ async def test_session_bound_large_listing_returns_every_tool_before_cursor_limi
     )
     assert names == expected
     assert len(names) == len(set(names)) == len(server_ids) * page_count
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["revision", "cycle"])
+async def test_compact_listing_rejects_a_changed_revision_or_earlier_cursor(
+    monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "shared-test-key")
+    first_cursor: Final = "a" * 50000
+    second_cursor: Final = "b" * 50000
+    revision: Final = "original-revision" * 6
+
+    async def fetch(server_id: str, cursor: str | None) -> ListToolsResult:
+        if cursor is None:
+            return page("first", first_cursor, revision)
+        if cursor == first_cursor:
+            return page("second", second_cursor, revision)
+        assert cursor == second_cursor
+        if change == "revision":
+            return page("third", None, revision[:-1] + "x")
+        return page("third", first_cursor, revision)
+
+    async def retained(server_id: str, cursor: str | None, session: catalog.ToolListingSession) -> ListToolsResult:
+        session.session_id = "test-session"
+        return await fetch(server_id, cursor)
+
+    async def listing_page(cursor: str | None) -> ListToolsResult:
+        return await catalog.list_tools_page(
+            cursor=cursor,
+            caller_scope="caller",
+            snapshot="snapshot",
+            server_ids=("server",),
+            fetch=fetch,
+            session_fetch=retained,
+            now=100,
+        )
+
+    first: Final = await listing_page(None)
+    assert first.next_cursor
+    second: Final = await listing_page(first.next_cursor)
+    assert second.next_cursor
+    with pytest.raises(MCPError, match="snapshot changed" if change == "revision" else "repeated a pagination cursor"):
+        await listing_page(second.next_cursor)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("padding", "session_length", "pages", "session_fill"),
+    [
+        (0, 32, 50, "s"),
+        (0, 64, 24, "s"),
+        (256, 32, 24, "s"),
+        (256, 64, 24, "s"),
+        (989, 128, 2, "s"),
+        (989, 128, 4, "s"),
+        (989, 128, 5, "s"),
+        (989, 128, 24, "s"),
+        (989, 128, 24, "printable"),
+        (989, 128, 24, "escaped"),
+        (989, 128, 24, "punctuation"),
+        (989, 128, 24, "mixed"),
+        (989, 128, 24, "uneven"),
+        (989, 128, 24, "portable"),
+        (989, 128, 24, "long_revision"),
+        (604, 64, 24, "x"),
+        (1032, 64, 4, "x"),
+    ],
+)
+async def test_session_bound_listing_fits_40_servers(
+    monkeypatch: pytest.MonkeyPatch, padding: int, session_length: int, pages: int, session_fill: str
+) -> None:
+    from litellm.mcp_client.client import ToolListingSession
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "shared-test-key")
+    servers: Final = tuple(f"00000000-0000-4000-8000-{index:012d}" for index in range(40))
+    portable: Final = {"mixed": servers[-4:], "uneven": servers[1:], "portable": servers}.get(session_fill, ())
+    random_values: Final = session_fill not in ("s", "x")
+    finishes_early: Final = servers[:1] if session_fill == "uneven" else ()
+
+    def opaque(seed: str, length: int) -> str:
+        printable: Final = "".join(map(chr, range(33, 127)))
+        alphabet: Final = {"escaped": '"\\', "punctuation": printable + '"\\' * 4}.get(session_fill, printable)
+        return "".join(random.Random(seed).choices(alphabet, k=length))
+
+    def upstream_cursor(server_id: str, offset: int) -> str:
+        if random_values:
+            return f"{opaque(f'{server_id}:{offset}', 1020)}:{offset:03d}"
+        return f"{server_id.replace('-', '')}{'x' * padding}:{offset}"
+
+    async def fetch(server_id: str, cursor: str | None) -> ListToolsResult:
+        offset: Final = int(cursor.rsplit(":", 1)[1]) if cursor else 0
+        assert cursor == (upstream_cursor(server_id, offset) if offset else None)
+        page_count: Final = pages - 1 if server_id in finishes_early else pages
+        following: Final = upstream_cursor(server_id, offset + 10) if offset < (page_count - 1) * 10 else None
+        revision: Final = (
+            opaque(f"revision:{server_id}", 96) if session_fill in ("long_revision", "uneven", "portable") else "stable"
+        )
+        return page(f"tool-{server_id}-{offset}", following, revision)
+
+    async def session_fetch(server_id: str, cursor: str | None, session: ToolListingSession) -> ListToolsResult:
+        if server_id in portable:
+            assert cursor is None
+            return await fetch(server_id, cursor)
+        expected: Final = (
+            opaque(server_id, session_length)
+            if random_values
+            else server_id.replace("-", "").ljust(session_length, session_fill)
+        )
+        if cursor is None:
+            session.session_id = expected
+            session.protocol_version = "2025-11-25"
+        assert session.session_id == expected
+        assert session.protocol_version == "2025-11-25"
+        return await fetch(server_id, cursor)
+
+    cursor: str | None = None
+    for index in range(pages):
+        result = await catalog.list_tools_page(
+            cursor=cursor,
+            caller_scope="a" * 64,
+            snapshot="b" * 64,
+            server_ids=servers,
+            fetch=fetch,
+            session_fetch=session_fetch,
+            now=100,
+        )
+        assert len(result.tools) == (len(servers) - len(finishes_early) if index == pages - 1 else len(servers))
+        cursor = result.next_cursor
+        assert bool(cursor) == (index < pages - 1)

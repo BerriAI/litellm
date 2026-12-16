@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import binascii
 import os
+import zlib
 from enum import Enum
 from typing import Final
 
@@ -70,16 +71,42 @@ def _open(salt_key: str, purpose: str, sealed: bytes) -> bytes:
     )
 
 
-def seal_state(value: JsonValue, *, purpose: str, expires_at: int, now: int) -> Result[str, StateTokenError]:
+def _pack_json_escapes(plaintext: bytes) -> bytes:
+    # JSON never emits raw control bytes. Count each printable cursor character
+    # once, even when the serializer has escaped every quote and backslash.
+    return plaintext.replace(b"\\\\", b"\x01").replace(b'\\"', b"\x02")
+
+
+def _encode_large_listing(plaintext: bytes) -> bytes:
+    # Encode individual symbols only. Never match substrings across peers' cursors and session IDs.
+    encoder: Final = zlib.compressobj(strategy=zlib.Z_HUFFMAN_ONLY)
+    return b"\x00" + encoder.compress(plaintext) + encoder.flush()
+
+
+def _decode_envelope(plaintext: bytes) -> _Envelope:
+    if not plaintext.startswith(b"\x00"):
+        return _Envelope.model_validate_json(plaintext)
+    decoder: Final = zlib.decompressobj()
+    payload: Final = decoder.decompress(plaintext[1:], max_length=_MAX_TOKEN_LENGTH + 1)
+    if len(payload) > _MAX_TOKEN_LENGTH or not decoder.eof or decoder.unused_data:
+        raise ValueError("Invalid compact listing")
+    return _Envelope.model_validate_json(payload.replace(b"\x01", b"\\\\").replace(b"\x02", b'\\"'))
+
+
+def seal_state(
+    value: JsonValue, *, purpose: str, expires_at: int, now: int, compact_listing: bool = False
+) -> Result[str, StateTokenError]:
     salt_key: Final = _salt_key(purpose)
     if isinstance(salt_key, Error):
         return salt_key
     if expires_at <= now:
         return Error(StateTokenError.EXPIRED)
     plaintext: Final = _Envelope(expires_at=expires_at, value=value).model_dump_json().encode("utf-8")
-    if len(plaintext) > _MAX_TOKEN_LENGTH:
+    payload: Final = _pack_json_escapes(plaintext) if compact_listing else plaintext
+    if len(payload) > _MAX_TOKEN_LENGTH:
         return Error(StateTokenError.TOO_LARGE)
-    sealed: Final = _seal(salt_key.ok, purpose, plaintext)
+    content: Final = _encode_large_listing(payload) if compact_listing else payload
+    sealed: Final = _seal(salt_key.ok, purpose, content)
     if sealed is None:
         return Error(StateTokenError.INVALID)
     token: Final = _PREFIX + base64.urlsafe_b64encode(sealed).decode("ascii").rstrip("=")
@@ -100,8 +127,8 @@ def open_state(token: str, *, purpose: str, now: int) -> Result[JsonValue, State
         if len(sealed) < _NONCE_BYTES + 16 or base64.urlsafe_b64encode(sealed).decode("ascii").rstrip("=") != encoded:
             return Error(StateTokenError.INVALID)
         plaintext: Final = _open(salt_key.ok, purpose, sealed)
-        envelope: Final = _Envelope.model_validate_json(plaintext)
-    except (binascii.Error, ValueError, InvalidTag, ValidationError):
+        envelope: Final = _decode_envelope(plaintext)
+    except (binascii.Error, ValueError, InvalidTag, ValidationError, zlib.error):
         return Error(StateTokenError.INVALID)
     if envelope.expires_at <= now:
         return Error(StateTokenError.EXPIRED)
