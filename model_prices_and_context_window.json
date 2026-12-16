@@ -29078,6 +29078,8 @@
         }
     },
     "apimart/claude-fable-5.2": {
+        "cache_creation_input_token_cost": 9.5e-06,
+        "cache_creation_input_token_cost_above_1hr": 1.52e-05,
         "cache_read_input_token_cost": 1.9e-07,
         "input_cost_per_token": 7.6e-06,
         "litellm_provider": "apimart",
@@ -29102,6 +29104,8 @@
         "supports_vision": true
     },
     "apimart/claude-opus-5-5": {
+        "cache_creation_input_token_cost": 4.75e-06,
+        "cache_creation_input_token_cost_above_1hr": 7.6e-06,
         "cache_read_input_token_cost": 1.9e-07,
         "input_cost_per_token": 3.8e-06,
         "litellm_provider": "apimart",
@@ -29125,6 +29129,8 @@
         "supports_vision": true
     },
     "apimart/claude-sonnet-5-5": {
+        "cache_creation_input_token_cost": 2.375e-06,
+        "cache_creation_input_token_cost_above_1hr": 3.8e-06,
         "cache_read_input_token_cost": 9.5e-08,
         "input_cost_per_token": 1.9e-06,
         "litellm_provider": "apimart",
