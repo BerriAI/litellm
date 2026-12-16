@@ -16,7 +16,7 @@ from openai.types.responses import ResponseFunctionWebSearch
 from litellm import stream_chunk_builder
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.llms.base_llm.guardrail_translation.base_translation import StreamingScanKey
+from litellm.llms.base_llm.guardrail_translation.base_translation import StreamingScanKey, StreamTransformSink
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite, message_commentary
 from litellm.llms.openai.chat.guardrail_translation.handler import (
     OpenAIChatCompletionsHandler,
@@ -3168,8 +3168,86 @@ class _EmailBlockingGuardrail(CustomGuardrail):
         return inputs
 
 
+class _NewestTextBlockingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        texts: Final = inputs.get("texts", [])
+        if texts and "alice@example.com" in texts[-1]:
+            raise HTTPException(status_code=400, detail="blocked")
+        return {**inputs, "texts": ["[BLOCKED]" if "alice@example.com" in text else text for text in texts]}
+
+
+class _EmailMaskingHoldbackGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        masked: Final = [text.replace("alice@example.com", "<EMAIL>") for text in inputs.get("texts", [])]
+        return {**inputs, "texts": masked, "stream_holdback_chars": [len(text) for text in masked]}
+
+
 class TestStreamedNoteRewrites:
     _CITATION: Final = {"type": "url_citation", "url": "https://example.test/inbox", "title": "Inbox"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("transform", [False, True], ids=["block-only", "transform"])
+    async def test_a_guardrail_blocking_the_newest_text_blocks_mid_stream_an_answer_whose_note_follows_an_empty_chunk(
+        self, transform: bool
+    ):
+        chunks: Final = [
+            ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content=""))]),
+            ModelResponseStream(
+                choices=[StreamingChoices(index=0, delta=Delta(provider_specific_fields={"commentary": "Checking"}))]
+            ),
+            ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content="Mailed alice@example.com"))]),
+        ]
+
+        with pytest.raises(HTTPException):
+            await OpenAIChatCompletionsHandler().process_output_streaming_response(
+                responses_so_far=chunks,
+                guardrail_to_apply=_NewestTextBlockingGuardrail(guardrail_name="newest"),
+                litellm_logging_obj=None,
+                stream_transform_sink=StreamTransformSink() if transform else None,
+            )
+
+    @pytest.mark.asyncio
+    async def test_the_transform_path_returns_each_rewrite_to_its_own_note_and_answer(self):
+        sink: Final = StreamTransformSink()
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=[
+                ModelResponseStream(
+                    choices=[
+                        StreamingChoices(
+                            index=0,
+                            delta=Delta(
+                                content="Sent ", provider_specific_fields={"commentary": "Mailing alice@example.com"}
+                            ),
+                        )
+                    ]
+                ),
+                ModelResponseStream(
+                    choices=[StreamingChoices(index=0, delta=Delta(content="it to alice@example.com"))]
+                ),
+            ],
+            guardrail_to_apply=_EmailMaskingHoldbackGuardrail(guardrail_name="mask"),
+            litellm_logging_obj=None,
+            stream_transform_sink=sink,
+        )
+
+        assert (sink.commentary_per_choice, sink.mutated_text_per_choice, sink.holdback_per_choice) == (
+            {0: "Mailing <EMAIL>"},
+            {0: "Sent it to <EMAIL>"},
+            {0: len("Sent it to <EMAIL>")},
+        )
 
     def _noted_stream(self, note: str, answer: str) -> list[ModelResponseStream]:
         return [

@@ -943,7 +943,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         # ``enumerate(indices)``.
         indices: Final = sorted(raw_by_index.keys())
         commentary_indices: Final = sorted(commentary)
-        texts_to_check: Final = [*(raw_by_index[i] for i in indices), *(commentary[i] for i in commentary_indices)]
+        texts_to_check: Final = [*(commentary[i] for i in commentary_indices), *(raw_by_index[i] for i in indices)]
 
         if request_data is None:
             request_data = {"responses": responses_so_far}
@@ -976,12 +976,11 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 len(texts_to_check),
             )
 
-        holdback: Final = guardrailed_inputs.get("stream_holdback_chars") or []
-        sink.mutated_text_per_choice = {
-            idx: returned_texts[i] for i, idx in enumerate(indices) if i < len(returned_texts)
-        }
+        answer_texts: Final = returned_texts[len(commentary_indices) :]
+        holdback: Final = (guardrailed_inputs.get("stream_holdback_chars") or [])[len(commentary_indices) :]
+        sink.mutated_text_per_choice = {idx: answer_texts[i] for i, idx in enumerate(indices) if i < len(answer_texts)}
         sink.commentary_per_choice = dict(  # rebind-ok: the streaming hook reads rewrites from this output parameter
-            zip(commentary_indices, returned_texts[len(indices) :])
+            zip(commentary_indices, returned_texts[: len(commentary_indices)])
         )
         sink.holdback_per_choice = {
             indices[i]: coerce_stream_holdback_value(holdback[i]) for i in range(len(indices)) if i < len(holdback)
@@ -1088,7 +1087,9 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                                 combined_texts[list_key] = ""
                             combined_texts[list_key] += text_str
 
-        return combined_texts
+        return dict(
+            sorted(combined_texts.items(), key=lambda item: (item[0][0], item[0][1] != _COMMENTARY_CONTENT_POSITION))
+        )
 
     def _has_text_content(self, response: Union["ModelResponse", "ModelResponseStream"]) -> bool:
         """
