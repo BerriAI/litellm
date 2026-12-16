@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from threading import Lock
 from typing import TYPE_CHECKING, Final, Protocol
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, JsonValue, RootModel
 
 if TYPE_CHECKING:
     from mcp.types import CallToolResult, ListToolsResult, PaginatedRequestParams, Tool
@@ -25,6 +25,8 @@ class Connection:
 class ToolRequest:
     name: str
     arguments: Mapping[str, str]
+    optional: frozenset[str] = frozenset()
+    strict_result: bool = False
 
 
 class DiscoveryError(ValueError):
@@ -52,11 +54,12 @@ class InputSchema(BaseModel):
     properties: dict[str, dict[str, object]]
 
 
-async def discover(session: Catalog, expected: str, arguments: Mapping[str, str]) -> str:
+async def discover(session: Catalog, expected: str, request: ToolRequest) -> str:
     from jsonschema import Draft202012Validator, validate
     from mcp.types import PaginatedRequestParams
     from referencing.jsonschema import EMPTY_REGISTRY
 
+    arguments: Final = request.arguments
     cursors: Final[list[str]] = []
     tools: Final[list[Tool]] = []
     for _ in range(32):
@@ -73,12 +76,18 @@ async def discover(session: Catalog, expected: str, arguments: Mapping[str, str]
     name: Final = unique_name(expected, (tool.name for tool in tools))
     schema: Final = next(tool.input_schema for tool in tools if tool.name == name)
     inputs: Final = InputSchema.model_validate(schema)
-    if inputs.type != "object" or set(inputs.required) != set(arguments):
+    if inputs.type != "object" or set(inputs.required) != set(arguments) - request.optional:
         raise DiscoveryError("changed required arguments")
     if any(inputs.properties.get(key, {}).get("type") != "string" for key in arguments):
         raise DiscoveryError("changed argument type")
     validate(dict(arguments), schema, cls=Draft202012Validator, registry=EMPTY_REGISTRY)
     return name
+
+
+def validate_tool_result(payload: object) -> CallToolResult:
+    from mcp.types import CallToolResult
+
+    return CallToolResult.model_validate(payload, by_name=False, extra="forbid")
 
 
 class InvocationError(RuntimeError):
@@ -104,6 +113,7 @@ async def read_native(connection: Connection, request: ToolRequest, *, timeout: 
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client
     from mcp.shared._httpx_utils import create_mcp_http_client
+    from mcp.types import CallToolRequest, CallToolRequestParams
 
     if not connection.active.acquire(blocking=False):
         raise RuntimeError("read in progress")
@@ -141,8 +151,17 @@ async def read_native(connection: Connection, request: ToolRequest, *, timeout: 
                 read, write = await stack.enter_async_context(streamable_http_client(url, http_client=client))
                 session: Final = await stack.enter_async_context(ClientSession(read, write))
                 await session.initialize()
-                name = await discover(session, f"{connection.alias}-{request.name}", request.arguments)
-                result: Final = await session.call_tool(name, arguments=dict(request.arguments))
+                name = await discover(session, f"{connection.alias}-{request.name}", request)
+                if request.strict_result:
+                    params: Final = CallToolRequestParams(name=name, arguments=dict(request.arguments))
+                    # call_tool drops unknown fields before a decoder can detect ambiguous resources.
+                    wire: Final = await session.send_request(
+                        CallToolRequest(params=params), RootModel[dict[str, JsonValue]]
+                    )
+                    result = validate_tool_result(wire.root)
+                    await session.validate_tool_result(name, result)
+                else:
+                    result = await session.call_tool(name, arguments=dict(request.arguments))
                 if result.is_error:
                     raise InvocationError("tool error")
                 return result
