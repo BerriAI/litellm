@@ -72,22 +72,18 @@ WEBHOOK_PATH: Final = "/api/v1/detect/webhook"
 V3_DETECT_PATH: Final = "/api/v3/detect"
 V3_KEY_PREFIX: Final = "sk_agt_"
 V3_SESSION_HEADER: Final = "x-claude-code-session-id"
-# The client's own session headers, read when it sends no `x-claude-code-session-id` and LiteLLM
-# resolved no session of its own. A subagent names the conversation that launched it in the first,
-# and the second is the client's id for the conversation. The third is the speaking agent's own
-# id, where the client sends one; it is relayed and never chosen as the session.
 V3_PARENT_SESSION_HEADER: Final = "x-parent-session-id"
 V3_SESSION_AFFINITY_HEADER: Final = "x-session-affinity"
 V3_CLIENT_SESSION_HEADER: Final = "x-opencode-session-id"
 V3_SESSION_ID_MAX: Final = 200
-# A client's own session id is used as it was sent, so it also has to look like one. An
-# application that sends one short fixed word for every user would otherwise file all of its
-# users under a single session. `x-claude-code-session-id` is exempt, as it always has been.
 V3_SESSION_ID_MIN: Final = 8
 V3_USER_AGENT_MAX: Final = 200
-# A session header is used only when it is a plain token. One that is not is ignored rather than
-# repaired, because a repaired id could collide with another conversation's.
 _V3_SESSION_TOKEN: Final = re.compile(r"[A-Za-z0-9_.:\-]+")
+_V3_CHECKED_SESSION_HEADERS: Final = (
+    (V3_SESSION_HEADER, 1),
+    (V3_PARENT_SESSION_HEADER, V3_SESSION_ID_MIN),
+    (V3_CLIENT_SESSION_HEADER, V3_SESSION_ID_MIN),
+)
 V3_GATEWAY_TYPE: Final = "litellm"
 V3_CLIENT_HEADER: Final = "x-s6r-client"
 V3_FORMAT_HEADER: Final = "x-s6r-format"
@@ -732,11 +728,26 @@ def _v3_answer_json(
 
 
 def _v3_session_header(request_data: Mapping[str, object], name: str, minimum: int = 1) -> str | None:
-    """A session id the client states in the header `name`, when it is a plain token."""
+    """A session id the client states in the header `name`, when it is a plain token.
+
+    Any other value is ignored, not repaired: a repaired id could collide with another
+    conversation's, and a byte outside ASCII cannot be forwarded as a header. `minimum` keeps a
+    client that sends one short fixed word for every user from filing them all in one session.
+    """
     value: Final = _request_header(request_data, name)
     if not value or not minimum <= len(value) <= V3_SESSION_ID_MAX or not _V3_SESSION_TOKEN.fullmatch(value):
         return None
     return value
+
+
+def _v3_ignored_session_headers(request_data: Mapping[str, object]) -> frozenset[str]:
+    """The session header values the client sent that `_v3_session_header` does not accept."""
+    sent: Final = (
+        (name, minimum, _request_header(request_data, name)) for name, minimum in _V3_CHECKED_SESSION_HEADERS
+    )
+    return frozenset(
+        value for name, minimum, value in sent if value and _v3_session_header(request_data, name, minimum) is None
+    )
 
 
 def _v3_user_agent(request_data: Mapping[str, object]) -> str | None:
@@ -861,7 +872,8 @@ def _v3_session_id(
     depends on the order the client sent them in. It comes before the affinity header because
     a subagent's affinity header is its own id in some client versions and its parent's in
     others, while its parent header means the parent in both. One cost: a session the caller
-    set for LiteLLM itself (`x-litellm-session-id`) also yields to the parent header.
+    set for LiteLLM itself (`x-litellm-session-id`) also yields to the parent header. LiteLLM's
+    session is skipped when it is a header value ignored here, since LiteLLM accepts longer ids.
 
     Then, for a conversation that states none, a hash of
     the principal, the system prompt and the first message: a chat client replays the
@@ -879,8 +891,9 @@ def _v3_session_id(
     parent: Final = _v3_session_header(request_data, V3_PARENT_SESSION_HEADER, V3_SESSION_ID_MIN)
     if parent:
         return parent
-    if envelope.context.session_id:
-        return envelope.context.session_id
+    resolved: Final = envelope.context.session_id
+    if resolved and resolved not in _v3_ignored_session_headers(request_data):
+        return resolved
     affinity: Final = _v3_session_header(request_data, V3_SESSION_AFFINITY_HEADER, V3_SESSION_ID_MIN)
     if affinity:
         return affinity
@@ -1002,9 +1015,6 @@ def _v3_headers(
     session header is forwarded when the client sent it, which is how a coding session groups
     the way the native hook would.
     """
-    # Only as a plain token. Forwarded as it came, a value with a byte outside ASCII cannot be
-    # written as a header and the call to Straiker fails before it is sent. A malformed one is
-    # dropped instead, and the request is checked as if the header were absent.
     session: Final = _v3_session_header(request_data, V3_SESSION_HEADER)
     recognised: Final = _v3_client_from_user_agent(request_data)
     agent: Final = (
