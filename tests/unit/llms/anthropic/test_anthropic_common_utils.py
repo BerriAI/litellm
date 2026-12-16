@@ -4891,6 +4891,121 @@ def test_a_replayed_tool_search_keeps_the_tools_it_found_that_the_follow_up_stil
     )
 
 
+_INTERLEAVED_SEARCH_USE: Final = {
+    "type": "server_tool_use",
+    "id": "srvtoolu_01Search",
+    "name": "tool_search_tool_regex",
+    "input": {"pattern": "weather"},
+}
+_INTERLEAVED_WEATHER_CALL: Final = {
+    "type": "tool_use",
+    "id": "toolu_01Weather",
+    "name": "get_weather",
+    "input": {"city": "Paris"},
+}
+
+
+def _interleaved_search_result(*names: str) -> dict[str, object]:
+    return {
+        "type": "tool_search_tool_result",
+        "tool_use_id": "srvtoolu_01Search",
+        "content": {
+            "type": "tool_search_tool_search_result",
+            "tool_references": [{"type": "tool_reference", "tool_name": name} for name in names],
+        },
+    }
+
+
+def _searched_turn(*assistant_content: object, later_turns: bool) -> list[dict[str, object]]:
+    follow_up: Final = [
+        {"role": "assistant", "content": [{"type": "text", "text": "It is 18C in Paris."}]},
+        {"role": "user", "content": "How did you get that?"},
+    ]
+    return [
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {"role": "assistant", "content": list(assistant_content)},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01Weather", "content": "18C"}]},
+        *(follow_up if later_turns else []),
+    ]
+
+
+@pytest.mark.parametrize("later_turns", [False, True], ids=["latest_turn", "earlier_turn"])
+@pytest.mark.parametrize(
+    "second_thinking",
+    [
+        {"type": "thinking", "thinking": "Found get_weather, calling it.", "signature": "sig2"},
+        {"type": "redacted_thinking", "data": "opaque"},
+    ],
+    ids=["thinking", "redacted_thinking"],
+)
+def test_a_replayed_tool_search_between_two_thinking_blocks_is_sent_so_they_stay_apart(
+    second_thinking: dict[str, str], later_turns: bool
+) -> None:
+    messages: Final = _searched_turn(
+        {"type": "thinking", "thinking": "I should search for a weather tool.", "signature": "sig1"},
+        _INTERLEAVED_SEARCH_USE,
+        _interleaved_search_result("get_weather"),
+        second_thinking,
+        _INTERLEAVED_WEATHER_CALL,
+        later_turns=later_turns,
+    )
+
+    assert without_stale_tool_search_results(messages, [{"name": "get_weather"}]) == tuple(messages)
+
+
+def test_a_replayed_tool_search_is_left_out_when_text_keeps_the_thinking_blocks_apart() -> None:
+    first_thinking: Final = {"type": "thinking", "thinking": "I should search.", "signature": "sig1"}
+    text: Final = {"type": "text", "text": "Let me find a weather tool."}
+    second_thinking: Final = {"type": "thinking", "thinking": "Found it.", "signature": "sig2"}
+    messages: Final = _searched_turn(
+        first_thinking,
+        text,
+        _INTERLEAVED_SEARCH_USE,
+        _interleaved_search_result("get_weather"),
+        second_thinking,
+        _INTERLEAVED_WEATHER_CALL,
+        later_turns=False,
+    )
+
+    kept: Final = without_stale_tool_search_results(messages, [{"name": "get_weather"}])
+
+    assert kept == (
+        messages[0],
+        {"role": "assistant", "content": [first_thinking, text, second_thinking, _INTERLEAVED_WEATHER_CALL]},
+        messages[2],
+    )
+
+
+def test_a_replayed_tool_search_between_thinking_blocks_drops_only_the_tools_the_follow_up_no_longer_sends() -> None:
+    first_thinking: Final = {"type": "thinking", "thinking": "I should search.", "signature": "sig1"}
+    second_thinking: Final = {"type": "thinking", "thinking": "Found it.", "signature": "sig2"}
+    messages: Final = _searched_turn(
+        first_thinking,
+        _INTERLEAVED_SEARCH_USE,
+        _interleaved_search_result("get_weather"),
+        second_thinking,
+        _INTERLEAVED_WEATHER_CALL,
+        later_turns=True,
+    )
+
+    kept: Final = without_stale_tool_search_results(messages, [{"name": "get_local_time"}])
+
+    assert kept == (
+        messages[0],
+        {
+            "role": "assistant",
+            "content": [
+                first_thinking,
+                _INTERLEAVED_SEARCH_USE,
+                _interleaved_search_result(),
+                second_thinking,
+                _INTERLEAVED_WEATHER_CALL,
+            ],
+        },
+        *messages[2:],
+    )
+
+
 @pytest.mark.parametrize(
     "tools",
     [
