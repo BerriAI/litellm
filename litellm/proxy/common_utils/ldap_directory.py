@@ -792,7 +792,6 @@ def _with_connection(
 def select_groups(
     settings: LDAPSyncSettings, connect: Callable[[LDAPSyncSettings], LDAPConnection], stop: Event
 ) -> tuple[SelectedGroup | DirectoryError, ...] | DirectoryError:
-    """The groups the filter selects, in read order: whole member lists from shortest to longest, then ranged ones."""
     return _with_connection(settings, connect, stop, lambda client: _select(client, settings, stop))
 
 

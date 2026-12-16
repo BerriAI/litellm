@@ -54,11 +54,10 @@ class Partial:
 
 @dataclass(frozen=True)
 class Slow:
-    """An answer the server sends only once the test releases it, or after ten seconds."""
-
     release: Event
     answer: Sequence[Entry]
     entered: Event = field(default_factory=Event)
+    left: Event = field(default_factory=Event)
 
 
 Answer = int | Exception | Partial | Slow | Sequence[Entry]
@@ -168,8 +167,7 @@ class Connection:
     """An in-process directory: the group search returns `selected`, other searches evaluate their filter over
     `directory` (whose schema holds only the object classes its entries carry) and end with a continuation reference
     for each of `references`, BASE reads of `member;range=...` answer from `ranges`, and entries carry only
-    requested attributes. Calling it opens a new session over the same directory, and every session records its
-    searches in one shared log."""
+    requested attributes."""
 
     def __init__(
         self,
@@ -239,7 +237,10 @@ class Connection:
             return answer.entries
         if isinstance(answer, Slow):
             answer.entered.set()
-            _ = answer.release.wait(10)
+            released: Final = answer.release.wait(10)
+            answer.left.set()
+            if not released:
+                pytest.fail("a slow directory answer was never released")
             return self._answer(answer.answer)
         self.result = {"result": 0}
         return answer
@@ -300,7 +301,6 @@ def member_searches(connection: Connection, marker: str = "") -> list[str]:
 def read_directory(
     settings: LDAPSyncSettings, connection: Connection, stop: Event | None = None
 ) -> tuple[DirectoryGroup | DirectoryError, ...] | DirectoryError:
-    """Every selected group read one after another, ordered by group DN."""
     cancellation: Final = stop if stop is not None else Event()
     selected: Final = select_groups(settings, connection, cancellation)
     if isinstance(selected, DirectoryError):

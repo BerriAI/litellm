@@ -4,7 +4,6 @@ import logging
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from itertools import chain
 from threading import Event
 from types import MappingProxyType
 from typing import Final
@@ -30,7 +29,6 @@ from tests.unit.proxy.common_utils.test_ldap_directory import (
     BOB,
     CAROL,
     PEOPLE,
-    Answer,
     Connection,
     Entry,
     Slow,
@@ -293,27 +291,46 @@ async def test_bad_group_does_not_prevent_later_healthy_group_from_syncing():
     assert prisma.writer_db.litellm_usertable.rows["bob"].teams == []
 
 
-def slowly_ranged(
-    name: str, release: Event, first: str, rest: str
-) -> tuple[Entry, Mapping[tuple[str, str], Answer]]:
-    """A group whose first range lists `first` and whose follow-up range read answers `rest` only once released."""
+def slowly_ranged(name: str, release: Event, first: str, rest: str) -> tuple[Entry, tuple[str, str], Slow]:
     dn: Final = group_dn(name)
     follow_up: Final = Slow(release, [entry(dn, **{"member;range=1-*": [rest]})])
-    return group(name, **{"member;range=0-0": [first]}), {(dn, "member;range=1-*"): follow_up}
+    return group(name, **{"member;range=0-0": [first]}), (dn, "member;range=1-*"), follow_up
+
+
+async def run_past_the_read_budget_once_only_slow_reads_remain(
+    job: LDAPSync, clock: _SkippableLoopClock, release: Event, slow: Sequence[Slow]
+) -> None:
+    before: Final = asyncio.all_tasks()
+    running: Final = asyncio.create_task(job.run())
+
+    def only_slow_reads_remain() -> bool:
+        pending_reads: Final = asyncio.all_tasks() - before - {running}
+        return all(answer.entered.is_set() for answer in slow) and len(pending_reads) == len(slow)
+
+    try:
+        for _ in range(1000):
+            if only_slow_reads_remain():
+                clock.skip(job.time_budget_seconds + 1)
+                await running
+                return
+            await asyncio.sleep(0.01)
+        pytest.fail("the other group reads never finished while the slow ones were blocked")
+    finally:
+        release.set()
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("rust_auth_stores")
 @pytest.mark.parametrize("nested", [False, True], ids=["ranged_group_listed_first", "group_nesting_a_slow_group"])
 async def test_group_read_that_outlasts_the_time_budget_keeps_its_team_while_other_groups_sync(
-    nested: bool, caplog: pytest.LogCaptureFixture
+    nested: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
     release: Final = Event()
-    slow, ranges = slowly_ranged("staff" if nested else "big", release, ERIN, FRANK)
+    listed, key, slow = slowly_ranged("staff" if nested else "big", release, ERIN, FRANK)
     connection: Final = Connection(
-        [group("big", member=[group_dn("staff")]) if nested else slow, group(TEAM, member=[ALICE, BOB])],
-        [person("alice"), person("bob"), person("erin"), person("frank"), slow],
-        ranges=ranges,
+        [group("big", member=[group_dn("staff")]) if nested else listed, group(TEAM, member=[ALICE, BOB])],
+        [person("alice"), person("bob"), person("erin"), person("frank"), listed],
+        ranges={key: slow},
     )
     erin_key: Final = {"token": "erin-big-key", "user_id": "erin", "team_id": "big"}
     prisma: Final = _FakePrisma(
@@ -323,11 +340,8 @@ async def test_group_read_that_outlasts_the_time_budget_keeps_its_team_while_oth
         tokens=[erin_key],
     )
     job: Final = job_for(prisma, connection, BY_USER_ID)
-    job.time_budget_seconds = 1
-    try:
-        await job.run()
-    finally:
-        release.set()
+    job.time_budget_seconds = 60
+    await run_past_the_read_budget_once_only_slow_reads_remain(job, _SkippableLoopClock(monkeypatch), release, [slow])
     teams: Final = prisma.writer_db.litellm_teamtable.rows
     assert [member.user_id for member in teams[TEAM].members_with_roles] == ["alice"]
     assert [member.user_id for member in teams["big"].members_with_roles] == ["erin"]
@@ -339,21 +353,20 @@ async def test_group_read_that_outlasts_the_time_budget_keeps_its_team_while_oth
 
 
 @pytest.mark.asyncio
-async def test_group_listed_after_slow_groups_that_fill_every_reader_still_syncs():
+async def test_group_listed_after_slow_groups_that_fill_every_reader_still_syncs(monkeypatch: pytest.MonkeyPatch):
     release: Final = Event()
-    slow: Final = tuple(slowly_ranged(f"big-{index}", release, ERIN, FRANK) for index in range(4))
+    slow_groups: Final = tuple(slowly_ranged(f"big-{index}", release, ERIN, FRANK) for index in range(4))
     connection: Final = Connection(
-        [*(listed for listed, _ in slow), group(TEAM, member=[ALICE])],
+        [*(listed for listed, _, _ in slow_groups), group(TEAM, member=[ALICE])],
         [person("alice"), person("erin"), person("frank")],
-        ranges=MappingProxyType(dict(chain.from_iterable(ranges.items() for _, ranges in slow))),
+        ranges=MappingProxyType({key: slow for _, key, slow in slow_groups}),
     )
     prisma: Final = _FakePrisma(users=[_user("alice")], teams=[_team()])
     job: Final = job_for(prisma, connection, BY_USER_ID)
-    job.time_budget_seconds = 1
-    try:
-        await job.run()
-    finally:
-        release.set()
+    job.time_budget_seconds = 60
+    await run_past_the_read_budget_once_only_slow_reads_remain(
+        job, _SkippableLoopClock(monkeypatch), release, [slow for _, _, slow in slow_groups]
+    )
     assert [member.user_id for member in prisma.writer_db.litellm_teamtable.rows[TEAM].members_with_roles] == ["alice"]
 
 
@@ -369,19 +382,14 @@ async def until_set(event: Event) -> None:
 async def test_blocked_directory_read_leaves_the_default_thread_pool_free_for_the_proxy():
     asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
     release: Final = Event()
-    big: Final = group_dn("big")
-    follow_up: Final = Slow(release, [entry(big, **{"member;range=1-*": [FRANK]})])
-    connection: Final = Connection(
-        [group("big", **{"member;range=0-0": [ERIN]})],
-        [person("erin"), person("frank")],
-        ranges={(big, "member;range=1-*"): follow_up},
-    )
+    listed, key, slow = slowly_ranged("big", release, ERIN, FRANK)
+    connection: Final = Connection([listed], [person("erin"), person("frank")], ranges={key: slow})
     running: Final = asyncio.create_task(
         job_for(_FakePrisma(), connection, BY_USER_ID.model_copy(update={"dry_run": True})).run()
     )
     try:
-        await until_set(follow_up.entered)
-        assert await asyncio.wait_for(asyncio.to_thread(lambda: "free"), timeout=5) == "free"
+        await until_set(slow.entered)
+        assert not await asyncio.to_thread(slow.left.is_set), "the default pool waited for the blocked directory read"
     finally:
         release.set()
         await running
@@ -563,7 +571,7 @@ async def test_no_team_write_starts_once_a_roster_transaction_could_outlive_the_
         return connection(settings)
 
     job: Final = job_for(prisma, slow_connect, BY_USER_ID)
-    job.lease_seconds = int(ROSTER_TX_TIMEOUT.total_seconds()) + 3
+    job.lease_seconds = int(2 * ROSTER_TX_TIMEOUT.total_seconds()) + 3
     job.time_budget_seconds = 30
     await job.run()
     assert prisma.transactions == 0
@@ -1034,23 +1042,20 @@ async def test_members_of_a_group_that_failed_to_read_are_not_provisioned():
 
 @pytest.mark.asyncio
 async def test_provisioning_after_a_partial_read_counts_only_the_groups_read_in_full(
-    info_logs: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch, info_logs: pytest.LogCaptureFixture
 ):
     dave: Final = f"uid=dave,{PEOPLE}"
     release: Final = Event()
-    slow, ranges = slowly_ranged("big", release, dave, FRANK)
+    listed, key, slow = slowly_ranged("big", release, dave, FRANK)
     prisma: Final = ProvisioningPrisma(existing("alice", TEAM))
     connection: Final = Connection(
-        [slow, group(TEAM, member=[ALICE, CAROL])],
+        [listed, group(TEAM, member=[ALICE, CAROL])],
         [person("alice"), person("carol"), person("dave"), person("frank")],
-        ranges=ranges,
+        ranges={key: slow},
     )
     job: Final = job_for(prisma, connection, PROVISIONING, seats=Seats(limit=2))
-    job.time_budget_seconds = 1
-    try:
-        await job.run()
-    finally:
-        release.set()
+    job.time_budget_seconds = 60
+    await run_past_the_read_budget_once_only_slow_reads_remain(job, _SkippableLoopClock(monkeypatch), release, [slow])
     assert set(prisma.created()) == {"carol"}
     assert prisma.roster() == ["alice", "carol"]
     assert provisioning_logs(info_logs) == ["LDAP sync provisioning created=1 skipped=0"]
