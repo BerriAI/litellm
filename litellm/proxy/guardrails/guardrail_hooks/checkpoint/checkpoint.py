@@ -142,7 +142,7 @@ class CheckPointGuardrail(CustomGuardrail):
             return inputs
         if verdict.action == "block":
             return _blocked(verdict)
-        rewritten_request: Final = verdict.request or {}
+        rewritten_request: Final = verdict.llm_request or {}
         rewritten: Final = rewritten_request.get("messages")
         if not isinstance(rewritten, list):
             return ScreeningFailed("Check Point returned no request rewrite", verdict.screening_id)
@@ -185,7 +185,7 @@ class CheckPointGuardrail(CustomGuardrail):
             return inputs
         if verdict.action == "block":
             return _blocked(verdict)
-        message: Final = _response_message(verdict.response)
+        message: Final = _response_message(verdict.llm_response)
         if message is None:
             return ScreeningFailed("Check Point returned no response rewrite", verdict.screening_id)
         rewritten_texts: Final = _texts((message,), len(texts), verdict.screening_id)
