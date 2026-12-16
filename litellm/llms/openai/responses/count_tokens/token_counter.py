@@ -14,9 +14,10 @@ from typing_extensions import assert_never
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.asyncify import asyncify
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params, str_param
 from litellm.litellm_core_utils.reasoning_effort_utils import (
     persistent_reasoning_setting,
+    requests_persistent_reasoning,
     with_deployment_persistent_reasoning,
     with_persistent_reasoning_requirements,
 )
@@ -111,6 +112,34 @@ def _generation_kwargs(deployment: Mapping[str, object] | None) -> Mapping[str, 
         "custom_llm_provider": LlmProviders.OPENAI.value,
         "model_info": None if deployment is None else deployment.get("model_info"),
     }
+
+
+def _persistent_reasoning_inference_sends(
+    params: Mapping[str, object], model: str, drop_params: bool
+) -> Mapping[str, object] | None:
+    from litellm.responses.bridge_check import is_openai_compatible_backend
+    from litellm.responses.utils import RefusedReasoningFields, native_reasoning
+    from litellm.utils import ProviderConfigManager
+
+    persistent: Final = persistent_reasoning_setting(params)
+    api_base: Final = str_param(params, "api_base")
+    if persistent is None or is_openai_compatible_backend(LlmProviders.OPENAI.value, api_base):
+        return persistent
+    model_info: Final = as_str_mapping(params.get("model_info"))
+    checked: Final = native_reasoning(
+        persistent,
+        model=model,
+        base_model=str_param(params, "base_model") or str_param(model_info or {}, "base_model"),
+        custom_llm_provider=LlmProviders.OPENAI.value,
+        responses_config=ProviderConfigManager.get_provider_responses_api_config(
+            provider=LlmProviders.OPENAI, model=model, api_base=api_base
+        ),
+        deployment_model_info=model_info,
+        drop_params=drop_params,
+    )
+    if isinstance(checked, RefusedReasoningFields) or not requests_persistent_reasoning(checked):
+        return None
+    return checked
 
 
 def _with_sent_persistent_reasoning(
@@ -431,8 +460,12 @@ class OpenAITokenCounter(BaseTokenCounter):
         # If no input items were produced (e.g., system-only messages), fall back to local counting
         if not request_parts[0]:
             return None
+        sent_params: Final = {**generation_kwargs, **chat_params}
         (input_items, instructions, counted_tools, text), reasoning = _with_sent_persistent_reasoning(
-            request_parts, persistent_reasoning_setting({**generation_kwargs, **chat_params})
+            request_parts,
+            _persistent_reasoning_inference_sends(
+                sent_params, model_to_use, drops_unsupported_params(sent_params.get("drop_params"))
+            ),
         )
 
         return await self._counted(
@@ -464,7 +497,9 @@ class OpenAITokenCounter(BaseTokenCounter):
         if isinstance(resolved, OpenAIError):
             return _count_error(model_to_use, request_model, resolved.message, resolved.status_code)
         native_body: Final = native_count_request(request, model_to_use, policy)
-        persistent: Final = persistent_reasoning_setting(_generation_kwargs(deployment))
+        persistent: Final = _persistent_reasoning_inference_sends(
+            _generation_kwargs(deployment), model_to_use, policy.drop_params
+        )
         body: Final = (
             native_body if persistent is None else with_deployment_persistent_reasoning(persistent, native_body)
         )

@@ -971,7 +971,7 @@ def _with_sent_reasoning_checked(
             checked.get("reasoning")
         )
         if translated_persistent:
-            return with_hosted_clock(checked), extra_body
+            return with_hosted_clock(checked), _with_clock_in_sent_tools(extra_body)
         return _without_orphaned_clock(checked, optional_params.get("reasoning"), checked.get("reasoning")), extra_body
     checked_extra_body: Final = check(extra_body)
     if "reasoning" in checked_extra_body:
@@ -989,6 +989,10 @@ def _with_persistent_reasoning_effort(current: Reasoning | None, mapped_effort: 
     return cast(  # cast-ok: a Reasoning with its effort swapped for the persistent setting is still a Reasoning
         Reasoning, persistent_reasoning_over_effort(current, mapped_effort)
     )
+
+
+def _with_clock_in_sent_tools(extra_body: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    return with_hosted_clock(extra_body) if extra_body is not None and "tools" in extra_body else extra_body
 
 
 def _without_orphaned_clock(params: Mapping[str, object], requested: object, kept: object) -> Mapping[str, object]:

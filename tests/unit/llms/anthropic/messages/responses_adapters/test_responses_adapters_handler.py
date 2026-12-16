@@ -2638,7 +2638,7 @@ def test_messages_replays_the_deadline_openai_sent_instead_of_minting_a_new_one(
     answer: tuple[Mapping[str, object], ...],
     replayed: list[Mapping[str, object]],
 ) -> None:
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-persistent-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
@@ -2678,7 +2678,7 @@ def test_messages_replays_the_deadline_openai_sent_instead_of_minting_a_new_one(
 def test_messages_leaves_the_timing_items_out_when_the_next_turn_is_not_persistent(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-persistent-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)

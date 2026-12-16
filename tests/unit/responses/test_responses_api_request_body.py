@@ -387,6 +387,12 @@ def _persistent_reasoning_router(
         ({"reasoning_effort": _PERSISTENT_REASONING}, {}, [{"type": "clock"}], None),
         ({"reasoning_effort": _PERSISTENT_REASONING}, {"reasoning": {"effort": "low"}}, [{"type": "clock"}], None),
         ({}, {"reasoning": _PERSISTENT_REASONING, "tools": [_LOOKUP_TOOL]}, [_LOOKUP_TOOL], None),
+        (
+            {"reasoning_effort": _PERSISTENT_REASONING},
+            {"extra_body": {"tools": [_LOOKUP_TOOL]}},
+            [_LOOKUP_TOOL, {"type": "clock"}],
+            None,
+        ),
     ],
     ids=[
         "deployment-with-tool-choice",
@@ -394,6 +400,7 @@ def _persistent_reasoning_router(
         "deployment-without-tools",
         "deployment-over-client-effort",
         "client-reasoning-as-sent",
+        "deployment-with-tools-in-extra-body",
     ],
 )
 async def test_aresponses_adds_the_clock_only_for_persistent_reasoning_litellm_translated(

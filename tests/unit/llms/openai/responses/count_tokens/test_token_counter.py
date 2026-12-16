@@ -1405,6 +1405,11 @@ async def _persistent_conversation(with_history: bool) -> list[dict[str, object]
         pytest.param({"reasoning_effort": PERSISTENT_REASONING}, False, id="persistent-first-turn"),
         pytest.param({"reasoning_effort": PERSISTENT_REASONING}, True, id="persistent-history"),
         pytest.param({}, True, id="persistent-history-on-a-deployment-without-it"),
+        pytest.param(
+            {"model": "openai/gpt-6.2-astra", "reasoning_effort": PERSISTENT_REASONING, "drop_params": True},
+            False,
+            id="persistent-dropped-for-a-model-without-it",
+        ),
     ],
 )
 async def test_count_sends_the_persistent_reasoning_setup_messages_generation_sends(
@@ -1418,12 +1423,13 @@ async def test_count_sends_the_persistent_reasoning_setup_messages_generation_se
         )
         await _persistent_router(configured).aanthropic_messages(model="astra", max_tokens=64, messages=messages)
         route: Final = respx.post(COUNT_URL).mock(return_value=httpx.Response(200, json={"input_tokens": 280}))
+        deployed: Final = {"model": "openai/gpt-6.3-astra", "api_key": "<API_KEY>", **configured}
         result: Final = await OpenAITokenCounter().count_tokens(
-            model_to_use="gpt-6.3-astra",
+            model_to_use=str(deployed["model"]).removeprefix("openai/"),
             messages=messages,
             contents=None,
-            deployment={"litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "<API_KEY>", **configured}},
-            request_model="openai/gpt-6.3-astra",
+            deployment={"litellm_params": deployed},
+            request_model=str(deployed["model"]),
             messages_format="anthropic",
         )
     generated: Final = json.loads(generation.calls.last.request.content)
@@ -1436,27 +1442,46 @@ async def test_count_sends_the_persistent_reasoning_setup_messages_generation_se
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "policy", "caller_body"),
+    [
+        pytest.param(
+            {"reasoning_effort": PERSISTENT_REASONING},
+            _KEEP_ALL,
+            {
+                "model": "astra",
+                "input": [FIRST_QUESTION, *PERSISTENT_TURN_RESPONSE["output"], {"role": "user", "content": "Again?"}],
+                "reasoning": {"effort": "high"},
+            },
+            id="persistent-history",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-astra", "reasoning_effort": PERSISTENT_REASONING, "drop_params": True},
+            DropPolicy(drop_params=True, additional_drop_params=frozenset()),
+            {"model": "astra", "input": [FIRST_QUESTION]},
+            id="persistent-dropped-for-a-model-without-it",
+        ),
+    ],
+)
 async def test_native_count_sends_the_persistent_reasoning_setup_responses_generation_sends(
     monkeypatch: pytest.MonkeyPatch,
+    configured: Mapping[str, object],
+    policy: DropPolicy,
+    caller_body: Mapping[str, object],
 ) -> None:
-    replayed: Final = [
-        {"role": "user", "content": "What colour is the sky?"},
-        *PERSISTENT_TURN_RESPONSE["output"],
-        {"role": "user", "content": "Again?"},
-    ]
-    caller_body: Final = {"model": "astra", "input": replayed, "reasoning": {"effort": "high"}}
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     with respx.mock:
         generation: Final = respx.post("https://api.openai.com/v1/responses").mock(
             return_value=httpx.Response(200, json=PERSISTENT_TURN_RESPONSE)
         )
-        await _persistent_router({"reasoning_effort": PERSISTENT_REASONING}).aresponses(**caller_body)
+        await _persistent_router(configured).aresponses(**caller_body)
         route: Final = respx.post(COUNT_URL).mock(return_value=httpx.Response(200, json={"input_tokens": 457}))
+        deployed: Final = {"model": "openai/gpt-6.3-astra", "api_key": "<API_KEY>", **configured}
         result: Final = await OpenAITokenCounter().count_responses_request(
-            model_to_use="gpt-6.3-astra",
+            model_to_use=str(deployed["model"]).removeprefix("openai/"),
             request=caller_body,
-            policy=_KEEP_ALL,
-            deployment={"litellm_params": {"api_key": "<API_KEY>", "reasoning_effort": PERSISTENT_REASONING}},
+            policy=policy,
+            deployment={"litellm_params": deployed},
             request_model="astra",
         )
     generated: Final = json.loads(generation.calls.last.request.content)
