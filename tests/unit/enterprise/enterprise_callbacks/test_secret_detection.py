@@ -1217,6 +1217,29 @@ def test_guardrail_whose_mislabeled_plugin_file_defines_another_named_detector_k
     assert guardrail.redact_text(f"{token} oaix_12345678") == "[REDACTED] [REDACTED]"
 
 
+def test_guardrail_imports_its_own_plugin_file_once(tmp_path: Path) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    imports: Final = tmp_path / "imports.log"
+    plugin_file: Final = tmp_path / "counted_plugins.py"
+    plugin_file.write_text(
+        "import re\nfrom pathlib import Path\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n"
+        f"with Path({str(imports)!r}).open('a') as log:\n    log.write('imported\\n')\n\n\n"
+        "class CountedDetector(RegexBasedDetector):\n"
+        "    secret_type = 'Counted'\n"
+        "    denylist = [re.compile(r'cnt_[0-9]{8}')]\n"
+    )
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="counted-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": "CountedDetector", "path": f"file://{plugin_file}"}]},
+    )
+
+    assert guardrail.redact_text("cnt_12345678") == "[REDACTED]"
+    assert guardrail.redact_text("cnt_87654321") == "[REDACTED]"
+    assert imports.read_text().splitlines() == ["imported"]
+
+
 def test_guardrail_whose_plugins_used_is_not_plugin_entries_loads_and_fails_every_scan() -> None:
     guardrail: Final = _ENTERPRISE_SecretDetection(
         guardrail_name="plain-names",

@@ -11,6 +11,7 @@ import sys
 sys.path.insert(
     0, os.path.abspath("../..")
 )  # Adds the parent directory to the system path
+import ast
 import configparser
 import contextlib
 import hashlib
@@ -22,6 +23,7 @@ from collections import OrderedDict
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from functools import cache, partial
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, Optional
 
@@ -509,17 +511,21 @@ def _plugin_entries(plugins_used: object) -> Mapping[str, Mapping[str, JsonValue
 
 
 def _plugin_class_names(path: str) -> frozenset[str]:
-    """Names of the plugin classes the file at a detect-secrets plugin ``path`` defines, or none when it
-    does not load."""
-    from detect_secrets.core.plugins.util import (
-        get_plugins_from_file,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
-    )
-
+    """Names the file at a detect-secrets plugin ``path`` binds at top level with a class or an import, read
+    without running it, so the file is still imported only by detect-secrets; none when it cannot be read."""
     try:
-        plugins: Final = tuple(get_plugins_from_file(path[len("file://") :]))  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
-    except Exception:  # noqa: BLE001  # importing an operator's plugin file can raise anything, and then it defines no class
+        tree: Final = ast.parse(Path(path[len("file://") :]).read_bytes())
+    except (OSError, SyntaxError, ValueError, RecursionError):
         return frozenset()
-    return frozenset(plugin.__name__ for plugin in plugins)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    return frozenset(itertools.chain.from_iterable(map(_bound_names, tree.body)))
+
+
+def _bound_names(node: ast.stmt) -> Iterator[str]:
+    """Names a top-level ``node`` binds when it is a class definition or a ``from`` import."""
+    if isinstance(node, ast.ClassDef):
+        yield node.name
+    elif isinstance(node, ast.ImportFrom):
+        yield from (alias.asname or alias.name for alias in node.names)
 
 
 def _with_bundled_paths(plugins: Iterable[Mapping[str, JsonValue]]) -> Sequence[Mapping[str, JsonValue]]:
@@ -611,6 +617,16 @@ def _temp_file(text: str) -> Generator[str, None, None]:
     finally:
         temp_file.close()
         os.remove(temp_file.name)
+
+
+def _build_plugin_lookup() -> None:
+    """Build detect-secrets' process-wide plugin class lookup outside any scan, where no plugin file is
+    configured, so the first scan imports each of its plugin files once instead of also building it."""
+    from detect_secrets.core.plugins.util import (
+        get_mapping_from_secret_type_to_class,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    )
+
+    get_mapping_from_secret_type_to_class()
 
 
 def _register_plugin_classes() -> None:
@@ -763,6 +779,7 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         self._detect_secrets_config: Final = _resolve_detect_secrets_config(
             detect_secrets_config
         )
+        _build_plugin_lookup()
         self._clean_scans: OrderedDict[bytes, None] = OrderedDict()
         super().__init__(**kwargs)
 
