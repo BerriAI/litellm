@@ -8,7 +8,8 @@ types under ``litellm/ui/litellm-dashboard/src/lib/http/``, so real team emails,
 numbers, and realistic keys do not re-enter API docstrings or generated types. The rules
 follow the litellm-docs example-pii check, plus this repo's public inboxes, ``%40``
 decoding, the common non-``sk-`` key prefixes, and a lower entropy floor for hex keys,
-and a line whose exact text the same diff removes from a checked file counts as moved, not added.
+and each line the same diff removes from a checked file lets one added copy of its exact text count
+as moved, not added.
 There is no per-line opt-out, because the line that holds a value is the line FastAPI
 publishes.
 
@@ -26,7 +27,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Final, Literal, NamedTuple
 
@@ -234,9 +235,18 @@ def _file_removed_texts(file_diff: str) -> Iterator[str]:
     return (line[1:].strip() for line in diff_lines if line.startswith("-"))
 
 
-def _removed_line_texts(stdout: str) -> frozenset[str]:
-    return frozenset(
+def _removed_line_counts(stdout: str) -> Mapping[str, int]:
+    return collections.Counter(
         itertools.chain.from_iterable(_file_removed_texts(file_diff) for file_diff in DIFF_FILE_RE.split(stdout))
+    )
+
+
+def _moved_line_indexes(texts: Sequence[str], removed_counts: Mapping[str, int]) -> frozenset[int]:
+    indexes_by_text: Final = itertools.groupby(sorted(range(len(texts)), key=texts.__getitem__), key=texts.__getitem__)
+    return frozenset(
+        itertools.chain.from_iterable(
+            itertools.islice(indexes, removed_counts.get(text, 0)) for text, indexes in indexes_by_text
+        )
     )
 
 
@@ -288,11 +298,13 @@ def added_lines(base_ref: str, roots: Sequence[str], repo_root: Path) -> tuple[A
     if untracked.returncode != 0:
         return DiffError(untracked.stderr.decode("utf-8", errors="replace").strip())
 
-    moved_texts: Final = _removed_line_texts(diff.stdout)
-    candidates: Final = itertools.chain(
-        _parse_diff_added_lines(diff.stdout), _read_untracked_lines(untracked.stdout, repo_root)
+    candidates: Final = tuple(
+        itertools.chain(_parse_diff_added_lines(diff.stdout), _read_untracked_lines(untracked.stdout, repo_root))
     )
-    return tuple(line for line in candidates if line[2].strip() not in moved_texts)
+    moved_indexes: Final = _moved_line_indexes(
+        tuple(line[2].strip() for line in candidates), _removed_line_counts(diff.stdout)
+    )
+    return tuple(line for index, line in enumerate(candidates) if index not in moved_indexes)
 
 
 def _iter_findings(lines: Sequence[AddedLine]) -> Iterator[Finding]:

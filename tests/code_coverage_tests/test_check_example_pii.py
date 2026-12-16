@@ -350,6 +350,28 @@ def test_lines_moved_out_of_a_deleted_file_pass(tmp_path: Path) -> None:
     assert checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path) == ()
 
 
+def test_extra_copies_of_a_moved_line_are_flagged(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _write(tmp_path, "litellm/proxy/old_module.py", f'import os\nKEY = "{REAL_KEY}"\n')
+    _commit_all(tmp_path)
+
+    _write(tmp_path, "litellm/proxy/old_module.py", "import os\n")
+    _write(
+        tmp_path,
+        "litellm/proxy/new_module.py",
+        f'import json\n\nKEY = "{REAL_KEY}"\nKEY = "{REAL_KEY}"\n',
+    )
+    _write(tmp_path, "litellm/proxy/other_module.py", f'KEY = "{REAL_KEY}"\n')
+    _git(tmp_path, "add", "-A")
+
+    findings: Final = checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path)
+    assert not isinstance(findings, checks.DiffError)
+    assert sorted((f.path, f.line_no, f.kind) for f in findings) == [
+        ("litellm/proxy/new_module.py", 4, "key"),
+        ("litellm/proxy/other_module.py", 1, "key"),
+    ]
+
+
 def test_a_value_moved_from_an_unchecked_file_into_a_checked_one_is_flagged(tmp_path: Path) -> None:
     _init_repo(tmp_path)
     _write(tmp_path, "litellm/proxy/example_config.yaml", f'api_key: "{REAL_KEY}"\n')
