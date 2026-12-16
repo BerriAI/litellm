@@ -405,6 +405,15 @@
     },
     "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
   },
+  "aesoteric": {
+    "base_url": "https://api.aesoteric.ai/v1",
+    "api_key_env": "AESOTERIC_API_KEY",
+    "api_base_env": "AESOTERIC_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    }
+  },
   "vispark": {
     "base_url": "https://api.lab.vispark.in/v1",
     "api_key_env": "VISPARK_LAB_API_KEY",
