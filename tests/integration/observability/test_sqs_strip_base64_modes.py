@@ -86,8 +86,8 @@ def test_sqs_without_strip_sends_the_image_to_sqs_and_the_other_callback(unstrip
     handed: Final = unstripped.handed_once(marker)
     assert handed["current"]["messages"] == queued["messages"]
 
-    held: Final = unstripped.held_after_sqs_ran(marker)
-    assert [payload["messages"] for payload in held] == [queued["messages"]] * len(held)
+    held_payloads: Final = unstripped.held_after_sqs_ran(marker)
+    assert [payload["messages"] for payload in held_payloads] == [queued["messages"]] * len(held_payloads)
 
 
 @pytest.mark.parametrize("surface", SURFACES)
@@ -105,9 +105,11 @@ def test_encrypted_sqs_strip_keeps_the_image_for_the_other_callback(encrypted: R
     assert part_types(handed["current"]["messages"]) == INTACT[surface], handed["current"]
     assert attachments(handed["current"]) == 1, handed["current"]
 
-    held: Final = encrypted.held_after_sqs_ran(marker)
-    assert [part_types(payload["messages"]) for payload in held] == [INTACT[surface]] * len(held), held
-    assert [attachments(payload) for payload in held] == [1] * len(held), held
+    held_payloads: Final = encrypted.held_after_sqs_ran(marker)
+    assert [part_types(payload["messages"]) for payload in held_payloads] == [INTACT[surface]] * len(held_payloads), (
+        held_payloads
+    )
+    assert [attachments(payload) for payload in held_payloads] == [1] * len(held_payloads), held_payloads
 
 
 def test_sqs_skips_a_key_or_header_that_disables_sqs_by_the_ui_name(unstripped: Rig) -> None:
