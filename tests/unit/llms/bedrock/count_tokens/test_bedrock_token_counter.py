@@ -1761,6 +1761,22 @@ async def test_claude_converse_messages_count_keeps_the_effort_beside_the_native
 
 
 @pytest.mark.asyncio
+async def test_claude_converse_messages_count_leaves_out_an_output_format_converse_inference_ignores() -> None:
+    output_format: Final = {"type": "text"}
+
+    inference_body, counted_body = await _messages_inference_and_count_bodies(
+        f"bedrock/converse/{_SONNET_5_5}",
+        _SONNET_5_5,
+        (400, UNSUPPORTED),
+        output_format,
+        {"output_config": {"format": output_format}},
+    )
+
+    assert "outputConfig" not in inference_body
+    assert "output_config" not in counted_body
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("schema", ("nope", [1]))
 async def test_claude_converse_messages_count_answers_400_for_a_malformed_output_schema_without_calling_bedrock(
     schema: JsonValue,
