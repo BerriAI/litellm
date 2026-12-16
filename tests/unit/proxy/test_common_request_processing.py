@@ -13724,7 +13724,7 @@ async def test_chat_stream_to_a_text_completion_model_blocked_mid_stream_bills_w
         messages=messages,
         stream=True,
         call_type="acompletion",
-        start_time=datetime.datetime.now(),
+        start_time=datetime.datetime(2026, 1, 1),
         litellm_call_id="chat-to-text-block",
         function_id="chat-to-text-block",
     )

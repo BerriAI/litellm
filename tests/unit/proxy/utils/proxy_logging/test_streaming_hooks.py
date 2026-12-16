@@ -928,7 +928,7 @@ def _cache_hit_logging_obj() -> LiteLLMLoggingObj:
         messages=[{"role": "user", "content": _CUT_PROMPT}],
         stream=True,
         call_type="acompletion",
-        start_time=datetime.now(),
+        start_time=datetime(2026, 1, 1),
         litellm_call_id="cache-hit",
         function_id="cache-hit",
     )
