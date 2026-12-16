@@ -5,6 +5,7 @@ from typing import Final
 import httpx
 import pytest
 import respx
+from fastapi import Request
 from fastapi.testclient import TestClient
 
 import litellm
@@ -15,6 +16,7 @@ from litellm.litellm_core_utils.realtime_errors import close_after_upstream_hand
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
+from litellm.proxy.common_utils.http_parsing_utils import read_request_body
 from litellm.proxy.realtime_endpoints import live_endpoints
 from litellm.proxy.realtime_endpoints.live_endpoints import _attachable_session, _LiveSession, _session_token
 from litellm.proxy.realtime_endpoints.sideband import SidebandClientWebSocket
@@ -225,6 +227,34 @@ def test_create_requires_the_session_model(
 
     assert response.status_code == 400, response.text
     assert "session.model is required" in response.text
+    assert started_sidebands == []
+
+
+@pytest.mark.parametrize("path", ["/v1/live/sessions", "/live/sessions"])
+def test_create_answers_a_form_labelled_body_auth_already_read_with_a_415_naming_the_json_header(
+    live_client: TestClient, started_sidebands: list[_LiveSession], monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    from litellm.proxy import proxy_server
+
+    async def auth_that_reads_the_body(request: Request) -> UserAPIKeyAuth:
+        await read_request_body(request)
+        return _OWNER
+
+    monkeypatch.setitem(proxy_server.app.dependency_overrides, user_api_key_auth, auth_that_reads_the_body)
+
+    response: Final = live_client.post(
+        path,
+        content=json.dumps({"session": {"model": "live-group"}, "transport": {"type": "webrtc", "sdp": "v=0"}}),
+        headers={"content-type": "application/x-www-form-urlencoded"},
+    )
+
+    assert response.status_code == 415, response.text
+    assert response.json()["error"] == {
+        "message": "Send the request body as JSON with the header 'Content-Type: application/json'",
+        "type": "invalid_request_error",
+        "param": "content-type",
+        "code": "415",
+    }
     assert started_sidebands == []
 
 

@@ -625,6 +625,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF10
     decode_form_fallbacks,
     dispatches_url_model,
     get_form_data,
+    read_json_route_body,
     read_request_body,
     resolve_inference_model,
     safe_get_request_headers,
@@ -13821,7 +13822,7 @@ async def moderations(
     data: dict[str, object] = {"litellm_call_id": litellm_call_id}
     try:
         # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
-        body: Final = await request.body()
+        body: Final = await read_json_route_body(request)
         data = meteorjson.loads(body) | data
 
         # Include original request and headers in the data
@@ -13988,7 +13989,7 @@ async def audio_speech(
     data: dict[str, object] = {"litellm_call_id": litellm_call_id}
     try:
         # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
-        body: Final = await request.body()
+        body: Final = await read_json_route_body(request)
         data = meteorjson.loads(body) | data
 
         # Include original request and headers in the data
