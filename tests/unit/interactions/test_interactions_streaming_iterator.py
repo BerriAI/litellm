@@ -250,9 +250,12 @@ def _terminal_usage(event: InteractionsAPIStreamingResponse) -> object:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("sync", [False, True])
-async def test_the_terminal_stream_event_reports_the_cost_the_spend_log_bills(
-    monkeypatch: pytest.MonkeyPatch, legacy: bool, sync: bool
+@pytest.mark.parametrize("opt_in", ["setting", "header", None])
+async def test_the_terminal_stream_event_reports_the_cost_the_spend_log_bills_when_the_caller_opts_in(
+    monkeypatch: pytest.MonkeyPatch, legacy: bool, sync: bool, opt_in: str | None
 ):
+    monkeypatch.setattr(litellm, "include_cost_in_streaming_usage", opt_in == "setting")
+    request_headers: Final = {"X-LiteLLM-Include-Cost-In-Streaming-Usage": "true"} if opt_in == "header" else {}
     model: Final = "gemini/stream-cost-model"
     input_rate: Final = 0.001
     output_rate: Final = 0.002
@@ -281,7 +284,10 @@ async def test_the_terminal_stream_event_reports_the_cost_the_spend_log_bills(
         dynamic_async_success_callbacks=[recorder],
     )
     logging_obj.update_environment_variables(
-        model=model, optional_params={}, litellm_params={}, custom_llm_provider="gemini"
+        model=model,
+        optional_params={},
+        litellm_params={"proxy_server_request": {"headers": request_headers}},
+        custom_llm_provider="gemini",
     )
     response: Final = httpx.Response(
         200, content="".join(f"data: {json.dumps(e)}\n\n" for e in _priced_text_stream(usage, legacy=legacy)).encode()
@@ -300,7 +306,7 @@ async def test_the_terminal_stream_event_reports_the_cost_the_spend_log_bills(
     await asyncio.gather(*(asyncio.all_tasks() - tasks_before))
 
     expected_cost: Final = 7 * input_rate + 4 * output_rate
-    assert _terminal_usage(events[-1]) == {**usage, "cost": pytest.approx(expected_cost)}
+    assert _terminal_usage(events[-1]) == (usage if opt_in is None else {**usage, "cost": pytest.approx(expected_cost)})
     assert _terminal_usage(events[0]) is None, "only the terminal event carries a cost"
     if not sync:
         assert recorder.costs == [pytest.approx(expected_cost)], "the client reads the cost the spend log records"
@@ -318,6 +324,7 @@ async def test_the_terminal_stream_event_is_unchanged_when_the_call_cannot_be_pr
     monkeypatch: pytest.MonkeyPatch, row: dict[str, object], usage: dict[str, object] | None
 ):
     model: Final = "gemini/stream-cost-model"
+    monkeypatch.setattr(litellm, "include_cost_in_streaming_usage", True)
     monkeypatch.setattr(litellm, "model_cost", {model: {**row, "litellm_provider": "gemini", "mode": "chat"}})
     logging_obj: Final = LitellmLogging(
         model=model,
