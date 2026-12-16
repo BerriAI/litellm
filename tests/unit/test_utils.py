@@ -512,6 +512,25 @@ def test_router_deployment_under_a_routed_name_reports_the_plain_model_context_w
     )
 
 
+@pytest.mark.parametrize(
+    ("routed_model", "plain_model", "custom_llm_provider"),
+    [
+        ("openai/responses/gpt-4o", "openai/gpt-4o", None),
+        ("openai/chat_completions/ft:gpt-4o:my-org:custom:id", "openai/ft:gpt-4o:my-org:custom:id", None),
+        ("azure/responses/gpt-4o", "azure/gpt-4o", None),
+        ("responses/gpt-4o", "gpt-4o", "azure"),
+    ],
+)
+def test_routed_name_falls_back_to_exactly_the_names_its_plain_model_is_looked_up_under(
+    routed_model: str, plain_model: str, custom_llm_provider: str | None
+) -> None:
+    plain_names: Final = litellm.utils.potential_model_names_in_lookup_order(plain_model, custom_llm_provider)
+    routed_names: Final = litellm.utils.potential_model_names_in_lookup_order(routed_model, custom_llm_provider)
+
+    assert routed_names[-len(plain_names) :] == plain_names
+    assert not set(routed_names[: -len(plain_names)]) & set(plain_names)
+
+
 def test_register_model_under_a_routed_name_keeps_the_plain_model_fields_it_does_not_set(
     local_model_cost_map: None,
 ) -> None:

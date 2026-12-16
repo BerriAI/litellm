@@ -7762,11 +7762,10 @@ def _exact_model_cost_lookup_order(
 
 
 def _model_cost_lookup_order(
-    model: str, potential_model_names: PotentialModelNamesAndCustomLLMProvider
+    model: str, potential_model_names: PotentialModelNamesAndCustomLLMProvider, custom_llm_provider: str | None
 ) -> tuple[str, ...]:
     routed_names: Final = _exact_model_cost_lookup_order(model, potential_model_names)
-    custom_llm_provider: Final = potential_model_names["custom_llm_provider"] or None
-    plain_model: Final = _strip_api_routing_prefix(model, custom_llm_provider)
+    plain_model: Final = _strip_api_routing_prefix(model, potential_model_names["custom_llm_provider"] or None)
     if plain_model == model:
         return routed_names
     return routed_names + _exact_model_cost_lookup_order(
@@ -7774,16 +7773,14 @@ def _model_cost_lookup_order(
     )
 
 
-def potential_model_names_in_lookup_order(model: str, custom_llm_provider: str) -> tuple[str, ...]:
+def potential_model_names_in_lookup_order(model: str, custom_llm_provider: str | None) -> tuple[str, ...]:
     return _model_cost_lookup_order(
-        model, get_potential_model_names(model=model, custom_llm_provider=custom_llm_provider)
+        model, get_potential_model_names(model=model, custom_llm_provider=custom_llm_provider), custom_llm_provider
     )
 
 
 def _get_model_info_from_generalization(
-    model: str,
-    potential_model_names: PotentialModelNamesAndCustomLLMProvider,
-    custom_llm_provider: str | None,
+    candidates: tuple[str, ...], custom_llm_provider: str | None
 ) -> tuple[str, dict[str, object]] | None:
     """Resolve an unmapped model via the declarative capability generalization rules.
 
@@ -7798,7 +7795,6 @@ def _get_model_info_from_generalization(
     still had a priced exact name to try. O(number of rules); only call after the
     exact lookups have missed.
     """
-    candidates: Final = _model_cost_lookup_order(model, potential_model_names)
     if any(get_model_cost_key(candidate) is not None for candidate in candidates):
         return None
     for candidate in candidates:
@@ -7813,9 +7809,7 @@ def _get_model_info_from_generalization(
 
 def unmapped_model_generalization(model: str, custom_llm_provider: str | None) -> Mapping[str, object] | None:
     generalization: Final = _get_model_info_from_generalization(
-        model=model,
-        potential_model_names=get_potential_model_names(model, custom_llm_provider),
-        custom_llm_provider=custom_llm_provider,
+        potential_model_names_in_lookup_order(model, custom_llm_provider), custom_llm_provider
     )
     return generalization[1] if generalization is not None else None
 
@@ -8067,9 +8061,8 @@ def _look_up_model_info(
             ):
                 model = model + "@latest"
         ##########################
-        potential_model_names: Final = get_potential_model_names(
-            model=model, custom_llm_provider=custom_llm_provider or declared_authenticating_provider(model)
-        )
+        requested_provider: Final = custom_llm_provider or declared_authenticating_provider(model)
+        potential_model_names: Final = get_potential_model_names(model=model, custom_llm_provider=requested_provider)
 
         custom_llm_provider = potential_model_names["custom_llm_provider"]
         model_cost_custom_llm_provider: Final = custom_llm_provider
@@ -8141,9 +8134,8 @@ def _look_up_model_info(
                and strip it. Tried last so no model that already resolves through 1-6 can change.
             """
 
-            lookup: Final = _first_registered_match(
-                _model_cost_lookup_order(model, potential_model_names), model_cost_custom_llm_provider
-            )
+            lookup_order: Final = _model_cost_lookup_order(model, potential_model_names, requested_provider)
+            lookup: Final = _first_registered_match(lookup_order, model_cost_custom_llm_provider)
             key: str | None = lookup[0]
             _model_info: dict[str, Any] | None = lookup[1]
 
@@ -8156,11 +8148,7 @@ def _look_up_model_info(
                     }
 
             if _model_info is None:
-                generalization: Final = _get_model_info_from_generalization(
-                    model=model,
-                    potential_model_names=potential_model_names,
-                    custom_llm_provider=custom_llm_provider,
-                )
+                generalization: Final = _get_model_info_from_generalization(lookup_order, custom_llm_provider)
                 if generalization is not None:
                     key, _model_info = generalization
 
