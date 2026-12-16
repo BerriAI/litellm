@@ -1,12 +1,3 @@
-"""The Guardrails Monitor reports the latency a guardrail added (LIT-12014). Every evaluated run that logged a finite,
-non-negative ``duration`` adds to its guardrail's daily latency total, and ``/guardrails/usage/overview`` and
-``/guardrails/usage/detail/{guardrail_id}`` return the average in milliseconds, or None when no run was timed.
-
-The real-timing cases drive the Generic Guardrail API against an owned vendor that answers after a set delay and compare
-the average with the durations the spend rows stored. The scripted cases use a user guardrail
-(``_support/guardrail_run_probe.py``) whose request sets the duration, status and guardrail id of the run it logs, so
-their expected averages are literals."""
-
 import json
 import math
 import time
@@ -16,6 +7,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from pathlib import Path
 from typing import Final
 
@@ -103,8 +95,6 @@ def _provider(request: Request) -> Reply:
 
 
 def _vendor(request: Request) -> Reply:
-    """The Generic Guardrail API as each guardrail's ``api_base`` path names it: wait the delay set for the input
-    type, then answer with that guardrail's verdict"""
     vendor: Final = _VENDOR[request.target.strip("/").split("/", 1)[0]]
     time.sleep(vendor.delays[string_value(_JSON_OBJECT.validate_json(request.body)["input_type"])])
     return vendor.reply
@@ -220,7 +210,6 @@ def _overview_row(gateway: Gateway, name: str, window: Mapping[str, str]) -> dic
 
 
 def _stored_rows(rig: _Rig, cell: str) -> tuple[tuple[dict[str, JsonValue], ...], ...]:
-    """Each spend row's runs of the guardrail, in the order the request logged them"""
     name: Final = rig.names[cell]
     rows: Final = read_rows(
         'SELECT metadata FROM "LiteLLM_SpendLogs" WHERE metadata::text LIKE %s',
@@ -238,7 +227,7 @@ def _stored_rows(rig: _Rig, cell: str) -> tuple[tuple[dict[str, JsonValue], ...]
 
 
 def _stored_runs(rig: _Rig, cell: str) -> tuple[dict[str, JsonValue], ...]:
-    return tuple(run for row in _stored_rows(rig, cell) for run in row)
+    return tuple(chain.from_iterable(_stored_rows(rig, cell)))
 
 
 def _seconds(run: Mapping[str, JsonValue]) -> float:
@@ -295,13 +284,12 @@ def test_a_guardrail_on_pre_and_post_call_averages_every_timed_run(rig: _Rig) ->
     delays: Final = _VENDOR["pre-post"].delays
     timed_as_sent: Final = tuple(
         _seconds(run) >= delays[input_type]
-        for row in rows
-        for run, input_type in zip(row, ("request", "response"), strict=True)
+        for run, input_type in chain.from_iterable(zip(row, ("request", "response"), strict=True) for row in rows)
         if run["guardrail_status"] == "success"
     )
     assert timed_as_sent == (True,) * 5, rows
-    assert [run.get("duration") for row in rows for run in row if run["guardrail_status"] == "not_run"] == [None]
-    stored: Final = tuple(run for row in rows for run in row)
+    stored: Final = tuple(chain.from_iterable(rows))
+    assert [run.get("duration") for run in stored if run["guardrail_status"] == "not_run"] == [None]
     assert detail["avgLatency"] == pytest.approx(_stored_average_ms(stored), abs=0.1), (detail, stored)
     _assert_overview_matches_detail(rig, "pre-post", detail)
 

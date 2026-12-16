@@ -1,7 +1,3 @@
-"""The latency a guardrail added survives Postgres stalling or going away while traffic flows (LIT-12014). A paused
-rollup write and a spend log outage mid-burst both end with every run counted once and the average taken over every
-timed run, the same as when the database never faltered."""
-
 import json
 import uuid
 from collections.abc import Mapping, Sequence
