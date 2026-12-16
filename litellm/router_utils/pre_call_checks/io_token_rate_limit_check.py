@@ -49,6 +49,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
     embedding_instance_text,
     embedding_media_source_images,
+    image_part_url,
 )
 from litellm.litellm_core_utils.token_counter import (
     EmbeddingInputType,
@@ -248,8 +249,12 @@ def _sent_request(request_kwargs: Mapping[str, object], deployment: Mapping[str,
     return {**params, **request_kwargs} if is_str_keyed_mapping(params) else request_kwargs
 
 
-def _sent_input_type(request_kwargs: Mapping[str, object], deployment: Mapping[str, object]) -> EmbeddingInputType:
-    return embedding_input_type(_sent_request(request_kwargs, deployment))
+def _sent_media(
+    request_kwargs: Mapping[str, object], deployment: Mapping[str, object]
+) -> tuple[EmbeddingInputType, tuple[Mapping[str, object], ...]]:
+    sent: Final = _sent_request(request_kwargs, deployment)
+    input_type: Final = embedding_input_type(sent)
+    return input_type, embedding_media_source_images(sent, input_type.camel_case_first)
 
 
 def _countable_texts(text: object) -> tuple[str, ...]:
@@ -306,14 +311,13 @@ def _request_input_tokens(
 def _text_and_media_tokens(
     value: object, request_kwargs: Mapping[str, object], deployment: Mapping[str, object], model: str
 ) -> int:
-    sent: Final = _sent_request(request_kwargs, deployment)
-    input_type: Final = embedding_input_type(sent)
+    input_type, source_images = _sent_media(request_kwargs, deployment)
     text, media_tokens = (
         split_embedding_input_tokens(
             value,
             partial(deployment_media_models, (deployment,)),
             input_type=input_type,
-            source_images=embedding_media_source_images(sent, input_type.camel_case_first),
+            source_images=source_images,
             unmapped_reads_media=True,
         )
         if _itpm_counts_input_media.get()
@@ -1028,12 +1032,14 @@ async def _raise_if_turn_input_passes_itpm(
 
 def _estimate_key(
     deployment: Mapping[str, object], request_kwargs: Mapping[str, object]
-) -> tuple[str, tuple[str, ...], EmbeddingInputType]:
+) -> tuple[str, tuple[str, ...], EmbeddingInputType, tuple[str | None, ...]]:
     tokenizer_model, _ = _tokenizer_and_served_models(deployment)
+    input_type, source_images = _sent_media(request_kwargs, deployment)
     return (
         tokenizer_model,
         deployment_media_models((deployment,)),
-        _sent_input_type(request_kwargs, deployment),
+        input_type,
+        tuple(map(image_part_url, source_images)),
     )
 
 

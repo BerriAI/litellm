@@ -2297,6 +2297,34 @@ async def test_a_marengo_image_sent_beside_its_text_counts_toward_itpm(image_fie
         await async_io_token_pre_call_check(_memory_usage(), deployment)
 
 
+@pytest.mark.asyncio
+async def test_a_marengo_request_goes_to_the_deployment_whose_configured_images_it_fits() -> None:
+    api_key: Final = f"<API_KEY>-{uuid4().hex}"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {
+                    "model": _media_embedding_model("bedrock", "marengo-embed-3"),
+                    "api_key": api_key,
+                    "itpm": 501,
+                    "input_type": "multi_input",
+                    "media_sources": {f"view-{index}": _png_data_uri(512, 512, index) for index in range(views)},
+                },
+                "model_info": {"id": f"{views}-views-{api_key}"},
+            }
+            for views in (3, 1)
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+
+    served: Final = [
+        await router.aembedding(model="limited", input=["a photo of scones"], mock_response=[0.1]) for _ in range(16)
+    ]
+
+    assert {response._hidden_params.get("model_id") for response in served} == {f"1-views-{api_key}"}
+
+
 def _router_serving(model: str, itpm: int) -> Router:
     return Router(
         model_list=[
