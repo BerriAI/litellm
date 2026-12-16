@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import re
+import time
 import uuid
 from pathlib import Path
 from typing import Final
@@ -20,13 +22,16 @@ from _logging_only_scope_support import (
 )
 from integration._support.client import Gateway, eventually, object_value
 from integration._support.database import read_rows
-from integration._support.process import owned_proxy
+from integration._support.openai_wire import answering_model_discovery, chat_reply
+from integration._support.otlp_sink import AuditConfigWriter, Span, SpanSinks, recorded_spans
+from integration._support.process import owned_proxy, owned_proxy_process
 from integration._support.upstream import delete_scenario, register_scenario
 from integration._support.wire import Reply, Request
 
 pytestmark: Final = pytest.mark.shares_worker_state
 
 REDACTED: Final = "redacted-by-litellm"
+CALL_TEXT: Final = re.compile(r"(?:prompt|reply)-[0-9a-f]{32}")
 MATCH_FOUND: Final = (
     b'{"sanitizationResult":{"filterMatchState":"MATCH_FOUND",'
     b'"filterResults":{"rai":{"raiFilterResult":{"matchState":"MATCH_FOUND"}}}}}'
@@ -225,3 +230,85 @@ def test_the_message_redaction_header_also_sends_logging_only_model_armor_the_re
                     assert prompt not in stored_verdicts and reply not in stored_verdicts, stored_verdicts
     finally:
         delete_scenario(upstream_handle)
+
+
+def _judged_provider(request: Request) -> Reply:
+    body: Final = JSON_OBJECT.validate_json(request.body)
+    model: Final = str(body["model"])
+    quoted: Final = sorted(set(CALL_TEXT.findall(request.body.decode())))
+    if body.get("response_format") == {"type": "json_object"}:
+        verdict: Final = {
+            "verdicts": [
+                {"criterion_name": "useful", "score": 90, "passed": True, "weight": 100, "reasoning": " ".join(quoted)}
+            ],
+            "overall_score": 90,
+        }
+        return chat_reply("chatcmpl-judge", model, json.dumps(verdict), stream=False)
+    reply: Final = next(text for text in quoted if text.startswith("prompt-")).replace("prompt-", "reply-", 1)
+    return chat_reply("chatcmpl-chat", model, f"synthetic {reply}", stream=bool(body.get("stream")))
+
+
+def _judge_spans(spans: tuple[Span, ...], judge_upstream_model: str) -> tuple[Span, ...]:
+    return tuple(span for span in spans if judge_upstream_model in json.dumps(span["attributes"]))
+
+
+@pytest.mark.parametrize("stream", (False, True), ids=("complete", "stream"))
+def test_a_logging_only_judge_exports_no_call_text_to_otel_under_header_redaction(
+    gateway: Gateway, audit_sinks: SpanSinks, otel_audit_config: AuditConfigWriter, tmp_path: Path, stream: bool
+) -> None:
+    identity: Final = uuid.uuid4().hex
+    judge_upstream_model: Final = f"judge-model-{identity}"
+    judge_route: Final = f"{judge_upstream_model}-route"
+    with wire_server(answering_model_discovery(_judged_provider), policy_edge=False) as provider:
+        config_path: Final = otel_audit_config(tmp_path, {"cache": False})
+        config: Final = yaml.safe_load(config_path.read_text())
+        config["model_list"] = [
+            *config["model_list"],
+            *(
+                {
+                    "model_name": name,
+                    "litellm_params": {
+                        "model": f"openai/{upstream}",
+                        "api_base": provider.url + "/v1",
+                        "api_key": "synthetic-provider-key",
+                    },
+                }
+                for name, upstream in ((f"chat-{identity}", "chat-model"), (judge_route, judge_upstream_model))
+            ),
+        ]
+        config["guardrails"] = [
+            {
+                "guardrail_name": f"judge-{identity}",
+                "litellm_params": {
+                    "guardrail": "llm_as_a_judge",
+                    "mode": "logging_only",
+                    "default_on": True,
+                    "judge_model": judge_route,
+                    "on_failure": "log",
+                    "criteria": [{"name": "useful", "description": "The reply answers the user", "weight": 100}],
+                },
+            }
+        ]
+        config_path.write_text(yaml.safe_dump(config))
+        overrides: Final = {"OTEL_EXPORTER": "http/json", "OTEL_ENDPOINT": audit_sinks.operator}
+        with owned_proxy_process(gateway, tmp_path, overrides, config=config_path, workers=1) as owned:
+            start, _ = recorded_spans(audit_sinks.operator)
+            response: Final = owned.gateway.request(
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": f"chat-{identity}",
+                    "messages": [{"role": "user", "content": f"hello prompt-{identity}"}],
+                    "stream": stream,
+                },
+                headers={"litellm-enable-message-redaction": "true"},
+            )
+            assert response.status_code == 200 and f"reply-{identity}" in response.text, response.text
+            eventually(
+                lambda: _judge_spans(recorded_spans(audit_sinks.operator, start)[1], judge_upstream_model),
+                lambda spans: sum(span["name"] == "litellm_request" for span in spans) >= 2,
+                seconds=60,
+            )
+            time.sleep(3)
+            judged: Final = _judge_spans(recorded_spans(audit_sinks.operator, start)[1], judge_upstream_model)
+            assert [CALL_TEXT.findall(json.dumps(span["attributes"])) for span in judged] == [[]] * len(judged), judged
