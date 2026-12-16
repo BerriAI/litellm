@@ -302,7 +302,7 @@ def get_litellm_params(
         "custom_prompt_dict": custom_prompt_dict,
         "litellm_metadata": litellm_metadata,
         "disable_add_transform_inline_image_block": disable_add_transform_inline_image_block,
-        "drop_params": normalize_drop_params(drop_params),
+        "drop_params": normalize_drop_params(drop_params, best_effort=kwargs.get("best_effort")),
         "prompt_id": prompt_id,
         "prompt_variables": prompt_variables,
         "async_call": async_call,

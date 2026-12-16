@@ -427,6 +427,7 @@ from litellm.litellm_core_utils.audio_utils.transcription_streaming import (
 )
 from litellm.litellm_core_utils.audio_utils.utils import resolve_speech_media_type
 from litellm.litellm_core_utils.core_helpers import (
+    apply_best_effort_alias,
     as_object_list,
     as_str_mapping,
     attribute_or_none,
@@ -6832,6 +6833,7 @@ class ProxyConfig:
             # value fails the boot instead of being swallowed by callback init.
             from litellm.types.integrations.prometheus import validate_caller_identity_settings
 
+            apply_best_effort_alias(litellm_settings)
             validate_caller_identity_settings(litellm_settings)
             if STARTUP_OUTPUT_SETTINGS.validate_python(litellm_settings).get("suppress_startup_output") is True:
                 litellm.suppress_startup_output = True

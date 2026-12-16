@@ -135,7 +135,9 @@ def test_invalid_pricing_is_rejected():
     ],
 )
 def test_drop_params_coerces_flags_and_keeps_unresolved_strings(value, expected):
-    assert GenericLiteLLMParams(drop_params=value).drop_params == expected
+    canonical = GenericLiteLLMParams(drop_params=value)
+    assert canonical.drop_params == expected
+    assert GenericLiteLLMParams(best_effort=value).model_dump() == canonical.model_dump()
 
 
 @pytest.mark.parametrize("value", [2, 2.5, [], {}])

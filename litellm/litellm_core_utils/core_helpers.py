@@ -441,8 +441,15 @@ def lax_bool(value: object) -> bool | None:
         return None
 
 
-def normalize_drop_params(value: object) -> bool | None:
-    return lax_bool(value)
+def apply_best_effort_alias(
+    params: MutableMapping[str, object],  # mutable-ok: consume the alias in the request that downstream hooks share
+) -> None:
+    if "best_effort" in params:
+        params.setdefault("drop_params", params.pop("best_effort"))
+
+
+def normalize_drop_params(value: object, *, best_effort: object = None) -> bool | None:
+    return lax_bool(value if value is not None else best_effort)
 
 
 def drops_unsupported_params(drop_params: object) -> bool:
@@ -464,7 +471,8 @@ def env_flag(environ: Mapping[str, str], name: str, logger: logging.Logger) -> b
 
 
 def drop_params_env_flag(environ: Mapping[str, str], logger: logging.Logger) -> bool:
-    return env_flag(environ, DROP_PARAMS_ENV_VAR, logger)
+    name: Final = DROP_PARAMS_ENV_VAR if DROP_PARAMS_ENV_VAR in environ else "LITELLM_BEST_EFFORT"
+    return env_flag(environ, name, logger)
 
 
 def safe_divide(
