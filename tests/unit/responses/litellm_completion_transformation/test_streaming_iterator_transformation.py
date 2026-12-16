@@ -697,6 +697,105 @@ async def test_streamed_anthropic_tool_search_keeps_its_place_before_the_functio
     ]
 
 
+def _streamed_thinking(index: int, thinking: str) -> tuple[dict[str, object], ...]:
+    return (
+        {"type": "content_block_start", "index": index, "content_block": {"type": "thinking", "thinking": ""}},
+        {"type": "content_block_delta", "index": index, "delta": {"type": "thinking_delta", "thinking": thinking}},
+        {"type": "content_block_delta", "index": index, "delta": {"type": "signature_delta", "signature": f"sig{index}"}},
+        {"type": "content_block_stop", "index": index},
+    )
+
+
+def _streamed_text(index: int, text: str) -> tuple[dict[str, object], ...]:
+    return (
+        {"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text}},
+        {"type": "content_block_stop", "index": index},
+    )
+
+
+_STREAMED_THINKING_AROUND_A_TOOL_SEARCH: Final[tuple[dict[str, object], ...]] = (
+    _STREAMED_WEB_FETCH_CALL[0],
+    *_streamed_thinking(0, "Look for a weather tool."),
+    *_streamed_text(1, "Searching. "),
+    {
+        "type": "content_block_start",
+        "index": 2,
+        "content_block": {"type": "server_tool_use", "id": "srvtoolu_01Search", "name": "tool_search_tool_regex"},
+    },
+    {"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": '{"pattern": "air"}'}},
+    {"type": "content_block_stop", "index": 2},
+    {
+        "type": "content_block_start",
+        "index": 3,
+        "content_block": {
+            "type": "tool_search_tool_result",
+            "tool_use_id": "srvtoolu_01Search",
+            "content": {"type": "tool_search_tool_search_result", "tool_references": []},
+        },
+    },
+    {"type": "content_block_stop", "index": 3},
+    *_streamed_thinking(4, "Nothing matched, answer without it."),
+    *_streamed_text(5, "I found no air quality tool."),
+    {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 9}},
+    {"type": "message_stop"},
+)
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_thinking_after_a_tool_search_streams_in_its_own_reasoning_item(sync_mode: bool) -> None:
+    from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+
+    parser: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=sync_mode, json_mode=False)
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-sonnet-5-5",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(
+            [parser.chunk_parser(event) for event in _STREAMED_THINKING_AROUND_A_TOOL_SEARCH]
+        ),
+        request_input="Can you check the air quality in Paris?",
+        responses_api_request={"tools": [{"type": "tool_search", "execution": "server"}]},
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = [event.model_dump(exclude_none=True) for event in await _collect_events(iterator, sync_mode)]
+
+    added_at: Final = {
+        event["output_index"]: position
+        for position, event in enumerate(events)
+        if event["type"] == "response.output_item.added"
+    }
+    done_at: Final = {
+        event["output_index"]: position
+        for position, event in enumerate(events)
+        if event["type"] == "response.output_item.done"
+    }
+    assert [
+        (event["type"], event["output_index"])
+        for position, event in enumerate(events)
+        if "output_index" in event
+        and not added_at.get(event["output_index"], len(events)) <= position <= done_at.get(event["output_index"], -1)
+    ] == []
+    done_items: Final = [events[done_at[index]]["item"] for index in sorted(done_at)]
+    output: Final = events[-1]["response"]["output"]
+    assert [(item["type"], item["id"]) for item in output] == [(item["type"], item["id"]) for item in done_items]
+    assert [item["type"] for item in output] == [
+        "reasoning",
+        "message",
+        "tool_search_call",
+        "tool_search_output",
+        "reasoning",
+    ]
+    assert [[part["text"] for part in item["content"]] for item in output if item["type"] == "reasoning"] == [
+        ["Look for a weather tool."],
+        ["Nothing matched, answer without it."],
+    ]
+    assert [[part["text"] for part in item["summary"]] for item in done_items if item["type"] == "reasoning"] == [
+        ["Look for a weather tool."],
+        ["Nothing matched, answer without it."],
+    ]
+
+
 _STREAMED_PAUSED_WEB_SEARCH: Final[tuple[dict[str, object], ...]] = (
     _STREAMED_WEB_FETCH_CALL[0],
     {

@@ -147,7 +147,6 @@ from litellm.utils import (
     add_dummy_tool,
     any_assistant_message_has_thinking_blocks,
     get_max_tokens,
-    has_tool_call_blocks,
     last_assistant_with_tool_calls_has_no_thinking_blocks,
     supports_mid_conversation_system,
     supports_reasoning,
@@ -2812,6 +2811,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook, cache_control_count
         from litellm.litellm_core_utils.prompt_templates.factory import (
             anthropic_messages_pt,
+            has_tool_call_blocks_other_than_tool_searches,
         )
         from litellm.llms.anthropic.messages.native.utils import renames_tool_use_ids_up_front
 
@@ -2842,7 +2842,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             else translated_messages
         )
 
-        if "tools" not in optional_params and has_tool_call_blocks(capped_messages):
+        if "tools" not in optional_params and has_tool_call_blocks_other_than_tool_searches(capped_messages):
             optional_params["tools"], _ = self._map_tools(add_dummy_tool(custom_llm_provider="anthropic"))
 
         # Drop thinking param if thinking is enabled but thinking_blocks are missing
