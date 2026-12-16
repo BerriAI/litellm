@@ -532,15 +532,19 @@ def _plugin_class_names(path: str) -> frozenset[str]:
     return frozenset(_class_names(tree))
 
 
-def _class_names(node: ast.AST) -> Iterator[str]:
-    """``__name__`` of the classes ``node`` defines or imports, in it or in any block of it but not inside a class
-    or function, which is where detect-secrets finds a plugin by that name."""
-    if isinstance(node, ast.ClassDef):
-        yield node.name
-    elif isinstance(node, ast.ImportFrom):
-        yield from (alias.name for alias in node.names)
-    elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        yield from itertools.chain.from_iterable(map(_class_names, ast.iter_child_nodes(node)))
+def _class_names(tree: ast.Module) -> Iterator[str]:
+    """``__name__`` of the classes ``tree`` defines or imports, in it or in any block of it but not inside a class
+    or function, which is where detect-secrets finds a plugin by that name, walked without recursion so that a
+    file nesting expressions deeper than the recursion limit still reads."""
+    nodes: Final = list[ast.AST]([tree])
+    while nodes:
+        node = nodes.pop()
+        if isinstance(node, ast.ClassDef):
+            yield node.name
+        elif isinstance(node, ast.ImportFrom):
+            yield from (alias.name for alias in node.names)
+        elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            nodes.extend(ast.iter_child_nodes(node))
 
 
 def _with_bundled_paths(plugins: Iterable[Mapping[str, JsonValue]]) -> Sequence[Mapping[str, JsonValue]]:
