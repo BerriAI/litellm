@@ -127,6 +127,8 @@ def test_slack_tokens_are_flagged_unless_their_secret_segment_is_a_placeholder()
     assert checks.example_pii_kinds("token: " + "xoxb-" + "698734563346-8406500001795-VxIhIJM0zP91zlBzgx1kpUtw") == ("key",)
     assert checks.example_pii_kinds("token: " + "xoxp-" + "900648952705-978578862751-490626953420-" + "e47e0720c0dc64f2bf76fd3e7e0262f1") == ("key",)
     assert checks.example_pii_kinds("token: " + "xoxb-" + "123456789012-1234567890123-" + "yourslacktokenhere000000") == ()
+    assert checks.example_pii_kinds("token: " + "xoxb-" + "your-bot-" + "token-here") == ()
+    assert checks.example_pii_kinds("token: " + "xoxb-" + "123456789012-1234567890123-" + "Qm7pABCDw2Rt9kZx3nLv8sHj") == ()
 
 
 def test_aws_key_ids_are_flagged_without_the_sk_entropy_and_digit_rules() -> None:

@@ -136,11 +136,15 @@ def is_placeholder_key(suffix: str) -> bool:
     return bool(PLACEHOLDER_KEY_RE.search(suffix)) or has_sequential_run(suffix)
 
 
-def is_real_key(suffix: str) -> bool:
-    if is_placeholder_key(suffix) or not any(ch.isalpha() for ch in suffix):
-        return False
+def has_key_alphabet(suffix: str) -> bool:
     mixed_case: Final = any(ch.isupper() for ch in suffix) and any(ch.islower() for ch in suffix)
-    return (mixed_case or any(ch.isdigit() for ch in suffix)) and bits_per_char(suffix) >= MIN_KEY_BITS_PER_CHAR
+    return any(ch.isalpha() for ch in suffix) and (mixed_case or any(ch.isdigit() for ch in suffix))
+
+
+def is_real_key(suffix: str) -> bool:
+    return (
+        not is_placeholder_key(suffix) and has_key_alphabet(suffix) and bits_per_char(suffix) >= MIN_KEY_BITS_PER_CHAR
+    )
 
 
 def is_real_key_match(match: re.Match[str]) -> bool:
@@ -148,7 +152,8 @@ def is_real_key_match(match: re.Match[str]) -> bool:
     if prefixed_suffix is not None:
         return is_real_key(prefixed_suffix)
     if slack_suffix is not None:
-        return not is_placeholder_key(slack_suffix.rsplit("-", 1)[-1])
+        slack_secret: Final = slack_suffix.rsplit("-", 1)[-1]
+        return not is_placeholder_key(slack_secret) and has_key_alphabet(slack_secret)
     return not is_placeholder_key(aws_suffix)
 
 
