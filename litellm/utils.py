@@ -7773,6 +7773,16 @@ def _model_cost_lookup_order(
     )
 
 
+def _plain_model_lookup_order_and_provider(
+    model: str, potential_model_names: PotentialModelNamesAndCustomLLMProvider, requested_provider: str | None
+) -> tuple[tuple[str, ...], str | None]:
+    plain_model: Final = _strip_api_routing_prefix(model, potential_model_names["custom_llm_provider"] or None)
+    if plain_model == model:
+        return (), None
+    plain_model_names: Final = get_potential_model_names(plain_model, requested_provider)
+    return _exact_model_cost_lookup_order(plain_model, plain_model_names), plain_model_names["custom_llm_provider"]
+
+
 def potential_model_names_in_lookup_order(model: str, custom_llm_provider: str | None) -> tuple[str, ...]:
     return _model_cost_lookup_order(
         model, get_potential_model_names(model=model, custom_llm_provider=custom_llm_provider), custom_llm_provider
@@ -8135,7 +8145,16 @@ def _look_up_model_info(
             """
 
             lookup_order: Final = _model_cost_lookup_order(model, potential_model_names, requested_provider)
-            lookup: Final = _first_registered_match(lookup_order, model_cost_custom_llm_provider)
+            routed_lookup: Final = _first_registered_match(
+                _exact_model_cost_lookup_order(model, potential_model_names), model_cost_custom_llm_provider
+            )
+            lookup: Final = (
+                routed_lookup
+                if routed_lookup[1] is not None
+                else _first_registered_match(
+                    *_plain_model_lookup_order_and_provider(model, potential_model_names, requested_provider)
+                )
+            )
             key: str | None = lookup[0]
             _model_info: dict[str, Any] | None = lookup[1]
 

@@ -512,23 +512,27 @@ def test_router_deployment_under_a_routed_name_reports_the_plain_model_context_w
     )
 
 
+def _priced_row_or_error(model: str) -> tuple[object, ...]:
+    try:
+        model_info: Final = litellm.get_model_info(model=model)
+    except litellm.exceptions.ModelNotMappedError as error:
+        return (type(error),)
+    return (model_info["key"], model_info["input_cost_per_token"], model_info["max_input_tokens"])
+
+
 @pytest.mark.parametrize(
-    ("routed_model", "plain_model", "custom_llm_provider"),
+    ("routed_model", "plain_model"),
     [
-        ("openai/responses/gpt-4o", "openai/gpt-4o", None),
-        ("openai/chat_completions/ft:gpt-4o:my-org:custom:id", "openai/ft:gpt-4o:my-org:custom:id", None),
-        ("azure/responses/gpt-4o", "azure/gpt-4o", None),
-        ("responses/gpt-4o", "gpt-4o", "azure"),
+        ("ai21/responses/jamba-1.5", "ai21/jamba-1.5"),
+        ("ai21/chat_completions/jamba-1.5", "ai21/jamba-1.5"),
+        ("azure/responses/mistral-large-latest", "azure/mistral-large-latest"),
+        ("openai/responses/gpt-4o", "openai/gpt-4o"),
     ],
 )
-def test_routed_name_falls_back_to_exactly_the_names_its_plain_model_is_looked_up_under(
-    routed_model: str, plain_model: str, custom_llm_provider: str | None
+def test_routed_name_never_resolves_to_a_row_its_plain_model_does_not(
+    local_model_cost_map: None, routed_model: str, plain_model: str
 ) -> None:
-    plain_names: Final = litellm.utils.potential_model_names_in_lookup_order(plain_model, custom_llm_provider)
-    routed_names: Final = litellm.utils.potential_model_names_in_lookup_order(routed_model, custom_llm_provider)
-
-    assert routed_names[-len(plain_names) :] == plain_names
-    assert not set(routed_names[: -len(plain_names)]) & set(plain_names)
+    assert _priced_row_or_error(routed_model) == _priced_row_or_error(plain_model)
 
 
 def test_register_model_under_a_routed_name_keeps_the_plain_model_fields_it_does_not_set(
