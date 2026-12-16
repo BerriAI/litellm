@@ -5570,7 +5570,9 @@ def get_optional_params_embeddings(
     drop_params: bool | None = None,
     additional_drop_params: list[str] | None = None,
     allowed_openai_params: list[str] | None = None,
-    **kwargs: object,
+    *,
+    best_effort: object = None,
+    **kwargs,
 ):
     # Lazy load get_supported_openai_params
     get_supported_openai_params: Final[_SupportedOpenAIParamsGetter] = litellm_utils.get_supported_openai_params
@@ -5578,7 +5580,8 @@ def get_optional_params_embeddings(
     # retrieve all parameters passed to the function
     passed_params: Final = locals()
     passed_params.pop("custom_llm_provider", None)
-    drop_params = normalize_drop_params(drop_params, best_effort=kwargs.pop("best_effort", None))
+    passed_params.pop("best_effort")
+    drop_params = normalize_drop_params(drop_params, best_effort=best_effort)
     special_params: Final = {
         k: v
         for k, v in (as_str_mapping(_OPAQUE_VALUE.validate_python(passed_params.pop("kwargs"))) or {}).items()
