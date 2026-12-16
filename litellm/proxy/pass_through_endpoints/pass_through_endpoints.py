@@ -3240,6 +3240,11 @@ def _with_trace_context(headers: Mapping[str, str], parent_span: object) -> dict
     return inject_trace_context(headers, parent_span=parent_span)
 
 
+def the_proxy_trace_context() -> Mapping[str, str]:
+    """This request's own W3C trace context, as relays inject it upstream, empty when no span records the request."""
+    return _with_trace_context({}, parent_span=None)
+
+
 _CALLER_TRACE_CONTEXT_HEADERS: Final = frozenset(("traceparent", "tracestate", "baggage"))
 _CALLER_BAGGAGE_HEADER: Final = frozenset(("baggage",))
 

@@ -299,7 +299,7 @@ def test_a_relay_sends_the_trace_context_its_route_configures_even_when_the_call
         assert (sent["tracestate"], sent["baggage"]) == (CALLER_STATE, CALLER_BAGGAGE), sent
 
 
-def test_the_plugin_proxy_copies_the_callers_trace_context_only_while_the_proxy_honours_its_propagation(
+def test_the_plugin_proxy_sends_the_proxy_trace_in_place_of_the_callers_only_while_ignoring_its_propagation(
     rig: Rig,
 ) -> None:
     response: Final = rig.proxy.request(
@@ -308,7 +308,12 @@ def test_the_plugin_proxy_copies_the_callers_trace_context_only_while_the_proxy_
     assert response.status_code == 200, response.text
 
     sent: Final = _sent_upstream(response)
-    assert sent == (dict.fromkeys(CONFIGURED_TRACE_CONTEXT) if rig.ignores else dict(CONFIGURED_TRACE_CONTEXT)), sent
+    if rig.ignores:
+        proxy_trace: Final = response.headers["traceresponse"].split("-")[1]
+        assert str(sent["traceparent"]).split("-")[1] == proxy_trace, (sent, response.headers["traceresponse"])
+        assert (sent["tracestate"], sent["baggage"]) == (None, None), sent
+    else:
+        assert sent == dict(CONFIGURED_TRACE_CONTEXT), sent
 
 
 def test_a_metadata_trace_id_names_the_langfuse_trace_of_a_request_with_a_traceparent_when_ignoring_propagation(

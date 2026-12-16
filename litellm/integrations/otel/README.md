@@ -184,7 +184,7 @@ matching the FastAPI server span); only a genuine error sets `ERROR`.
   in any letter case (`ignores_context_propagation` in `plumbing/named_trace.py`). That flag starts
   every HTTP server span as the root of a new trace, lets a `trace_id` in the request metadata name
   the Langfuse trace, leaves the caller's `traceparent`, `tracestate` and `baggage` out of the headers
-  a pass-through relay or `/plugin-proxy` copies, so a pass-through relay sends the proxy's own trace instead
+  a pass-through relay or `/plugin-proxy` copies, so they send the proxy's own trace instead
   (`without_ignored_caller_trace_context` in `litellm/proxy/pass_through_endpoints/pass_through_endpoints.py`),
   keeps the spans of the MCP SDK, on `/mcp` and on the admin MCP server, off a message's
   `_meta` trace context, and runs the request without the caller's `baggage` (`_WithoutCallerBaggage`
@@ -204,11 +204,15 @@ matching the FastAPI server span); only a genuine error sets `ERROR`.
   other trace formats, such as B3, `uber-trace-id`, `x-amzn-trace-id` or `sentry-trace`, as on main.
   The caller's sampling flag is ignored too, so the SDK's sampler (`OTEL_TRACES_SAMPLER`) decides
   whether a request is recorded. LiteLLM's
-  request trace ID still takes the `traceparent` trace ID, as it does with the flag off. This package does **not** create
+  request trace ID still takes the `traceparent` trace ID, as it does with the flag off, and so do the spend log's fallback
+  session, the `missing_session_id: generate` session, the `langfuse` callback's trace ID, the ClickHouse spend log's
+  `trace_id` and `span_id`, New Relic events and A2A's `X-LiteLLM-Trace-Id`. This package does **not** create
   server spans. It renames passthrough server spans, sets `litellm.call_id` on
   them, and returns each sampled server span to the client in a `traceresponse`
   response header (`trace_response.py`). A relayed upstream `traceresponse` is
-  kept, and the server span links to it when that upstream restarted the trace.
+  kept, and the server span links to it when that upstream restarted the trace. With the flag on, that includes an
+  upstream that continues the caller's trace through `preserve_trace_context` or `x-pass-traceparent`, so its
+  `traceresponse` names the caller's trace and the server span links to it.
 - **Gen-AI spans** (LLM calls, guardrails, internal service calls) are created
   by this package from LiteLLM's logging callbacks. Request-level spans parent to
   the server span via the captured anchor; DB/service spans parent to the active
