@@ -15461,6 +15461,7 @@ export interface paths {
          *
          *     Fetches the docs RSS feed with a 1-hour in-process cache.
          *     Falls back to the bundled local backup on any failure.
+         *     Returns no posts and fetches nothing when the deployment sets ``disable_blog_posts``.
          */
         get: operations["get_litellm_blog_posts_public_litellm_blog_posts_get"];
         put?: never;

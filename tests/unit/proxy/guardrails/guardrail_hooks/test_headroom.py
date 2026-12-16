@@ -2772,6 +2772,104 @@ def test_sync_streaming_responses_resolves_ccr_retrieval_end_to_end(
     assert not json.loads(upstream.calls[1].request.content).get("stream")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True))
+async def test_chat_completion_on_a_responses_api_model_resolves_ccr_retrieval_end_to_end(
+    stream: bool,
+    guardrail: HeadroomGuardrail,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    original_content = "the full uncompressed document"
+    final_answer = "the document says hello"
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        side_effect=[
+            httpx.Response(200, json=_openai_responses_retrieve_call_payload()),
+            httpx.Response(200, json=_openai_responses_text_payload(final_answer)),
+        ]
+    )
+
+    with patch.object(
+        guardrail.async_handler,
+        "get",
+        new_callable=AsyncMock,
+        return_value=_make_retrieve_response(original_content),
+    ) as mock_get:
+        response = await litellm.acompletion(
+            model="openai/responses/gpt-4o",
+            messages=[{"role": "user", "content": f"summarize hash={CCR_HASH}"}],
+            tools=[_retrieve_tool_definition()],
+            stream=stream,
+            **{HEADROOM_REQUEST_CONTEXT_KEY: _issued_context(CCR_HASH, affinity="original-affinity")},
+        )
+        answer = (
+            "".join([chunk.choices[0].delta.content or "" async for chunk in response if chunk.choices])
+            if stream
+            else response.choices[0].message.content
+        )
+
+    assert answer == final_answer
+    mock_get.assert_called_once()
+    assert mock_get.call_args.kwargs["url"].endswith(CCR_HASH)
+    assert mock_get.call_args.kwargs["headers"]["x-headroom-affinity"] == "original-affinity"
+    assert len(upstream.calls) == 2
+    followup_body = json.loads(upstream.calls[1].request.content)
+    assert original_content in json.dumps(followup_body["input"])
+    assert not any(key.startswith("_headroom") for key in followup_body)
+
+
+@pytest.mark.parametrize("stream", (False, True))
+def test_sync_chat_completion_on_a_responses_api_model_resolves_ccr_retrieval_end_to_end(
+    stream: bool,
+    guardrail: HeadroomGuardrail,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    original_content = "the full uncompressed document"
+    final_answer = "the document says hello"
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        side_effect=[
+            httpx.Response(200, json=_openai_responses_retrieve_call_payload()),
+            httpx.Response(200, json=_openai_responses_text_payload(final_answer)),
+        ]
+    )
+
+    with patch.object(
+        guardrail.async_handler,
+        "get",
+        new_callable=AsyncMock,
+        return_value=_make_retrieve_response(original_content),
+    ) as mock_get:
+        response = litellm.completion(
+            model="openai/responses/gpt-4o",
+            messages=[{"role": "user", "content": f"summarize hash={CCR_HASH}"}],
+            tools=[_retrieve_tool_definition()],
+            stream=stream,
+            **{HEADROOM_REQUEST_CONTEXT_KEY: _issued_context(CCR_HASH, affinity="original-affinity")},
+        )
+        answer = (
+            "".join(chunk.choices[0].delta.content or "" for chunk in response if chunk.choices)
+            if stream
+            else response.choices[0].message.content
+        )
+
+    assert answer == final_answer
+    mock_get.assert_called_once()
+    assert mock_get.call_args.kwargs["headers"]["x-headroom-affinity"] == "original-affinity"
+    assert len(upstream.calls) == 2
+    followup_body = json.loads(upstream.calls[1].request.content)
+    assert original_content in json.dumps(followup_body["input"])
+    assert not any(key.startswith("_headroom") for key in followup_body)
+
+
 # ---------------------------------------------------------------------------
 # LIT-5018: the turn the model is being asked to act on is never compressed.
 #
