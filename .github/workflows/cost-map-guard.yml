@@ -78,10 +78,7 @@ jobs:
           TARGET: ${{ steps.revisions.outputs.target }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          if ! merged_tree="$(git merge-tree --write-tree --no-messages --merge-base "$MERGE_BASE" "$TARGET" "$HEAD_SHA")"; then
-            echo "::error::The pull request conflicts with ${TARGET}, so the cost map it would ship cannot be checked. Merge the base branch first"
-            exit 1
-          fi
+          merged_tree="$(git merge-tree --write-tree --no-messages --merge-base "$MERGE_BASE" "$TARGET" "$HEAD_SHA")"
           git show "${merged_tree}:model_prices_and_context_window.json" > "$RUNNER_TEMP/model_prices_and_context_window.json"
           cargo run --locked --quiet --manifest-path litellm/rust/Cargo.toml -p litellm-model-catalog --bin check-registry \
             -- "$RUNNER_TEMP/model_prices_and_context_window.json"
