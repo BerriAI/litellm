@@ -1439,6 +1439,31 @@ def test_configuration_identity_of_unreadable_profiles_differs_from_a_server_wit
     assert unreadable != catalog._configuration_identity(_bare_server())
 
 
+def test_unchanged_routing_only_serializes_servers_that_own_a_routed_tool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager: Final = MCPServerManager()
+    manager.config_mcp_servers = {
+        name: MCPServer(server_id=name, name=name, transport=MCPTransport.http)
+        for name in ("alpha", "beta", "gamma")
+    }
+    serialized: Final[list[str]] = []
+    identity: Final = catalog._configuration_identity
+
+    def counting_identity(server: MCPServer) -> str:
+        serialized.append(server.name)
+        return identity(server)
+
+    monkeypatch.setattr(catalog, "_configuration_identity", counting_identity)
+    snapshots: Final = manager.catalog
+    servers: Final = {name: server.model_copy(deep=True) for name, server in manager.config_mcp_servers.items()}
+
+    assert snapshots._unchanged_routing(servers, {}) == {}
+    assert serialized == []
+    assert snapshots._unchanged_routing(servers, {"alpha_tool": "alpha"}) == {"alpha_tool": "alpha"}
+    assert serialized == ["alpha", "alpha"]
+
+
 def test_configuration_identity_never_holds_a_profile_secret() -> None:
     identity: Final = catalog._configuration_identity(_server_with_profiles([_STATIC_PROFILE, _OAUTH_PROFILE]))
     assert all(secret not in identity for secret in ("token-1", "id-1", "secret-1"))
@@ -1748,3 +1773,4 @@ async def test_aggregate_continuation_isolates_failure_when_peers_share_prefix(
     items2, _ = _listing_items_and_outcome_status(kind, page2, "shared")
     assert items2 == [f"b2{suffix}"]
     assert page2.next_cursor is None
+
