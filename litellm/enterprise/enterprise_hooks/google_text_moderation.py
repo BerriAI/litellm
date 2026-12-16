@@ -9,7 +9,7 @@
 from typing import Final
 
 from fastapi import HTTPException
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -24,11 +24,19 @@ from litellm.types.utils import CallTypesLiteral
 _THRESHOLD_VALUE: Final = TypeAdapter[float | None](float | None)
 
 
-def _confidence_threshold(setting: str) -> float:
-    category_threshold: Final = _THRESHOLD_VALUE.validate_python(getattr(litellm, setting, None))
+def _configured_threshold(setting: str) -> float | None:
+    try:
+        return _THRESHOLD_VALUE.validate_python(getattr(litellm, setting, None))
+    except ValidationError:
+        verbose_proxy_logger.warning("Google Text Moderation: ignoring %s, it is not a number", setting)
+        return None
+
+
+def _confidence_threshold(category_setting: str) -> float:
+    category_threshold: Final = _configured_threshold(category_setting)
     if category_threshold is not None:
         return category_threshold
-    return litellm.google_moderation_confidence_threshold or 0.8
+    return _configured_threshold("google_moderation_confidence_threshold") or 0.8
 
 
 class ENTERPRISE_GoogleTextModeration(CustomLogger):

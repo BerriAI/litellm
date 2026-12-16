@@ -988,11 +988,10 @@ class _LanguageDocument(SimpleNamespace):
     Type = SimpleNamespace(PLAIN_TEXT="PLAIN_TEXT")
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("threshold_key", ["finance_confidence_threshold", "google_moderation_confidence_threshold"])
-async def test_google_text_moderation_applies_thresholds_set_after_the_hook_is_built(
-    monkeypatch: pytest.MonkeyPatch, user_api_key: UserAPIKeyAuth, threshold_key: str
-):
+async def _moderate_after_setting(
+    monkeypatch: pytest.MonkeyPatch, user_api_key: UserAPIKeyAuth, thresholds: dict[str, float | str]
+) -> None:
+    """Build the hook first and set the thresholds second, as a config listing them after ``callbacks`` does."""
     from litellm.enterprise.enterprise_hooks.google_text_moderation import (
         ENTERPRISE_GoogleTextModeration,
     )
@@ -1007,7 +1006,8 @@ async def test_google_text_moderation_applies_thresholds_set_after_the_hook_is_b
         ),
     )
     guard: Final = ENTERPRISE_GoogleTextModeration()
-    monkeypatch.setattr(litellm, threshold_key, 0.99, raising=False)
+    for name, value in thresholds.items():
+        monkeypatch.setattr(litellm, name, value, raising=False)
 
     await guard.async_moderation_hook(
         data={"model": "gpt-4o", "messages": [{"role": "user", "content": "stocks"}]},
@@ -1016,3 +1016,37 @@ async def test_google_text_moderation_applies_thresholds_set_after_the_hook_is_b
     )
 
     assert guard.client.moderated_texts == ["stocks"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "thresholds",
+    [
+        {"finance_confidence_threshold": 0.99},
+        {"google_moderation_confidence_threshold": 0.99},
+        {"google_moderation_confidence_threshold": "0.99"},
+        {"finance_confidence_threshold": 0.99, "google_moderation_confidence_threshold": 0.5},
+    ],
+)
+async def test_google_text_moderation_allows_a_score_under_a_threshold_set_after_the_hook_is_built(
+    monkeypatch: pytest.MonkeyPatch, user_api_key: UserAPIKeyAuth, thresholds: dict[str, float | str]
+):
+    await _moderate_after_setting(monkeypatch, user_api_key, thresholds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "thresholds",
+    [
+        {"finance_confidence_threshold": "high"},
+        {"google_moderation_confidence_threshold": ""},
+        {"finance_confidence_threshold": 0, "google_moderation_confidence_threshold": 0.99},
+    ],
+)
+async def test_google_text_moderation_blocks_on_zero_and_falls_back_when_a_threshold_is_not_a_number(
+    monkeypatch: pytest.MonkeyPatch, user_api_key: UserAPIKeyAuth, thresholds: dict[str, float | str]
+):
+    with pytest.raises(HTTPException) as exc_info:
+        await _moderate_after_setting(monkeypatch, user_api_key, thresholds)
+
+    assert exc_info.value.status_code == 400
