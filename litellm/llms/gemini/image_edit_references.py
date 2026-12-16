@@ -25,12 +25,21 @@ _Request = TypeVar("_Request")
 _REFERENCE: Final = TypeAdapter(_ImageReference)
 _ENTRIES: Final = TypeAdapter(tuple[object, ...])
 _REFERENCE_URLS: Final = TypeAdapter(tuple[str, ...])
-_INLINE_URL: Final = re.compile(r"https?://|data:image/[^;,]+;base64,")
+_INLINE_URL: Final = re.compile(r"(https?)://|data:(image/[^;,]+)(?:;[^;,]*)*;base64,", re.IGNORECASE)
 _REMOTE_URL_PREFIXES: Final = ("http://", "https://")
 _NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 _UNREADABLE_IMAGES: Final = UnsupportedImageParam(
-    "images", 'takes only a list of {"image_url": "<https or base64 image data URL>"} objects'
+    "images", 'takes only a list of {"image_url": "<http(s) or base64 image data URL>"} objects'
 )
+
+
+def _plain_form(url: str) -> str | None:
+    match: Final = _INLINE_URL.match(url)
+    if match is None:
+        return None
+    scheme, media_type = match.groups()
+    prefix: Final = f"{scheme.lower()}://" if scheme else f"data:{media_type.lower()};base64,"
+    return prefix + url[match.end() :]
 
 
 def _reference_url(entry: object) -> str | None:
@@ -38,7 +47,7 @@ def _reference_url(entry: object) -> str | None:
         url: Final = _REFERENCE.validate_python(entry).image_url
     except ValidationError:
         return None
-    return url if _INLINE_URL.match(url) else None
+    return _plain_form(url)
 
 
 def _entries(images: object) -> tuple[object, ...] | None:

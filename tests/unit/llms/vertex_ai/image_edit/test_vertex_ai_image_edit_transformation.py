@@ -606,6 +606,31 @@ def test_vertex_gemini_edit_sends_json_image_url_references() -> None:
 
 
 @pytest.mark.parametrize(
+    ("image_url", "sent_part"),
+    (
+        (
+            "HTTPS://images.example/subject.png",
+            {"file_data": {"mime_type": "image/png", "file_uri": "https://images.example/subject.png"}},
+        ),
+        (
+            "data:IMAGE/PNG;base64," + base64.b64encode(_REFERENCE_PNG).decode(),
+            {"inline_data": {"data": base64.b64encode(_REFERENCE_PNG).decode(), "mime_type": "image/png"}},
+        ),
+        (
+            "data:image/png;name=subject.png;base64," + base64.b64encode(_REFERENCE_PNG).decode(),
+            {"inline_data": {"data": base64.b64encode(_REFERENCE_PNG).decode(), "mime_type": "image/png"}},
+        ),
+    ),
+)
+def test_vertex_gemini_edit_sends_case_and_parameter_variants_of_a_reference_in_plain_form(
+    image_url: str, sent_part: Mapping[str, object]
+) -> None:
+    body: Final = _sent_gemini_json_edit(images=[{"image_url": image_url}])
+
+    assert _sent_parts(body) == [sent_part, {"text": "add a red hat"}]
+
+
+@pytest.mark.parametrize(
     "images",
     ([{"image_url": _REFERENCE_DATA_URL}], json.dumps([{"image_url": _REFERENCE_DATA_URL}])),
 )
