@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
@@ -51,6 +51,7 @@ const SETTINGS: InternalUserSettings = {
     user_role: "internal_user",
     max_budget: 100,
     budget_duration: "30d",
+    max_parallel_requests: 5,
     models: ["gpt-5.2"],
     teams: [{ team_id: "team-alpha", max_budget_in_team: 25, user_role: "user" }],
   },
@@ -61,6 +62,7 @@ const SAVED_BODY = {
   user_role: "internal_user",
   max_budget: 100,
   budget_duration: "30d",
+  max_parallel_requests: 5,
   models: ["gpt-5.2"],
   teams: [{ team_id: "team-alpha", max_budget_in_team: 25, user_role: "user" }],
 };
@@ -115,6 +117,7 @@ describe("DefaultUserSettingsForm", () => {
 
     expect(await screen.findByText("Internal User")).toBeInTheDocument();
     expect(screen.getByText("100")).toBeInTheDocument();
+    expect(screen.getByText("5")).toBeInTheDocument();
     expect(screen.getByText("monthly")).toBeInTheDocument();
     expect(screen.getByText("gpt-5.2")).toBeInTheDocument();
     expect(screen.getByText(/team-alpha/)).toBeInTheDocument();
@@ -188,6 +191,23 @@ describe("DefaultUserSettingsForm", () => {
       max_budget: 0.001,
       teams: [{ team_id: "team-alpha", max_budget_in_team: 0.002, user_role: "user" }],
     });
+  });
+
+  it.each([
+    { typed: "10", sent: 10 },
+    { typed: "0", sent: 0 },
+    { typed: "", sent: null },
+  ])("saves a default max parallel requests of '$typed' as $sent", async ({ typed, sent }) => {
+    const user = userEvent.setup();
+    const { updateSettings } = renderForm();
+
+    await enterEditMode(user);
+    const maxParallelRequests = screen.getByRole("spinbutton", { name: "Max Parallel Requests" });
+    expect(maxParallelRequests).toHaveValue(5);
+    fireEvent.change(maxParallelRequests, { target: { value: typed } });
+    await user.click(await saveButton());
+
+    await waitFor(() => expect(updateSettings).toHaveBeenCalledWith({ ...SAVED_BODY, max_parallel_requests: sent }));
   });
 
   it("clears an emptied budget with null", async () => {

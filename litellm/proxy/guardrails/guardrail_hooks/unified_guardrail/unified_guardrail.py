@@ -30,6 +30,7 @@ from litellm.integrations.custom_guardrail import (
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_or_create_metadata_bucket
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import streamed_prompt_fields
 from litellm.llms import get_guardrail_translation_mapping, load_guardrail_translation_mappings
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields
@@ -607,6 +608,9 @@ class UnifiedLLMGuardrails(CustomLogger):
                 exc, responses_so_far=tuple(responses_yielded) if responses_yielded is not None else None
             )
             if error_items is not None:
+                logging_obj: Final = request_data.get("litellm_logging_obj")
+                if isinstance(logging_obj, Logging):
+                    logging_obj.refuse_stream_in_band(exc)
                 for error_item in error_items:
                     yield error_item
                 return

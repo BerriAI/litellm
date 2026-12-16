@@ -8468,6 +8468,24 @@ async def test_gemini_image_fan_out_prices_each_request_on_its_own_tokens(route:
     assert await cost(3) == pytest.approx(3 * one_image)
 
 
+@pytest.mark.parametrize("route", ["generation", "edit"])
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_gemini_image_fan_out_charges_the_fixed_margin_once_per_caller_request(
+    route: str, is_async: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def cost(n: int) -> float:
+        logging_obj: Final = _gemini_image_log(route)
+        response: Final = await _gemini_images(_GeminiImageUpstream(), route, is_async, {"n": n}, logging_obj)
+        return logging_obj.response_cost_calculator(result=response) or 0.0
+
+    one_image_without_margin: Final = await cost(1)
+    monkeypatch.setattr(litellm, "cost_margin_config", {"gemini": {"percentage": 0.1, "fixed_amount": 0.5}})
+
+    assert one_image_without_margin > 0
+    assert await cost(3) == pytest.approx(3 * one_image_without_margin * 1.1 + 0.5)
+
+
 def test_merged_image_response_keeps_billing_metadata_without_sharing_it_with_the_first_response() -> None:
     def served(image: str) -> ImageResponse:
         response: Final = ImageResponse(data=[ImageObject(b64_json=image)])
