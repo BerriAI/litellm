@@ -84,7 +84,7 @@ class _SharedScanSettings:
         with self._turn, self._free:
             _ = self._free.wait_for(lambda: self._scans == 0 or self._config is config)
             if self._scans == 0:
-                _ = self._installed.enter_context(transient_settings(dict(config)))
+                self._installed.enter_context(transient_settings(dict(config)))
                 self._config = config
             self._scans += 1
         try:
