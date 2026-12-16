@@ -11834,6 +11834,15 @@ class ProviderConfigManager:
         return None
 
     @staticmethod
+    def get_provider_token_counter_model_info(model: str, provider: LlmProviders) -> BaseLLMModelInfo | None:
+        if provider == LlmProviders.BEDROCK_MANTLE:
+            from litellm.llms.bedrock.common_utils import BedrockModelInfo
+            from litellm.llms.bedrock_mantle.common_utils import is_mantle_claude_model
+
+            return BedrockModelInfo() if is_mantle_claude_model(model) else None
+        return ProviderConfigManager.get_provider_model_info(model=model, provider=provider)
+
+    @staticmethod
     def get_provider_passthrough_config(
         model: str,
         provider: LlmProviders | str,

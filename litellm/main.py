@@ -10544,7 +10544,7 @@ def _provider_token_counter(model: str, custom_llm_provider: str) -> "BaseTokenC
     from litellm.utils import ProviderConfigManager
 
     try:
-        provider_model_info: Final = ProviderConfigManager.get_provider_model_info(
+        provider_model_info: Final = ProviderConfigManager.get_provider_token_counter_model_info(
             model=model, provider=LlmProviders(custom_llm_provider)
         )
         return None if provider_model_info is None else provider_model_info.get_token_counter()

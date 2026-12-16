@@ -14868,7 +14868,7 @@ def _get_provider_token_counter(
 ) -> tuple[BaseTokenCounter | None, str | None, str | None]:
     """
     Auto-route to the correct provider's token counter based on model/deployment.
-    Uses the existing get_provider_model_info infrastructure with switch-case pattern.
+    Uses ProviderConfigManager.get_provider_token_counter_model_info with switch-case pattern.
     """
     if deployment is None:
         return None
@@ -14888,7 +14888,7 @@ def _get_provider_token_counter(
             api_key=deployment.get("litellm_params", {}).get("api_key"),
         )
 
-        # Switch case pattern using existing get_provider_model_info
+        # Switch case pattern using get_provider_token_counter_model_info
         from litellm.utils import ProviderConfigManager
 
         # Convert string provider to LlmProviders enum
@@ -14896,7 +14896,7 @@ def _get_provider_token_counter(
         # Add more provider mappings as needed
 
         if llm_provider_enum not in _PROVIDERS_WITH_LISTING_ONLY_MODEL_INFO:
-            provider_model_info: Final = ProviderConfigManager.get_provider_model_info(
+            provider_model_info: Final = ProviderConfigManager.get_provider_token_counter_model_info(
                 model=full_model, provider=llm_provider_enum
             )
             if provider_model_info is not None:
