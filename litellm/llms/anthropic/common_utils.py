@@ -3242,6 +3242,7 @@ _HOSTED_CALL_TOOL_IDS: Final = (
     ("web_search_calls", _hosted_web_call_tool_id),
     ("code_interpreter_results", _code_interpreter_call_tool_id),
     ("tool_results", _tool_result_tool_use_id),
+    ("web_search_results", _tool_result_tool_use_id),
 )
 
 

@@ -4657,10 +4657,19 @@ def test_denied_server_tool_calls_leave_their_results_and_their_keyed_web_fetch_
         call_id: build_web_search_call(call_id, {"url": "https://example.com/"}, None, tool_name="web_fetch").model_dump()
         for call_id in ("srvtoolu_01Fetch", "srvtoolu_02Fetch")
     }
+    fetched_pages: Final = [
+        {"type": "web_fetch_tool_result", "tool_use_id": call_id, "content": {"url": "https://example.com/"}}
+        for call_id in ("srvtoolu_01Fetch", "srvtoolu_02Fetch")
+    ]
     message: Final = Message(
         role="assistant",
         content="Done.",
-        provider_specific_fields={"server_tool_calls": calls, "tool_results": results, "web_search_calls": fetches},
+        provider_specific_fields={
+            "server_tool_calls": calls,
+            "tool_results": results,
+            "web_search_calls": fetches,
+            "web_search_results": fetched_pages,
+        },
     )
 
     without_anthropic_server_tool_calls(message, frozenset({"srvtoolu_01Cat", "srvtoolu_01Fetch"}))
@@ -4669,6 +4678,7 @@ def test_denied_server_tool_calls_leave_their_results_and_their_keyed_web_fetch_
         "server_tool_calls": [calls[1], calls[3]],
         "tool_results": results[1:],
         "web_search_calls": {"srvtoolu_02Fetch": fetches["srvtoolu_02Fetch"]},
+        "web_search_results": fetched_pages[1:],
     }
 
 
