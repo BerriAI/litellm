@@ -1,7 +1,7 @@
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, Protocol
 
-import orjson
+import meteorjson
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import has_attributes
@@ -37,8 +37,8 @@ def video_reference_to_id(video_ref: object) -> str:
     if not isinstance(video_ref, str):
         return ""
     try:
-        parsed_ref: Final = _DECODED_JSON.validate_python(orjson.loads(video_ref))
-    except orjson.JSONDecodeError:
+        parsed_ref: Final = _DECODED_JSON.validate_python(meteorjson.loads(video_ref))
+    except meteorjson.JSONDecodeError:
         return video_ref
     return parsed_ref.get("id", "") if isinstance(parsed_ref, dict) else video_ref
 
@@ -51,7 +51,7 @@ def get_custom_provider_from_data(data: Mapping[str, object]) -> object:
     extra_body = data.get("extra_body")
     if isinstance(extra_body, str):
         try:
-            parsed_extra_body: Final = _DECODED_JSON.validate_python(orjson.loads(extra_body))
+            parsed_extra_body: Final = _DECODED_JSON.validate_python(meteorjson.loads(extra_body))
             if isinstance(parsed_extra_body, dict):
                 extra_body = parsed_extra_body
         except Exception:

@@ -19,17 +19,18 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm import TranscriptionResponse, model_cost
-from litellm.constants import REALTIME_METERED_USAGE_KEY, REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY
+from litellm.constants import REALTIME_METERED_USAGE_KEY, REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY, ZOOM_AI_BYOL_LLM_KEY
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
 from litellm.cost.realtime.calculator import RealtimeAPITokenUsageProcessor
 from litellm.cost.realtime.calculator import ResponsesWebSocketTokenUsageProcessor
 from litellm.cost.batch.calculator import batch_cost_calculator
 from litellm.cost.entry import completion_cost
+from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.cost.dispatch import cost_per_token
 from litellm.cost.realtime.calculator import handle_realtime_stream_cost_calculation
 from litellm.cost.entry import response_cost_calculator
-from litellm.cost.shared.utils import parse_prompt_tokens_details
+from litellm.cost.shared.token_details import parse_prompt_tokens_details
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.fallback_generalizations import (
     get_fallback_generalization_rules,
@@ -2385,6 +2386,319 @@ def test_image_cost_records_the_input_and_output_costs(
     assert breakdown.get("output_cost") == pytest.approx(expected_output)
 
 
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+def test_image_deployment_per_token_prices_bill_usage_whatever_the_model_is_named(
+    _local_model_cost_map: None, provider: str
+) -> None:
+    input_cost_per_token: Final = 5e-6
+    output_cost_per_token: Final = 3e-5
+    usage: Final = ImageUsage(
+        input_tokens=11,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=11, image_tokens=0),
+        output_tokens=186,
+        total_tokens=197,
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=usage),
+        model=f"{provider}/vendor-image-model",
+        custom_llm_provider=provider,
+        call_type="image_generation",
+        custom_pricing=True,
+        litellm_logging_obj=SimpleNamespace(
+            litellm_params={
+                "metadata": {
+                    "model_info": {
+                        "input_cost_per_token": input_cost_per_token,
+                        "output_cost_per_token": output_cost_per_token,
+                    }
+                }
+            }
+        ),
+    )
+
+    assert cost == pytest.approx(11 * input_cost_per_token + 186 * output_cost_per_token)
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+def test_image_deployment_with_token_and_pixel_prices_bills_pixels_when_usage_is_all_zero(
+    _local_model_cost_map: None, provider: str
+) -> None:
+    input_cost_per_pixel: Final = 2e-8
+    zero_usage: Final = ImageUsage(
+        input_tokens=0,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=0, image_tokens=0),
+        output_tokens=0,
+        total_tokens=0,
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=zero_usage),
+        model=f"{provider}/vendor-image-model",
+        custom_llm_provider=provider,
+        call_type="image_generation",
+        size="1024x1024",
+        custom_pricing=True,
+        litellm_logging_obj=SimpleNamespace(
+            litellm_params={
+                "metadata": {
+                    "model_info": {
+                        "input_cost_per_token": 5e-6,
+                        "output_cost_per_token": 3e-5,
+                        "input_cost_per_pixel": input_cost_per_pixel,
+                    }
+                }
+            }
+        ),
+    )
+
+    assert cost == pytest.approx(1024 * 1024 * input_cost_per_pixel)
+
+
+def test_token_priced_azure_dall_e_3_deployment_with_all_zero_usage_bills_its_cost_map_image_price(
+    _local_model_cost_map: None,
+) -> None:
+    zero_usage: Final = ImageUsage(
+        input_tokens=0,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=0, image_tokens=0),
+        output_tokens=0,
+        total_tokens=0,
+    )
+
+    def dall_e_3_cost(deployment_model_info: dict[str, float]) -> float:
+        return completion_cost(
+            completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=zero_usage),
+            model="azure/dall-e-3",
+            custom_llm_provider="azure",
+            call_type="image_generation",
+            size="1024x1024",
+            custom_pricing=True,
+            litellm_logging_obj=SimpleNamespace(litellm_params={"metadata": {"model_info": deployment_model_info}}),
+        )
+
+    cost_map_price: Final = dall_e_3_cost({})
+
+    assert cost_map_price > 0
+    assert dall_e_3_cost({"input_cost_per_token": 5e-6, "output_cost_per_token": 3e-5}) == pytest.approx(cost_map_price)
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+def test_image_deployment_with_token_and_per_image_prices_bills_per_image_when_only_total_tokens_is_set(
+    _local_model_cost_map: None, provider: str
+) -> None:
+    output_cost_per_image: Final = 0.04
+    usage_with_only_a_total: Final = ImageUsage(
+        input_tokens=0,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=0, image_tokens=0),
+        output_tokens=0,
+        total_tokens=197,
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=usage_with_only_a_total),
+        model=f"{provider}/vendor-image-model",
+        custom_llm_provider=provider,
+        call_type="image_generation",
+        custom_pricing=True,
+        litellm_logging_obj=SimpleNamespace(
+            litellm_params={
+                "metadata": {
+                    "model_info": {
+                        "input_cost_per_token": 5e-6,
+                        "output_cost_per_token": 3e-5,
+                        "output_cost_per_image": output_cost_per_image,
+                    }
+                }
+            }
+        ),
+    )
+
+    assert cost == pytest.approx(output_cost_per_image)
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+def test_image_deployment_with_an_input_token_rate_bills_per_image_when_usage_has_only_output_tokens(
+    _local_model_cost_map: None, provider: str
+) -> None:
+    output_cost_per_image: Final = 0.04
+    usage_with_only_output_tokens: Final = ImageUsage(
+        input_tokens=0,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=0, image_tokens=0),
+        output_tokens=186,
+        total_tokens=186,
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=usage_with_only_output_tokens),
+        model=f"{provider}/vendor-image-model",
+        custom_llm_provider=provider,
+        call_type="image_generation",
+        custom_pricing=True,
+        litellm_logging_obj=SimpleNamespace(
+            litellm_params={
+                "metadata": {
+                    "model_info": {
+                        "input_cost_per_token": 5e-6,
+                        "output_cost_per_image": output_cost_per_image,
+                    }
+                }
+            }
+        ),
+    )
+
+    assert cost == pytest.approx(output_cost_per_image)
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+def test_image_deployment_with_zero_token_rates_bills_its_per_image_price(
+    _local_model_cost_map: None, provider: str
+) -> None:
+    output_cost_per_image: Final = 0.04
+    usage: Final = ImageUsage(
+        input_tokens=11,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=11, image_tokens=0),
+        output_tokens=186,
+        total_tokens=197,
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=usage),
+        model=f"{provider}/vendor-image-model",
+        custom_llm_provider=provider,
+        call_type="image_generation",
+        custom_pricing=True,
+        litellm_logging_obj=SimpleNamespace(
+            litellm_params={
+                "metadata": {
+                    "model_info": {
+                        "input_cost_per_token": 0.0,
+                        "output_cost_per_image": output_cost_per_image,
+                    }
+                }
+            }
+        ),
+    )
+
+    assert cost == pytest.approx(output_cost_per_image)
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+def test_image_deployment_per_token_prices_bill_chat_shaped_usage(_local_model_cost_map: None, provider: str) -> None:
+    input_cost_per_token: Final = 5e-6
+    output_cost_per_token: Final = 3e-5
+    response: Final = ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")])
+    response.usage = Usage(prompt_tokens=11, completion_tokens=186, total_tokens=197)
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model=f"{provider}/vendor-image-model",
+        custom_llm_provider=provider,
+        call_type="image_generation",
+        custom_pricing=True,
+        litellm_logging_obj=SimpleNamespace(
+            litellm_params={
+                "metadata": {
+                    "model_info": {
+                        "input_cost_per_token": input_cost_per_token,
+                        "output_cost_per_token": output_cost_per_token,
+                    }
+                }
+            }
+        ),
+    )
+
+    assert cost == pytest.approx(11 * input_cost_per_token + 186 * output_cost_per_token)
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+def test_image_deployment_with_only_an_image_input_rate_bills_per_image_when_input_is_all_text(
+    _local_model_cost_map: None, provider: str
+) -> None:
+    output_cost_per_image: Final = 0.04
+    text_only_usage: Final = ImageUsage(
+        input_tokens=11,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=11, image_tokens=0),
+        output_tokens=0,
+        total_tokens=11,
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=text_only_usage),
+        model=f"{provider}/vendor-image-model",
+        custom_llm_provider=provider,
+        call_type="image_generation",
+        custom_pricing=True,
+        litellm_logging_obj=SimpleNamespace(
+            litellm_params={
+                "metadata": {
+                    "model_info": {
+                        "input_cost_per_image_token": 1e-5,
+                        "output_cost_per_image": output_cost_per_image,
+                    }
+                }
+            }
+        ),
+    )
+
+    assert cost == pytest.approx(output_cost_per_image)
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+def test_image_deployment_priced_from_usage_reports_its_input_and_output_token_costs(provider: str) -> None:
+    input_cost_per_token: Final = 5e-6
+    output_cost_per_token: Final = 3e-5
+    usage: Final = ImageUsage(
+        input_tokens=11,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=11, image_tokens=0),
+        output_tokens=186,
+        total_tokens=197,
+    )
+    reported: Final[list[tuple[float, float]]] = []  # mutable-ok: collects what the calculator reports
+
+    cost: Final = CostCalculatorUtils.route_image_generation_cost_calculator(
+        model="vendor-image-model",
+        completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=usage),
+        custom_llm_provider=provider,
+        model_info={"input_cost_per_token": input_cost_per_token, "output_cost_per_token": output_cost_per_token},
+        report_token_cost=lambda input_cost, output_cost, _breakdown: reported.append((input_cost, output_cost)),
+    )
+
+    assert reported == [(pytest.approx(11 * input_cost_per_token), pytest.approx(186 * output_cost_per_token))], (
+        reported
+    )
+    assert cost == pytest.approx(11 * input_cost_per_token + 186 * output_cost_per_token)
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+def test_image_deployment_with_an_input_token_rate_and_a_per_image_price_bills_per_image(
+    _local_model_cost_map: None, provider: str
+) -> None:
+    output_cost_per_image: Final = 0.04
+    usage: Final = ImageUsage(
+        input_tokens=11,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=11, image_tokens=0),
+        output_tokens=186,
+        total_tokens=197,
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=usage),
+        model=f"{provider}/vendor-image-model",
+        custom_llm_provider=provider,
+        call_type="image_generation",
+        custom_pricing=True,
+        litellm_logging_obj=SimpleNamespace(
+            litellm_params={
+                "metadata": {
+                    "model_info": {"input_cost_per_token": 5e-6, "output_cost_per_image": output_cost_per_image}
+                }
+            }
+        ),
+    )
+
+    assert cost == pytest.approx(output_cost_per_image)
+
+
 def test_completion_cost_image_generation_ignores_deployment_model_info_without_custom_pricing(
     _local_model_cost_map: None,
 ) -> None:
@@ -2595,6 +2909,35 @@ def _transcription_lasting(seconds: float | None, response_ms: float = 2000) -> 
             id="rerank-per-query",
         ),
         pytest.param(
+            "cohere/rerank-v5.0-pro",
+            {"input_cost_per_token": 3e-6},
+            "rerank",
+            lambda: RerankResponse(id="rerank", results=[], meta={"billed_units": {"input_tokens": 42}}),
+            "",
+            42 * 3e-6,
+            id="rerank-per-token-cohere",
+        ),
+        pytest.param(
+            "azure_ai/cohere-rerank-v5-pro",
+            {"input_cost_per_token": 3e-6},
+            "rerank",
+            lambda: RerankResponse(id="rerank", results=[], meta={"billed_units": {"input_tokens": 42}}),
+            "",
+            42 * 3e-6,
+            id="rerank-per-token-azure-ai",
+        ),
+        pytest.param(
+            "cohere/rerank-v4.0-pro",
+            {"input_cost_per_query": 0.0125, "input_cost_per_token": 3e-6},
+            "rerank",
+            lambda: RerankResponse(
+                id="rerank", results=[], meta={"billed_units": {"search_units": 2, "input_tokens": 42}}
+            ),
+            "",
+            2 * 0.0125,
+            id="rerank-per-query-wins-over-per-token",
+        ),
+        pytest.param(
             "mistral/mistral-ocr-latest",
             {"ocr_cost_per_page": 0.01, "input_cost_per_token": 1e-6},
             "ocr",
@@ -2689,6 +3032,118 @@ def test_cross_provider_deployment_takes_the_discount_of_the_provider_serving_th
     )
 
     assert cost == pytest.approx((1000 * 2e-6 + 200 * 8e-6) * 0.5)
+
+
+def test_image_generation_cost_takes_the_provider_discount_then_margin(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openai/discounted-image-model",
+        {"mode": "image_generation", "litellm_provider": "openai", "output_cost_per_image": 0.5},
+    )
+    monkeypatch.setattr(litellm, "cost_discount_config", {"openai": 0.1})
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": 0.2})
+
+    logger: Final = Logging(
+        model="discounted-image-model",
+        messages=[],
+        stream=False,
+        call_type="image_generation",
+        start_time=datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="image-discount-test",
+        function_id="image-discount-test",
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(url="https://example.com/img.png")]),
+        model="discounted-image-model",
+        custom_llm_provider="openai",
+        call_type="image_generation",
+        litellm_logging_obj=logger,
+    )
+
+    assert cost == pytest.approx(0.5 * 0.9 * 1.2)
+
+    breakdown: Final = logger.cost_breakdown
+    assert breakdown is not None
+    assert {
+        field: breakdown.get(field)
+        for field in (
+            "total_cost",
+            "original_cost",
+            "discount_percent",
+            "discount_amount",
+            "margin_percent",
+            "margin_total_amount",
+        )
+    } == pytest.approx(
+        {
+            "total_cost": cost,
+            "original_cost": 0.5,
+            "discount_percent": 0.1,
+            "discount_amount": 0.5 * 0.1,
+            "margin_percent": 0.2,
+            "margin_total_amount": 0.5 * 0.9 * 0.2,
+        }
+    )
+
+
+def test_video_generation_cost_takes_the_provider_discount_then_margin(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openai/discounted-video-model",
+        {"mode": "video_generation", "litellm_provider": "openai", "output_cost_per_video_per_second": 0.25},
+    )
+    monkeypatch.setattr(litellm, "cost_discount_config", {"openai": 0.1})
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": 0.2})
+
+    logger: Final = Logging(
+        model="discounted-video-model",
+        messages=[],
+        stream=False,
+        call_type="create_video",
+        start_time=datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="video-discount-test",
+        function_id="video-discount-test",
+    )
+
+    cost: Final = completion_cost(
+        completion_response=VideoObject(
+            id="video_1", object="video", status="queued", model="discounted-video-model", usage={"duration_seconds": 4}
+        ),
+        model="discounted-video-model",
+        custom_llm_provider="openai",
+        call_type="create_video",
+        litellm_logging_obj=logger,
+    )
+
+    assert cost == pytest.approx(4 * 0.25 * 0.9 * 1.2)
+
+    breakdown: Final = logger.cost_breakdown
+    assert breakdown is not None
+    assert {
+        field: breakdown.get(field)
+        for field in (
+            "total_cost",
+            "original_cost",
+            "discount_percent",
+            "discount_amount",
+            "margin_percent",
+            "margin_total_amount",
+        )
+    } == pytest.approx(
+        {
+            "total_cost": cost,
+            "original_cost": 4 * 0.25,
+            "discount_percent": 0.1,
+            "discount_amount": 4 * 0.25 * 0.1,
+            "margin_percent": 0.2,
+            "margin_total_amount": 4 * 0.25 * 0.9 * 0.2,
+        }
+    )
 
 
 @pytest.mark.parametrize("declared_provider", (None, "azure"))
@@ -3079,6 +3534,28 @@ def test_rerank_cost_prefers_caller_set_prices_over_the_reported_cost(
     model: str, pricing: dict[str, object], expected: float, _priced_test_reranker: None
 ) -> None:
     assert _rerank_cost(_provider_usage_rerank({"cost": 0.5}), model, **pricing) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("billed_units", "billed_queries"),
+    [
+        pytest.param({"search_units": 0}, 0, id="reported-zero"),
+        pytest.param({"search_units": 4}, 4, id="reported-four"),
+        pytest.param({"search_units": None}, 1, id="null-count"),
+        pytest.param({}, 1, id="omitted-count"),
+    ],
+)
+def test_rerank_caller_set_output_price_bills_a_reported_zero_search_units_as_no_queries(
+    billed_units: dict[str, int | None], billed_queries: int, _priced_test_reranker: None
+) -> None:
+    output_price: Final = 0.01
+
+    cost: Final = _rerank_cost(
+        RerankResponse(id="rerank-zero-units", results=[], meta={"billed_units": billed_units}),
+        custom_cost_per_token={"input_cost_per_token": 0.0, "output_cost_per_token": output_price},
+    )
+
+    assert cost == pytest.approx(billed_queries * output_price), f"billed_units={billed_units}"
 
 
 @pytest.mark.parametrize("usage", [None, {"search_units": _SEARCH_UNITS}, {"cost": "n/a"}])
@@ -3514,7 +3991,7 @@ def test_gemini_25_explicit_caching_cost_direct_usage():
     This test reproduces the issue from #11156 where cached tokens should receive
     a 75% discount.
     """
-    from litellm.cost.shared.utils import generic_cost_per_token
+    from litellm.cost.shared.token_cost import generic_cost_per_token
     from litellm.types.utils import (
         CompletionTokensDetailsWrapper,
         PromptTokensDetailsWrapper,
@@ -3580,7 +4057,7 @@ def test_azure_ai_cache_cost_calculation(_local_model_cost_map):
     will have their cache_creation_input_token_cost and cache_read_input_token_cost
     applied correctly.
     """
-    from litellm.cost.shared.utils import generic_cost_per_token
+    from litellm.cost.shared.token_cost import generic_cost_per_token
     from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 
     # Register a custom azure_ai model with cache pricing
@@ -12946,6 +13423,117 @@ def test_xai_realtime_bills_text_messages(_xai_voice_test_model: None) -> None:
     )
 
     assert cost == pytest.approx(30 * 0.0013333333333333333 + 0.004)
+
+
+def test_zoom_ai_voice_agent_bills_session_time_without_its_transcriptions(_local_model_cost_map: None) -> None:
+    start_time: Final = datetime.datetime(2025, 1, 1)
+
+    cost: Final = handle_realtime_stream_cost_calculation(
+        results=_live_session_results(
+            {"type": "session.created", "session": {"model": "voice-agent"}},
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "transcript": "What is the capital of France?",
+                "usage": {"type": "duration", "seconds": 2.592},
+            },
+            {"type": "response.done", "response": {"usage": {"input_tokens": 49, "output_tokens": 8}}},
+        ),
+        combined_usage_object=Usage(prompt_tokens=49, completion_tokens=8, total_tokens=57),
+        custom_llm_provider="zoom_ai",
+        litellm_model_name="voice-agent",
+        litellm_logging_obj=_live_logging_object(start_time, start_time + datetime.timedelta(seconds=90)),
+    )
+
+    assert cost == pytest.approx(90 * litellm.model_cost["zoom_ai/voice-agent"]["input_cost_per_second"])
+
+
+def test_zoom_ai_voice_agent_bills_the_tier_the_session_reports(_local_model_cost_map: None) -> None:
+    start_time: Final = datetime.datetime(2025, 1, 1)
+    byol_rate: Final = litellm.model_cost["zoom_ai/voice-agent-byol"]["input_cost_per_second"]
+    assert byol_rate != litellm.model_cost["zoom_ai/voice-agent"]["input_cost_per_second"]
+
+    cost: Final = handle_realtime_stream_cost_calculation(
+        results=_live_session_results({"type": "session.created", "session": {"model": "voice-agent-byol"}}),
+        combined_usage_object=Usage(),
+        custom_llm_provider="zoom_ai",
+        litellm_model_name="voice-agent",
+        litellm_logging_obj=_live_logging_object(start_time, start_time + datetime.timedelta(seconds=90)),
+    )
+
+    assert cost == pytest.approx(90 * byol_rate)
+
+
+def test_zoom_ai_byol_session_also_bills_the_llm_tokens_at_the_byol_model_rates(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "byol-test-llm",
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-06, "output_cost_per_token": 4e-06},
+    )
+    litellm.get_model_info.cache_clear()
+    start_time: Final = datetime.datetime(2025, 1, 1)
+    logging_obj: Final = _live_logging_object(start_time, start_time + datetime.timedelta(seconds=90))
+    logging_obj.model_call_details[ZOOM_AI_BYOL_LLM_KEY] = "openai/byol-test-llm"
+
+    cost: Final = handle_realtime_stream_cost_calculation(
+        results=_live_session_results(
+            {"type": "session.created", "session": {"model": "voice-agent-byol"}},
+            {"type": "response.done", "response": {"usage": {"input_tokens": 36, "output_tokens": 12}}},
+        ),
+        combined_usage_object=Usage(prompt_tokens=36, completion_tokens=12, total_tokens=48),
+        custom_llm_provider="zoom_ai",
+        litellm_model_name="voice-agent-byol",
+        litellm_logging_obj=logging_obj,
+    )
+
+    assert cost == pytest.approx(
+        90 * litellm.model_cost["zoom_ai/voice-agent-byol"]["input_cost_per_second"] + 36 * 1e-06 + 12 * 4e-06
+    )
+
+
+@pytest.mark.parametrize(
+    ("custom_rates", "llm_token_cost"),
+    (
+        ({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}, 0.0),
+        ({"input_cost_per_token": 2e-06, "output_cost_per_token": 5e-06}, 36 * 2e-06 + 12 * 5e-06),
+        ({}, 36 * 1e-06 + 12 * 4e-06),
+    ),
+)
+def test_zoom_ai_byol_custom_token_rates_win_over_the_byol_model_rates(
+    _local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    custom_rates: dict[str, float],
+    llm_token_cost: float,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "byol-test-llm",
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-06, "output_cost_per_token": 4e-06},
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "zoom-byol-deployment",
+        {"litellm_provider": "zoom_ai", "mode": "realtime", "input_cost_per_second": 0.001, **custom_rates},
+    )
+    litellm.get_model_info.cache_clear()
+    start_time: Final = datetime.datetime(2025, 1, 1)
+    logging_obj: Final = _live_logging_object(start_time, start_time + datetime.timedelta(seconds=90))
+    logging_obj.model_call_details[ZOOM_AI_BYOL_LLM_KEY] = "openai/byol-test-llm"
+
+    cost: Final = handle_realtime_stream_cost_calculation(
+        results=_live_session_results(
+            {"type": "session.created", "session": {"model": "voice-agent-byol"}},
+            {"type": "response.done", "response": {"usage": {"input_tokens": 36, "output_tokens": 12}}},
+        ),
+        combined_usage_object=Usage(prompt_tokens=36, completion_tokens=12, total_tokens=48),
+        custom_llm_provider="zoom_ai",
+        litellm_model_name="voice-agent-byol",
+        litellm_logging_obj=logging_obj,
+        custom_pricing_model="zoom-byol-deployment",
+    )
+
+    assert cost == pytest.approx(90 * 0.001 + llm_token_cost)
 
 
 def test_xai_realtime_missing_rates_bills_nothing(_local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch) -> None:

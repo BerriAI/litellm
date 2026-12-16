@@ -11,6 +11,7 @@ from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS, PROXY_DB_LOOKUP_DE
 from litellm.integrations.lens.collection import (
     UNMANAGED,
     Subject,
+    capture_off_without_a_saved_default,
     collection_state,
     decide,
     message_capture,
@@ -109,7 +110,9 @@ def lens_policy_for_auth(auth: UserAPIKeyAuth) -> LensLoggingPolicy:
     return LensLoggingPolicy(
         enabled=lens_logging_enabled(auth),
         owner_id=owner,
-        message_content=message_capture(saved) if saved is not None else None,
+        message_content=message_capture(saved)
+        if saved is not None
+        else (False if capture_off_without_a_saved_default() else None),
     )
 
 

@@ -88,6 +88,8 @@ attributes! {
     output_dbu_cost_per_token: Dbu,
     /// Embedding dimension for embedding models.
     output_vector_size: u64 as Count,
+    /// Most prompt cache breakpoints a request may carry; absent means four.
+    prompt_cache_max_breakpoints: u64 as Count,
     /// Smallest prefix the provider will actually cache; absent means the provider default applies.
     prompt_cache_min_tokens: u64 as Count,
     /// Provider-internal routing hints (e.g. bedrock_invocation_schema).
