@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import re
-import time
 import uuid
 from pathlib import Path
 from typing import Final
@@ -252,6 +251,20 @@ def _judge_spans(spans: tuple[Span, ...], judge_upstream_model: str) -> tuple[Sp
     return tuple(span for span in spans if judge_upstream_model in json.dumps(span["attributes"]))
 
 
+def _is_raw_span_quoting(span: Span, text: str) -> bool:
+    return span["name"] == "raw_gen_ai_request" and text in json.dumps(span["attributes"])
+
+
+def _chat(gateway: Gateway, model: str, call_id: str, stream: bool, headers: dict[str, str]) -> None:
+    response: Final = gateway.request(
+        "POST",
+        "/v1/chat/completions",
+        {"model": model, "messages": [{"role": "user", "content": f"hello prompt-{call_id}"}], "stream": stream},
+        headers=headers,
+    )
+    assert response.status_code == 200 and f"reply-{call_id}" in response.text, response.text
+
+
 @pytest.mark.parametrize("stream", (False, True), ids=("complete", "stream"))
 def test_a_logging_only_judge_exports_no_call_text_to_otel_under_header_redaction(
     gateway: Gateway, audit_sinks: SpanSinks, otel_audit_config: AuditConfigWriter, tmp_path: Path, stream: bool
@@ -293,22 +306,19 @@ def test_a_logging_only_judge_exports_no_call_text_to_otel_under_header_redactio
         overrides: Final = {"OTEL_EXPORTER": "http/json", "OTEL_ENDPOINT": audit_sinks.operator}
         with owned_proxy_process(gateway, tmp_path, overrides, config=config_path, workers=1) as owned:
             start, _ = recorded_spans(audit_sinks.operator)
-            response: Final = owned.gateway.request(
-                "POST",
-                "/v1/chat/completions",
-                {
-                    "model": f"chat-{identity}",
-                    "messages": [{"role": "user", "content": f"hello prompt-{identity}"}],
-                    "stream": stream,
-                },
-                headers={"litellm-enable-message-redaction": "true"},
-            )
-            assert response.status_code == 200 and f"reply-{identity}" in response.text, response.text
+            _chat(owned.gateway, f"chat-{identity}", identity, stream, {"litellm-enable-message-redaction": "true"})
             eventually(
                 lambda: _judge_spans(recorded_spans(audit_sinks.operator, start)[1], judge_upstream_model),
                 lambda spans: sum(span["name"] == "litellm_request" for span in spans) >= 2,
                 seconds=60,
             )
-            time.sleep(3)
-            judged: Final = _judge_spans(recorded_spans(audit_sinks.operator, start)[1], judge_upstream_model)
-            assert [CALL_TEXT.findall(json.dumps(span["attributes"])) for span in judged] == [[]] * len(judged), judged
+            control: Final = uuid.uuid4().hex
+            _chat(owned.gateway, f"chat-{identity}", control, False, {})
+            spans: Final = eventually(
+                lambda: recorded_spans(audit_sinks.operator, start)[1],
+                lambda spans: any(_is_raw_span_quoting(span, f"prompt-{control}") for span in spans),
+                seconds=60,
+            )
+            call_text: Final = re.compile(rf"(?:prompt|reply)-{identity}")
+            judged: Final = _judge_spans(spans, judge_upstream_model)
+            assert [call_text.findall(json.dumps(span["attributes"])) for span in judged] == [[]] * len(judged), judged
