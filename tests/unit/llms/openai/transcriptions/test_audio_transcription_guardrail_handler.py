@@ -2065,6 +2065,8 @@ class TestPIIMaskingScenario:
                 ["pick", "up", "bread,", "then", "go"],
             ),
             ("a ; b ; c", ["a;", "b;", "c"], "a ; b", "a , b", ["a,", "b;", "c"]),
+            ("pick up bread; then go", ["pick", "up", "bread;", "then", "go"], ";", ",", ["pick", "up", "bread,", "then", "go"]),
+            ("wait@# then go", ["wait@#", "then", "go"], "@#", "*", ["wait*", "then", "go"]),
             (
                 "call Dana @#$% now",
                 ["call", "Dana@#$%", "now"],
@@ -2107,7 +2109,30 @@ class TestPIIMaskingScenario:
         assert [word["word"] for word in result.words] == expected
 
     @pytest.mark.asyncio
-    async def test_a_punctuation_rewrite_keeps_the_word_glued_to_it_in_a_segment(self):
+    @pytest.mark.parametrize(
+        ("text", "captions", "old", "new", "expected"),
+        [
+            ("pick up bread ; then go", [" pick up bread; then go"], ";", ",", [" pick up bread, then go"]),
+            ("pick up bread; then go", [" pick up bread; then go"], ";", ",", [" pick up bread, then go"]),
+            (
+                "Shopping list -milk-eggs -Dana: then go",
+                [" Shopping list-milk-eggs-Dana:", " then go"],
+                "Dana",
+                "[PERSON]",
+                [" Shopping list -milk-eggs -[PERSON]:", " then go"],
+            ),
+            (
+                "Shopping list ,--milk--bread ; then go",
+                [" Shopping list,--milk--bread; then", " go"],
+                ";",
+                ",",
+                [" Shopping list ,--milk--bread, then", " go"],
+            ),
+        ],
+    )
+    async def test_a_rewrite_glued_into_a_segment_word_keeps_every_word_of_it(
+        self, text: str, captions: list[str], old: str, new: str, expected: list[str]
+    ):
         class FirstTextOnlyRewrite(CustomGuardrail):
             async def apply_guardrail(
                 self,
@@ -2116,18 +2141,22 @@ class TestPIIMaskingScenario:
                 input_type: Literal["request", "response"],
                 logging_obj: LiteLLMLoggingObj | None = None,
             ) -> GenericGuardrailAPIInputs:
-                return {"texts": [inputs["texts"][0].replace(";", ",")]}
+                return {"texts": [inputs["texts"][0].replace(old, new)]}
 
         response: Final = TranscriptionResponse(
-            text="pick up bread ; then go",
-            segments=[{"id": 0, "start": 0.0, "end": 2.0, "text": " pick up bread; then go"}],
+            text=text,
+            segments=[
+                {"id": index, "start": float(index), "end": index + 1.0, "text": caption}
+                for index, caption in enumerate(captions)
+            ],
         )
 
         result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
-            response, FirstTextOnlyRewrite(guardrail_name="first_text_punctuation_rewrite")
+            response, FirstTextOnlyRewrite(guardrail_name="first_text_glued_rewrite")
         )
 
-        assert [segment["text"] for segment in result.segments] == [" pick up bread, then go"]
+        assert result.text == text.replace(old, new)
+        assert [segment["text"] for segment in result.segments] == expected
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2164,7 +2193,7 @@ class TestPIIMaskingScenario:
                 "abc@#$%",
                 ["รหัสผ่านคือ[SECRET]", "", "", "", "", "ขอบคุณ"],
             ),
-            ("รหัสคือ @#$% ขอบคุณ", ("รหัส", "คือ@#$%", "ขอบคุณ"), "@#$%", ["", "", "ขอบคุณ"]),
+            ("รหัสคือ @#$% ขอบคุณ", ("รหัส", "คือ@#$%", "ขอบคุณ"), "@#$%", ["รหัสคือ", "[SECRET]", "ขอบคุณ"]),
         ],
     )
     async def test_symbols_split_off_a_masked_word_stay_hidden_when_the_guardrail_returns_one_text(
@@ -2190,6 +2219,42 @@ class TestPIIMaskingScenario:
         )
 
         assert [word["word"] for word in result.words] == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("text", "spoken", "secret"),
+        [
+            ("密 你 是 ^^ ^^ 谢", ("密", "你", "是^^", "^^谢"), "^^"),
+            ("code is & @#$% @#$% item", ("code", "is", "&@#$%", "@#$%item"), "@#$%"),
+        ],
+    )
+    async def test_a_symbol_secret_glued_across_two_words_keeps_each_word_in_its_own_timing(
+        self, text: str, spoken: tuple[str, ...], secret: str
+    ):
+        class FirstTextOnlySecretMask(CustomGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                return {"texts": [inputs["texts"][0].replace(secret, "[SECRET]")]}
+
+        response: Final = TranscriptionResponse(
+            text=text,
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlySecretMask(guardrail_name="first_text_secret")
+        )
+
+        assert result.text == text.replace(secret, "[SECRET]")
+        assert [re.sub(r"\W|SECRET", "", word["word"]) for word in result.words] == [
+            re.sub(r"\W", "", word) for word in spoken
+        ]
+        assert not any(secret in word["word"] for word in result.words)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

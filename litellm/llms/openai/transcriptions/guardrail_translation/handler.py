@@ -402,11 +402,24 @@ def _changed(original: str, change: str) -> bool:
     return _normalized((original,)) != _normalized((change,))
 
 
+def _repunctuated(copy: str, original: str, change: str) -> str:
+    copy_lead, copy_trail = _punctuation_around(copy)
+    original_lead, original_trail = _punctuation_around(original)
+    change_lead, change_trail = _punctuation_around(change)
+    return (
+        (change_lead if copy_lead == original_lead else copy_lead)
+        + copy[len(copy_lead) : len(copy) - len(copy_trail)]
+        + (change_trail if copy_trail == original_trail else copy_trail)
+    )
+
+
 def _carried_token(copy: str, original: str, change: str) -> str:
-    if not _changed(original, change):
+    if original == change:
         return copy
     if copy == original:
         return change
+    if not _changed(original, change):
+        return _repunctuated(copy, original, change)
     if change.startswith(original):
         return copy + change.removeprefix(original)
     copy_lead, copy_trail = _punctuation_around(copy)
@@ -484,7 +497,7 @@ def _claimed_pieces(
     letter_spans: Final = _letter_spans(copies)
     copy_spans: Final = tuple(_touching(*span) for span in letter_spans)
     copy_ends: Final = tuple(end for _, end in copy_spans)
-    owners: Final = tuple(_first_overlapping(copy_spans, copy_ends, *span) for span in claimed_spans)
+    owners: Final = tuple(_first_overlapping(copy_spans, copy_ends, *_touching(*span)) for span in claimed_spans)
     owned: Final = MappingProxyType(
         {
             owner: _joined(tuple(filter(None, (change for _, (_, change) in group))))
@@ -507,12 +520,15 @@ def _resplit_span(
 ) -> tuple[str, ...]:
     original_spans: Final = _letter_spans(originals)
     claims: Final = tuple(zip(original_spans, changes))
-    changed: Final = tuple(claim for claim, original in zip(claims, originals) if _changed(original, claim[1]))
-    if any(start == end for (start, end), _ in changed):
+    changed: Final = tuple(claim for claim, original in zip(claims, originals) if original != claim[1])
+    if changed and not _letters_and_digits(copies):
         return tuple("" for _ in copies)
     boundaries: Final = frozenset((0, *(end for _, end in original_spans)))
     resplit: Final = _claimed_pieces(copies, changed, boundaries, masked)
-    pieces: Final = _claimed_pieces(copies, claims, boundaries, masked) if None in resplit else resplit
+    keeps_every_word: Final = None not in resplit and _letters_and_digits(
+        tuple(filter(None, resplit))
+    ) == _letters_and_digits(changes)
+    pieces: Final = resplit if keeps_every_word else _claimed_pieces(copies, claims, boundaries, masked)
     return tuple(piece or "" for piece in pieces)
 
 
