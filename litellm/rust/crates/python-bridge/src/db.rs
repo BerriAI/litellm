@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::UNIX_EPOCH};
 
-use litellm_db::{Call, ClientIdentity, Endpoint, Observer, Outcome, Pools, QueryEvent};
+use litellm_db::{Call, ClientIdentity, ConnectOptions, Observer, Outcome, Pools, QueryEvent};
 use litellm_db_resolve::{
     Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, REPLICA_URL, Rule, WRITER_URL,
 };
@@ -74,7 +74,7 @@ impl Observer for PythonEvents {
 
 /// The Rust pool's endpoint for the url Prisma connects with.
 #[pyclass(frozen, name = "DatabaseEndpoint")]
-pub(crate) struct DatabaseEndpoint(Endpoint);
+pub(crate) struct DatabaseEndpoint(ConnectOptions);
 
 #[pymethods]
 impl DatabaseEndpoint {
@@ -121,8 +121,8 @@ impl DatabaseEndpoint {
 
 #[pyclass(frozen)]
 pub(crate) struct RustDatabase {
-    writer_endpoint: Endpoint,
-    reader_endpoint: Option<Endpoint>,
+    writer_endpoint: ConnectOptions,
+    reader_endpoint: Option<ConnectOptions>,
     pools: Pools,
     events: Arc<dyn Observer>,
 }
@@ -131,17 +131,29 @@ pyo3::create_exception!(
     _rust,
     RustDatabaseFailure,
     pyo3::exceptions::PyException,
-    "A native database operation failed. The kind attribute is litellm-db's ErrorKind, and unavailable and requeue_safe are the error's is_unavailable and is_requeue_safe."
+    "A native database operation failed. The kind attribute is litellm-db's ErrorKind, and unavailable, requeue_safe and tls_rejected are the error's is_unavailable, is_requeue_safe and is_tls_rejection."
 );
+
+const TRAILING_DOT_GUIDANCE: &str = "The server certificate names the host with a trailing dot, which hostname verification never matches. Reissue it with the host name the database URL dials, without the trailing dot";
+
+fn failure_message(error: &litellm_db::Error) -> String {
+    let report = litellm_error::Report::new(error);
+    if error.certificate_names_host_with_trailing_dot() {
+        format!("{report}. {TRAILING_DOT_GUIDANCE}")
+    } else {
+        report.to_string()
+    }
+}
 
 pub(crate) fn map_error(error: litellm_db::Error) -> PyErr {
     let kind: &'static str = error.kind().into();
-    let failure = RustDatabaseFailure::new_err(litellm_error::Report::new(&error).to_string());
+    let failure = RustDatabaseFailure::new_err(failure_message(&error));
     let decided = Python::attach(|py| {
         let value = failure.value(py);
         value.setattr("kind", kind)?;
         value.setattr("unavailable", error.is_unavailable())?;
-        value.setattr("requeue_safe", error.is_requeue_safe())
+        value.setattr("requeue_safe", error.is_requeue_safe())?;
+        value.setattr("tls_rejected", error.is_tls_rejection())
     });
     match decided {
         Ok(()) => failure,
@@ -157,7 +169,7 @@ impl RustDatabase {
             && self
                 .reader_endpoint
                 .as_ref()
-                .is_none_or(Endpoint::names_statements);
+                .is_none_or(ConnectOptions::names_statements);
         Ok(litellm_repositories::Database::new(
             self.pools.clone(),
             Arc::clone(&self.events),
@@ -191,22 +203,18 @@ impl RustDatabase {
     }
 
     fn set_writer_password(&self, password: String) {
-        self.pools.writer().set_connect_options(
-            self.writer_endpoint
-                .with_password(SecretValue::new(password))
-                .connect_options(),
-        );
+        let endpoint = self
+            .writer_endpoint
+            .with_password(SecretValue::new(password));
+        self.pools.writer().set_connect_options((&endpoint).into());
     }
 
     fn set_reader_password(&self, password: String) -> PyResult<()> {
         let (Some(endpoint), Some(pool)) = (&self.reader_endpoint, self.pools.reader_pool()) else {
             return Err(PyValueError::new_err("no read replica is configured"));
         };
-        pool.set_connect_options(
-            endpoint
-                .with_password(SecretValue::new(password))
-                .connect_options(),
-        );
+        let endpoint = endpoint.with_password(SecretValue::new(password));
+        pool.set_connect_options((&endpoint).into());
         Ok(())
     }
 
@@ -225,6 +233,7 @@ impl RustDatabase {
                     litellm_db::within(socket_timeout, litellm_db::health_check(&pools)),
                 )
                 .await
+                .map(drop)
             }),
             map_error,
         )
@@ -240,5 +249,44 @@ impl RustDatabase {
             },
             |error: PyErr| error,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use rstest::rstest;
+    use rustls::{CertificateError, pki_types::ServerName};
+
+    use super::{TRAILING_DOT_GUIDANCE, failure_message};
+
+    fn name_mismatch(dialed: &str, presented: &str) -> litellm_db::Error {
+        let expected = ServerName::try_from(dialed).expect("a DNS name").to_owned();
+        litellm_db::Error::from(sqlx::Error::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(CertificateError::NotValidForNameContext {
+                expected,
+                presented: vec![format!("DnsName({presented:?})")],
+            }),
+        )))
+    }
+
+    #[rstest]
+    #[case::trailing_dot(name_mismatch("db.example.com.", "db.example.com."), true)]
+    #[case::another_host(name_mismatch("db.example.com", "other.example.com"), false)]
+    #[case::pool_timeout(litellm_db::Error::from(sqlx::Error::PoolTimedOut), false)]
+    fn suggests_reissuing_only_a_trailing_dot_certificate(
+        #[case] error: litellm_db::Error,
+        #[case] suggests_reissue: bool,
+    ) {
+        let message = failure_message(&error);
+
+        assert!(message.starts_with("database query failed"), "{message}");
+        assert_eq!(
+            message.ends_with(TRAILING_DOT_GUIDANCE),
+            suggests_reissue,
+            "{message}"
+        );
     }
 }

@@ -1,5 +1,7 @@
 from io import BytesIO
+from os import environ
 from socket import SHUT_RD
+from ssl import create_default_context
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -137,10 +139,15 @@ def test_forwarder_header_deadline_stops_reading_the_connection():
     assert events == [("deadline", 5), ("shutdown", SHUT_RD), ("cancel",)]
 
 
-def test_forwarder_requests_ephemeral_loopback_and_shuts_down_with_context():
+def test_forwarder_requests_ephemeral_loopback_and_shuts_down_with_context(monkeypatch, tmp_path):
+    monkeypatch.setenv("SSLKEYLOGFILE", str(tmp_path / "tls-keys.log"))
     address = []
     stopped = Event()
     closed = []
+
+    def create_context_without_keylog(*, cafile):
+        assert "SSLKEYLOGFILE" not in environ
+        return create_default_context(cafile=cafile)
 
     class FakeServer(forwarder._Forwarder):
         def __init__(self, bind_address, endpoint, key, client, upstream_host, key_provider):
@@ -157,14 +164,19 @@ def test_forwarder_requests_ephemeral_loopback_and_shuts_down_with_context():
         def server_close(self):
             closed.append(self.server_port)
 
-    with forwarder.subscription_forwarder(
-        "https://gateway.example.test",
-        uuid4().hex,
-        None,
-        upstream_host=CodeAssistHost.DAILY,
-        server_factory=FakeServer,
-    ) as endpoint:
+    with (
+        patch.object(forwarder.ssl, "create_default_context", create_context_without_keylog),
+        patch.object(forwarder.httpx, "Client", wraps=httpx.Client) as client,
+        forwarder.subscription_forwarder(
+            "https://gateway.example.test",
+            uuid4().hex,
+            None,
+            upstream_host=CodeAssistHost.DAILY,
+            server_factory=FakeServer,
+        ) as endpoint,
+    ):
         parts = urlsplit(endpoint)
+        assert client.call_args.kwargs["verify"].keylog_filename is None
         assert address == [("127.0.0.1", 0)]
         assert (parts.hostname, parts.port, len(parts.path)) == ("127.0.0.1", 12345, 33)
         assert not stopped.is_set()

@@ -3,7 +3,7 @@ import datetime as real_datetime
 import json
 import smtplib
 import traceback
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 import httpx
@@ -351,7 +351,11 @@ async def test_proxy_only_error_log_keeps_the_prompt_out_of_optional_params(
         ("/v1/embeddings", {"input": ""}, [{"role": "user", "content": "default-message-value"}]),
         ("/v1/images/generations", {"prompt": "PROMPT-CANARY"}, [{"role": "user", "content": "default-message-value"}]),
         ("/v1/responses", {"input": 7}, [{"role": "user", "content": "default-message-value"}]),
-        ("/v1/embeddings", {"input": {"text": "PROMPT-CANARY"}}, [{"role": "user", "content": "default-message-value"}]),
+        (
+            "/v1/embeddings",
+            {"input": {"text": "PROMPT-CANARY"}},
+            [{"role": "user", "content": "default-message-value"}],
+        ),
         ("/v1/completions", {"prompt": [15339, 1917]}, [{"role": "user", "content": "default-message-value"}]),
         ("/v1/embeddings", {"input": [[15339, 1917], [1]]}, [{"role": "user", "content": "default-message-value"}]),
         ("/v1/responses", {"input": ["PROMPT-CANARY", 7]}, [{"role": "user", "content": "default-message-value"}]),
@@ -522,7 +526,11 @@ async def test_proxy_only_error_log_keeps_the_decision_request_as_the_logged_mes
             {**_SYSTEMONE_REQUEST, "metadata": {"headers": {"x-litellm-enable-message-redaction": "true"}}},
         ),
         ("/v1/decisions", "adecisions", {**_DECISION_REQUEST, "metadata": {"turn_off_message_logging": True}}),
-        ("/v1/systemone", "asystemone", {**_SYSTEMONE_REQUEST, "litellm_metadata": {"turn_off_message_logging": "true"}}),
+        (
+            "/v1/systemone",
+            "asystemone",
+            {**_SYSTEMONE_REQUEST, "litellm_metadata": {"turn_off_message_logging": "true"}},
+        ),
         ("/v1/responses", "aresponses", {"input": "PROMPT-CANARY", "turn_off_message_logging": True}),
         (
             "/v1/responses",
@@ -1573,6 +1581,27 @@ class TestPostCallFailureHookEstimatesDispatchedInputTokens:
         logging_obj.model_call_details = model_call_details
         return logging_obj
 
+    async def _failed_responses_prompt_tokens(
+        self, request_input: Sequence[Mapping[str, object]], request_route: str, dispatched_call_type: str | None
+    ) -> int:
+        from datetime import datetime
+
+        request_data: Final[dict[str, object]] = {
+            "litellm_logging_obj": self._logging_obj(
+                {
+                    "first_api_call_start_time": datetime.now(),
+                    "model": FAILURE_USAGE_MODEL,
+                    "messages": request_input,
+                    "call_type": "aresponses",
+                }
+            ),
+            "metadata": {},
+        }
+        await self._run(request_data, request_route=request_route, dispatched_call_type=dispatched_call_type)
+        usage: Final = request_data["combined_usage_object"]
+        assert isinstance(usage, Usage)
+        return usage.prompt_tokens
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "request_route, dispatched_call_type",
@@ -1581,22 +1610,8 @@ class TestPostCallFailureHookEstimatesDispatchedInputTokens:
     async def test_a_failed_responses_request_counts_its_input_from_the_newest_compaction_item(
         self, request_route, dispatched_call_type
     ):
-        from datetime import datetime
-
         async def prompt_tokens(request_input):
-            request_data = {
-                "litellm_logging_obj": self._logging_obj(
-                    {
-                        "first_api_call_start_time": datetime.now(),
-                        "model": FAILURE_USAGE_MODEL,
-                        "messages": request_input,
-                        "call_type": "aresponses",
-                    }
-                ),
-                "metadata": {},
-            }
-            await self._run(request_data, request_route=request_route, dispatched_call_type=dispatched_call_type)
-            return request_data["combined_usage_object"].prompt_tokens
+            return await self._failed_responses_prompt_tokens(request_input, request_route, dispatched_call_type)
 
         resent = await prompt_tokens(
             [COMPACTION_INSTRUCTIONS, *COMPACTED_HISTORY, COMPACTION_ITEM, TURN_AFTER_COMPACTION]
@@ -1604,6 +1619,27 @@ class TestPostCallFailureHookEstimatesDispatchedInputTokens:
 
         assert resent == await prompt_tokens([COMPACTION_INSTRUCTIONS, COMPACTION_ITEM, TURN_AFTER_COMPACTION])
         assert resent < await prompt_tokens([COMPACTION_INSTRUCTIONS, *COMPACTED_HISTORY, TURN_AFTER_COMPACTION])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "request_route, dispatched_call_type",
+        [("/v1/responses", None), ("/cursor/chat/completions", "aresponses")],
+    )
+    async def test_a_failed_responses_request_leaves_resent_gemini_web_searches_out_of_its_input(
+        self, request_route: str, dispatched_call_type: str | None
+    ) -> None:
+        from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
+
+        searches: Final = [
+            search.model_dump() for search in gemini_web_search_calls("resp_1", ["fig tree", "plum tree"])
+        ]
+
+        async def prompt_tokens(request_input: Sequence[Mapping[str, object]]) -> int:
+            return await self._failed_responses_prompt_tokens(request_input, request_route, dispatched_call_type)
+
+        assert await prompt_tokens([*COMPACTED_HISTORY, *searches, TURN_AFTER_COMPACTION]) == await prompt_tokens(
+            [*COMPACTED_HISTORY, TURN_AFTER_COMPACTION]
+        )
 
     @pytest.mark.asyncio
     async def test_timed_out_request_estimates_input_tokens_priced_at_input_rate(self):
@@ -3268,6 +3304,231 @@ def test_a_failed_request_counts_its_instructions_even_after_logging_redacted_th
         return usage.prompt_tokens
 
     assert estimated_prompt_tokens(REDACTED_BY_LITELLM) == estimated_prompt_tokens(instructions)
+
+
+TOOL_PARAMETERS: Final = {
+    "type": "object",
+    "properties": {"record": {"type": "string", "description": "The inventory record to look up, by its full name."}},
+    "required": ["record"],
+}
+TOOL_DESCRIPTION: Final = "Looks up a record in the inventory system and returns its current state."
+
+
+@pytest.mark.parametrize(
+    ("call_type", "dispatched_input", "tools"),
+    [
+        pytest.param(
+            "acompletion",
+            ONE_USER_MESSAGE,
+            [
+                {
+                    "type": "function",
+                    "function": {"name": "lookup", "description": TOOL_DESCRIPTION, "parameters": TOOL_PARAMETERS},
+                }
+            ],
+            id="chat_completions",
+        ),
+        pytest.param(
+            "aresponses",
+            "hi",
+            [{"type": "function", "name": "lookup", "description": TOOL_DESCRIPTION, "parameters": TOOL_PARAMETERS}],
+            id="responses_text_input",
+        ),
+        pytest.param(
+            "anthropic_messages",
+            ONE_USER_MESSAGE,
+            [{"name": "lookup", "description": TOOL_DESCRIPTION, "input_schema": TOOL_PARAMETERS}],
+            id="anthropic_messages",
+        ),
+    ],
+)
+def test_a_failed_request_counts_the_tool_definitions_it_sent(
+    call_type: str, dispatched_input: object, tools: list[dict[str, object]]
+):
+    def estimated_prompt_tokens(sent_tools: list[dict[str, object]]) -> int:
+        return _failure_prompt_tokens(call_type, dispatched_input, dispatched_tools=sent_tools, requested_tools=[])
+
+    one_tool_tokens: Final = estimated_prompt_tokens(tools)
+    tool_text_tokens: Final = litellm.token_counter(model=FAILURE_USAGE_MODEL, text=TOOL_DESCRIPTION)
+
+    assert one_tool_tokens - estimated_prompt_tokens([]) >= tool_text_tokens
+    assert estimated_prompt_tokens(tools * 40) - one_tool_tokens >= 39 * tool_text_tokens
+
+
+def _failure_prompt_tokens(
+    call_type: str,
+    dispatched_input: object,
+    dispatched_tools: list[dict[str, object]],
+    requested_tools: list[dict[str, object]],
+    provider_request: dict[str, object] | None = None,
+    extra_body: dict[str, object] | None = None,
+) -> int:
+    from litellm.proxy.utils import _failure_usage_to_lift
+
+    lifted: Final = _failure_usage_to_lift(
+        model_call_details={
+            "call_type": call_type,
+            "model": FAILURE_USAGE_MODEL,
+            "messages": dispatched_input,
+            "optional_params": {
+                **({"tools": dispatched_tools} if dispatched_tools else {}),
+                **({"extra_body": extra_body} if extra_body is not None else {}),
+            },
+            **({"additional_args": {"complete_input_dict": provider_request}} if provider_request is not None else {}),
+        },
+        request_body={"tools": requested_tools} if requested_tools else {},
+        dispatched=True,
+        dispatched_call_type=call_type,
+    )
+    assert lifted is not None
+    usage: Final = lifted[0]
+    assert isinstance(usage, Usage)
+    return usage.prompt_tokens
+
+
+CHAT_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "lookup", "description": TOOL_DESCRIPTION, "parameters": TOOL_PARAMETERS},
+}
+
+
+def test_a_failed_request_does_not_count_tools_dropped_before_dispatch():
+    assert _failure_prompt_tokens(
+        "acompletion", ONE_USER_MESSAGE, dispatched_tools=[], requested_tools=[CHAT_TOOL] * 40
+    ) == _failure_prompt_tokens("acompletion", ONE_USER_MESSAGE, dispatched_tools=[], requested_tools=[])
+
+
+def test_a_failed_request_with_no_messages_still_counts_its_tool_definitions():
+    assert _failure_prompt_tokens(
+        "acompletion", [], dispatched_tools=[CHAT_TOOL], requested_tools=[]
+    ) >= litellm.token_counter(model=FAILURE_USAGE_MODEL, text=TOOL_DESCRIPTION)
+
+
+def test_a_failed_request_counts_a_history_turn_held_as_a_message_object():
+    earlier_answer: Final = "earlier answer " * 300
+    assert _failure_prompt_tokens(
+        "acompletion",
+        [*ONE_USER_MESSAGE, litellm.Message(role="assistant", content=earlier_answer)],
+        dispatched_tools=[CHAT_TOOL],
+        requested_tools=[],
+    ) >= litellm.token_counter(model=FAILURE_USAGE_MODEL, text=earlier_answer)
+
+
+RESPONSES_TOOL: Final = {
+    "type": "function",
+    "name": "lookup",
+    "description": TOOL_DESCRIPTION,
+    "parameters": TOOL_PARAMETERS,
+}
+
+
+def test_a_failed_responses_request_counts_the_tools_the_provider_received():
+    def estimated_prompt_tokens(recorded_tools: list[dict[str, object]], provider_tools: list[object]) -> int:
+        return _failure_prompt_tokens(
+            "aresponses",
+            "hi",
+            dispatched_tools=recorded_tools,
+            requested_tools=[],
+            provider_request={"input": "hi", "tools": provider_tools} if provider_tools else {"input": "hi"},
+        )
+
+    no_tool_tokens: Final = _failure_prompt_tokens("aresponses", "hi", dispatched_tools=[], requested_tools=[])
+    assert estimated_prompt_tokens([RESPONSES_TOOL] * 40, []) == no_tool_tokens
+    assert estimated_prompt_tokens([], [RESPONSES_TOOL]) - no_tool_tokens >= litellm.token_counter(
+        model=FAILURE_USAGE_MODEL, text=TOOL_DESCRIPTION
+    )
+    assert _failure_prompt_tokens(
+        "aresponses", "hi", dispatched_tools=[RESPONSES_TOOL], requested_tools=[], provider_request={}
+    ) == estimated_prompt_tokens([], [RESPONSES_TOOL])
+
+
+def test_a_failed_chat_request_counts_the_tools_its_extra_body_sent_instead():
+    def estimated_prompt_tokens(top_level_tools: list[dict[str, object]], extra_body_tools: list[object]) -> int:
+        return _failure_prompt_tokens(
+            "acompletion",
+            ONE_USER_MESSAGE,
+            dispatched_tools=top_level_tools,
+            requested_tools=[],
+            extra_body={"tools": extra_body_tools},
+        )
+
+    no_tool_tokens: Final = _failure_prompt_tokens(
+        "acompletion", ONE_USER_MESSAGE, dispatched_tools=[], requested_tools=[]
+    )
+    assert estimated_prompt_tokens([CHAT_TOOL] * 40, []) == no_tool_tokens
+    assert estimated_prompt_tokens([], [CHAT_TOOL]) - no_tool_tokens >= litellm.token_counter(
+        model=FAILURE_USAGE_MODEL, text=TOOL_DESCRIPTION
+    )
+
+
+def test_a_failed_chat_request_counts_extra_body_tools_only_when_its_provider_request_carries_them():
+    big_tools: Final = [CHAT_TOOL] * 40
+
+    def estimated_prompt_tokens(top_level_tools: list[dict[str, object]], provider_request: dict[str, object]) -> int:
+        return _failure_prompt_tokens(
+            "acompletion",
+            ONE_USER_MESSAGE,
+            dispatched_tools=top_level_tools,
+            requested_tools=[],
+            provider_request={"messages": ONE_USER_MESSAGE, **provider_request},
+            extra_body={"tools": big_tools},
+        )
+
+    def sent_directly(tools: list[dict[str, object]]) -> int:
+        return _failure_prompt_tokens("acompletion", ONE_USER_MESSAGE, dispatched_tools=tools, requested_tools=[])
+
+    assert estimated_prompt_tokens([], {}) == sent_directly([])
+    assert estimated_prompt_tokens([CHAT_TOOL], {"tools": [{"name": "lookup"}]}) == sent_directly([CHAT_TOOL])
+    assert estimated_prompt_tokens([], {"extra_body": {"tools": big_tools}}) == sent_directly(big_tools)
+    assert estimated_prompt_tokens(
+        big_tools, {"tools": big_tools, "extra_body": {"tools": [CHAT_TOOL]}}
+    ) == sent_directly([CHAT_TOOL])
+    assert estimated_prompt_tokens(big_tools, {"tools": big_tools, "extra_body": {"tools": []}}) == sent_directly([])
+
+
+def test_a_failed_request_with_a_self_referencing_tool_schema_keeps_its_message_estimate():
+    endless_schema: Final[dict[str, object]] = {"type": "object"}
+    endless_schema["properties"] = {"child": endless_schema}
+    endless_tool: Final = {"type": "function", "function": {"name": "lookup", "parameters": endless_schema}}
+
+    assert _failure_prompt_tokens(
+        "acompletion", ONE_USER_MESSAGE, dispatched_tools=[endless_tool], requested_tools=[]
+    ) >= _failure_prompt_tokens("acompletion", ONE_USER_MESSAGE, dispatched_tools=[], requested_tools=[])
+
+
+def _schema_nested(levels: int) -> dict[str, object]:
+    leaf: Final[dict[str, object]] = {"type": "string", "description": TOOL_DESCRIPTION}
+    return leaf if levels == 0 else {"type": "object", "properties": {"child": _schema_nested(levels - 1)}}
+
+
+def test_a_failed_request_estimates_a_deep_or_huge_tool_schema_from_its_text_length():
+    def tool_tokens(*tools: dict[str, object]) -> int:
+        return _failure_prompt_tokens(
+            "acompletion", ONE_USER_MESSAGE, dispatched_tools=list(tools), requested_tools=[]
+        ) - _failure_prompt_tokens("acompletion", ONE_USER_MESSAGE, dispatched_tools=[], requested_tools=[])
+
+    def tool_with(parameters: dict[str, object]) -> dict[str, object]:
+        return {"type": "function", "function": {"name": "lookup", "parameters": parameters}}
+
+    deep_tool: Final = tool_with(_schema_nested(300))
+    huge_description: Final = "a" * 2_000_000
+    assert 0 < tool_tokens(deep_tool) < 300
+    assert tool_tokens(CHAT_TOOL, deep_tool) - tool_tokens(CHAT_TOOL) == tool_tokens(deep_tool)
+    assert (
+        len(huge_description) // 8
+        < tool_tokens(tool_with({"type": "object", "description": huge_description}))
+        < len(huge_description)
+    )
+    long_enum: Final = list(range(1_000_000, 1_150_000))
+    assert len(long_enum) < tool_tokens(tool_with({"type": "integer", "enum": long_enum})) < 2 * len(long_enum) + 1000
+
+
+def test_a_deep_tool_schema_adds_no_tokens_when_token_counting_is_disabled(monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy.utils import count_request_input_tokens
+
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    deep_tool: Final = {"type": "function", "function": {"name": "lookup", "parameters": _schema_nested(300)}}
+    assert count_request_input_tokens(FAILURE_USAGE_MODEL, ONE_USER_MESSAGE, None, tools=[deep_tool]) == 0
 
 
 def test_a_timed_out_request_on_an_unmapped_model_keeps_its_row_at_zero_cost():

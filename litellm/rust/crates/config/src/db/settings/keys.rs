@@ -174,6 +174,7 @@ pub(super) const UI_SETTINGS: &[&str] = &[
     "allow_agents_for_team_admins",
     "allow_public_health_readiness_details",
     "allow_vector_stores_for_team_admins",
+    "artifacts_enabled",
     "disable_agents_for_internal_users",
     "disable_custom_api_keys",
     "disable_key_generate_for_org_admin",
@@ -182,6 +183,8 @@ pub(super) const UI_SETTINGS: &[&str] = &[
     "forward_client_headers_to_llm_api",
     "forward_llm_provider_auth_headers",
     "team_admin_editable_team_fields",
+    "team_guardrails_apply_to_all_teams",
+    "team_guardrails_resolve_os_environ",
 ];
 
 /// The `litellm_settings` keys a stored row changes: `LITELLM_SETTINGS_SAFE_DB_OVERRIDES` in

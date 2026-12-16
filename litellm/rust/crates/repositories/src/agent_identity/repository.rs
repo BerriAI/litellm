@@ -3,6 +3,7 @@
 use litellm_db::Call;
 
 use super::queries;
+use crate::database::DefaultSchema;
 use crate::{Database, Side};
 
 const UPDATE_MANY_AGENT_IDENTITIES: Call = Call {
@@ -29,9 +30,11 @@ impl AgentIdentityRepository {
         revision: &str,
     ) -> Result<bool, litellm_db::Error> {
         self.database
-            .run(UPDATE_MANY_AGENT_IDENTITIES, || async {
-                let mut session = self.database.open_session(Side::Writer).await?;
-                queries::record_authentication(session.executor(), agent_id, revision).await
+            .run(UPDATE_MANY_AGENT_IDENTITIES, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                        queries::record_authentication(db, agent_id, revision).await
+                    })
             })
             .await
     }
