@@ -13745,6 +13745,7 @@ async def _use_stored_row_with(monkeypatch: pytest.MonkeyPatch, param: str, valu
     prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_config.find_many = AsyncMock(return_value=[])
     prisma.db.litellm_config.find_first = AsyncMock(return_value=None)
+    prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
     prisma.db.litellm_credentialstable.find_many = AsyncMock(return_value=[])
     prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(side_effect=find_unique)
     prisma.db.litellm_proxymodeltable.find_many = AsyncMock(side_effect=find_many)
