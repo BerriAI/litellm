@@ -1,6 +1,7 @@
 import type { components } from "@/lib/http/schema";
 
 import type { AlertType, CallbackFormValues, SlackFormValues } from "./schema";
+import type { SlackWebhook } from "./types";
 
 type ConfigPayload = components["schemas"]["ConfigYAML"];
 
@@ -31,14 +32,25 @@ export const callbackToPayload = (formValues: CallbackFormValues, callbackName: 
 });
 
 type SlackPayload = {
-  general_settings: { alert_to_webhook_url?: Record<string, string>; alert_types?: AlertType[] };
+  general_settings: {
+    alerting?: string[];
+    alert_to_webhook_url?: Record<string, SlackWebhook>;
+    alert_types?: AlertType[];
+  };
 };
 
-type SavedSlackAlerting = {
+export type SavedSlackAlerting = {
   alertTypes: readonly AlertType[];
-  webhooks: Readonly<Record<string, string>>;
+  webhooks: Readonly<Record<string, SlackWebhook>>;
   catchAllWebhook: string;
+  destinations: readonly string[];
 };
+
+export const webhookText = (webhook: SlackWebhook | undefined): string =>
+  typeof webhook === "string" ? webhook : webhook?.join(",") ?? "";
+
+const toWebhook = (text: string): SlackWebhook =>
+  text.includes(",") ? text.split(",").map((url) => url.trim()) : text;
 
 const sameAlertTypes = (left: readonly AlertType[], right: readonly AlertType[]): boolean => {
   const leftSet = new Set(left);
@@ -50,18 +62,16 @@ const changedWebhooks = (
   webhookUrls: Omit<SlackFormValues, "activeAlerts">,
   rows: readonly AlertType[],
   { webhooks, catchAllWebhook }: SavedSlackAlerting,
-): Record<string, string> | undefined => {
+): Record<string, SlackWebhook> | undefined => {
   const typed = (key: AlertType): string => {
     const url = webhookUrls[key];
     return typeof url === "string" && url !== catchAllWebhook ? url : "";
   };
-  if (rows.every((key) => typed(key) === (webhooks[key] ?? ""))) {
+  const changed = rows.filter((key) => typed(key) !== webhookText(webhooks[key]));
+  if (changed.length === 0) {
     return undefined;
   }
-  return {
-    ...webhooks,
-    ...Object.fromEntries(rows.filter((key) => typed(key) !== "" || key in webhooks).map((key) => [key, typed(key)])),
-  };
+  return { ...webhooks, ...Object.fromEntries(changed.map((key) => [key, toWebhook(typed(key))])) };
 };
 
 export const slackToPayload = (
@@ -72,6 +82,7 @@ export const slackToPayload = (
   const webhooks = changedWebhooks(webhookUrls, rows, saved);
   return {
     general_settings: {
+      ...(saved.destinations.includes("slack") ? {} : { alerting: [...saved.destinations, "slack"] }),
       ...(webhooks === undefined ? {} : { alert_to_webhook_url: webhooks }),
       ...(sameAlertTypes(activeAlerts, saved.alertTypes) ? {} : { alert_types: activeAlerts }),
     },

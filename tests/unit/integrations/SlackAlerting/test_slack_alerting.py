@@ -912,14 +912,17 @@ async def test_send_alert_raises_when_no_webhook_url_configured(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_send_alert_uses_the_default_webhook_for_an_alert_type_saved_with_an_empty_webhook(monkeypatch):
+@pytest.mark.parametrize("saved_webhook", ["", "http***********************hall"], ids=["empty", "masked"])
+async def test_send_alert_uses_the_default_webhook_for_an_alert_type_saved_without_a_usable_webhook(
+    monkeypatch, saved_webhook
+):
     default_webhook: Final = "https://chat.example.com/hooks/default"
     exceptions_webhook: Final = "https://chat.example.com/hooks/exceptions"
     monkeypatch.setenv("SLACK_WEBHOOK_URL", default_webhook)
     monkeypatch.delenv("ALERTING_WEBHOOK_URL", raising=False)
     slack_alerting: Final = _slack_alerting_with_env_resolution()
     slack_alerting.update_values(
-        alert_to_webhook_url={AlertType.budget_alerts: "", AlertType.llm_exceptions: exceptions_webhook}
+        alert_to_webhook_url={AlertType.budget_alerts: saved_webhook, AlertType.llm_exceptions: exceptions_webhook}
     )
 
     await slack_alerting.send_alert(

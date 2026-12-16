@@ -41,13 +41,14 @@ import {
   setCallbacksCall,
 } from "./networking";
 import { LoggingCallbacksTable } from "./Settings/LoggingAndAlerts/LoggingCallbacks/LoggingCallbacksTable";
-import { callbackToForm, callbackToPayload, slackToPayload } from "./Settings/LoggingAndAlerts/LoggingCallbacks/mapper";
+import { callbackToForm, callbackToPayload, webhookText } from "./Settings/LoggingAndAlerts/LoggingCallbacks/mapper";
 import { callbackSchema, slackSchema } from "./Settings/LoggingAndAlerts/LoggingCallbacks/schema";
 import type {
   AlertType,
   CallbackFormValues,
   SlackFormValues,
 } from "./Settings/LoggingAndAlerts/LoggingCallbacks/schema";
+import { saveSlackAlerting } from "./Settings/LoggingAndAlerts/LoggingCallbacks/slackAlerting";
 import type { AlertingDestinationRow, AlertingObject } from "./Settings/LoggingAndAlerts/LoggingCallbacks/types";
 import { parseErrorMessage } from "./shared/errorUtils";
 
@@ -336,7 +337,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
   const [alerts, setAlerts] = useState<any[]>([]);
   const [selectedCallback, setSelectedCallback] = useState<string | null>(null);
   const [catchAllWebhookURL, setCatchAllWebhookURL] = useState<string>("");
-  const [alertToWebhooks, setAlertToWebhooks] = useState<Record<string, string>>({});
+  const [alertToWebhooks, setAlertToWebhooks] = useState<NonNullable<AlertingDestinationRow["alerts_to_webhook"]>>({});
   const slackForm = useZodForm(slackSchema, { defaultValues: { activeAlerts: [] } });
   const [savedAlerts, setSavedAlerts] = useState<AlertType[]>([]);
   const { setValue: setSlackValue } = slackForm;
@@ -568,24 +569,19 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
   };
 
   const handleSaveAlerts = async (values: SlackFormValues) => {
-    if (!accessToken) {
+    if (!accessToken || !userRole || !userID) {
       return;
     }
 
-    const payload = slackToPayload(values, slackAlertTypes, {
-      alertTypes: savedAlerts,
-      webhooks: alertToWebhooks,
-      catchAllWebhook: catchAllWebhookURL,
-    });
-
+    const saved = { alertTypes: savedAlerts, webhooks: alertToWebhooks, catchAllWebhook: catchAllWebhookURL };
     try {
-      await setCallbacksCall(accessToken, payload);
+      const payload = await saveSlackAlerting({ accessToken, userID, userRole }, values, slackAlertTypes, saved);
+      setSavedAlerts(values.activeAlerts);
+      setAlertToWebhooks(payload.general_settings.alert_to_webhook_url ?? alertToWebhooks);
     } catch (error) {
       toast.fromError(error);
       return;
     }
-    setSavedAlerts(values.activeAlerts);
-    setAlertToWebhooks(payload.general_settings.alert_to_webhook_url ?? alertToWebhooks);
     toast.success(t("loggingAndAlerts.alertTypes.toasts.saved"));
   };
 
@@ -716,7 +712,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
                         <Input
                           {...bindSlackWebhook(key)}
                           type="password"
-                          defaultValue={alertToWebhooks?.[key] || catchAllWebhookURL}
+                          defaultValue={webhookText(alertToWebhooks[key]) || catchAllWebhookURL}
                         />
                       </TableCell>
                     </TableRow>

@@ -13,6 +13,7 @@ from datetime import timedelta
 from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias
+from urllib.parse import urlparse
 
 import httpx
 from cachetools import TTLCache
@@ -104,6 +105,12 @@ _BudgetChatTransport: TypeAlias = Literal["webhook", "ms_teams", "slack"]
 
 def _destination_digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _is_webhook(configured: str | Sequence[str] | None) -> bool:
+    if isinstance(configured, str):
+        return urlparse(configured).scheme in ("http", "https")
+    return bool(configured)
 
 
 class _SupportsLookup(Protocol):
@@ -1290,13 +1297,7 @@ Model Info:
     def performance_alert_webhooks(self) -> tuple[str, ...]:
         if not self.alerting or "slack" not in self.alerting or AlertType.performance_alerts not in self.alert_types:
             return ()
-        configured: Final = (self.alert_to_webhook_url or {}).get(AlertType.performance_alerts)
-        destination: Final = (
-            configured
-            or self.default_webhook_url
-            or os.getenv("SLACK_WEBHOOK_URL")
-            or os.getenv("ALERTING_WEBHOOK_URL")
-        )
+        destination: Final = self._slack_webhook_url(AlertType.performance_alerts)
         if isinstance(destination, list):
             return tuple(dict.fromkeys(destination))
         return (destination,) if destination else ()
@@ -1782,11 +1783,9 @@ Model Info:
 
     def _slack_webhook_url(self, alert_type: AlertType) -> str | list[str] | None:
         configured: Final = (self.alert_to_webhook_url or {}).get(alert_type)
-        if configured:
+        if _is_webhook(configured):
             return configured
-        if self.default_webhook_url is not None:
-            return self.default_webhook_url
-        return os.getenv("SLACK_WEBHOOK_URL") or os.getenv("ALERTING_WEBHOOK_URL")
+        return self.default_webhook_url or os.getenv("SLACK_WEBHOOK_URL") or os.getenv("ALERTING_WEBHOOK_URL")
 
     def _enqueue_ms_teams_alert(self, formatted_message: str, alert_type: AlertType) -> None:
         ms_teams_webhook_url: Final = get_ms_teams_webhook_url()
