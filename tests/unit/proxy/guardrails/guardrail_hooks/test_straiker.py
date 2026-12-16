@@ -3419,3 +3419,195 @@ async def test_v3_a_logging_failure_does_not_change_the_verdict():
                 logging_obj=_logging_obj(),
             )
     assert add_entry.call_count == 2
+
+
+def _v3_envelope(session: str | None = None):
+    from litellm.types.proxy.guardrails.guardrail_hooks.straiker import StraikerWebhookRequest
+
+    return StraikerWebhookRequest.model_validate(
+        {
+            "event": {"type": "pre_call", "id": "x:request"},
+            "request": {"texts": ["hi"]},
+            "context": {"call_surface": "acompletion", "mode": ["pre_call"], "session_id": session},
+            "identity": {},
+            "application": {"source": "s"},
+        }
+    )
+
+
+def _v3_data_with_headers(headers: dict) -> dict:
+    """A request whose only session signals are the client headers given."""
+    data = _v3_request_data()
+    data["proxy_server_request"] = {"url": "http://localhost:4141/v1/messages", "headers": headers}
+    data["metadata"] = {key: value for key, value in data["metadata"].items() if key != "session_id"}
+    return data
+
+
+def test_v3_session_reads_the_clients_session_headers_in_order():
+    from litellm.proxy.guardrails.guardrail_hooks.straiker.straiker import _v3_request_body, _v3_session_id
+
+    def session(headers: dict, resolved: str | None = None) -> str | None:
+        data = _v3_data_with_headers(headers)
+        return _v3_session_id(_v3_envelope(resolved), data, _v3_request_body(data))
+
+    client = {"x-parent-session-id": "ses_ROOT", "x-session-affinity": "ses_OWN1"}
+    assert session({"x-claude-code-session-id": "cc-1", **client}, "meta-sess") == "cc-1"
+    # The parent header beats LiteLLM's own session, which beats the affinity header.
+    assert session(client, "meta-sess") == "ses_ROOT"
+    assert session(client) == "ses_ROOT"
+    assert session({"x-session-affinity": "ses_OWN1"}, "meta-sess") == "meta-sess"
+    assert session({"x-session-affinity": "ses_OWN1"}) == "ses_OWN1"
+    # A generic `x-session-id` is not read: the name is too likely to mean something else.
+    derived = session({"x-session-id": "ses_GENERIC"})
+    assert derived == session({}) and derived.startswith("litellm-")
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        # A subagent's affinity header is its own id in some client versions ...
+        {"x-session-affinity": "ses_CHILD", "x-parent-session-id": "ses_ROOT"},
+        # ... and its parent's in others, with its own id in a third header.
+        {"x-session-affinity": "ses_ROOT", "x-parent-session-id": "ses_ROOT", "x-opencode-session-id": "ses_CHILD"},
+    ],
+)
+@pytest.mark.parametrize("reverse", [False, True], ids=["as listed", "reversed"])
+def test_v3_a_subagent_joins_the_session_of_the_conversation_that_launched_it(headers, reverse):
+    """LiteLLM resolves its own session from the same headers, taking the first one shaped like
+    `x-<name>-session-id`. The parent and OpenCode's own-id header both have that shape, so its
+    pick follows the order the client sent them in. The subagent lands under its parent in
+    either order."""
+    from litellm.proxy.guardrails.guardrail_hooks.straiker.straiker import _v3_request_body, _v3_session_id
+    from litellm.proxy.litellm_pre_call_utils import get_chain_id_from_headers
+
+    sent = dict(reversed(list(headers.items()))) if reverse else headers
+    data = _v3_data_with_headers(sent)
+    resolved = get_chain_id_from_headers(sent)
+    assert _v3_session_id(_v3_envelope(resolved), data, _v3_request_body(data)) == "ses_ROOT"
+
+
+@pytest.mark.parametrize("bad", ["has spaces", "a" * 201, "ses_\u00ff\u00fe", "ses/1", 'ses"1', "main", "ses_123"])
+def test_v3_a_session_header_that_is_not_a_plain_token_is_ignored(bad):
+    from litellm.proxy.guardrails.guardrail_hooks.straiker.straiker import (
+        _v3_network,
+        _v3_request_body,
+        _v3_session_id,
+    )
+
+    def session(headers: dict) -> str | None:
+        data = _v3_data_with_headers(headers)
+        return _v3_session_id(_v3_envelope(), data, _v3_request_body(data))
+
+    assert session({"x-session-affinity": bad}) == session({})
+    assert session({"x-parent-session-id": bad, "x-session-affinity": "ses_OWN1"}) == "ses_OWN1"
+    relayed = _v3_network(
+        _v3_data_with_headers({"x-session-affinity": bad, "x-parent-session-id": bad, "x-opencode-session-id": bad})
+    )
+    assert dict(relayed) == {}
+
+
+def test_v3_the_user_agent_is_relayed_cut_and_cleaned():
+    from litellm.proxy.guardrails.guardrail_hooks.straiker.straiker import _v3_network
+
+    def user_agent(value: str) -> str | None:
+        return _v3_network(_v3_data_with_headers({"user-agent": value})).get("user_agent")
+
+    assert user_agent("pi/1.8.0 (darwin; node/v22.23.0; arm64)") == "pi/1.8.0 (darwin; node/v22.23.0; arm64)"
+    assert user_agent("agent/9 " + "x" * 300) == ("agent/9 " + "x" * 300)[:200]
+    # A header's raw bytes reach the guardrail as Latin-1 characters; none of them is relayed.
+    assert user_agent("evil/ÿþÃ 1") == "evil/??? 1"
+    assert user_agent("tab\there") == "tab?here"
+    assert _v3_network(_v3_data_with_headers({})).get("user_agent") is None
+
+
+@pytest.mark.asyncio
+async def test_v3_request_phase_carries_network_and_gateway_beside_the_body():
+    from litellm._version import version as litellm_version
+
+    g = _make_guardrail(api_key=V3_KEY)
+    g.async_handler.post.return_value = _v3_mock(V3_GATEWAY_ALLOW)
+    headers = {
+        "user-agent": "opencode/latest/2.2.5/cli",
+        "x-session-affinity": "ses_ROOT",
+        "x-parent-session-id": "ses_ROOT",
+        "x-opencode-session-id": "ses_CHILD",
+        "x-session-id": "ses_ROOT",
+    }
+    data = _v3_data_with_headers(headers)
+    await g.apply_guardrail(
+        inputs={"texts": ["hi"]}, request_data=data, input_type="request", logging_obj=_logging_obj()
+    )
+
+    payload = _posted_payload(g)
+    assert payload["network"] == {
+        "user_agent": "opencode/latest/2.2.5/cli",
+        "session_affinity": "ses_ROOT",
+        "parent_session_id": "ses_ROOT",
+        "client_session_id": "ses_CHILD",
+    }
+    assert payload["gateway"] == {"type": "litellm", "version": litellm_version}
+    assert payload["session_id"] == "ses_ROOT"
+    assert payload["messages"] == data["messages"]
+
+
+@pytest.mark.asyncio
+async def test_v3_response_phase_carries_network_and_gateway_on_the_nested_request():
+    g = _make_guardrail(api_key=V3_KEY, event_hook="post_call")
+    g.async_handler.post.return_value = _v3_mock(V3_GATEWAY_ALLOW)
+    response = ModelResponse(
+        id="chatcmpl-1",
+        model="claude-haiku-4-5-20251001",
+        object="chat.completion",
+        choices=[Choices(index=0, finish_reason="stop", message=Message(role="assistant", content="ok"))],
+        usage=Usage(prompt_tokens=8, completion_tokens=1, total_tokens=9),
+    )
+    data = _v3_data_with_headers({"user-agent": "pi/1.8.0", "x-session-affinity": "ses_OWN1"})
+    data["response"] = response
+    await g.apply_guardrail(
+        inputs={"texts": ["ok"]}, request_data=data, input_type="response", logging_obj=_logging_obj()
+    )
+
+    payload = _posted_payload(g)
+    assert payload["straiker_phase"] == "response-sync"
+    assert payload["request"]["network"] == {"user_agent": "pi/1.8.0", "session_affinity": "ses_OWN1"}
+    assert payload["request"]["gateway"]["type"] == "litellm"
+    assert "network" not in payload and "gateway" not in payload
+    assert payload["session_id"] == "ses_OWN1"
+
+
+@pytest.mark.asyncio
+async def test_v3_a_request_with_no_client_headers_sends_no_network_block():
+    g = _make_guardrail(api_key=V3_KEY)
+    g.async_handler.post.return_value = _v3_mock(V3_GATEWAY_ALLOW)
+    data = _v3_data_with_headers({})
+    await g.apply_guardrail(
+        inputs={"texts": ["hi"]}, request_data=data, input_type="request", logging_obj=_logging_obj()
+    )
+
+    payload = _posted_payload(g)
+    assert "network" not in payload
+    assert payload["gateway"]["type"] == "litellm"
+    assert payload["session_id"].startswith("litellm-")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["cc-\u00ff\u00fe", "cc 123", "c" * 201])
+async def test_v3_a_malformed_claude_code_session_header_is_dropped_and_the_request_is_scored(bad):
+    g = _make_guardrail(api_key=V3_KEY)
+    g.async_handler.post.return_value = _v3_mock(V3_GATEWAY_ALLOW)
+    data = _v3_data_with_headers({"x-claude-code-session-id": bad, "x-session-affinity": "ses_OWN1"})
+    await g.apply_guardrail(
+        inputs={"texts": ["hi"]}, request_data=data, input_type="request", logging_obj=_logging_obj()
+    )
+
+    sent = g.async_handler.post.call_args.kwargs
+    assert "x-claude-code-session-id" not in {name.lower() for name in sent["headers"]}
+    assert all(value.isascii() for value in sent["headers"].values())
+    assert _posted_payload(g)["session_id"] == "ses_OWN1"
+
+
+def test_v3_a_short_claude_code_session_header_is_still_used():
+    from litellm.proxy.guardrails.guardrail_hooks.straiker.straiker import _v3_request_body, _v3_session_id
+
+    data = _v3_data_with_headers({"x-claude-code-session-id": "cc-1", "x-session-affinity": "ses_OWN1"})
+    assert _v3_session_id(_v3_envelope(), data, _v3_request_body(data)) == "cc-1"
