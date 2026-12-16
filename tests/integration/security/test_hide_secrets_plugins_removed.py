@@ -882,6 +882,24 @@ def test_bundled_detector_given_a_plugin_file_that_defines_another_selected_name
         )
 
 
+def test_bundled_detector_name_defined_inside_a_block_of_its_own_plugin_file_uses_that_file(tmp_path: Path) -> None:
+    plugin: Final = tmp_path / "nested.py"
+    plugin.write_text(
+        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n"
+        "if True:\n\n    class GitHubTokenCustomDetector(RegexBasedDetector):\n"
+        "        secret_type = 'Own Token'\n        denylist = (re.compile(r'owntok_[0-9a-f]{20}'),)\n"
+    )
+    nested: Final = Variant(
+        "hs-github-nested",
+        {"plugins_used": [{"name": "GitHubTokenCustomDetector", "path": f"file://{plugin}"}]},
+        frozenset(TOKENS),
+    )
+    calls: Final = _calls_carrying(nested.guardrail, f"own {OWN_TOKEN}")
+    with tool_rig(tmp_path, _peer, configure=_configure((_guardrail(nested),))) as rig:
+        rig.wire.drain()
+        _assert_redacted(rig, calls, nested.guardrail, {"Own Token": OWN_TOKEN}, exact=True)
+
+
 PLAIN_NAME_PLUGINS: Final = {
     "plugins-used": Variant("hs-plain-names", {"plugins_used": ["AWSKeyDetector"]}, frozenset()),
     "plugins-used-and-removed": Variant(
