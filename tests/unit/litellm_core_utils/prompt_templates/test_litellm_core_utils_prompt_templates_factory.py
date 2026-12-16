@@ -10938,6 +10938,44 @@ def test_anthropic_messages_pt_sends_a_code_execution_result_once_when_the_answe
     assert result[3]["content"] == [_CODE_RESULT, answer_text]
 
 
+def _chained_code_result(code_run: int) -> dict[str, object]:
+    return {**_CODE_RESULT, "tool_use_id": f"srvtoolu_{code_run:05d}"}
+
+
+def _chained_code_turns(code_run: int) -> tuple[dict[str, object], dict[str, object]]:
+    caller: Final = {"type": "code_execution_20260120", "tool_id": f"srvtoolu_{code_run:05d}"}
+    return (
+        _programmatic_turn(
+            [_weather_call(f"toolu_{code_run:05d}", "Paris", caller)],
+            [_code_execution_call(f"srvtoolu_{code_run:05d}", "print(get_weather('Paris'))")],
+            (),
+            tool_results=[_chained_code_result(code_run - 1)] if code_run else (),
+        ),
+        {"role": "tool", "tool_call_id": f"toolu_{code_run:05d}", "content": "sunny"},
+    )
+
+
+def test_anthropic_messages_pt_converts_a_long_chain_of_code_executions_in_time_that_grows_with_its_length() -> None:
+    code_runs: Final = 2000
+    messages: Final = [
+        {"role": "user", "content": "Check the weather in Paris every hour."},
+        *chain.from_iterable(map(_chained_code_turns, range(code_runs))),
+    ]
+
+    started: Final = time.perf_counter()
+    result: Final = anthropic_messages_pt(messages, model="claude-sonnet-5-5", llm_provider="anthropic")
+    elapsed: Final = time.perf_counter() - started
+
+    assert elapsed < 3.0, f"converting {code_runs} chained code runs took {elapsed:.2f}s"
+    assert [block for block in result[-2]["content"] if block["type"] == "code_execution_tool_result"] == [
+        _chained_code_result(code_runs - 2)
+    ]
+    blocks: Final = chain.from_iterable(message["content"] for message in result)
+    assert [block["tool_use_id"] for block in blocks if block["type"] == "code_execution_tool_result"] == [
+        f"srvtoolu_{code_run:05d}" for code_run in range(code_runs - 1)
+    ]
+
+
 def test_anthropic_messages_pt_leaves_a_server_tool_use_with_a_list_id_for_the_provider_to_reject() -> None:
     list_id_call: Final = {"type": "server_tool_use", "id": ["srvtoolu_01Code"], "name": "code_execution", "input": {}}
     result: Final = anthropic_messages_pt(
