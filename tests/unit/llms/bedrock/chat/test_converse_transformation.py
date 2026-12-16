@@ -1361,7 +1361,9 @@ async def test_bedrock_converse_like_async_stream_decodes_the_aws_event_stream()
 _CONVERSE_LIKE_CONVERSE_URL: Final = "https://some-api-url/model/nova/converse"
 
 
-@pytest.mark.parametrize("api_base", [_CONVERSE_LIKE_CONVERSE_URL, _CONVERSE_LIKE_STREAM_URL])
+@pytest.mark.parametrize(
+    "api_base", [_CONVERSE_LIKE_CONVERSE_URL, _CONVERSE_LIKE_STREAM_URL, f"{_CONVERSE_LIKE_CONVERSE_URL}/"]
+)
 @pytest.mark.respx(assert_all_called=True)
 def test_bedrock_converse_like_stream_calls_converse_stream_for_either_bedrock_url(
     respx_mock: respx.Router, api_base: str
@@ -1382,7 +1384,9 @@ def test_bedrock_converse_like_stream_calls_converse_stream_for_either_bedrock_u
     assert _streamed_text_finish_reasons_and_token_counts(chunks)[0] == "Hello there"
 
 
-@pytest.mark.parametrize("api_base", [_CONVERSE_LIKE_CONVERSE_URL, _CONVERSE_LIKE_STREAM_URL])
+@pytest.mark.parametrize(
+    "api_base", [_CONVERSE_LIKE_CONVERSE_URL, _CONVERSE_LIKE_STREAM_URL, f"{_CONVERSE_LIKE_CONVERSE_URL}/"]
+)
 @pytest.mark.respx(assert_all_called=True)
 def test_bedrock_converse_like_non_stream_calls_converse_for_either_bedrock_url(
     respx_mock: respx.Router, api_base: str
@@ -14789,3 +14793,13 @@ def test_bedrock_converse_still_drops_nulls_outside_tool_schemas() -> None:
     assert "foo" not in request.get("additionalModelRequestFields", {}), (
         f"a null param outside tool schemas must not reach Bedrock, got {request!r}"
     )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("api_base", ["https://gw.example.com/chat", "https://gw.example.com/chat/"])
+def test_bedrock_converse_like_posts_to_any_other_custom_api_base_as_given(api_base: str, stream: bool) -> None:
+    url: Final = AmazonConverseConfig().get_complete_url(
+        api_base=api_base, api_key="Token", model="nova", optional_params={}, litellm_params={}, stream=stream
+    )
+
+    assert url == api_base
