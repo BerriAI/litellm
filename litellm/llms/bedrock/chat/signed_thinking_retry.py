@@ -75,11 +75,11 @@ def without_signed_thinking(messages: Sequence[AllMessageValues]) -> tuple[AllMe
 
 def _warn_resending(model: str, error: BaseLLMException) -> None:
     verbose_logger.warning(
-        "Bedrock rejected the signed thinking replayed to %s (status=%s, trigger=%s), whose ARN names no model and "
-        "has no base_model, so litellm is sending the request again without it. Set model_info.base_model to the "
-        "profile's model to skip the failed first call.",
-        model,
+        "Bedrock answered %s to a request for %s that replays signed thinking, and this ARN names no model and has "
+        "no base_model, so litellm is sending it again without that thinking (trigger=%s). Set model_info.base_model "
+        "to the profile's model to skip the first call.",
         error.status_code,
+        model,
         _TRIGGER,
     )
 
