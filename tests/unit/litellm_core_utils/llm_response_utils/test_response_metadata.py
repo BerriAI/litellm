@@ -20,6 +20,7 @@ import litellm.litellm_core_utils.llm_response_utils.response_metadata as respon
 import litellm.proxy.common_request_processing as common_request_processing_mod
 from litellm.cost.shared.model_resolution import select_model_name_for_cost_calc
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     ResponseMetadata,
     _union_duration_ms,
@@ -857,6 +858,7 @@ def _call_reported_api_base(
     deployment: dict[str, str],
     called_url: str | None,
     custom_llm_provider: str = "vertex_ai",
+    cache_hit: bool = False,
 ) -> tuple[object, object]:
     logging_obj: Final = Logging(
         model=model,
@@ -870,8 +872,10 @@ def _call_reported_api_base(
     logging_obj.update_environment_variables(
         model=model, litellm_params=dict(deployment), optional_params={}, custom_llm_provider=custom_llm_provider
     )
-    if called_url is not None:
-        logging_obj.pre_call(input=[], api_key="", additional_args={"api_base": called_url})
+    if not cache_hit:
+        logging_obj.pre_call(
+            input=[], api_key="", additional_args={} if called_url is None else {"api_base": called_url}
+        )
     result: Final = HttpxBinaryResponseContent(httpx.Response(200, content=b"audio"))
     update_response_metadata(
         result=result,
@@ -880,11 +884,12 @@ def _call_reported_api_base(
         kwargs=dict(deployment),
         start_time=datetime.datetime(2026, 12, 15, 12, 0, 0),
         end_time=datetime.datetime(2026, 12, 15, 12, 0, 1),
-        cache_hit=called_url is None,
+        cache_hit=cache_hit,
     )
     return result.hidden_params.get("api_base"), logging_obj.model_call_details["litellm_params"].get("api_base")
 
 
+@pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "vertex_ai_beta"])
 @pytest.mark.parametrize(
     ("model", "call_type", "deployment", "called_url"),
     [
@@ -907,12 +912,6 @@ def _call_reported_api_base(
             "https://texttospeech.googleapis.com/v1/text:synthesize",
         ),
         (
-            "vertex_ai/chirp",
-            "aspeech",
-            {"vertex_project": "proj", "vertex_location": "eu", "api_base": "https://tts-gateway.example.com"},
-            "https://tts-gateway.example.com/v1/text:synthesize",
-        ),
-        (
             "vertex_ai/gemini-3.8-flash",
             "acompletion",
             {"vertex_project": "proj", "vertex_location": "global"},
@@ -922,16 +921,43 @@ def _call_reported_api_base(
     ],
 )
 def test_vertex_reported_api_base_matches_the_logged_url_called(
-    model: str, call_type: str, deployment: dict[str, str], called_url: str
+    model: str, call_type: str, deployment: dict[str, str], called_url: str, custom_llm_provider: str
 ) -> None:
-    reported, logged = _call_reported_api_base(model, call_type, deployment, called_url)
+    reported, logged = _call_reported_api_base(model, call_type, deployment, called_url, custom_llm_provider)
 
     assert reported == logged == called_url
 
 
-def test_vertex_reported_api_base_names_no_url_when_a_cache_hit_called_none() -> None:
+def test_vertex_reported_api_base_keeps_the_deployment_api_base_the_call_went_to() -> None:
     reported, _ = _call_reported_api_base(
-        "vertex_ai/gemini-3.8-flash", "acompletion", {"vertex_project": "proj", "vertex_location": "us-central1"}, None
+        "vertex_ai/chirp",
+        "aspeech",
+        {"vertex_project": "proj", "vertex_location": "eu", "api_base": "https://tts-gateway.example.com"},
+        "https://tts-gateway.example.com/v1/text:synthesize",
+    )
+
+    assert reported == "https://tts-gateway.example.com"
+
+
+def test_vertex_reported_api_base_keeps_the_guess_when_the_call_logged_no_url() -> None:
+    deployment: Final = {"vertex_project": "proj", "vertex_location": "us-central1"}
+
+    reported, _ = _call_reported_api_base("vertex_ai/chat-bison", "acompletion", deployment, None)
+
+    assert reported is not None
+    assert reported == get_api_base(model="vertex_ai/chat-bison", optional_params=deployment)
+
+
+@pytest.mark.parametrize(
+    "deployment",
+    [
+        {"vertex_project": "proj", "vertex_location": "us-central1"},
+        {"vertex_project": "proj", "vertex_location": "us-central1", "api_base": "https://vertex-gateway.example.com"},
+    ],
+)
+def test_vertex_reported_api_base_names_no_url_on_a_cache_hit(deployment: dict[str, str]) -> None:
+    reported, _ = _call_reported_api_base(
+        "vertex_ai/gemini-3.8-flash", "acompletion", deployment, None, cache_hit=True
     )
 
     assert reported is None

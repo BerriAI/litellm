@@ -158,10 +158,16 @@ def _called_url(logging_obj: LiteLLMLoggingObject) -> str | None:
     return called if isinstance(called, str) and called else None
 
 
-def _reported_api_base(configured: str | None, logging_obj: LiteLLMLoggingObject) -> str | None:
+def _is_under(url: str, base: str | None) -> bool:
+    return base is not None and (url == base or url.startswith(f"{base.rstrip('/')}/"))
+
+
+def _reported_api_base(configured: str | None, logging_obj: LiteLLMLoggingObject, cache_hit: bool | None) -> str | None:
     called: Final = _called_url(logging_obj)
     match getattr(logging_obj, "custom_llm_provider", None):
-        case "vertex_ai" | "vertex_ai_beta":
+        case "vertex_ai" | "vertex_ai_beta" if cache_hit is True:
+            return None
+        case "vertex_ai" | "vertex_ai_beta" if called is not None and not _is_under(called, configured):
             return called
         case "bedrock" if configured is not None and called is not None and _origin(called) != _origin(configured):
             return _origin(called)
@@ -215,6 +221,7 @@ class ResponseMetadata:
             "api_base": _reported_api_base(
                 get_api_base(model=model or "", optional_params=_OPAQUE_REQUEST_KWARGS.validate_python(kwargs)),
                 logging_obj,
+                cache_hit,
             ),
             "model_id": model_id,
             "response_cost": logging_obj.response_cost_calculator(
