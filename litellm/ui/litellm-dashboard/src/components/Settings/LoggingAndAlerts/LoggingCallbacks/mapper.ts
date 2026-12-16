@@ -34,12 +34,19 @@ type SlackPayload = {
   general_settings: Pick<NonNullable<ConfigPayload["general_settings"]>, "alert_to_webhook_url" | "alert_types">;
 };
 
+const sameAlertTypes = (left: readonly AlertType[], right: readonly AlertType[]): boolean => {
+  const leftSet = new Set(left);
+  const rightSet = new Set(right);
+  return leftSet.size === rightSet.size && left.every((alert) => rightSet.has(alert));
+};
+
 export const slackToPayload = (
   { activeAlerts, ...webhookUrls }: SlackFormValues,
   alertTypes: AlertType[],
+  savedAlerts: readonly AlertType[],
 ): SlackPayload => ({
   general_settings: {
     alert_to_webhook_url: Object.fromEntries(alertTypes.map((key) => [key, webhookUrls[key] ?? ""])),
-    alert_types: activeAlerts,
+    ...(sameAlertTypes(activeAlerts, savedAlerts) ? {} : { alert_types: activeAlerts }),
   },
 });

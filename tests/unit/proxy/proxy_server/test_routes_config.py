@@ -1570,6 +1570,41 @@ def test_get_config_callbacks_redacts_email_alerting_vars_for_view_only_admin(
     assert admin_email["SMTP_HOST"] == "smtp.resend.com"
 
 
+def test_get_config_callbacks_returns_alert_types_before_slack_alerting_is_set_up(
+    client, auth_as, mock_prisma, monkeypatch
+):
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import AlertType, LitellmUserRoles
+
+    _install_litellm_config(mock_prisma)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    monkeypatch.setattr(ps, "llm_router", None)
+
+    fake_proxy_config = MagicMock()
+    fake_proxy_config.get_config = AsyncMock(
+        return_value={
+            "litellm_settings": {"success_callback": []},
+            "general_settings": {"alerting": ["email"]},
+            "environment_variables": {},
+        }
+    )
+    monkeypatch.setattr(ps, "proxy_config", fake_proxy_config)
+    monkeypatch.setattr(
+        ps.proxy_logging_obj.slack_alerting_instance,
+        "alert_types",
+        [AlertType.llm_exceptions, AlertType.spend_reports, AlertType.model_deprecation_warnings],
+        raising=False,
+    )
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.get("/get/config/callbacks")
+    assert response.status_code == 200
+    body = response.json()
+
+    assert body["alert_types"] == ["llm_exceptions", "spend_reports", "model_deprecation_warnings"]
+    assert "slack" not in {alert["name"] for alert in body["alerts"]}
+
+
 def test_get_config_callbacks_appends_runtime_only_callbacks(client, auth_as, mock_prisma, monkeypatch):
     """LIT-5281: a YAML callback that the DB callback list replaced in the merged config still runs, so it must
     show up as a read_only row next to the editable DB-configured one."""

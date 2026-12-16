@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { FormProvider, useForm } from "react-hook-form";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { toast } from "@/lib/toast";
 import { renderWithProviders } from "../../tests/test-utils";
 import { alertingSettingsCall, getCallbackConfigsCall, getCallbacksCall, setCallbacksCall } from "./networking";
 import Settings, { backendCallbackLogoSrc, CallbackSelector } from "./settings";
@@ -55,6 +56,20 @@ beforeAll(() => {
   });
 });
 
+const callbacksWithoutSlackAlerting = {
+  callbacks: [],
+  available_callbacks: {},
+  alerts: [
+    { name: "email", variables: { SMTP_HOST: null, SMTP_SENDER_EMAIL: null } },
+    { name: "ms_teams", variables: { MS_TEAMS_WEBHOOK_URL: null } },
+  ],
+  alert_types: ["llm_exceptions", "spend_reports", "model_deprecation_warnings"],
+  active_alerting_destinations: [],
+};
+
+const findAlertSwitch = async (label: string, checked: boolean) =>
+  within(await screen.findByRole("row", { name: label })).findByRole("switch", { checked });
+
 describe("Settings", () => {
   const defaultProps = {
     accessToken: "token",
@@ -91,7 +106,7 @@ describe("Settings", () => {
     expect(await screen.findByRole("tab", { name: "Alerting Types" })).toHaveAttribute("aria-selected", "true");
   });
 
-  it("saves a cleared Slack webhook alongside the inherited default and selected alerts", async () => {
+  it("saves a cleared Slack webhook alongside the inherited default without resending untouched alert types", async () => {
     const fallback = "https://example.invalid/default";
     const custom = "https://example.invalid/exceptions";
     mockGetCallbacksCall.mockResolvedValue({
@@ -119,10 +134,101 @@ describe("Settings", () => {
             llm_exceptions: "",
             llm_too_slow: fallback,
           }),
-          alert_types: ["llm_exceptions"],
         },
       }),
     );
+  });
+
+  it("shows the alert types the proxy fires before Slack is set up and turns one off on click", async () => {
+    mockGetCallbacksCall.mockResolvedValue(callbacksWithoutSlackAlerting);
+    const user = userEvent.setup();
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    const deprecationWarnings = await findAlertSwitch("Model Deprecation Warnings", true);
+    await user.click(deprecationWarnings);
+
+    expect(deprecationWarnings).not.toBeChecked();
+  });
+
+  it("saves every other alert type, including ones without a switch, after one is turned off", async () => {
+    mockGetCallbacksCall.mockResolvedValue(callbacksWithoutSlackAlerting);
+    const user = userEvent.setup();
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    await user.click(await findAlertSwitch("Model Deprecation Warnings", true));
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+
+    await waitFor(() => expect(setCallbacksCall).toHaveBeenCalledTimes(1));
+    const [, payload] = vi.mocked(setCallbacksCall).mock.calls[0];
+    expect(new Set(payload.general_settings.alert_types)).toEqual(new Set(["llm_exceptions", "spend_reports"]));
+  });
+
+  it("leaves alert types out of the save when a switch is turned off and on again", async () => {
+    mockGetCallbacksCall.mockResolvedValue(callbacksWithoutSlackAlerting);
+    const user = userEvent.setup();
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    const llmExceptions = await findAlertSwitch("LLM Exceptions", true);
+    await user.click(llmExceptions);
+    await user.click(llmExceptions);
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+
+    await waitFor(() => expect(setCallbacksCall).toHaveBeenCalledTimes(1));
+    const [, payload] = vi.mocked(setCallbacksCall).mock.calls[0];
+    expect(payload.general_settings).not.toHaveProperty("alert_types");
+  });
+
+  it("saves a switch turned back on after an earlier save turned it off", async () => {
+    mockGetCallbacksCall.mockResolvedValue(callbacksWithoutSlackAlerting);
+    const user = userEvent.setup();
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    const deprecationWarnings = await findAlertSwitch("Model Deprecation Warnings", true);
+    const saveButton = screen.getByRole("button", { name: "Save Changes" });
+    await user.click(deprecationWarnings);
+    await user.click(saveButton);
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+    await user.click(deprecationWarnings);
+    await user.click(saveButton);
+
+    await waitFor(() => expect(setCallbacksCall).toHaveBeenCalledTimes(2));
+    const [, payload] = vi.mocked(setCallbacksCall).mock.calls[1];
+    expect(new Set(payload.general_settings.alert_types)).toEqual(
+      new Set(["llm_exceptions", "spend_reports", "model_deprecation_warnings"]),
+    );
+  });
+
+  it("shows only the error when saving alert types fails", async () => {
+    mockGetCallbacksCall.mockResolvedValue(callbacksWithoutSlackAlerting);
+    const saveError = new Error("save failed");
+    vi.mocked(setCallbacksCall).mockRejectedValueOnce(saveError);
+    const user = userEvent.setup();
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    await user.click(await screen.findByRole("button", { name: "Save Changes" }));
+
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(saveError));
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("disables Save Changes until the alert types save settles", async () => {
+    mockGetCallbacksCall.mockResolvedValue(callbacksWithoutSlackAlerting);
+    let finishSave: () => void = () => {};
+    vi.mocked(setCallbacksCall).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishSave = () => resolve(undefined);
+        }),
+    );
+    const user = userEvent.setup();
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    const saveButton = await screen.findByRole("button", { name: "Save Changes" });
+    await user.click(saveButton);
+
+    await waitFor(() => expect(saveButton).toBeDisabled());
+    await act(async () => finishSave());
+    await waitFor(() => expect(saveButton).toBeEnabled());
   });
 
   it("opens callback creation from inside the Logging Callbacks tab only", async () => {
