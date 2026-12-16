@@ -336,7 +336,7 @@ def test_resend_that_fails_again_raises_its_own_error_without_a_third_call(
     assert text_rejection in raised.value.message
     assert len(bedrock.bodies) == 2
     assert caplog.text.count("signed_thinking_drop") == 1
-    assert "base_model" in caplog.text
+    assert "Set model_info.base_model" in caplog.text
     assert not logging_obj.recovered_provider_errors
 
 
@@ -393,7 +393,7 @@ def test_resend_logs_the_request_the_client_sent_and_records_the_recovered_rejec
         _send(_PROFILE_ARN, bedrock, asynchronous=asynchronous, litellm_logging_obj=logging_obj)
 
     assert caplog.text.count("signed_thinking_drop") == 1
-    assert "base_model" in caplog.text
+    assert "Set model_info.base_model" in caplog.text
 
     recorded: Final = logging_obj.recovered_provider_errors
     assert recorded is not None and len(recorded) == 1
