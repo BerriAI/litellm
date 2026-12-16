@@ -1,0 +1,2448 @@
+# V9-head-off: per-cell transcripts (driver drive_sess.py, recorders recorder.py / plugin_echo.py / a2a_agent.py)
+
+## a_extra  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "e886b537a0f63dcc", "trace": "00fa38616813839ec6c21ba019feb792", "traceparent": "00-00fa38616813839ec6c21ba019feb792-e886b537a0f63dcc-01"}
+> POST /a2a/lpra-extra/message/send
+>   Authorization: <redacted len=64>
+>   traceparent: 00-00fa38616813839ec6c21ba019feb792-e886b537a0f63dcc-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"jsonrpc": "2.0", "id": "rq-a_extra-V9-head-off-1e4bb4", "method": "message/send", "params": {"message": {"role": "user", "messageId": "m-a_extra-92b3b2", "parts": [{"kind": "text", "text": "lpr-a_extra."}]}}}
+< upstream #0 a2a2 GET /.well-known/agent-card.json
+<   host: 127.0.0.1:15934
+<   accept: */*
+<   connection: keep-alive
+<   accept-encoding: gzip, deflate
+<   user-agent: litellm/1.115.0
+<   a2a-version: 1.0
+<   x-litellm-trace-id: 00fa38616813839ec6c21ba019feb792
+<   x-litellm-agent-id: 4c67f46ecd6b867608c2a6e5d411f56f33e8510b6f5d43915aeb5a5eb2302fc2
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   x-litellm-user-id: default_user_id
+<   traceparent: 00-00fa38616813839ec6c21ba019feb792-54b10c639407c7d0-01
+< upstream #1 a2a2 POST /
+<   host: 127.0.0.1:15934
+<   accept: */*
+<   connection: keep-alive
+<   accept-encoding: gzip, deflate
+<   user-agent: litellm/1.115.0
+<   x-litellm-trace-id: 00fa38616813839ec6c21ba019feb792
+<   x-litellm-agent-id: 4c67f46ecd6b867608c2a6e5d411f56f33e8510b6f5d43915aeb5a5eb2302fc2
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   x-litellm-user-id: default_user_id
+<   traceparent: 00-00fa38616813839ec6c21ba019feb792-54b10c639407c7d0-01
+<   a2a-version: 0.3
+<   content-length: 252
+<   content-type: application/json
+
+## a_static  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "fdfda8f380b9f652", "trace": "49aa756f29a26094fd5612e3c1520684", "traceparent": "00-49aa756f29a26094fd5612e3c1520684-fdfda8f380b9f652-01"}
+> POST /a2a/lpra-static/message/send
+>   Authorization: <redacted len=64>
+>   traceparent: 00-49aa756f29a26094fd5612e3c1520684-fdfda8f380b9f652-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"jsonrpc": "2.0", "id": "rq-a_static-V9-head-off-942977", "method": "message/send", "params": {"message": {"role": "user", "messageId": "m-a_static-43eb75", "parts": [{"kind": "text", "text": "lpr-a_static."}]}}}
+< upstream #0 a2a1 GET /.well-known/agent-card.json
+<   host: 127.0.0.1:15933
+<   accept: */*
+<   connection: keep-alive
+<   accept-encoding: gzip, deflate
+<   user-agent: litellm/1.115.0
+<   x-litellm-trace-id: 49aa756f29a26094fd5612e3c1520684
+<   x-litellm-agent-id: 0458781e77eebc7a054c53bd7e5290704c62b63308557911efe67aeff130cfa6
+<   baggage: lpr.a2astatic=op
+<   x-litellm-user-id: default_user_id
+<   traceparent: 00-49aa756f29a26094fd5612e3c1520684-0f1b4a22fb64c9af-01
+< upstream #1 a2a1 POST /
+<   host: 127.0.0.1:15933
+<   accept: */*
+<   connection: keep-alive
+<   accept-encoding: gzip, deflate
+<   user-agent: litellm/1.115.0
+<   x-litellm-trace-id: 49aa756f29a26094fd5612e3c1520684
+<   x-litellm-agent-id: 0458781e77eebc7a054c53bd7e5290704c62b63308557911efe67aeff130cfa6
+<   baggage: lpr.a2astatic=op
+<   x-litellm-user-id: default_user_id
+<   traceparent: 00-49aa756f29a26094fd5612e3c1520684-0f1b4a22fb64c9af-01
+<   a2a-version: 0.3
+<   content-length: 254
+<   content-type: application/json
+
+## a_static_none  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "75d8674b0c64b3c5", "trace": "33033b48276d173ed4d496e2c545604d", "traceparent": "00-33033b48276d173ed4d496e2c545604d-75d8674b0c64b3c5-01"}
+> POST /a2a/lpra-static/message/send
+>   Authorization: <redacted len=64>
+>   traceparent: 00-33033b48276d173ed4d496e2c545604d-75d8674b0c64b3c5-01
+>   body: {"jsonrpc": "2.0", "id": "rq-a_static_none-V9-head-off-849d31", "method": "message/send", "params": {"message": {"role": "user", "messageId": "m-a_static_none-92fb96", "parts": [{"kind": "text", "text": "lpr-a_static_none."}]}}}
+< upstream #0 a2a1 GET /.well-known/agent-card.json
+<   host: 127.0.0.1:15933
+<   accept: */*
+<   connection: keep-alive
+<   accept-encoding: gzip, deflate
+<   user-agent: litellm/1.115.0
+<   a2a-version: 1.0
+<   x-litellm-trace-id: 33033b48276d173ed4d496e2c545604d
+<   x-litellm-agent-id: 0458781e77eebc7a054c53bd7e5290704c62b63308557911efe67aeff130cfa6
+<   baggage: lpr.a2astatic=op
+<   x-litellm-user-id: default_user_id
+<   traceparent: 00-33033b48276d173ed4d496e2c545604d-87e5e29eb4e21d58-01
+< upstream #1 a2a1 POST /
+<   host: 127.0.0.1:15933
+<   accept: */*
+<   connection: keep-alive
+<   accept-encoding: gzip, deflate
+<   user-agent: litellm/1.115.0
+<   x-litellm-trace-id: 33033b48276d173ed4d496e2c545604d
+<   x-litellm-agent-id: 0458781e77eebc7a054c53bd7e5290704c62b63308557911efe67aeff130cfa6
+<   baggage: lpr.a2astatic=op
+<   x-litellm-user-id: default_user_id
+<   traceparent: 00-33033b48276d173ed4d496e2c545604d-87e5e29eb4e21d58-01
+<   a2a-version: 0.3
+<   content-length: 264
+<   content-type: application/json
+
+## a_tpextra  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "56c092c1da2197b4", "trace": "6faee33f436e58558a18b8e657080db3", "traceparent": "00-6faee33f436e58558a18b8e657080db3-56c092c1da2197b4-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /a2a/lpra-tpextra/message/send
+>   Authorization: <redacted len=64>
+>   traceparent: 00-6faee33f436e58558a18b8e657080db3-56c092c1da2197b4-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"jsonrpc": "2.0", "id": "rq-a_tpextra-V9-head-off-3fbaa1", "method": "message/send", "params": {"message": {"role": "user", "messageId": "m-a_tpextra-a462eb", "parts": [{"kind": "text", "text": "lpr-a_tpextra."}]}}}
+< upstream #0 a2a4 GET /.well-known/agent-card.json
+<   host: 127.0.0.1:15936
+<   accept: */*
+<   connection: keep-alive
+<   accept-encoding: gzip, deflate
+<   user-agent: litellm/1.115.0
+<   a2a-version: 1.0
+<   x-litellm-trace-id: 6faee33f436e58558a18b8e657080db3
+<   x-litellm-agent-id: 0ca9caa110661e82f9446d019491adc0fa571c90944fadb694d052ec43063087
+<   traceparent: 00-6faee33f436e58558a18b8e657080db3-56c092c1da2197b4-01
+<   tracestate: lprcaller=c1,vendor=v1
+<   x-litellm-user-id: default_user_id
+< upstream #1 a2a4 POST /
+<   host: 127.0.0.1:15936
+<   accept: */*
+<   connection: keep-alive
+<   accept-encoding: gzip, deflate
+<   user-agent: litellm/1.115.0
+<   x-litellm-trace-id: 6faee33f436e58558a18b8e657080db3
+<   x-litellm-agent-id: 0ca9caa110661e82f9446d019491adc0fa571c90944fadb694d052ec43063087
+<   traceparent: 00-6faee33f436e58558a18b8e657080db3-56c092c1da2197b4-01
+<   tracestate: lprcaller=c1,vendor=v1
+<   x-litellm-user-id: default_user_id
+<   a2a-version: 0.3
+<   content-length: 256
+<   content-type: application/json
+
+## a_tpextra_none  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"tracestate": null}
+> POST /a2a/lpra-tpextra/message/send
+>   Authorization: <redacted len=64>
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"jsonrpc": "2.0", "id": "rq-a_tpextra_none-V9-head-off-aa049b", "method": "message/send", "params": {"message": {"role": "user", "messageId": "m-a_tpextra_none-fc7077", "parts": [{"kind": "text", "text": "lpr-a_tpextra_none."}]}}}
+< upstream #0 a2a4 GET /.well-known/agent-card.json
+<   host: 127.0.0.1:15936
+<   accept: */*
+<   connection: keep-alive
+<   accept-encoding: gzip, deflate
+<   user-agent: litellm/1.115.0
+<   a2a-version: 1.0
+<   x-litellm-trace-id: bf4731e3915cc6c39606e48281d129c1
+<   x-litellm-agent-id: 0ca9caa110661e82f9446d019491adc0fa571c90944fadb694d052ec43063087
+<   x-litellm-user-id: default_user_id
+<   traceparent: 00-bf4731e3915cc6c39606e48281d129c1-ee7363bc9ed435bc-03
+< upstream #1 a2a4 POST /
+<   host: 127.0.0.1:15936
+<   accept: */*
+<   connection: keep-alive
+<   accept-encoding: gzip, deflate
+<   user-agent: litellm/1.115.0
+<   x-litellm-trace-id: bf4731e3915cc6c39606e48281d129c1
+<   x-litellm-agent-id: 0ca9caa110661e82f9446d019491adc0fa571c90944fadb694d052ec43063087
+<   x-litellm-user-id: default_user_id
+<   traceparent: 00-bf4731e3915cc6c39606e48281d129c1-ee7363bc9ed435bc-03
+<   a2a-version: 0.3
+<   content-length: 266
+<   content-type: application/json
+
+## a_tpstatic  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "16efd0cec9264d3c", "trace": "313a2bce47c131a603ce36d5658721dd", "traceparent": "00-313a2bce47c131a603ce36d5658721dd-16efd0cec9264d3c-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /a2a/lpra-tpstatic/message/send
+>   Authorization: <redacted len=64>
+>   traceparent: 00-313a2bce47c131a603ce36d5658721dd-16efd0cec9264d3c-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"jsonrpc": "2.0", "id": "rq-a_tpstatic-V9-head-off-e6505e", "method": "message/send", "params": {"message": {"role": "user", "messageId": "m-a_tpstatic-05d9ba", "parts": [{"kind": "text", "text": "lpr-a_tpstatic."}]}}}
+< upstream #0 a2a3 GET /.well-known/agent-card.json
+<   host: 127.0.0.1:15935
+<   accept: */*
+<   connection: keep-alive
+<   accept-encoding: gzip, deflate
+<   user-agent: litellm/1.115.0
+<   a2a-version: 1.0
+<   x-litellm-trace-id: 313a2bce47c131a603ce36d5658721dd
+<   x-litellm-agent-id: 0fd63713edf4d3a8ec19e514aa6f824786c3c2c9136cc98bc4f1083fe3d8528f
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+<   tracestate: lprroute=r1
+<   x-litellm-user-id: default_user_id
+< upstream #1 a2a3 POST /
+<   host: 127.0.0.1:15935
+<   accept: */*
+<   connection: keep-alive
+<   accept-encoding: gzip, deflate
+<   user-agent: litellm/1.115.0
+<   x-litellm-trace-id: 313a2bce47c131a603ce36d5658721dd
+<   x-litellm-agent-id: 0fd63713edf4d3a8ec19e514aa6f824786c3c2c9136cc98bc4f1083fe3d8528f
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+<   tracestate: lprroute=r1
+<   x-litellm-user-id: default_user_id
+<   a2a-version: 0.3
+<   content-length: 258
+<   content-type: application/json
+
+## a_tpstatic_none  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"tracestate": null}
+> POST /a2a/lpra-tpstatic/message/send
+>   Authorization: <redacted len=64>
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"jsonrpc": "2.0", "id": "rq-a_tpstatic_none-V9-head-off-73d185", "method": "message/send", "params": {"message": {"role": "user", "messageId": "m-a_tpstatic_none-d88313", "parts": [{"kind": "text", "text": "lpr-a_tpstatic_none."}]}}}
+< upstream #0 a2a3 GET /.well-known/agent-card.json
+<   host: 127.0.0.1:15935
+<   accept: */*
+<   connection: keep-alive
+<   accept-encoding: gzip, deflate
+<   user-agent: litellm/1.115.0
+<   a2a-version: 1.0
+<   x-litellm-trace-id: 3ca6609149e8d156ec57989cdc0af487
+<   x-litellm-agent-id: 0fd63713edf4d3a8ec19e514aa6f824786c3c2c9136cc98bc4f1083fe3d8528f
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+<   tracestate: lprroute=r1
+<   x-litellm-user-id: default_user_id
+< upstream #1 a2a3 POST /
+<   host: 127.0.0.1:15935
+<   accept: */*
+<   connection: keep-alive
+<   accept-encoding: gzip, deflate
+<   user-agent: litellm/1.115.0
+<   x-litellm-trace-id: 3ca6609149e8d156ec57989cdc0af487
+<   x-litellm-agent-id: 0fd63713edf4d3a8ec19e514aa6f824786c3c2c9136cc98bc4f1083fe3d8528f
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+<   tracestate: lprroute=r1
+<   x-litellm-user-id: default_user_id
+<   a2a-version: 0.3
+<   content-length: 268
+<   content-type: application/json
+
+## a_tpstatic_same  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "6c70723673706e01", "trace": "6c707236726f7574657472616365aa01", "traceparent": "00-6c707236726f7574657472616365aa01-6c70723673706e01-01", "tracestate": "lprroute=r1"}
+> POST /a2a/lpra-tpstatic/message/send
+>   Authorization: <redacted len=64>
+>   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+>   tracestate: lprroute=r1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"jsonrpc": "2.0", "id": "rq-a_tpstatic_same-V9-head-off-4ff281", "method": "message/send", "params": {"message": {"role": "user", "messageId": "m-a_tpstatic_same-959b38", "parts": [{"kind": "text", "text": "lpr-a_tpstatic_same."}]}}}
+< upstream #0 a2a3 GET /.well-known/agent-card.json
+<   host: 127.0.0.1:15935
+<   accept: */*
+<   connection: keep-alive
+<   accept-encoding: gzip, deflate
+<   user-agent: litellm/1.115.0
+<   a2a-version: 1.0
+<   x-litellm-trace-id: 6c707236726f7574657472616365aa01
+<   x-litellm-agent-id: 0fd63713edf4d3a8ec19e514aa6f824786c3c2c9136cc98bc4f1083fe3d8528f
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+<   tracestate: lprroute=r1
+<   x-litellm-user-id: default_user_id
+< upstream #1 a2a3 POST /
+<   host: 127.0.0.1:15935
+<   accept: */*
+<   connection: keep-alive
+<   accept-encoding: gzip, deflate
+<   user-agent: litellm/1.115.0
+<   x-litellm-trace-id: 6c707236726f7574657472616365aa01
+<   x-litellm-agent-id: 0fd63713edf4d3a8ec19e514aa6f824786c3c2c9136cc98bc4f1083fe3d8528f
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+<   tracestate: lprroute=r1
+<   x-litellm-user-id: default_user_id
+<   a2a-version: 0.3
+<   content-length: 268
+<   content-type: application/json
+
+## m_echo_rest  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "d8598abfd1d33308", "trace": "f78ec04f47c2de33ffad2a07ae04a428", "traceparent": "00-f78ec04f47c2de33ffad2a07ae04a428-d8598abfd1d33308-01"}
+> POST /mcp-rest/tools/call
+>   Authorization: <redacted len=32>
+>   traceparent: 00-f78ec04f47c2de33ffad2a07ae04a428-d8598abfd1d33308-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"server_id": "04d73dfa9fd17321536d79d05549a71b", "name": "add", "arguments": {"a": 2, "b": 3}}
+< upstream #0 mcp POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   traceparent: 00-894d93c232ba764e7933af56d8f6ea06-06051cbd9a4fbf1f-03
+< upstream #1 mcp POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+< upstream #2 mcp POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-27cf3e5a3034fafcb951011635aa1a69-7789ffea23640224-03
+< upstream #3 mcp POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-30d063cde09ff137db9cc2109c266116-fb458d959c21cbb0-03
+
+## m_extra_rest  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "f8cf230354f1425b", "trace": "6439984dea980cab9b4f27b562ceb762", "traceparent": "00-6439984dea980cab9b4f27b562ceb762-f8cf230354f1425b-01"}
+> POST /mcp-rest/tools/call
+>   Authorization: <redacted len=32>
+>   traceparent: 00-6439984dea980cab9b4f27b562ceb762-f8cf230354f1425b-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"server_id": "a8cabe9c4b5dd981b2e09d1eb40295fc", "name": "add", "arguments": {"a": 2, "b": 3}}
+< upstream #0 mcp2 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   traceparent: 00-efbfa746666cc52d8e3d3d5c2a5d21d6-2e47868851a5b1ff-03
+< upstream #1 mcp2 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+< upstream #2 mcp2 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-cbcbd238a727ef70ebe29a796ad50b8d-61ef7074088bb22e-03
+< upstream #3 mcp2 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-f81feed714d7e33def4cd35b789f63d3-7c1d8daab3dd7ae0-03
+
+## m_extra_rpc  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "2be8953e20eedd15", "trace": "209e0b38d78c9d311f0e9192df8a07cf", "traceparent": "00-209e0b38d78c9d311f0e9192df8a07cf-2be8953e20eedd15-01"}
+> POST /mcp/lprbagx
+>   Authorization: <redacted len=32>
+>   Accept: application/json, text/event-stream
+>   Content-Type: application/json
+>   mcp-session-id: 89a12cbddb414128a470d61bb187c7c3
+>   traceparent: 00-209e0b38d78c9d311f0e9192df8a07cf-2be8953e20eedd15-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "add", "arguments": {"a": 1, "b": 2}}}
+< upstream #0 mcp2 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   traceparent: 00-05619679015ed481339513360a964654-9cc36be8c4d3c8f0-03
+< upstream #1 mcp2 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-05619679015ed481339513360a964654-6147f7d300909c90-03
+< upstream #2 mcp2 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   traceparent: 00-e9b81e886430a094e2ea49b148374dd6-f385ecd9d15d99e0-03
+< upstream #3 mcp2 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-e9b81e886430a094e2ea49b148374dd6-cd0bf9c34011bcff-03
+< upstream #4 mcp2 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-e9b81e886430a094e2ea49b148374dd6-d13031e430e900bb-03
+< upstream #5 mcp2 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-e9b81e886430a094e2ea49b148374dd6-4be3ef6d2c6c0b7b-03
+
+## m_extra_rpc_none  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "20c26072ff0173c5", "trace": "1144cc526c982e79006eba414215de4e", "traceparent": "00-1144cc526c982e79006eba414215de4e-20c26072ff0173c5-01"}
+> POST /mcp/lprbagx
+>   Authorization: <redacted len=32>
+>   Accept: application/json, text/event-stream
+>   Content-Type: application/json
+>   mcp-session-id: 1f7464f78e694a77bee771d0b4b91103
+>   traceparent: 00-1144cc526c982e79006eba414215de4e-20c26072ff0173c5-01
+>   body: {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "add", "arguments": {"a": 1, "b": 2}}}
+< upstream #0 mcp2 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   traceparent: 00-cb69818e64554a28fe02de53b2f719fd-209225db43276f24-03
+< upstream #1 mcp2 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-cb69818e64554a28fe02de53b2f719fd-aa31d952a8e7d97e-03
+< upstream #2 mcp2 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   traceparent: 00-d90a76a1d67c4e41657e50d55dd95ed2-0d59c6f8a1ae6988-03
+< upstream #3 mcp2 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-d90a76a1d67c4e41657e50d55dd95ed2-9636587ad91e2d2c-03
+< upstream #4 mcp2 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-d90a76a1d67c4e41657e50d55dd95ed2-3fcf4350851050cc-03
+< upstream #5 mcp2 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-d90a76a1d67c4e41657e50d55dd95ed2-3caf2fd57a619014-03
+
+## m_meta_rpc  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"meta_trace": "2d19089f694a7c3ee0999d14214ae6ec", "meta_traceparent": "00-2d19089f694a7c3ee0999d14214ae6ec-182fbd25d38b5a40-01", "span": "b73a7073a15d6f8c", "trace": "68199c2e86785bba31d28533a16d3ea5", "traceparent": "00-68199c2e86785bba31d28533a16d3ea5-b73a7073a15d6f8c-01"}
+> POST /mcp/lprecho
+>   Authorization: <redacted len=32>
+>   Accept: application/json, text/event-stream
+>   Content-Type: application/json
+>   mcp-session-id: ad6b4048bba6483da1b9967cb70be6ca
+>   traceparent: 00-68199c2e86785bba31d28533a16d3ea5-b73a7073a15d6f8c-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "add", "arguments": {"a": 4, "b": 5}, "_meta": {"traceparent": "00-2d19089f694a7c3ee0999d14214ae6ec-182fbd25d38b5a40-01", "tracestate": "lprmeta=m1"}}}
+   mcp result: {"raw": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"text\":\"9\",\"type\":\"text\"}],\"isError\":false,\"structuredContent\":{\"result\":9}}}\r\n\r\n"}
+< upstream #0 mcp POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   traceparent: 00-102c29bd80411031252d420a01785407-c2e0295084269d7d-03
+< upstream #1 mcp POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-102c29bd80411031252d420a01785407-63aa2e72fe0e80c5-03
+< upstream #2 mcp POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   tracestate: lprmeta=m1
+<   traceparent: 00-2d19089f694a7c3ee0999d14214ae6ec-5b005d52d0404e6b-01
+< upstream #3 mcp POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprmeta=m1
+<   traceparent: 00-2d19089f694a7c3ee0999d14214ae6ec-6aa213fd39ad5100-01
+< upstream #4 mcp POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprmeta=m1
+<   traceparent: 00-2d19089f694a7c3ee0999d14214ae6ec-d54b80e52818f04b-01
+< upstream #5 mcp POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprmeta=m1
+<   traceparent: 00-2d19089f694a7c3ee0999d14214ae6ec-22b2cb7226e9d2d7-01
+   span[meta] trace=2d19089f694a7c3ee0999d14214ae6ec span=5b005d52d0404e6b name='MCP send initialize' service=lpr4-V9-head-off refs=['CHILD_OF:2d19089f694a7c3ee0999d14214ae6ec/6aa213fd39ad5100']
+   span[meta] trace=2d19089f694a7c3ee0999d14214ae6ec span=d54b80e52818f04b name='MCP send tools/call add' service=lpr4-V9-head-off refs=['CHILD_OF:2d19089f694a7c3ee0999d14214ae6ec/6aa213fd39ad5100']
+   span[meta] trace=2d19089f694a7c3ee0999d14214ae6ec span=22b2cb7226e9d2d7 name='MCP send tools/list' service=lpr4-V9-head-off refs=['CHILD_OF:2d19089f694a7c3ee0999d14214ae6ec/6aa213fd39ad5100']
+   span[meta] trace=2d19089f694a7c3ee0999d14214ae6ec span=6aa213fd39ad5100 name='tools/call add' service=lpr4-V9-head-off refs=['CHILD_OF:2d19089f694a7c3ee0999d14214ae6ec/182fbd25d38b5a40']
+   span[http] trace=68199c2e86785bba31d28533a16d3ea5 span=c8bdc0d45385c6d8 name='Received Proxy Server Request' service=lpr4-V9-head-off refs=['CHILD_OF:68199c2e86785bba31d28533a16d3ea5/b73a7073a15d6f8c']
+   span[http] trace=68199c2e86785bba31d28533a16d3ea5 span=71631a5ebeddbc54 name='auth' service=lpr4-V9-head-off refs=['CHILD_OF:68199c2e86785bba31d28533a16d3ea5/c8bdc0d45385c6d8']
+   span[http] trace=68199c2e86785bba31d28533a16d3ea5 span=212d0576d4d8836d name='litellm_request' service=lpr4-V9-head-off refs=['CHILD_OF:68199c2e86785bba31d28533a16d3ea5/c8bdc0d45385c6d8']
+   span[http] trace=68199c2e86785bba31d28533a16d3ea5 span=4360a5234059ddff name='proxy_pre_call' service=lpr4-V9-head-off refs=['CHILD_OF:68199c2e86785bba31d28533a16d3ea5/c8bdc0d45385c6d8']
+   span[http] trace=68199c2e86785bba31d28533a16d3ea5 span=e1bcf0b840a567ef name='raw_gen_ai_request' service=lpr4-V9-head-off refs=['CHILD_OF:68199c2e86785bba31d28533a16d3ea5/212d0576d4d8836d']
+
+## m_meta_rpc_nohttp  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"meta_trace": "2d92fba92efacb44e7f02a79cfabc47f", "meta_traceparent": "00-2d92fba92efacb44e7f02a79cfabc47f-5816fda5d7f9fa2f-01"}
+> POST /mcp/lprecho
+>   Authorization: <redacted len=32>
+>   Accept: application/json, text/event-stream
+>   Content-Type: application/json
+>   mcp-session-id: 6a73471769a144639f068211c1934087
+>   body: {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "add", "arguments": {"a": 6, "b": 7}, "_meta": {"traceparent": "00-2d92fba92efacb44e7f02a79cfabc47f-5816fda5d7f9fa2f-01", "tracestate": "lprmeta=m1"}}}
+   mcp result: {"raw": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"text\":\"13\",\"type\":\"text\"}],\"isError\":false,\"structuredContent\":{\"result\":13}}}\r\n\r\n"}
+< upstream #0 mcp POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   traceparent: 00-1d9ac4c0b22535e76821ddfeba396db6-5edbfb27b29f6b06-03
+< upstream #1 mcp POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-1d9ac4c0b22535e76821ddfeba396db6-ea681b82ed4d1079-03
+< upstream #2 mcp POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   tracestate: lprmeta=m1
+<   traceparent: 00-2d92fba92efacb44e7f02a79cfabc47f-791548fb66f5c940-01
+< upstream #3 mcp POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprmeta=m1
+<   traceparent: 00-2d92fba92efacb44e7f02a79cfabc47f-48e3859cfca71fd6-01
+< upstream #4 mcp POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprmeta=m1
+<   traceparent: 00-2d92fba92efacb44e7f02a79cfabc47f-b403c249fe82f9f4-01
+< upstream #5 mcp POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprmeta=m1
+<   traceparent: 00-2d92fba92efacb44e7f02a79cfabc47f-49a9273bdd241f14-01
+   span[meta] trace=2d92fba92efacb44e7f02a79cfabc47f span=791548fb66f5c940 name='MCP send initialize' service=lpr4-V9-head-off refs=['CHILD_OF:2d92fba92efacb44e7f02a79cfabc47f/48e3859cfca71fd6']
+   span[meta] trace=2d92fba92efacb44e7f02a79cfabc47f span=b403c249fe82f9f4 name='MCP send tools/call add' service=lpr4-V9-head-off refs=['CHILD_OF:2d92fba92efacb44e7f02a79cfabc47f/48e3859cfca71fd6']
+   span[meta] trace=2d92fba92efacb44e7f02a79cfabc47f span=49a9273bdd241f14 name='MCP send tools/list' service=lpr4-V9-head-off refs=['CHILD_OF:2d92fba92efacb44e7f02a79cfabc47f/48e3859cfca71fd6']
+   span[meta] trace=2d92fba92efacb44e7f02a79cfabc47f span=48e3859cfca71fd6 name='tools/call add' service=lpr4-V9-head-off refs=['CHILD_OF:2d92fba92efacb44e7f02a79cfabc47f/5816fda5d7f9fa2f']
+
+## m_static_rest  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "31803455f4fcb403", "trace": "311adaf55100262771a55f3849a1afc6", "traceparent": "00-311adaf55100262771a55f3849a1afc6-31803455f4fcb403-01"}
+> POST /mcp-rest/tools/call
+>   Authorization: <redacted len=32>
+>   traceparent: 00-311adaf55100262771a55f3849a1afc6-31803455f4fcb403-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"server_id": "a6c65c07a93ddb1929b6f0ea20c0a586", "name": "add", "arguments": {"a": 2, "b": 3}}
+< upstream #0 mcp3 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   baggage: lpr.mcpstatic=op
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   traceparent: 00-d5db2b25f543f06d7f997c66367ffb5c-15665f68eb03770c-03
+< upstream #1 mcp3 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   baggage: lpr.mcpstatic=op
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+< upstream #2 mcp3 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   baggage: lpr.mcpstatic=op
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-258b7883da7c9e10ae817f9824dabc3f-01f2e6e7cf7e0fa1-03
+< upstream #3 mcp3 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   baggage: lpr.mcpstatic=op
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-f63375b375df3896bc199e7c39b3ee89-d9a283fbb6bfd9bd-03
+
+## m_static_rpc  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "8053bf2d84e569ae", "trace": "b0d2a6755f5b06aa36974436202cb050", "traceparent": "00-b0d2a6755f5b06aa36974436202cb050-8053bf2d84e569ae-01"}
+> POST /mcp/lprbags
+>   Authorization: <redacted len=32>
+>   Accept: application/json, text/event-stream
+>   Content-Type: application/json
+>   mcp-session-id: e1e66f93ab6a4a118d825e532f63eff4
+>   traceparent: 00-b0d2a6755f5b06aa36974436202cb050-8053bf2d84e569ae-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "add", "arguments": {"a": 1, "b": 2}}}
+< upstream #0 mcp3 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   baggage: lpr.mcpstatic=op
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   traceparent: 00-a7d808e981af250072410e46d4dbf6c4-57fbadede16550fd-03
+< upstream #1 mcp3 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   baggage: lpr.mcpstatic=op
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-a7d808e981af250072410e46d4dbf6c4-6e7a2dfdd9f7d763-03
+< upstream #2 mcp3 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   baggage: lpr.mcpstatic=op
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   traceparent: 00-388658def8a4a4632905a88980735475-6592d27157c3f481-03
+< upstream #3 mcp3 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   baggage: lpr.mcpstatic=op
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-388658def8a4a4632905a88980735475-8d4a2ca270c2fff5-03
+< upstream #4 mcp3 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   baggage: lpr.mcpstatic=op
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-388658def8a4a4632905a88980735475-72e97d615cd8417e-03
+< upstream #5 mcp3 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   baggage: lpr.mcpstatic=op
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-388658def8a4a4632905a88980735475-2d5baec01dc141f2-03
+
+## m_tps_rest  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "08e8e55746f04b2f", "trace": "8283ae9829ac6f720f3b74c3a0cbf974", "traceparent": "00-8283ae9829ac6f720f3b74c3a0cbf974-08e8e55746f04b2f-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /mcp-rest/tools/call
+>   Authorization: <redacted len=32>
+>   traceparent: 00-8283ae9829ac6f720f3b74c3a0cbf974-08e8e55746f04b2f-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"server_id": "2a2bb6d70413e8a41fe8ee53c4810c6f", "name": "add", "arguments": {"a": 2, "b": 3}}
+< upstream #0 mcp5 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   tracestate: lprroute=r1
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+< upstream #1 mcp5 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+<   tracestate: lprroute=r1
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+< upstream #2 mcp5 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprroute=r1
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+< upstream #3 mcp5 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprroute=r1
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+
+## m_tps_rest_same  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "6c70723673706e01", "trace": "6c707236726f7574657472616365aa01", "traceparent": "00-6c707236726f7574657472616365aa01-6c70723673706e01-01", "tracestate": "lprroute=r1"}
+> POST /mcp-rest/tools/call
+>   Authorization: <redacted len=32>
+>   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+>   tracestate: lprroute=r1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"server_id": "2a2bb6d70413e8a41fe8ee53c4810c6f", "name": "add", "arguments": {"a": 2, "b": 3}}
+< upstream #0 mcp5 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   tracestate: lprroute=r1
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+< upstream #1 mcp5 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+<   tracestate: lprroute=r1
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+< upstream #2 mcp5 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprroute=r1
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+< upstream #3 mcp5 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprroute=r1
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+
+## m_tps_rpc  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "d4a9ef9c3eb1c8fb", "trace": "7165da84683c09afa75695cfbbac309b", "traceparent": "00-7165da84683c09afa75695cfbbac309b-d4a9ef9c3eb1c8fb-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /mcp/lprtps
+>   Authorization: <redacted len=32>
+>   Accept: application/json, text/event-stream
+>   Content-Type: application/json
+>   mcp-session-id: 219ad9eee2344eeb8fb696f17d611395
+>   traceparent: 00-7165da84683c09afa75695cfbbac309b-d4a9ef9c3eb1c8fb-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "add", "arguments": {"a": 1, "b": 2}}}
+< upstream #0 mcp5 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   tracestate: lprroute=r1
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+< upstream #1 mcp5 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprroute=r1
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+< upstream #2 mcp5 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   tracestate: lprroute=r1
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+< upstream #3 mcp5 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprroute=r1
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+< upstream #4 mcp5 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprroute=r1
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+< upstream #5 mcp5 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprroute=r1
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+
+## m_tps_rpc_same  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "6c70723673706e01", "trace": "6c707236726f7574657472616365aa01", "traceparent": "00-6c707236726f7574657472616365aa01-6c70723673706e01-01", "tracestate": "lprroute=r1"}
+> POST /mcp/lprtps
+>   Authorization: <redacted len=32>
+>   Accept: application/json, text/event-stream
+>   Content-Type: application/json
+>   mcp-session-id: 31d2d8174c124c60b77a06f7facc89b3
+>   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+>   tracestate: lprroute=r1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "add", "arguments": {"a": 1, "b": 2}}}
+< upstream #0 mcp5 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   tracestate: lprroute=r1
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+< upstream #1 mcp5 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprroute=r1
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+< upstream #2 mcp5 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   tracestate: lprroute=r1
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+< upstream #3 mcp5 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprroute=r1
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+< upstream #4 mcp5 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprroute=r1
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+< upstream #5 mcp5 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprroute=r1
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+
+## m_tpx_rest  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "9169810ced488f2d", "trace": "397fe51b551132e162e4d4447dd4a2b7", "traceparent": "00-397fe51b551132e162e4d4447dd4a2b7-9169810ced488f2d-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /mcp-rest/tools/call
+>   Authorization: <redacted len=32>
+>   traceparent: 00-397fe51b551132e162e4d4447dd4a2b7-9169810ced488f2d-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"server_id": "e4c39893531ac6d490a910b01a725dcd", "name": "add", "arguments": {"a": 2, "b": 3}}
+< upstream #0 mcp4 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   tracestate: lprcaller=c1,vendor=v1
+<   traceparent: 00-397fe51b551132e162e4d4447dd4a2b7-9169810ced488f2d-01
+< upstream #1 mcp4 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   traceparent: 00-397fe51b551132e162e4d4447dd4a2b7-9169810ced488f2d-01
+<   tracestate: lprcaller=c1,vendor=v1
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+< upstream #2 mcp4 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprcaller=c1,vendor=v1
+<   traceparent: 00-397fe51b551132e162e4d4447dd4a2b7-9169810ced488f2d-01
+< upstream #3 mcp4 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprcaller=c1,vendor=v1
+<   traceparent: 00-397fe51b551132e162e4d4447dd4a2b7-9169810ced488f2d-01
+
+## m_tpx_rest_none  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"tracestate": null}
+> POST /mcp-rest/tools/call
+>   Authorization: <redacted len=32>
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"server_id": "e4c39893531ac6d490a910b01a725dcd", "name": "add", "arguments": {"a": 2, "b": 3}}
+< upstream #0 mcp4 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   traceparent: 00-b22623d5bcc1a842b63d9d429602e152-6b7ffa3c3a16f88e-03
+< upstream #1 mcp4 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+< upstream #2 mcp4 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-74051e927423bb11117f457e4d30ebd2-ab481cdd8f46eb8c-03
+< upstream #3 mcp4 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-9be9b6c6d14aed2dec7b528c52285c4c-b02739065aa8c118-03
+
+## m_tpx_rpc  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "e8a0708e0cb3e11c", "trace": "f61231c7267b3207819fab24c4c176ed", "traceparent": "00-f61231c7267b3207819fab24c4c176ed-e8a0708e0cb3e11c-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /mcp/lprtpx
+>   Authorization: <redacted len=32>
+>   Accept: application/json, text/event-stream
+>   Content-Type: application/json
+>   mcp-session-id: 01247f79d7a4461eb843e56f4bed5366
+>   traceparent: 00-f61231c7267b3207819fab24c4c176ed-e8a0708e0cb3e11c-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "add", "arguments": {"a": 1, "b": 2}}}
+< upstream #0 mcp4 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   traceparent: 00-7e38eef729a1247c2d7436eeb48c7073-df133f8c6cdd0769-03
+< upstream #1 mcp4 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   traceparent: 00-7e38eef729a1247c2d7436eeb48c7073-09f59d68f4751756-03
+< upstream #2 mcp4 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   tracestate: lprcaller=c1,vendor=v1
+<   traceparent: 00-f61231c7267b3207819fab24c4c176ed-e8a0708e0cb3e11c-01
+< upstream #3 mcp4 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprcaller=c1,vendor=v1
+<   traceparent: 00-f61231c7267b3207819fab24c4c176ed-e8a0708e0cb3e11c-01
+< upstream #4 mcp4 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprcaller=c1,vendor=v1
+<   traceparent: 00-f61231c7267b3207819fab24c4c176ed-e8a0708e0cb3e11c-01
+< upstream #5 mcp4 POST /mcp
+<   User-Agent: python-httpx2/2.13.0
+<   accept: application/json, text/event-stream
+<   content-type: application/json
+<   mcp-protocol-version: 2025-11-25
+<   tracestate: lprcaller=c1,vendor=v1
+<   traceparent: 00-f61231c7267b3207819fab24c4c176ed-e8a0708e0cb3e11c-01
+
+## p_plug_bagonly  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"tracestate": null}
+> POST /plugin-proxy/lprplug/v1/echo
+>   Authorization: <redacted len=64>
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"lpr": "p_plug_bagonly"}
+< upstream #0 plugin POST /v1/echo
+<   host: 127.0.0.1:15937
+<   connection: keep-alive
+<   accept: */*
+<   accept-encoding: gzip, deflate, zstd
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-length: 24
+<   content-type: application/json
+<   authorization: <redacted len=35>
+<   x-litellm-user-id: default_user_id
+<   x-litellm-user-role: proxy_admin
+
+## p_plug_dup  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "f66cad7ead8e8f2a", "trace": "3b2d564ec365e82faceac13ed981e8e2", "traceparent": "00-3b2d564ec365e82faceac13ed981e8e2-f66cad7ead8e8f2a-01", "tracestate": "lprdup=first|lprdup=second"}
+> POST /plugin-proxy/lprplug/v1/echo
+>   Authorization: <redacted len=64>
+>   traceparent: 00-3b2d564ec365e82faceac13ed981e8e2-f66cad7ead8e8f2a-01
+>   tracestate: lprdup=first
+>   tracestate: lprdup=second
+>   baggage: lpr.dup=first
+>   baggage: lpr.dup=second
+>   body: {"lpr": "p_plug_dup"}
+< upstream #0 plugin POST /v1/echo
+<   host: 127.0.0.1:15937
+<   connection: keep-alive
+<   accept: */*
+<   accept-encoding: gzip, deflate, zstd
+<   user-agent: python-httpx/0.28.1
+<   traceparent: 00-3b2d564ec365e82faceac13ed981e8e2-f66cad7ead8e8f2a-01
+<   tracestate: lprdup=second
+<   baggage: lpr.dup=second
+<   content-length: 20
+<   content-type: application/json
+<   authorization: <redacted len=35>
+<   x-litellm-user-id: default_user_id
+<   x-litellm-user-role: proxy_admin
+
+## p_plug_full  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "1f2b78e815336e5a", "trace": "34374e384b40c998d2a5ac7ffccb51f4", "traceparent": "00-34374e384b40c998d2a5ac7ffccb51f4-1f2b78e815336e5a-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /plugin-proxy/lprplug/v1/echo?q=1
+>   Authorization: <redacted len=64>
+>   traceparent: 00-34374e384b40c998d2a5ac7ffccb51f4-1f2b78e815336e5a-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   x-lpr-custom: keep-me
+>   x-pass-baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+>   body: {"lpr": "p_plug_full"}
+< upstream #0 plugin POST /v1/echo?q=1
+<   host: 127.0.0.1:15937
+<   connection: keep-alive
+<   accept: */*
+<   accept-encoding: gzip, deflate, zstd
+<   user-agent: python-httpx/0.28.1
+<   traceparent: 00-34374e384b40c998d2a5ac7ffccb51f4-1f2b78e815336e5a-01
+<   tracestate: lprcaller=c1,vendor=v1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   x-lpr-custom: keep-me
+<   x-pass-baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+<   content-length: 21
+<   content-type: application/json
+<   authorization: <redacted len=35>
+<   x-litellm-user-id: default_user_id
+<   x-litellm-user-role: proxy_admin
+
+## p_plug_get  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "006f8ac53adf277e", "trace": "1748458daecfcc7915e562e5c27b7fea", "traceparent": "00-1748458daecfcc7915e562e5c27b7fea-006f8ac53adf277e-01", "tracestate": null}
+> GET /plugin-proxy/lprplug/status?x=2
+>   Authorization: <redacted len=64>
+>   traceparent: 00-1748458daecfcc7915e562e5c27b7fea-006f8ac53adf277e-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+< upstream #0 plugin GET /status?x=2
+<   host: 127.0.0.1:15937
+<   connection: keep-alive
+<   accept: */*
+<   accept-encoding: gzip, deflate, zstd
+<   user-agent: python-httpx/0.28.1
+<   traceparent: 00-1748458daecfcc7915e562e5c27b7fea-006f8ac53adf277e-01
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   authorization: <redacted len=35>
+<   x-litellm-user-id: default_user_id
+<   x-litellm-user-role: proxy_admin
+
+## p_plug_missing  status=404  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "cbc720427bd965ca", "trace": "7f9ff433ac16b817a2cb0a44cc25b9cd", "traceparent": "00-7f9ff433ac16b817a2cb0a44cc25b9cd-cbc720427bd965ca-01", "tracestate": null}
+> POST /plugin-proxy/lprnope/v1/echo
+>   Authorization: <redacted len=64>
+>   traceparent: 00-7f9ff433ac16b817a2cb0a44cc25b9cd-cbc720427bd965ca-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"lpr": "x"}
+< no upstream request recorded
+
+## p_plug_nonadmin  status=401  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "9fdd243b14a653c0", "trace": "b532829a8573199bef041a0db9f23ce3", "traceparent": "00-b532829a8573199bef041a0db9f23ce3-9fdd243b14a653c0-01", "tracestate": null}
+> POST /plugin-proxy/lprplug/v1/echo
+>   Authorization: <redacted len=32>
+>   traceparent: 00-b532829a8573199bef041a0db9f23ce3-9fdd243b14a653c0-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"lpr": "x"}
+   error: Authentication Error, Only proxy admin can be used to generate, delete, update info for new keys/users/teams. Route=/plugin-proxy/lprplug/v1/echo. Your role=unknown. Your user_id=*******
+< no upstream request recorded
+
+## p_plug_none  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"tracestate": null}
+> POST /plugin-proxy/lprplug/v1/echo
+>   Authorization: <redacted len=64>
+>   x-lpr-custom: keep-me
+>   body: {"lpr": "p_plug_none"}
+< upstream #0 plugin POST /v1/echo
+<   host: 127.0.0.1:15937
+<   connection: keep-alive
+<   accept: */*
+<   accept-encoding: gzip, deflate, zstd
+<   user-agent: python-httpx/0.28.1
+<   x-lpr-custom: keep-me
+<   content-length: 21
+<   content-type: application/json
+<   authorization: <redacted len=35>
+<   x-litellm-user-id: default_user_id
+<   x-litellm-user-role: proxy_admin
+
+## p_plug_upper  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "06012a8e6fab1cd6", "trace": "eed6b25a6cd3837c57c7cb9a928b2ef8", "traceparent": "00-eed6b25a6cd3837c57c7cb9a928b2ef8-06012a8e6fab1cd6-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /plugin-proxy/lprplug/v1/echo
+>   Authorization: <redacted len=64>
+>   TRACEPARENT: 00-eed6b25a6cd3837c57c7cb9a928b2ef8-06012a8e6fab1cd6-01
+>   TRACESTATE: lprcaller=c1,vendor=v1
+>   BAGGAGE: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"lpr": "p_plug_upper"}
+< upstream #0 plugin POST /v1/echo
+<   host: 127.0.0.1:15937
+<   connection: keep-alive
+<   accept: */*
+<   accept-encoding: gzip, deflate, zstd
+<   user-agent: python-httpx/0.28.1
+<   traceparent: 00-eed6b25a6cd3837c57c7cb9a928b2ef8-06012a8e6fab1cd6-01
+<   tracestate: lprcaller=c1,vendor=v1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-length: 22
+<   content-type: application/json
+<   authorization: <redacted len=35>
+<   x-litellm-user-id: default_user_id
+<   x-litellm-user-role: proxy_admin
+
+## r_anthropic  status=400  traceresponse=00-45ffd8c1312e6b3eaaa3a41b7c670be9-26e2199d25d6688b-01  x-litellm-call-id=15b5c28a-3af4-4af5-9a87-b1f21e4c107b  proxy_trace=45ffd8c1312e6b3eaaa3a41b7c670be9
+   caller context: {"span": "8862639733c5f1e3", "trace": "b070233ca22d2ee2842b1dd156037796", "traceparent": "00-b070233ca22d2ee2842b1dd156037796-8862639733c5f1e3-01"}
+> POST /anthropic/v1/messages
+>   Authorization: <redacted len=32>
+>   traceparent: 00-b070233ca22d2ee2842b1dd156037796-8862639733c5f1e3-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "claude-haiku-4-5", "max_tokens": 4, "messages": [{"role": "user", "content": "lpr-r_anthropic."}]}
+   error: Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.
+< upstream #0 anthropic POST /v1/messages
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   x-api-key: <redacted len=108>
+<   traceparent: 00-b070233ca22d2ee2842b1dd156037796-348398de1986e863-01
+
+## r_anthropic_nonascii  status=500  traceresponse=None  x-litellm-call-id=d5ac49b5-a5e9-4121-aeb1-81a1d2270c12  proxy_trace=None
+   caller context: {"span": "39ef3b8b75d71d6e", "trace": "5432313217764980fac2ac4ec30bfd95", "traceparent": "00-5432313217764980fac2ac4ec30bfd95-39ef3b8b75d71d6e-01"}
+> POST /anthropic/v1/messages
+>   authorization: <redacted len=32>
+>   traceparent: 00-5432313217764980fac2ac4ec30bfd95-39ef3b8b75d71d6e-01
+>   baggage: lpr.caller=café ✓
+>   body: {"model": "claude-haiku-4-5", "max_tokens": 4, "messages": [{"role": "user", "content": "lpr-r_anthropic_nonascii."}]}
+   error: 'ascii' codec can't encode characters in position 14-15: ordinal not in range(128)
+< no upstream request recorded
+
+## r_anthropic_none  status=400  traceresponse=00-957eca91d52cdfbb4a183f6011b83ab1-5f3fdf1ed20612e2-01  x-litellm-call-id=90ba3d6b-efd1-4117-ba1e-9ebef05ba35c  proxy_trace=957eca91d52cdfbb4a183f6011b83ab1
+   caller context: {"span": "1a8b1430257de6d6", "trace": "5d191495b28da88751501c7a2668f2c1", "traceparent": "00-5d191495b28da88751501c7a2668f2c1-1a8b1430257de6d6-01"}
+> POST /anthropic/v1/messages
+>   Authorization: <redacted len=32>
+>   traceparent: 00-5d191495b28da88751501c7a2668f2c1-1a8b1430257de6d6-01
+>   body: {"model": "claude-haiku-4-5", "max_tokens": 4, "messages": [{"role": "user", "content": "lpr-r_anthropic_none."}]}
+   error: Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.
+< upstream #0 anthropic POST /v1/messages
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   content-type: application/json
+<   x-api-key: <redacted len=108>
+<   traceparent: 00-5d191495b28da88751501c7a2668f2c1-0e2be32ec2648a53-01
+
+## r_anthropic_ts  status=400  traceresponse=00-159a2f1fdc3e5923d655b24e4dcfa07d-f138e149bdf744f0-01  x-litellm-call-id=dd9c9dcf-c3d5-4bb8-980e-a7f35c6e3db2  proxy_trace=159a2f1fdc3e5923d655b24e4dcfa07d
+   caller context: {"span": "b1c4a453953d743d", "trace": "30bbb402649b81605fa6cc9caf84f1c9", "traceparent": "00-30bbb402649b81605fa6cc9caf84f1c9-b1c4a453953d743d-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /anthropic/v1/messages
+>   Authorization: <redacted len=32>
+>   traceparent: 00-30bbb402649b81605fa6cc9caf84f1c9-b1c4a453953d743d-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "claude-haiku-4-5", "max_tokens": 4, "messages": [{"role": "user", "content": "lpr-r_anthropic_ts."}]}
+   error: Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.
+< upstream #0 anthropic POST /v1/messages
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   x-api-key: <redacted len=108>
+<   traceparent: 00-30bbb402649b81605fa6cc9caf84f1c9-0881bf43bd12fe14-01
+<   tracestate: lprcaller=c1,vendor=v1
+
+## r_anthropic_xpass  status=400  traceresponse=00-b10a044fa3d2d60429496b906b85cc17-f3545a3ab04fc616-01  x-litellm-call-id=2dedd376-26d6-44e4-b5e9-91bbf31e7ea7  proxy_trace=b10a044fa3d2d60429496b906b85cc17
+   caller context: {"span": "21af4a3d6bef6509", "trace": "03aa8227a81ebb8425bbfe42dc3d15cb", "traceparent": "00-03aa8227a81ebb8425bbfe42dc3d15cb-21af4a3d6bef6509-01"}
+> POST /anthropic/v1/messages
+>   Authorization: <redacted len=32>
+>   traceparent: 00-03aa8227a81ebb8425bbfe42dc3d15cb-21af4a3d6bef6509-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   x-pass-baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+>   body: {"model": "claude-haiku-4-5", "max_tokens": 4, "messages": [{"role": "user", "content": "lpr-r_anthropic_xpass."}]}
+   error: Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.
+< upstream #0 anthropic POST /v1/messages
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+<   x-pass-baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+<   content-type: application/json
+<   x-api-key: <redacted len=108>
+<   traceparent: 00-03aa8227a81ebb8425bbfe42dc3d15cb-3ea1f961da9e207f-01
+
+## r_anthropic_xpass_tp_other  status=400  traceresponse=00-2417a7331a4a92cf7e25aa6797b465f3-906b9383a485a5b7-01  x-litellm-call-id=c2690e75-8fb5-4802-96c3-84b89b759210  proxy_trace=2417a7331a4a92cf7e25aa6797b465f3
+   caller context: {"span": "9f274a00879b36f5", "trace": "cefc3588e61ab9c0fb8812ea69488d6d", "traceparent": "00-cefc3588e61ab9c0fb8812ea69488d6d-9f274a00879b36f5-01", "tracestate": "lprcaller=c1,vendor=v1", "xpass_tp": "00-eff41b218f47be6a3883c1cd54801391-e50e0f8baeb84a79-01"}
+> POST /anthropic/v1/messages
+>   Authorization: <redacted len=32>
+>   traceparent: 00-cefc3588e61ab9c0fb8812ea69488d6d-9f274a00879b36f5-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   x-pass-traceparent: 00-eff41b218f47be6a3883c1cd54801391-e50e0f8baeb84a79-01
+>   x-pass-tracestate: lprxpass=x1
+>   body: {"model": "claude-haiku-4-5", "max_tokens": 4, "messages": [{"role": "user", "content": "lpr-r_anthropic_xpass_tp_other."}]}
+   error: Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.
+< upstream #0 anthropic POST /v1/messages
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   x-pass-traceparent: 00-eff41b218f47be6a3883c1cd54801391-e50e0f8baeb84a79-01
+<   x-pass-tracestate: lprxpass=x1
+<   content-type: application/json
+<   x-api-key: <redacted len=108>
+<   traceparent: 00-eff41b218f47be6a3883c1cd54801391-e50e0f8baeb84a79-01
+<   tracestate: lprxpass=x1
+
+## r_anthropic_xpass_tp_own  status=400  traceresponse=00-241dce3cedba9ab602dd486f56386bcd-b8195692cfeab035-01  x-litellm-call-id=7b817d7e-110b-4948-aa3d-a1782ba56442  proxy_trace=241dce3cedba9ab602dd486f56386bcd
+   caller context: {"span": "5a56ae9483aaa56a", "trace": "0ef14ec51049da0cb9b5100a3f7b5541", "traceparent": "00-0ef14ec51049da0cb9b5100a3f7b5541-5a56ae9483aaa56a-01", "tracestate": "lprcaller=c1,vendor=v1", "xpass_tp": "00-0ef14ec51049da0cb9b5100a3f7b5541-5a56ae9483aaa56a-01"}
+> POST /anthropic/v1/messages
+>   Authorization: <redacted len=32>
+>   traceparent: 00-0ef14ec51049da0cb9b5100a3f7b5541-5a56ae9483aaa56a-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   x-pass-traceparent: 00-0ef14ec51049da0cb9b5100a3f7b5541-5a56ae9483aaa56a-01
+>   body: {"model": "claude-haiku-4-5", "max_tokens": 4, "messages": [{"role": "user", "content": "lpr-r_anthropic_xpass_tp_own."}]}
+   error: Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.
+< upstream #0 anthropic POST /v1/messages
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   x-pass-traceparent: 00-0ef14ec51049da0cb9b5100a3f7b5541-5a56ae9483aaa56a-01
+<   content-type: application/json
+<   x-api-key: <redacted len=108>
+<   traceparent: 00-0ef14ec51049da0cb9b5100a3f7b5541-72ea7461395e4fa1-01
+<   tracestate: lprcaller=c1,vendor=v1
+
+## r_cursor  status=401  traceresponse=None  x-litellm-call-id=664b415a-442d-41f6-923d-f418781e64bc  proxy_trace=None
+   caller context: {"span": "121b28b0a6b3e1ae", "trace": "45c16c187c601131ba080ef1935e3a61", "traceparent": "00-45c16c187c601131ba080ef1935e3a61-121b28b0a6b3e1ae-01"}
+> GET /cursor/v0/me
+>   Authorization: <redacted len=64>
+>   traceparent: 00-45c16c187c601131ba080ef1935e3a61-121b28b0a6b3e1ae-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+< upstream #0 cursor GET /v0/me
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=42>
+<   traceparent: 00-45c16c187c601131ba080ef1935e3a61-8b41391df6104e7a-01
+
+## r_cursor_ts  status=401  traceresponse=None  x-litellm-call-id=d40699db-1f2b-4bb6-8fa0-1ac824a15665  proxy_trace=None
+   caller context: {"span": "516d2a316f78d838", "trace": "72fd01353d5a140d2fd060cb9130e9df", "traceparent": "00-72fd01353d5a140d2fd060cb9130e9df-516d2a316f78d838-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> GET /cursor/v0/me
+>   Authorization: <redacted len=64>
+>   traceparent: 00-72fd01353d5a140d2fd060cb9130e9df-516d2a316f78d838-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+< upstream #0 cursor GET /v0/me
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=42>
+<   traceparent: 00-72fd01353d5a140d2fd060cb9130e9df-410554337febadfd-01
+<   tracestate: lprcaller=c1,vendor=v1
+
+## r_dup  status=200  traceresponse=None  x-litellm-call-id=9181f606-07be-4579-b1c8-b21971e76e4f  proxy_trace=None
+   caller context: {"span": "4ef5e4a51436f41e", "trace": "5611a587d71d92d7565822e986970e8e", "traceparent": "00-5611a587d71d92d7565822e986970e8e-4ef5e4a51436f41e-01"}
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   traceparent: 00-5611a587d71d92d7565822e986970e8e-4ef5e4a51436f41e-01
+>   baggage: lpr.dup=first
+>   baggage: lpr.dup=second
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_dup."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.dup=first
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-5611a587d71d92d7565822e986970e8e-7c09509e81204788-01
+
+## r_dup_ts  status=200  traceresponse=None  x-litellm-call-id=10d796ed-2f6f-455f-a5d9-5a8d76f36e13  proxy_trace=None
+   caller context: {"span": "e108e051d7f95e59", "trace": "0e256d37ea2348605bbb2e5090650adb", "traceparent": "00-0e256d37ea2348605bbb2e5090650adb-e108e051d7f95e59-01", "tracestate": "lprdup=first|lprdup=second"}
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   traceparent: 00-0e256d37ea2348605bbb2e5090650adb-e108e051d7f95e59-01
+>   tracestate: lprdup=first
+>   tracestate: lprdup=second
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_dup_ts."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-0e256d37ea2348605bbb2e5090650adb-620ec001d9c9cabe-01
+<   tracestate: lprdup=first
+
+## r_forward  status=200  traceresponse=None  x-litellm-call-id=6155d6fe-b70b-4465-bf40-96a13219dde1  proxy_trace=None
+   caller context: {"span": "92f83fdfbd35d64a", "trace": "5d68c759b272457a71fccfc3ca5c828c", "traceparent": "00-5d68c759b272457a71fccfc3ca5c828c-92f83fdfbd35d64a-01"}
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   traceparent: 00-5d68c759b272457a71fccfc3ca5c828c-92f83fdfbd35d64a-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_forward."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-5d68c759b272457a71fccfc3ca5c828c-9e7a33f6ee290b05-01
+
+## r_forward_notp  status=200  traceresponse=None  x-litellm-call-id=af15b3d4-bac5-434a-8597-b9ecb31ca6e8  proxy_trace=None
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_forward_notp."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-274b08de884e945bff5542d0765cd79f-49667bd47f02344f-03
+
+## r_forward_ts  status=200  traceresponse=None  x-litellm-call-id=448b3540-5818-46f6-aa34-c79a3c870c29  proxy_trace=None
+   caller context: {"span": "c9677cd046e0d4b8", "trace": "ce21751abaeb4f2a07e1284edd2a8207", "traceparent": "00-ce21751abaeb4f2a07e1284edd2a8207-c9677cd046e0d4b8-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   traceparent: 00-ce21751abaeb4f2a07e1284edd2a8207-c9677cd046e0d4b8-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_forward_ts."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-ce21751abaeb4f2a07e1284edd2a8207-f4716123dcabc3fd-01
+<   tracestate: lprcaller=c1,vendor=v1
+
+## r_forward_ts_malformed  status=200  traceresponse=None  x-litellm-call-id=45787a4a-14f8-45a0-bd3b-98ab0ebaf99c  proxy_trace=None
+   caller context: {"span": "68d7dea6ff77febe", "trace": "fe9aefe1cf682b425f529c5d6d47f0df", "traceparent": "00-fe9aefe1cf682b425f529c5d6d47f0df-68d7dea6ff77febe-01", "tracestate": "=,,bad key=1,lprcaller=c1"}
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   traceparent: 00-fe9aefe1cf682b425f529c5d6d47f0df-68d7dea6ff77febe-01
+>   tracestate: =,,bad key=1,lprcaller=c1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_forward_ts_malformed."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-fe9aefe1cf682b425f529c5d6d47f0df-21df38574656c292-01
+
+## r_forward_tsonly  status=200  traceresponse=None  x-litellm-call-id=009b930f-e73d-4971-bf2e-10574b4e1d79  proxy_trace=None
+   caller context: {"tracestate": "lprcaller=c1,vendor=v1"}
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_forward_tsonly."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-955126e23505ece3501c93f39ea6c5f7-af70e79c7a714ca3-03
+
+## r_hdrbag  status=200  traceresponse=None  x-litellm-call-id=4c0a2953-c678-4ac0-ac2a-a577242dba7c  proxy_trace=None
+   caller context: {"span": "8ce80bde5e68d2e4", "trace": "f0d28d3f5d4a6b7804c53ed9c56ded40", "traceparent": "00-f0d28d3f5d4a6b7804c53ed9c56ded40-8ce80bde5e68d2e4-01"}
+> POST /relay/hdrbag
+>   Authorization: <redacted len=32>
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   traceparent: 00-f0d28d3f5d4a6b7804c53ed9c56ded40-8ce80bde5e68d2e4-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hdrbag."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   baggage: lpr.op=route
+<   traceparent: 00-f0d28d3f5d4a6b7804c53ed9c56ded40-cfff7cfd933c56dd-01
+
+## r_hdrbag_none  status=200  traceresponse=None  x-litellm-call-id=90b24ef8-36ad-45c3-afcf-35d77f4bec22  proxy_trace=None
+   caller context: {"span": "065eeaef869f4c4f", "trace": "dc49519db0dd4c2bf6b69e5ab8da11a9", "traceparent": "00-dc49519db0dd4c2bf6b69e5ab8da11a9-065eeaef869f4c4f-01"}
+> POST /relay/hdrbag
+>   Authorization: <redacted len=32>
+>   traceparent: 00-dc49519db0dd4c2bf6b69e5ab8da11a9-065eeaef869f4c4f-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hdrbag_none."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   baggage: lpr.op=route
+<   traceparent: 00-dc49519db0dd4c2bf6b69e5ab8da11a9-4f360c699b2a8c3f-01
+
+## r_hdrbag_same  status=200  traceresponse=None  x-litellm-call-id=20ff5bd2-ce14-4159-9d63-70874636912a  proxy_trace=None
+   caller context: {"span": "2aba47e8787c33f2", "trace": "c72596d762c669f057cdc4d620d561cf", "traceparent": "00-c72596d762c669f057cdc4d620d561cf-2aba47e8787c33f2-01"}
+> POST /relay/hdrbag
+>   Authorization: <redacted len=32>
+>   baggage: lpr.op=route
+>   traceparent: 00-c72596d762c669f057cdc4d620d561cf-2aba47e8787c33f2-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hdrbag_same."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   baggage: lpr.op=route
+<   traceparent: 00-c72596d762c669f057cdc4d620d561cf-3ea75f895de4f6fc-01
+
+## r_hdrbag_xpass  status=200  traceresponse=None  x-litellm-call-id=94b311af-3095-4e0d-a8fc-db645b2c21cd  proxy_trace=None
+   caller context: {"span": "7b6160c77b498f7a", "trace": "111939e2afaf574b75437247a7049e1f", "traceparent": "00-111939e2afaf574b75437247a7049e1f-7b6160c77b498f7a-01"}
+> POST /relay/hdrbag
+>   Authorization: <redacted len=32>
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   x-pass-baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+>   traceparent: 00-111939e2afaf574b75437247a7049e1f-7b6160c77b498f7a-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hdrbag_xpass."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   x-pass-baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+<   traceparent: 00-111939e2afaf574b75437247a7049e1f-0bc1b6c50947345c-01
+
+## r_hdrtp_diff  status=200  traceresponse=None  x-litellm-call-id=9c23c718-f927-46df-b385-06a64e2681eb  proxy_trace=None
+   caller context: {"span": "2235aac33718f3cd", "trace": "820da9459e930e94d60d1489e64d0ec1", "traceparent": "00-820da9459e930e94d60d1489e64d0ec1-2235aac33718f3cd-01"}
+> POST /relay/hdrtp
+>   Authorization: <redacted len=32>
+>   traceparent: 00-820da9459e930e94d60d1489e64d0ec1-2235aac33718f3cd-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hdrtp_diff."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+
+## r_hdrtp_none  status=200  traceresponse=None  x-litellm-call-id=cdc19b37-cf56-4dad-8c6c-8aa4a90af29d  proxy_trace=None
+   caller context: {"tracestate": null}
+> POST /relay/hdrtp
+>   Authorization: <redacted len=32>
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hdrtp_none."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+
+## r_hdrtp_same  status=200  traceresponse=None  x-litellm-call-id=1336e9dd-e6b9-4aed-b4f6-7a378d7e6cf4  proxy_trace=None
+   caller context: {"span": "6c70723673706e01", "trace": "6c707236726f7574657472616365aa01", "traceparent": "00-6c707236726f7574657472616365aa01-6c70723673706e01-01"}
+> POST /relay/hdrtp
+>   Authorization: <redacted len=32>
+>   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hdrtp_same."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-6c707236726f7574657472616365aa01-f3a07fc13ad41581-01
+
+## r_hdrtp_same_ts  status=200  traceresponse=None  x-litellm-call-id=f2d61839-0a6a-47ee-b22b-172b3e9abc2b  proxy_trace=None
+   caller context: {"span": "6c70723673706e01", "trace": "6c707236726f7574657472616365aa01", "traceparent": "00-6c707236726f7574657472616365aa01-6c70723673706e01-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /relay/hdrtp
+>   Authorization: <redacted len=32>
+>   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hdrtp_same_ts."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-6c707236726f7574657472616365aa01-fb9e7e73a57b5eb6-01
+<   tracestate: lprcaller=c1,vendor=v1
+
+## r_hdrtpts_diff  status=200  traceresponse=None  x-litellm-call-id=55c03319-d877-4f69-a886-cbc5505750d9  proxy_trace=None
+   caller context: {"span": "883168272f01d9fe", "trace": "cfd83bc87333bb99f95999fa24cfb011", "traceparent": "00-cfd83bc87333bb99f95999fa24cfb011-883168272f01d9fe-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /relay/hdrtpts
+>   Authorization: <redacted len=32>
+>   traceparent: 00-cfd83bc87333bb99f95999fa24cfb011-883168272f01d9fe-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hdrtpts_diff."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+<   tracestate: lprroute=r1
+
+## r_hdrtpts_malformed  status=200  traceresponse=None  x-litellm-call-id=576805d6-a011-441c-9d7d-84dab89c1148  proxy_trace=None
+   caller context: {"span": "6c70723673706e01", "trace": "6c707236726f7574657472616365aa01", "traceparent": "00-6c707236726f7574657472616365aa01-6c70723673706e01-01", "tracestate": "=,,bad key=1,lprcaller=c1"}
+> POST /relay/hdrtpts
+>   Authorization: <redacted len=32>
+>   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+>   tracestate: =,,bad key=1,lprcaller=c1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hdrtpts_malformed."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-6c707236726f7574657472616365aa01-ae217b4e55ec9925-01
+
+## r_hdrtpts_none  status=200  traceresponse=None  x-litellm-call-id=a0c7fe4b-753a-4ab5-ad85-36a344ed13fe  proxy_trace=None
+   caller context: {"tracestate": null}
+> POST /relay/hdrtpts
+>   Authorization: <redacted len=32>
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hdrtpts_none."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+<   tracestate: lprroute=r1
+
+## r_hdrtpts_same  status=200  traceresponse=None  x-litellm-call-id=0a568a3b-bfc2-485b-be0b-bfad62c2d66e  proxy_trace=None
+   caller context: {"span": "6c70723673706e01", "trace": "6c707236726f7574657472616365aa01", "traceparent": "00-6c707236726f7574657472616365aa01-6c70723673706e01-01", "tracestate": "lprroute=r1"}
+> POST /relay/hdrtpts
+>   Authorization: <redacted len=32>
+>   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+>   tracestate: lprroute=r1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hdrtpts_same."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-6c707236726f7574657472616365aa01-1adaf8c9e6cc96a4-01
+<   tracestate: lprroute=r1
+
+## r_hdrtpts_same_nots  status=200  traceresponse=None  x-litellm-call-id=b1897fe0-59ab-4f23-946a-6833a208b086  proxy_trace=None
+   caller context: {"span": "6c70723673706e01", "trace": "6c707236726f7574657472616365aa01", "traceparent": "00-6c707236726f7574657472616365aa01-6c70723673706e01-01", "tracestate": null}
+> POST /relay/hdrtpts
+>   Authorization: <redacted len=32>
+>   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hdrtpts_same_nots."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-6c707236726f7574657472616365aa01-e13918b543932061-01
+
+## r_hdrtpts_samets_diff  status=200  traceresponse=None  x-litellm-call-id=096610b1-ba80-4943-8a81-104822dc8a24  proxy_trace=None
+   caller context: {"span": "6c70723673706e01", "trace": "6c707236726f7574657472616365aa01", "traceparent": "00-6c707236726f7574657472616365aa01-6c70723673706e01-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /relay/hdrtpts
+>   Authorization: <redacted len=32>
+>   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hdrtpts_samets_diff."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-6c707236726f7574657472616365aa01-773b727d55b19b37-01
+<   tracestate: lprcaller=c1,vendor=v1
+
+## r_hdrtpts_xpass  status=200  traceresponse=None  x-litellm-call-id=ce9b80fe-3586-4134-94af-06222a8518f8  proxy_trace=None
+   caller context: {"span": "6c70723673706e01", "trace": "6c707236726f7574657472616365aa01", "traceparent": "00-6c707236726f7574657472616365aa01-6c70723673706e01-01", "tracestate": "lprroute=r1", "xpass_tp": "00-ee38c3a91c686b1e989aff42a45d1a55-d97d4563fd74f29a-01"}
+> POST /relay/hdrtpts
+>   Authorization: <redacted len=32>
+>   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+>   tracestate: lprroute=r1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   x-pass-traceparent: 00-ee38c3a91c686b1e989aff42a45d1a55-d97d4563fd74f29a-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hdrtpts_xpass."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   x-pass-traceparent: 00-ee38c3a91c686b1e989aff42a45d1a55-d97d4563fd74f29a-01
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-ee38c3a91c686b1e989aff42a45d1a55-d97d4563fd74f29a-01
+<   tracestate: lprroute=r1
+
+## r_hdrts_none  status=200  traceresponse=None  x-litellm-call-id=84ebd835-bbab-4ad8-ac1b-efdfc85c9386  proxy_trace=None
+   caller context: {"tracestate": null}
+> POST /relay/hdrts
+>   Authorization: <redacted len=32>
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hdrts_none."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-94fdec3ceca10cf16db708062bf972b7-cfe7d4d210d4674b-03
+
+## r_hdrts_tp  status=200  traceresponse=None  x-litellm-call-id=3da84990-88da-441c-afc0-48c19cb98e32  proxy_trace=None
+   caller context: {"span": "804c8d4e4d300c1c", "trace": "94573e5376f80dea2243109854ebaaad", "traceparent": "00-94573e5376f80dea2243109854ebaaad-804c8d4e4d300c1c-01", "tracestate": null}
+> POST /relay/hdrts
+>   Authorization: <redacted len=32>
+>   traceparent: 00-94573e5376f80dea2243109854ebaaad-804c8d4e4d300c1c-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hdrts_tp."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-94573e5376f80dea2243109854ebaaad-0fd13e8e6aa02ba7-01
+
+## r_hdrts_tpts  status=200  traceresponse=None  x-litellm-call-id=336389dc-2a56-4f86-812b-206917f8f85b  proxy_trace=None
+   caller context: {"span": "5db4016f643133e0", "trace": "3461c8250fb9e299a76e8f79abff571f", "traceparent": "00-3461c8250fb9e299a76e8f79abff571f-5db4016f643133e0-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /relay/hdrts
+>   Authorization: <redacted len=32>
+>   traceparent: 00-3461c8250fb9e299a76e8f79abff571f-5db4016f643133e0-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hdrts_tpts."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-3461c8250fb9e299a76e8f79abff571f-51550796d719ad50-01
+<   tracestate: lprcaller=c1,vendor=v1
+
+## r_hdrts_ts  status=200  traceresponse=None  x-litellm-call-id=6a0e9bbc-af63-4334-af73-1942b336aa17  proxy_trace=None
+   caller context: {"tracestate": "lprcaller=c1,vendor=v1"}
+> POST /relay/hdrts
+>   Authorization: <redacted len=32>
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hdrts_ts."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-caef5db6df4fa8564bd86e901e778db3-3e5ec9d9c92b48e9-03
+
+## r_hostile_long  status=200  traceresponse=None  x-litellm-call-id=0e544c41-1de5-484a-8e1a-73ae1fbaf1b6  proxy_trace=None
+   caller context: {"span": "44fd1aea2e74350c", "trace": "e44d3f8e2b4b8e39e8b64b9a82d7ff64", "traceparent": "00-e44d3f8e2b4b8e39e8b64b9a82d7ff64-44fd1aea2e74350c-01"}
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   baggage: lpr.caller=1,lpr.long=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+>   traceparent: 00-e44d3f8e2b4b8e39e8b64b9a82d7ff64-44fd1aea2e74350c-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hostile_long."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,lpr.long=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-e44d3f8e2b4b8e39e8b64b9a82d7ff64-805f716945393e06-01
+
+## r_hostile_malformed  status=200  traceresponse=None  x-litellm-call-id=41603ecb-4b6f-4350-86d1-f7191bc26eeb  proxy_trace=None
+   caller context: {"span": "5a409d581f8ae93c", "trace": "4c9196e848b90a9d5c1da386a484c116", "traceparent": "00-4c9196e848b90a9d5c1da386a484c116-5a409d581f8ae93c-01"}
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   baggage: =;;,%zz,,a==b,=x,key with space=1,lpr.caller=1;prop=1
+>   traceparent: 00-4c9196e848b90a9d5c1da386a484c116-5a409d581f8ae93c-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_hostile_malformed."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: =;;,%zz,,a==b,=x,key with space=1,lpr.caller=1;prop=1
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-4c9196e848b90a9d5c1da386a484c116-1bf4c33a20b349b2-01
+
+## r_nonascii  status=500  traceresponse=None  x-litellm-call-id=ed0aec6c-30ac-495b-9e2c-953b6b55695f  proxy_trace=None
+   caller context: {"span": "d5c101d3a40052fd", "trace": "e1b2e8a73d6799d7c7a406427ee8de03", "traceparent": "00-e1b2e8a73d6799d7c7a406427ee8de03-d5c101d3a40052fd-01"}
+> POST /relay/forward
+>   authorization: <redacted len=32>
+>   traceparent: 00-e1b2e8a73d6799d7c7a406427ee8de03-d5c101d3a40052fd-01
+>   baggage: lpr.caller=café ✓
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_nonascii."}]}
+   error: 'ascii' codec can't encode characters in position 14-15: ordinal not in range(128)
+< no upstream request recorded
+
+## r_plain  status=200  traceresponse=None  x-litellm-call-id=b6fa1117-9ed6-455b-befb-66c7562d6394  proxy_trace=None
+   caller context: {"span": "5287911e7fee9429", "trace": "c29d4f6708349686b14746ca6c3f56f8", "traceparent": "00-c29d4f6708349686b14746ca6c3f56f8-5287911e7fee9429-01"}
+> POST /relay/plain
+>   Authorization: <redacted len=32>
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   traceparent: 00-c29d4f6708349686b14746ca6c3f56f8-5287911e7fee9429-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_plain."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=171>
+<   traceparent: 00-c29d4f6708349686b14746ca6c3f56f8-c1f3ddf7ceff6389-01
+<   content-type: application/json
+
+## r_plain_ts  status=200  traceresponse=None  x-litellm-call-id=e780a90c-3956-45c0-9c31-8b65d0ea4f3b  proxy_trace=None
+   caller context: {"span": "7dd4a61a098c39df", "trace": "865b9b5cf3e515c97a8b5d6e5165217d", "traceparent": "00-865b9b5cf3e515c97a8b5d6e5165217d-7dd4a61a098c39df-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /relay/plain
+>   Authorization: <redacted len=32>
+>   traceparent: 00-865b9b5cf3e515c97a8b5d6e5165217d-7dd4a61a098c39df-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_plain_ts."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=171>
+<   traceparent: 00-865b9b5cf3e515c97a8b5d6e5165217d-5aba20ba46332095-01
+<   tracestate: lprcaller=c1,vendor=v1
+<   content-type: application/json
+
+## r_plain_xpass  status=200  traceresponse=None  x-litellm-call-id=940edff4-bacf-4948-a53c-6c29d0aace0f  proxy_trace=None
+   caller context: {"span": "51c0ae783006338b", "trace": "b009f4b2f827f17d229f2920e7940ab8", "traceparent": "00-b009f4b2f827f17d229f2920e7940ab8-51c0ae783006338b-01"}
+> POST /relay/plain
+>   Authorization: <redacted len=32>
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   x-pass-baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+>   traceparent: 00-b009f4b2f827f17d229f2920e7940ab8-51c0ae783006338b-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_plain_xpass."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=171>
+<   baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+<   traceparent: 00-b009f4b2f827f17d229f2920e7940ab8-23c4ceb17fb2250b-01
+<   content-type: application/json
+
+## r_plain_xpass_tp_other  status=200  traceresponse=None  x-litellm-call-id=6cc3442a-1b59-47c2-abfa-83008ded3c33  proxy_trace=None
+   caller context: {"span": "a1ca63caafa369f7", "trace": "629bc66b18018f68919e6709bb34c4a2", "traceparent": "00-629bc66b18018f68919e6709bb34c4a2-a1ca63caafa369f7-01", "tracestate": "lprcaller=c1,vendor=v1", "xpass_tp": "00-9fb8ef5921bceac70476620b7782c20b-672b411e6650903c-01"}
+> POST /relay/plain
+>   Authorization: <redacted len=32>
+>   traceparent: 00-629bc66b18018f68919e6709bb34c4a2-a1ca63caafa369f7-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   x-pass-traceparent: 00-9fb8ef5921bceac70476620b7782c20b-672b411e6650903c-01
+>   x-pass-tracestate: lprxpass=x1
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_plain_xpass_tp_other."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=171>
+<   traceparent: 00-9fb8ef5921bceac70476620b7782c20b-672b411e6650903c-01
+<   tracestate: lprxpass=x1
+<   content-type: application/json
+
+## r_plain_xpass_tp_own  status=200  traceresponse=None  x-litellm-call-id=9f64cc3b-e3f6-4260-a4b1-72e9c149e5df  proxy_trace=None
+   caller context: {"span": "50f016491c5850f5", "trace": "e8ed5aff9d1b9e5aae4bd4029f1f5c18", "traceparent": "00-e8ed5aff9d1b9e5aae4bd4029f1f5c18-50f016491c5850f5-01", "tracestate": "lprcaller=c1,vendor=v1", "xpass_tp": "00-e8ed5aff9d1b9e5aae4bd4029f1f5c18-50f016491c5850f5-01"}
+> POST /relay/plain
+>   Authorization: <redacted len=32>
+>   traceparent: 00-e8ed5aff9d1b9e5aae4bd4029f1f5c18-50f016491c5850f5-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   x-pass-traceparent: 00-e8ed5aff9d1b9e5aae4bd4029f1f5c18-50f016491c5850f5-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_plain_xpass_tp_own."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=171>
+<   traceparent: 00-e8ed5aff9d1b9e5aae4bd4029f1f5c18-d37904d03130539a-01
+<   tracestate: lprcaller=c1,vendor=v1
+<   content-type: application/json
+
+## r_plainhdr  status=200  traceresponse=None  x-litellm-call-id=c44d9ebd-b8e4-479b-b282-4e050e58c6c2  proxy_trace=None
+   caller context: {"span": "781cd89f401af1ee", "trace": "f96d15df533577c52e4a0df332e803c7", "traceparent": "00-f96d15df533577c52e4a0df332e803c7-781cd89f401af1ee-01"}
+> POST /relay/plainhdr
+>   Authorization: <redacted len=32>
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   traceparent: 00-f96d15df533577c52e4a0df332e803c7-781cd89f401af1ee-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_plainhdr."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=171>
+<   baggage: lpr.op=plainroute
+<   traceparent: 00-f96d15df533577c52e4a0df332e803c7-0129f49d36b63f77-01
+<   content-type: application/json
+
+## r_plainhdr_same  status=200  traceresponse=None  x-litellm-call-id=7ec7ea08-b211-4ac9-a352-bcc87ab62243  proxy_trace=None
+   caller context: {"span": "fda67457c6115c39", "trace": "0f5e88fd63c3dc0d4a32252bd2cf1f49", "traceparent": "00-0f5e88fd63c3dc0d4a32252bd2cf1f49-fda67457c6115c39-01"}
+> POST /relay/plainhdr
+>   Authorization: <redacted len=32>
+>   baggage: lpr.op=plainroute
+>   traceparent: 00-0f5e88fd63c3dc0d4a32252bd2cf1f49-fda67457c6115c39-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_plainhdr_same."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=171>
+<   baggage: lpr.op=plainroute
+<   traceparent: 00-0f5e88fd63c3dc0d4a32252bd2cf1f49-cd70f0dbc1188400-01
+<   content-type: application/json
+
+## r_plainhdrtp_diff  status=200  traceresponse=None  x-litellm-call-id=005b8cc3-5c83-43aa-b4ee-188f7e32b7da  proxy_trace=None
+   caller context: {"span": "a0234cdfcbc45a36", "trace": "8f7008f58499c3b731a8fb08508821bd", "traceparent": "00-8f7008f58499c3b731a8fb08508821bd-a0234cdfcbc45a36-01"}
+> POST /relay/plainhdrtp
+>   Authorization: <redacted len=32>
+>   traceparent: 00-8f7008f58499c3b731a8fb08508821bd-a0234cdfcbc45a36-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_plainhdrtp_diff."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=171>
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+<   content-type: application/json
+
+## r_plainhdrtp_same  status=200  traceresponse=None  x-litellm-call-id=f15627c1-d444-4bf8-90e3-0f6264bdaa7b  proxy_trace=None
+   caller context: {"span": "6c70723673706e01", "trace": "6c707236726f7574657472616365aa01", "traceparent": "00-6c707236726f7574657472616365aa01-6c70723673706e01-01"}
+> POST /relay/plainhdrtp
+>   Authorization: <redacted len=32>
+>   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_plainhdrtp_same."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=171>
+<   traceparent: 00-6c707236726f7574657472616365aa01-a133f4c838c2943e-01
+<   content-type: application/json
+
+## r_plainhdrtp_same_ts  status=200  traceresponse=None  x-litellm-call-id=7c75c723-ba68-49ee-897e-394031e74d8e  proxy_trace=None
+   caller context: {"span": "6c70723673706e01", "trace": "6c707236726f7574657472616365aa01", "traceparent": "00-6c707236726f7574657472616365aa01-6c70723673706e01-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /relay/plainhdrtp
+>   Authorization: <redacted len=32>
+>   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_plainhdrtp_same_ts."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=171>
+<   traceparent: 00-6c707236726f7574657472616365aa01-a81efb53bc2ca7c5-01
+<   tracestate: lprcaller=c1,vendor=v1
+<   content-type: application/json
+
+## r_plainhdrtpts_diff  status=200  traceresponse=None  x-litellm-call-id=7a42e68c-09b4-4c3b-bfc2-8ecf7204d553  proxy_trace=None
+   caller context: {"span": "58d7c0a90be4a004", "trace": "6086fa86d348a5b1d34014ddeaf9fc6d", "traceparent": "00-6086fa86d348a5b1d34014ddeaf9fc6d-58d7c0a90be4a004-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /relay/plainhdrtpts
+>   Authorization: <redacted len=32>
+>   traceparent: 00-6086fa86d348a5b1d34014ddeaf9fc6d-58d7c0a90be4a004-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_plainhdrtpts_diff."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=171>
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+<   tracestate: lprroute=r1
+<   content-type: application/json
+
+## r_plainhdrtpts_none  status=200  traceresponse=None  x-litellm-call-id=d682265d-b781-47c9-bd20-513c1bf58934  proxy_trace=None
+   caller context: {"tracestate": null}
+> POST /relay/plainhdrtpts
+>   Authorization: <redacted len=32>
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_plainhdrtpts_none."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=171>
+<   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+<   tracestate: lprroute=r1
+<   content-type: application/json
+
+## r_plainhdrtpts_same  status=200  traceresponse=None  x-litellm-call-id=410459e4-5719-4f7d-90ba-15574e6ab099  proxy_trace=None
+   caller context: {"span": "6c70723673706e01", "trace": "6c707236726f7574657472616365aa01", "traceparent": "00-6c707236726f7574657472616365aa01-6c70723673706e01-01", "tracestate": "lprroute=r1"}
+> POST /relay/plainhdrtpts
+>   Authorization: <redacted len=32>
+>   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+>   tracestate: lprroute=r1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_plainhdrtpts_same."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=171>
+<   traceparent: 00-6c707236726f7574657472616365aa01-98b62652730253ce-01
+<   tracestate: lprroute=r1
+<   content-type: application/json
+
+## r_plainhdrtpts_same_nots  status=200  traceresponse=None  x-litellm-call-id=b2ff70fb-5ec9-4714-b3c6-f829be2d0847  proxy_trace=None
+   caller context: {"span": "6c70723673706e01", "trace": "6c707236726f7574657472616365aa01", "traceparent": "00-6c707236726f7574657472616365aa01-6c70723673706e01-01", "tracestate": null}
+> POST /relay/plainhdrtpts
+>   Authorization: <redacted len=32>
+>   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_plainhdrtpts_same_nots."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=171>
+<   traceparent: 00-6c707236726f7574657472616365aa01-0ed161541c86f8f1-01
+<   content-type: application/json
+
+## r_plainhdrtpts_samets_diff  status=200  traceresponse=None  x-litellm-call-id=bcedf3c6-d0b9-4e20-ad77-4bfc7da569f3  proxy_trace=None
+   caller context: {"span": "6c70723673706e01", "trace": "6c707236726f7574657472616365aa01", "traceparent": "00-6c707236726f7574657472616365aa01-6c70723673706e01-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /relay/plainhdrtpts
+>   Authorization: <redacted len=32>
+>   traceparent: 00-6c707236726f7574657472616365aa01-6c70723673706e01-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_plainhdrtpts_samets_diff."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=171>
+<   traceparent: 00-6c707236726f7574657472616365aa01-f0e43e9ff1791b82-01
+<   tracestate: lprcaller=c1,vendor=v1
+<   content-type: application/json
+
+## r_plainhdrts_none  status=200  traceresponse=None  x-litellm-call-id=f02b6aa4-cadb-4908-a49c-81edbf8f2af0  proxy_trace=None
+   caller context: {"tracestate": null}
+> POST /relay/plainhdrts
+>   Authorization: <redacted len=32>
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_plainhdrts_none."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=171>
+<   traceparent: 00-fb09449db1bfed30a492ddea34993432-267ee0c5c0af875f-03
+<   content-type: application/json
+
+## r_plainhdrts_tp  status=200  traceresponse=None  x-litellm-call-id=094970da-351d-4929-b8bd-17f50c9022fa  proxy_trace=None
+   caller context: {"span": "777cd1092a9f6d62", "trace": "097fff46a554dcbe513a0bc70c573f64", "traceparent": "00-097fff46a554dcbe513a0bc70c573f64-777cd1092a9f6d62-01", "tracestate": null}
+> POST /relay/plainhdrts
+>   Authorization: <redacted len=32>
+>   traceparent: 00-097fff46a554dcbe513a0bc70c573f64-777cd1092a9f6d62-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_plainhdrts_tp."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=171>
+<   traceparent: 00-097fff46a554dcbe513a0bc70c573f64-04fc00d60e8a9935-01
+<   content-type: application/json
+
+## r_plainhdrts_tpts  status=200  traceresponse=None  x-litellm-call-id=6d9fc04b-4e33-454b-86af-15ceb13a9afe  proxy_trace=None
+   caller context: {"span": "2efb4cfde97e01be", "trace": "22d525f173c6a6ab982bf8d3e7de2e5d", "traceparent": "00-22d525f173c6a6ab982bf8d3e7de2e5d-2efb4cfde97e01be-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /relay/plainhdrts
+>   Authorization: <redacted len=32>
+>   traceparent: 00-22d525f173c6a6ab982bf8d3e7de2e5d-2efb4cfde97e01be-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_plainhdrts_tpts."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=171>
+<   traceparent: 00-22d525f173c6a6ab982bf8d3e7de2e5d-072d526ec2632265-01
+<   tracestate: lprcaller=c1,vendor=v1
+<   content-type: application/json
+
+## r_plainhdrts_ts  status=200  traceresponse=None  x-litellm-call-id=0a3f9cef-ba21-471e-8008-39013195da11  proxy_trace=None
+   caller context: {"tracestate": "lprcaller=c1,vendor=v1"}
+> POST /relay/plainhdrts
+>   Authorization: <redacted len=32>
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_plainhdrts_ts."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   authorization: <redacted len=171>
+<   traceparent: 00-c842ccbe5259021aa93f745cd01850d0-f6a561097f94ffe6-03
+<   content-type: application/json
+
+## r_preserve  status=200  traceresponse=None  x-litellm-call-id=dafdbd4f-d407-4c7e-9ef0-3002010dff23  proxy_trace=None
+   caller context: {"span": "8862737cd6d87963", "trace": "050cb418bb1a8638312f59a7ad22d863", "traceparent": "00-050cb418bb1a8638312f59a7ad22d863-8862737cd6d87963-01"}
+> POST /relay/preserve
+>   Authorization: <redacted len=32>
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   traceparent: 00-050cb418bb1a8638312f59a7ad22d863-8862737cd6d87963-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_preserve."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   traceparent: 00-050cb418bb1a8638312f59a7ad22d863-8862737cd6d87963-01
+<   content-type: application/json
+<   authorization: <redacted len=171>
+
+## r_preserve_dup_ts  status=200  traceresponse=None  x-litellm-call-id=02b80215-c95b-421c-8440-d247b683ca64  proxy_trace=None
+   caller context: {"span": "65a845723d233e0d", "trace": "6b76ad891463559f2ed66db5782c130d", "traceparent": "00-6b76ad891463559f2ed66db5782c130d-65a845723d233e0d-01", "tracestate": "lprdup=first|lprdup=second"}
+> POST /relay/preserve
+>   Authorization: <redacted len=32>
+>   traceparent: 00-6b76ad891463559f2ed66db5782c130d-65a845723d233e0d-01
+>   tracestate: lprdup=first
+>   tracestate: lprdup=second
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_preserve_dup_ts."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   traceparent: 00-6b76ad891463559f2ed66db5782c130d-65a845723d233e0d-01
+<   tracestate: lprdup=first,lprdup=second
+<   content-type: application/json
+<   authorization: <redacted len=171>
+
+## r_preserve_hdr_upper  status=200  traceresponse=None  x-litellm-call-id=af6b5f22-ed6c-42eb-bda0-b90fe32e94c6  proxy_trace=None
+   caller context: {"span": "d60d5cdc4f27196b", "trace": "b940c99c513018791691464191ef6eef", "traceparent": "00-b940c99c513018791691464191ef6eef-d60d5cdc4f27196b-01", "tracestate": null}
+> POST /relay/preserve
+>   Authorization: <redacted len=32>
+>   traceparent: 00-b940c99c513018791691464191ef6eef-d60d5cdc4f27196b-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   TRACESTATE: lprcaller=c1,vendor=v1
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_preserve_hdr_upper."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   traceparent: 00-b940c99c513018791691464191ef6eef-d60d5cdc4f27196b-01
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   tracestate: lprcaller=c1,vendor=v1
+<   content-type: application/json
+<   authorization: <redacted len=171>
+
+## r_preserve_notp  status=200  traceresponse=None  x-litellm-call-id=57a69579-ffd6-4c20-be09-fbb01cfeb138  proxy_trace=None
+   caller context: {"tracestate": null}
+> POST /relay/preserve
+>   Authorization: <redacted len=32>
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_preserve_notp."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   authorization: <redacted len=171>
+
+## r_preserve_ts  status=200  traceresponse=None  x-litellm-call-id=1bae033c-9d5b-46a8-bd69-fdcb3538ca80  proxy_trace=None
+   caller context: {"span": "6bbf494262fb9482", "trace": "8fd22d1ad220d67a1eb1531fa15a7a8d", "traceparent": "00-8fd22d1ad220d67a1eb1531fa15a7a8d-6bbf494262fb9482-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /relay/preserve
+>   Authorization: <redacted len=32>
+>   traceparent: 00-8fd22d1ad220d67a1eb1531fa15a7a8d-6bbf494262fb9482-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_preserve_ts."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   traceparent: 00-8fd22d1ad220d67a1eb1531fa15a7a8d-6bbf494262fb9482-01
+<   tracestate: lprcaller=c1,vendor=v1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   authorization: <redacted len=171>
+
+## r_preserve_xpass  status=200  traceresponse=None  x-litellm-call-id=26167df7-20d8-40f7-a83b-39659834c5db  proxy_trace=None
+   caller context: {"span": "8b9152cc20a10600", "trace": "e55aa002d749f9d0b04fb91970a2bd2e", "traceparent": "00-e55aa002d749f9d0b04fb91970a2bd2e-8b9152cc20a10600-01"}
+> POST /relay/preserve
+>   Authorization: <redacted len=32>
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   x-pass-baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+>   traceparent: 00-e55aa002d749f9d0b04fb91970a2bd2e-8b9152cc20a10600-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_preserve_xpass."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+<   x-pass-baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+<   traceparent: 00-e55aa002d749f9d0b04fb91970a2bd2e-8b9152cc20a10600-01
+<   content-type: application/json
+<   authorization: <redacted len=171>
+
+## r_preserve_xpass_only  status=200  traceresponse=None  x-litellm-call-id=f8f2e3a6-8a8e-4939-9daf-41c24eacb5e8  proxy_trace=None
+   caller context: {"span": "c80e02790feefe99", "trace": "94a545e598152dddd4530cab10d26afe", "traceparent": "00-94a545e598152dddd4530cab10d26afe-c80e02790feefe99-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /relay/preserve
+>   Authorization: <redacted len=32>
+>   traceparent: 00-94a545e598152dddd4530cab10d26afe-c80e02790feefe99-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   x-pass-baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_preserve_xpass_only."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   traceparent: 00-94a545e598152dddd4530cab10d26afe-c80e02790feefe99-01
+<   tracestate: lprcaller=c1,vendor=v1
+<   x-pass-baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+
+## r_preserve_xpass_tp  status=200  traceresponse=None  x-litellm-call-id=cf8b25ad-299b-4238-b48e-cd500ab2d9da  proxy_trace=None
+   caller context: {"span": "a5c1cfeb3205823a", "trace": "e9394f301dc99b31e86ad6fab477650b", "traceparent": "00-e9394f301dc99b31e86ad6fab477650b-a5c1cfeb3205823a-01", "tracestate": "lprcaller=c1,vendor=v1", "xpass_tp": "00-ad51464f9209dffc4ff87c12627e50be-0a1443d3160d9eee-01"}
+> POST /relay/preserve
+>   Authorization: <redacted len=32>
+>   traceparent: 00-e9394f301dc99b31e86ad6fab477650b-a5c1cfeb3205823a-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   x-pass-traceparent: 00-ad51464f9209dffc4ff87c12627e50be-0a1443d3160d9eee-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_preserve_xpass_tp."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   traceparent: 00-ad51464f9209dffc4ff87c12627e50be-0a1443d3160d9eee-01
+<   tracestate: lprcaller=c1,vendor=v1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   x-pass-traceparent: 00-ad51464f9209dffc4ff87c12627e50be-0a1443d3160d9eee-01
+<   content-type: application/json
+<   authorization: <redacted len=171>
+
+## r_preservebag  status=200  traceresponse=None  x-litellm-call-id=83092258-7d51-4f1a-b310-2023bfca5427  proxy_trace=None
+   caller context: {"span": "ad45e96c1b449be4", "trace": "c80a9a0cb43df6f683e43332182a0e54", "traceparent": "00-c80a9a0cb43df6f683e43332182a0e54-ad45e96c1b449be4-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /relay/preservebag
+>   Authorization: <redacted len=32>
+>   traceparent: 00-c80a9a0cb43df6f683e43332182a0e54-ad45e96c1b449be4-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_preservebag."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   traceparent: 00-c80a9a0cb43df6f683e43332182a0e54-ad45e96c1b449be4-01
+<   tracestate: lprcaller=c1,vendor=v1
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   baggage: lpr.op=preserve
+
+## r_preservebag_same  status=200  traceresponse=None  x-litellm-call-id=172066ab-5a55-4cf2-b4d5-114722d95b71  proxy_trace=None
+   caller context: {"span": "29bd71497210c4a4", "trace": "013f05805a2fe4c60dcaf8bdc333efed", "traceparent": "00-013f05805a2fe4c60dcaf8bdc333efed-29bd71497210c4a4-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /relay/preservebag
+>   Authorization: <redacted len=32>
+>   traceparent: 00-013f05805a2fe4c60dcaf8bdc333efed-29bd71497210c4a4-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.op=preserve
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_preservebag_same."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   traceparent: 00-013f05805a2fe4c60dcaf8bdc333efed-29bd71497210c4a4-01
+<   tracestate: lprcaller=c1,vendor=v1
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   baggage: lpr.op=preserve
+
+## r_preservenf  status=200  traceresponse=None  x-litellm-call-id=be6b4cdf-986a-42f0-a94e-b5ac14006bea  proxy_trace=None
+   caller context: {"span": "a659b82f8fdec3ec", "trace": "d74056cf9c8998e7fd986447f1998d05", "traceparent": "00-d74056cf9c8998e7fd986447f1998d05-a659b82f8fdec3ec-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /relay/preservenf
+>   Authorization: <redacted len=32>
+>   traceparent: 00-d74056cf9c8998e7fd986447f1998d05-a659b82f8fdec3ec-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_preservenf."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   traceparent: 00-d74056cf9c8998e7fd986447f1998d05-a659b82f8fdec3ec-01
+<   tracestate: lprcaller=c1,vendor=v1
+<   authorization: <redacted len=171>
+<   content-type: application/json
+
+## r_preservenf_xpass  status=200  traceresponse=None  x-litellm-call-id=3436c65d-b4df-4cee-9c5f-469f9a85ff8a  proxy_trace=None
+   caller context: {"span": "40ef1e39bf2dfacc", "trace": "474a68a7b1e10cb26bd2e489c329898a", "traceparent": "00-474a68a7b1e10cb26bd2e489c329898a-40ef1e39bf2dfacc-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /relay/preservenf
+>   Authorization: <redacted len=32>
+>   traceparent: 00-474a68a7b1e10cb26bd2e489c329898a-40ef1e39bf2dfacc-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   x-pass-baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_preservenf_xpass."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: litellm/1.115.0
+<   traceparent: 00-474a68a7b1e10cb26bd2e489c329898a-40ef1e39bf2dfacc-01
+<   tracestate: lprcaller=c1,vendor=v1
+<   authorization: <redacted len=171>
+<   baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+<   content-type: application/json
+
+## r_stream  status=200  traceresponse=None  x-litellm-call-id=7da47263-9b08-4135-939f-8752e511ec56  proxy_trace=None
+   caller context: {"span": "502a63e0bf76d602", "trace": "7324fe533dd23d8fa70f0044ed2bfe7e", "traceparent": "00-7324fe533dd23d8fa70f0044ed2bfe7e-502a63e0bf76d602-01"}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-7324fe533dd23d8fa70f0044ed2bfe7e-b723628791b30c8c-01
+
+## r_tp_only  status=200  traceresponse=None  x-litellm-call-id=388e6266-e2aa-404d-abee-68ba8b071c52  proxy_trace=None
+   caller context: {"span": "23fb891c7682da8f", "trace": "f02f0e1291350de6c6f78a9a86f09635", "traceparent": "00-f02f0e1291350de6c6f78a9a86f09635-23fb891c7682da8f-01"}
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   traceparent: 00-f02f0e1291350de6c6f78a9a86f09635-23fb891c7682da8f-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_tp_only."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-f02f0e1291350de6c6f78a9a86f09635-683cac025b56effc-01
+
+## r_upper  status=200  traceresponse=None  x-litellm-call-id=dd0c1f7c-b7cb-4393-bc8f-2de18e014cd5  proxy_trace=None
+   caller context: {"span": "8bfdfdb865f17730", "trace": "c8eb452e78c58f3942de52ceeb2c9b01", "traceparent": "00-c8eb452e78c58f3942de52ceeb2c9b01-8bfdfdb865f17730-01"}
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   BAGGAGE: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   traceparent: 00-c8eb452e78c58f3942de52ceeb2c9b01-8bfdfdb865f17730-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_upper."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-c8eb452e78c58f3942de52ceeb2c9b01-8285712d6a0974cd-01
+
+## r_xpass  status=200  traceresponse=None  x-litellm-call-id=ebe70877-d459-4ec7-932d-d3e8d42b1d66  proxy_trace=None
+   caller context: {"span": "ff9b435a7ff0decc", "trace": "3de2717324f496d33f6405706b64fc52", "traceparent": "00-3de2717324f496d33f6405706b64fc52-ff9b435a7ff0decc-01"}
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   x-pass-baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+>   traceparent: 00-3de2717324f496d33f6405706b64fc52-ff9b435a7ff0decc-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_xpass."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+<   x-pass-baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-3de2717324f496d33f6405706b64fc52-74b7949ea6c7ee5f-01
+
+## r_xpass_only  status=200  traceresponse=None  x-litellm-call-id=e862e790-1699-42c3-bab9-6cc7d41ba7e6  proxy_trace=None
+   caller context: {"span": "79c8b06821ec02c4", "trace": "b049be4111ae1dc4973192638742ca70", "traceparent": "00-b049be4111ae1dc4973192638742ca70-79c8b06821ec02c4-01"}
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   x-pass-baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+>   traceparent: 00-b049be4111ae1dc4973192638742ca70-79c8b06821ec02c4-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_xpass_only."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   x-pass-baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+<   traceparent: 00-b049be4111ae1dc4973192638742ca70-28c3fedfedcd087d-01
+
+## r_xpass_same  status=200  traceresponse=None  x-litellm-call-id=09227836-10ae-4a58-b3d8-0a9c077d3cd1  proxy_trace=None
+   caller context: {"span": "a7dd2b9fac7e6cbc", "trace": "8886f7391f6c8ea7039e0af474c2922d", "traceparent": "00-8886f7391f6c8ea7039e0af474c2922d-a7dd2b9fac7e6cbc-01"}
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+>   x-pass-baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+>   traceparent: 00-8886f7391f6c8ea7039e0af474c2922d-a7dd2b9fac7e6cbc-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_xpass_same."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+<   x-pass-baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-8886f7391f6c8ea7039e0af474c2922d-2b33e829058de782-01
+
+## r_xpass_tp_only  status=200  traceresponse=None  x-litellm-call-id=bf72c908-ceba-4c4b-8b50-02c60313dd50  proxy_trace=None
+   caller context: {"tracestate": null, "xpass_tp": "00-a0aa5914e306ac9025089b806909a478-eb26b69bafc40005-01"}
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   x-pass-traceparent: 00-a0aa5914e306ac9025089b806909a478-eb26b69bafc40005-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_xpass_tp_only."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   x-pass-traceparent: 00-a0aa5914e306ac9025089b806909a478-eb26b69bafc40005-01
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-a0aa5914e306ac9025089b806909a478-eb26b69bafc40005-01
+
+## r_xpass_tp_other  status=200  traceresponse=None  x-litellm-call-id=ba5aaecf-6a10-4f11-8cfb-5cc3af94b9fb  proxy_trace=None
+   caller context: {"span": "fe65e60dc3ebbce5", "trace": "bf6cf5ba77207a7ca18d8eef0f528968", "traceparent": "00-bf6cf5ba77207a7ca18d8eef0f528968-fe65e60dc3ebbce5-01", "tracestate": "lprcaller=c1,vendor=v1", "xpass_tp": "00-43550c2f9f7553da9e9da8146d0d15a2-6264c855ae696e69-01"}
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   traceparent: 00-bf6cf5ba77207a7ca18d8eef0f528968-fe65e60dc3ebbce5-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   x-pass-traceparent: 00-43550c2f9f7553da9e9da8146d0d15a2-6264c855ae696e69-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_xpass_tp_other."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   x-pass-traceparent: 00-43550c2f9f7553da9e9da8146d0d15a2-6264c855ae696e69-01
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-43550c2f9f7553da9e9da8146d0d15a2-6264c855ae696e69-01
+<   tracestate: lprcaller=c1,vendor=v1
+
+## r_xpass_tp_other_ts  status=200  traceresponse=None  x-litellm-call-id=9cd3ca67-f350-474c-a2f8-5e289a25c6f7  proxy_trace=None
+   caller context: {"span": "06b16a52b82bfb57", "trace": "f0fc70b5befc17768fccb5c7e57322c7", "traceparent": "00-f0fc70b5befc17768fccb5c7e57322c7-06b16a52b82bfb57-01", "tracestate": "lprcaller=c1,vendor=v1", "xpass_tp": "00-132c00813d36c9102eb938e6fb59c12f-b858cc985cc59fd0-01"}
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   traceparent: 00-f0fc70b5befc17768fccb5c7e57322c7-06b16a52b82bfb57-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   x-pass-traceparent: 00-132c00813d36c9102eb938e6fb59c12f-b858cc985cc59fd0-01
+>   x-pass-tracestate: lprxpass=x1
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_xpass_tp_other_ts."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   x-pass-traceparent: 00-132c00813d36c9102eb938e6fb59c12f-b858cc985cc59fd0-01
+<   x-pass-tracestate: lprxpass=x1
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-132c00813d36c9102eb938e6fb59c12f-b858cc985cc59fd0-01
+<   tracestate: lprxpass=x1
+
+## r_xpass_tp_own  status=200  traceresponse=None  x-litellm-call-id=9ba5c64e-14f9-4c44-8e95-12a7b28b047f  proxy_trace=None
+   caller context: {"span": "aaf039c9be852de8", "trace": "16c802ba316cf2adb247cfc8bb5c3d9e", "traceparent": "00-16c802ba316cf2adb247cfc8bb5c3d9e-aaf039c9be852de8-01", "tracestate": "lprcaller=c1,vendor=v1", "xpass_tp": "00-16c802ba316cf2adb247cfc8bb5c3d9e-aaf039c9be852de8-01"}
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   traceparent: 00-16c802ba316cf2adb247cfc8bb5c3d9e-aaf039c9be852de8-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   x-pass-traceparent: 00-16c802ba316cf2adb247cfc8bb5c3d9e-aaf039c9be852de8-01
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_xpass_tp_own."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   x-pass-traceparent: 00-16c802ba316cf2adb247cfc8bb5c3d9e-aaf039c9be852de8-01
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-16c802ba316cf2adb247cfc8bb5c3d9e-c8c51d646a66b45c-01
+<   tracestate: lprcaller=c1,vendor=v1
+
+## r_xpass_tp_own_ts  status=200  traceresponse=None  x-litellm-call-id=9bb6871b-13f3-4ae6-a518-28e6e578a3f2  proxy_trace=None
+   caller context: {"span": "c6113eb16c7ee323", "trace": "5b4b54cc72c53415575a5056b549486a", "traceparent": "00-5b4b54cc72c53415575a5056b549486a-c6113eb16c7ee323-01", "tracestate": "lprcaller=c1,vendor=v1", "xpass_tp": "00-5b4b54cc72c53415575a5056b549486a-c6113eb16c7ee323-01"}
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   traceparent: 00-5b4b54cc72c53415575a5056b549486a-c6113eb16c7ee323-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   x-pass-traceparent: 00-5b4b54cc72c53415575a5056b549486a-c6113eb16c7ee323-01
+>   x-pass-tracestate: lprcaller=c1,vendor=v1
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_xpass_tp_own_ts."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   x-pass-traceparent: 00-5b4b54cc72c53415575a5056b549486a-c6113eb16c7ee323-01
+<   x-pass-tracestate: lprcaller=c1,vendor=v1
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-5b4b54cc72c53415575a5056b549486a-27af1fcfd5616951-01
+<   tracestate: lprcaller=c1,vendor=v1
+
+## r_xpass_ts_only  status=200  traceresponse=None  x-litellm-call-id=0fbbd09a-4546-4980-b5cd-0a2303a0a6dd  proxy_trace=None
+   caller context: {"span": "12e336df93d9aba1", "trace": "509d13996a8d9dada255233f727011b1", "traceparent": "00-509d13996a8d9dada255233f727011b1-12e336df93d9aba1-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   traceparent: 00-509d13996a8d9dada255233f727011b1-12e336df93d9aba1-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   x-pass-tracestate: lprxpass=x1
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-r_xpass_ts_only."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   x-pass-tracestate: lprxpass=x1
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-509d13996a8d9dada255233f727011b1-d6c0fd2071f7719c-01
+<   tracestate: lprcaller=c1,vendor=v1
+
+## t_relay  status=200  traceresponse=None  x-litellm-call-id=b05f5e2d-9985-45b2-93ae-8800c782f6a8  proxy_trace=None
+> POST /relay/forward
+>   Authorization: <redacted len=32>
+>   baggage: lpr.proj=relay,lpr.env=prod
+>   body: {"model": "gpt-4.1-mini", "max_tokens": 2, "messages": [{"role": "user", "content": "lpr-t_relay."}]}
+< upstream #0 openai POST /v1/chat/completions
+<   accept: */*
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.proj=relay,lpr.env=prod
+<   content-type: application/json
+<   authorization: <redacted len=171>
+<   traceparent: 00-8e7461a26b64cceb53d1e1ddf7c7972d-90c196af7c7f3520-03
+
+## x_admin_bad  status=403  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"meta_trace": "e8f563b797093081972504f2a8e24846", "meta_traceparent": "00-e8f563b797093081972504f2a8e24846-29caf36613bda581-01", "span": "2763e4d54edb3ddb", "trace": "0b1402eb1a61287f0b78a990eb63a514", "traceparent": "00-0b1402eb1a61287f0b78a990eb63a514-2763e4d54edb3ddb-01"}
+> POST /admin/mcp
+>   Authorization: <redacted len=64>
+>   Accept: application/json, text/event-stream
+>   Content-Type: application/json
+>   traceparent: 00-0b1402eb1a61287f0b78a990eb63a514-2763e4d54edb3ddb-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "lpr_no_such_tool", "arguments": {}, "_meta": {"traceparent": "00-e8f563b797093081972504f2a8e24846-29caf36613bda581-01", "tracestate": "lprmeta=m1"}}}
+   mcp result: {"error": "Only current LiteLLM proxy admins may use these tools."}
+   error: Only current LiteLLM proxy admins may use these tools.
+< no upstream request recorded
+   span[http] trace=0b1402eb1a61287f0b78a990eb63a514 span=1d9b002218b5d743 name='Received Proxy Server Request' service=lpr4-V9-head-off refs=['CHILD_OF:0b1402eb1a61287f0b78a990eb63a514/2763e4d54edb3ddb']
+   span[http] trace=0b1402eb1a61287f0b78a990eb63a514 span=994df1d693e75edd name='user_info' service=lpr4-V9-head-off refs=['CHILD_OF:0b1402eb1a61287f0b78a990eb63a514/1d9b002218b5d743']
+
+## x_admin_call  status=403  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "45faa9a162ff3fb2", "trace": "44b5d98f1aa4bf3ac247a1b6526ad894", "traceparent": "00-44b5d98f1aa4bf3ac247a1b6526ad894-45faa9a162ff3fb2-01"}
+> POST /admin/mcp
+>   Authorization: <redacted len=64>
+>   Accept: application/json, text/event-stream
+>   Content-Type: application/json
+>   traceparent: 00-44b5d98f1aa4bf3ac247a1b6526ad894-45faa9a162ff3fb2-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "list_budgets", "arguments": {}}}
+   mcp result: {"error": "Only current LiteLLM proxy admins may use these tools."}
+   error: Only current LiteLLM proxy admins may use these tools.
+< no upstream request recorded
+   span[http] trace=44b5d98f1aa4bf3ac247a1b6526ad894 span=60c2659838b00740 name='Received Proxy Server Request' service=lpr4-V9-head-off refs=['CHILD_OF:44b5d98f1aa4bf3ac247a1b6526ad894/45faa9a162ff3fb2']
+   span[http] trace=44b5d98f1aa4bf3ac247a1b6526ad894 span=9a5fca13b887cbad name='user_info' service=lpr4-V9-head-off refs=['CHILD_OF:44b5d98f1aa4bf3ac247a1b6526ad894/60c2659838b00740']
+
+## x_admin_call_meta  status=403  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"meta_trace": "c2cd5b604f23e8dbf914a527907b224d", "meta_traceparent": "00-c2cd5b604f23e8dbf914a527907b224d-15febaed256cda4b-01", "span": "800b8813c7b222b4", "trace": "fb53e3c2e9379cf74957aacd7cb5b52c", "traceparent": "00-fb53e3c2e9379cf74957aacd7cb5b52c-800b8813c7b222b4-01"}
+> POST /admin/mcp
+>   Authorization: <redacted len=64>
+>   Accept: application/json, text/event-stream
+>   Content-Type: application/json
+>   traceparent: 00-fb53e3c2e9379cf74957aacd7cb5b52c-800b8813c7b222b4-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "list_budgets", "arguments": {}, "_meta": {"traceparent": "00-c2cd5b604f23e8dbf914a527907b224d-15febaed256cda4b-01", "tracestate": "lprmeta=m1"}}}
+   mcp result: {"error": "Only current LiteLLM proxy admins may use these tools."}
+   error: Only current LiteLLM proxy admins may use these tools.
+< no upstream request recorded
+   span[http] trace=fb53e3c2e9379cf74957aacd7cb5b52c span=eeed65e4a040dc79 name='Received Proxy Server Request' service=lpr4-V9-head-off refs=['CHILD_OF:fb53e3c2e9379cf74957aacd7cb5b52c/800b8813c7b222b4']
+   span[http] trace=fb53e3c2e9379cf74957aacd7cb5b52c span=b538d71798959d13 name='user_info' service=lpr4-V9-head-off refs=['CHILD_OF:fb53e3c2e9379cf74957aacd7cb5b52c/eeed65e4a040dc79']
+
+## x_admin_call_meta_nohttp  status=403  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"meta_trace": "35be2e025ef6badc85ee45eb22b287af", "meta_traceparent": "00-35be2e025ef6badc85ee45eb22b287af-106ea5fcdb94d6bb-01"}
+> POST /admin/mcp
+>   Authorization: <redacted len=64>
+>   Accept: application/json, text/event-stream
+>   Content-Type: application/json
+>   body: {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "list_budgets", "arguments": {}, "_meta": {"traceparent": "00-35be2e025ef6badc85ee45eb22b287af-106ea5fcdb94d6bb-01", "tracestate": "lprmeta=m1"}}}
+   mcp result: {"error": "Only current LiteLLM proxy admins may use these tools."}
+   error: Only current LiteLLM proxy admins may use these tools.
+< no upstream request recorded
+
+## x_admin_list  status=403  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "644f27620f765c2b", "trace": "d94bbbbe41ed249c42410b00d8705b58", "traceparent": "00-d94bbbbe41ed249c42410b00d8705b58-644f27620f765c2b-01"}
+> POST /admin/mcp
+>   Authorization: <redacted len=64>
+>   Accept: application/json, text/event-stream
+>   Content-Type: application/json
+>   traceparent: 00-d94bbbbe41ed249c42410b00d8705b58-644f27620f765c2b-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"jsonrpc": "2.0", "id": 7, "method": "tools/list"}
+   mcp result: {"error": "Only current LiteLLM proxy admins may use these tools."}
+   error: Only current LiteLLM proxy admins may use these tools.
+< no upstream request recorded
+   span[http] trace=d94bbbbe41ed249c42410b00d8705b58 span=cccf8a59c5260b90 name='Received Proxy Server Request' service=lpr4-V9-head-off refs=['CHILD_OF:d94bbbbe41ed249c42410b00d8705b58/644f27620f765c2b']
+   span[http] trace=d94bbbbe41ed249c42410b00d8705b58 span=0b87194fcc609155 name='user_info' service=lpr4-V9-head-off refs=['CHILD_OF:d94bbbbe41ed249c42410b00d8705b58/cccf8a59c5260b90']
+
+## x_admin_list_meta  status=403  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"meta_trace": "756e62f1b50d5a60ebdc3ef52989d02f", "meta_traceparent": "00-756e62f1b50d5a60ebdc3ef52989d02f-b13c97a39bea26e1-01", "span": "41191cf6190391c1", "trace": "01aa164bad09f71038cfb7dd083fbf59", "traceparent": "00-01aa164bad09f71038cfb7dd083fbf59-41191cf6190391c1-01"}
+> POST /admin/mcp
+>   Authorization: <redacted len=64>
+>   Accept: application/json, text/event-stream
+>   Content-Type: application/json
+>   traceparent: 00-01aa164bad09f71038cfb7dd083fbf59-41191cf6190391c1-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {"_meta": {"traceparent": "00-756e62f1b50d5a60ebdc3ef52989d02f-b13c97a39bea26e1-01", "tracestate": "lprmeta=m1"}}}
+   mcp result: {"error": "Only current LiteLLM proxy admins may use these tools."}
+   error: Only current LiteLLM proxy admins may use these tools.
+< no upstream request recorded
+   span[http] trace=01aa164bad09f71038cfb7dd083fbf59 span=b27e6b55a4d820fd name='Received Proxy Server Request' service=lpr4-V9-head-off refs=['CHILD_OF:01aa164bad09f71038cfb7dd083fbf59/41191cf6190391c1']
+   span[http] trace=01aa164bad09f71038cfb7dd083fbf59 span=8b973f71afe84bbb name='user_info' service=lpr4-V9-head-off refs=['CHILD_OF:01aa164bad09f71038cfb7dd083fbf59/b27e6b55a4d820fd']
+
+## x_admin_user  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "831dd5060f781dc0", "trace": "69ea1e51e2c9f2760388f1337ae561fc", "traceparent": "00-69ea1e51e2c9f2760388f1337ae561fc-831dd5060f781dc0-01"}
+> POST /admin/mcp
+>   Authorization: <redacted len=32>
+>   Accept: application/json, text/event-stream
+>   Content-Type: application/json
+>   traceparent: 00-69ea1e51e2c9f2760388f1337ae561fc-831dd5060f781dc0-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"jsonrpc": "2.0", "id": 7, "method": "tools/list"}
+   mcp result: {"tools": 33, "names_head": ["add_model", "add_team_callbacks", "add_team_member", "check_key_health", "delete_team_callback"], "names_sha": "ec6069f7ee4b2aba"}
+< no upstream request recorded
+

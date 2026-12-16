@@ -1,0 +1,1830 @@
+{
+ "label": "Y9-base-unset",
+ "cells": {
+  "p_plug_full": {
+   "status": 200,
+   "traceresponse": "00-f2b506229f63a4dd63ef67844f03f6db-173fb7074051407e-01",
+   "call_id": null,
+   "elapsed_s": 0.62,
+   "upstream": [
+    {
+     "dest": "plugin",
+     "path": "/v1/echo?q=1",
+     "method": "POST",
+     "traceparent": "00-f2b506229f63a4dd63ef67844f03f6db-dd780e2714263461-01",
+     "tracestate": "lprcaller=c1,vendor=v1",
+     "baggage": "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team",
+     "x_pass": [
+      "x-pass-baggage"
+     ],
+     "headers": {
+      "host": "127.0.0.1:15937",
+      "connection": "keep-alive",
+      "accept": "*/*",
+      "accept-encoding": "gzip, deflate, zstd",
+      "user-agent": "python-httpx/0.28.1",
+      "traceparent": "00-f2b506229f63a4dd63ef67844f03f6db-dd780e2714263461-01",
+      "tracestate": "lprcaller=c1,vendor=v1",
+      "baggage": "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team",
+      "x-lpr-custom": "keep-me",
+      "x-pass-baggage": "lpr.xpass=1,session.id=lpr-sid-xpass",
+      "content-length": "21",
+      "content-type": "application/json",
+      "authorization": "<redacted len=35>",
+      "x-litellm-user-id": "default_user_id",
+      "x-litellm-user-role": "proxy_admin"
+     },
+     "raw_headers": [
+      [
+       "host",
+       "127.0.0.1:15937"
+      ],
+      [
+       "connection",
+       "keep-alive"
+      ],
+      [
+       "accept",
+       "*/*"
+      ],
+      [
+       "accept-encoding",
+       "gzip, deflate, zstd"
+      ],
+      [
+       "user-agent",
+       "python-httpx/0.28.1"
+      ],
+      [
+       "traceparent",
+       "00-f2b506229f63a4dd63ef67844f03f6db-dd780e2714263461-01"
+      ],
+      [
+       "tracestate",
+       "lprcaller=c1,vendor=v1"
+      ],
+      [
+       "baggage",
+       "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+      ],
+      [
+       "x-lpr-custom",
+       "keep-me"
+      ],
+      [
+       "x-pass-baggage",
+       "lpr.xpass=1,session.id=lpr-sid-xpass"
+      ],
+      [
+       "content-length",
+       "21"
+      ],
+      [
+       "content-type",
+       "application/json"
+      ],
+      [
+       "authorization",
+       "<redacted len=35>"
+      ],
+      [
+       "x-litellm-user-id",
+       "default_user_id"
+      ],
+      [
+       "x-litellm-user-role",
+       "proxy_admin"
+      ]
+     ],
+     "body_head": "{\"lpr\":\"p_plug_full\"}"
+    }
+   ],
+   "caller": {
+    "trace": "f2b506229f63a4dd63ef67844f03f6db",
+    "span": "dd780e2714263461",
+    "traceparent": "00-f2b506229f63a4dd63ef67844f03f6db-dd780e2714263461-01",
+    "tracestate": "lprcaller=c1,vendor=v1"
+   },
+   "marker": "lpr-p_plug_full.",
+   "request": {
+    "method": "POST",
+    "path": "/plugin-proxy/lprplug/v1/echo?q=1",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=64>"
+     ],
+     [
+      "traceparent",
+      "00-f2b506229f63a4dd63ef67844f03f6db-dd780e2714263461-01"
+     ],
+     [
+      "tracestate",
+      "lprcaller=c1,vendor=v1"
+     ],
+     [
+      "baggage",
+      "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+     ],
+     [
+      "x-lpr-custom",
+      "keep-me"
+     ],
+     [
+      "x-pass-baggage",
+      "lpr.xpass=1,session.id=lpr-sid-xpass"
+     ]
+    ],
+    "body": {
+     "lpr": "p_plug_full"
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": "f2b506229f63a4dd63ef67844f03f6db",
+   "proxy_spans": [
+    {
+     "name": "auth /plugin-proxy/lprplug/v1/echo",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "caller-team"
+     },
+     "trace": "f2b506229f63a4dd63ef67844f03f6db"
+    },
+    {
+     "name": "POST /plugin-proxy/{plugin_name}/{path:path}",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "caller-team"
+     },
+     "trace": "f2b506229f63a4dd63ef67844f03f6db"
+    }
+   ],
+   "hook_events": [],
+   "spend_row": null
+  },
+  "p_plug_none": {
+   "status": 200,
+   "traceresponse": "00-eaa3e22d08a5ff6b02819ae5fa40aab8-aa795d9dc99ad0f0-03",
+   "call_id": null,
+   "elapsed_s": 0.61,
+   "upstream": [
+    {
+     "dest": "plugin",
+     "path": "/v1/echo",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "host": "127.0.0.1:15937",
+      "connection": "keep-alive",
+      "accept": "*/*",
+      "accept-encoding": "gzip, deflate, zstd",
+      "user-agent": "python-httpx/0.28.1",
+      "x-lpr-custom": "keep-me",
+      "content-length": "21",
+      "content-type": "application/json",
+      "authorization": "<redacted len=35>",
+      "x-litellm-user-id": "default_user_id",
+      "x-litellm-user-role": "proxy_admin"
+     },
+     "raw_headers": [
+      [
+       "host",
+       "127.0.0.1:15937"
+      ],
+      [
+       "connection",
+       "keep-alive"
+      ],
+      [
+       "accept",
+       "*/*"
+      ],
+      [
+       "accept-encoding",
+       "gzip, deflate, zstd"
+      ],
+      [
+       "user-agent",
+       "python-httpx/0.28.1"
+      ],
+      [
+       "x-lpr-custom",
+       "keep-me"
+      ],
+      [
+       "content-length",
+       "21"
+      ],
+      [
+       "content-type",
+       "application/json"
+      ],
+      [
+       "authorization",
+       "<redacted len=35>"
+      ],
+      [
+       "x-litellm-user-id",
+       "default_user_id"
+      ],
+      [
+       "x-litellm-user-role",
+       "proxy_admin"
+      ]
+     ],
+     "body_head": "{\"lpr\":\"p_plug_none\"}"
+    }
+   ],
+   "caller": {
+    "tracestate": null
+   },
+   "marker": "lpr-p_plug_none.",
+   "request": {
+    "method": "POST",
+    "path": "/plugin-proxy/lprplug/v1/echo",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=64>"
+     ],
+     [
+      "x-lpr-custom",
+      "keep-me"
+     ]
+    ],
+    "body": {
+     "lpr": "p_plug_none"
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": "eaa3e22d08a5ff6b02819ae5fa40aab8",
+   "proxy_spans": [
+    {
+     "name": "auth /plugin-proxy/lprplug/v1/echo",
+     "kind": "internal",
+     "watched": {},
+     "trace": "eaa3e22d08a5ff6b02819ae5fa40aab8"
+    },
+    {
+     "name": "POST /plugin-proxy/{plugin_name}/{path:path}",
+     "kind": "server",
+     "watched": {},
+     "trace": "eaa3e22d08a5ff6b02819ae5fa40aab8"
+    }
+   ],
+   "hook_events": [],
+   "spend_row": null
+  },
+  "p_plug_get": {
+   "status": 200,
+   "traceresponse": "00-4a21acdcdc3d171e0f07be6a5ed78d8c-86e86825dc6a8090-01",
+   "call_id": null,
+   "elapsed_s": 0.61,
+   "upstream": [
+    {
+     "dest": "plugin",
+     "path": "/status?x=2",
+     "method": "GET",
+     "traceparent": "00-4a21acdcdc3d171e0f07be6a5ed78d8c-6184a28b2f305aec-01",
+     "tracestate": null,
+     "baggage": "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team",
+     "x_pass": [],
+     "headers": {
+      "host": "127.0.0.1:15937",
+      "connection": "keep-alive",
+      "accept": "*/*",
+      "accept-encoding": "gzip, deflate, zstd",
+      "user-agent": "python-httpx/0.28.1",
+      "traceparent": "00-4a21acdcdc3d171e0f07be6a5ed78d8c-6184a28b2f305aec-01",
+      "baggage": "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team",
+      "authorization": "<redacted len=35>",
+      "x-litellm-user-id": "default_user_id",
+      "x-litellm-user-role": "proxy_admin"
+     },
+     "raw_headers": [
+      [
+       "host",
+       "127.0.0.1:15937"
+      ],
+      [
+       "connection",
+       "keep-alive"
+      ],
+      [
+       "accept",
+       "*/*"
+      ],
+      [
+       "accept-encoding",
+       "gzip, deflate, zstd"
+      ],
+      [
+       "user-agent",
+       "python-httpx/0.28.1"
+      ],
+      [
+       "traceparent",
+       "00-4a21acdcdc3d171e0f07be6a5ed78d8c-6184a28b2f305aec-01"
+      ],
+      [
+       "baggage",
+       "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+      ],
+      [
+       "authorization",
+       "<redacted len=35>"
+      ],
+      [
+       "x-litellm-user-id",
+       "default_user_id"
+      ],
+      [
+       "x-litellm-user-role",
+       "proxy_admin"
+      ]
+     ],
+     "body_head": ""
+    }
+   ],
+   "caller": {
+    "trace": "4a21acdcdc3d171e0f07be6a5ed78d8c",
+    "span": "6184a28b2f305aec",
+    "traceparent": "00-4a21acdcdc3d171e0f07be6a5ed78d8c-6184a28b2f305aec-01",
+    "tracestate": null
+   },
+   "marker": "lpr-p_plug_get.",
+   "request": {
+    "method": "GET",
+    "path": "/plugin-proxy/lprplug/status?x=2",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=64>"
+     ],
+     [
+      "traceparent",
+      "00-4a21acdcdc3d171e0f07be6a5ed78d8c-6184a28b2f305aec-01"
+     ],
+     [
+      "baggage",
+      "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+     ]
+    ],
+    "body": null
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": "4a21acdcdc3d171e0f07be6a5ed78d8c",
+   "proxy_spans": [
+    {
+     "name": "GET /plugin-proxy/{plugin_name}/{path:path}",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "caller-team"
+     },
+     "trace": "4a21acdcdc3d171e0f07be6a5ed78d8c"
+    },
+    {
+     "name": "auth /plugin-proxy/lprplug/status",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "caller-team"
+     },
+     "trace": "4a21acdcdc3d171e0f07be6a5ed78d8c"
+    }
+   ],
+   "hook_events": [],
+   "spend_row": null
+  },
+  "p_plug_bagonly": {
+   "status": 200,
+   "traceresponse": "00-d838942567f98cae1813c056af6fdc07-de84497c6d590b67-03",
+   "call_id": null,
+   "elapsed_s": 0.61,
+   "upstream": [
+    {
+     "dest": "plugin",
+     "path": "/v1/echo",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team",
+     "x_pass": [],
+     "headers": {
+      "host": "127.0.0.1:15937",
+      "connection": "keep-alive",
+      "accept": "*/*",
+      "accept-encoding": "gzip, deflate, zstd",
+      "user-agent": "python-httpx/0.28.1",
+      "baggage": "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team",
+      "content-length": "24",
+      "content-type": "application/json",
+      "authorization": "<redacted len=35>",
+      "x-litellm-user-id": "default_user_id",
+      "x-litellm-user-role": "proxy_admin"
+     },
+     "raw_headers": [
+      [
+       "host",
+       "127.0.0.1:15937"
+      ],
+      [
+       "connection",
+       "keep-alive"
+      ],
+      [
+       "accept",
+       "*/*"
+      ],
+      [
+       "accept-encoding",
+       "gzip, deflate, zstd"
+      ],
+      [
+       "user-agent",
+       "python-httpx/0.28.1"
+      ],
+      [
+       "baggage",
+       "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+      ],
+      [
+       "content-length",
+       "24"
+      ],
+      [
+       "content-type",
+       "application/json"
+      ],
+      [
+       "authorization",
+       "<redacted len=35>"
+      ],
+      [
+       "x-litellm-user-id",
+       "default_user_id"
+      ],
+      [
+       "x-litellm-user-role",
+       "proxy_admin"
+      ]
+     ],
+     "body_head": "{\"lpr\":\"p_plug_bagonly\"}"
+    }
+   ],
+   "caller": {
+    "tracestate": null
+   },
+   "marker": "lpr-p_plug_bagonly.",
+   "request": {
+    "method": "POST",
+    "path": "/plugin-proxy/lprplug/v1/echo",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=64>"
+     ],
+     [
+      "baggage",
+      "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+     ]
+    ],
+    "body": {
+     "lpr": "p_plug_bagonly"
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": "d838942567f98cae1813c056af6fdc07",
+   "proxy_spans": [
+    {
+     "name": "auth /plugin-proxy/lprplug/v1/echo",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "caller-team"
+     },
+     "trace": "d838942567f98cae1813c056af6fdc07"
+    },
+    {
+     "name": "POST /plugin-proxy/{plugin_name}/{path:path}",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "caller-team"
+     },
+     "trace": "d838942567f98cae1813c056af6fdc07"
+    }
+   ],
+   "hook_events": [],
+   "spend_row": null
+  },
+  "p_plug_upper": {
+   "status": 200,
+   "traceresponse": "00-f3501909b2537f84673c7665282da529-8c15daa3bad8aaba-01",
+   "call_id": null,
+   "elapsed_s": 0.61,
+   "upstream": [
+    {
+     "dest": "plugin",
+     "path": "/v1/echo",
+     "method": "POST",
+     "traceparent": "00-f3501909b2537f84673c7665282da529-eeb6b3080bcae295-01",
+     "tracestate": "lprcaller=c1,vendor=v1",
+     "baggage": "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team",
+     "x_pass": [],
+     "headers": {
+      "host": "127.0.0.1:15937",
+      "connection": "keep-alive",
+      "accept": "*/*",
+      "accept-encoding": "gzip, deflate, zstd",
+      "user-agent": "python-httpx/0.28.1",
+      "traceparent": "00-f3501909b2537f84673c7665282da529-eeb6b3080bcae295-01",
+      "tracestate": "lprcaller=c1,vendor=v1",
+      "baggage": "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team",
+      "content-length": "22",
+      "content-type": "application/json",
+      "authorization": "<redacted len=35>",
+      "x-litellm-user-id": "default_user_id",
+      "x-litellm-user-role": "proxy_admin"
+     },
+     "raw_headers": [
+      [
+       "host",
+       "127.0.0.1:15937"
+      ],
+      [
+       "connection",
+       "keep-alive"
+      ],
+      [
+       "accept",
+       "*/*"
+      ],
+      [
+       "accept-encoding",
+       "gzip, deflate, zstd"
+      ],
+      [
+       "user-agent",
+       "python-httpx/0.28.1"
+      ],
+      [
+       "traceparent",
+       "00-f3501909b2537f84673c7665282da529-eeb6b3080bcae295-01"
+      ],
+      [
+       "tracestate",
+       "lprcaller=c1,vendor=v1"
+      ],
+      [
+       "baggage",
+       "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+      ],
+      [
+       "content-length",
+       "22"
+      ],
+      [
+       "content-type",
+       "application/json"
+      ],
+      [
+       "authorization",
+       "<redacted len=35>"
+      ],
+      [
+       "x-litellm-user-id",
+       "default_user_id"
+      ],
+      [
+       "x-litellm-user-role",
+       "proxy_admin"
+      ]
+     ],
+     "body_head": "{\"lpr\":\"p_plug_upper\"}"
+    }
+   ],
+   "caller": {
+    "trace": "f3501909b2537f84673c7665282da529",
+    "span": "eeb6b3080bcae295",
+    "traceparent": "00-f3501909b2537f84673c7665282da529-eeb6b3080bcae295-01",
+    "tracestate": "lprcaller=c1,vendor=v1"
+   },
+   "marker": "lpr-p_plug_upper.",
+   "request": {
+    "method": "POST",
+    "path": "/plugin-proxy/lprplug/v1/echo",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=64>"
+     ],
+     [
+      "TRACEPARENT",
+      "00-f3501909b2537f84673c7665282da529-eeb6b3080bcae295-01"
+     ],
+     [
+      "TRACESTATE",
+      "lprcaller=c1,vendor=v1"
+     ],
+     [
+      "BAGGAGE",
+      "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+     ]
+    ],
+    "body": {
+     "lpr": "p_plug_upper"
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": "f3501909b2537f84673c7665282da529",
+   "proxy_spans": [
+    {
+     "name": "POST /plugin-proxy/{plugin_name}/{path:path}",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "caller-team"
+     },
+     "trace": "f3501909b2537f84673c7665282da529"
+    },
+    {
+     "name": "auth /plugin-proxy/lprplug/v1/echo",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "caller-team"
+     },
+     "trace": "f3501909b2537f84673c7665282da529"
+    }
+   ],
+   "hook_events": [],
+   "spend_row": null
+  },
+  "p_plug_nonadmin": {
+   "status": 401,
+   "traceresponse": "00-2dbf535a58dbb3883babef27d4698741-572719457e972228-01",
+   "call_id": null,
+   "elapsed_s": 0.68,
+   "upstream": [],
+   "caller": {
+    "trace": "2dbf535a58dbb3883babef27d4698741",
+    "span": "91c8c3a338ec34f4",
+    "traceparent": "00-2dbf535a58dbb3883babef27d4698741-91c8c3a338ec34f4-01",
+    "tracestate": null
+   },
+   "marker": "lpr-p_plug_nonadmin.",
+   "request": {
+    "method": "POST",
+    "path": "/plugin-proxy/lprplug/v1/echo",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "traceparent",
+      "00-2dbf535a58dbb3883babef27d4698741-91c8c3a338ec34f4-01"
+     ],
+     [
+      "baggage",
+      "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+     ]
+    ],
+    "body": {
+     "lpr": "x"
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": "Authentication Error, Only proxy admin can be used to generate, delete, update info for new keys/users/teams. Route=/plugin-proxy/lprplug/v1/echo. Your role=unknown. Your user_id=*******",
+   "proxy_trace": "2dbf535a58dbb3883babef27d4698741",
+   "proxy_spans": [
+    {
+     "name": "postgres.select LiteLLM_TagTable",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "caller-team"
+     },
+     "trace": "2dbf535a58dbb3883babef27d4698741"
+    },
+    {
+     "name": "postgres.select LiteLLM_VerificationToken",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "caller-team"
+     },
+     "trace": "2dbf535a58dbb3883babef27d4698741"
+    },
+    {
+     "name": "auth /plugin-proxy/lprplug/v1/echo",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "caller-team"
+     },
+     "trace": "2dbf535a58dbb3883babef27d4698741"
+    },
+    {
+     "name": "POST /plugin-proxy/{plugin_name}/{path:path}",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "3d9af775-5612-42f9-a4a0-749eb0db1192"
+     },
+     "trace": "2dbf535a58dbb3883babef27d4698741"
+    }
+   ],
+   "hook_events": [],
+   "spend_row": null
+  },
+  "p_plug_missing": {
+   "status": 404,
+   "traceresponse": "00-1e254b2c739106fd0d04584d154fb1cf-002d7bf83053f5c2-01",
+   "call_id": null,
+   "elapsed_s": 0.61,
+   "upstream": [],
+   "caller": {
+    "trace": "1e254b2c739106fd0d04584d154fb1cf",
+    "span": "01a9b77469423345",
+    "traceparent": "00-1e254b2c739106fd0d04584d154fb1cf-01a9b77469423345-01",
+    "tracestate": null
+   },
+   "marker": "lpr-p_plug_missing.",
+   "request": {
+    "method": "POST",
+    "path": "/plugin-proxy/lprnope/v1/echo",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=64>"
+     ],
+     [
+      "traceparent",
+      "00-1e254b2c739106fd0d04584d154fb1cf-01a9b77469423345-01"
+     ],
+     [
+      "baggage",
+      "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+     ]
+    ],
+    "body": {
+     "lpr": "x"
+    }
+   },
+   "resp_session_headers": {},
+   "proxy_trace": "1e254b2c739106fd0d04584d154fb1cf",
+   "proxy_spans": [
+    {
+     "name": "auth /plugin-proxy/lprnope/v1/echo",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "caller-team"
+     },
+     "trace": "1e254b2c739106fd0d04584d154fb1cf"
+    },
+    {
+     "name": "POST /plugin-proxy/{plugin_name}/{path:path}",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "caller-team"
+     },
+     "trace": "1e254b2c739106fd0d04584d154fb1cf"
+    }
+   ],
+   "hook_events": [],
+   "spend_row": null
+  },
+  "p_plug_tp_only": {
+   "status": 200,
+   "traceresponse": "00-aea0a591bb8a82539bf0ee9ca3644ad5-9afb1adce2d29e62-01",
+   "call_id": null,
+   "elapsed_s": 0.61,
+   "upstream": [
+    {
+     "dest": "plugin",
+     "path": "/v1/echo",
+     "method": "POST",
+     "traceparent": "00-aea0a591bb8a82539bf0ee9ca3644ad5-cdaae72df0118a8a-01",
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "host": "127.0.0.1:15937",
+      "connection": "keep-alive",
+      "accept": "*/*",
+      "accept-encoding": "gzip, deflate, zstd",
+      "user-agent": "python-httpx/0.28.1",
+      "traceparent": "00-aea0a591bb8a82539bf0ee9ca3644ad5-cdaae72df0118a8a-01",
+      "content-length": "24",
+      "content-type": "application/json",
+      "authorization": "<redacted len=35>",
+      "x-litellm-user-id": "default_user_id",
+      "x-litellm-user-role": "proxy_admin"
+     },
+     "raw_headers": [
+      [
+       "host",
+       "127.0.0.1:15937"
+      ],
+      [
+       "connection",
+       "keep-alive"
+      ],
+      [
+       "accept",
+       "*/*"
+      ],
+      [
+       "accept-encoding",
+       "gzip, deflate, zstd"
+      ],
+      [
+       "user-agent",
+       "python-httpx/0.28.1"
+      ],
+      [
+       "traceparent",
+       "00-aea0a591bb8a82539bf0ee9ca3644ad5-cdaae72df0118a8a-01"
+      ],
+      [
+       "content-length",
+       "24"
+      ],
+      [
+       "content-type",
+       "application/json"
+      ],
+      [
+       "authorization",
+       "<redacted len=35>"
+      ],
+      [
+       "x-litellm-user-id",
+       "default_user_id"
+      ],
+      [
+       "x-litellm-user-role",
+       "proxy_admin"
+      ]
+     ],
+     "body_head": "{\"lpr\":\"p_plug_tp_only\"}"
+    }
+   ],
+   "caller": {
+    "trace": "aea0a591bb8a82539bf0ee9ca3644ad5",
+    "span": "cdaae72df0118a8a",
+    "traceparent": "00-aea0a591bb8a82539bf0ee9ca3644ad5-cdaae72df0118a8a-01",
+    "tracestate": null
+   },
+   "marker": "lpr-p_plug_tp_only.",
+   "request": {
+    "method": "POST",
+    "path": "/plugin-proxy/lprplug/v1/echo",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=64>"
+     ],
+     [
+      "traceparent",
+      "00-aea0a591bb8a82539bf0ee9ca3644ad5-cdaae72df0118a8a-01"
+     ]
+    ],
+    "body": {
+     "lpr": "p_plug_tp_only"
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": "aea0a591bb8a82539bf0ee9ca3644ad5",
+   "proxy_spans": [
+    {
+     "name": "auth /plugin-proxy/lprplug/v1/echo",
+     "kind": "internal",
+     "watched": {},
+     "trace": "aea0a591bb8a82539bf0ee9ca3644ad5"
+    },
+    {
+     "name": "POST /plugin-proxy/{plugin_name}/{path:path}",
+     "kind": "server",
+     "watched": {},
+     "trace": "aea0a591bb8a82539bf0ee9ca3644ad5"
+    }
+   ],
+   "hook_events": [],
+   "spend_row": null
+  },
+  "p_plug_tsonly": {
+   "status": 200,
+   "traceresponse": "00-466011273735f51ff2f67cd6b2fff069-d4e543f93c674b6a-03",
+   "call_id": null,
+   "elapsed_s": 0.62,
+   "upstream": [
+    {
+     "dest": "plugin",
+     "path": "/v1/echo",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": "lprcaller=c1,vendor=v1",
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "host": "127.0.0.1:15937",
+      "connection": "keep-alive",
+      "accept": "*/*",
+      "accept-encoding": "gzip, deflate, zstd",
+      "user-agent": "python-httpx/0.28.1",
+      "tracestate": "lprcaller=c1,vendor=v1",
+      "content-length": "23",
+      "content-type": "application/json",
+      "authorization": "<redacted len=35>",
+      "x-litellm-user-id": "default_user_id",
+      "x-litellm-user-role": "proxy_admin"
+     },
+     "raw_headers": [
+      [
+       "host",
+       "127.0.0.1:15937"
+      ],
+      [
+       "connection",
+       "keep-alive"
+      ],
+      [
+       "accept",
+       "*/*"
+      ],
+      [
+       "accept-encoding",
+       "gzip, deflate, zstd"
+      ],
+      [
+       "user-agent",
+       "python-httpx/0.28.1"
+      ],
+      [
+       "tracestate",
+       "lprcaller=c1,vendor=v1"
+      ],
+      [
+       "content-length",
+       "23"
+      ],
+      [
+       "content-type",
+       "application/json"
+      ],
+      [
+       "authorization",
+       "<redacted len=35>"
+      ],
+      [
+       "x-litellm-user-id",
+       "default_user_id"
+      ],
+      [
+       "x-litellm-user-role",
+       "proxy_admin"
+      ]
+     ],
+     "body_head": "{\"lpr\":\"p_plug_tsonly\"}"
+    }
+   ],
+   "caller": {
+    "tracestate": "lprcaller=c1,vendor=v1"
+   },
+   "marker": "lpr-p_plug_tsonly.",
+   "request": {
+    "method": "POST",
+    "path": "/plugin-proxy/lprplug/v1/echo",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=64>"
+     ],
+     [
+      "tracestate",
+      "lprcaller=c1,vendor=v1"
+     ]
+    ],
+    "body": {
+     "lpr": "p_plug_tsonly"
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": "466011273735f51ff2f67cd6b2fff069",
+   "proxy_spans": [
+    {
+     "name": "auth /plugin-proxy/lprplug/v1/echo",
+     "kind": "internal",
+     "watched": {},
+     "trace": "466011273735f51ff2f67cd6b2fff069"
+    },
+    {
+     "name": "postgres.select LiteLLM_UserTable",
+     "kind": "client",
+     "watched": {},
+     "trace": "466011273735f51ff2f67cd6b2fff069"
+    },
+    {
+     "name": "POST /plugin-proxy/{plugin_name}/{path:path}",
+     "kind": "server",
+     "watched": {},
+     "trace": "466011273735f51ff2f67cd6b2fff069"
+    }
+   ],
+   "hook_events": [],
+   "spend_row": null
+  },
+  "p_plug_tp_malformed": {
+   "status": 200,
+   "traceresponse": "00-8045960d573a33ba8b163e389f1ac2f8-d1bc2c7ba3ed74f4-03",
+   "call_id": null,
+   "elapsed_s": 0.61,
+   "upstream": [
+    {
+     "dest": "plugin",
+     "path": "/v1/echo",
+     "method": "POST",
+     "traceparent": "not-a-traceparent",
+     "tracestate": null,
+     "baggage": "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team",
+     "x_pass": [],
+     "headers": {
+      "host": "127.0.0.1:15937",
+      "connection": "keep-alive",
+      "accept": "*/*",
+      "accept-encoding": "gzip, deflate, zstd",
+      "user-agent": "python-httpx/0.28.1",
+      "traceparent": "not-a-traceparent",
+      "baggage": "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team",
+      "content-length": "29",
+      "content-type": "application/json",
+      "authorization": "<redacted len=35>",
+      "x-litellm-user-id": "default_user_id",
+      "x-litellm-user-role": "proxy_admin"
+     },
+     "raw_headers": [
+      [
+       "host",
+       "127.0.0.1:15937"
+      ],
+      [
+       "connection",
+       "keep-alive"
+      ],
+      [
+       "accept",
+       "*/*"
+      ],
+      [
+       "accept-encoding",
+       "gzip, deflate, zstd"
+      ],
+      [
+       "user-agent",
+       "python-httpx/0.28.1"
+      ],
+      [
+       "traceparent",
+       "not-a-traceparent"
+      ],
+      [
+       "baggage",
+       "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+      ],
+      [
+       "content-length",
+       "29"
+      ],
+      [
+       "content-type",
+       "application/json"
+      ],
+      [
+       "authorization",
+       "<redacted len=35>"
+      ],
+      [
+       "x-litellm-user-id",
+       "default_user_id"
+      ],
+      [
+       "x-litellm-user-role",
+       "proxy_admin"
+      ]
+     ],
+     "body_head": "{\"lpr\":\"p_plug_tp_malformed\"}"
+    }
+   ],
+   "caller": {
+    "tracestate": null
+   },
+   "marker": "lpr-p_plug_tp_malformed.",
+   "request": {
+    "method": "POST",
+    "path": "/plugin-proxy/lprplug/v1/echo",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=64>"
+     ],
+     [
+      "traceparent",
+      "not-a-traceparent"
+     ],
+     [
+      "baggage",
+      "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+     ]
+    ],
+    "body": {
+     "lpr": "p_plug_tp_malformed"
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": "8045960d573a33ba8b163e389f1ac2f8",
+   "proxy_spans": [
+    {
+     "name": "POST /plugin-proxy/{plugin_name}/{path:path}",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "caller-team"
+     },
+     "trace": "8045960d573a33ba8b163e389f1ac2f8"
+    },
+    {
+     "name": "auth /plugin-proxy/lprplug/v1/echo",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "caller-team"
+     },
+     "trace": "8045960d573a33ba8b163e389f1ac2f8"
+    }
+   ],
+   "hook_events": [],
+   "spend_row": null
+  },
+  "p_plug_tp_unsampled": {
+   "status": 200,
+   "traceresponse": null,
+   "call_id": null,
+   "elapsed_s": 0.61,
+   "upstream": [
+    {
+     "dest": "plugin",
+     "path": "/v1/echo",
+     "method": "POST",
+     "traceparent": "00-cbcf34ae2eeebc23bab727c12579a1f8-7020013bc90e9f93-00",
+     "tracestate": "lprcaller=c1,vendor=v1",
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "host": "127.0.0.1:15937",
+      "connection": "keep-alive",
+      "accept": "*/*",
+      "accept-encoding": "gzip, deflate, zstd",
+      "user-agent": "python-httpx/0.28.1",
+      "traceparent": "00-cbcf34ae2eeebc23bab727c12579a1f8-7020013bc90e9f93-00",
+      "tracestate": "lprcaller=c1,vendor=v1",
+      "content-length": "29",
+      "content-type": "application/json",
+      "authorization": "<redacted len=35>",
+      "x-litellm-user-id": "default_user_id",
+      "x-litellm-user-role": "proxy_admin"
+     },
+     "raw_headers": [
+      [
+       "host",
+       "127.0.0.1:15937"
+      ],
+      [
+       "connection",
+       "keep-alive"
+      ],
+      [
+       "accept",
+       "*/*"
+      ],
+      [
+       "accept-encoding",
+       "gzip, deflate, zstd"
+      ],
+      [
+       "user-agent",
+       "python-httpx/0.28.1"
+      ],
+      [
+       "traceparent",
+       "00-cbcf34ae2eeebc23bab727c12579a1f8-7020013bc90e9f93-00"
+      ],
+      [
+       "tracestate",
+       "lprcaller=c1,vendor=v1"
+      ],
+      [
+       "content-length",
+       "29"
+      ],
+      [
+       "content-type",
+       "application/json"
+      ],
+      [
+       "authorization",
+       "<redacted len=35>"
+      ],
+      [
+       "x-litellm-user-id",
+       "default_user_id"
+      ],
+      [
+       "x-litellm-user-role",
+       "proxy_admin"
+      ]
+     ],
+     "body_head": "{\"lpr\":\"p_plug_tp_unsampled\"}"
+    }
+   ],
+   "caller": {
+    "trace": "cbcf34ae2eeebc23bab727c12579a1f8",
+    "span": "7020013bc90e9f93",
+    "traceparent": "00-cbcf34ae2eeebc23bab727c12579a1f8-7020013bc90e9f93-00",
+    "tracestate": "lprcaller=c1,vendor=v1"
+   },
+   "marker": "lpr-p_plug_tp_unsampled.",
+   "request": {
+    "method": "POST",
+    "path": "/plugin-proxy/lprplug/v1/echo",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=64>"
+     ],
+     [
+      "traceparent",
+      "00-cbcf34ae2eeebc23bab727c12579a1f8-7020013bc90e9f93-00"
+     ],
+     [
+      "tracestate",
+      "lprcaller=c1,vendor=v1"
+     ]
+    ],
+    "body": {
+     "lpr": "p_plug_tp_unsampled"
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": null,
+   "proxy_spans": [],
+   "hook_events": [],
+   "spend_row": null
+  },
+  "p_plug_xpass_tp": {
+   "status": 200,
+   "traceresponse": "00-c0c2817f1d30f9b4530d4389eea8d320-2797465aaf7e5028-03",
+   "call_id": null,
+   "elapsed_s": 0.61,
+   "upstream": [
+    {
+     "dest": "plugin",
+     "path": "/v1/echo",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [
+      "x-pass-traceparent"
+     ],
+     "headers": {
+      "host": "127.0.0.1:15937",
+      "connection": "keep-alive",
+      "accept": "*/*",
+      "accept-encoding": "gzip, deflate, zstd",
+      "user-agent": "python-httpx/0.28.1",
+      "x-pass-traceparent": "00-dafe54f57dfd2a0fcb5371192a3e84ff-a4dbfbba9711ab8b-01",
+      "content-length": "25",
+      "content-type": "application/json",
+      "authorization": "<redacted len=35>",
+      "x-litellm-user-id": "default_user_id",
+      "x-litellm-user-role": "proxy_admin"
+     },
+     "raw_headers": [
+      [
+       "host",
+       "127.0.0.1:15937"
+      ],
+      [
+       "connection",
+       "keep-alive"
+      ],
+      [
+       "accept",
+       "*/*"
+      ],
+      [
+       "accept-encoding",
+       "gzip, deflate, zstd"
+      ],
+      [
+       "user-agent",
+       "python-httpx/0.28.1"
+      ],
+      [
+       "x-pass-traceparent",
+       "00-dafe54f57dfd2a0fcb5371192a3e84ff-a4dbfbba9711ab8b-01"
+      ],
+      [
+       "content-length",
+       "25"
+      ],
+      [
+       "content-type",
+       "application/json"
+      ],
+      [
+       "authorization",
+       "<redacted len=35>"
+      ],
+      [
+       "x-litellm-user-id",
+       "default_user_id"
+      ],
+      [
+       "x-litellm-user-role",
+       "proxy_admin"
+      ]
+     ],
+     "body_head": "{\"lpr\":\"p_plug_xpass_tp\"}"
+    }
+   ],
+   "caller": {
+    "trace": "dafe54f57dfd2a0fcb5371192a3e84ff",
+    "span": "a4dbfbba9711ab8b",
+    "traceparent": "00-dafe54f57dfd2a0fcb5371192a3e84ff-a4dbfbba9711ab8b-01",
+    "tracestate": null
+   },
+   "marker": "lpr-p_plug_xpass_tp.",
+   "request": {
+    "method": "POST",
+    "path": "/plugin-proxy/lprplug/v1/echo",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=64>"
+     ],
+     [
+      "x-pass-traceparent",
+      "00-dafe54f57dfd2a0fcb5371192a3e84ff-a4dbfbba9711ab8b-01"
+     ]
+    ],
+    "body": {
+     "lpr": "p_plug_xpass_tp"
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": "c0c2817f1d30f9b4530d4389eea8d320",
+   "proxy_spans": [
+    {
+     "name": "POST /plugin-proxy/{plugin_name}/{path:path}",
+     "kind": "server",
+     "watched": {},
+     "trace": "c0c2817f1d30f9b4530d4389eea8d320"
+    },
+    {
+     "name": "auth /plugin-proxy/lprplug/v1/echo",
+     "kind": "internal",
+     "watched": {},
+     "trace": "c0c2817f1d30f9b4530d4389eea8d320"
+    }
+   ],
+   "hook_events": [],
+   "spend_row": null
+  },
+  "p_plug_get_none": {
+   "status": 200,
+   "traceresponse": "00-e8271feb661c54bb1424f4007604fb30-945f8ccca3ee7aa0-03",
+   "call_id": null,
+   "elapsed_s": 0.62,
+   "upstream": [
+    {
+     "dest": "plugin",
+     "path": "/status",
+     "method": "GET",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "host": "127.0.0.1:15937",
+      "connection": "keep-alive",
+      "accept": "*/*",
+      "accept-encoding": "gzip, deflate, zstd",
+      "user-agent": "python-httpx/0.28.1",
+      "authorization": "<redacted len=35>",
+      "x-litellm-user-id": "default_user_id",
+      "x-litellm-user-role": "proxy_admin"
+     },
+     "raw_headers": [
+      [
+       "host",
+       "127.0.0.1:15937"
+      ],
+      [
+       "connection",
+       "keep-alive"
+      ],
+      [
+       "accept",
+       "*/*"
+      ],
+      [
+       "accept-encoding",
+       "gzip, deflate, zstd"
+      ],
+      [
+       "user-agent",
+       "python-httpx/0.28.1"
+      ],
+      [
+       "authorization",
+       "<redacted len=35>"
+      ],
+      [
+       "x-litellm-user-id",
+       "default_user_id"
+      ],
+      [
+       "x-litellm-user-role",
+       "proxy_admin"
+      ]
+     ],
+     "body_head": ""
+    }
+   ],
+   "caller": {
+    "tracestate": null
+   },
+   "marker": "lpr-p_plug_get_none.",
+   "request": {
+    "method": "GET",
+    "path": "/plugin-proxy/lprplug/status",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=64>"
+     ]
+    ],
+    "body": null
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": "e8271feb661c54bb1424f4007604fb30",
+   "proxy_spans": [
+    {
+     "name": "GET /plugin-proxy/{plugin_name}/{path:path}",
+     "kind": "server",
+     "watched": {},
+     "trace": "e8271feb661c54bb1424f4007604fb30"
+    },
+    {
+     "name": "auth /plugin-proxy/lprplug/status",
+     "kind": "internal",
+     "watched": {},
+     "trace": "e8271feb661c54bb1424f4007604fb30"
+    }
+   ],
+   "hook_events": [],
+   "spend_row": null
+  },
+  "p_plug_dup": {
+   "status": 200,
+   "traceresponse": "00-b0e6afcfa896ce925db4556188e04b71-17295bb4086fb26e-01",
+   "call_id": null,
+   "elapsed_s": 0.61,
+   "upstream": [
+    {
+     "dest": "plugin",
+     "path": "/v1/echo",
+     "method": "POST",
+     "traceparent": "00-b0e6afcfa896ce925db4556188e04b71-83aeff57efa8c157-01",
+     "tracestate": "lprdup=second",
+     "baggage": "lpr.dup=second",
+     "x_pass": [],
+     "headers": {
+      "host": "127.0.0.1:15937",
+      "connection": "keep-alive",
+      "accept": "*/*",
+      "accept-encoding": "gzip, deflate, zstd",
+      "user-agent": "python-httpx/0.28.1",
+      "traceparent": "00-b0e6afcfa896ce925db4556188e04b71-83aeff57efa8c157-01",
+      "tracestate": "lprdup=second",
+      "baggage": "lpr.dup=second",
+      "content-length": "20",
+      "content-type": "application/json",
+      "authorization": "<redacted len=35>",
+      "x-litellm-user-id": "default_user_id",
+      "x-litellm-user-role": "proxy_admin"
+     },
+     "raw_headers": [
+      [
+       "host",
+       "127.0.0.1:15937"
+      ],
+      [
+       "connection",
+       "keep-alive"
+      ],
+      [
+       "accept",
+       "*/*"
+      ],
+      [
+       "accept-encoding",
+       "gzip, deflate, zstd"
+      ],
+      [
+       "user-agent",
+       "python-httpx/0.28.1"
+      ],
+      [
+       "traceparent",
+       "00-b0e6afcfa896ce925db4556188e04b71-83aeff57efa8c157-01"
+      ],
+      [
+       "tracestate",
+       "lprdup=second"
+      ],
+      [
+       "baggage",
+       "lpr.dup=second"
+      ],
+      [
+       "content-length",
+       "20"
+      ],
+      [
+       "content-type",
+       "application/json"
+      ],
+      [
+       "authorization",
+       "<redacted len=35>"
+      ],
+      [
+       "x-litellm-user-id",
+       "default_user_id"
+      ],
+      [
+       "x-litellm-user-role",
+       "proxy_admin"
+      ]
+     ],
+     "body_head": "{\"lpr\":\"p_plug_dup\"}"
+    }
+   ],
+   "caller": {
+    "trace": "b0e6afcfa896ce925db4556188e04b71",
+    "span": "83aeff57efa8c157",
+    "traceparent": "00-b0e6afcfa896ce925db4556188e04b71-83aeff57efa8c157-01",
+    "tracestate": "lprdup=first|lprdup=second"
+   },
+   "marker": "lpr-p_plug_dup.",
+   "request": {
+    "method": "POST",
+    "path": "/plugin-proxy/lprplug/v1/echo",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=64>"
+     ],
+     [
+      "traceparent",
+      "00-b0e6afcfa896ce925db4556188e04b71-83aeff57efa8c157-01"
+     ],
+     [
+      "tracestate",
+      "lprdup=first"
+     ],
+     [
+      "tracestate",
+      "lprdup=second"
+     ],
+     [
+      "baggage",
+      "lpr.dup=first"
+     ],
+     [
+      "baggage",
+      "lpr.dup=second"
+     ]
+    ],
+    "body": {
+     "lpr": "p_plug_dup"
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": "b0e6afcfa896ce925db4556188e04b71",
+   "proxy_spans": [
+    {
+     "name": "POST /plugin-proxy/{plugin_name}/{path:path}",
+     "kind": "server",
+     "watched": {},
+     "trace": "b0e6afcfa896ce925db4556188e04b71"
+    },
+    {
+     "name": "auth /plugin-proxy/lprplug/v1/echo",
+     "kind": "internal",
+     "watched": {},
+     "trace": "b0e6afcfa896ce925db4556188e04b71"
+    }
+   ],
+   "hook_events": [],
+   "spend_row": null
+  },
+  "after_alive": {
+   "status": 200,
+   "traceresponse": "00-044bd787a64fb85146be8d626af9a475-e918913155de3a0b-03",
+   "call_id": "f0ebcc6e-67e7-4746-bc91-2dfeee58cade",
+   "elapsed_s": 1.61,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-after_alive.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-after_alive.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ]
+    ],
+    "body": {
+     "model": "lpr-gpt",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-after_alive."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvY81nfgoDXt4J9RGIUmqrw7G6cpP",
+   "error": null,
+   "proxy_trace": "044bd787a64fb85146be8d626af9a475",
+   "proxy_spans": [
+    {
+     "name": "route lpr-gpt",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "3d9af775-5612-42f9-a4a0-749eb0db1192"
+     },
+     "trace": "044bd787a64fb85146be8d626af9a475"
+    },
+    {
+     "name": "postgres.select LiteLLM_ModelAccessGroupBudgetTable",
+     "kind": "client",
+     "watched": {},
+     "trace": "044bd787a64fb85146be8d626af9a475"
+    },
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "044bd787a64fb85146be8d626af9a475"
+    },
+    {
+     "name": "chat lpr-gpt",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "3d9af775-5612-42f9-a4a0-749eb0db1192"
+     },
+     "trace": "044bd787a64fb85146be8d626af9a475"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "3d9af775-5612-42f9-a4a0-749eb0db1192"
+     },
+     "trace": "044bd787a64fb85146be8d626af9a475"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "3d9af775-5612-42f9-a4a0-749eb0db1192",
+      "litellm.team.alias": "lpr-team-Y9-base-unset",
+      "litellm.api_key.hash": "718eaf7f25cb3d87ec638c4c2677985b14768b27f56322c336f2a986e31f7d15",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-Y9-base-unset-6b3b5a"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": "044bd787a64fb85146be8d626af9a475",
+      "metadata.trace_id": "044bd787a64fb85146be8d626af9a475"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "3d9af775-5612-42f9-a4a0-749eb0db1192",
+      "litellm.team.alias": "lpr-team-Y9-base-unset",
+      "litellm.api_key.hash": "718eaf7f25cb3d87ec638c4c2677985b14768b27f56322c336f2a986e31f7d15",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-Y9-base-unset-6b3b5a"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "3d9af775-5612-42f9-a4a0-749eb0db1192",
+      "litellm.team.alias": "lpr-team-Y9-base-unset",
+      "litellm.api_key.hash": "718eaf7f25cb3d87ec638c4c2677985b14768b27f56322c336f2a986e31f7d15",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-Y9-base-unset-6b3b5a"
+     },
+     "sess": {
+      "litellm_session_id": "044bd787a64fb85146be8d626af9a475",
+      "slo.session_id": "",
+      "slo.trace_id": "044bd787a64fb85146be8d626af9a475",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "044bd787a64fb85146be8d626af9a475",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  }
+ },
+ "setup": {
+  "team_id": "3d9af775-5612-42f9-a4a0-749eb0db1192",
+  "key_set": true,
+  "admin_key_set": true,
+  "admin_role": "proxy_admin",
+  "mcp_tools": {
+   "lprtps": "add",
+   "lprtpx": "add",
+   "lprecho": "add",
+   "lprbags": "add",
+   "lprbagx": "add"
+  }
+ }
+}

@@ -1,0 +1,101 @@
+=== setup 00:46:05 host=yucheng-claude-dev.us-west1-b.c.litellm-dev-504415.internal
+cvm-exec env: CARGO_TARGET_DIR=/home/yucheng_berri_ai/.cache/lpr9-11969-cargo UV_PYTHON=3.12
+-rwxrwxr-x 1 yucheng_berri_ai yucheng_berri_ai 1981616456 Dec 16 00:46 litellm/rust_bridge/_rust.abi3.so
+--- venv from cvm-exec sync is 3.12 and imports the Rust module; no rebuild 00:46:20
+-rwxrwxr-x 1 yucheng_berri_ai yucheng_berri_ai 1981616456 Dec 16 00:46 litellm/rust_bridge/_rust.abi3.so
+imports ok 3.12.16 sentry 2.21.0
+--- waiting for the lpr8 legs to finish 00:46:31
+--- containers 01:26:02
+🚀  Your database is now in sync with your Prisma schema. Done in 1.46s
+
+--- helpers 01:26:36
+mcp-upstream OK
+blackhole OK
+fail500 OK
+ddsink OK
+sentrysink OK
+rec-anthropic OK
+rec-openai OK
+rec-cursor OK
+rec-mcp OK
+rec-openai2 OK
+rec-mcp2 OK
+rec-mcp3 OK
+a2a1 OK
+a2a2 OK
+rec-mcp4 OK
+rec-mcp5 OK
+a2a3 OK
+a2a4 OK
+plugin-echo OK
+mcp-upstream 2168878
+blackhole 2168879
+fail500 2168880
+ddsink 2168881
+sentrysink 2168882
+rec-anthropic 2168883
+rec-openai 2168884
+rec-cursor 2168885
+rec-mcp 2168886
+rec-openai2 2168887
+rec-mcp2 2168888
+rec-mcp3 2168889
+a2a1 2168890
+a2a2 2168891
+rec-mcp4 2168892
+rec-mcp5 2168893
+a2a3 2168894
+a2a4 2168895
+plugin-echo 2168896
+import-probe side=head first-import=litellm.proxy.plugin_routes -> 8.4s 3759
+import-probe side=head first-import=litellm.proxy.pass_through_endpoints.pass_through_endpoints -> 5.0s 3755
+import-probe side=head first-import=litellm.proxy.admin_mcp -> 3.9s 3315
+import-probe side=head first-import=litellm.proxy.proxy_server -> 19.1s 4775
+import-probe restore: []
+import-probe side=base first-import=litellm.proxy.plugin_routes -> 4.2s 3606
+import-probe side=base first-import=litellm.proxy.pass_through_endpoints.pass_through_endpoints -> 4.8s 3755
+import-probe side=base first-import=litellm.proxy.admin_mcp -> 3.8s 3315
+import-probe side=base first-import=litellm.proxy.proxy_server -> 16.2s 4775
+import-probe restore: []
+import-probe side=fff0 first-import=litellm.proxy.plugin_routes -> 4.9s 3759
+import-probe side=fff0 first-import=litellm.proxy.pass_through_endpoints.pass_through_endpoints -> 4.6s 3755
+import-probe side=fff0 first-import=litellm.proxy.admin_mcp -> 3.9s 3315
+import-probe side=fff0 first-import=litellm.proxy.proxy_server -> 16.3s 4775
+import-probe restore: []
+phase Y9-base-unset exit=0 01:32:41
+phase Y9-base-false exit=0 01:36:31
+phase Y9-base-env exit=0 01:40:21
+phase Y9-base-config exit=0 01:44:12
+phase Y9-fff0-unset exit=0 01:48:18
+phase Y9-fff0-false exit=0 01:52:11
+phase Y9-fff0-env exit=0 01:56:03
+phase Y9-fff0-config exit=0 01:59:56
+phase Y9-head-unset exit=0 02:04:50
+phase Y9-head-false exit=0 02:09:03
+phase Y9-head-env exit=0 02:13:11
+phase Y9-head-config exit=0 02:17:22
+final tree check: []
+VM-ALL-DONE
+=== cleanup 02:17:22
+killed mcp-upstream 2168878
+killed blackhole 2168879
+killed fail500 2168880
+killed ddsink 2168881
+killed sentrysink 2168882
+killed rec-anthropic 2168883
+killed rec-openai 2168884
+killed rec-cursor 2168885
+killed rec-mcp 2168886
+killed rec-openai2 2168887
+killed rec-mcp2 2168888
+killed rec-mcp3 2168889
+killed a2a1 2168890
+killed a2a2 2168891
+killed rec-mcp4 2168892
+killed rec-mcp5 2168893
+killed a2a3 2168894
+killed a2a4 2168895
+killed plugin-echo 2168896
+containers removed
+secret-scan: 3 values, 0 files hit and deleted: []
+ports left: 0

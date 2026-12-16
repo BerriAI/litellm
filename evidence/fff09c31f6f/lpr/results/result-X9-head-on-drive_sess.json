@@ -1,0 +1,6652 @@
+{
+ "label": "X9-head-on",
+ "cells": {
+  "s_chat_master": {
+   "status": 200,
+   "traceresponse": "00-93f9d556edd6060d1d8f4b29f66df70c-fdff8114c8f98449-03",
+   "call_id": "250053df-9114-446c-971f-8d92b2cd18d7",
+   "elapsed_s": 1.59,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_chat_master.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_chat_master.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=64>"
+     ],
+     [
+      "baggage",
+      "session.id=lpr-sid-master"
+     ]
+    ],
+    "body": {
+     "model": "lpr-gpt",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_chat_master."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXmWt6f3huKMrbSiyWjGN4kEwYWa",
+   "error": null,
+   "proxy_trace": "93f9d556edd6060d1d8f4b29f66df70c",
+   "proxy_spans": [
+    {
+     "name": "route lpr-gpt",
+     "kind": "internal",
+     "watched": {},
+     "trace": "93f9d556edd6060d1d8f4b29f66df70c"
+    },
+    {
+     "name": "postgres.select LiteLLM_ModelAccessGroupBudgetTable",
+     "kind": "client",
+     "watched": {},
+     "trace": "93f9d556edd6060d1d8f4b29f66df70c"
+    },
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "93f9d556edd6060d1d8f4b29f66df70c"
+    },
+    {
+     "name": "chat lpr-gpt",
+     "kind": "client",
+     "watched": {},
+     "trace": "93f9d556edd6060d1d8f4b29f66df70c"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {},
+     "trace": "93f9d556edd6060d1d8f4b29f66df70c"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.api_key.hash": "litellm_proxy_master_key",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_user_id": "default_user_id"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": "93f9d556edd6060d1d8f4b29f66df70c",
+      "metadata.trace_id": "93f9d556edd6060d1d8f4b29f66df70c"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.api_key.hash": "litellm_proxy_master_key",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_user_id": "default_user_id"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.api_key.hash": "litellm_proxy_master_key",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_user_id": "default_user_id"
+     },
+     "sess": {
+      "litellm_session_id": "93f9d556edd6060d1d8f4b29f66df70c",
+      "slo.session_id": "",
+      "slo.trace_id": "93f9d556edd6060d1d8f4b29f66df70c",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "93f9d556edd6060d1d8f4b29f66df70c",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "s_msgs": {
+   "status": 200,
+   "traceresponse": "00-905c9891f1b43e7db6a83540b7428d7b-536d690b2249cf0a-03",
+   "call_id": "43cb92d9-bfe1-43c4-a927-fe845e8f76cc",
+   "elapsed_s": 1.85,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_msgs.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_msgs.",
+   "request": {
+    "method": "POST",
+    "path": "/v1/messages",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "baggage",
+      "session.id=lpr-sid-msgs"
+     ]
+    ],
+    "body": {
+     "model": "lpr-gpt",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_msgs."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXmYFvnpJXhRlPzat1kPypCOXTu3",
+   "error": null,
+   "proxy_trace": "905c9891f1b43e7db6a83540b7428d7b",
+   "proxy_spans": [
+    {
+     "name": "chat lpr-gpt",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "905c9891f1b43e7db6a83540b7428d7b"
+    },
+    {
+     "name": "POST",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "905c9891f1b43e7db6a83540b7428d7b"
+    },
+    {
+     "name": "auth /v1/messages",
+     "kind": "internal",
+     "watched": {},
+     "trace": "905c9891f1b43e7db6a83540b7428d7b"
+    },
+    {
+     "name": "postgres.select LiteLLM_VerificationToken",
+     "kind": "client",
+     "watched": {},
+     "trace": "905c9891f1b43e7db6a83540b7428d7b"
+    },
+    {
+     "name": "postgres.select LiteLLM_TagTable",
+     "kind": "client",
+     "watched": {},
+     "trace": "905c9891f1b43e7db6a83540b7428d7b"
+    },
+    {
+     "name": "route lpr-gpt",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "905c9891f1b43e7db6a83540b7428d7b"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": "905c9891f1b43e7db6a83540b7428d7b",
+      "litellm_metadata.trace_id": "905c9891f1b43e7db6a83540b7428d7b"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "905c9891f1b43e7db6a83540b7428d7b",
+      "slo.session_id": "",
+      "slo.trace_id": "905c9891f1b43e7db6a83540b7428d7b",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "905c9891f1b43e7db6a83540b7428d7b",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "anthropic_messages"
+   }
+  },
+  "s_msgs_tp": {
+   "status": 200,
+   "traceresponse": "00-1f04543fe0306d78acac26ad344cc716-1a5230241531b776-03",
+   "call_id": "394e206f-49e8-4095-9fab-44a7a4c1bc9e",
+   "elapsed_s": 1.21,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_msgs_tp.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {
+    "trace": "98aecd4087db0f2e52073f597ff8fab5",
+    "span": "fc07952e5c76124a",
+    "traceparent": "00-98aecd4087db0f2e52073f597ff8fab5-fc07952e5c76124a-01"
+   },
+   "marker": "lpr-s_msgs_tp.",
+   "request": {
+    "method": "POST",
+    "path": "/v1/messages",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "baggage",
+      "session.id=lpr-sid-msgstp"
+     ],
+     [
+      "traceparent",
+      "00-98aecd4087db0f2e52073f597ff8fab5-fc07952e5c76124a-01"
+     ]
+    ],
+    "body": {
+     "model": "lpr-gpt",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_msgs_tp."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXmZsrSSZXlVGd20ooB0DUgZO09M",
+   "error": null,
+   "proxy_trace": "1f04543fe0306d78acac26ad344cc716",
+   "proxy_spans": [
+    {
+     "name": "auth /v1/messages",
+     "kind": "internal",
+     "watched": {},
+     "trace": "1f04543fe0306d78acac26ad344cc716"
+    },
+    {
+     "name": "route lpr-gpt",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "1f04543fe0306d78acac26ad344cc716"
+    },
+    {
+     "name": "chat lpr-gpt",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "1f04543fe0306d78acac26ad344cc716"
+    },
+    {
+     "name": "POST /v1/messages",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "1f04543fe0306d78acac26ad344cc716"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": "98aecd4087db0f2e52073f597ff8fab5",
+      "litellm_metadata.trace_id": "98aecd4087db0f2e52073f597ff8fab5"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "98aecd4087db0f2e52073f597ff8fab5",
+      "slo.session_id": "",
+      "slo.trace_id": "98aecd4087db0f2e52073f597ff8fab5",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "98aecd4087db0f2e52073f597ff8fab5",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "anthropic_messages"
+   }
+  },
+  "s_msgs_meta": {
+   "status": 200,
+   "traceresponse": "00-cb27d3af3c820ff13e138b9e1c268c30-8c7f4b516ed42b45-03",
+   "call_id": "2482708a-b211-4ce5-8971-70f29adc0678",
+   "elapsed_s": 1.31,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_msgs_meta.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_msgs_meta.",
+   "request": {
+    "method": "POST",
+    "path": "/v1/messages",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "baggage",
+      "session.id=lpr-sid-msgsmetabag"
+     ]
+    ],
+    "body": {
+     "model": "lpr-gpt",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_msgs_meta."
+      }
+     ],
+     "litellm_metadata": {
+      "session_id": "lpr-sid-msgsmeta"
+     }
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXmb6jOi58wrocDuHXxHxPrwkXee",
+   "error": null,
+   "proxy_trace": "cb27d3af3c820ff13e138b9e1c268c30",
+   "proxy_spans": [
+    {
+     "name": "auth /v1/messages",
+     "kind": "internal",
+     "watched": {},
+     "trace": "cb27d3af3c820ff13e138b9e1c268c30"
+    },
+    {
+     "name": "route lpr-gpt",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "cb27d3af3c820ff13e138b9e1c268c30"
+    },
+    {
+     "name": "chat lpr-gpt",
+     "kind": "client",
+     "watched": {
+      "gen_ai.conversation.id": "lpr-sid-msgsmeta",
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "cb27d3af3c820ff13e138b9e1c268c30"
+    },
+    {
+     "name": "POST /v1/messages",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "cb27d3af3c820ff13e138b9e1c268c30"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": "cb27d3af3c820ff13e138b9e1c268c30",
+      "litellm_metadata.session_id": "lpr-sid-msgsmeta",
+      "litellm_metadata.trace_id": "cb27d3af3c820ff13e138b9e1c268c30"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "lpr-sid-msgsmeta",
+      "slo.session_id": "",
+      "slo.trace_id": "lpr-sid-msgsmeta",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ],
+      "metadata.session_id": "lpr-sid-msgsmeta"
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "lpr-sid-msgsmeta",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "anthropic_messages"
+   }
+  },
+  "s_spaces": {
+   "status": 200,
+   "traceresponse": "00-1497c6789467a4a5dcb68c88bb6427f3-7df4b9991985e9d0-03",
+   "call_id": "090693aa-382f-4684-9bee-aaf82185e98a",
+   "elapsed_s": 1.15,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_spaces.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_spaces.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "baggage",
+      "session.id =  lpr-sid-spaces  ,x=1"
+     ]
+    ],
+    "body": {
+     "model": "lpr-gpt",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_spaces."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXmcW3Hk70bXQPLkfaCyxdpdHpeY",
+   "error": null,
+   "proxy_trace": "1497c6789467a4a5dcb68c88bb6427f3",
+   "proxy_spans": [
+    {
+     "name": "chat lpr-gpt",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "1497c6789467a4a5dcb68c88bb6427f3"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "1497c6789467a4a5dcb68c88bb6427f3"
+    },
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "1497c6789467a4a5dcb68c88bb6427f3"
+    },
+    {
+     "name": "route lpr-gpt",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "1497c6789467a4a5dcb68c88bb6427f3"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": "1497c6789467a4a5dcb68c88bb6427f3",
+      "metadata.trace_id": "1497c6789467a4a5dcb68c88bb6427f3"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "1497c6789467a4a5dcb68c88bb6427f3",
+      "slo.session_id": "",
+      "slo.trace_id": "1497c6789467a4a5dcb68c88bb6427f3",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "1497c6789467a4a5dcb68c88bb6427f3",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "s_badchars": {
+   "status": 200,
+   "traceresponse": "00-5f4737af84b78811265cac4cb407083f-619e60f5f0aa8e33-03",
+   "call_id": "953d7c43-1d60-4cdd-8d61-d52cdfd590e6",
+   "elapsed_s": 1.36,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_badchars.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_badchars.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "baggage",
+      "session.id=lpr sid<bad>\"q\""
+     ]
+    ],
+    "body": {
+     "model": "lpr-gpt",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_badchars."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXmdjBFCYoakFMIGBngQbrMbxwzs",
+   "error": null,
+   "proxy_trace": "5f4737af84b78811265cac4cb407083f",
+   "proxy_spans": [
+    {
+     "name": "route lpr-gpt",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "5f4737af84b78811265cac4cb407083f"
+    },
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "5f4737af84b78811265cac4cb407083f"
+    },
+    {
+     "name": "chat lpr-gpt",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "5f4737af84b78811265cac4cb407083f"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "5f4737af84b78811265cac4cb407083f"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": "5f4737af84b78811265cac4cb407083f",
+      "metadata.trace_id": "5f4737af84b78811265cac4cb407083f"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "5f4737af84b78811265cac4cb407083f",
+      "slo.session_id": "",
+      "slo.trace_id": "5f4737af84b78811265cac4cb407083f",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "5f4737af84b78811265cac4cb407083f",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "s_stream": {
+   "status": 200,
+   "traceresponse": "00-02c5b4cf1015710dbec5fbcada85e09a-47ff4042f950452c-03",
+   "call_id": "c810b86a-b5d9-4469-98d5-e938cbbd115b",
+   "elapsed_s": 2.57,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_stream.\"}],\"max_tokens\":5,\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_stream.",
+   "chunks": true,
+   "resp_id": "chatcmpl-EvXmfUA5ym7Ofr5wlPpzhInXRmtiM",
+   "resp_session_headers": {},
+   "proxy_trace": "02c5b4cf1015710dbec5fbcada85e09a",
+   "proxy_spans": [
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "02c5b4cf1015710dbec5fbcada85e09a"
+    },
+    {
+     "name": "route lpr-gpt",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "02c5b4cf1015710dbec5fbcada85e09a"
+    },
+    {
+     "name": "chat lpr-gpt",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "02c5b4cf1015710dbec5fbcada85e09a"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "02c5b4cf1015710dbec5fbcada85e09a"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": "02c5b4cf1015710dbec5fbcada85e09a",
+      "metadata.trace_id": "02c5b4cf1015710dbec5fbcada85e09a"
+     }
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "02c5b4cf1015710dbec5fbcada85e09a",
+      "slo.session_id": "",
+      "slo.trace_id": "02c5b4cf1015710dbec5fbcada85e09a",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "02c5b4cf1015710dbec5fbcada85e09a",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "s_dup2": {
+   "status": 200,
+   "traceresponse": "00-e5b03eceac710054ef1d722d949ef60d-00a94fcdc4e42008-03",
+   "call_id": "8a37549d-9f30-438a-8f75-0afbddcf4ff9",
+   "elapsed_s": 1.27,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_dup2.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_dup2.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "baggage",
+      "session.id=lpr-sid-dupA"
+     ],
+     [
+      "baggage",
+      "session.id=lpr-sid-dupB"
+     ]
+    ],
+    "body": {
+     "model": "lpr-gpt",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_dup2."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXmhZesCQajJKu6NxRMWxqDRGzOi",
+   "error": null,
+   "proxy_trace": "e5b03eceac710054ef1d722d949ef60d",
+   "proxy_spans": [
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "e5b03eceac710054ef1d722d949ef60d"
+    },
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "e5b03eceac710054ef1d722d949ef60d"
+    },
+    {
+     "name": "chat lpr-gpt",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "e5b03eceac710054ef1d722d949ef60d"
+    },
+    {
+     "name": "route lpr-gpt",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "e5b03eceac710054ef1d722d949ef60d"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": "e5b03eceac710054ef1d722d949ef60d",
+      "metadata.trace_id": "e5b03eceac710054ef1d722d949ef60d"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "e5b03eceac710054ef1d722d949ef60d",
+      "slo.session_id": "",
+      "slo.trace_id": "e5b03eceac710054ef1d722d949ef60d",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "e5b03eceac710054ef1d722d949ef60d",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "s_aff_0": {
+   "status": 200,
+   "traceresponse": "00-5269c23f90edbc21374b3bf54b0cfbd0-9804a6c434d95b85-03",
+   "call_id": "dfc55d53-6a0b-4a29-94cf-e0aae8053388",
+   "elapsed_s": 2.23,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_aff_0.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_aff_0.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "baggage",
+      "session.id=lpr-sid-aff-X9-head-on"
+     ]
+    ],
+    "body": {
+     "model": "lpr-aff",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_aff_0."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXmjXMKL6tKOhsBA649kixi3SDjc",
+   "error": null,
+   "proxy_trace": "5269c23f90edbc21374b3bf54b0cfbd0",
+   "proxy_spans": [
+    {
+     "name": "postgres.select LiteLLM_TagTable",
+     "kind": "client",
+     "watched": {},
+     "trace": "5269c23f90edbc21374b3bf54b0cfbd0"
+    },
+    {
+     "name": "postgres.select LiteLLM_VerificationToken",
+     "kind": "client",
+     "watched": {},
+     "trace": "5269c23f90edbc21374b3bf54b0cfbd0"
+    },
+    {
+     "name": "chat lpr-aff",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "5269c23f90edbc21374b3bf54b0cfbd0"
+    },
+    {
+     "name": "postgres.select auth_objects",
+     "kind": "client",
+     "watched": {},
+     "trace": "5269c23f90edbc21374b3bf54b0cfbd0"
+    },
+    {
+     "name": "postgres.select LiteLLM_Config",
+     "kind": "client",
+     "watched": {},
+     "trace": "5269c23f90edbc21374b3bf54b0cfbd0"
+    },
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "5269c23f90edbc21374b3bf54b0cfbd0"
+    },
+    {
+     "name": "postgres.select LiteLLM_ModelAccessGroupBudgetTable",
+     "kind": "client",
+     "watched": {},
+     "trace": "5269c23f90edbc21374b3bf54b0cfbd0"
+    },
+    {
+     "name": "route lpr-aff",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "5269c23f90edbc21374b3bf54b0cfbd0"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "5269c23f90edbc21374b3bf54b0cfbd0"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": "5269c23f90edbc21374b3bf54b0cfbd0",
+      "metadata.trace_id": "5269c23f90edbc21374b3bf54b0cfbd0"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "5269c23f90edbc21374b3bf54b0cfbd0",
+      "slo.session_id": "",
+      "slo.trace_id": "5269c23f90edbc21374b3bf54b0cfbd0",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "5269c23f90edbc21374b3bf54b0cfbd0",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "s_aff_1": {
+   "status": 200,
+   "traceresponse": "00-bdf3b8db98f0d5b0661d8cadfa95b41f-07096e69869a1142-03",
+   "call_id": "91b00820-a11e-464c-b7a5-3dde82cec302",
+   "elapsed_s": 1.54,
+   "upstream": [
+    {
+     "dest": "openai2",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_aff_1.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_aff_1.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "baggage",
+      "session.id=lpr-sid-aff-X9-head-on"
+     ]
+    ],
+    "body": {
+     "model": "lpr-aff",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_aff_1."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXmlCxeXsuersBtVJmahO2fAs4qc",
+   "error": null,
+   "proxy_trace": "bdf3b8db98f0d5b0661d8cadfa95b41f",
+   "proxy_spans": [
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "bdf3b8db98f0d5b0661d8cadfa95b41f"
+    },
+    {
+     "name": "route lpr-aff",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "bdf3b8db98f0d5b0661d8cadfa95b41f"
+    },
+    {
+     "name": "chat lpr-aff",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "bdf3b8db98f0d5b0661d8cadfa95b41f"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "bdf3b8db98f0d5b0661d8cadfa95b41f"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": "bdf3b8db98f0d5b0661d8cadfa95b41f",
+      "metadata.trace_id": "bdf3b8db98f0d5b0661d8cadfa95b41f"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "bdf3b8db98f0d5b0661d8cadfa95b41f",
+      "slo.session_id": "",
+      "slo.trace_id": "bdf3b8db98f0d5b0661d8cadfa95b41f",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "bdf3b8db98f0d5b0661d8cadfa95b41f",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "s_aff_2": {
+   "status": 200,
+   "traceresponse": "00-ddf4154e9eedf98cd7f35e234dc0e641-86d206b26eba1f14-03",
+   "call_id": "2c66a825-26e0-42ed-ac7a-c0c6394a6a69",
+   "elapsed_s": 1.35,
+   "upstream": [
+    {
+     "dest": "openai2",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_aff_2.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_aff_2.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "baggage",
+      "session.id=lpr-sid-aff-X9-head-on"
+     ]
+    ],
+    "body": {
+     "model": "lpr-aff",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_aff_2."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXmmEeRHD4YuzAwjXrx3xnoe6B6r",
+   "error": null,
+   "proxy_trace": "ddf4154e9eedf98cd7f35e234dc0e641",
+   "proxy_spans": [
+    {
+     "name": "chat lpr-aff",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "ddf4154e9eedf98cd7f35e234dc0e641"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "ddf4154e9eedf98cd7f35e234dc0e641"
+    },
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "ddf4154e9eedf98cd7f35e234dc0e641"
+    },
+    {
+     "name": "route lpr-aff",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "ddf4154e9eedf98cd7f35e234dc0e641"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": "ddf4154e9eedf98cd7f35e234dc0e641",
+      "metadata.trace_id": "ddf4154e9eedf98cd7f35e234dc0e641"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "ddf4154e9eedf98cd7f35e234dc0e641",
+      "slo.session_id": "",
+      "slo.trace_id": "ddf4154e9eedf98cd7f35e234dc0e641",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "ddf4154e9eedf98cd7f35e234dc0e641",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "s_aff_3": {
+   "status": 200,
+   "traceresponse": "00-15d03a84a64681722618c0b68cc80c5c-0d55ea433644ab6b-03",
+   "call_id": "aaa35601-23b4-4bef-8171-a1f7cee2fd4c",
+   "elapsed_s": 1.35,
+   "upstream": [
+    {
+     "dest": "openai2",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_aff_3.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_aff_3.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "baggage",
+      "session.id=lpr-sid-aff-X9-head-on"
+     ]
+    ],
+    "body": {
+     "model": "lpr-aff",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_aff_3."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXmnWNXecDTG8JkYeXKpOdptmF4Z",
+   "error": null,
+   "proxy_trace": "15d03a84a64681722618c0b68cc80c5c",
+   "proxy_spans": [
+    {
+     "name": "chat lpr-aff",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "15d03a84a64681722618c0b68cc80c5c"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "15d03a84a64681722618c0b68cc80c5c"
+    },
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "15d03a84a64681722618c0b68cc80c5c"
+    },
+    {
+     "name": "route lpr-aff",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "15d03a84a64681722618c0b68cc80c5c"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": "15d03a84a64681722618c0b68cc80c5c",
+      "metadata.trace_id": "15d03a84a64681722618c0b68cc80c5c"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "15d03a84a64681722618c0b68cc80c5c",
+      "slo.session_id": "",
+      "slo.trace_id": "15d03a84a64681722618c0b68cc80c5c",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "15d03a84a64681722618c0b68cc80c5c",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "s_aff_4": {
+   "status": 200,
+   "traceresponse": "00-39ea67595c23b50beff21cd5bff988a9-f7b3a5e11ef03ec7-03",
+   "call_id": "e367d0d5-65bd-4bd8-9c16-5a7c242bcd53",
+   "elapsed_s": 1.31,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_aff_4.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_aff_4.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "baggage",
+      "session.id=lpr-sid-aff-X9-head-on"
+     ]
+    ],
+    "body": {
+     "model": "lpr-aff",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_aff_4."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXmpM0sKKi19yUR7G5OMZ3jZPNoS",
+   "error": null,
+   "proxy_trace": "39ea67595c23b50beff21cd5bff988a9",
+   "proxy_spans": [
+    {
+     "name": "route lpr-aff",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "39ea67595c23b50beff21cd5bff988a9"
+    },
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "39ea67595c23b50beff21cd5bff988a9"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "39ea67595c23b50beff21cd5bff988a9"
+    },
+    {
+     "name": "chat lpr-aff",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "39ea67595c23b50beff21cd5bff988a9"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": "39ea67595c23b50beff21cd5bff988a9",
+      "metadata.trace_id": "39ea67595c23b50beff21cd5bff988a9"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "39ea67595c23b50beff21cd5bff988a9",
+      "slo.session_id": "",
+      "slo.trace_id": "39ea67595c23b50beff21cd5bff988a9",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "39ea67595c23b50beff21cd5bff988a9",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "s_aff_5": {
+   "status": 200,
+   "traceresponse": "00-e209a81404869beee9e0429a2d773074-6557b85f39d24de1-03",
+   "call_id": "e6a1fa75-fddb-43f5-bc4e-c62fe8b03287",
+   "elapsed_s": 1.14,
+   "upstream": [
+    {
+     "dest": "openai2",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_aff_5.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_aff_5.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "baggage",
+      "session.id=lpr-sid-aff-X9-head-on"
+     ]
+    ],
+    "body": {
+     "model": "lpr-aff",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_aff_5."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXmq8VKLZ1KOlyy3dnyI4ewfPppq",
+   "error": null,
+   "proxy_trace": "e209a81404869beee9e0429a2d773074",
+   "proxy_spans": [
+    {
+     "name": "chat lpr-aff",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "e209a81404869beee9e0429a2d773074"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "e209a81404869beee9e0429a2d773074"
+    },
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "e209a81404869beee9e0429a2d773074"
+    },
+    {
+     "name": "route lpr-aff",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "e209a81404869beee9e0429a2d773074"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": "e209a81404869beee9e0429a2d773074",
+      "metadata.trace_id": "e209a81404869beee9e0429a2d773074"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "e209a81404869beee9e0429a2d773074",
+      "slo.session_id": "",
+      "slo.trace_id": "e209a81404869beee9e0429a2d773074",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "e209a81404869beee9e0429a2d773074",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "s_aff_6": {
+   "status": 200,
+   "traceresponse": "00-a6de13de9f4b8cd4b824df559cdfab30-cfe65d19484d49f4-03",
+   "call_id": "f05aba95-2f88-468a-a3ef-8df5d1823132",
+   "elapsed_s": 1.18,
+   "upstream": [
+    {
+     "dest": "openai2",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_aff_6.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_aff_6.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "baggage",
+      "session.id=lpr-sid-aff-X9-head-on"
+     ]
+    ],
+    "body": {
+     "model": "lpr-aff",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_aff_6."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXmrywtPrfYMrl2mzNyBP2KS1l27",
+   "error": null,
+   "proxy_trace": "a6de13de9f4b8cd4b824df559cdfab30",
+   "proxy_spans": [
+    {
+     "name": "route lpr-aff",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "a6de13de9f4b8cd4b824df559cdfab30"
+    },
+    {
+     "name": "chat lpr-aff",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "a6de13de9f4b8cd4b824df559cdfab30"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "a6de13de9f4b8cd4b824df559cdfab30"
+    },
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "a6de13de9f4b8cd4b824df559cdfab30"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": "a6de13de9f4b8cd4b824df559cdfab30",
+      "metadata.trace_id": "a6de13de9f4b8cd4b824df559cdfab30"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "a6de13de9f4b8cd4b824df559cdfab30",
+      "slo.session_id": "",
+      "slo.trace_id": "a6de13de9f4b8cd4b824df559cdfab30",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "a6de13de9f4b8cd4b824df559cdfab30",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "s_aff_7": {
+   "status": 200,
+   "traceresponse": "00-5226194eaaaaddb5ad093c9c7893320a-6ea59381d9325ea0-03",
+   "call_id": "ef5f38d3-9f76-4488-9407-317cbcbca0d4",
+   "elapsed_s": 1.15,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_aff_7.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_aff_7.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "baggage",
+      "session.id=lpr-sid-aff-X9-head-on"
+     ]
+    ],
+    "body": {
+     "model": "lpr-aff",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_aff_7."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXmsjVLtluqMhLtA6pcPaAoIbcl0",
+   "error": null,
+   "proxy_trace": "5226194eaaaaddb5ad093c9c7893320a",
+   "proxy_spans": [
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "5226194eaaaaddb5ad093c9c7893320a"
+    },
+    {
+     "name": "route lpr-aff",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "5226194eaaaaddb5ad093c9c7893320a"
+    },
+    {
+     "name": "chat lpr-aff",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "5226194eaaaaddb5ad093c9c7893320a"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "5226194eaaaaddb5ad093c9c7893320a"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": "5226194eaaaaddb5ad093c9c7893320a",
+      "metadata.trace_id": "5226194eaaaaddb5ad093c9c7893320a"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "5226194eaaaaddb5ad093c9c7893320a",
+      "slo.session_id": "",
+      "slo.trace_id": "5226194eaaaaddb5ad093c9c7893320a",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "5226194eaaaaddb5ad093c9c7893320a",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "s_aff_ct0": {
+   "status": 200,
+   "traceresponse": "00-48ae1687de85473fce3ea7043f92771f-07ff89d81cecbb17-03",
+   "call_id": "ec58ba52-6e0d-4b4e-8cea-9a5b1ac28059",
+   "elapsed_s": 1.15,
+   "upstream": [
+    {
+     "dest": "openai2",
+     "path": "/v1/responses/input_tokens",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "*/*",
+      "user-agent": "litellm/1.115.0",
+      "content-type": "application/json",
+      "authorization": "<redacted len=171>"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Say ok. lpr-s_aff_ct0.\"}]}]}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_aff_ct0.",
+   "request": {
+    "method": "POST",
+    "path": "/v1/messages/count_tokens",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "baggage",
+      "session.id=lpr-sid-aff-X9-head-on"
+     ]
+    ],
+    "body": {
+     "model": "lpr-aff",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_aff_ct0."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": "48ae1687de85473fce3ea7043f92771f",
+   "proxy_spans": [
+    {
+     "name": "POST",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "48ae1687de85473fce3ea7043f92771f"
+    },
+    {
+     "name": "auth /v1/messages/count_tokens",
+     "kind": "internal",
+     "watched": {},
+     "trace": "48ae1687de85473fce3ea7043f92771f"
+    },
+    {
+     "name": "route lpr-aff",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "48ae1687de85473fce3ea7043f92771f"
+    }
+   ],
+   "hook_events": [],
+   "spend_row": null
+  },
+  "s_aff_ct1": {
+   "status": 200,
+   "traceresponse": "00-8ea0ff26d09e86cf16b51e1b7ed639d3-53c552da8bb13184-03",
+   "call_id": "f1a7ec42-1d3f-42a1-9e6a-d852f43be0e8",
+   "elapsed_s": 0.8,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/responses/input_tokens",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "*/*",
+      "user-agent": "litellm/1.115.0",
+      "content-type": "application/json",
+      "authorization": "<redacted len=171>"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Say ok. lpr-s_aff_ct1.\"}]}]}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_aff_ct1.",
+   "request": {
+    "method": "POST",
+    "path": "/v1/messages/count_tokens",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "baggage",
+      "session.id=lpr-sid-aff-X9-head-on"
+     ]
+    ],
+    "body": {
+     "model": "lpr-aff",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_aff_ct1."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": "8ea0ff26d09e86cf16b51e1b7ed639d3",
+   "proxy_spans": [
+    {
+     "name": "POST /v1/messages/count_tokens",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "8ea0ff26d09e86cf16b51e1b7ed639d3"
+    },
+    {
+     "name": "auth /v1/messages/count_tokens",
+     "kind": "internal",
+     "watched": {},
+     "trace": "8ea0ff26d09e86cf16b51e1b7ed639d3"
+    },
+    {
+     "name": "route lpr-aff",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "8ea0ff26d09e86cf16b51e1b7ed639d3"
+    }
+   ],
+   "hook_events": [],
+   "spend_row": null
+  },
+  "s_aff_ct2": {
+   "status": 200,
+   "traceresponse": "00-f51eb4479a0360e6a62a74b42d8f9bf4-a2385ab1d9687838-03",
+   "call_id": "e7d974b0-b5af-4dda-a540-c1e903511220",
+   "elapsed_s": 0.99,
+   "upstream": [
+    {
+     "dest": "openai2",
+     "path": "/v1/responses/input_tokens",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "*/*",
+      "user-agent": "litellm/1.115.0",
+      "content-type": "application/json",
+      "authorization": "<redacted len=171>"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Say ok. lpr-s_aff_ct2.\"}]}]}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_aff_ct2.",
+   "request": {
+    "method": "POST",
+    "path": "/v1/messages/count_tokens",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "baggage",
+      "session.id=lpr-sid-aff-X9-head-on"
+     ]
+    ],
+    "body": {
+     "model": "lpr-aff",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_aff_ct2."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": "f51eb4479a0360e6a62a74b42d8f9bf4",
+   "proxy_spans": [
+    {
+     "name": "route lpr-aff",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "f51eb4479a0360e6a62a74b42d8f9bf4"
+    },
+    {
+     "name": "POST /v1/messages/count_tokens",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "f51eb4479a0360e6a62a74b42d8f9bf4"
+    },
+    {
+     "name": "auth /v1/messages/count_tokens",
+     "kind": "internal",
+     "watched": {},
+     "trace": "f51eb4479a0360e6a62a74b42d8f9bf4"
+    }
+   ],
+   "hook_events": [],
+   "spend_row": null
+  },
+  "s_aff_ct3": {
+   "status": 200,
+   "traceresponse": "00-e3f66f9586fe6da6ab284f806bf5463e-fbc42b870f2a5e0d-03",
+   "call_id": "efe7c806-b93e-4878-b846-c098b3f199f6",
+   "elapsed_s": 0.89,
+   "upstream": [
+    {
+     "dest": "openai2",
+     "path": "/v1/responses/input_tokens",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "*/*",
+      "user-agent": "litellm/1.115.0",
+      "content-type": "application/json",
+      "authorization": "<redacted len=171>"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Say ok. lpr-s_aff_ct3.\"}]}]}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_aff_ct3.",
+   "request": {
+    "method": "POST",
+    "path": "/v1/messages/count_tokens",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "baggage",
+      "session.id=lpr-sid-aff-X9-head-on"
+     ]
+    ],
+    "body": {
+     "model": "lpr-aff",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_aff_ct3."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": "e3f66f9586fe6da6ab284f806bf5463e",
+   "proxy_spans": [
+    {
+     "name": "auth /v1/messages/count_tokens",
+     "kind": "internal",
+     "watched": {},
+     "trace": "e3f66f9586fe6da6ab284f806bf5463e"
+    },
+    {
+     "name": "route lpr-aff",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "e3f66f9586fe6da6ab284f806bf5463e"
+    },
+    {
+     "name": "POST /v1/messages/count_tokens",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "e3f66f9586fe6da6ab284f806bf5463e"
+    }
+   ],
+   "hook_events": [],
+   "spend_row": null
+  },
+  "s_affh_0": {
+   "status": 200,
+   "traceresponse": "00-9796c4ce04a688d870db102697d0aff9-2ad2b5d26ac075c6-03",
+   "call_id": "fdf82763-2ec6-40f1-b65c-c5b15efed15a",
+   "elapsed_s": 1.16,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_affh_0.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_affh_0.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "x-litellm-session-id",
+      "lpr-sid-aff-X9-head-on-hdr"
+     ]
+    ],
+    "body": {
+     "model": "lpr-aff",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_affh_0."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXmxc1vCw0hGVEZLoScapwBVwCQB",
+   "error": null,
+   "proxy_trace": "9796c4ce04a688d870db102697d0aff9",
+   "proxy_spans": [
+    {
+     "name": "chat lpr-aff",
+     "kind": "client",
+     "watched": {
+      "gen_ai.conversation.id": "lpr-sid-aff-X9-head-on-hdr",
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "9796c4ce04a688d870db102697d0aff9"
+    },
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "9796c4ce04a688d870db102697d0aff9"
+    },
+    {
+     "name": "route lpr-aff",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "9796c4ce04a688d870db102697d0aff9"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "9796c4ce04a688d870db102697d0aff9"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "litellm_trace_id": "lpr-sid-aff-X9-head-on-hdr",
+      "metadata.session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "metadata.trace_id": "lpr-sid-aff-X9-head-on-hdr"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "slo.session_id": "",
+      "slo.trace_id": "lpr-sid-aff-X9-head-on-hdr",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ],
+      "metadata.session_id": "lpr-sid-aff-X9-head-on-hdr"
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "lpr-sid-aff-X9-head-on-hdr",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "s_affh_1": {
+   "status": 200,
+   "traceresponse": "00-41483c1b0ad7ebf8871dacd09166e061-a117d9f1ad06b839-03",
+   "call_id": "59b25cf2-b51a-4c23-8d9e-9c67bac3cf7c",
+   "elapsed_s": 1.38,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_affh_1.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_affh_1.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "x-litellm-session-id",
+      "lpr-sid-aff-X9-head-on-hdr"
+     ]
+    ],
+    "body": {
+     "model": "lpr-aff",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_affh_1."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXmzqfnAhu5PEAbY1Rz2fKSeOI4w",
+   "error": null,
+   "proxy_trace": "41483c1b0ad7ebf8871dacd09166e061",
+   "proxy_spans": [
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "41483c1b0ad7ebf8871dacd09166e061"
+    },
+    {
+     "name": "route lpr-aff",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "41483c1b0ad7ebf8871dacd09166e061"
+    },
+    {
+     "name": "chat lpr-aff",
+     "kind": "client",
+     "watched": {
+      "gen_ai.conversation.id": "lpr-sid-aff-X9-head-on-hdr",
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "41483c1b0ad7ebf8871dacd09166e061"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "41483c1b0ad7ebf8871dacd09166e061"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "litellm_trace_id": "lpr-sid-aff-X9-head-on-hdr",
+      "metadata.session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "metadata.trace_id": "lpr-sid-aff-X9-head-on-hdr"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "slo.session_id": "",
+      "slo.trace_id": "lpr-sid-aff-X9-head-on-hdr",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ],
+      "metadata.session_id": "lpr-sid-aff-X9-head-on-hdr"
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "lpr-sid-aff-X9-head-on-hdr",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "s_affh_2": {
+   "status": 200,
+   "traceresponse": "00-3af295af5263b37770274c9c93673457-b5dd94e956463b21-03",
+   "call_id": "c6511d04-8aba-4ebb-bb43-7636be9a6ee7",
+   "elapsed_s": 1.14,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_affh_2.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_affh_2.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "x-litellm-session-id",
+      "lpr-sid-aff-X9-head-on-hdr"
+     ]
+    ],
+    "body": {
+     "model": "lpr-aff",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_affh_2."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXn0MYrEsNnOGdtOIDMlcSN2idit",
+   "error": null,
+   "proxy_trace": "3af295af5263b37770274c9c93673457",
+   "proxy_spans": [
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "3af295af5263b37770274c9c93673457"
+    },
+    {
+     "name": "route lpr-aff",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "3af295af5263b37770274c9c93673457"
+    },
+    {
+     "name": "chat lpr-aff",
+     "kind": "client",
+     "watched": {
+      "gen_ai.conversation.id": "lpr-sid-aff-X9-head-on-hdr",
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "3af295af5263b37770274c9c93673457"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "3af295af5263b37770274c9c93673457"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "litellm_trace_id": "lpr-sid-aff-X9-head-on-hdr",
+      "metadata.session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "metadata.trace_id": "lpr-sid-aff-X9-head-on-hdr"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "slo.session_id": "",
+      "slo.trace_id": "lpr-sid-aff-X9-head-on-hdr",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ],
+      "metadata.session_id": "lpr-sid-aff-X9-head-on-hdr"
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "lpr-sid-aff-X9-head-on-hdr",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "s_affh_3": {
+   "status": 200,
+   "traceresponse": "00-6f1ce07b9ec558b44bbf37a04dfb509c-2cfc2ccfc4f0f771-03",
+   "call_id": "b0766ba8-914f-423e-8f3a-49f85393e03b",
+   "elapsed_s": 1.18,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_affh_3.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_affh_3.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "x-litellm-session-id",
+      "lpr-sid-aff-X9-head-on-hdr"
+     ]
+    ],
+    "body": {
+     "model": "lpr-aff",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_affh_3."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXn1gwTViy362vui31tD9uIkofzs",
+   "error": null,
+   "proxy_trace": "6f1ce07b9ec558b44bbf37a04dfb509c",
+   "proxy_spans": [
+    {
+     "name": "chat lpr-aff",
+     "kind": "client",
+     "watched": {
+      "gen_ai.conversation.id": "lpr-sid-aff-X9-head-on-hdr",
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "6f1ce07b9ec558b44bbf37a04dfb509c"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "6f1ce07b9ec558b44bbf37a04dfb509c"
+    },
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "6f1ce07b9ec558b44bbf37a04dfb509c"
+    },
+    {
+     "name": "route lpr-aff",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "6f1ce07b9ec558b44bbf37a04dfb509c"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "litellm_trace_id": "lpr-sid-aff-X9-head-on-hdr",
+      "metadata.session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "metadata.trace_id": "lpr-sid-aff-X9-head-on-hdr"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "slo.session_id": "",
+      "slo.trace_id": "lpr-sid-aff-X9-head-on-hdr",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ],
+      "metadata.session_id": "lpr-sid-aff-X9-head-on-hdr"
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "lpr-sid-aff-X9-head-on-hdr",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "s_affh_4": {
+   "status": 200,
+   "traceresponse": "00-277a4f4a31af070301031c378bd04fc9-60683c4022311e1b-03",
+   "call_id": "9a72d325-0c85-4b8c-bc0b-64d02bbe1ddc",
+   "elapsed_s": 1.1,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_affh_4.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_affh_4.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "x-litellm-session-id",
+      "lpr-sid-aff-X9-head-on-hdr"
+     ]
+    ],
+    "body": {
+     "model": "lpr-aff",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_affh_4."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXn2eHWnuk7QYuJ80QzGroExmeXQ",
+   "error": null,
+   "proxy_trace": "277a4f4a31af070301031c378bd04fc9",
+   "proxy_spans": [
+    {
+     "name": "chat lpr-aff",
+     "kind": "client",
+     "watched": {
+      "gen_ai.conversation.id": "lpr-sid-aff-X9-head-on-hdr",
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "277a4f4a31af070301031c378bd04fc9"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "277a4f4a31af070301031c378bd04fc9"
+    },
+    {
+     "name": "route lpr-aff",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "277a4f4a31af070301031c378bd04fc9"
+    },
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "277a4f4a31af070301031c378bd04fc9"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "litellm_trace_id": "lpr-sid-aff-X9-head-on-hdr",
+      "metadata.session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "metadata.trace_id": "lpr-sid-aff-X9-head-on-hdr"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "slo.session_id": "",
+      "slo.trace_id": "lpr-sid-aff-X9-head-on-hdr",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ],
+      "metadata.session_id": "lpr-sid-aff-X9-head-on-hdr"
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "lpr-sid-aff-X9-head-on-hdr",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "s_affh_5": {
+   "status": 200,
+   "traceresponse": "00-34480e5fdb5196cecaadcadd62ade319-8b27e383f46638ae-03",
+   "call_id": "8b2d72f4-a31e-4078-b22a-a1c7ccd0def0",
+   "elapsed_s": 1.4,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_affh_5.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_affh_5.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "x-litellm-session-id",
+      "lpr-sid-aff-X9-head-on-hdr"
+     ]
+    ],
+    "body": {
+     "model": "lpr-aff",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_affh_5."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXn4RX2EubDpaD47M7Ylwr861wdR",
+   "error": null,
+   "proxy_trace": "34480e5fdb5196cecaadcadd62ade319",
+   "proxy_spans": [
+    {
+     "name": "chat lpr-aff",
+     "kind": "client",
+     "watched": {
+      "gen_ai.conversation.id": "lpr-sid-aff-X9-head-on-hdr",
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "34480e5fdb5196cecaadcadd62ade319"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "34480e5fdb5196cecaadcadd62ade319"
+    },
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "34480e5fdb5196cecaadcadd62ade319"
+    },
+    {
+     "name": "route lpr-aff",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "34480e5fdb5196cecaadcadd62ade319"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "litellm_trace_id": "lpr-sid-aff-X9-head-on-hdr",
+      "metadata.session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "metadata.trace_id": "lpr-sid-aff-X9-head-on-hdr"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "slo.session_id": "",
+      "slo.trace_id": "lpr-sid-aff-X9-head-on-hdr",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ],
+      "metadata.session_id": "lpr-sid-aff-X9-head-on-hdr"
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "lpr-sid-aff-X9-head-on-hdr",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "s_affh_6": {
+   "status": 200,
+   "traceresponse": "00-a9b23d2c38337e687ebc0af3868886e8-f754e6474f7f417e-03",
+   "call_id": "be764f89-6b5a-4063-9688-4b8d1c42321b",
+   "elapsed_s": 1.07,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_affh_6.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_affh_6.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "x-litellm-session-id",
+      "lpr-sid-aff-X9-head-on-hdr"
+     ]
+    ],
+    "body": {
+     "model": "lpr-aff",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_affh_6."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXn5GrSDrNvRKewDUqENfIHu9agy",
+   "error": null,
+   "proxy_trace": "a9b23d2c38337e687ebc0af3868886e8",
+   "proxy_spans": [
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "a9b23d2c38337e687ebc0af3868886e8"
+    },
+    {
+     "name": "route lpr-aff",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "a9b23d2c38337e687ebc0af3868886e8"
+    },
+    {
+     "name": "chat lpr-aff",
+     "kind": "client",
+     "watched": {
+      "gen_ai.conversation.id": "lpr-sid-aff-X9-head-on-hdr",
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "a9b23d2c38337e687ebc0af3868886e8"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "a9b23d2c38337e687ebc0af3868886e8"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "litellm_trace_id": "lpr-sid-aff-X9-head-on-hdr",
+      "metadata.session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "metadata.trace_id": "lpr-sid-aff-X9-head-on-hdr"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "slo.session_id": "",
+      "slo.trace_id": "lpr-sid-aff-X9-head-on-hdr",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ],
+      "metadata.session_id": "lpr-sid-aff-X9-head-on-hdr"
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "lpr-sid-aff-X9-head-on-hdr",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "s_affh_7": {
+   "status": 200,
+   "traceresponse": "00-423ea4ef51b4b717fca17f84fff385b1-d6f3756fa87e1ea7-03",
+   "call_id": "b5ded0ce-654e-4998-983b-fa93257aaf54",
+   "elapsed_s": 1.33,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-s_affh_7.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-s_affh_7.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "x-litellm-session-id",
+      "lpr-sid-aff-X9-head-on-hdr"
+     ]
+    ],
+    "body": {
+     "model": "lpr-aff",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-s_affh_7."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXn6kCouSat0b4sZViY9F04KjWpb",
+   "error": null,
+   "proxy_trace": "423ea4ef51b4b717fca17f84fff385b1",
+   "proxy_spans": [
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "423ea4ef51b4b717fca17f84fff385b1"
+    },
+    {
+     "name": "route lpr-aff",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "423ea4ef51b4b717fca17f84fff385b1"
+    },
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "423ea4ef51b4b717fca17f84fff385b1"
+    },
+    {
+     "name": "chat lpr-aff",
+     "kind": "client",
+     "watched": {
+      "gen_ai.conversation.id": "lpr-sid-aff-X9-head-on-hdr",
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "423ea4ef51b4b717fca17f84fff385b1"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "litellm_trace_id": "lpr-sid-aff-X9-head-on-hdr",
+      "metadata.session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "metadata.trace_id": "lpr-sid-aff-X9-head-on-hdr"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-aff",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "lpr-sid-aff-X9-head-on-hdr",
+      "slo.session_id": "",
+      "slo.trace_id": "lpr-sid-aff-X9-head-on-hdr",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ],
+      "metadata.session_id": "lpr-sid-aff-X9-head-on-hdr"
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "lpr-sid-aff-X9-head-on-hdr",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  },
+  "r_preserve": {
+   "status": 200,
+   "traceresponse": "00-6202e81dd2f3f9a8b32e77f4c359b3ae-cec089532937d772-03",
+   "call_id": "240a3df5-69fe-4f28-a536-f1dba35be003",
+   "elapsed_s": 1.21,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": "00-c042d8f10f41e897af785134415a6da4-fda97935d2b5c320-01",
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "*/*",
+      "user-agent": "python-httpx/0.28.1",
+      "traceparent": "00-c042d8f10f41e897af785134415a6da4-fda97935d2b5c320-01",
+      "content-type": "application/json",
+      "authorization": "<redacted len=171>"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"lpr-r_preserve.\"}]}"
+    }
+   ],
+   "caller": {
+    "trace": "c042d8f10f41e897af785134415a6da4",
+    "span": "fda97935d2b5c320",
+    "traceparent": "00-c042d8f10f41e897af785134415a6da4-fda97935d2b5c320-01"
+   },
+   "marker": "lpr-r_preserve.",
+   "request": {
+    "method": "POST",
+    "path": "/relay/preserve",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "baggage",
+      "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+     ],
+     [
+      "traceparent",
+      "00-c042d8f10f41e897af785134415a6da4-fda97935d2b5c320-01"
+     ]
+    ],
+    "body": {
+     "model": "gpt-4.1-mini",
+     "max_tokens": 2,
+     "messages": [
+      {
+       "role": "user",
+       "content": "lpr-r_preserve."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXn78mPSeyWCYEkwKbgLLvs4SLIs",
+   "error": null,
+   "proxy_trace": "6202e81dd2f3f9a8b32e77f4c359b3ae",
+   "proxy_spans": [
+    {
+     "name": "POST /relay/preserve",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "6202e81dd2f3f9a8b32e77f4c359b3ae"
+    },
+    {
+     "name": "litellm.passthrough gpt-4.1-mini",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "6202e81dd2f3f9a8b32e77f4c359b3ae"
+    },
+    {
+     "name": "auth /relay/preserve",
+     "kind": "internal",
+     "watched": {},
+     "trace": "6202e81dd2f3f9a8b32e77f4c359b3ae"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "gpt-4.1-mini",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": null
+     }
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "gpt-4.1-mini",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "slo.session_id": "",
+      "slo.trace_id": "944e990c-da9f-48f9-9e1b-0ac6d466a304",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "944e990c-da9f-48f9-9e1b-0ac6d466a304",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "pass_through_endpoint"
+   }
+  },
+  "r_preserve_xpass": {
+   "status": 200,
+   "traceresponse": "00-71b7b8f7a0bba9204298d7efc2ad08ce-592fdc7aab7c70ab-03",
+   "call_id": "07fd70ad-8535-4ad6-8906-e599b6dfbf83",
+   "elapsed_s": 1.15,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": "00-4299bd7617becb34f4ed05288b84559d-93c76bbe66065666-01",
+     "tracestate": null,
+     "baggage": "lpr.xpass=1,session.id=lpr-sid-xpass",
+     "x_pass": [
+      "x-pass-baggage"
+     ],
+     "headers": {
+      "accept": "*/*",
+      "user-agent": "python-httpx/0.28.1",
+      "x-pass-baggage": "lpr.xpass=1,session.id=lpr-sid-xpass",
+      "traceparent": "00-4299bd7617becb34f4ed05288b84559d-93c76bbe66065666-01",
+      "content-type": "application/json",
+      "authorization": "<redacted len=171>",
+      "baggage": "lpr.xpass=1,session.id=lpr-sid-xpass"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"lpr-r_preserve_xpass.\"}]}"
+    }
+   ],
+   "caller": {
+    "trace": "4299bd7617becb34f4ed05288b84559d",
+    "span": "93c76bbe66065666",
+    "traceparent": "00-4299bd7617becb34f4ed05288b84559d-93c76bbe66065666-01"
+   },
+   "marker": "lpr-r_preserve_xpass.",
+   "request": {
+    "method": "POST",
+    "path": "/relay/preserve",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "baggage",
+      "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+     ],
+     [
+      "x-pass-baggage",
+      "lpr.xpass=1,session.id=lpr-sid-xpass"
+     ],
+     [
+      "traceparent",
+      "00-4299bd7617becb34f4ed05288b84559d-93c76bbe66065666-01"
+     ]
+    ],
+    "body": {
+     "model": "gpt-4.1-mini",
+     "max_tokens": 2,
+     "messages": [
+      {
+       "role": "user",
+       "content": "lpr-r_preserve_xpass."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXn8bVjBE1evmUgZ7wQkPyPy8ZQN",
+   "error": null,
+   "proxy_trace": "71b7b8f7a0bba9204298d7efc2ad08ce",
+   "proxy_spans": [
+    {
+     "name": "POST /relay/preserve",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "71b7b8f7a0bba9204298d7efc2ad08ce"
+    },
+    {
+     "name": "auth /relay/preserve",
+     "kind": "internal",
+     "watched": {},
+     "trace": "71b7b8f7a0bba9204298d7efc2ad08ce"
+    },
+    {
+     "name": "litellm.passthrough gpt-4.1-mini",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "71b7b8f7a0bba9204298d7efc2ad08ce"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "gpt-4.1-mini",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": null
+     }
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "gpt-4.1-mini",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "slo.session_id": "",
+      "slo.trace_id": "8448e123-9703-40cd-8225-8e211cf53d74",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "8448e123-9703-40cd-8225-8e211cf53d74",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "pass_through_endpoint"
+   }
+  },
+  "r_preservebag": {
+   "status": 200,
+   "traceresponse": "00-b744449eae61db03528833865fcc1d6e-648906f13311a34f-03",
+   "call_id": "3c4f8c37-7900-41f3-a2e3-76cdf839856c",
+   "elapsed_s": 1.12,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": "00-059a071d58572080136ca8c0c0927f21-706e4064b0477218-01",
+     "tracestate": "lprcaller=c1,vendor=v1",
+     "baggage": "lpr.op=preserve",
+     "x_pass": [],
+     "headers": {
+      "accept": "*/*",
+      "user-agent": "python-httpx/0.28.1",
+      "traceparent": "00-059a071d58572080136ca8c0c0927f21-706e4064b0477218-01",
+      "tracestate": "lprcaller=c1,vendor=v1",
+      "content-type": "application/json",
+      "authorization": "<redacted len=171>",
+      "baggage": "lpr.op=preserve"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"lpr-r_preservebag.\"}]}"
+    }
+   ],
+   "caller": {
+    "trace": "059a071d58572080136ca8c0c0927f21",
+    "span": "706e4064b0477218",
+    "traceparent": "00-059a071d58572080136ca8c0c0927f21-706e4064b0477218-01",
+    "tracestate": "lprcaller=c1,vendor=v1"
+   },
+   "marker": "lpr-r_preservebag.",
+   "request": {
+    "method": "POST",
+    "path": "/relay/preservebag",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "traceparent",
+      "00-059a071d58572080136ca8c0c0927f21-706e4064b0477218-01"
+     ],
+     [
+      "tracestate",
+      "lprcaller=c1,vendor=v1"
+     ],
+     [
+      "baggage",
+      "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+     ]
+    ],
+    "body": {
+     "model": "gpt-4.1-mini",
+     "max_tokens": 2,
+     "messages": [
+      {
+       "role": "user",
+       "content": "lpr-r_preservebag."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXnAdT6sYs1K4Tgi7jiCakdrNAHy",
+   "error": null,
+   "proxy_trace": "b744449eae61db03528833865fcc1d6e",
+   "proxy_spans": [
+    {
+     "name": "litellm.passthrough gpt-4.1-mini",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "b744449eae61db03528833865fcc1d6e"
+    },
+    {
+     "name": "auth /relay/preservebag",
+     "kind": "internal",
+     "watched": {},
+     "trace": "b744449eae61db03528833865fcc1d6e"
+    },
+    {
+     "name": "POST /relay/preservebag",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "b744449eae61db03528833865fcc1d6e"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "gpt-4.1-mini",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": null
+     }
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "gpt-4.1-mini",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "slo.session_id": "",
+      "slo.trace_id": "db9f3cb9-aa21-4890-a0ea-d64293c50e8f",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "db9f3cb9-aa21-4890-a0ea-d64293c50e8f",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "pass_through_endpoint"
+   }
+  },
+  "r_preservebag_same": {
+   "status": 200,
+   "traceresponse": "00-c82053faf3052dac35df869aab7c87a2-a55a5764a75412f1-03",
+   "call_id": "a54069bb-07d2-4895-abcf-7b8089f6bc0b",
+   "elapsed_s": 1.33,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": "00-797c68c732d2b80fe656bbc64c3e1228-66622b5ad8012f59-01",
+     "tracestate": "lprcaller=c1,vendor=v1",
+     "baggage": "lpr.op=preserve",
+     "x_pass": [],
+     "headers": {
+      "accept": "*/*",
+      "user-agent": "python-httpx/0.28.1",
+      "traceparent": "00-797c68c732d2b80fe656bbc64c3e1228-66622b5ad8012f59-01",
+      "tracestate": "lprcaller=c1,vendor=v1",
+      "content-type": "application/json",
+      "authorization": "<redacted len=171>",
+      "baggage": "lpr.op=preserve"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"lpr-r_preservebag_same.\"}]}"
+    }
+   ],
+   "caller": {
+    "trace": "797c68c732d2b80fe656bbc64c3e1228",
+    "span": "66622b5ad8012f59",
+    "traceparent": "00-797c68c732d2b80fe656bbc64c3e1228-66622b5ad8012f59-01",
+    "tracestate": "lprcaller=c1,vendor=v1"
+   },
+   "marker": "lpr-r_preservebag_same.",
+   "request": {
+    "method": "POST",
+    "path": "/relay/preservebag",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "traceparent",
+      "00-797c68c732d2b80fe656bbc64c3e1228-66622b5ad8012f59-01"
+     ],
+     [
+      "tracestate",
+      "lprcaller=c1,vendor=v1"
+     ],
+     [
+      "baggage",
+      "lpr.op=preserve"
+     ]
+    ],
+    "body": {
+     "model": "gpt-4.1-mini",
+     "max_tokens": 2,
+     "messages": [
+      {
+       "role": "user",
+       "content": "lpr-r_preservebag_same."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXnBteJI3yanFZHHDc2rRXqFYw83",
+   "error": null,
+   "proxy_trace": "c82053faf3052dac35df869aab7c87a2",
+   "proxy_spans": [
+    {
+     "name": "litellm.passthrough gpt-4.1-mini",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "c82053faf3052dac35df869aab7c87a2"
+    },
+    {
+     "name": "auth /relay/preservebag",
+     "kind": "internal",
+     "watched": {},
+     "trace": "c82053faf3052dac35df869aab7c87a2"
+    },
+    {
+     "name": "POST /relay/preservebag",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "c82053faf3052dac35df869aab7c87a2"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "gpt-4.1-mini",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": null
+     }
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "gpt-4.1-mini",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "slo.session_id": "",
+      "slo.trace_id": "3144ea9c-b016-4c91-8aeb-d3a31ca1e1c5",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "3144ea9c-b016-4c91-8aeb-d3a31ca1e1c5",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "pass_through_endpoint"
+   }
+  },
+  "p_plug_full": {
+   "status": 200,
+   "traceresponse": "00-47e2aa67dfb7e290f605a303f82aef92-5365b9152add30b9-03",
+   "call_id": null,
+   "elapsed_s": 0.65,
+   "upstream": [
+    {
+     "dest": "plugin",
+     "path": "/v1/echo?q=1",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [
+      "x-pass-baggage"
+     ],
+     "headers": {
+      "host": "127.0.0.1:15937",
+      "connection": "keep-alive",
+      "accept": "*/*",
+      "accept-encoding": "gzip, deflate, zstd",
+      "user-agent": "python-httpx/0.28.1",
+      "x-lpr-custom": "keep-me",
+      "x-pass-baggage": "lpr.xpass=1,session.id=lpr-sid-xpass",
+      "content-length": "21",
+      "content-type": "application/json",
+      "authorization": "<redacted len=35>",
+      "x-litellm-user-id": "default_user_id",
+      "x-litellm-user-role": "proxy_admin"
+     },
+     "raw_headers": [
+      [
+       "host",
+       "127.0.0.1:15937"
+      ],
+      [
+       "connection",
+       "keep-alive"
+      ],
+      [
+       "accept",
+       "*/*"
+      ],
+      [
+       "accept-encoding",
+       "gzip, deflate, zstd"
+      ],
+      [
+       "user-agent",
+       "python-httpx/0.28.1"
+      ],
+      [
+       "x-lpr-custom",
+       "keep-me"
+      ],
+      [
+       "x-pass-baggage",
+       "lpr.xpass=1,session.id=lpr-sid-xpass"
+      ],
+      [
+       "content-length",
+       "21"
+      ],
+      [
+       "content-type",
+       "application/json"
+      ],
+      [
+       "authorization",
+       "<redacted len=35>"
+      ],
+      [
+       "x-litellm-user-id",
+       "default_user_id"
+      ],
+      [
+       "x-litellm-user-role",
+       "proxy_admin"
+      ]
+     ],
+     "body_head": "{\"lpr\":\"p_plug_full\"}"
+    }
+   ],
+   "caller": {
+    "trace": "0c5e409cd81114af4c026cce0cc453c7",
+    "span": "7b8a504205a4684a",
+    "traceparent": "00-0c5e409cd81114af4c026cce0cc453c7-7b8a504205a4684a-01",
+    "tracestate": "lprcaller=c1,vendor=v1"
+   },
+   "marker": "lpr-p_plug_full.",
+   "request": {
+    "method": "POST",
+    "path": "/plugin-proxy/lprplug/v1/echo?q=1",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=64>"
+     ],
+     [
+      "traceparent",
+      "00-0c5e409cd81114af4c026cce0cc453c7-7b8a504205a4684a-01"
+     ],
+     [
+      "tracestate",
+      "lprcaller=c1,vendor=v1"
+     ],
+     [
+      "baggage",
+      "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+     ],
+     [
+      "x-lpr-custom",
+      "keep-me"
+     ],
+     [
+      "x-pass-baggage",
+      "lpr.xpass=1,session.id=lpr-sid-xpass"
+     ]
+    ],
+    "body": {
+     "lpr": "p_plug_full"
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": "47e2aa67dfb7e290f605a303f82aef92",
+   "proxy_spans": [
+    {
+     "name": "postgres.select LiteLLM_UserTable",
+     "kind": "client",
+     "watched": {},
+     "trace": "47e2aa67dfb7e290f605a303f82aef92"
+    },
+    {
+     "name": "auth /plugin-proxy/lprplug/v1/echo",
+     "kind": "internal",
+     "watched": {},
+     "trace": "47e2aa67dfb7e290f605a303f82aef92"
+    },
+    {
+     "name": "POST /plugin-proxy/{plugin_name}/{path:path}",
+     "kind": "server",
+     "watched": {},
+     "trace": "47e2aa67dfb7e290f605a303f82aef92"
+    }
+   ],
+   "hook_events": [],
+   "spend_row": null
+  },
+  "p_plug_dup": {
+   "status": 200,
+   "traceresponse": "00-b9afc38aee675f2478aeb4c12bd4627c-d1e38019fce88be7-03",
+   "call_id": null,
+   "elapsed_s": 0.64,
+   "upstream": [
+    {
+     "dest": "plugin",
+     "path": "/v1/echo",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "host": "127.0.0.1:15937",
+      "connection": "keep-alive",
+      "accept": "*/*",
+      "accept-encoding": "gzip, deflate, zstd",
+      "user-agent": "python-httpx/0.28.1",
+      "content-length": "20",
+      "content-type": "application/json",
+      "authorization": "<redacted len=35>",
+      "x-litellm-user-id": "default_user_id",
+      "x-litellm-user-role": "proxy_admin"
+     },
+     "raw_headers": [
+      [
+       "host",
+       "127.0.0.1:15937"
+      ],
+      [
+       "connection",
+       "keep-alive"
+      ],
+      [
+       "accept",
+       "*/*"
+      ],
+      [
+       "accept-encoding",
+       "gzip, deflate, zstd"
+      ],
+      [
+       "user-agent",
+       "python-httpx/0.28.1"
+      ],
+      [
+       "content-length",
+       "20"
+      ],
+      [
+       "content-type",
+       "application/json"
+      ],
+      [
+       "authorization",
+       "<redacted len=35>"
+      ],
+      [
+       "x-litellm-user-id",
+       "default_user_id"
+      ],
+      [
+       "x-litellm-user-role",
+       "proxy_admin"
+      ]
+     ],
+     "body_head": "{\"lpr\":\"p_plug_dup\"}"
+    }
+   ],
+   "caller": {
+    "trace": "965ce361e55ccbcdd8a785d781a078a7",
+    "span": "840ed6848bc51b06",
+    "traceparent": "00-965ce361e55ccbcdd8a785d781a078a7-840ed6848bc51b06-01",
+    "tracestate": "lprdup=first|lprdup=second"
+   },
+   "marker": "lpr-p_plug_dup.",
+   "request": {
+    "method": "POST",
+    "path": "/plugin-proxy/lprplug/v1/echo",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=64>"
+     ],
+     [
+      "traceparent",
+      "00-965ce361e55ccbcdd8a785d781a078a7-840ed6848bc51b06-01"
+     ],
+     [
+      "tracestate",
+      "lprdup=first"
+     ],
+     [
+      "tracestate",
+      "lprdup=second"
+     ],
+     [
+      "baggage",
+      "lpr.dup=first"
+     ],
+     [
+      "baggage",
+      "lpr.dup=second"
+     ]
+    ],
+    "body": {
+     "lpr": "p_plug_dup"
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": "b9afc38aee675f2478aeb4c12bd4627c",
+   "proxy_spans": [
+    {
+     "name": "auth /plugin-proxy/lprplug/v1/echo",
+     "kind": "internal",
+     "watched": {},
+     "trace": "b9afc38aee675f2478aeb4c12bd4627c"
+    },
+    {
+     "name": "POST /plugin-proxy/{plugin_name}/{path:path}",
+     "kind": "server",
+     "watched": {},
+     "trace": "b9afc38aee675f2478aeb4c12bd4627c"
+    }
+   ],
+   "hook_events": [],
+   "spend_row": null
+  },
+  "x_admin_list": {
+   "status": 200,
+   "traceresponse": null,
+   "call_id": null,
+   "elapsed_s": 10.83,
+   "upstream": [],
+   "caller": {
+    "trace": "e09d4fadb8c9e8eba7514e5e44d9aad2",
+    "span": "08bc88a0a0247381",
+    "traceparent": "00-e09d4fadb8c9e8eba7514e5e44d9aad2-08bc88a0a0247381-01"
+   },
+   "marker": "lpr-x_admin_list.",
+   "mcp": {
+    "tools": 67,
+    "names_head": [
+     "add_model",
+     "add_team_callbacks",
+     "add_team_member",
+     "add_team_model",
+     "block_key"
+    ],
+    "names_sha": "402ad622b7e0a91b"
+   },
+   "init_status": 200,
+   "request": {
+    "method": "POST",
+    "path": "/admin/mcp",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "Accept",
+      "application/json, text/event-stream"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "traceparent",
+      "00-e09d4fadb8c9e8eba7514e5e44d9aad2-08bc88a0a0247381-01"
+     ],
+     [
+      "baggage",
+      "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+     ]
+    ],
+    "body": {
+     "jsonrpc": "2.0",
+     "id": 7,
+     "method": "tools/list"
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": null,
+   "proxy_spans": [],
+   "spans_full": {
+    "proxy": [],
+    "meta": [],
+    "http": []
+   },
+   "hook_events": [],
+   "spend_row": null
+  },
+  "x_admin_list_meta": {
+   "status": 200,
+   "traceresponse": null,
+   "call_id": null,
+   "elapsed_s": 1.15,
+   "upstream": [],
+   "caller": {
+    "trace": "bfb26f8718751b6a439f6705839e8aaf",
+    "span": "997e10ae1afad1e3",
+    "traceparent": "00-bfb26f8718751b6a439f6705839e8aaf-997e10ae1afad1e3-01",
+    "meta_traceparent": "00-f69f3b45c398f9952ddc74c101e83a73-2f141e9aad7960c4-01",
+    "meta_trace": "f69f3b45c398f9952ddc74c101e83a73"
+   },
+   "marker": "lpr-x_admin_list_meta.",
+   "mcp": {
+    "tools": 67,
+    "names_head": [
+     "add_model",
+     "add_team_callbacks",
+     "add_team_member",
+     "add_team_model",
+     "block_key"
+    ],
+    "names_sha": "402ad622b7e0a91b"
+   },
+   "init_status": 200,
+   "request": {
+    "method": "POST",
+    "path": "/admin/mcp",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "Accept",
+      "application/json, text/event-stream"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "traceparent",
+      "00-bfb26f8718751b6a439f6705839e8aaf-997e10ae1afad1e3-01"
+     ],
+     [
+      "baggage",
+      "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+     ]
+    ],
+    "body": {
+     "jsonrpc": "2.0",
+     "id": 7,
+     "method": "tools/list",
+     "params": {
+      "_meta": {
+       "traceparent": "00-f69f3b45c398f9952ddc74c101e83a73-2f141e9aad7960c4-01",
+       "tracestate": "lprmeta=m1"
+      }
+     }
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": null,
+   "proxy_spans": [],
+   "spans_full": {
+    "proxy": [],
+    "meta": [],
+    "http": []
+   },
+   "hook_events": [],
+   "spend_row": null
+  },
+  "x_admin_call": {
+   "status": 200,
+   "traceresponse": null,
+   "call_id": null,
+   "elapsed_s": 1.54,
+   "upstream": [],
+   "caller": {
+    "trace": "79df9c959c2c5d98b603079f3796640a",
+    "span": "1797db196e448836",
+    "traceparent": "00-79df9c959c2c5d98b603079f3796640a-1797db196e448836-01"
+   },
+   "marker": "lpr-x_admin_call.",
+   "mcp": {
+    "isError": false,
+    "text": [
+     "[]"
+    ]
+   },
+   "init_status": 200,
+   "request": {
+    "method": "POST",
+    "path": "/admin/mcp",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "Accept",
+      "application/json, text/event-stream"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "traceparent",
+      "00-79df9c959c2c5d98b603079f3796640a-1797db196e448836-01"
+     ],
+     [
+      "baggage",
+      "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+     ]
+    ],
+    "body": {
+     "jsonrpc": "2.0",
+     "id": 7,
+     "method": "tools/call",
+     "params": {
+      "name": "list_budgets",
+      "arguments": {}
+     }
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": null,
+   "proxy_spans": [],
+   "spans_full": {
+    "proxy": [],
+    "meta": [],
+    "http": []
+   },
+   "hook_events": [],
+   "spend_row": null
+  },
+  "x_admin_call_meta": {
+   "status": 200,
+   "traceresponse": null,
+   "call_id": null,
+   "elapsed_s": 1.49,
+   "upstream": [],
+   "caller": {
+    "trace": "8d8dc4d7671ac2a044ca3b32062aec6d",
+    "span": "cf0838347a745427",
+    "traceparent": "00-8d8dc4d7671ac2a044ca3b32062aec6d-cf0838347a745427-01",
+    "meta_traceparent": "00-8cb0e72d966a6e5911d03d80440f3cab-75aebb106efa72e5-01",
+    "meta_trace": "8cb0e72d966a6e5911d03d80440f3cab"
+   },
+   "marker": "lpr-x_admin_call_meta.",
+   "mcp": {
+    "isError": false,
+    "text": [
+     "[]"
+    ]
+   },
+   "init_status": 200,
+   "request": {
+    "method": "POST",
+    "path": "/admin/mcp",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "Accept",
+      "application/json, text/event-stream"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "traceparent",
+      "00-8d8dc4d7671ac2a044ca3b32062aec6d-cf0838347a745427-01"
+     ],
+     [
+      "baggage",
+      "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+     ]
+    ],
+    "body": {
+     "jsonrpc": "2.0",
+     "id": 7,
+     "method": "tools/call",
+     "params": {
+      "name": "list_budgets",
+      "arguments": {},
+      "_meta": {
+       "traceparent": "00-8cb0e72d966a6e5911d03d80440f3cab-75aebb106efa72e5-01",
+       "tracestate": "lprmeta=m1"
+      }
+     }
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": null,
+   "proxy_spans": [],
+   "spans_full": {
+    "proxy": [],
+    "meta": [],
+    "http": []
+   },
+   "hook_events": [],
+   "spend_row": null
+  },
+  "x_admin_call_meta_nohttp": {
+   "status": 200,
+   "traceresponse": null,
+   "call_id": null,
+   "elapsed_s": 1.54,
+   "upstream": [],
+   "caller": {
+    "meta_traceparent": "00-5993d65531dd8fde93fab8ec63ad49c6-470f1ebc19ff67f1-01",
+    "meta_trace": "5993d65531dd8fde93fab8ec63ad49c6"
+   },
+   "marker": "lpr-x_admin_call_meta_nohttp.",
+   "mcp": {
+    "isError": false,
+    "text": [
+     "[]"
+    ]
+   },
+   "init_status": 200,
+   "request": {
+    "method": "POST",
+    "path": "/admin/mcp",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "Accept",
+      "application/json, text/event-stream"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ]
+    ],
+    "body": {
+     "jsonrpc": "2.0",
+     "id": 7,
+     "method": "tools/call",
+     "params": {
+      "name": "list_budgets",
+      "arguments": {},
+      "_meta": {
+       "traceparent": "00-5993d65531dd8fde93fab8ec63ad49c6-470f1ebc19ff67f1-01",
+       "tracestate": "lprmeta=m1"
+      }
+     }
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": null,
+   "proxy_spans": [],
+   "spans_full": {
+    "proxy": [],
+    "meta": [],
+    "http": []
+   },
+   "hook_events": [],
+   "spend_row": null
+  },
+  "x_admin_bad": {
+   "status": 200,
+   "traceresponse": null,
+   "call_id": null,
+   "elapsed_s": 1.0,
+   "upstream": [],
+   "caller": {
+    "trace": "24506f7b42570c3ece28c17c2088b804",
+    "span": "f90e4d621e3cebc3",
+    "traceparent": "00-24506f7b42570c3ece28c17c2088b804-f90e4d621e3cebc3-01",
+    "meta_traceparent": "00-2884be187f69bbc4f69c85a84b4a176c-b0bfed4b8c524446-01",
+    "meta_trace": "2884be187f69bbc4f69c85a84b4a176c"
+   },
+   "marker": "lpr-x_admin_bad.",
+   "mcp": {
+    "isError": true,
+    "text": [
+     "This tool is not enabled for this connector."
+    ]
+   },
+   "init_status": 200,
+   "request": {
+    "method": "POST",
+    "path": "/admin/mcp",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "Accept",
+      "application/json, text/event-stream"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "traceparent",
+      "00-24506f7b42570c3ece28c17c2088b804-f90e4d621e3cebc3-01"
+     ],
+     [
+      "baggage",
+      "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+     ]
+    ],
+    "body": {
+     "jsonrpc": "2.0",
+     "id": 7,
+     "method": "tools/call",
+     "params": {
+      "name": "lpr_no_such_tool",
+      "arguments": {},
+      "_meta": {
+       "traceparent": "00-2884be187f69bbc4f69c85a84b4a176c-b0bfed4b8c524446-01",
+       "tracestate": "lprmeta=m1"
+      }
+     }
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": null,
+   "proxy_spans": [],
+   "spans_full": {
+    "proxy": [],
+    "meta": [],
+    "http": []
+   },
+   "hook_events": [],
+   "spend_row": null
+  },
+  "x_admin_user": {
+   "status": 200,
+   "traceresponse": "00-fd3276029b1fb70d84b83844873b396d-d4517b6777bef28c-03",
+   "call_id": null,
+   "elapsed_s": 0.94,
+   "upstream": [],
+   "caller": {
+    "trace": "ccc84cbee98eac351c6dff5af0d7cca0",
+    "span": "89a4ff00077e147c",
+    "traceparent": "00-ccc84cbee98eac351c6dff5af0d7cca0-89a4ff00077e147c-01"
+   },
+   "marker": "lpr-x_admin_user.",
+   "mcp": {
+    "tools": 33,
+    "names_head": [
+     "add_model",
+     "add_team_callbacks",
+     "add_team_member",
+     "check_key_health",
+     "delete_team_callback"
+    ],
+    "names_sha": "ec6069f7ee4b2aba"
+   },
+   "init_status": 200,
+   "request": {
+    "method": "POST",
+    "path": "/admin/mcp",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "Accept",
+      "application/json, text/event-stream"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "traceparent",
+      "00-ccc84cbee98eac351c6dff5af0d7cca0-89a4ff00077e147c-01"
+     ],
+     [
+      "baggage",
+      "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+     ]
+    ],
+    "body": {
+     "jsonrpc": "2.0",
+     "id": 7,
+     "method": "tools/list"
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": "fd3276029b1fb70d84b83844873b396d",
+   "proxy_spans": [
+    {
+     "name": "POST /admin",
+     "kind": "server",
+     "watched": {},
+     "trace": "fd3276029b1fb70d84b83844873b396d"
+    },
+    {
+     "name": "tools/list",
+     "kind": "server",
+     "watched": {},
+     "trace": "fd3276029b1fb70d84b83844873b396d"
+    }
+   ],
+   "spans_full": {
+    "proxy": [
+     {
+      "name": "POST /admin",
+      "service": "lpr4-X9-head-on",
+      "trace": "fd3276029b1fb70d84b83844873b396d",
+      "span": "d4517b6777bef28c",
+      "refs": []
+     },
+     {
+      "name": "tools/list",
+      "service": "lpr4-X9-head-on",
+      "trace": "fd3276029b1fb70d84b83844873b396d",
+      "span": "36fc3585cbc7d990",
+      "refs": [
+       "CHILD_OF:fd3276029b1fb70d84b83844873b396d/d4517b6777bef28c"
+      ]
+     }
+    ],
+    "meta": [],
+    "http": []
+   },
+   "hook_events": [],
+   "spend_row": null
+  },
+  "x_admin_master": {
+   "status": 403,
+   "traceresponse": null,
+   "call_id": null,
+   "elapsed_s": 0.73,
+   "upstream": [],
+   "caller": {
+    "trace": "c32420c6af069ff86ab14fb8303243de",
+    "span": "94c210328f724e70",
+    "traceparent": "00-c32420c6af069ff86ab14fb8303243de-94c210328f724e70-01"
+   },
+   "marker": "lpr-x_admin_master.",
+   "mcp": {
+    "error": "Only current LiteLLM proxy admins may use these tools."
+   },
+   "init_status": 403,
+   "request": {
+    "method": "POST",
+    "path": "/admin/mcp",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=64>"
+     ],
+     [
+      "Accept",
+      "application/json, text/event-stream"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "traceparent",
+      "00-c32420c6af069ff86ab14fb8303243de-94c210328f724e70-01"
+     ],
+     [
+      "baggage",
+      "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+     ]
+    ],
+    "body": {
+     "jsonrpc": "2.0",
+     "id": 7,
+     "method": "tools/list"
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": "Only current LiteLLM proxy admins may use these tools.",
+   "proxy_trace": null,
+   "proxy_spans": [],
+   "spans_full": {
+    "proxy": [],
+    "meta": [],
+    "http": []
+   },
+   "hook_events": [],
+   "spend_row": null
+  },
+  "x_admin_user_call_meta": {
+   "status": 200,
+   "traceresponse": "00-de26954af43601500af52970dadc4940-0f69be04bbb672e2-03",
+   "call_id": null,
+   "elapsed_s": 1.04,
+   "upstream": [],
+   "caller": {
+    "trace": "f66f90d00ceb471bf52a27515101a3e4",
+    "span": "c16f941216c90dbc",
+    "traceparent": "00-f66f90d00ceb471bf52a27515101a3e4-c16f941216c90dbc-01",
+    "meta_traceparent": "00-27bf44bcdf7f883c0da2a4ee4ceed167-09b861d54f6fa109-01",
+    "meta_trace": "27bf44bcdf7f883c0da2a4ee4ceed167"
+   },
+   "marker": "lpr-x_admin_user_call_meta.",
+   "mcp": {
+    "isError": true,
+    "text": [
+     "Gateway returned HTTP 401."
+    ]
+   },
+   "init_status": 200,
+   "request": {
+    "method": "POST",
+    "path": "/admin/mcp",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "Accept",
+      "application/json, text/event-stream"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "traceparent",
+      "00-f66f90d00ceb471bf52a27515101a3e4-c16f941216c90dbc-01"
+     ],
+     [
+      "baggage",
+      "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+     ]
+    ],
+    "body": {
+     "jsonrpc": "2.0",
+     "id": 7,
+     "method": "tools/call",
+     "params": {
+      "name": "list_key_aliases",
+      "arguments": {},
+      "_meta": {
+       "traceparent": "00-27bf44bcdf7f883c0da2a4ee4ceed167-09b861d54f6fa109-01",
+       "tracestate": "lprmeta=m1"
+      }
+     }
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": null,
+   "error": null,
+   "proxy_trace": "de26954af43601500af52970dadc4940",
+   "proxy_spans": [
+    {
+     "name": "GET /key/aliases",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "de26954af43601500af52970dadc4940"
+    },
+    {
+     "name": "POST /admin",
+     "kind": "server",
+     "watched": {},
+     "trace": "de26954af43601500af52970dadc4940"
+    },
+    {
+     "name": "tools/call list_key_aliases",
+     "kind": "server",
+     "watched": {},
+     "trace": "de26954af43601500af52970dadc4940"
+    },
+    {
+     "name": "auth /key/aliases",
+     "kind": "internal",
+     "watched": {},
+     "trace": "de26954af43601500af52970dadc4940"
+    }
+   ],
+   "spans_full": {
+    "proxy": [
+     {
+      "name": "GET /key/aliases",
+      "service": "lpr4-X9-head-on",
+      "trace": "de26954af43601500af52970dadc4940",
+      "span": "7cb8c4edce8aa659",
+      "refs": [
+       "CHILD_OF:de26954af43601500af52970dadc4940/b79100a10bd0e380"
+      ]
+     },
+     {
+      "name": "POST /admin",
+      "service": "lpr4-X9-head-on",
+      "trace": "de26954af43601500af52970dadc4940",
+      "span": "0f69be04bbb672e2",
+      "refs": []
+     },
+     {
+      "name": "auth /key/aliases",
+      "service": "lpr4-X9-head-on",
+      "trace": "de26954af43601500af52970dadc4940",
+      "span": "b4aceefe6776014e",
+      "refs": [
+       "CHILD_OF:de26954af43601500af52970dadc4940/7cb8c4edce8aa659"
+      ]
+     },
+     {
+      "name": "tools/call list_key_aliases",
+      "service": "lpr4-X9-head-on",
+      "trace": "de26954af43601500af52970dadc4940",
+      "span": "b79100a10bd0e380",
+      "refs": [
+       "CHILD_OF:de26954af43601500af52970dadc4940/0f69be04bbb672e2"
+      ]
+     }
+    ],
+    "meta": [],
+    "http": []
+   },
+   "hook_events": [],
+   "spend_row": null
+  },
+  "m_meta_rpc": {
+   "status": 200,
+   "traceresponse": "00-2195de2ab103ad8d4926fcd4f8800915-c1c41b4b0b03a503-03",
+   "call_id": null,
+   "elapsed_s": 1.37,
+   "upstream": [
+    {
+     "dest": "mcp",
+     "path": "/mcp",
+     "method": "POST",
+     "traceparent": "00-19a280fbd3c399e4343c3950b3bd7fd8-e50a2f8352dcbc5f-03",
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "User-Agent": "python-httpx2/2.13.0",
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "traceparent": "00-19a280fbd3c399e4343c3950b3bd7fd8-e50a2f8352dcbc5f-03"
+     },
+     "raw_headers": null,
+     "body_head": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"mcp\",\"version\":\"0.1.0\"},\"_meta\":{"
+    },
+    {
+     "dest": "mcp",
+     "path": "/mcp",
+     "method": "POST",
+     "traceparent": "00-19a280fbd3c399e4343c3950b3bd7fd8-bc3e02b6427418ac-03",
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "User-Agent": "python-httpx2/2.13.0",
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-protocol-version": "2025-11-25",
+      "traceparent": "00-19a280fbd3c399e4343c3950b3bd7fd8-bc3e02b6427418ac-03"
+     },
+     "raw_headers": null,
+     "body_head": "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    },
+    {
+     "dest": "mcp",
+     "path": "/mcp",
+     "method": "POST",
+     "traceparent": "00-2195de2ab103ad8d4926fcd4f8800915-cf8fcd1b36432413-03",
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "User-Agent": "python-httpx2/2.13.0",
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "traceparent": "00-2195de2ab103ad8d4926fcd4f8800915-cf8fcd1b36432413-03"
+     },
+     "raw_headers": null,
+     "body_head": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"mcp\",\"version\":\"0.1.0\"},\"_meta\":{"
+    },
+    {
+     "dest": "mcp",
+     "path": "/mcp",
+     "method": "POST",
+     "traceparent": "00-2195de2ab103ad8d4926fcd4f8800915-e5c587e3bf91489d-03",
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "User-Agent": "python-httpx2/2.13.0",
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-protocol-version": "2025-11-25",
+      "traceparent": "00-2195de2ab103ad8d4926fcd4f8800915-e5c587e3bf91489d-03"
+     },
+     "raw_headers": null,
+     "body_head": "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    },
+    {
+     "dest": "mcp",
+     "path": "/mcp",
+     "method": "POST",
+     "traceparent": "00-2195de2ab103ad8d4926fcd4f8800915-8a3e9438ca012990-03",
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "User-Agent": "python-httpx2/2.13.0",
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-protocol-version": "2025-11-25",
+      "traceparent": "00-2195de2ab103ad8d4926fcd4f8800915-8a3e9438ca012990-03"
+     },
+     "raw_headers": null,
+     "body_head": "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"add\",\"arguments\":{\"a\":4,\"b\":5},\"_meta\":{\"progressToken\":2,\"traceparent\":\"00-2195de2ab103ad8d4926"
+    },
+    {
+     "dest": "mcp",
+     "path": "/mcp",
+     "method": "POST",
+     "traceparent": "00-2195de2ab103ad8d4926fcd4f8800915-2981fb6c21ed702b-03",
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "User-Agent": "python-httpx2/2.13.0",
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-protocol-version": "2025-11-25",
+      "traceparent": "00-2195de2ab103ad8d4926fcd4f8800915-2981fb6c21ed702b-03"
+     },
+     "raw_headers": null,
+     "body_head": "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"traceparent\":\"00-2195de2ab103ad8d4926fcd4f8800915-2981fb6c21ed702b-03\"}}}"
+    }
+   ],
+   "caller": {
+    "trace": "4348dbf2e54c4cfdad9f95362129aaf3",
+    "span": "1efafbf642db32f8",
+    "traceparent": "00-4348dbf2e54c4cfdad9f95362129aaf3-1efafbf642db32f8-01",
+    "meta_traceparent": "00-bb3c06ab7178fcde23d47cbe4dcb0edc-333f72d10db0af3d-01",
+    "meta_trace": "bb3c06ab7178fcde23d47cbe4dcb0edc"
+   },
+   "marker": "lpr-m_meta_rpc.",
+   "mcp": {
+    "isError": false,
+    "text": [
+     "9"
+    ]
+   },
+   "init_status": 200,
+   "request": {
+    "method": "POST",
+    "path": "/mcp/lprecho",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "Accept",
+      "application/json, text/event-stream"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "mcp-session-id",
+      "b0091cb29a4244f48eb7b5bc2fa6010d"
+     ],
+     [
+      "traceparent",
+      "00-4348dbf2e54c4cfdad9f95362129aaf3-1efafbf642db32f8-01"
+     ],
+     [
+      "baggage",
+      "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"
+     ]
+    ],
+    "body": {
+     "jsonrpc": "2.0",
+     "id": 7,
+     "method": "tools/call",
+     "params": {
+      "name": "add",
+      "arguments": {
+       "a": 4,
+       "b": 5
+      },
+      "_meta": {
+       "traceparent": "00-bb3c06ab7178fcde23d47cbe4dcb0edc-333f72d10db0af3d-01",
+       "tracestate": "lprmeta=m1"
+      }
+     }
+    }
+   },
+   "resp_session_headers": {
+    "mcp-session-id": "b0091cb29a4244f48eb7b5bc2fa6010d"
+   },
+   "proxy_trace": "2195de2ab103ad8d4926fcd4f8800915",
+   "proxy_spans": [
+    {
+     "name": "postgres.select LiteLLM_Config",
+     "kind": "client",
+     "watched": {},
+     "trace": "2195de2ab103ad8d4926fcd4f8800915"
+    },
+    {
+     "name": "postgres.select LiteLLM_MCPServerTable",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "2195de2ab103ad8d4926fcd4f8800915"
+    },
+    {
+     "name": "tools/call add",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "2195de2ab103ad8d4926fcd4f8800915"
+    },
+    {
+     "name": "MCP send initialize",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "2195de2ab103ad8d4926fcd4f8800915"
+    },
+    {
+     "name": "postgres.select LiteLLM_MCPServerTable",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "2195de2ab103ad8d4926fcd4f8800915"
+    },
+    {
+     "name": "postgres.select LiteLLM_MCPServerOAuthClient",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "2195de2ab103ad8d4926fcd4f8800915"
+    },
+    {
+     "name": "postgres.select LiteLLM_MCPServerOAuthClient",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "2195de2ab103ad8d4926fcd4f8800915"
+    },
+    {
+     "name": "auth /mcp/lprecho",
+     "kind": "internal",
+     "watched": {},
+     "trace": "2195de2ab103ad8d4926fcd4f8800915"
+    },
+    {
+     "name": "postgres.select LiteLLM_MCPServerTable",
+     "kind": "client",
+     "watched": {},
+     "trace": "2195de2ab103ad8d4926fcd4f8800915"
+    },
+    {
+     "name": "postgres.select LiteLLM_Config",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "2195de2ab103ad8d4926fcd4f8800915"
+    },
+    {
+     "name": "POST /mcp",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "2195de2ab103ad8d4926fcd4f8800915"
+    },
+    {
+     "name": "MCP send tools/call add",
+     "kind": "client",
+     "watched": {},
+     "trace": "2195de2ab103ad8d4926fcd4f8800915"
+    },
+    {
+     "name": "postgres.select LiteLLM_MCPServerOAuthClient",
+     "kind": "client",
+     "watched": {},
+     "trace": "2195de2ab103ad8d4926fcd4f8800915"
+    },
+    {
+     "name": "postgres.select LiteLLM_MCPServerOAuthClient",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "2195de2ab103ad8d4926fcd4f8800915"
+    },
+    {
+     "name": "postgres.select LiteLLM_Config",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "2195de2ab103ad8d4926fcd4f8800915"
+    },
+    {
+     "name": "postgres.select LiteLLM_MCPServerTable",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "2195de2ab103ad8d4926fcd4f8800915"
+    },
+    {
+     "name": "tools/call add",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "mcp.session.id": "b0091cb29a4244f48eb7b5bc2fa6010d"
+     },
+     "trace": "2195de2ab103ad8d4926fcd4f8800915"
+    },
+    {
+     "name": "MCP send tools/list",
+     "kind": "client",
+     "watched": {},
+     "trace": "2195de2ab103ad8d4926fcd4f8800915"
+    },
+    {
+     "name": "postgres.select LiteLLM_Config",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "2195de2ab103ad8d4926fcd4f8800915"
+    }
+   ],
+   "spans_full": {
+    "proxy": [
+     {
+      "name": "MCP send initialize",
+      "service": "lpr4-X9-head-on",
+      "trace": "2195de2ab103ad8d4926fcd4f8800915",
+      "span": "cf8fcd1b36432413",
+      "refs": [
+       "CHILD_OF:2195de2ab103ad8d4926fcd4f8800915/e5c587e3bf91489d"
+      ]
+     },
+     {
+      "name": "MCP send tools/call add",
+      "service": "lpr4-X9-head-on",
+      "trace": "2195de2ab103ad8d4926fcd4f8800915",
+      "span": "8a3e9438ca012990",
+      "refs": [
+       "CHILD_OF:2195de2ab103ad8d4926fcd4f8800915/e5c587e3bf91489d"
+      ]
+     },
+     {
+      "name": "MCP send tools/list",
+      "service": "lpr4-X9-head-on",
+      "trace": "2195de2ab103ad8d4926fcd4f8800915",
+      "span": "2981fb6c21ed702b",
+      "refs": [
+       "CHILD_OF:2195de2ab103ad8d4926fcd4f8800915/e5c587e3bf91489d"
+      ]
+     },
+     {
+      "name": "POST /mcp",
+      "service": "lpr4-X9-head-on",
+      "trace": "2195de2ab103ad8d4926fcd4f8800915",
+      "span": "c1c41b4b0b03a503",
+      "refs": []
+     },
+     {
+      "name": "auth /mcp/lprecho",
+      "service": "lpr4-X9-head-on",
+      "trace": "2195de2ab103ad8d4926fcd4f8800915",
+      "span": "ea1455250d90288a",
+      "refs": [
+       "CHILD_OF:2195de2ab103ad8d4926fcd4f8800915/c1c41b4b0b03a503"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_Config",
+      "service": "lpr4-X9-head-on",
+      "trace": "2195de2ab103ad8d4926fcd4f8800915",
+      "span": "3fb2bddfc728cd82",
+      "refs": [
+       "CHILD_OF:2195de2ab103ad8d4926fcd4f8800915/c1c41b4b0b03a503"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_Config",
+      "service": "lpr4-X9-head-on",
+      "trace": "2195de2ab103ad8d4926fcd4f8800915",
+      "span": "598afc4fb55d5392",
+      "refs": [
+       "CHILD_OF:2195de2ab103ad8d4926fcd4f8800915/c1c41b4b0b03a503"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_Config",
+      "service": "lpr4-X9-head-on",
+      "trace": "2195de2ab103ad8d4926fcd4f8800915",
+      "span": "7e9072976ae0ea94",
+      "refs": [
+       "CHILD_OF:2195de2ab103ad8d4926fcd4f8800915/c1c41b4b0b03a503"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_Config",
+      "service": "lpr4-X9-head-on",
+      "trace": "2195de2ab103ad8d4926fcd4f8800915",
+      "span": "b70bdeb762625ab7",
+      "refs": [
+       "CHILD_OF:2195de2ab103ad8d4926fcd4f8800915/e5c587e3bf91489d"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_MCPServerOAuthClient",
+      "service": "lpr4-X9-head-on",
+      "trace": "2195de2ab103ad8d4926fcd4f8800915",
+      "span": "0098e8ba6ea849cc",
+      "refs": [
+       "CHILD_OF:2195de2ab103ad8d4926fcd4f8800915/e5c587e3bf91489d"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_MCPServerOAuthClient",
+      "service": "lpr4-X9-head-on",
+      "trace": "2195de2ab103ad8d4926fcd4f8800915",
+      "span": "05ebb0c78228459f",
+      "refs": [
+       "CHILD_OF:2195de2ab103ad8d4926fcd4f8800915/c1c41b4b0b03a503"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_MCPServerOAuthClient",
+      "service": "lpr4-X9-head-on",
+      "trace": "2195de2ab103ad8d4926fcd4f8800915",
+      "span": "5573e543eddefcf0",
+      "refs": [
+       "CHILD_OF:2195de2ab103ad8d4926fcd4f8800915/c1c41b4b0b03a503"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_MCPServerOAuthClient",
+      "service": "lpr4-X9-head-on",
+      "trace": "2195de2ab103ad8d4926fcd4f8800915",
+      "span": "d99775c8982471a3",
+      "refs": [
+       "CHILD_OF:2195de2ab103ad8d4926fcd4f8800915/c1c41b4b0b03a503"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_MCPServerTable",
+      "service": "lpr4-X9-head-on",
+      "trace": "2195de2ab103ad8d4926fcd4f8800915",
+      "span": "64dff573ab763529",
+      "refs": [
+       "CHILD_OF:2195de2ab103ad8d4926fcd4f8800915/e5c587e3bf91489d"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_MCPServerTable",
+      "service": "lpr4-X9-head-on",
+      "trace": "2195de2ab103ad8d4926fcd4f8800915",
+      "span": "781c032a71eb8fdb",
+      "refs": [
+       "CHILD_OF:2195de2ab103ad8d4926fcd4f8800915/c1c41b4b0b03a503"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_MCPServerTable",
+      "service": "lpr4-X9-head-on",
+      "trace": "2195de2ab103ad8d4926fcd4f8800915",
+      "span": "9a8993cb61a946a9",
+      "refs": [
+       "CHILD_OF:2195de2ab103ad8d4926fcd4f8800915/c1c41b4b0b03a503"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_MCPServerTable",
+      "service": "lpr4-X9-head-on",
+      "trace": "2195de2ab103ad8d4926fcd4f8800915",
+      "span": "ff38225731331167",
+      "refs": [
+       "CHILD_OF:2195de2ab103ad8d4926fcd4f8800915/c1c41b4b0b03a503"
+      ]
+     },
+     {
+      "name": "tools/call add",
+      "service": "lpr4-X9-head-on",
+      "trace": "2195de2ab103ad8d4926fcd4f8800915",
+      "span": "e5c587e3bf91489d",
+      "refs": [
+       "CHILD_OF:2195de2ab103ad8d4926fcd4f8800915/c1c41b4b0b03a503"
+      ]
+     },
+     {
+      "name": "tools/call add",
+      "service": "lpr4-X9-head-on",
+      "trace": "2195de2ab103ad8d4926fcd4f8800915",
+      "span": "ee72f3b3483c94aa",
+      "refs": [
+       "CHILD_OF:2195de2ab103ad8d4926fcd4f8800915/c1c41b4b0b03a503",
+       "FOLLOWS_FROM:bb3c06ab7178fcde23d47cbe4dcb0edc/333f72d10db0af3d"
+      ]
+     }
+    ],
+    "meta": [],
+    "http": []
+   },
+   "hook_events": [],
+   "spend_row": null
+  },
+  "m_meta_rpc_nohttp": {
+   "status": 200,
+   "traceresponse": "00-c214a90644d74efc5315a9ccbe39f202-e39d7223e88a23a7-03",
+   "call_id": null,
+   "elapsed_s": 1.05,
+   "upstream": [
+    {
+     "dest": "mcp",
+     "path": "/mcp",
+     "method": "POST",
+     "traceparent": "00-b603ff2a9301feaec8cc86f1a033327c-03d849caf479f5e5-03",
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "User-Agent": "python-httpx2/2.13.0",
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "traceparent": "00-b603ff2a9301feaec8cc86f1a033327c-03d849caf479f5e5-03"
+     },
+     "raw_headers": null,
+     "body_head": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"mcp\",\"version\":\"0.1.0\"},\"_meta\":{"
+    },
+    {
+     "dest": "mcp",
+     "path": "/mcp",
+     "method": "POST",
+     "traceparent": "00-b603ff2a9301feaec8cc86f1a033327c-6b77de1e506bb2bd-03",
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "User-Agent": "python-httpx2/2.13.0",
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-protocol-version": "2025-11-25",
+      "traceparent": "00-b603ff2a9301feaec8cc86f1a033327c-6b77de1e506bb2bd-03"
+     },
+     "raw_headers": null,
+     "body_head": "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    },
+    {
+     "dest": "mcp",
+     "path": "/mcp",
+     "method": "POST",
+     "traceparent": "00-c214a90644d74efc5315a9ccbe39f202-1b87e15a616bf4e1-03",
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "User-Agent": "python-httpx2/2.13.0",
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "traceparent": "00-c214a90644d74efc5315a9ccbe39f202-1b87e15a616bf4e1-03"
+     },
+     "raw_headers": null,
+     "body_head": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"mcp\",\"version\":\"0.1.0\"},\"_meta\":{"
+    },
+    {
+     "dest": "mcp",
+     "path": "/mcp",
+     "method": "POST",
+     "traceparent": "00-c214a90644d74efc5315a9ccbe39f202-94d5868159a562b5-03",
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "User-Agent": "python-httpx2/2.13.0",
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-protocol-version": "2025-11-25",
+      "traceparent": "00-c214a90644d74efc5315a9ccbe39f202-94d5868159a562b5-03"
+     },
+     "raw_headers": null,
+     "body_head": "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    },
+    {
+     "dest": "mcp",
+     "path": "/mcp",
+     "method": "POST",
+     "traceparent": "00-c214a90644d74efc5315a9ccbe39f202-74bbbdb0fe2be401-03",
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "User-Agent": "python-httpx2/2.13.0",
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-protocol-version": "2025-11-25",
+      "traceparent": "00-c214a90644d74efc5315a9ccbe39f202-74bbbdb0fe2be401-03"
+     },
+     "raw_headers": null,
+     "body_head": "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"add\",\"arguments\":{\"a\":6,\"b\":7},\"_meta\":{\"progressToken\":2,\"traceparent\":\"00-c214a90644d74efc5315"
+    },
+    {
+     "dest": "mcp",
+     "path": "/mcp",
+     "method": "POST",
+     "traceparent": "00-c214a90644d74efc5315a9ccbe39f202-204938ca994f47b8-03",
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "User-Agent": "python-httpx2/2.13.0",
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-protocol-version": "2025-11-25",
+      "traceparent": "00-c214a90644d74efc5315a9ccbe39f202-204938ca994f47b8-03"
+     },
+     "raw_headers": null,
+     "body_head": "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"traceparent\":\"00-c214a90644d74efc5315a9ccbe39f202-204938ca994f47b8-03\"}}}"
+    }
+   ],
+   "caller": {
+    "meta_traceparent": "00-2982deee83d5094dacac465a562a2002-24a94114d336aafc-01",
+    "meta_trace": "2982deee83d5094dacac465a562a2002"
+   },
+   "marker": "lpr-m_meta_rpc_nohttp.",
+   "mcp": {
+    "isError": false,
+    "text": [
+     "13"
+    ]
+   },
+   "init_status": 200,
+   "request": {
+    "method": "POST",
+    "path": "/mcp/lprecho",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ],
+     [
+      "Accept",
+      "application/json, text/event-stream"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "mcp-session-id",
+      "2777f3284eb241659fc1391e859e3aaa"
+     ]
+    ],
+    "body": {
+     "jsonrpc": "2.0",
+     "id": 7,
+     "method": "tools/call",
+     "params": {
+      "name": "add",
+      "arguments": {
+       "a": 6,
+       "b": 7
+      },
+      "_meta": {
+       "traceparent": "00-2982deee83d5094dacac465a562a2002-24a94114d336aafc-01",
+       "tracestate": "lprmeta=m1"
+      }
+     }
+    }
+   },
+   "resp_session_headers": {
+    "mcp-session-id": "2777f3284eb241659fc1391e859e3aaa"
+   },
+   "proxy_trace": "c214a90644d74efc5315a9ccbe39f202",
+   "proxy_spans": [
+    {
+     "name": "postgres.select LiteLLM_MCPServerOAuthClient",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "c214a90644d74efc5315a9ccbe39f202"
+    },
+    {
+     "name": "MCP send initialize",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "c214a90644d74efc5315a9ccbe39f202"
+    },
+    {
+     "name": "tools/call add",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "c214a90644d74efc5315a9ccbe39f202"
+    },
+    {
+     "name": "postgres.select LiteLLM_Config",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "c214a90644d74efc5315a9ccbe39f202"
+    },
+    {
+     "name": "POST /mcp",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "c214a90644d74efc5315a9ccbe39f202"
+    },
+    {
+     "name": "postgres.select LiteLLM_MCPServerOAuthClient",
+     "kind": "client",
+     "watched": {},
+     "trace": "c214a90644d74efc5315a9ccbe39f202"
+    },
+    {
+     "name": "auth /mcp/lprecho",
+     "kind": "internal",
+     "watched": {},
+     "trace": "c214a90644d74efc5315a9ccbe39f202"
+    },
+    {
+     "name": "postgres.select LiteLLM_MCPServerTable",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "c214a90644d74efc5315a9ccbe39f202"
+    },
+    {
+     "name": "postgres.select LiteLLM_MCPServerTable",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "c214a90644d74efc5315a9ccbe39f202"
+    },
+    {
+     "name": "postgres.select LiteLLM_MCPServerTable",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "c214a90644d74efc5315a9ccbe39f202"
+    },
+    {
+     "name": "tools/call add",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "mcp.session.id": "2777f3284eb241659fc1391e859e3aaa"
+     },
+     "trace": "c214a90644d74efc5315a9ccbe39f202"
+    },
+    {
+     "name": "MCP send tools/call add",
+     "kind": "client",
+     "watched": {},
+     "trace": "c214a90644d74efc5315a9ccbe39f202"
+    },
+    {
+     "name": "MCP send tools/list",
+     "kind": "client",
+     "watched": {},
+     "trace": "c214a90644d74efc5315a9ccbe39f202"
+    },
+    {
+     "name": "postgres.select LiteLLM_Config",
+     "kind": "client",
+     "watched": {},
+     "trace": "c214a90644d74efc5315a9ccbe39f202"
+    },
+    {
+     "name": "postgres.select LiteLLM_MCPServerTable",
+     "kind": "client",
+     "watched": {},
+     "trace": "c214a90644d74efc5315a9ccbe39f202"
+    },
+    {
+     "name": "postgres.select LiteLLM_Config",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "c214a90644d74efc5315a9ccbe39f202"
+    },
+    {
+     "name": "postgres.select LiteLLM_MCPServerOAuthClient",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "c214a90644d74efc5315a9ccbe39f202"
+    },
+    {
+     "name": "postgres.select LiteLLM_MCPServerOAuthClient",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "c214a90644d74efc5315a9ccbe39f202"
+    },
+    {
+     "name": "postgres.select LiteLLM_Config",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "c214a90644d74efc5315a9ccbe39f202"
+    }
+   ],
+   "spans_full": {
+    "proxy": [
+     {
+      "name": "MCP send initialize",
+      "service": "lpr4-X9-head-on",
+      "trace": "c214a90644d74efc5315a9ccbe39f202",
+      "span": "1b87e15a616bf4e1",
+      "refs": [
+       "CHILD_OF:c214a90644d74efc5315a9ccbe39f202/94d5868159a562b5"
+      ]
+     },
+     {
+      "name": "MCP send tools/call add",
+      "service": "lpr4-X9-head-on",
+      "trace": "c214a90644d74efc5315a9ccbe39f202",
+      "span": "74bbbdb0fe2be401",
+      "refs": [
+       "CHILD_OF:c214a90644d74efc5315a9ccbe39f202/94d5868159a562b5"
+      ]
+     },
+     {
+      "name": "MCP send tools/list",
+      "service": "lpr4-X9-head-on",
+      "trace": "c214a90644d74efc5315a9ccbe39f202",
+      "span": "204938ca994f47b8",
+      "refs": [
+       "CHILD_OF:c214a90644d74efc5315a9ccbe39f202/94d5868159a562b5"
+      ]
+     },
+     {
+      "name": "POST /mcp",
+      "service": "lpr4-X9-head-on",
+      "trace": "c214a90644d74efc5315a9ccbe39f202",
+      "span": "e39d7223e88a23a7",
+      "refs": []
+     },
+     {
+      "name": "auth /mcp/lprecho",
+      "service": "lpr4-X9-head-on",
+      "trace": "c214a90644d74efc5315a9ccbe39f202",
+      "span": "1cb8c2429468fce2",
+      "refs": [
+       "CHILD_OF:c214a90644d74efc5315a9ccbe39f202/e39d7223e88a23a7"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_Config",
+      "service": "lpr4-X9-head-on",
+      "trace": "c214a90644d74efc5315a9ccbe39f202",
+      "span": "02e46ac6dd52503b",
+      "refs": [
+       "CHILD_OF:c214a90644d74efc5315a9ccbe39f202/94d5868159a562b5"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_Config",
+      "service": "lpr4-X9-head-on",
+      "trace": "c214a90644d74efc5315a9ccbe39f202",
+      "span": "198b68fec37199e4",
+      "refs": [
+       "CHILD_OF:c214a90644d74efc5315a9ccbe39f202/e39d7223e88a23a7"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_Config",
+      "service": "lpr4-X9-head-on",
+      "trace": "c214a90644d74efc5315a9ccbe39f202",
+      "span": "f4b32e485619265c",
+      "refs": [
+       "CHILD_OF:c214a90644d74efc5315a9ccbe39f202/e39d7223e88a23a7"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_Config",
+      "service": "lpr4-X9-head-on",
+      "trace": "c214a90644d74efc5315a9ccbe39f202",
+      "span": "fc2896f6b6c45179",
+      "refs": [
+       "CHILD_OF:c214a90644d74efc5315a9ccbe39f202/e39d7223e88a23a7"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_MCPServerOAuthClient",
+      "service": "lpr4-X9-head-on",
+      "trace": "c214a90644d74efc5315a9ccbe39f202",
+      "span": "4dc8bb39baf58938",
+      "refs": [
+       "CHILD_OF:c214a90644d74efc5315a9ccbe39f202/e39d7223e88a23a7"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_MCPServerOAuthClient",
+      "service": "lpr4-X9-head-on",
+      "trace": "c214a90644d74efc5315a9ccbe39f202",
+      "span": "93b9fac9b6774f44",
+      "refs": [
+       "CHILD_OF:c214a90644d74efc5315a9ccbe39f202/e39d7223e88a23a7"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_MCPServerOAuthClient",
+      "service": "lpr4-X9-head-on",
+      "trace": "c214a90644d74efc5315a9ccbe39f202",
+      "span": "ba4fb183997c1487",
+      "refs": [
+       "CHILD_OF:c214a90644d74efc5315a9ccbe39f202/e39d7223e88a23a7"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_MCPServerOAuthClient",
+      "service": "lpr4-X9-head-on",
+      "trace": "c214a90644d74efc5315a9ccbe39f202",
+      "span": "d59400611b9941fc",
+      "refs": [
+       "CHILD_OF:c214a90644d74efc5315a9ccbe39f202/94d5868159a562b5"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_MCPServerTable",
+      "service": "lpr4-X9-head-on",
+      "trace": "c214a90644d74efc5315a9ccbe39f202",
+      "span": "1dcc6ae404af9a41",
+      "refs": [
+       "CHILD_OF:c214a90644d74efc5315a9ccbe39f202/94d5868159a562b5"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_MCPServerTable",
+      "service": "lpr4-X9-head-on",
+      "trace": "c214a90644d74efc5315a9ccbe39f202",
+      "span": "72d9b9eca0d3f003",
+      "refs": [
+       "CHILD_OF:c214a90644d74efc5315a9ccbe39f202/e39d7223e88a23a7"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_MCPServerTable",
+      "service": "lpr4-X9-head-on",
+      "trace": "c214a90644d74efc5315a9ccbe39f202",
+      "span": "9bbc6018e6a997aa",
+      "refs": [
+       "CHILD_OF:c214a90644d74efc5315a9ccbe39f202/e39d7223e88a23a7"
+      ]
+     },
+     {
+      "name": "postgres.select LiteLLM_MCPServerTable",
+      "service": "lpr4-X9-head-on",
+      "trace": "c214a90644d74efc5315a9ccbe39f202",
+      "span": "f0a124df4a71ade8",
+      "refs": [
+       "CHILD_OF:c214a90644d74efc5315a9ccbe39f202/e39d7223e88a23a7"
+      ]
+     },
+     {
+      "name": "tools/call add",
+      "service": "lpr4-X9-head-on",
+      "trace": "c214a90644d74efc5315a9ccbe39f202",
+      "span": "1d488c5a3a7c1fd2",
+      "refs": [
+       "CHILD_OF:c214a90644d74efc5315a9ccbe39f202/e39d7223e88a23a7",
+       "FOLLOWS_FROM:2982deee83d5094dacac465a562a2002/24a94114d336aafc"
+      ]
+     },
+     {
+      "name": "tools/call add",
+      "service": "lpr4-X9-head-on",
+      "trace": "c214a90644d74efc5315a9ccbe39f202",
+      "span": "94d5868159a562b5",
+      "refs": [
+       "CHILD_OF:c214a90644d74efc5315a9ccbe39f202/e39d7223e88a23a7"
+      ]
+     }
+    ],
+    "meta": [],
+    "http": []
+   },
+   "hook_events": [],
+   "spend_row": null
+  },
+  "after_alive": {
+   "status": 200,
+   "traceresponse": "00-23314b92b73b18ae308ff2a647bccaca-31be0958956f1bf4-03",
+   "call_id": "bf372c69-3bb8-4764-8523-9ebd9b2d9e0d",
+   "elapsed_s": 1.26,
+   "upstream": [
+    {
+     "dest": "openai",
+     "path": "/v1/chat/completions",
+     "method": "POST",
+     "traceparent": null,
+     "tracestate": null,
+     "baggage": null,
+     "x_pass": [],
+     "headers": {
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "AsyncOpenAI/Python 2.33.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.33.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "authorization": "<redacted len=171>",
+      "x-stainless-async": "async:asyncio",
+      "x-stainless-raw-response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "6000.0"
+     },
+     "raw_headers": null,
+     "body_head": "{\"model\":\"gpt-4.1-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok. lpr-after_alive.\"}],\"max_tokens\":5}"
+    }
+   ],
+   "caller": {},
+   "marker": "lpr-after_alive.",
+   "request": {
+    "method": "POST",
+    "path": "/chat/completions",
+    "headers": [
+     [
+      "Authorization",
+      "<redacted len=32>"
+     ]
+    ],
+    "body": {
+     "model": "lpr-gpt",
+     "max_tokens": 5,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Say ok. lpr-after_alive."
+      }
+     ]
+    }
+   },
+   "resp_session_headers": {},
+   "resp_id": "chatcmpl-EvXnfuPm4fL9Va9fvdLCJgKiezlon",
+   "error": null,
+   "proxy_trace": "23314b92b73b18ae308ff2a647bccaca",
+   "proxy_spans": [
+    {
+     "name": "route lpr-gpt",
+     "kind": "internal",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "23314b92b73b18ae308ff2a647bccaca"
+    },
+    {
+     "name": "auth /chat/completions",
+     "kind": "internal",
+     "watched": {},
+     "trace": "23314b92b73b18ae308ff2a647bccaca"
+    },
+    {
+     "name": "chat lpr-gpt",
+     "kind": "client",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "23314b92b73b18ae308ff2a647bccaca"
+    },
+    {
+     "name": "POST /chat/completions",
+     "kind": "server",
+     "watched": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4"
+     },
+     "trace": "23314b92b73b18ae308ff2a647bccaca"
+    }
+   ],
+   "hook_events": [
+    {
+     "event": "pre_call_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": null,
+      "litellm_trace_id": "23314b92b73b18ae308ff2a647bccaca",
+      "metadata.trace_id": "23314b92b73b18ae308ff2a647bccaca"
+     }
+    },
+    {
+     "event": "post_call_success_hook",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {}
+    },
+    {
+     "event": "log_success",
+     "baggage": {
+      "litellm.team.id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+      "litellm.team.alias": "lpr-team-X9-head-on",
+      "litellm.api_key.hash": "7c311475e697839f14c2a26696828e1523404067753e215ed6a769398163b578",
+      "gen_ai.request.model": "lpr-gpt",
+      "litellm.metadata.user_api_key_alias": "lpr-sess-X9-head-on-a322cd"
+     },
+     "sess": {
+      "litellm_session_id": "23314b92b73b18ae308ff2a647bccaca",
+      "slo.session_id": "",
+      "slo.trace_id": "23314b92b73b18ae308ff2a647bccaca",
+      "slo.request_tags": [
+       "User-Agent: python-httpx",
+       "User-Agent: python-httpx/0.28.1"
+      ]
+     }
+    }
+   ],
+   "spend_row": {
+    "session_id": "23314b92b73b18ae308ff2a647bccaca",
+    "request_tags": "[\"User-Agent: python-httpx\", \"User-Agent: python-httpx/0.28.1\"]",
+    "status": "success",
+    "call_type": "acompletion"
+   }
+  }
+ },
+ "setup": {
+  "team_id": "b5644e4a-4d59-4f2f-b64d-19d6b305d6b4",
+  "key_set": true,
+  "admin_key_set": true,
+  "admin_role": "proxy_admin",
+  "mcp_tools": {
+   "lprtps": "add",
+   "lprbagx": "add",
+   "lprbags": "add",
+   "lprecho": "add",
+   "lprtpx": "add"
+  }
+ }
+}

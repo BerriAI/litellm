@@ -1,0 +1,150 @@
+=== phase V9-base-off side=base flag=unset cfg=/home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/.cvm-out/lpr/rb4b9/config.yaml workers=4 ddtrace=0 00:10:12 pwd=/home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/.cvm-out/lpr/rb4b9
+head symbols: named_trace=0 mount=0 relay=0 preserving=0 plugin=0 admin=0
+dd_otel=None side=base flag=unset label=V9-base-off pid=1609043 litellm=/home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/litellm/__init__.py probe_ddtrace=no-ddtrace workers_started=4 startup_complete=4
+--- /home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/.cvm-out/lpr/rb4b9/drive_sess.py mode=[r_forward,r_forward_notp,r_xpass,r_xpass_only,r_xpass_same,r_hdrbag,r_hdrbag_none,r_hdrbag_same,r_hdrbag_xpass,r_plainhdr,r_plainhdr_same,r_plain,r_plain_xpass,r_preserve,r_preserve_xpass,r_upper,r_hostile_long,r_hostile_malformed,r_tp_only,r_hdrtp_same,r_hdrtp_diff,r_plainhdrtp_same,r_plainhdrtp_diff,r_stream,r_dup,r_nonascii,r_anthropic,r_anthropic_xpass,r_anthropic_none,r_anthropic_nonascii,r_cursor,t_relay,r_hdrtpts_same,r_hdrtpts_samets_diff,r_hdrtpts_same_nots,r_hdrtpts_diff,r_hdrtpts_none,r_plainhdrtpts_same,r_plainhdrtpts_samets_diff,r_plainhdrtpts_same_nots,r_plainhdrtpts_diff,r_plainhdrtpts_none,r_hdrts_tpts,r_hdrts_tp,r_hdrts_ts,r_hdrts_none,r_plainhdrts_tpts,r_plainhdrts_tp,r_plainhdrts_ts,r_plainhdrts_none,r_hdrtpts_xpass,r_hdrtpts_malformed,r_hdrtp_same_ts,r_hdrtp_none,r_plainhdrtp_same_ts,r_forward_ts,r_forward_tsonly,r_forward_ts_malformed,r_plain_ts,r_preserve_ts,r_preserve_hdr_upper,r_xpass_tp_own,r_xpass_tp_own_ts,r_xpass_tp_other,r_xpass_tp_other_ts,r_xpass_tp_only,r_xpass_ts_only,r_plain_xpass_tp_own,r_plain_xpass_tp_other,r_preserve_xpass_tp,r_anthropic_ts,r_anthropic_xpass_tp_own,r_anthropic_xpass_tp_other,r_dup_ts,r_preserve_dup_ts,r_cursor_ts,m_echo_rest,m_extra_rest,m_static_rest,m_extra_rpc,m_static_rpc,m_extra_rpc_none,a_static,a_extra,a_static_none,m_tpx_rest,m_tps_rest,m_tps_rest_same,m_tpx_rest_none,m_tpx_rpc,m_tps_rpc,m_tps_rpc_same,a_tpstatic,a_tpstatic_same,a_tpstatic_none,a_tpextra,a_tpextra_none,r_preservenf,r_preservenf_xpass,r_preservebag,r_preservebag_same,r_preserve_xpass_only,r_preserve_notp,p_plug_full,p_plug_none,p_plug_get,p_plug_bagonly,p_plug_upper,p_plug_nonadmin,p_plug_missing,p_plug_dup,x_admin_list,x_admin_list_meta,x_admin_call,x_admin_call_meta,x_admin_call_meta_nohttp,x_admin_bad,x_admin_user,m_meta_rpc,m_meta_rpc_nohttp,s_chat,s_chat_tp,s_msgs,s_hdr,t_chat,after_alive] 00:11:15
+[V9-base-off] s_chat: 200 up=[openai:None] 1.55s
+[V9-base-off] s_chat_tp: 200 up=[openai:None] 1.22s
+[V9-base-off] s_msgs: 200 up=[openai:None] 1.44s
+[V9-base-off] s_hdr: 200 up=[openai:None] 1.58s
+[V9-base-off] t_chat: 200 up=[openai:None] 1.23s
+[V9-base-off] t_relay: 200 up=[openai:'lpr.proj=relay,lpr.env=prod'] 1.25s
+[V9-base-off] r_forward: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.21s
+[V9-base-off] r_forward_notp: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.04s
+[V9-base-off] r_xpass: 200 up=[openai:'lpr.xpass=1,session.id=lpr-sid-xpass'] 1.12s
+[V9-base-off] r_xpass_only: 200 up=[openai:'lpr.xpass=1,session.id=lpr-sid-xpass'] 1.24s
+[V9-base-off] r_xpass_same: 200 up=[openai:'lpr.xpass=1,session.id=lpr-sid-xpass'] 1.23s
+[V9-base-off] r_hdrbag: 200 up=[openai:'lpr.op=route'] 1.27s
+[V9-base-off] r_hdrbag_none: 200 up=[openai:'lpr.op=route'] 1.14s
+[V9-base-off] r_hdrbag_same: 200 up=[openai:'lpr.op=route'] 1.26s
+[V9-base-off] r_hdrbag_xpass: 200 up=[openai:'lpr.xpass=1,session.id=lpr-sid-xpass'] 1.12s
+[V9-base-off] r_plainhdr: 200 up=[openai:'lpr.op=plainroute'] 1.36s
+[V9-base-off] r_plainhdr_same: 200 up=[openai:'lpr.op=plainroute'] 1.17s
+[V9-base-off] r_plain: 200 up=[openai:None] 1.21s
+[V9-base-off] r_plain_xpass: 200 up=[openai:'lpr.xpass=1,session.id=lpr-sid-xpass'] 1.35s
+[V9-base-off] r_preserve: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.11s
+[V9-base-off] r_preserve_xpass: 200 up=[openai:'lpr.xpass=1,session.id=lpr-sid-xpass'] 1.07s
+[V9-base-off] r_upper: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 2.29s
+[V9-base-off] r_hostile_long: 200 up=[openai:'lpr.caller=1,lpr.long=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz] 1.12s
+[V9-base-off] r_hostile_malformed: 200 up=[openai:'=;;,%zz,,a==b,=x,key with space=1,lpr.caller=1;prop=1'] 1.19s
+[V9-base-off] r_tp_only: 200 up=[openai:None] 1.21s
+[V9-base-off] r_hdrtp_same: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.07s
+[V9-base-off] r_hdrtp_diff: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.27s
+[V9-base-off] r_plainhdrtp_same: 200 up=[openai:None] 1.68s
+[V9-base-off] r_plainhdrtp_diff: 200 up=[openai:None] 1.23s
+[V9-base-off] r_hdrtpts_same: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.04s
+[V9-base-off] r_hdrtpts_samets_diff: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.09s
+[V9-base-off] r_hdrtpts_same_nots: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.33s
+[V9-base-off] r_hdrtpts_diff: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.29s
+[V9-base-off] r_hdrtpts_none: 200 up=[openai:None] 1.04s
+[V9-base-off] r_plainhdrtpts_same: 200 up=[openai:None] 1.09s
+[V9-base-off] r_plainhdrtpts_samets_diff: 200 up=[openai:None] 1.48s
+[V9-base-off] r_plainhdrtpts_same_nots: 200 up=[openai:None] 1.16s
+[V9-base-off] r_plainhdrtpts_diff: 200 up=[openai:None] 1.61s
+[V9-base-off] r_plainhdrtpts_none: 200 up=[openai:None] 1.18s
+[V9-base-off] r_hdrtpts_xpass: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 2.19s
+[V9-base-off] r_hdrtpts_malformed: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.19s
+[V9-base-off] r_hdrtp_same_ts: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.16s
+[V9-base-off] r_hdrtp_none: 200 up=[openai:None] 1.28s
+[V9-base-off] r_plainhdrtp_same_ts: 200 up=[openai:None] 1.3s
+[V9-base-off] r_hdrts_tpts: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.05s
+[V9-base-off] r_hdrts_tp: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.04s
+[V9-base-off] r_hdrts_ts: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.26s
+[V9-base-off] r_hdrts_none: 200 up=[openai:None] 1.24s
+[V9-base-off] r_plainhdrts_tpts: 200 up=[openai:None] 1.07s
+[V9-base-off] r_plainhdrts_tp: 200 up=[openai:None] 2.24s
+[V9-base-off] r_plainhdrts_ts: 200 up=[openai:None] 1.29s
+[V9-base-off] r_plainhdrts_none: 200 up=[openai:None] 1.33s
+[V9-base-off] r_forward_ts: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.28s
+[V9-base-off] r_forward_tsonly: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.21s
+[V9-base-off] r_forward_ts_malformed: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.15s
+[V9-base-off] r_plain_ts: 200 up=[openai:None] 1.01s
+[V9-base-off] r_preserve_ts: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.25s
+[V9-base-off] r_preserve_hdr_upper: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.15s
+[V9-base-off] r_xpass_tp_own: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.22s
+[V9-base-off] r_xpass_tp_own_ts: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.04s
+[V9-base-off] r_xpass_tp_other: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.08s
+[V9-base-off] r_xpass_tp_other_ts: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.17s
+[V9-base-off] r_xpass_tp_only: 200 up=[openai:None] 1.22s
+[V9-base-off] r_xpass_ts_only: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.18s
+[V9-base-off] r_plain_xpass_tp_own: 200 up=[openai:None] 1.17s
+[V9-base-off] r_plain_xpass_tp_other: 200 up=[openai:None] 1.5s
+[V9-base-off] r_preserve_xpass_tp: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.06s
+[V9-base-off] r_anthropic_ts: 400 up=[anthropic:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.93s
+[V9-base-off] r_anthropic_xpass_tp_own: 400 up=[anthropic:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.81s
+[V9-base-off] r_anthropic_xpass_tp_other: 400 up=[anthropic:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.84s
+[V9-base-off] r_dup_ts: 200 up=[openai:None] 2.41s
+[V9-base-off] r_preserve_dup_ts: 200 up=[openai:None] 1.57s
+[V9-base-off] r_cursor_ts: 401 up=[cursor:None] 0.89s
+[V9-base-off] r_stream: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.0s
+[V9-base-off] r_dup: 200 up=[openai:'lpr.dup=first'] 1.18s
+[V9-base-off] r_nonascii: 500 up=[] 0.66s
+[V9-base-off] r_anthropic: 400 up=[anthropic:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.81s
+[V9-base-off] r_anthropic_xpass: 400 up=[anthropic:'lpr.xpass=1,session.id=lpr-sid-xpass'] 0.83s
+[V9-base-off] r_anthropic_none: 400 up=[anthropic:None] 0.8s
+[V9-base-off] r_anthropic_nonascii: 500 up=[] 0.65s
+[V9-base-off] r_cursor: 401 up=[cursor:None] 3.59s
+[V9-base-off] m_extra_rest: 200 up=[mcp2:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team',mcp2:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team',mcp2:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team',mcp2:'lpr.caller=1,us] 0.79s
+[V9-base-off] m_static_rest: 200 up=[mcp3:'lpr.mcpstatic=op',mcp3:'lpr.mcpstatic=op',mcp3:'lpr.mcpstatic=op',mcp3:'lpr.mcpstatic=op'] 0.75s
+[V9-base-off] m_echo_rest: 200 up=[mcp:None,mcp:None,mcp:None,mcp:None] 0.75s
+[V9-base-off] m_extra_rpc: 200 up=[mcp2:None,mcp2:None,mcp2:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team',mcp2:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team',mcp2:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team',m] 0.92s
+[V9-base-off] m_static_rpc: 200 up=[mcp3:'lpr.mcpstatic=op',mcp3:'lpr.mcpstatic=op',mcp3:'lpr.mcpstatic=op',mcp3:'lpr.mcpstatic=op',mcp3:'lpr.mcpstatic=op',mcp3:'lpr.mcpstatic=op'] 0.83s
+[V9-base-off] m_extra_rpc_none: 200 up=[mcp2:None,mcp2:None,mcp2:None,mcp2:None,mcp2:None,mcp2:None] 0.83s
+[V9-base-off] a_static: 200 up=[a2a1:'lpr.a2astatic=op',a2a1:'lpr.a2astatic=op'] 0.83s
+[V9-base-off] a_extra: 200 up=[a2a2:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team',a2a2:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.63s
+[V9-base-off] a_static_none: 200 up=[a2a1:'lpr.a2astatic=op',a2a1:'lpr.a2astatic=op'] 0.63s
+[V9-base-off] m_tpx_rest: 200 up=[mcp4:None,mcp4:None,mcp4:None,mcp4:None] 0.71s
+[V9-base-off] m_tps_rest: 200 up=[mcp5:None,mcp5:None,mcp5:None,mcp5:None] 0.71s
+[V9-base-off] m_tps_rest_same: 200 up=[mcp5:None,mcp5:None,mcp5:None,mcp5:None] 0.71s
+[V9-base-off] m_tpx_rest_none: 200 up=[mcp4:None,mcp4:None,mcp4:None,mcp4:None] 0.71s
+[V9-base-off] m_tpx_rpc: 200 up=[mcp4:None,mcp4:None,mcp4:None,mcp4:None,mcp4:None,mcp4:None] 0.81s
+[V9-base-off] m_tps_rpc: 200 up=[mcp5:None,mcp5:None,mcp5:None,mcp5:None,mcp5:None,mcp5:None] 0.82s
+[V9-base-off] m_tps_rpc_same: 200 up=[mcp5:None,mcp5:None,mcp5:None,mcp5:None,mcp5:None,mcp5:None] 0.82s
+[V9-base-off] a_tpstatic: 200 up=[a2a3:None,a2a3:None] 0.63s
+[V9-base-off] a_tpstatic_same: 200 up=[a2a3:None,a2a3:None] 0.63s
+[V9-base-off] a_tpstatic_none: 200 up=[a2a3:None,a2a3:None] 0.64s
+[V9-base-off] a_tpextra: 200 up=[a2a4:None,a2a4:None] 0.63s
+[V9-base-off] a_tpextra_none: 200 up=[a2a4:None,a2a4:None] 0.63s
+[V9-base-off] r_preservenf: 200 up=[openai:None] 1.29s
+[V9-base-off] r_preservenf_xpass: 200 up=[openai:'lpr.xpass=1,session.id=lpr-sid-xpass'] 1.43s
+[V9-base-off] r_preservebag: 200 up=[openai:'lpr.op=preserve'] 1.43s
+[V9-base-off] r_preservebag_same: 200 up=[openai:'lpr.op=preserve'] 1.22s
+[V9-base-off] r_preserve_xpass_only: 200 up=[openai:'lpr.xpass=1,session.id=lpr-sid-xpass'] 1.21s
+[V9-base-off] r_preserve_notp: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.19s
+[V9-base-off] p_plug_full: 200 up=[plugin:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.62s
+[V9-base-off] p_plug_none: 200 up=[plugin:None] 0.61s
+[V9-base-off] p_plug_get: 200 up=[plugin:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.62s
+[V9-base-off] p_plug_bagonly: 200 up=[plugin:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.62s
+[V9-base-off] p_plug_upper: 200 up=[plugin:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.62s
+[V9-base-off] p_plug_nonadmin: 401 up=[] 0.62s
+[V9-base-off] p_plug_missing: 404 up=[] 0.61s
+[V9-base-off] p_plug_dup: 200 up=[plugin:'lpr.dup=second'] 0.61s
+[V9-base-off] x_admin_list: 403 up=[] 0.66s
+[V9-base-off] x_admin_list_meta: 403 up=[] 0.66s
+[V9-base-off] x_admin_call: 403 up=[] 0.66s
+[V9-base-off] x_admin_call_meta: 403 up=[] 0.66s
+[V9-base-off] x_admin_call_meta_nohttp: 403 up=[] 0.66s
+[V9-base-off] x_admin_bad: 403 up=[] 0.66s
+[V9-base-off] x_admin_user: 200 up=[] 6.0s
+[V9-base-off] m_meta_rpc: 200 up=[mcp:None,mcp:None,mcp:None,mcp:None,mcp:None,mcp:None] 0.83s
+[V9-base-off] m_meta_rpc_nohttp: 200 up=[mcp:None,mcp:None,mcp:None,mcp:None,mcp:None,mcp:None] 0.86s
+[V9-base-off] after_alive: 200 up=[openai:None] 1.25s
+[V9-base-off] wrote /home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/.cvm-out/lpr/rb4b9/result-V9-base-off-drive_sess.json
+--- /home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/.cvm-out/lpr/rb4b9/drive_sess.py exit=0 00:16:24
+shutdown: SIGTERM to master 1609043 at 00:16:24
+shutdown: process group exited in 7s
+restore: status=[]
+log-summary V9-base-off:
+  Failed to detach context                      0
+  was created in a different Context            0
+  Token has already been used                   0
+  Traceback (most recent call last)             22
+  Setting attribute on ended span               0
+  Waiting for application shutdown              4
+  Application shutdown complete                 4
+  Application startup complete                  4
+  Started server process                        4
+  Exception in ASGI application                 0
+  lifespan                                      0
+  Skipping OTel V2 FastAPI instrumentation      0
+  Skipping FastAPI instrumentation              0
+  ctxerr probe lines                            26

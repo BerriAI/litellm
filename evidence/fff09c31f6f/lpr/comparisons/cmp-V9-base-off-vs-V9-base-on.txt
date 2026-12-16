@@ -1,0 +1,9 @@
+== m_meta_rpc  differs in ['sdk_spans']
+          V9-base-off: sdk_spans = {"meta_trace_spans": ["MCP send initialize", "MCP send tools/call add", "MCP send tools/list", "tools/call add"], "http_trace_spans": ["Received Proxy Server Request", "auth", "litellm_request", "proxy_pre_call", "raw_gen_ai_request"], "proxy_trace_spans": []}
+           V9-base-on: sdk_spans = {"meta_trace_spans": ["MCP send initialize", "MCP send tools/call add", "MCP send tools/list", "litellm_request", "raw_gen_ai_request", "tools/call add"], "http_trace_spans": ["Received Proxy Server Request", "auth", "proxy_pre_call"], "proxy_trace_spans": []}
+== m_meta_rpc_nohttp  differs in ['sdk_spans']
+          V9-base-off: sdk_spans = {"meta_trace_spans": ["MCP send initialize", "MCP send tools/call add", "MCP send tools/list", "tools/call add"], "http_trace_spans": "same-as-proxy", "proxy_trace_spans": []}
+           V9-base-on: sdk_spans = {"meta_trace_spans": ["MCP send initialize", "MCP send tools/call add", "MCP send tools/list", "litellm_request", "raw_gen_ai_request", "tools/call add"], "http_trace_spans": "same-as-proxy", "proxy_trace_spans": []}
+-- 2 differing cells of 126
+-- affinity V9-base-off: {'s_aff_': {}, 's_aff_ct': {}, 's_affh_': {}}
+-- affinity V9-base-on: {'s_aff_': {}, 's_aff_ct': {}, 's_affh_': {}}

@@ -1,0 +1,1234 @@
+{
+ "lpr4-X9-base": [
+  {
+   "op": "tools/call list_budgets",
+   "trace": "9a5ffa3c30dc23989488f1636335323c",
+   "span": "02d9417227f9b32a",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "9a5ffa3c30dc23989488f1636335323c",
+     "span": "02adc61fb8a923ab",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 16,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call list_budgets",
+   "trace": "505687ab1252740df60e6f7f836ee622",
+   "span": "002ec0592781402c",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "505687ab1252740df60e6f7f836ee622",
+     "span": "f5414f9bf9853fd9",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 21,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call list_budgets",
+   "trace": "69515d4957c41a4af76df27da9e310a6",
+   "span": "336b140c8f4b2a9d",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "69515d4957c41a4af76df27da9e310a6",
+     "span": "f802f5e6ae5809c9",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 16,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/list",
+   "trace": "596b151b87070ddb82918aa81b807568",
+   "span": "b123565ddb734a53",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "596b151b87070ddb82918aa81b807568",
+     "span": "ad4f789052202c18",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 10,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/list",
+   "trace": "deab6fb4fb366fd82c3727ba611f6781",
+   "span": "6c572c7b2101ddd6",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "deab6fb4fb366fd82c3727ba611f6781",
+     "span": "9633f15a16773695",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 5,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/list",
+   "trace": "11218b2651e3e785aa9a8f87bf6f1a20",
+   "span": "df79d5c72c5548b2",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "11218b2651e3e785aa9a8f87bf6f1a20",
+     "span": "2ae311b7ad110541",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 2,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call lpr_no_such_tool",
+   "trace": "2460b327ec3e3168affbe63ce0db7cf8",
+   "span": "105925455bb41994",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "2460b327ec3e3168affbe63ce0db7cf8",
+     "span": "8f1aca3e57623f84",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 5,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call list_key_aliases",
+   "trace": "4bba14bfababc7bd6c33389712c1afea",
+   "span": "d613ce40d18722c6",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "4bba14bfababc7bd6c33389712c1afea",
+     "span": "97b594cab31263b7",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 3,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call add",
+   "trace": "65e95bd6f5ea06ea84541a3806b1aeaa",
+   "span": "a8d548c32a2028e9",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "65e95bd6f5ea06ea84541a3806b1aeaa",
+     "span": "5f9a2c5678ab437c",
+     "parent_name": "POST /mcp"
+    },
+    {
+     "ref": "FOLLOWS_FROM",
+     "trace": "b5088b35098d36b0cd185ef87c3dbb8f",
+     "span": "e39233fcd1b194ca",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 15,
+   "trace_roots": [
+    "POST /mcp"
+   ]
+  },
+  {
+   "op": "tools/call add",
+   "trace": "ad31528ac836254a242d52e292139db2",
+   "span": "b48f9974b81fbcc2",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "ad31528ac836254a242d52e292139db2",
+     "span": "28b60050a62c6608",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 4,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call add",
+   "trace": "b5088b35098d36b0cd185ef87c3dbb8f",
+   "span": "ae8ea93831a2908a",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "b5088b35098d36b0cd185ef87c3dbb8f",
+     "span": "e39233fcd1b194ca",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 4,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call add",
+   "trace": "e824835393a76a634a8bebc915ae4bfb",
+   "span": "7b21ddba1287985b",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "e824835393a76a634a8bebc915ae4bfb",
+     "span": "d71ee929d0d11d54",
+     "parent_name": "POST /mcp"
+    },
+    {
+     "ref": "FOLLOWS_FROM",
+     "trace": "ad31528ac836254a242d52e292139db2",
+     "span": "28b60050a62c6608",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 15,
+   "trace_roots": []
+  }
+ ],
+ "lpr4-X9-a807-on": [
+  {
+   "op": "tools/call list_budgets",
+   "trace": "603ea4e5cd73b85931367c399eca1707",
+   "span": "8e8932def180ef42",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "603ea4e5cd73b85931367c399eca1707",
+     "span": "39c5d2bbfd44a253",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 16,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call list_budgets",
+   "trace": "dfa335067b4edecad0232af6df66ca24",
+   "span": "43fe82a80d2a6f23",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "dfa335067b4edecad0232af6df66ca24",
+     "span": "98980b380e1071bd",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 21,
+   "trace_roots": [
+    "POST /admin"
+   ]
+  },
+  {
+   "op": "tools/call list_budgets",
+   "trace": "de80b0b8e5062209e658a686e6384871",
+   "span": "72936252767826d8",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "de80b0b8e5062209e658a686e6384871",
+     "span": "6d58a1070b4c684f",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 16,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/list",
+   "trace": "4a14c0a55143ff04dc39709fec23e68e",
+   "span": "005a3c750dcf4240",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "4a14c0a55143ff04dc39709fec23e68e",
+     "span": "7500461d72c0ad55",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 10,
+   "trace_roots": [
+    "POST /admin"
+   ]
+  },
+  {
+   "op": "tools/list",
+   "trace": "4dd23b1d97cb9162a86ec80fef0dc253",
+   "span": "7c15530aaba2d0d7",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "4dd23b1d97cb9162a86ec80fef0dc253",
+     "span": "e4168a9506dd937b",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 2,
+   "trace_roots": [
+    "POST /admin"
+   ]
+  },
+  {
+   "op": "tools/list",
+   "trace": "9899e029b33bb89f9c76463e209d75c5",
+   "span": "ab9f3ba634db7d14",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "9899e029b33bb89f9c76463e209d75c5",
+     "span": "954ebd16723bf942",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 5,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call lpr_no_such_tool",
+   "trace": "72b0cca62bcb2de14ebd782c2525cc9c",
+   "span": "2dfa967e1113d6a1",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "72b0cca62bcb2de14ebd782c2525cc9c",
+     "span": "6ea17f34ea97837c",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 5,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call list_key_aliases",
+   "trace": "80dfc9d8b2b9ce997e7142a60b046883",
+   "span": "c53e250dfa051fc2",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "80dfc9d8b2b9ce997e7142a60b046883",
+     "span": "c6b402d20f5f5bda",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 5,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call add",
+   "trace": "5bea07164d69d2120436abed2acface1",
+   "span": "fa7ec3db63cc936c",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "5bea07164d69d2120436abed2acface1",
+     "span": "35d0cf6a2a5ba262",
+     "parent_name": "POST /mcp"
+    },
+    {
+     "ref": "FOLLOWS_FROM",
+     "trace": "463e4e8edf628db1003ca61bfe3d0f45",
+     "span": "cfa46918898cba6e",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 19,
+   "trace_roots": [
+    "POST /mcp"
+   ]
+  },
+  {
+   "op": "tools/call add",
+   "trace": "5bea07164d69d2120436abed2acface1",
+   "span": "a2b6037de1c0b2f4",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "5bea07164d69d2120436abed2acface1",
+     "span": "35d0cf6a2a5ba262",
+     "parent_name": "POST /mcp"
+    }
+   ],
+   "trace_span_count": 19,
+   "trace_roots": [
+    "POST /mcp"
+   ]
+  },
+  {
+   "op": "tools/call add",
+   "trace": "ff5eeaa3027846520e730e6e68f20f53",
+   "span": "7df23df8f5e51303",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "ff5eeaa3027846520e730e6e68f20f53",
+     "span": "4f162644bf9df257",
+     "parent_name": "POST /mcp"
+    }
+   ],
+   "trace_span_count": 19,
+   "trace_roots": [
+    "POST /mcp"
+   ]
+  },
+  {
+   "op": "tools/call add",
+   "trace": "ff5eeaa3027846520e730e6e68f20f53",
+   "span": "489b729cc3b49dde",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "ff5eeaa3027846520e730e6e68f20f53",
+     "span": "4f162644bf9df257",
+     "parent_name": "POST /mcp"
+    },
+    {
+     "ref": "FOLLOWS_FROM",
+     "trace": "7f05c2f7ef955074cff68e0870131803",
+     "span": "e0b328a1c8defc41",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 19,
+   "trace_roots": [
+    "POST /mcp"
+   ]
+  }
+ ],
+ "lpr4-X9-head-off": [
+  {
+   "op": "tools/call list_budgets",
+   "trace": "9e2f55691296543be60eb11520a80a79",
+   "span": "eca0f5b88fb54744",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "9e2f55691296543be60eb11520a80a79",
+     "span": "0ad364a425af5b0b",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 16,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call list_budgets",
+   "trace": "c977e88c2e45328ae7e3118853cf4888",
+   "span": "db02644d07bf6e71",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "c977e88c2e45328ae7e3118853cf4888",
+     "span": "a33a28aa5f5077bd",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 21,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call list_budgets",
+   "trace": "bb6fcc8e8f6e2284e95155616a767254",
+   "span": "ce153d0a4bb352b1",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "bb6fcc8e8f6e2284e95155616a767254",
+     "span": "f38dbe2692e9889e",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 16,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/list",
+   "trace": "ca4a703ac22da843e5c753e3ece5309c",
+   "span": "b422f91cccdda04a",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "ca4a703ac22da843e5c753e3ece5309c",
+     "span": "60ac03a4058d10f8",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 2,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/list",
+   "trace": "13ab5ed9c4ce2f0f747e671800d11d83",
+   "span": "4782cadd9227d7c4",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "13ab5ed9c4ce2f0f747e671800d11d83",
+     "span": "a9d91f2eb223bd21",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 10,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/list",
+   "trace": "3594886322733c93d4dfbac40910f578",
+   "span": "01d002faaaaec9bd",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "3594886322733c93d4dfbac40910f578",
+     "span": "109dbde8d3581a32",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 5,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call lpr_no_such_tool",
+   "trace": "2a2ecf18413ee46044a1223d61fd8d94",
+   "span": "9ad11d3df7b619fe",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "2a2ecf18413ee46044a1223d61fd8d94",
+     "span": "206fa516b67dfdde",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 5,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call list_key_aliases",
+   "trace": "cf3b98ad15c9346d638cfe63d1ea26fb",
+   "span": "bac3395c58c67e35",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "cf3b98ad15c9346d638cfe63d1ea26fb",
+     "span": "c2412a9cc2c58865",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 3,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call add",
+   "trace": "8bf84aa3c51f64b44fbab4e1f11539e0",
+   "span": "f281baaa5ec0d7a3",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "8bf84aa3c51f64b44fbab4e1f11539e0",
+     "span": "ca32154fceacf3fa",
+     "parent_name": "POST /mcp"
+    },
+    {
+     "ref": "FOLLOWS_FROM",
+     "trace": "3807843e67598c4f565a54a55a3ef02e",
+     "span": "0142b38045b2e0b7",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 15,
+   "trace_roots": [
+    "POST /mcp"
+   ]
+  },
+  {
+   "op": "tools/call add",
+   "trace": "3807843e67598c4f565a54a55a3ef02e",
+   "span": "3fe02e9e6aca0346",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "3807843e67598c4f565a54a55a3ef02e",
+     "span": "0142b38045b2e0b7",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 4,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call add",
+   "trace": "5f22a01bd6317cff2e48f365df87c069",
+   "span": "5f51b033f66811ec",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "5f22a01bd6317cff2e48f365df87c069",
+     "span": "d73dacc3b5b4e22f",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 4,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call add",
+   "trace": "38d0db58b149c527abf797fd44dd2f5f",
+   "span": "7e64ca086db75f16",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "38d0db58b149c527abf797fd44dd2f5f",
+     "span": "87562abba92a172e",
+     "parent_name": "POST /mcp"
+    },
+    {
+     "ref": "FOLLOWS_FROM",
+     "trace": "5f22a01bd6317cff2e48f365df87c069",
+     "span": "d73dacc3b5b4e22f",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 15,
+   "trace_roots": []
+  }
+ ],
+ "lpr4-X9-head-false": [
+  {
+   "op": "tools/call list_budgets",
+   "trace": "30f190d41c0abc185636dc820da0fade",
+   "span": "ef51a53b9378e1ac",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "30f190d41c0abc185636dc820da0fade",
+     "span": "4d4a0d3a8fa22bc8",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 16,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call list_budgets",
+   "trace": "d43693b1683fe8d9722c9f5605e644a9",
+   "span": "febf14207dc1f986",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "d43693b1683fe8d9722c9f5605e644a9",
+     "span": "ce26c13fbe815810",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 21,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call list_budgets",
+   "trace": "c22fd0b08807ec080afe8135bd09d096",
+   "span": "f0cde04f8088172a",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "c22fd0b08807ec080afe8135bd09d096",
+     "span": "b0a7b88fd4ffa087",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 16,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/list",
+   "trace": "6b98fe77602248a8e48d602bc6691520",
+   "span": "924a8398850e359a",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "6b98fe77602248a8e48d602bc6691520",
+     "span": "e0fb57dde14a76db",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 2,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/list",
+   "trace": "87ebc66083245ef324b1fac8c9724115",
+   "span": "0c616e87a96ee752",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "87ebc66083245ef324b1fac8c9724115",
+     "span": "268f62c204cd7be2",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 10,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/list",
+   "trace": "8e447b9269e4105c469d4448b88df2e5",
+   "span": "fc83e4fa02469338",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "8e447b9269e4105c469d4448b88df2e5",
+     "span": "efadd2b79f8703b6",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 5,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call lpr_no_such_tool",
+   "trace": "89a4ab49a657dff8ee3b706cec84f625",
+   "span": "3a0c26d28be017b6",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "89a4ab49a657dff8ee3b706cec84f625",
+     "span": "bda12497f5aa309c",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 5,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call list_key_aliases",
+   "trace": "0a54dcf36cae46efe5427c74cc91aeb2",
+   "span": "65e017a3a09d99a8",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "0a54dcf36cae46efe5427c74cc91aeb2",
+     "span": "6d2471556d5edaca",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 3,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call add",
+   "trace": "473f8e439207e364c3cd456d43e67174",
+   "span": "3fc27ac570e383a4",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "473f8e439207e364c3cd456d43e67174",
+     "span": "337c570bef2bb3f0",
+     "parent_name": "POST /mcp"
+    },
+    {
+     "ref": "FOLLOWS_FROM",
+     "trace": "282d3af6f91748c0f170bde64d56a627",
+     "span": "7871d8bfef5740ea",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 15,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call add",
+   "trace": "282d3af6f91748c0f170bde64d56a627",
+   "span": "10f58524593c1d38",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "282d3af6f91748c0f170bde64d56a627",
+     "span": "7871d8bfef5740ea",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 4,
+   "trace_roots": []
+  },
+  {
+   "op": "tools/call add",
+   "trace": "37dcc33984a551aba636d98ea80785a1",
+   "span": "34c757e374d218a2",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "37dcc33984a551aba636d98ea80785a1",
+     "span": "e4ec7ff3a8d6653a",
+     "parent_name": "POST /mcp"
+    },
+    {
+     "ref": "FOLLOWS_FROM",
+     "trace": "9fd21a76a3e030d13d70bf44dd73d46b",
+     "span": "32e66574c8af9ec6",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 15,
+   "trace_roots": [
+    "POST /mcp"
+   ]
+  },
+  {
+   "op": "tools/call add",
+   "trace": "9fd21a76a3e030d13d70bf44dd73d46b",
+   "span": "9bfa3ece2a266643",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "9fd21a76a3e030d13d70bf44dd73d46b",
+     "span": "32e66574c8af9ec6",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 4,
+   "trace_roots": []
+  }
+ ],
+ "lpr4-X9-head-on": [
+  {
+   "op": "tools/call list_budgets",
+   "trace": "a4c916142af6ef4a71beed72663a0101",
+   "span": "53f2e9b0f4bdb282",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "a4c916142af6ef4a71beed72663a0101",
+     "span": "8b6c1603ac1dc003",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 21,
+   "trace_roots": [
+    "POST /admin"
+   ]
+  },
+  {
+   "op": "tools/call list_budgets",
+   "trace": "1077904d5c1d89d288076163f0403ad4",
+   "span": "bf23a27d767f4da6",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "1077904d5c1d89d288076163f0403ad4",
+     "span": "faaebcf99aff1256",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 21,
+   "trace_roots": [
+    "POST /admin"
+   ]
+  },
+  {
+   "op": "tools/call list_budgets",
+   "trace": "873f064fde8d05c6659ef7311f069cde",
+   "span": "413df23ace6c357c",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "873f064fde8d05c6659ef7311f069cde",
+     "span": "a5d14b51ad0eb4e2",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 21,
+   "trace_roots": [
+    "POST /admin"
+   ]
+  },
+  {
+   "op": "tools/list",
+   "trace": "101ff304abb238a251e70c1ac0edfd7d",
+   "span": "60dc75af9ba34c41",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "101ff304abb238a251e70c1ac0edfd7d",
+     "span": "8bc28ab8ccc3a581",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 10,
+   "trace_roots": [
+    "POST /admin"
+   ]
+  },
+  {
+   "op": "tools/list",
+   "trace": "fd3276029b1fb70d84b83844873b396d",
+   "span": "36fc3585cbc7d990",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "fd3276029b1fb70d84b83844873b396d",
+     "span": "d4517b6777bef28c",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 2,
+   "trace_roots": [
+    "POST /admin"
+   ]
+  },
+  {
+   "op": "tools/list",
+   "trace": "d23a63fb9429e06c650018d7ec465e05",
+   "span": "e1b7ab26fe2b74d4",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "d23a63fb9429e06c650018d7ec465e05",
+     "span": "e3a0ead6b7a31c44",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 10,
+   "trace_roots": [
+    "POST /admin"
+   ]
+  },
+  {
+   "op": "tools/call lpr_no_such_tool",
+   "trace": "78f7528cfe17fa9e1f807bb0e585679d",
+   "span": "1799b9cfde1968a5",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "78f7528cfe17fa9e1f807bb0e585679d",
+     "span": "6589a9666bab937b",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 10,
+   "trace_roots": [
+    "POST /admin"
+   ]
+  },
+  {
+   "op": "tools/call list_key_aliases",
+   "trace": "de26954af43601500af52970dadc4940",
+   "span": "b79100a10bd0e380",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "de26954af43601500af52970dadc4940",
+     "span": "0f69be04bbb672e2",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 4,
+   "trace_roots": [
+    "POST /admin"
+   ]
+  },
+  {
+   "op": "tools/call add",
+   "trace": "c214a90644d74efc5315a9ccbe39f202",
+   "span": "94d5868159a562b5",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "c214a90644d74efc5315a9ccbe39f202",
+     "span": "e39d7223e88a23a7",
+     "parent_name": "POST /mcp"
+    }
+   ],
+   "trace_span_count": 19,
+   "trace_roots": [
+    "POST /mcp"
+   ]
+  },
+  {
+   "op": "tools/call add",
+   "trace": "c214a90644d74efc5315a9ccbe39f202",
+   "span": "1d488c5a3a7c1fd2",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "c214a90644d74efc5315a9ccbe39f202",
+     "span": "e39d7223e88a23a7",
+     "parent_name": "POST /mcp"
+    },
+    {
+     "ref": "FOLLOWS_FROM",
+     "trace": "2982deee83d5094dacac465a562a2002",
+     "span": "24a94114d336aafc",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 19,
+   "trace_roots": [
+    "POST /mcp"
+   ]
+  },
+  {
+   "op": "tools/call add",
+   "trace": "2195de2ab103ad8d4926fcd4f8800915",
+   "span": "ee72f3b3483c94aa",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "2195de2ab103ad8d4926fcd4f8800915",
+     "span": "c1c41b4b0b03a503",
+     "parent_name": "POST /mcp"
+    },
+    {
+     "ref": "FOLLOWS_FROM",
+     "trace": "bb3c06ab7178fcde23d47cbe4dcb0edc",
+     "span": "333f72d10db0af3d",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 19,
+   "trace_roots": [
+    "POST /mcp"
+   ]
+  },
+  {
+   "op": "tools/call add",
+   "trace": "2195de2ab103ad8d4926fcd4f8800915",
+   "span": "e5c587e3bf91489d",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "2195de2ab103ad8d4926fcd4f8800915",
+     "span": "c1c41b4b0b03a503",
+     "parent_name": "POST /mcp"
+    }
+   ],
+   "trace_span_count": 19,
+   "trace_roots": [
+    "POST /mcp"
+   ]
+  }
+ ],
+ "lpr4-X9-head-yaml": [
+  {
+   "op": "tools/call list_budgets",
+   "trace": "a98b2d4aedb4640d9419767e100b814e",
+   "span": "f5715214f551efdd",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "a98b2d4aedb4640d9419767e100b814e",
+     "span": "7fa36bfa3987bd85",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 21,
+   "trace_roots": [
+    "POST /admin"
+   ]
+  },
+  {
+   "op": "tools/call list_budgets",
+   "trace": "ecc274c35b1ac96d116c84a68b4b9b79",
+   "span": "5d95e3c8044db328",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "ecc274c35b1ac96d116c84a68b4b9b79",
+     "span": "7af1b53950101486",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 21,
+   "trace_roots": [
+    "POST /admin"
+   ]
+  },
+  {
+   "op": "tools/call list_budgets",
+   "trace": "e02cc39bf2696d31176dbcab7be314a4",
+   "span": "7a15fb3124765f5c",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "e02cc39bf2696d31176dbcab7be314a4",
+     "span": "04f8b6961e90ec9d",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 21,
+   "trace_roots": [
+    "POST /admin"
+   ]
+  },
+  {
+   "op": "tools/list",
+   "trace": "831bf22f8319f71e8304f1ce04643ec3",
+   "span": "2f654a65def1ee0b",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "831bf22f8319f71e8304f1ce04643ec3",
+     "span": "4c42ec806b62eeb7",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 10,
+   "trace_roots": [
+    "POST /admin"
+   ]
+  },
+  {
+   "op": "tools/list",
+   "trace": "06cde0c1d46d9369c048f922ca592395",
+   "span": "9013c27ff142d0e4",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "06cde0c1d46d9369c048f922ca592395",
+     "span": "77d495a288e9a2f7",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 10,
+   "trace_roots": [
+    "POST /admin"
+   ]
+  },
+  {
+   "op": "tools/list",
+   "trace": "b3791adc6211e12ade6d30398a914d2b",
+   "span": "035a7d2abe2330a1",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "b3791adc6211e12ade6d30398a914d2b",
+     "span": "56a19a0fcd8c6357",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 2,
+   "trace_roots": [
+    "POST /admin"
+   ]
+  },
+  {
+   "op": "tools/call lpr_no_such_tool",
+   "trace": "e24915cd067df10bedeb376c5f9d9094",
+   "span": "a6c57aa7f9cb5d57",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "e24915cd067df10bedeb376c5f9d9094",
+     "span": "d52e764460b9c8bd",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 10,
+   "trace_roots": [
+    "POST /admin"
+   ]
+  },
+  {
+   "op": "tools/call list_key_aliases",
+   "trace": "be8e8a245fad38ac39a17b667864e440",
+   "span": "74bdbf77bc2fecd6",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "be8e8a245fad38ac39a17b667864e440",
+     "span": "c9be832d96c49f5d",
+     "parent_name": "POST /admin"
+    }
+   ],
+   "trace_span_count": 4,
+   "trace_roots": [
+    "POST /admin"
+   ]
+  },
+  {
+   "op": "tools/call add",
+   "trace": "fc0d158f0b73ef22ff3f83e3389a4404",
+   "span": "17a2886825867eb7",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "fc0d158f0b73ef22ff3f83e3389a4404",
+     "span": "9bff9b600eb4c33b",
+     "parent_name": "POST /mcp"
+    }
+   ],
+   "trace_span_count": 19,
+   "trace_roots": [
+    "POST /mcp"
+   ]
+  },
+  {
+   "op": "tools/call add",
+   "trace": "fc0d158f0b73ef22ff3f83e3389a4404",
+   "span": "d1cd4ab90848d11e",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "fc0d158f0b73ef22ff3f83e3389a4404",
+     "span": "9bff9b600eb4c33b",
+     "parent_name": "POST /mcp"
+    },
+    {
+     "ref": "FOLLOWS_FROM",
+     "trace": "442cb416b0250905fefb9e505329614e",
+     "span": "b94140552fb8a78b",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 19,
+   "trace_roots": [
+    "POST /mcp"
+   ]
+  },
+  {
+   "op": "tools/call add",
+   "trace": "5e54598971b32252f3e0d99c095f463c",
+   "span": "ec3c9c0d5980d29d",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "5e54598971b32252f3e0d99c095f463c",
+     "span": "8e41a3cb253a2f8b",
+     "parent_name": "POST /mcp"
+    }
+   ],
+   "trace_span_count": 19,
+   "trace_roots": [
+    "POST /mcp"
+   ]
+  },
+  {
+   "op": "tools/call add",
+   "trace": "5e54598971b32252f3e0d99c095f463c",
+   "span": "8f1ba03c661605e9",
+   "parent": [
+    {
+     "ref": "CHILD_OF",
+     "trace": "5e54598971b32252f3e0d99c095f463c",
+     "span": "8e41a3cb253a2f8b",
+     "parent_name": "POST /mcp"
+    },
+    {
+     "ref": "FOLLOWS_FROM",
+     "trace": "9dabc926ec688c572fd72fc9f553e199",
+     "span": "bd3cc0b12744c1bd",
+     "parent_name": "<not in this trace>"
+    }
+   ],
+   "trace_span_count": 19,
+   "trace_roots": [
+    "POST /mcp"
+   ]
+  }
+ ]
+}

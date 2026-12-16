@@ -1,0 +1,3 @@
+-- 0 differing cells of 126
+-- affinity V9-base-off: {'s_aff_': {}, 's_aff_ct': {}, 's_affh_': {}}
+-- affinity V9-head-off: {'s_aff_': {}, 's_aff_ct': {}, 's_affh_': {}}

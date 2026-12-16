@@ -1,0 +1,49 @@
+=== X9 setup 00:37:09
+mcp-upstream OK
+blackhole OK
+fail500 OK
+ddsink OK
+sentrysink OK
+rec-anthropic OK
+rec-openai OK
+rec-cursor OK
+rec-mcp OK
+rec-openai2 OK
+rec-mcp2 OK
+rec-mcp3 OK
+a2a1 OK
+a2a2 OK
+rec-mcp4 OK
+rec-mcp5 OK
+a2a3 OK
+a2a4 OK
+plugin-echo OK
+mcp-upstream 1808825
+blackhole 1808826
+fail500 1808828
+ddsink 1808836
+sentrysink 1808838
+rec-anthropic 1808839
+rec-openai 1808887
+rec-cursor 1808908
+rec-mcp 1808917
+rec-openai2 1808922
+rec-mcp2 1808923
+rec-mcp3 1808924
+a2a1 1808925
+a2a2 1808926
+rec-mcp4 1808928
+rec-mcp5 1808932
+a2a3 1808949
+a2a4 1808950
+plugin-echo 1808964
+phase X9-base exit=0 00:47:51
+phase X9-a807-on exit=0 00:55:14
+phase X9-head-off exit=0 01:00:51
+phase X9-head-false exit=0 01:06:08
+phase X9-head-on exit=0 01:11:43
+phase X9-head-yaml exit=0 01:16:42
+phase X9-V1-base-on exit=0 01:21:19
+phase X9-V1-head-on exit=0 01:25:58
+final tree check: []
+X9-DONE

@@ -1,0 +1,3 @@
+-- 0 differing cells of 46
+-- affinity X9-head-on: {'s_aff_': {'openai': 3, 'openai2': 5}, 's_aff_ct': {'openai': 1, 'openai2': 3}, 's_affh_': {'openai': 8}}
+-- affinity X9-head-yaml: {'s_aff_': {'openai': 3, 'openai2': 5}, 's_aff_ct': {'openai': 2, 'openai2': 2}, 's_affh_': {'openai': 8}}

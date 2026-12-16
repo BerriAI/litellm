@@ -1,0 +1,206 @@
+=== phase A9-head-false side=head flag=false cfg=/home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/.cvm-out/lpr/rb4b9/config.yaml workers=4 ddtrace=0 23:23:43 pwd=/home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/.cvm-out/lpr/rb4b9
+head symbols: named_trace=1 mount=1 relay=1 preserving=3 plugin=2 admin=2
+dd_otel=None side=head flag=false label=A9-head-false pid=1277814 litellm=/home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/litellm/__init__.py probe_ddtrace=no-ddtrace workers_started=4 startup_complete=4
+--- /home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/.cvm-out/lpr/rb4b9/drive_sess.py mode=[] 23:25:03
+[A9-head-false] s_chat: 200 up=[openai:None] 1.43s
+[A9-head-false] s_chat_tp: 200 up=[openai:None] 1.36s
+[A9-head-false] s_chat_master: 200 up=[openai:None] 1.4s
+[A9-head-false] s_msgs: 200 up=[openai:None] 1.64s
+[A9-head-false] s_msgs_tp: 200 up=[openai:None] 1.45s
+[A9-head-false] s_resp: 200 up=[openai:None] 1.3s
+[A9-head-false] s_hdr: 200 up=[openai:None] 1.37s
+[A9-head-false] s_meta: 200 up=[openai:None] 1.08s
+[A9-head-false] s_meta_same: 200 up=[openai:None] 1.26s
+[A9-head-false] s_msgs_meta: 200 up=[openai:None] 1.25s
+[A9-head-false] s_child: 200 up=[openai:None] 1.43s
+[A9-head-false] s_child_same: 200 up=[openai:None] 1.32s
+[A9-head-false] s_child_none: 200 up=[openai:None] 1.1s
+[A9-head-false] s_child_msgs: 200 up=[openai:None] 1.18s
+[A9-head-false] s_none: 200 up=[openai:None] 1.28s
+[A9-head-false] s_none_tp: 200 up=[openai:None] 1.23s
+[A9-head-false] s_bag_nosess: 200 up=[openai:None] 1.33s
+[A9-head-false] s_multi: 200 up=[openai:None] 1.34s
+[A9-head-false] s_prop: 200 up=[openai:None] 1.27s
+[A9-head-false] s_pct: 200 up=[openai:None] 1.17s
+[A9-head-false] s_long: 200 up=[openai:None] 1.29s
+[A9-head-false] s_empty: 200 up=[openai:None] 1.18s
+[A9-head-false] s_spaces: 200 up=[openai:None] 1.09s
+[A9-head-false] s_badchars: 200 up=[openai:None] 1.16s
+[A9-head-false] s_unauth: 401 up=[] 0.63s
+[A9-head-false] s_stream: 200 up=[openai:None] 1.95s
+[A9-head-false] s_dup: 200 up=[openai:None] 1.09s
+[A9-head-false] s_dup2: 200 up=[openai:None] 1.12s
+[A9-head-false] s_aff_0: 200 up=[openai:None] 1.72s
+[A9-head-false] s_aff_1: 200 up=[openai:None] 1.83s
+[A9-head-false] s_aff_2: 200 up=[openai:None] 1.49s
+[A9-head-false] s_aff_3: 200 up=[openai:None] 1.04s
+[A9-head-false] s_aff_4: 200 up=[openai:None] 1.11s
+[A9-head-false] s_aff_5: 200 up=[openai:None] 1.16s
+[A9-head-false] s_aff_6: 200 up=[openai:None] 1.33s
+[A9-head-false] s_aff_7: 200 up=[openai:None] 1.46s
+[A9-head-false] s_aff_ct0: 200 up=[openai:None] 1.37s
+[A9-head-false] s_aff_ct1: 200 up=[openai:None] 0.81s
+[A9-head-false] s_aff_ct2: 200 up=[openai:None] 0.85s
+[A9-head-false] s_aff_ct3: 200 up=[openai:None] 1.03s
+[A9-head-false] s_affh_0: 200 up=[openai2:None] 1.66s
+[A9-head-false] s_affh_1: 200 up=[openai2:None] 1.13s
+[A9-head-false] s_affh_2: 200 up=[openai2:None] 1.66s
+[A9-head-false] s_affh_3: 200 up=[openai2:None] 1.2s
+[A9-head-false] s_affh_4: 200 up=[openai2:None] 1.85s
+[A9-head-false] s_affh_5: 200 up=[openai2:None] 1.83s
+[A9-head-false] s_affh_6: 200 up=[openai2:None] 1.41s
+[A9-head-false] s_affh_7: 200 up=[openai2:None] 1.32s
+[A9-head-false] s_a2a: 200 up=[a2a1:'lpr.a2astatic=op',a2a1:'lpr.a2astatic=op'] 1.17s
+[A9-head-false] t_chat: 200 up=[openai:None] 1.5s
+[A9-head-false] t_chat_dev: 200 up=[openai:None] 1.3s
+[A9-head-false] t_msgs: 200 up=[openai:None] 1.62s
+[A9-head-false] t_resp: 200 up=[openai:None] 1.48s
+[A9-head-false] t_relay: 200 up=[openai:'lpr.proj=relay,lpr.env=prod'] 1.22s
+[A9-head-false] q_with: 200 up=[openai:None] 1.27s
+[A9-head-false] q_without: 200 up=[openai:None] 1.21s
+[A9-head-false] q_none: 200 up=[openai:None] 1.4s
+[A9-head-false] q_msgs_with: 200 up=[openai:None] 1.39s
+[A9-head-false] q_relay_with: 200 up=[openai:'lpr.req=yes'] 1.33s
+[A9-head-false] q_relay_without: 200 up=[openai:'lpr.proj=q'] 1.41s
+[A9-head-false] q_relay_xpass: 200 up=[openai:'lpr.req=yes'] 1.3s
+[A9-head-false] t_stream: 200 up=[openai:None] 2.0s
+[A9-head-false] r_forward: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.15s
+[A9-head-false] r_forward_notp: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.11s
+[A9-head-false] r_xpass: 200 up=[openai:'lpr.xpass=1,session.id=lpr-sid-xpass'] 1.3s
+[A9-head-false] r_xpass_only: 200 up=[openai:'lpr.xpass=1,session.id=lpr-sid-xpass'] 1.41s
+[A9-head-false] r_xpass_same: 200 up=[openai:'lpr.xpass=1,session.id=lpr-sid-xpass'] 1.17s
+[A9-head-false] r_hdrbag: 200 up=[openai:'lpr.op=route'] 1.32s
+[A9-head-false] r_hdrbag_none: 200 up=[openai:'lpr.op=route'] 1.12s
+[A9-head-false] r_hdrbag_same: 200 up=[openai:'lpr.op=route'] 1.15s
+[A9-head-false] r_hdrbag_xpass: 200 up=[openai:'lpr.xpass=1,session.id=lpr-sid-xpass'] 1.08s
+[A9-head-false] r_plainhdr: 200 up=[openai:'lpr.op=plainroute'] 1.41s
+[A9-head-false] r_plainhdr_same: 200 up=[openai:'lpr.op=plainroute'] 1.21s
+[A9-head-false] r_plain: 200 up=[openai:None] 1.07s
+[A9-head-false] r_plain_xpass: 200 up=[openai:'lpr.xpass=1,session.id=lpr-sid-xpass'] 1.22s
+[A9-head-false] r_preserve: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.2s
+[A9-head-false] r_preserve_xpass: 200 up=[openai:'lpr.xpass=1,session.id=lpr-sid-xpass'] 1.12s
+[A9-head-false] r_upper: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.07s
+[A9-head-false] r_hostile_long: 200 up=[openai:'lpr.caller=1,lpr.long=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz] 1.2s
+[A9-head-false] r_hostile_malformed: 200 up=[openai:'=;;,%zz,,a==b,=x,key with space=1,lpr.caller=1;prop=1'] 1.11s
+[A9-head-false] r_tp_only: 200 up=[openai:None] 1.27s
+[A9-head-false] r_hdrtp_same: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.31s
+[A9-head-false] r_hdrtp_diff: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.35s
+[A9-head-false] r_plainhdrtp_same: 200 up=[openai:None] 1.24s
+[A9-head-false] r_plainhdrtp_diff: 200 up=[openai:None] 1.32s
+[A9-head-false] r_hdrtpts_same: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.56s
+[A9-head-false] r_hdrtpts_samets_diff: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.22s
+[A9-head-false] r_hdrtpts_same_nots: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.29s
+[A9-head-false] r_hdrtpts_diff: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.35s
+[A9-head-false] r_hdrtpts_none: 200 up=[openai:None] 1.25s
+[A9-head-false] r_plainhdrtpts_same: 200 up=[openai:None] 1.12s
+[A9-head-false] r_plainhdrtpts_samets_diff: 200 up=[openai:None] 1.19s
+[A9-head-false] r_plainhdrtpts_same_nots: 200 up=[openai:None] 1.11s
+[A9-head-false] r_plainhdrtpts_diff: 200 up=[openai:None] 1.17s
+[A9-head-false] r_plainhdrtpts_none: 200 up=[openai:None] 1.23s
+[A9-head-false] r_hdrtpts_xpass: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.57s
+[A9-head-false] r_hdrtpts_malformed: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.12s
+[A9-head-false] r_hdrtp_same_ts: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.02s
+[A9-head-false] r_hdrtp_none: 200 up=[openai:None] 1.18s
+[A9-head-false] r_plainhdrtp_same_ts: 200 up=[openai:None] 1.1s
+[A9-head-false] r_hdrts_tpts: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.09s
+[A9-head-false] r_hdrts_tp: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.24s
+[A9-head-false] r_hdrts_ts: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.16s
+[A9-head-false] r_hdrts_none: 200 up=[openai:None] 1.51s
+[A9-head-false] r_plainhdrts_tpts: 200 up=[openai:None] 1.23s
+[A9-head-false] r_plainhdrts_tp: 200 up=[openai:None] 1.13s
+[A9-head-false] r_plainhdrts_ts: 200 up=[openai:None] 1.03s
+[A9-head-false] r_plainhdrts_none: 200 up=[openai:None] 1.29s
+[A9-head-false] r_forward_ts: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.25s
+[A9-head-false] r_forward_tsonly: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.28s
+[A9-head-false] r_forward_ts_malformed: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.19s
+[A9-head-false] r_plain_ts: 200 up=[openai:None] 1.15s
+[A9-head-false] r_preserve_ts: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.17s
+[A9-head-false] r_preserve_hdr_upper: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.15s
+[A9-head-false] r_xpass_tp_own: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.31s
+[A9-head-false] r_xpass_tp_own_ts: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.11s
+[A9-head-false] r_xpass_tp_other: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.14s
+[A9-head-false] r_xpass_tp_other_ts: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.21s
+[A9-head-false] r_xpass_tp_only: 200 up=[openai:None] 1.25s
+[A9-head-false] r_xpass_ts_only: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.52s
+[A9-head-false] r_plain_xpass_tp_own: 200 up=[openai:None] 1.07s
+[A9-head-false] r_plain_xpass_tp_other: 200 up=[openai:None] 1.21s
+[A9-head-false] r_preserve_xpass_tp: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.13s
+[A9-head-false] r_anthropic_ts: 400 up=[anthropic:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.04s
+[A9-head-false] r_anthropic_xpass_tp_own: 400 up=[anthropic:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.83s
+[A9-head-false] r_anthropic_xpass_tp_other: 400 up=[anthropic:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.82s
+[A9-head-false] r_dup_ts: 200 up=[openai:None] 1.12s
+[A9-head-false] r_preserve_dup_ts: 200 up=[openai:None] 1.22s
+[A9-head-false] r_cursor_ts: 401 up=[cursor:None] 0.9s
+[A9-head-false] r_stream: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.96s
+[A9-head-false] r_dup: 200 up=[openai:'lpr.dup=first'] 1.0s
+[A9-head-false] r_nonascii: 500 up=[] 0.67s
+[A9-head-false] r_anthropic: 400 up=[anthropic:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.84s
+[A9-head-false] r_anthropic_xpass: 400 up=[anthropic:'lpr.xpass=1,session.id=lpr-sid-xpass'] 0.84s
+[A9-head-false] r_anthropic_none: 400 up=[anthropic:None] 0.87s
+[A9-head-false] r_anthropic_nonascii: 500 up=[] 0.68s
+[A9-head-false] r_cursor: 401 up=[cursor:None] 1.9s
+[A9-head-false] m_extra_rest: 200 up=[mcp2:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team',mcp2:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team',mcp2:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team',mcp2:'lpr.caller=1,us] 0.92s
+[A9-head-false] m_static_rest: 200 up=[mcp3:'lpr.mcpstatic=op',mcp3:'lpr.mcpstatic=op',mcp3:'lpr.mcpstatic=op',mcp3:'lpr.mcpstatic=op'] 0.75s
+[A9-head-false] m_echo_rest: 200 up=[mcp:None,mcp:None,mcp:None,mcp:None] 0.76s
+[A9-head-false] m_extra_rpc: 200 up=[mcp2:None,mcp2:None,mcp2:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team',mcp2:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team',mcp2:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team',m] 0.93s
+[A9-head-false] m_static_rpc: 200 up=[mcp3:'lpr.mcpstatic=op',mcp3:'lpr.mcpstatic=op',mcp3:'lpr.mcpstatic=op',mcp3:'lpr.mcpstatic=op',mcp3:'lpr.mcpstatic=op',mcp3:'lpr.mcpstatic=op'] 0.91s
+[A9-head-false] m_extra_rpc_none: 200 up=[mcp2:None,mcp2:None,mcp2:None,mcp2:None,mcp2:None,mcp2:None] 0.91s
+[A9-head-false] a_static: 200 up=[a2a1:'lpr.a2astatic=op',a2a1:'lpr.a2astatic=op'] 0.65s
+[A9-head-false] a_extra: 200 up=[a2a2:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team',a2a2:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.65s
+[A9-head-false] a_static_none: 200 up=[a2a1:'lpr.a2astatic=op',a2a1:'lpr.a2astatic=op'] 0.65s
+[A9-head-false] m_tpx_rest: 200 up=[mcp4:None,mcp4:None,mcp4:None,mcp4:None] 0.76s
+[A9-head-false] m_tps_rest: 200 up=[mcp5:None,mcp5:None,mcp5:None,mcp5:None] 0.76s
+[A9-head-false] m_tps_rest_same: 200 up=[mcp5:None,mcp5:None,mcp5:None,mcp5:None] 0.75s
+[A9-head-false] m_tpx_rest_none: 200 up=[mcp4:None,mcp4:None,mcp4:None,mcp4:None] 0.76s
+[A9-head-false] m_tpx_rpc: 200 up=[mcp4:None,mcp4:None,mcp4:None,mcp4:None,mcp4:None,mcp4:None] 0.95s
+[A9-head-false] m_tps_rpc: 200 up=[mcp5:None,mcp5:None,mcp5:None,mcp5:None,mcp5:None,mcp5:None] 0.98s
+[A9-head-false] m_tps_rpc_same: 200 up=[mcp5:None,mcp5:None,mcp5:None,mcp5:None,mcp5:None,mcp5:None] 0.99s
+[A9-head-false] a_tpstatic: 200 up=[a2a3:None,a2a3:None] 0.66s
+[A9-head-false] a_tpstatic_same: 200 up=[a2a3:None,a2a3:None] 0.65s
+[A9-head-false] a_tpstatic_none: 200 up=[a2a3:None,a2a3:None] 0.65s
+[A9-head-false] a_tpextra: 200 up=[a2a4:None,a2a4:None] 0.65s
+[A9-head-false] a_tpextra_none: 200 up=[a2a4:None,a2a4:None] 0.65s
+[A9-head-false] r_preservenf: 200 up=[openai:None] 1.29s
+[A9-head-false] r_preservenf_xpass: 200 up=[openai:'lpr.xpass=1,session.id=lpr-sid-xpass'] 1.23s
+[A9-head-false] r_preservebag: 200 up=[openai:'lpr.op=preserve'] 1.3s
+[A9-head-false] r_preservebag_same: 200 up=[openai:'lpr.op=preserve'] 1.28s
+[A9-head-false] r_preserve_xpass_only: 200 up=[openai:'lpr.xpass=1,session.id=lpr-sid-xpass'] 1.29s
+[A9-head-false] r_preserve_notp: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.09s
+[A9-head-false] p_plug_full: 200 up=[plugin:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.63s
+[A9-head-false] p_plug_none: 200 up=[plugin:None] 0.62s
+[A9-head-false] p_plug_get: 200 up=[plugin:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.62s
+[A9-head-false] p_plug_bagonly: 200 up=[plugin:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.62s
+[A9-head-false] p_plug_upper: 200 up=[plugin:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.62s
+[A9-head-false] p_plug_nonadmin: 401 up=[] 0.64s
+[A9-head-false] p_plug_missing: 404 up=[] 0.61s
+[A9-head-false] p_plug_dup: 200 up=[plugin:'lpr.dup=second'] 0.62s
+[A9-head-false] x_admin_list: 403 up=[] 0.7s
+[A9-head-false] x_admin_list_meta: 403 up=[] 0.69s
+[A9-head-false] x_admin_call: 403 up=[] 0.68s
+[A9-head-false] x_admin_call_meta: 403 up=[] 0.73s
+[A9-head-false] x_admin_call_meta_nohttp: 403 up=[] 0.7s
+[A9-head-false] x_admin_bad: 403 up=[] 0.7s
+[A9-head-false] x_admin_user: 200 up=[] 9.28s
+[A9-head-false] m_meta_rpc: 200 up=[mcp:None,mcp:None,mcp:None,mcp:None,mcp:None,mcp:None] 0.97s
+[A9-head-false] m_meta_rpc_nohttp: 200 up=[mcp:None,mcp:None,mcp:None,mcp:None,mcp:None,mcp:None] 0.95s
+[A9-head-false] after_alive: 200 up=[openai:None] 1.3s
+[A9-head-false] wrote /home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/.cvm-out/lpr/rb4b9/result-A9-head-false-drive_sess.json
+--- /home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/.cvm-out/lpr/rb4b9/drive_sess.py exit=0 23:31:31
+shutdown: SIGTERM to master 1277814 at 23:31:31
+shutdown: process group exited in 35s
+restore: status=[]
+log-summary A9-head-false:
+  Failed to detach context                      0
+  was created in a different Context            0
+  Token has already been used                   0
+  Traceback (most recent call last)             7
+  Setting attribute on ended span               0
+  Waiting for application shutdown              4
+  Application shutdown complete                 4
+  Application startup complete                  4
+  Started server process                        4
+  Exception in ASGI application                 0
+  lifespan                                      0
+  Skipping OTel V2 FastAPI instrumentation      0
+  Skipping FastAPI instrumentation              0
+  ctxerr probe lines                            600

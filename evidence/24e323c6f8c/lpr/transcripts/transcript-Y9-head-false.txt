@@ -1,0 +1,265 @@
+# Y9-head-false: per-cell transcripts (driver drive_sess.py, recorders recorder.py / plugin_echo.py / a2a_agent.py)
+
+## p_plug_bagonly  status=200  traceresponse=00-a2d1d6d9fa64b75cd2b0e3af9d5b7c53-6ee7b2c91e0c8cf5-03  x-litellm-call-id=None  proxy_trace=a2d1d6d9fa64b75cd2b0e3af9d5b7c53
+   caller context: {"tracestate": null}
+> POST /plugin-proxy/lprplug/v1/echo
+>   Authorization: <redacted len=64>
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"lpr": "p_plug_bagonly"}
+< upstream #0 plugin POST /v1/echo
+<   host: 127.0.0.1:15937
+<   connection: keep-alive
+<   accept: */*
+<   accept-encoding: gzip, deflate, zstd
+<   user-agent: python-httpx/0.28.1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-length: 24
+<   content-type: application/json
+<   authorization: <redacted len=35>
+<   x-litellm-user-id: default_user_id
+<   x-litellm-user-role: proxy_admin
+
+## p_plug_dup  status=200  traceresponse=00-c40399ff86c101369f098bc3800200aa-791a04afc70385a9-01  x-litellm-call-id=None  proxy_trace=c40399ff86c101369f098bc3800200aa
+   caller context: {"span": "10a3a7727d9ba048", "trace": "c40399ff86c101369f098bc3800200aa", "traceparent": "00-c40399ff86c101369f098bc3800200aa-10a3a7727d9ba048-01", "tracestate": "lprdup=first|lprdup=second"}
+> POST /plugin-proxy/lprplug/v1/echo
+>   Authorization: <redacted len=64>
+>   traceparent: 00-c40399ff86c101369f098bc3800200aa-10a3a7727d9ba048-01
+>   tracestate: lprdup=first
+>   tracestate: lprdup=second
+>   baggage: lpr.dup=first
+>   baggage: lpr.dup=second
+>   body: {"lpr": "p_plug_dup"}
+< upstream #0 plugin POST /v1/echo
+<   host: 127.0.0.1:15937
+<   connection: keep-alive
+<   accept: */*
+<   accept-encoding: gzip, deflate, zstd
+<   user-agent: python-httpx/0.28.1
+<   traceparent: 00-c40399ff86c101369f098bc3800200aa-10a3a7727d9ba048-01
+<   tracestate: lprdup=second
+<   baggage: lpr.dup=second
+<   content-length: 20
+<   content-type: application/json
+<   authorization: <redacted len=35>
+<   x-litellm-user-id: default_user_id
+<   x-litellm-user-role: proxy_admin
+
+## p_plug_full  status=200  traceresponse=00-fbb7b04c86b742ba1de5ae54d3faf529-cad7cd87f9c166ba-01  x-litellm-call-id=None  proxy_trace=fbb7b04c86b742ba1de5ae54d3faf529
+   caller context: {"span": "3008c0b5680f6272", "trace": "fbb7b04c86b742ba1de5ae54d3faf529", "traceparent": "00-fbb7b04c86b742ba1de5ae54d3faf529-3008c0b5680f6272-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /plugin-proxy/lprplug/v1/echo?q=1
+>   Authorization: <redacted len=64>
+>   traceparent: 00-fbb7b04c86b742ba1de5ae54d3faf529-3008c0b5680f6272-01
+>   tracestate: lprcaller=c1,vendor=v1
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   x-lpr-custom: keep-me
+>   x-pass-baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+>   body: {"lpr": "p_plug_full"}
+< upstream #0 plugin POST /v1/echo?q=1
+<   host: 127.0.0.1:15937
+<   connection: keep-alive
+<   accept: */*
+<   accept-encoding: gzip, deflate, zstd
+<   user-agent: python-httpx/0.28.1
+<   traceparent: 00-fbb7b04c86b742ba1de5ae54d3faf529-3008c0b5680f6272-01
+<   tracestate: lprcaller=c1,vendor=v1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   x-lpr-custom: keep-me
+<   x-pass-baggage: lpr.xpass=1,session.id=lpr-sid-xpass
+<   content-length: 21
+<   content-type: application/json
+<   authorization: <redacted len=35>
+<   x-litellm-user-id: default_user_id
+<   x-litellm-user-role: proxy_admin
+
+## p_plug_get  status=200  traceresponse=00-e397fc758eac561cc73f874e865ea137-a95d1b6ce77f57c3-01  x-litellm-call-id=None  proxy_trace=e397fc758eac561cc73f874e865ea137
+   caller context: {"span": "093ec0c9612740a8", "trace": "e397fc758eac561cc73f874e865ea137", "traceparent": "00-e397fc758eac561cc73f874e865ea137-093ec0c9612740a8-01", "tracestate": null}
+> GET /plugin-proxy/lprplug/status?x=2
+>   Authorization: <redacted len=64>
+>   traceparent: 00-e397fc758eac561cc73f874e865ea137-093ec0c9612740a8-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+< upstream #0 plugin GET /status?x=2
+<   host: 127.0.0.1:15937
+<   connection: keep-alive
+<   accept: */*
+<   accept-encoding: gzip, deflate, zstd
+<   user-agent: python-httpx/0.28.1
+<   traceparent: 00-e397fc758eac561cc73f874e865ea137-093ec0c9612740a8-01
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   authorization: <redacted len=35>
+<   x-litellm-user-id: default_user_id
+<   x-litellm-user-role: proxy_admin
+
+## p_plug_get_none  status=200  traceresponse=00-b7fbcb8e1c8d938d13aca9c999599049-5c781b3ae2c2a205-03  x-litellm-call-id=None  proxy_trace=b7fbcb8e1c8d938d13aca9c999599049
+   caller context: {"tracestate": null}
+> GET /plugin-proxy/lprplug/status
+>   Authorization: <redacted len=64>
+< upstream #0 plugin GET /status
+<   host: 127.0.0.1:15937
+<   connection: keep-alive
+<   accept: */*
+<   accept-encoding: gzip, deflate, zstd
+<   user-agent: python-httpx/0.28.1
+<   authorization: <redacted len=35>
+<   x-litellm-user-id: default_user_id
+<   x-litellm-user-role: proxy_admin
+
+## p_plug_missing  status=404  traceresponse=00-c27d088fc53c37485a8530f1ce4f2786-4daa812c7e7325d4-01  x-litellm-call-id=None  proxy_trace=c27d088fc53c37485a8530f1ce4f2786
+   caller context: {"span": "12b831c05070dd9f", "trace": "c27d088fc53c37485a8530f1ce4f2786", "traceparent": "00-c27d088fc53c37485a8530f1ce4f2786-12b831c05070dd9f-01", "tracestate": null}
+> POST /plugin-proxy/lprnope/v1/echo
+>   Authorization: <redacted len=64>
+>   traceparent: 00-c27d088fc53c37485a8530f1ce4f2786-12b831c05070dd9f-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"lpr": "x"}
+< no upstream request recorded
+
+## p_plug_nonadmin  status=401  traceresponse=00-7c80f94aadbd87c758ca1b64abfbdd6b-bc085a83f96a8bbc-01  x-litellm-call-id=None  proxy_trace=7c80f94aadbd87c758ca1b64abfbdd6b
+   caller context: {"span": "1b1b1fc94fc65a99", "trace": "7c80f94aadbd87c758ca1b64abfbdd6b", "traceparent": "00-7c80f94aadbd87c758ca1b64abfbdd6b-1b1b1fc94fc65a99-01", "tracestate": null}
+> POST /plugin-proxy/lprplug/v1/echo
+>   Authorization: <redacted len=32>
+>   traceparent: 00-7c80f94aadbd87c758ca1b64abfbdd6b-1b1b1fc94fc65a99-01
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"lpr": "x"}
+   error: Authentication Error, Only proxy admin can be used to generate, delete, update info for new keys/users/teams. Route=/plugin-proxy/lprplug/v1/echo. Your role=unknown. Your user_id=*******
+< no upstream request recorded
+
+## p_plug_none  status=200  traceresponse=00-3cb80ea89c3cbccff801fe68a8b3314f-6d62b42fb0030e8b-03  x-litellm-call-id=None  proxy_trace=3cb80ea89c3cbccff801fe68a8b3314f
+   caller context: {"tracestate": null}
+> POST /plugin-proxy/lprplug/v1/echo
+>   Authorization: <redacted len=64>
+>   x-lpr-custom: keep-me
+>   body: {"lpr": "p_plug_none"}
+< upstream #0 plugin POST /v1/echo
+<   host: 127.0.0.1:15937
+<   connection: keep-alive
+<   accept: */*
+<   accept-encoding: gzip, deflate, zstd
+<   user-agent: python-httpx/0.28.1
+<   x-lpr-custom: keep-me
+<   content-length: 21
+<   content-type: application/json
+<   authorization: <redacted len=35>
+<   x-litellm-user-id: default_user_id
+<   x-litellm-user-role: proxy_admin
+
+## p_plug_tp_malformed  status=200  traceresponse=00-632cdceb0492ed693b9aafa79a98c32c-42169c4c27d9b2b4-03  x-litellm-call-id=None  proxy_trace=632cdceb0492ed693b9aafa79a98c32c
+   caller context: {"tracestate": null}
+> POST /plugin-proxy/lprplug/v1/echo
+>   Authorization: <redacted len=64>
+>   traceparent: not-a-traceparent
+>   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"lpr": "p_plug_tp_malformed"}
+< upstream #0 plugin POST /v1/echo
+<   host: 127.0.0.1:15937
+<   connection: keep-alive
+<   accept: */*
+<   accept-encoding: gzip, deflate, zstd
+<   user-agent: python-httpx/0.28.1
+<   traceparent: not-a-traceparent
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-length: 29
+<   content-type: application/json
+<   authorization: <redacted len=35>
+<   x-litellm-user-id: default_user_id
+<   x-litellm-user-role: proxy_admin
+
+## p_plug_tp_only  status=200  traceresponse=00-7c2a35446d0869ff1ac54b335a1bea0a-0bd1097245474552-01  x-litellm-call-id=None  proxy_trace=7c2a35446d0869ff1ac54b335a1bea0a
+   caller context: {"span": "cf5134bb56045297", "trace": "7c2a35446d0869ff1ac54b335a1bea0a", "traceparent": "00-7c2a35446d0869ff1ac54b335a1bea0a-cf5134bb56045297-01", "tracestate": null}
+> POST /plugin-proxy/lprplug/v1/echo
+>   Authorization: <redacted len=64>
+>   traceparent: 00-7c2a35446d0869ff1ac54b335a1bea0a-cf5134bb56045297-01
+>   body: {"lpr": "p_plug_tp_only"}
+< upstream #0 plugin POST /v1/echo
+<   host: 127.0.0.1:15937
+<   connection: keep-alive
+<   accept: */*
+<   accept-encoding: gzip, deflate, zstd
+<   user-agent: python-httpx/0.28.1
+<   traceparent: 00-7c2a35446d0869ff1ac54b335a1bea0a-cf5134bb56045297-01
+<   content-length: 24
+<   content-type: application/json
+<   authorization: <redacted len=35>
+<   x-litellm-user-id: default_user_id
+<   x-litellm-user-role: proxy_admin
+
+## p_plug_tp_unsampled  status=200  traceresponse=None  x-litellm-call-id=None  proxy_trace=None
+   caller context: {"span": "7f15068100036f04", "trace": "d7d89c71d8a1152bd22c540a90dc7fcf", "traceparent": "00-d7d89c71d8a1152bd22c540a90dc7fcf-7f15068100036f04-00", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /plugin-proxy/lprplug/v1/echo
+>   Authorization: <redacted len=64>
+>   traceparent: 00-d7d89c71d8a1152bd22c540a90dc7fcf-7f15068100036f04-00
+>   tracestate: lprcaller=c1,vendor=v1
+>   body: {"lpr": "p_plug_tp_unsampled"}
+< upstream #0 plugin POST /v1/echo
+<   host: 127.0.0.1:15937
+<   connection: keep-alive
+<   accept: */*
+<   accept-encoding: gzip, deflate, zstd
+<   user-agent: python-httpx/0.28.1
+<   traceparent: 00-d7d89c71d8a1152bd22c540a90dc7fcf-7f15068100036f04-00
+<   tracestate: lprcaller=c1,vendor=v1
+<   content-length: 29
+<   content-type: application/json
+<   authorization: <redacted len=35>
+<   x-litellm-user-id: default_user_id
+<   x-litellm-user-role: proxy_admin
+
+## p_plug_tsonly  status=200  traceresponse=00-eda6cb3d227d50b276060343e96c9734-a07a46ff76aab150-03  x-litellm-call-id=None  proxy_trace=eda6cb3d227d50b276060343e96c9734
+   caller context: {"tracestate": "lprcaller=c1,vendor=v1"}
+> POST /plugin-proxy/lprplug/v1/echo
+>   Authorization: <redacted len=64>
+>   tracestate: lprcaller=c1,vendor=v1
+>   body: {"lpr": "p_plug_tsonly"}
+< upstream #0 plugin POST /v1/echo
+<   host: 127.0.0.1:15937
+<   connection: keep-alive
+<   accept: */*
+<   accept-encoding: gzip, deflate, zstd
+<   user-agent: python-httpx/0.28.1
+<   tracestate: lprcaller=c1,vendor=v1
+<   content-length: 23
+<   content-type: application/json
+<   authorization: <redacted len=35>
+<   x-litellm-user-id: default_user_id
+<   x-litellm-user-role: proxy_admin
+
+## p_plug_upper  status=200  traceresponse=00-89317edcb421dfdda93aad0e00f87d81-8918310dcae43956-01  x-litellm-call-id=None  proxy_trace=89317edcb421dfdda93aad0e00f87d81
+   caller context: {"span": "ac2d1b9618b258aa", "trace": "89317edcb421dfdda93aad0e00f87d81", "traceparent": "00-89317edcb421dfdda93aad0e00f87d81-ac2d1b9618b258aa-01", "tracestate": "lprcaller=c1,vendor=v1"}
+> POST /plugin-proxy/lprplug/v1/echo
+>   Authorization: <redacted len=64>
+>   TRACEPARENT: 00-89317edcb421dfdda93aad0e00f87d81-ac2d1b9618b258aa-01
+>   TRACESTATE: lprcaller=c1,vendor=v1
+>   BAGGAGE: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+>   body: {"lpr": "p_plug_upper"}
+< upstream #0 plugin POST /v1/echo
+<   host: 127.0.0.1:15937
+<   connection: keep-alive
+<   accept: */*
+<   accept-encoding: gzip, deflate, zstd
+<   user-agent: python-httpx/0.28.1
+<   traceparent: 00-89317edcb421dfdda93aad0e00f87d81-ac2d1b9618b258aa-01
+<   tracestate: lprcaller=c1,vendor=v1
+<   baggage: lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team
+<   content-length: 22
+<   content-type: application/json
+<   authorization: <redacted len=35>
+<   x-litellm-user-id: default_user_id
+<   x-litellm-user-role: proxy_admin
+
+## p_plug_xpass_tp  status=200  traceresponse=00-35a2539dcbc59b86e5d57ae0aaa36caa-a6a4f0166520052e-03  x-litellm-call-id=None  proxy_trace=35a2539dcbc59b86e5d57ae0aaa36caa
+   caller context: {"span": "13af94f3f39ecf20", "trace": "0f6d34a08638b7594d7e0a5a36e9af3f", "traceparent": "00-0f6d34a08638b7594d7e0a5a36e9af3f-13af94f3f39ecf20-01", "tracestate": null}
+> POST /plugin-proxy/lprplug/v1/echo
+>   Authorization: <redacted len=64>
+>   x-pass-traceparent: 00-0f6d34a08638b7594d7e0a5a36e9af3f-13af94f3f39ecf20-01
+>   body: {"lpr": "p_plug_xpass_tp"}
+< upstream #0 plugin POST /v1/echo
+<   host: 127.0.0.1:15937
+<   connection: keep-alive
+<   accept: */*
+<   accept-encoding: gzip, deflate, zstd
+<   user-agent: python-httpx/0.28.1
+<   x-pass-traceparent: 00-0f6d34a08638b7594d7e0a5a36e9af3f-13af94f3f39ecf20-01
+<   content-length: 25
+<   content-type: application/json
+<   authorization: <redacted len=35>
+<   x-litellm-user-id: default_user_id
+<   x-litellm-user-role: proxy_admin
+

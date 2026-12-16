@@ -1,0 +1,3 @@
+-- 0 differing cells of 15
+-- affinity Y9-fff0-unset: {'s_aff_': {}, 's_aff_ct': {}, 's_affh_': {}}
+-- affinity Y9-head-unset: {'s_aff_': {}, 's_aff_ct': {}, 's_affh_': {}}

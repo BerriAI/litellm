@@ -1,0 +1,31 @@
+== p_plug_dup  differs in ['plugin_raw_headers', 'upstream']
+           X9-a807-on: plugin_raw_headers = [[["host", "127.0.0.1:15937"], ["connection", "keep-alive"], ["accept", "*/*"], ["accept-encoding", "gzip, deflate, zstd"], ["user-agent", "python-httpx/0.28.1"], ["traceparent", "<caller-traceparent>"], ["tracestate", "lprdup=second"], ["baggage", "lpr.dup=second"], ["content-length", "20"], ["content-type", "application/json"], ["authorization", "<redacted len=35>"], ["x-litellm-user-id", "default_user_id"], ["x-litellm-user-role", "proxy_admin"]]]
+           X9-head-on: plugin_raw_headers = [[["host", "127.0.0.1:15937"], ["connection", "keep-alive"], ["accept", "*/*"], ["accept-encoding", "gzip, deflate, zstd"], ["user-agent", "python-httpx/0.28.1"], ["content-length", "20"], ["content-type", "application/json"], ["authorization", "<redacted len=35>"], ["x-litellm-user-id", "default_user_id"], ["x-litellm-user-role", "proxy_admin"]]]
+           X9-a807-on: upstream = [["plugin", "/v1/echo", "lpr.dup=second", [], "caller-exact", "lprdup=second"]]
+           X9-head-on: upstream = [["plugin", "/v1/echo", null, [], null, null]]
+== p_plug_full  differs in ['plugin_raw_headers', 'upstream']
+           X9-a807-on: plugin_raw_headers = [[["host", "127.0.0.1:15937"], ["connection", "keep-alive"], ["accept", "*/*"], ["accept-encoding", "gzip, deflate, zstd"], ["user-agent", "python-httpx/0.28.1"], ["traceparent", "<caller-traceparent>"], ["tracestate", "lprcaller=c1,vendor=v1"], ["baggage", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team"], ["x-lpr-custom", "keep-me"], ["x-pass-baggage", "lpr.xpass=1,session.id=lpr-sid-xpass"], ["content-length", "21"], ["content-type", "application/json"], ["authorization", "<redacted len=35>"], ["x-litellm-user-id", "default_user_id"], ["x-litellm-user-
+           X9-head-on: plugin_raw_headers = [[["host", "127.0.0.1:15937"], ["connection", "keep-alive"], ["accept", "*/*"], ["accept-encoding", "gzip, deflate, zstd"], ["user-agent", "python-httpx/0.28.1"], ["x-lpr-custom", "keep-me"], ["x-pass-baggage", "lpr.xpass=1,session.id=lpr-sid-xpass"], ["content-length", "21"], ["content-type", "application/json"], ["authorization", "<redacted len=35>"], ["x-litellm-user-id", "default_user_id"], ["x-litellm-user-role", "proxy_admin"]]]
+           X9-a807-on: upstream = [["plugin", "/v1/echo?q=1", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", ["x-pass-baggage"], "caller-exact", "CALLER_TS"]]
+           X9-head-on: upstream = [["plugin", "/v1/echo?q=1", null, ["x-pass-baggage"], null, null]]
+== r_preserve  differs in ['upstream']
+           X9-a807-on: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "caller-exact", null]]
+           X9-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "caller-exact", null]]
+== x_admin_bad  differs in ['sdk_spans']
+           X9-a807-on: sdk_spans = {"meta_trace_spans": ["GET /user/info", "auth /user/info", "postgres.select LiteLLM_UserTable", "tools/call lpr_no_such_tool"], "http_trace_spans": [], "proxy_trace_spans": []}
+           X9-head-on: sdk_spans = {"meta_trace_spans": [], "http_trace_spans": [], "proxy_trace_spans": []}
+== x_admin_call_meta  differs in ['sdk_spans']
+           X9-a807-on: sdk_spans = {"meta_trace_spans": ["GET /budget/list", "GET /user/info", "auth /budget/list", "auth /user/info", "postgres.select LiteLLM_BudgetTable", "postgres.select LiteLLM_UserTable", "tools/call list_budgets"], "http_trace_spans": [], "proxy_trace_spans": []}
+           X9-head-on: sdk_spans = {"meta_trace_spans": [], "http_trace_spans": [], "proxy_trace_spans": []}
+== x_admin_call_meta_nohttp  differs in ['sdk_spans']
+           X9-a807-on: sdk_spans = {"meta_trace_spans": ["GET /budget/list", "GET /user/info", "auth /budget/list", "auth /user/info", "postgres.select LiteLLM_BudgetTable", "postgres.select LiteLLM_UserTable", "tools/call list_budgets"], "http_trace_spans": "same-as-proxy", "proxy_trace_spans": []}
+           X9-head-on: sdk_spans = {"meta_trace_spans": [], "http_trace_spans": "same-as-proxy", "proxy_trace_spans": []}
+== x_admin_list_meta  differs in ['sdk_spans']
+           X9-a807-on: sdk_spans = {"meta_trace_spans": ["GET /user/info", "auth /user/info", "postgres.select LiteLLM_UserTable", "tools/list"], "http_trace_spans": [], "proxy_trace_spans": []}
+           X9-head-on: sdk_spans = {"meta_trace_spans": [], "http_trace_spans": [], "proxy_trace_spans": []}
+== x_admin_user_call_meta  differs in ['sdk_spans']
+           X9-a807-on: sdk_spans = {"meta_trace_spans": ["GET /key/aliases", "auth /key/aliases", "postgres.select LiteLLM_TagTable", "postgres.select auth_objects", "tools/call list_key_aliases"], "http_trace_spans": [], "proxy_trace_spans": ["POST /admin"]}
+           X9-head-on: sdk_spans = {"meta_trace_spans": [], "http_trace_spans": [], "proxy_trace_spans": ["GET /key/aliases", "POST /admin", "auth /key/aliases", "tools/call list_key_aliases"]}
+-- 8 differing cells of 46
+-- affinity X9-a807-on: {'s_aff_': {'openai': 5, 'openai2': 3}, 's_aff_ct': {'openai': 1, 'openai2': 3}, 's_affh_': {'openai2': 8}}
+-- affinity X9-head-on: {'s_aff_': {'openai': 3, 'openai2': 5}, 's_aff_ct': {'openai': 1, 'openai2': 3}, 's_affh_': {'openai': 8}}

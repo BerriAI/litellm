@@ -1,0 +1,39 @@
+=== phase Y9-base-env side=base flag=true cfg=/home/yucheng_berri_ai/w/wt-lit11969-lpr9-58ff91dd/.cvm-out/lpr/rb4b9/config.yaml workers=4 ddtrace=0 01:36:31 pwd=/home/yucheng_berri_ai/w/wt-lit11969-lpr9-58ff91dd/.cvm-out/lpr/rb4b9
+head symbols: named_trace=0 mount=0 relay=0 preserving=0 plugin=0 admin=0 proxytc=0
+dd_otel=None side=base flag=true label=Y9-base-env pid=2205337 litellm=/home/yucheng_berri_ai/w/wt-lit11969-lpr9-58ff91dd/litellm/__init__.py probe_ddtrace=no-ddtrace workers_started=4 startup_complete=4
+--- /home/yucheng_berri_ai/w/wt-lit11969-lpr9-58ff91dd/.cvm-out/lpr/rb4b9/drive_sess.py mode=[p_plug_full,p_plug_none,p_plug_get,p_plug_bagonly,p_plug_upper,p_plug_nonadmin,p_plug_missing,p_plug_dup,p_plug_tp_only,p_plug_tsonly,p_plug_tp_malformed,p_plug_tp_unsampled,p_plug_xpass_tp,p_plug_get_none,after_alive] 01:37:23
+[Y9-base-env] p_plug_full: 200 up=[plugin:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.62s
+[Y9-base-env] p_plug_none: 200 up=[plugin:None] 0.61s
+[Y9-base-env] p_plug_get: 200 up=[plugin:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.62s
+[Y9-base-env] p_plug_bagonly: 200 up=[plugin:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.61s
+[Y9-base-env] p_plug_upper: 200 up=[plugin:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.61s
+[Y9-base-env] p_plug_nonadmin: 401 up=[] 0.64s
+[Y9-base-env] p_plug_missing: 404 up=[] 0.61s
+[Y9-base-env] p_plug_tp_only: 200 up=[plugin:None] 0.61s
+[Y9-base-env] p_plug_tsonly: 200 up=[plugin:None] 0.62s
+[Y9-base-env] p_plug_tp_malformed: 200 up=[plugin:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.61s
+[Y9-base-env] p_plug_tp_unsampled: 200 up=[plugin:None] 0.61s
+[Y9-base-env] p_plug_xpass_tp: 200 up=[plugin:None] 0.62s
+[Y9-base-env] p_plug_get_none: 200 up=[plugin:None] 0.61s
+[Y9-base-env] p_plug_dup: 200 up=[plugin:'lpr.dup=second'] 0.61s
+[Y9-base-env] after_alive: 200 up=[openai:None] 1.33s
+[Y9-base-env] wrote /home/yucheng_berri_ai/w/wt-lit11969-lpr9-58ff91dd/.cvm-out/lpr/rb4b9/result-Y9-base-env-drive_sess.json
+--- /home/yucheng_berri_ai/w/wt-lit11969-lpr9-58ff91dd/.cvm-out/lpr/rb4b9/drive_sess.py exit=0 01:40:15
+shutdown: SIGTERM to master 2205337 at 01:40:15
+shutdown: process group exited in 6s
+restore: status=[]
+log-summary Y9-base-env:
+  Failed to detach context                      0
+  was created in a different Context            0
+  Token has already been used                   0
+  Traceback (most recent call last)             5
+  Setting attribute on ended span               0
+  Waiting for application shutdown              4
+  Application shutdown complete                 4
+  Application startup complete                  4
+  Started server process                        4
+  Exception in ASGI application                 0
+  lifespan                                      0
+  Skipping OTel V2 FastAPI instrumentation      0
+  Skipping FastAPI instrumentation              0
+  ctxerr probe lines                            0

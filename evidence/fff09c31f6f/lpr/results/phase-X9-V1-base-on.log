@@ -1,0 +1,70 @@
+=== phase X9-V1-base-on side=base flag=true cfg=/home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/.cvm-out/lpr/rb4b9/config.yaml workers=4 ddtrace=0 01:16:42 pwd=/home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/.cvm-out/lpr/rb4b9
+head symbols: named_trace=0 mount=0 relay=0 preserving=0 plugin=0 admin=0
+dd_otel=None side=base flag=true label=X9-V1-base-on pid=2119250 litellm=/home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/litellm/__init__.py probe_ddtrace=no-ddtrace workers_started=4 startup_complete=4
+--- /home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/.cvm-out/lpr/rb4b9/drive_sess_x9.py mode=[s_chat_master,s_msgs,s_msgs_meta,s_msgs_tp,s_badchars,s_dup2,s_spaces,s_stream,s_aff,r_preservebag,r_preservebag_same,r_preserve,r_preserve_xpass,x_admin_list,x_admin_list_meta,x_admin_call,x_admin_call_meta,x_admin_call_meta_nohttp,x_admin_bad,x_admin_user,x_admin_master,x_admin_user_call_meta,m_meta_rpc,m_meta_rpc_nohttp,p_plug_full,p_plug_dup,after_alive] 01:17:32
+[X9-V1-base-on] s_chat_master: 200 up=[openai:None] 1.42s
+[X9-V1-base-on] s_msgs: 200 up=[openai:None] 1.39s
+[X9-V1-base-on] s_msgs_tp: 200 up=[openai:None] 1.27s
+[X9-V1-base-on] s_msgs_meta: 200 up=[openai:None] 1.16s
+[X9-V1-base-on] s_spaces: 200 up=[openai:None] 1.12s
+[X9-V1-base-on] s_badchars: 200 up=[openai:None] 1.27s
+[X9-V1-base-on] s_stream: 200 up=[openai:None] 1.8s
+[X9-V1-base-on] s_dup2: 200 up=[openai:None] 1.12s
+[X9-V1-base-on] s_aff_0: 200 up=[openai:None] 1.34s
+[X9-V1-base-on] s_aff_1: 200 up=[openai:None] 1.4s
+[X9-V1-base-on] s_aff_2: 200 up=[openai:None] 1.23s
+[X9-V1-base-on] s_aff_3: 200 up=[openai:None] 1.35s
+[X9-V1-base-on] s_aff_4: 200 up=[openai:None] 1.34s
+[X9-V1-base-on] s_aff_5: 200 up=[openai:None] 1.06s
+[X9-V1-base-on] s_aff_6: 200 up=[openai:None] 1.07s
+[X9-V1-base-on] s_aff_7: 200 up=[openai:None] 1.44s
+[X9-V1-base-on] s_aff_ct0: 200 up=[openai:None] 0.92s
+[X9-V1-base-on] s_aff_ct1: 200 up=[openai:None] 0.83s
+[X9-V1-base-on] s_aff_ct2: 200 up=[openai:None] 0.84s
+[X9-V1-base-on] s_aff_ct3: 200 up=[openai:None] 0.87s
+[X9-V1-base-on] s_affh_0: 200 up=[openai:None] 1.56s
+[X9-V1-base-on] s_affh_1: 200 up=[openai:None] 1.18s
+[X9-V1-base-on] s_affh_2: 200 up=[openai:None] 1.22s
+[X9-V1-base-on] s_affh_3: 200 up=[openai:None] 1.14s
+[X9-V1-base-on] s_affh_4: 200 up=[openai:None] 1.08s
+[X9-V1-base-on] s_affh_5: 200 up=[openai:None] 1.3s
+[X9-V1-base-on] s_affh_6: 200 up=[openai:None] 1.11s
+[X9-V1-base-on] s_affh_7: 200 up=[openai:None] 1.35s
+[X9-V1-base-on] r_preserve: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.17s
+[X9-V1-base-on] r_preserve_xpass: 200 up=[openai:'lpr.xpass=1,session.id=lpr-sid-xpass'] 1.05s
+[X9-V1-base-on] r_preservebag: 200 up=[openai:'lpr.op=preserve'] 1.37s
+[X9-V1-base-on] r_preservebag_same: 200 up=[openai:'lpr.op=preserve'] 1.08s
+[X9-V1-base-on] p_plug_full: 200 up=[plugin:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.63s
+[X9-V1-base-on] p_plug_dup: 200 up=[plugin:'lpr.dup=second'] 0.62s
+[X9-V1-base-on] x_admin_list: 200 up=[] 5.7s
+[X9-V1-base-on] x_admin_list_meta: 200 up=[] 0.82s
+[X9-V1-base-on] x_admin_call: 200 up=[] 1.03s
+[X9-V1-base-on] x_admin_call_meta: 200 up=[] 1.09s
+[X9-V1-base-on] x_admin_call_meta_nohttp: 200 up=[] 1.06s
+[X9-V1-base-on] x_admin_bad: 200 up=[] 0.82s
+[X9-V1-base-on] x_admin_user: 200 up=[] 0.79s
+[X9-V1-base-on] x_admin_master: 403 up=[] 0.66s
+[X9-V1-base-on] x_admin_user_call_meta: 200 up=[] 0.79s
+[X9-V1-base-on] m_meta_rpc: 200 up=[mcp:None,mcp:None,mcp:None,mcp:None,mcp:None,mcp:None] 0.88s
+[X9-V1-base-on] m_meta_rpc_nohttp: 200 up=[mcp:None,mcp:None,mcp:None,mcp:None,mcp:None,mcp:None] 0.82s
+[X9-V1-base-on] after_alive: 200 up=[openai:None] 1.24s
+[X9-V1-base-on] wrote /home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/.cvm-out/lpr/rb4b9/result-X9-V1-base-on-drive_sess_x9.json
+--- /home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/.cvm-out/lpr/rb4b9/drive_sess_x9.py exit=0 01:21:13
+shutdown: SIGTERM to master 2119250 at 01:21:13
+shutdown: process group exited in 6s
+restore: status=[]
+log-summary X9-V1-base-on:
+  Failed to detach context                      0
+  was created in a different Context            0
+  Token has already been used                   0
+  Traceback (most recent call last)             7
+  Setting attribute on ended span               0
+  Waiting for application shutdown              4
+  Application shutdown complete                 4
+  Application startup complete                  4
+  Started server process                        4
+  Exception in ASGI application                 0
+  lifespan                                      0
+  Skipping OTel V2 FastAPI instrumentation      0
+  Skipping FastAPI instrumentation              0
+  ctxerr probe lines                            7

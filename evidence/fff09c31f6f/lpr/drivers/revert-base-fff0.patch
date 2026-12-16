@@ -1,0 +1,381 @@
+diff --git a/litellm/integrations/otel/README.md b/litellm/integrations/otel/README.md
+index 39d237c6ebe..23fc9c0d853 100644
+--- a/litellm/integrations/otel/README.md
++++ b/litellm/integrations/otel/README.md
+@@ -180,26 +180,7 @@ matching the FastAPI server span); only a genuine error sets `ERROR`.
+ 
+ - **Server spans** (one per HTTP route) are created by the
+   `opentelemetry-instrumentation-fastapi` package. It stamps `http.*` attributes
+-  and extracts inbound `traceparent` headers, unless `OTEL_IGNORE_CONTEXT_PROPAGATION` is `true`
+-  in any letter case (`ignores_context_propagation` in `plumbing/named_trace.py`). That flag starts
+-  every HTTP server span as the root of a new trace, lets a `trace_id` in the request metadata name
+-  the Langfuse trace, leaves the caller's `traceparent`, `tracestate` and `baggage` out of the headers
+-  a pass-through relay or `/plugin-proxy` copies, so a pass-through relay sends the proxy's own trace instead
+-  (`without_ignored_caller_trace_context` in `litellm/proxy/pass_through_endpoints/pass_through_endpoints.py`),
+-  keeps the spans of the MCP SDK, on `/mcp` and on the admin MCP server, off a message's
+-  `_meta` trace context, and runs the request without the caller's `baggage` (`_WithoutCallerBaggage`
+-  in `mount.py`), so the baggage processor copies none of its entries onto spans, its `user.id` does
+-  not name the request's user, and its `session.id` does not set the request's session ID
+-  (`_session_id_from_baggage` in `litellm/proxy/litellm_pre_call_utils.py`). Explicit choices still
+-  read or send it: `request_tag_mappings` still map baggage entries to request tags, a route's
+-  `preserve_trace_context` still sends the caller's `traceparent` and `tracestate` (never its
+-  `baggage`), and a `baggage` named in a route's, MCP server's or A2A agent's headers still goes
+-  upstream as configured, whatever the caller sent, and so does a `traceparent` the operator
+-  configures, with its `tracestate`. A caller's explicit `x-pass-traceparent` or
+-  `x-pass-baggage` header still goes upstream and still replaces a route-configured value of the same
+-  name, and an A2A caller's `x-a2a-<agent>-baggage` still goes upstream unless the agent's
+-  `static_headers` set one, as they do with the flag off. LiteLLM's
+-  request trace ID still takes the `traceparent` trace ID, as it does with the flag off. This package does **not** create
++  and extracts inbound `traceparent` headers. This package does **not** create
+   server spans. It renames passthrough server spans, sets `litellm.call_id` on
+   them, and returns each sampled server span to the client in a `traceresponse`
+   response header (`trace_response.py`). A relayed upstream `traceresponse` is
+diff --git a/litellm/integrations/otel/mount.py b/litellm/integrations/otel/mount.py
+index 13c6c90b815..84c68628aa8 100644
+--- a/litellm/integrations/otel/mount.py
++++ b/litellm/integrations/otel/mount.py
+@@ -91,29 +91,6 @@ class _RequestTraceExclusionMiddleware:
+                 await self.app(scope, request_receive, send)
+ 
+ 
+-class _WithoutCallerBaggage:
+-    """Runs ``app`` without the Baggage the caller sent while the proxy ignores context propagation, checked on each
+-    call since the proxy's config can set the flag after the stack is built."""
+-
+-    def __init__(self, app: "ASGIApp") -> None:
+-        self.app = app
+-
+-    async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
+-        from litellm.integrations.otel.plumbing.named_trace import ignores_context_propagation
+-
+-        if not ignores_context_propagation():
+-            await self.app(scope, receive, send)
+-            return
+-        from opentelemetry import baggage
+-        from opentelemetry.context import attach, detach
+-
+-        token: Final = attach(baggage.clear())
+-        try:
+-            await self.app(scope, receive, send)
+-        finally:
+-            detach(token)
+-
+-
+ class _SupportsSetDefault(Protocol):
+     def setdefault(self, key: str, default: object, /) -> object: ...
+ 
+@@ -266,9 +243,6 @@ def instrument_fastapi_app(
+         def server_error_stack() -> "ASGIApp":
+             stack: Final = plain_stack()
+             holder: Final = _holder_of_server_error_middleware(stack, ServerErrorMiddleware)
+-            server_error: Final = stack if holder is None else holder.app
+-            if isinstance(server_error, ServerErrorMiddleware):
+-                server_error.app = _WithoutCallerBaggage(server_error.app)
+             if holder is None:
+                 return stack
+             outer_wrappers.append((stack, holder))
+diff --git a/litellm/integrations/otel/plumbing/named_trace.py b/litellm/integrations/otel/plumbing/named_trace.py
+index 9fa2a4c86ba..15837ebc096 100644
+--- a/litellm/integrations/otel/plumbing/named_trace.py
++++ b/litellm/integrations/otel/plumbing/named_trace.py
+@@ -14,7 +14,6 @@ from __future__ import annotations
+ 
+ import functools
+ import json
+-import os
+ from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+ from contextlib import asynccontextmanager, contextmanager
+ from contextvars import ContextVar
+@@ -24,26 +23,14 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias
+ 
+ import anyio
+ import anyio.to_thread
+-from opentelemetry import baggage
+ from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
+-from opentelemetry.trace import (
+-    INVALID_SPAN,
+-    Link,
+-    Span,
+-    SpanKind,
+-    Tracer,
+-    TracerProvider,
+-    get_current_span,
+-    set_span_in_context,
+-)
++from opentelemetry.trace import Link, Span, SpanKind, Tracer, TracerProvider, get_current_span
+ from pydantic import TypeAdapter
+ 
+ from litellm._logging import verbose_logger
+ from litellm.integrations.langfuse.trace_id import resolve_trace_id
+-from litellm.integrations.otel.model.config import is_otel_v2_enabled
+ from litellm.integrations.otel.model.semconv import LiteLLM
+ from litellm.integrations.otel.model.utils import as_str_mapping
+-from litellm.secret_managers.main import str_to_bool
+ 
+ if TYPE_CHECKING:
+     from opentelemetry.context import Context
+@@ -241,7 +228,7 @@ class _ArrivalTimedTracer(Tracer):
+     ) -> Span:
+         return self.tracer.start_span(
+             name,
+-            _server_span_context(kind, context),
++            context,
+             kind,
+             attributes,
+             links,
+@@ -264,7 +251,7 @@ class _ArrivalTimedTracer(Tracer):
+     ) -> _AgnosticContextManager[Span]:
+         return self.tracer.start_as_current_span(
+             name,
+-            _server_span_context(kind, context),
++            context,
+             kind,
+             attributes,
+             links,
+@@ -279,20 +266,6 @@ def _arrival(kind: SpanKind, start_time: int | None) -> int | None:
+     return _request_started_ns.get() if kind is SpanKind.SERVER and start_time is None else start_time
+ 
+ 
+-def ignores_context_propagation() -> bool:
+-    """Whether OTel V2 is on and ``OTEL_IGNORE_CONTEXT_PROPAGATION`` is ``true``, so each request starts a new trace
+-    whatever trace context its caller sends."""
+-    return is_otel_v2_enabled() and str_to_bool(os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION")) is True
+-
+-
+-def _server_span_context(kind: SpanKind, context: Context | None) -> Context | None:
+-    """``context`` without the caller's span and Baggage for a server span when the proxy ignores context
+-    propagation."""
+-    if kind is SpanKind.SERVER and ignores_context_propagation():
+-        return set_span_in_context(INVALID_SPAN, baggage.clear(context))
+-    return context
+-
+-
+ def forget_named_trace() -> None:
+     """Drop a name no span took, once the request's server span exists: it either took the name or has a parent."""
+     if _pending_naming.get() is not None:
+@@ -307,10 +280,7 @@ def sdk_named_trace_id(litellm_params: Mapping[str, object]) -> int | None:
+ 
+ 
+ def _continues_a_trace(scope: Scope) -> bool:
+-    """Whether the request's propagation headers carry a valid trace its server span continues, read the way the
+-    server span reads them."""
+-    if ignores_context_propagation():
+-        return False
++    """Whether the request's propagation headers carry a valid trace, read the way its server span reads them."""
+     from opentelemetry import propagate, trace
+     from opentelemetry.instrumentation.asgi import (  # pyright: ignore[reportMissingTypeStubs]  # upstream ships no py.typed marker
+         asgi_getter,
+diff --git a/litellm/proxy/admin_mcp.py b/litellm/proxy/admin_mcp.py
+index d178096ba7e..d6c9d72a88e 100644
+--- a/litellm/proxy/admin_mcp.py
++++ b/litellm/proxy/admin_mcp.py
+@@ -30,7 +30,6 @@ from litellm.proxy.middleware.admission_control_middleware import ADMISSION_LEAS
+ 
+ if TYPE_CHECKING:
+     from litellm_admin_mcp.gateway import Authorization  # pyright: ignore[reportMissingTypeStubs]  # optional connector
+-    from starlette.applications import Starlette
+ 
+ 
+ _REQUEST_HEADERS: Final = frozenset(
+@@ -329,19 +328,6 @@ class _CallerContext:
+             self.caller.reset(token)
+ 
+ 
+-def _keep_sdk_spans_off_ignored_trace_context(admin_app: "Starlette") -> None:
+-    """Keeps the admin MCP server's SDK spans off a message's ``_meta`` trace context while the proxy ignores context
+-    propagation, as the proxy's own MCP server does."""
+-    from mcp.server.streamable_http_manager import StreamableHTTPASGIApp
+-    from starlette.routing import Route
+-
+-    from litellm.proxy.mcp_server.server import keep_sdk_spans_off_ignored_trace_context
+-
+-    for admin_route in admin_app.router.routes:
+-        if isinstance(admin_route, Route) and isinstance(admin_route.endpoint, StreamableHTTPASGIApp):
+-            keep_sdk_spans_off_ignored_trace_context(admin_route.endpoint.session_manager.app)
+-
+-
+ @asynccontextmanager
+ async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+     enabled: Final = os.environ.get("LITELLM_ENABLE_ADMIN_MCP", "false").strip().lower()
+@@ -451,7 +437,6 @@ async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+ 
+         gateway: Final = Gateway(config, client, authorizer=hosted_authorizer)
+         admin_app: Final = create_http_app(gateway)
+-        _keep_sdk_spans_off_ignored_trace_context(admin_app)
+         route: Final = Mount("/admin", app=_CallerContext(admin_app, caller), name="admin_mcp")
+         async with admin_app.router.lifespan_context(admin_app):
+             app.router.routes.insert(0, route)
+diff --git a/litellm/proxy/litellm_pre_call_utils.py b/litellm/proxy/litellm_pre_call_utils.py
+index 36e6055f38d..f5c1cb69309 100644
+--- a/litellm/proxy/litellm_pre_call_utils.py
++++ b/litellm/proxy/litellm_pre_call_utils.py
+@@ -340,20 +340,9 @@ def add_otel_trace_id_to_request(
+         metadata["trace_id"] = trace_id
+ 
+ 
+-def _ignores_context_propagation() -> bool:
+-    try:
+-        from litellm.integrations.otel.plumbing.named_trace import ignores_context_propagation
+-    except ImportError:
+-        return False
+-    return ignores_context_propagation()
+-
+-
+ def _session_id_from_baggage(baggage: str) -> str | None:
+     """Extract a session.id entry from a W3C Baggage header
+-    (https://www.w3.org/TR/baggage/), e.g. "session.id=abc-123,user.id=42". None while the proxy ignores
+-    context propagation, which ignores the caller's baggage too."""
+-    if not baggage or _ignores_context_propagation():
+-        return None
++    (https://www.w3.org/TR/baggage/), e.g. "session.id=abc-123,user.id=42"."""
+     for pair in baggage.split(","):
+         key, _, value = pair.strip().partition("=")
+         if key.strip() == "session.id" and value.strip():
+diff --git a/litellm/proxy/mcp_server/server.py b/litellm/proxy/mcp_server/server.py
+index 207ef73324c..5bd6503657b 100644
+--- a/litellm/proxy/mcp_server/server.py
++++ b/litellm/proxy/mcp_server/server.py
+@@ -16,7 +16,7 @@ import types
+ from collections import Counter
+ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping, Sequence, Set
+ from copy import copy
+-from dataclasses import dataclass, replace
++from dataclasses import dataclass
+ from datetime import datetime
+ from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol
+ 
+@@ -356,14 +356,6 @@ def _otel_set_mcp_trace_carrier(carrier: dict[str, str] | None) -> object:
+         return None
+ 
+ 
+-def _otel_ignores_context_propagation() -> bool:
+-    try:
+-        from litellm.integrations.otel.plumbing.named_trace import ignores_context_propagation
+-    except ImportError:
+-        return False
+-    return ignores_context_propagation()
+-
+-
+ def _otel_reset_mcp_trace_carrier(token: object) -> None:
+     """Clear the per-message trace carrier so it never leaks to the next message on
+     the same session task. Paired with ``_otel_set_mcp_trace_carrier``."""
+@@ -579,7 +571,7 @@ if MCP_AVAILABLE:
+     )
+     from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+     from mcp.server.auth.provider import AccessToken
+-    from mcp.server.context import CallNext, HandlerResult, ServerMiddleware, ServerRequestContext
++    from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
+     from mcp.server.lowlevel.server import NotificationOptions
+     from mcp.server.lowlevel.server import Server as MCPProtocolServer
+     from mcp.server.models import InitializationOptions
+@@ -747,25 +739,6 @@ if MCP_AVAILABLE:
+                 verbose_logger.warning("Failed to log MCP SDK rejection")
+             raise
+ 
+-    def _sdk_middleware_without_ignored_trace_context(sdk: ServerMiddleware[object]) -> ServerMiddleware[object]:
+-        """The SDK's own middleware, its OpenTelemetry span, kept off the ``_meta`` trace context of a proxy that
+-        ignores context propagation, so its spans parent the way they do for a message that carries none."""
+-
+-        async def middleware(ctx: ServerRequestContext[object], call_next: CallNext) -> HandlerResult:
+-            if not _otel_ignores_context_propagation():
+-                return await sdk(ctx, call_next)
+-            return await sdk(replace(ctx, meta=None), lambda _without_meta: call_next(ctx))
+-
+-        return middleware
+-
+-    def keep_sdk_spans_off_ignored_trace_context(sdk_server: MCPProtocolServer[object]) -> None:
+-        """Wraps each of an MCP SDK server's own middleware so its spans follow the proxy's trace, not a message's
+-        ``_meta``, while the proxy ignores context propagation."""
+-        sdk_server.middleware[:] = [  # rebind-ok: the SDK's documented extension point is an in-place change
+-            _sdk_middleware_without_ignored_trace_context(sdk) for sdk in sdk_server.middleware
+-        ]
+-
+-    keep_sdk_spans_off_ignored_trace_context(server)
+     server.middleware.extend((finish_scope_response, GatewayVersionPolicy(), _log_sdk_rejection))
+     server.create_initialization_options = types.MethodType(_gateway_create_initialization_options, server)
+     sse: Final[SseServerTransport] = SseServerTransport("/sse/messages")
+diff --git a/litellm/proxy/pass_through_endpoints/llm_passthrough_endpoints.py b/litellm/proxy/pass_through_endpoints/llm_passthrough_endpoints.py
+index f90d11621ba..ed3fc782dfe 100644
+--- a/litellm/proxy/pass_through_endpoints/llm_passthrough_endpoints.py
++++ b/litellm/proxy/pass_through_endpoints/llm_passthrough_endpoints.py
+@@ -198,7 +198,6 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+     refuse_websocket,
+     truncated_close_reason,
+     websocket_passthrough_request,
+-    without_ignored_caller_trace_context,
+ )
+ from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
+     retargeted_request,
+@@ -3644,7 +3643,7 @@ async def caller_headers_without_litellm_secrets(
+     from litellm.proxy.litellm_pre_call_utils import filter_iap_provider_headers
+     from litellm.proxy.proxy_server import general_settings_view
+ 
+-    incoming: Final = without_ignored_caller_trace_context(safe_get_request_headers(request))
++    incoming: Final = safe_get_request_headers(request)
+     dropped_by_name: Final = never_forwarded.union(
+         (_MAPPED_ROUTE_CALLER_KEY_HEADER, *_operator_configured_caller_key_header_names())
+     )
+diff --git a/litellm/proxy/pass_through_endpoints/pass_through_endpoints.py b/litellm/proxy/pass_through_endpoints/pass_through_endpoints.py
+index ee6c988d4ae..bc79970d210 100644
+--- a/litellm/proxy/pass_through_endpoints/pass_through_endpoints.py
++++ b/litellm/proxy/pass_through_endpoints/pass_through_endpoints.py
+@@ -3198,9 +3198,7 @@ async def _relay_request_headers(
+ ) -> Mapping[str, str]:
+     tracestate: Final = request.headers.getlist("tracestate") if preserve_trace_context else ()
+     cached: Final = safe_get_request_headers(request)
+-    incoming: Final = await passthrough_request_headers(
+-        request, without_ignored_caller_trace_context(cached, preserving_trace_context=preserve_trace_context)
+-    )
++    incoming: Final = await passthrough_request_headers(request, cached)
+     request_headers: Final = {**incoming, "tracestate": ",".join(tracestate)} if len(tracestate) > 1 else incoming
+     relay_headers: Final = (
+         _with_caller_trace_headers(custom_headers, request_headers)
+@@ -3240,25 +3238,6 @@ def _with_trace_context(headers: Mapping[str, str], parent_span: object) -> dict
+     return inject_trace_context(headers, parent_span=parent_span)
+ 
+ 
+-_CALLER_TRACE_CONTEXT_HEADERS: Final = frozenset(("traceparent", "tracestate", "baggage"))
+-_CALLER_BAGGAGE_HEADER: Final = frozenset(("baggage",))
+-
+-
+-def without_ignored_caller_trace_context(
+-    caller_headers: Mapping[str, str], *, preserving_trace_context: bool = False
+-) -> Mapping[str, str]:
+-    """The caller's request headers a relay copies upstream, less its ``baggage``, and its ``traceparent`` and
+-    ``tracestate`` unless the route preserves them, while the proxy ignores context propagation."""
+-    try:
+-        from litellm.integrations.otel.plumbing.named_trace import ignores_context_propagation
+-    except ImportError:
+-        return caller_headers
+-    if not ignores_context_propagation():
+-        return caller_headers
+-    dropped: Final = _CALLER_BAGGAGE_HEADER if preserving_trace_context else _CALLER_TRACE_CONTEXT_HEADERS
+-    return MappingProxyType({name: value for name, value in caller_headers.items() if name.lower() not in dropped})
+-
+-
+ @dataclass(frozen=True, slots=True)
+ class WebsocketFrameModelAllowed:
+     access_groups: tuple[str, ...]
+diff --git a/litellm/proxy/plugin_routes.py b/litellm/proxy/plugin_routes.py
+index 7346cc8c293..a1ebe0fc9d2 100644
+--- a/litellm/proxy/plugin_routes.py
++++ b/litellm/proxy/plugin_routes.py
+@@ -46,7 +46,6 @@ from litellm.proxy._types import PluginConfig, SpecialHeaders, UserAPIKeyAuth
+ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+ from litellm.proxy.common_utils.encrypt_decrypt_utils import derive_key_from_salt_key
+ from litellm.proxy.common_utils.fips import fips_mode_active
+-from litellm.proxy.pass_through_endpoints.pass_through_endpoints import without_ignored_caller_trace_context
+ from litellm.proxy.route_metadata import RouteCategory, route_category
+ from litellm.types.llms.custom_http import httpxSpecialProvider
+ 
+@@ -332,9 +331,7 @@ async def plugin_proxy(
+ 
+     # Strip caller credentials and hop-by-hop headers from forwarded request
+     strip: Final = _request_strip_headers()
+-    forward_headers: Final = {
+-        k: v for k, v in without_ignored_caller_trace_context(request.headers).items() if k.lower() not in strip
+-    }
++    forward_headers: Final = {k: v for k, v in request.headers.items() if k.lower() not in strip}
+ 
+     # Inject plugin's own credential as upstream auth (if configured)
+     plugin_key: Final = plugin.plugin_key

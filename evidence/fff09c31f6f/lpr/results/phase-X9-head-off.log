@@ -1,0 +1,70 @@
+=== phase X9-head-off side=head flag=unset cfg=/home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/.cvm-out/lpr/rb4b9/config.yaml workers=4 ddtrace=0 00:55:14 pwd=/home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/.cvm-out/lpr/rb4b9
+head symbols: named_trace=1 mount=1 relay=1 preserving=3 plugin=2 admin=2
+dd_otel=None side=head flag=unset label=X9-head-off pid=1975840 litellm=/home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/litellm/__init__.py probe_ddtrace=no-ddtrace workers_started=4 startup_complete=4
+--- /home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/.cvm-out/lpr/rb4b9/drive_sess_x9.py mode=[s_chat_master,s_msgs,s_msgs_meta,s_msgs_tp,s_badchars,s_dup2,s_spaces,s_stream,s_aff,r_preservebag,r_preservebag_same,r_preserve,r_preserve_xpass,x_admin_list,x_admin_list_meta,x_admin_call,x_admin_call_meta,x_admin_call_meta_nohttp,x_admin_bad,x_admin_user,x_admin_master,x_admin_user_call_meta,m_meta_rpc,m_meta_rpc_nohttp,p_plug_full,p_plug_dup,after_alive] 00:56:45
+[X9-head-off] s_chat_master: 200 up=[openai:None] 1.46s
+[X9-head-off] s_msgs: 200 up=[openai:None] 1.51s
+[X9-head-off] s_msgs_tp: 200 up=[openai:None] 1.04s
+[X9-head-off] s_msgs_meta: 200 up=[openai:None] 1.13s
+[X9-head-off] s_spaces: 200 up=[openai:None] 1.24s
+[X9-head-off] s_badchars: 200 up=[openai:None] 1.06s
+[X9-head-off] s_stream: 200 up=[openai:None] 1.57s
+[X9-head-off] s_dup2: 200 up=[openai:None] 1.1s
+[X9-head-off] s_aff_0: 200 up=[openai2:None] 1.27s
+[X9-head-off] s_aff_1: 200 up=[openai2:None] 1.41s
+[X9-head-off] s_aff_2: 200 up=[openai2:None] 1.12s
+[X9-head-off] s_aff_3: 200 up=[openai2:None] 1.3s
+[X9-head-off] s_aff_4: 200 up=[openai2:None] 1.14s
+[X9-head-off] s_aff_5: 200 up=[openai2:None] 1.12s
+[X9-head-off] s_aff_6: 200 up=[openai2:None] 1.29s
+[X9-head-off] s_aff_7: 200 up=[openai2:None] 1.43s
+[X9-head-off] s_aff_ct0: 200 up=[openai2:None] 0.81s
+[X9-head-off] s_aff_ct1: 200 up=[openai2:None] 0.94s
+[X9-head-off] s_aff_ct2: 200 up=[openai2:None] 0.86s
+[X9-head-off] s_aff_ct3: 200 up=[openai2:None] 1.3s
+[X9-head-off] s_affh_0: 200 up=[openai2:None] 1.87s
+[X9-head-off] s_affh_1: 200 up=[openai2:None] 1.48s
+[X9-head-off] s_affh_2: 200 up=[openai2:None] 1.2s
+[X9-head-off] s_affh_3: 200 up=[openai2:None] 1.24s
+[X9-head-off] s_affh_4: 200 up=[openai2:None] 1.4s
+[X9-head-off] s_affh_5: 200 up=[openai2:None] 1.31s
+[X9-head-off] s_affh_6: 200 up=[openai2:None] 1.16s
+[X9-head-off] s_affh_7: 200 up=[openai2:None] 1.19s
+[X9-head-off] r_preserve: 200 up=[openai:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 1.15s
+[X9-head-off] r_preserve_xpass: 200 up=[openai:'lpr.xpass=1,session.id=lpr-sid-xpass'] 1.32s
+[X9-head-off] r_preservebag: 200 up=[openai:'lpr.op=preserve'] 1.25s
+[X9-head-off] r_preservebag_same: 200 up=[openai:'lpr.op=preserve'] 1.35s
+[X9-head-off] p_plug_full: 200 up=[plugin:'lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team'] 0.83s
+[X9-head-off] p_plug_dup: 200 up=[plugin:'lpr.dup=second'] 0.62s
+[X9-head-off] x_admin_list: 200 up=[] 11.53s
+[X9-head-off] x_admin_list_meta: 200 up=[] 1.82s
+[X9-head-off] x_admin_call: 200 up=[] 1.62s
+[X9-head-off] x_admin_call_meta: 200 up=[] 1.79s
+[X9-head-off] x_admin_call_meta_nohttp: 200 up=[] 1.49s
+[X9-head-off] x_admin_bad: 200 up=[] 0.98s
+[X9-head-off] x_admin_user: 200 up=[] 0.94s
+[X9-head-off] x_admin_master: 403 up=[] 0.71s
+[X9-head-off] x_admin_user_call_meta: 200 up=[] 1.05s
+[X9-head-off] m_meta_rpc: 200 up=[mcp:None,mcp:None,mcp:None,mcp:None,mcp:None,mcp:None] 1.65s
+[X9-head-off] m_meta_rpc_nohttp: 200 up=[mcp:None,mcp:None,mcp:None,mcp:None,mcp:None,mcp:None] 0.95s
+[X9-head-off] after_alive: 200 up=[openai:None] 1.32s
+[X9-head-off] wrote /home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/.cvm-out/lpr/rb4b9/result-X9-head-off-drive_sess_x9.json
+--- /home/yucheng_berri_ai/w/wt-lit11969-lpr8-a981637f/.cvm-out/lpr/rb4b9/drive_sess_x9.py exit=0 01:00:43
+shutdown: SIGTERM to master 1975840 at 01:00:43
+shutdown: process group exited in 7s
+restore: status=[]
+log-summary X9-head-off:
+  Failed to detach context                      0
+  was created in a different Context            0
+  Token has already been used                   0
+  Traceback (most recent call last)             5
+  Setting attribute on ended span               0
+  Waiting for application shutdown              4
+  Application shutdown complete                 4
+  Application startup complete                  4
+  Started server process                        4
+  Exception in ASGI application                 0
+  lifespan                                      0
+  Skipping OTel V2 FastAPI instrumentation      0
+  Skipping FastAPI instrumentation              0
+  ctxerr probe lines                            130

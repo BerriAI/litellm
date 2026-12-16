@@ -1,0 +1,9 @@
+== r_preservebag  differs in ['upstream']
+              A9-base: upstream = [["fail500", "/v1/models", null, [], null, null], ["openai", "/v1/chat/completions", "lpr.op=preserve", [], "caller-exact", "CALLER_TS"]]
+        A9-head-false: upstream = [["openai", "/v1/chat/completions", "lpr.op=preserve", [], "caller-exact", "CALLER_TS"]]
+== r_preservebag_same  differs in ['upstream']
+              A9-base: upstream = [["fail500", "/v1/models", null, [], null, null], ["openai", "/v1/chat/completions", "lpr.op=preserve", [], "caller-exact", "CALLER_TS"]]
+        A9-head-false: upstream = [["openai", "/v1/chat/completions", "lpr.op=preserve", [], "caller-exact", "CALLER_TS"]]
+-- 2 differing cells of 182
+-- affinity A9-base: {'s_aff_': {'openai': 8}, 's_aff_ct': {'openai': 4}, 's_affh_': {'openai2': 8}}
+-- affinity A9-head-false: {'s_aff_': {'openai': 8}, 's_aff_ct': {'openai': 4}, 's_affh_': {'openai2': 8}}
