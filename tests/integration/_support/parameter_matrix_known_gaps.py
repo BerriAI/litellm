@@ -19,14 +19,16 @@ class KnownGap:
     native: bool
     kind: GapKind
     attribute: str
+    drop_params: bool
     provider: str | None
     model: str | None = None
 
     @property
     def id(self) -> str:
         path: Final = "native" if self.native else "bridged"
+        setting: Final = "drop_params_on" if self.drop_params else "drop_params_off"
         scope: Final = self.model or self.provider or "every_provider"
-        return "-".join((self.endpoint.name.lower(), path, self.kind.value, self.attribute, scope))
+        return "-".join((self.endpoint.name.lower(), path, self.kind.value, self.attribute, setting, scope))
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,14 +52,18 @@ class _Known(_Record):
     native: bool
     kind: GapKind
     attribute: str
+    drop_params: tuple[bool, ...]
     providers: tuple[str, ...] | None = ()
     models: tuple[str, ...] = ()
 
-    def gaps(self) -> Iterator[KnownGap]:
+    def _with(self, drop_params: bool) -> Iterator[KnownGap]:
         for provider in (EVERY_PROVIDER,) if self.providers is EVERY_PROVIDER else self.providers:
-            yield KnownGap(self.endpoint, self.native, self.kind, self.attribute, provider)
+            yield KnownGap(self.endpoint, self.native, self.kind, self.attribute, drop_params, provider)
         for model in self.models:
-            yield KnownGap(self.endpoint, self.native, self.kind, self.attribute, EVERY_PROVIDER, model)
+            yield KnownGap(self.endpoint, self.native, self.kind, self.attribute, drop_params, EVERY_PROVIDER, model)
+
+    def gaps(self) -> Iterator[KnownGap]:
+        return itertools.chain.from_iterable(self._with(drop_params) for drop_params in self.drop_params)
 
 
 class _KnownPlain(_Record):
@@ -89,16 +95,16 @@ KNOWN_PLAIN_FAILURES: Final = frozenset(
 )
 
 
-def _slot(cell: Cell) -> tuple[str, bool, str]:
-    return cell.group.endpoint.value, cell.group.native, cell.attribute
+def _slot(cell: Cell) -> tuple[str, bool, str, bool]:
+    return cell.group.endpoint.value, cell.group.native, cell.attribute, cell.drop_params
 
 
-def _known_slot(known: KnownGap) -> tuple[str, bool, str]:
-    return known.endpoint.value, known.native, known.attribute
+def _known_slot(known: KnownGap) -> tuple[str, bool, str, bool]:
+    return known.endpoint.value, known.native, known.attribute, known.drop_params
 
 
 @functools.cache
-def _rows_by_slot(rows: frozenset[KnownGap]) -> Mapping[tuple[str, bool, str], tuple[KnownGap, ...]]:
+def _rows_by_slot(rows: frozenset[KnownGap]) -> Mapping[tuple[str, bool, str, bool], tuple[KnownGap, ...]]:
     ordered: Final = sorted(rows, key=_known_slot)
     return MappingProxyType({slot: tuple(found) for slot, found in itertools.groupby(ordered, key=_known_slot)})
 
@@ -119,7 +125,7 @@ def covered(rows: frozenset[KnownGap], cell: Cell, kind: GapKind) -> bool:
 
 
 @functools.cache
-def _by_slot() -> Mapping[tuple[str, bool, str], tuple[Cell, ...]]:
+def _by_slot() -> Mapping[tuple[str, bool, str, bool], tuple[Cell, ...]]:
     return MappingProxyType(
         {slot: tuple(found) for slot, found in itertools.groupby(sorted(cells(), key=_slot), key=_slot)}
     )
@@ -128,15 +134,11 @@ def _by_slot() -> Mapping[tuple[str, bool, str], tuple[Cell, ...]]:
 def _could_show(known: KnownGap, cell: Cell) -> bool:
     listed: Final = cell.attribute in cell.group.supported
     match known.kind:
-        case GapKind.LISTED_NOT_SENT:
+        case GapKind.LISTED_NOT_SENT | GapKind.LISTED_REFUSED:
             return listed
-        case GapKind.LISTED_REFUSED:
-            return listed and not cell.drop_params
         case GapKind.UNLISTED_VANISHES:
-            return not listed and not cell.drop_params
-        case GapKind.REFUSED_WITH_DROP:
-            return cell.drop_params
-        case GapKind.BROKEN | GapKind.UNSAMPLED:
+            return not listed
+        case GapKind.REFUSED_WITH_DROP | GapKind.BROKEN | GapKind.UNSAMPLED:
             return True
         case _:
             assert_never(known.kind)

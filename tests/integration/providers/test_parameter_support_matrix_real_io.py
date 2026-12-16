@@ -41,10 +41,14 @@ _LOCAL_MAP: Final = (
 )
 _LEDGER: Final = "tests/integration/_support/parameter_matrix_known_gaps.json"
 _FIXED: Final = f"is fixed, remove it from {_LEDGER}"
-_GONE: Final = f"no longer shows, remove it from {_LEDGER}"
+_GONE: Final = (
+    f"no longer shows with that drop_params setting. In {_LEDGER}, take the setting off its row, or remove the row "
+    "when no setting is left"
+)
 _NARROW: Final = (
-    f"no longer shows for every model group it covers. In {_LEDGER}, replace its provider with `models` naming one "
-    "model of each group that still shows it. It stopped showing for the groups of"
+    f"no longer shows with that drop_params setting for every model group it covers. In {_LEDGER}, give the "
+    "setting its own row whose `models` lists one model of each group that still shows it. It stopped showing for "
+    "the groups of"
 )
 
 
@@ -134,10 +138,9 @@ def test_every_listed_chat_and_responses_model_resolves_to_a_provider() -> None:
 )
 def test_every_known_parameter_gap_still_reproduces(rig: Rig, known: KnownGap) -> None:
     seen: Final = tuple((cell.group, _shows(rig, known, cell)) for cell in candidates(known))
-    showing: Final = frozenset(group for group, shows in seen if shows)
-    stopped: Final = sorted({group.models[0].key for group, shows in seen if shows is False and group not in showing})
+    stopped: Final = sorted(group.models[0].key for group, shows in seen if shows is False)
 
-    assert showing, f"The ledger row {known.id} {_GONE}"
+    assert any(shows for _, shows in seen), f"The ledger row {known.id} {_GONE}"
     assert not stopped, f"The ledger row {known.id} {_NARROW} {', '.join(stopped)}"
 
 
