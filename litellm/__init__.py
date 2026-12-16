@@ -626,7 +626,7 @@ def identify(event_details):
 api_base: Optional[str] = None
 headers = None
 api_version: Optional[str] = None
-azure_api_version_env_is_proxy_default: bool = False
+azure_api_version_proxy_default: Optional[str] = None
 organization = None
 project = None
 config_path = None

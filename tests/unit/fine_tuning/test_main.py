@@ -318,7 +318,9 @@ async def test_azure_fine_tuning_jobs_with_no_api_version_use_one_that_can_set_t
     monkeypatch.delenv("AZURE_API_VERSION", raising=False)
     if proxy_wrote_its_default:
         monkeypatch.setenv("AZURE_API_VERSION", _PROXY_CLI_AZURE_API_VERSION)
-    monkeypatch.setattr(litellm, "azure_api_version_env_is_proxy_default", proxy_wrote_its_default)
+    monkeypatch.setattr(
+        litellm, "azure_api_version_proxy_default", _PROXY_CLI_AZURE_API_VERSION if proxy_wrote_its_default else None
+    )
     monkeypatch.setattr(litellm, "api_version", None)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     api_base: Final = f"https://default-version-{request.node.callspec.id.lower()}.openai.azure.test"
@@ -344,7 +346,7 @@ async def test_azure_fine_tuning_create_keeps_an_operator_set_api_version(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("AZURE_API_VERSION", raising=False)
-    monkeypatch.setattr(litellm, "azure_api_version_env_is_proxy_default", False)
+    monkeypatch.setattr(litellm, "azure_api_version_proxy_default", None)
     monkeypatch.setattr(litellm, "api_version", None)
     match source:
         case "env":

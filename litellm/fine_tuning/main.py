@@ -88,7 +88,8 @@ def _prepare_azure_extra_body(
 
 
 def _operator_set_azure_api_version_env() -> str | None:
-    return None if litellm.azure_api_version_env_is_proxy_default else get_secret_str("AZURE_API_VERSION")
+    env_version: Final = get_secret_str("AZURE_API_VERSION")
+    return None if env_version == litellm.azure_api_version_proxy_default else env_version
 
 
 def _azure_fine_tuning_api_version(requested: str | None) -> str:

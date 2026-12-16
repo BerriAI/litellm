@@ -10078,7 +10078,7 @@ async def initialize(
         dynamic_config[user_model]["api_base"] = api_base
     if api_version:
         os.environ["AZURE_API_VERSION"] = api_version  # set this for azure - litellm can read this from the env
-        litellm.azure_api_version_env_is_proxy_default = api_version_is_cli_default is True
+        litellm.azure_api_version_proxy_default = api_version if api_version_is_cli_default is True else None
     if max_tokens:  # model-specific param
         dynamic_config[user_model]["max_tokens"] = max_tokens
     if temperature:  # model-specific param
