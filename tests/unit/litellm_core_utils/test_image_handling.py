@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import reduce
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from itertools import chain, repeat
+from itertools import chain, count, repeat
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock
@@ -995,16 +995,23 @@ async def test_a_download_with_a_byte_limit_decodes_each_coding_it_can_bound_and
     )
 
 
-def test_a_sync_download_with_a_byte_limit_outside_the_cache_reads_a_steady_body_past_its_timeout(probe_server):
-    url: Final = probe_server.serve(
-        f"/{uuid.uuid4()}.png", _Served(content_type="image/png", body=PNG_BODY, drip_every=0.02)
+def _serve_on_a_clock_that_ticks_per_read(monkeypatch, chunks: Iterator[bytes]) -> None:
+    transport: Final = MockTransport(lambda request: Response(200, headers={"content-type": "image/png"}, content=chunks))
+    ticks: Final = count(step=0.1)
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(image_handling, "safe_get", url_utils.safe_get)
+    monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=Client(transport=transport)))
+    monkeypatch.setattr(
+        image_handling, "time", SimpleNamespace(monotonic=lambda: next(ticks), thread_time=time.thread_time)
     )
-    started: Final = time.monotonic()
 
-    assert convert_url_to_base64(url, timeout=0.5, max_bytes=len(PNG_BODY)) == (
-        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
-    )
-    assert time.monotonic() - started > 0.5
+
+def test_a_sync_download_with_a_byte_limit_outside_the_cache_reads_a_steady_body_past_its_timeout(monkeypatch):
+    _serve_on_a_clock_that_ticks_per_read(monkeypatch, (bytes([byte]) for byte in PNG_BODY))
+
+    assert convert_url_to_base64(
+        f"https://media.example.com/{uuid.uuid4()}.png", timeout=0.5, max_bytes=len(PNG_BODY)
+    ) == (f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}")
 
 
 def test_a_download_with_a_byte_limit_sent_in_tiny_chunks_holds_about_its_limit_in_memory(monkeypatch):
@@ -1488,16 +1495,13 @@ async def test_a_download_with_a_byte_limit_refuses_an_lzw_body_it_cannot_decode
         await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(_LZW_BODY))
 
 
-def test_inline_remote_media_stops_a_budgeted_download_still_arriving_when_its_timeout_passes(probe_server):
-    url: Final = probe_server.serve(
-        f"/{uuid.uuid4()}.png", _Served(content_type="image/png", body=PNG_BODY, drip_every=0.05)
-    )
+def test_inline_remote_media_stops_a_budgeted_download_still_arriving_when_its_timeout_passes(monkeypatch):
+    _serve_on_a_clock_that_ticks_per_read(monkeypatch, repeat(b"0"))
+    url: Final = f"https://media.example.com/{uuid.uuid4()}.png"
     links: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}]
-    started: Final = time.monotonic()
 
     with pytest.raises(litellm.ImageFetchError, match="did not finish"):
         inline_remote_media(links, max_total_bytes=10 * _INLINED_PNG_BYTES, timeout=0.5)
-    assert time.monotonic() - started < 2
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
