@@ -7636,17 +7636,28 @@ async def _search_through(transport: httpx.MockTransport, is_async: bool) -> obj
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
-    ("api_base", "explicit_header", "expected_session"),
+    ("api_base", "configured_header", "explicit_header", "expected_header", "expected_session"),
     [
-        ("https://opencode.ai/inference/go/anthropic", None, "conversation-123"),
-        ("https://opencode.ai/inference/go/anthropic", "caller-override", "caller-override"),
-        ("https://other.example", None, None),
+        ("https://opencode.ai/inference/go/anthropic", None, None, "x-opencode-session", "conversation-123"),
+        ("https://opencode.ai/inference/go/anthropic", None, "caller-override", "x-opencode-session", "caller-override"),
+        ("https://other.example", None, None, "x-opencode-session", None),
+        ("https://other.example", "x-session-affinity", None, "x-session-affinity", "conversation-123"),
+        ("https://other.example", "anthropic-beta", None, "anthropic-beta", None),
+        (
+            "https://opencode.ai/inference/go/anthropic",
+            "x-session-affinity",
+            None,
+            "x-session-affinity",
+            "conversation-123",
+        ),
     ],
 )
-async def test_messages_opencode_session_header(
+async def test_messages_sends_the_session_in_the_configured_or_default_affinity_header(
     stream: bool,
     api_base: str,
+    configured_header: str | None,
     explicit_header: str | None,
+    expected_header: str,
     expected_session: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -7687,6 +7698,7 @@ async def test_messages_opencode_session_header(
             api_key="test-key",
             stream=stream,
             litellm_session_id="conversation-123",
+            provider_affinity_header=configured_header,
             client=upstream,
             extra_headers={"X-OpenCode-Session": explicit_header} if explicit_header else {"x-existing": "unchanged"},
         )
@@ -7700,7 +7712,7 @@ async def test_messages_opencode_session_header(
         await upstream.close()
     sent: Final = received.get_nowait()
     assert str(sent.url) == f"{api_base}/v1/messages"
-    assert sent.headers.get("x-opencode-session") == expected_session
+    assert sent.headers.get(expected_header) == expected_session
     assert sent.headers["x-api-key"] == "test-key"
     assert json.loads(sent.content) == {
         "model": "claude-haiku-5-5",

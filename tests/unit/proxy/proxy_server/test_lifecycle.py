@@ -419,8 +419,14 @@ async def test_flush_spend_counters_on_shutdown_commits_buffered_spend(monkeypat
         "commit_calls": commit.await_count,
         "commit_prisma": commit.await_args.kwargs["prisma_client"] is fake_prisma,
         "commit_proxy_logging": commit.await_args.kwargs["proxy_logging_obj"] is ps.proxy_logging_obj,
+        "commit_on_shutdown": commit.await_args.kwargs.get("on_shutdown"),
     }
-    assert observed == {"commit_calls": 1, "commit_prisma": True, "commit_proxy_logging": True}
+    assert observed == {
+        "commit_calls": 1,
+        "commit_prisma": True,
+        "commit_proxy_logging": True,
+        "commit_on_shutdown": True,
+    }
 
 
 @pytest.mark.asyncio
