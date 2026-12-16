@@ -130,6 +130,7 @@ def _redacted_entries_for_opted_out_logger(model_call_details: Mapping[str, obje
         "prompt": "",
         "input": "",
         **_logged_param_redactions(model_call_details, call_type),
+        **_raw_rerank_response_redaction(model_call_details, call_type),
         **({"recovered_provider_errors": recovered_errors} if recovered_errors is not None else {}),
         **(
             {"optional_params": {**optional_params, **_logged_param_redactions(optional_params, call_type)}}
@@ -1047,6 +1048,16 @@ def _logged_param_redactions(params: Mapping[str, object], call_type: object) ->
     }
 
 
+def _raw_rerank_response_redaction(model_call_details: Mapping[str, object], call_type: object) -> Mapping[str, object]:
+    """
+    A rerank provider can echo the documents in its response, and a cache hit logs the cached response
+    with them, so the raw response of a rerank call is redacted whole.
+    """
+    if not _is_rerank(call_type) or model_call_details.get("original_response") is None:
+        return {}
+    return {"original_response": REDACTED_BY_LITELLM}
+
+
 def redacted_rerank_request_entries(model_call_details: Mapping[str, object]) -> Mapping[str, object]:
     """The entries of a rerank call's model_call_details that carry its request text, redacted."""
     call_type: Final = model_call_details.get("call_type")
@@ -1057,6 +1068,7 @@ def redacted_rerank_request_entries(model_call_details: Mapping[str, object]) ->
         "messages": [{"role": "user", "content": REDACTED_BY_LITELLM}],
         "input": "",
         **_logged_param_redactions(model_call_details, call_type),
+        **_raw_rerank_response_redaction(model_call_details, call_type),
         **(
             {"optional_params": {**optional_params, **_logged_param_redactions(optional_params, call_type)}}
             if optional_params is not None
@@ -1293,6 +1305,7 @@ def perform_redaction(
         model_call_details.update(
             {
                 **_logged_param_redactions(model_call_details, request_call_type),
+                **_raw_rerank_response_redaction(model_call_details, request_call_type),
                 **({"recovered_provider_errors": recovered_errors} if recovered_errors is not None else {}),
                 **(
                     {

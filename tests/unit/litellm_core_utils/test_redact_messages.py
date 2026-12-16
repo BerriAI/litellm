@@ -2269,7 +2269,9 @@ async def test_logger_opted_out_of_message_logging_leaves_the_next_logger_its_pr
     compliant_logger: Final = _PromptAndAnswerRecorder()
     monkeypatch.setattr(litellm, "callbacks", [opted_out_logger, compliant_logger])
 
-    _ = await litellm.acompletion(model="gpt-5-mini", messages=[{"role": "user", "content": "hi"}], mock_response="hello")
+    _ = await litellm.acompletion(
+        model="gpt-5-mini", messages=[{"role": "user", "content": "hi"}], mock_response="hello"
+    )
     _ = await asyncio.wait_for(
         asyncio.gather(opted_out_logger.logged.wait(), compliant_logger.logged.wait()), timeout=5
     )
@@ -2548,9 +2550,7 @@ def _rerank_result() -> RerankResponse:
 
 def _rerank_metadata(result: object) -> object:
     assert isinstance(result, RerankResponse)
-    scores: Final = tuple(
-        (item["index"], item["relevance_score"], "document" in item) for item in result.results or ()
-    )
+    scores: Final = tuple((item["index"], item["relevance_score"], "document" in item) for item in result.results or ())
     return (result.id, result.meta, result.provider_usage, scores, result.hidden_params)
 
 
@@ -3278,7 +3278,9 @@ class _ResultChangingMetadataNoter(_MetadataNotingRecorder):
         self, kwargs: dict[str, object], result: object, call_type: str
     ) -> tuple[dict[str, object], object]:
         noted_kwargs, _ = super().logging_hook(kwargs, result, call_type)
-        return noted_kwargs, result.model_copy(update={"id": HOOK_NOTE}) if isinstance(result, ModelResponse) else result
+        return noted_kwargs, result.model_copy(update={"id": HOOK_NOTE}) if isinstance(
+            result, ModelResponse
+        ) else result
 
 
 class _HookResultAndMetadataRecorder(_MetadataNoteRecorder):
@@ -3848,7 +3850,9 @@ def _chat_chunk(delta: Mapping[str, object], finish_reason: str | None) -> str:
 def _openai_refusal_reply(request: httpx.Request) -> httpx.Response:
     if json.loads(request.content).get("stream"):
         deltas: Final = ({"role": "assistant", "refusal": ""}, *({"refusal": piece} for piece in _REFUSAL_PIECES))
-        sse: Final = "".join(_chat_chunk(delta, None) for delta in deltas) + _chat_chunk({}, "stop") + "data: [DONE]\n\n"
+        sse: Final = (
+            "".join(_chat_chunk(delta, None) for delta in deltas) + _chat_chunk({}, "stop") + "data: [DONE]\n\n"
+        )
         return httpx.Response(200, request=request, headers={"content-type": "text/event-stream"}, content=sse)
     message: Final = {"role": "assistant", "content": None, "refusal": "".join(_REFUSAL_PIECES)}
     return httpx.Response(
@@ -4251,6 +4255,66 @@ def test_logger_level_redaction_redacts_query_and_documents_only_on_rerank_calls
         {**logged_request, "top_n": 3},
     )
     assert details == _logged_request_details(call_type, _rerank_request())
+
+
+def _provider_response_echoing_documents() -> str:
+    return json.dumps({"results": [{"index": 0, "relevance_score": 0.9, "document": {"text": SECRET}}]})
+
+
+def _cached_rerank_response() -> str:
+    return str(
+        litellm.RerankResponse(
+            id="cached", results=[{"index": 0, "relevance_score": 0.9, "document": {"text": SECRET}}]
+        )
+    )
+
+
+@pytest.mark.parametrize("call_type", ["rerank", "arerank"])
+@pytest.mark.parametrize(
+    "original_response",
+    [_provider_response_echoing_documents(), _cached_rerank_response()],
+    ids=["provider_echoes_documents", "cache_hit"],
+)
+def test_redaction_removes_the_raw_rerank_response_that_carries_document_text(
+    call_type: str, original_response: str
+) -> None:
+    assert SECRET in original_response
+    details: Final = {**_logged_request_details(call_type, _rerank_request()), "original_response": original_response}
+
+    perform_redaction(details, result=None)
+
+    assert details["original_response"] == REDACTED_BY_LITELLM
+
+
+@pytest.mark.parametrize("call_type", ["acompletion", "aembedding", "asearch", "avector_store_search", "aocr"])
+def test_redaction_keeps_the_raw_response_on_calls_that_are_not_rerank(call_type: str) -> None:
+    original_response: Final = _provider_response_echoing_documents()
+    details: Final = {**_logged_request_details(call_type, _rerank_request()), "original_response": original_response}
+
+    perform_redaction(details, result=None)
+
+    assert details["original_response"] is original_response
+
+
+def test_redaction_leaves_a_rerank_call_without_a_raw_response_without_one() -> None:
+    details: Final = {**_logged_request_details("arerank", _rerank_request()), "original_response": None}
+
+    perform_redaction(details, result=None)
+
+    assert details["original_response"] is None
+
+
+@pytest.mark.parametrize(
+    "original_response",
+    [_provider_response_echoing_documents(), _cached_rerank_response()],
+    ids=["provider_echoes_documents", "cache_hit"],
+)
+def test_one_callback_opting_out_gets_no_raw_rerank_response_only_for_itself(original_response: str) -> None:
+    details: Final = {**_logged_request_details("arerank", _rerank_request()), "original_response": original_response}
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(details, TestCustomLogger(message_logging=False))
+
+    assert (redacted["original_response"], details["original_response"]) == (REDACTED_BY_LITELLM, original_response)
 
 
 def test_one_callback_opting_out_redacts_an_image_sent_to_apply_guardrail_only_for_itself() -> None:
