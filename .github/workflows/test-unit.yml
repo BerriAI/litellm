@@ -744,7 +744,7 @@ jobs:
               tests/unit/proxy/middleware
               --ignore=tests/unit/proxy/middleware/test_request_size_limit_middleware.py
               tests/unit/proxy/pass_through_endpoints
-              tests/unit/proxy/mcp_server/test_tool_registry.py
+              --ignore=tests/unit/proxy/pass_through_endpoints/test_llm_passthrough_endpoints.py
               tests/unit/proxy/enterprise_billing
               tests/unit/proxy/types_utils
               tests/unit/proxy/logging_endpoints
@@ -762,6 +762,7 @@ jobs:
           - shard: proxy-infra-root-a-p
             test-path: |-
               tests/unit/proxy/test_[_a-p]*.py
+              --deselect=tests/unit/proxy/test__lazy_features.py
               --deselect=tests/unit/proxy/test_aproxy_startup.py
               --deselect=tests/unit/proxy/test_component_allowlists.py
               --deselect=tests/unit/proxy/test_credential_slot_registry.py
@@ -780,6 +781,8 @@ jobs:
               --deselect=tests/unit/proxy/test_proxy_custom_auth.py
               --deselect=tests/unit/proxy/test_proxy_reject_logging.py
               --deselect=tests/unit/proxy/test_proxy_server.py
+              --deselect=tests/unit/proxy/test_proxy_server_custom_logger.py
+              --deselect=tests/unit/proxy/test_proxy_server_exception_mapping.py
               --deselect=tests/unit/proxy/test_proxy_setting_guardrails.py
               --deselect=tests/unit/proxy/test_proxy_token_counter.py
               --deselect=tests/unit/proxy/test_proxy_utils.py
@@ -974,7 +977,6 @@ jobs:
           - shard: mcp-oauth
             test-path: |-
               tests/unit/proxy/mcp_server/test_discoverable_endpoints.py
-              tests/unit/proxy/mcp_server/test_mcp_server_manager.py
               tests/unit/proxy/mcp_server/test_db_credentials.py
               tests/unit/proxy/mcp_server/test_gateway_dcr_flow.py
               tests/unit/proxy/mcp_server/test_mcp_oauth_passthrough_tools.py
@@ -1005,6 +1007,10 @@ jobs:
               --ignore=tests/unit/proxy/mcp_server/test_discoverable_endpoints.py
               --ignore=tests/unit/proxy/mcp_server/test_db_credentials.py
               --ignore=tests/unit/proxy/mcp_server/outbound_credentials
+              --ignore=tests/unit/proxy/mcp_server/test_gateway_dcr_flow.py
+              --ignore=tests/unit/proxy/mcp_server/test_mcp_oauth_passthrough_tools.py
+              --ignore=tests/unit/proxy/mcp_server/test_mcp_max_concurrent_requests.py
+              --ignore=tests/unit/proxy/mcp_server/faults/test_list_outcomes.py
             python-version: "3.12"
             workers: 4
             reruns: 0
