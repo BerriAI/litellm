@@ -561,7 +561,7 @@ def test_ollama_decisions_sdk_respects_environment_and_explicit_auth(
         assert _upstream_calls(gateway, unused) == []
 
 
-def test_test_connection_evaluation_mode_uses_typesafe_decisions_path(gateway: Gateway) -> None:
+def test_test_connection_decisions_mode_uses_typesafe_decisions_path(gateway: Gateway) -> None:
     provider: Final = _PROVIDERS[1]
     with gateway.scenario() as scenario:
         handle: Final = _register(scenario, _answer_body(provider))
@@ -570,7 +570,7 @@ def test_test_connection_evaluation_mode_uses_typesafe_decisions_path(gateway: G
             "/health/test_connection",
             {
                 "litellm_params": {"model": provider.model, "api_base": handle.api_base(), "api_key": provider.api_key},
-                "mode": "evaluation",
+                "mode": "decisions",
             },
         )
 
@@ -589,7 +589,7 @@ def test_test_connection_by_configured_alias_probes_the_stored_model(gateway: Ga
         response: Final = gateway.request(
             "POST",
             "/health/test_connection",
-            {"litellm_params": {"model": model}, "mode": "evaluation"},
+            {"litellm_params": {"model": model}, "mode": "decisions"},
         )
 
         assert response.status_code == 200, response.text

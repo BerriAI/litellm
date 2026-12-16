@@ -21042,7 +21042,7 @@
     "accessGroupBudgetColumns": {
       "blocked": {
         "notAdmin": "Only a proxy admin can change an access group budget",
-        "slashInName": "A budget cannot be set on a group whose name contains a slash"
+        "unsafePathSegment": "A budget cannot be set on a group whose name has an unsafe path segment"
       },
       "actions": {
         "open": "Open budget actions for {{accessGroup}}",

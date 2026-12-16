@@ -145,7 +145,6 @@ The following arguments are supported:
   * `ocr`
   * `search`
   * `video_generation`
-  * `evaluation`
   * `decisions`
   * `extraction`
 
