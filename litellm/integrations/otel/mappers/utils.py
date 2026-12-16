@@ -189,6 +189,7 @@ def _semconv_message(message: Mapping[str, object], default_role: str) -> Mappin
         ({"type": "tool_call_response", "id": tool_call_id, "response": content},)
         if role == "tool" and tool_call_id is not None
         else (
+            *_semconv_reasoning_parts(message.get("reasoning_content")),
             *_semconv_content_parts(content),
             *_semconv_content_parts(message.get("refusal")),
             *(call.to_semconv_part() for call in _semconv_tool_calls(message)),
@@ -215,6 +216,10 @@ def _custom_tool_as_function(call: object) -> object:
     return {**fields, "function": {"name": custom.get("name"), "arguments": custom.get("input")}}
 
 
+def _semconv_reasoning_parts(reasoning: object) -> tuple[object, ...]:
+    return ({"type": "reasoning", "content": reasoning},) if isinstance(reasoning, str) and reasoning else ()
+
+
 def _semconv_content_parts(content: object) -> tuple[object, ...]:
     if isinstance(content, str):
         return ({"type": "text", "content": content},) if content else ()
@@ -222,11 +227,26 @@ def _semconv_content_parts(content: object) -> tuple[object, ...]:
 
 
 def _semconv_content_part(part: object) -> object:
+    """One content block as a semconv part; Anthropic tool and thinking blocks map to their semconv kinds."""
     fields: Final = as_str_mapping(part)
     if fields is None:
         return {"type": "text", "content": str(part)}
+    kind: Final = fields.get("type")
     text: Final = fields.get("text")
-    return {"type": "text", "content": text} if fields.get("type") == "text" and isinstance(text, str) else part
+    if kind == "text" and isinstance(text, str):
+        return {"type": "text", "content": text}
+    if kind == "thinking":
+        return {"type": "reasoning", "content": fields.get("thinking")}
+    if kind == "tool_use":
+        return {
+            "type": "tool_call",
+            "id": fields.get("id"),
+            "name": fields.get("name"),
+            "arguments": fields.get("input"),
+        }
+    if kind == "tool_result":
+        return {"type": "tool_call_response", "id": fields.get("tool_use_id"), "response": fields.get("content")}
+    return part
 
 
 def message_tool_calls(message: object) -> tuple[MessageToolCall, ...]:

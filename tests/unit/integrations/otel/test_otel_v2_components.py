@@ -391,6 +391,46 @@ def test_genai_mapper_keeps_refusal_text_in_semconv_message_parts():
     ]
 
 
+def test_genai_mapper_writes_reasoning_and_anthropic_blocks_as_semconv_parts():
+    data = replace(
+        _full_llm_call(),
+        messages_in=(
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "check the weather"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+                ],
+            },
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18C"}]},
+        ),
+        choices_out=(
+            {
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "18C in Paris", "reasoning_content": "it is mild"},
+            },
+        ),
+    )
+    attrs = GenAIMapper(semconv_message_parts=True).map(data)
+    assert json.loads(str(attrs[GenAI.INPUT_MESSAGES])) == [
+        {
+            "role": "assistant",
+            "parts": [
+                {"type": "reasoning", "content": "check the weather"},
+                {"type": "tool_call", "id": "toolu_1", "name": "get_weather", "arguments": {"city": "Paris"}},
+            ],
+        },
+        {"role": "user", "parts": [{"type": "tool_call_response", "id": "toolu_1", "response": "18C"}]},
+    ]
+    assert json.loads(str(attrs[GenAI.OUTPUT_MESSAGES])) == [
+        {
+            "role": "assistant",
+            "parts": [{"type": "reasoning", "content": "it is mild"}, {"type": "text", "content": "18C in Paris"}],
+            "finish_reason": "stop",
+        }
+    ]
+
+
 def test_genai_mapper_writes_custom_and_legacy_function_calls_as_semconv_tool_call_parts():
     data = replace(
         _full_llm_call(),
