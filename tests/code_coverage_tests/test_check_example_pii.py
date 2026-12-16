@@ -190,6 +190,8 @@ def test_patterned_hex_placeholders_pass(suffix: str) -> None:
         "sk-" + "qwertyuiopasdfghjkl",
         "sk-" + "DeadBeefCafeF00d" + "DeadBeefFaceB00c",
         "xoxb-" + "123456789012-1234567890123-" + "YourSlackBotTokenGoesHere",
+        "xoxb-" + "123456789012-1234567890123-" + "q7w3e9r1t5" * 2 + "q7w3",
+        "sk-or-v1-" + ("3a7f19c5e" * 8)[:64],
     ],
     ids=[
         "aws_all_x",
@@ -202,6 +204,8 @@ def test_patterned_hex_placeholders_pass(suffix: str) -> None:
         "single_case_letters",
         "mixed_case_hex_words",
         "slack_placeholder_words",
+        "slack_repeated_pattern",
+        "repeated_hex_pattern_after_a_dash",
     ],
 )
 def test_repeated_descending_and_word_placeholders_pass(value: str) -> None:
