@@ -1375,6 +1375,38 @@ def test_streamed_unrecognized_tool_choice_is_echoed_as_auto() -> None:
     assert [event.response.tool_choice for event in response_events] == ["auto", "auto", "auto"]
 
 
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [
+        ({"effort": "high"}, {"effort": "high", "summary": None}),
+        ({"summary": "auto"}, {"effort": None, "summary": "auto"}),
+    ],
+)
+def test_streamed_response_events_echo_requested_reasoning_with_both_keys(
+    requested: dict[str, object], expected: dict[str, object]
+) -> None:
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-4-5",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper([_tool_call_chunk(finish_reason="tool_calls")]),
+        request_input="Run the command pwd.",
+        responses_api_request={"reasoning": requested},
+        custom_llm_provider="anthropic",
+        litellm_metadata={},
+    )
+
+    echoed: Final = {
+        event.type: event.model_dump(mode="json")["response"]["reasoning"]
+        for event in iterator
+        if getattr(event, "type", None) in RESPONSE_ID_EVENT_TYPES
+    }
+
+    assert echoed == {
+        "response.created": expected,
+        "response.in_progress": expected,
+        "response.completed": expected,
+    }
+
+
 def _reasoning_chunk(reasoning: str, finish_reason: str | None = None) -> ModelResponseStream:
     return ModelResponseStream(
         id=CHAT_COMPLETION_ID,

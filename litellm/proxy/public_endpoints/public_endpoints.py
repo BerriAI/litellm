@@ -161,7 +161,6 @@ _ENDPOINT_METADATA: Final[Mapping[str, Mapping[str, str]]] = {
         "label": "Video Generations",
         "endpoint": "/videos/generations",
     },
-    "assistants": {"label": "Assistants", "endpoint": "/assistants"},
     "fine_tuning": {"label": "Fine Tuning", "endpoint": "/fine_tuning/jobs"},
     "text_completion": {"label": "Text Completion", "endpoint": "/completions"},
     "realtime": {"label": "Realtime", "endpoint": "/realtime"},

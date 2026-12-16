@@ -211,7 +211,7 @@ from litellm.types.litellm_params import (
     prompt_template_applied,
 )
 from litellm.types.llms.openai import AllMessageValues
-from litellm.types.router import GenericLiteLLMParams, validate_litellm_params_strictly
+from litellm.types.router import ForwardedClientHeaders, GenericLiteLLMParams, validate_litellm_params_strictly
 from litellm.types.utils import (
     AgenticLoopParams,
     BaseUrlRoutingHint,
@@ -3141,7 +3141,11 @@ def _complete_hosted_vllm(ctx: CompletionDispatchContext) -> _CompletionDispatch
 def _openai_key_fallback(custom_llm_provider: str | None) -> str | None:
     if JSONProviderRegistry.exists(custom_llm_provider or ""):
         return None
-    return litellm.openai_key or get_secret_str("OPENAI_API_KEY")
+    return litellm.openai_key or _volcengine_ark_key(custom_llm_provider) or get_secret_str("OPENAI_API_KEY")
+
+
+def _volcengine_ark_key(custom_llm_provider: str | None) -> str | None:
+    return get_secret_str("ARK_API_KEY") if custom_llm_provider == "volcengine" else None
 
 
 def _missing_provider_key_error(ctx: CompletionDispatchContext) -> AuthenticationError | None:
@@ -4828,6 +4832,7 @@ _MODEL_INFO_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_HEADERS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _REQUEST_KWARGS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _FORWARDED_HEADERS_ADAPTER: Final = TypeAdapter[Mapping[str, object] | None](Mapping[str, object] | None)
+_PROXY_SERVER_REQUEST_ADAPTER: Final = TypeAdapter(object)
 _PROVIDER_ROUTING_HINTS: Final = TypeAdapter(ProviderRoutingHints)
 _BASE_URL_HINT: Final = TypeAdapter(BaseUrlRoutingHint)
 _OPAQUE_VALUE_ADAPTER: Final = TypeAdapter(object)
@@ -6477,6 +6482,7 @@ def completion(
         enable_prompt_caching=cast(bool | None, kwargs.get("enable_prompt_caching")),  # cast-ok: untyped kwargs
         api_base=base_url or kwargs.get("api_base"),
         model_info=routed_model_info(cast(object, model_info)),  # cast-ok: untyped kwargs
+        base_model=base_model if isinstance(base_model, str) else None,
     )
 
     prompt_applied_elsewhere: Final = prompt_management_applied(routing_kwargs) or fallbacks is not None
@@ -9942,13 +9948,25 @@ def speech(
             or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
         )
 
-        headers = headers or litellm.headers
+        forwarded_stamp: Final = (
+            as_str_mapping(_PROXY_SERVER_REQUEST_ADAPTER.validate_python(proxy_server_request)) or {}
+        ).get("forwarded_client_headers")
+        proxy_forwarded: Final = (
+            ForwardedClientHeaders.model_validate(forwarded_stamp) if forwarded_stamp is not None else None
+        )
+        request_headers: Final = {
+            name: value
+            for name, value in oauth_credential_free_headers(as_str_mapping(headers)).items()
+            if isinstance(value, str) and proxy_forwarded is not None and proxy_forwarded.still_forwarded(name, value)
+        }
 
         response = openai_chat_completions.audio_speech(
             model=model,
             input=input,
             voice=voice,
-            optional_params=optional_params,
+            optional_params={**optional_params, "extra_headers": request_headers}
+            if request_headers
+            else optional_params,
             api_key=api_key,
             api_base=api_base,
             organization=organization,
