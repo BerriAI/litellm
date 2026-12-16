@@ -195,3 +195,20 @@ def test_build_cli_event_falls_back_to_ephemeral_when_home_unresolvable(monkeypa
     props = event["properties"]
     assert isinstance(props, dict)
     assert props["ephemeral"] is True
+
+
+def test_corrupt_telemetry_id_file_is_replaced_without_crashing(tmp_path: Path) -> None:
+    config_dir = tmp_path / "litellm"
+    config_dir.mkdir()
+    (config_dir / "telemetry_id").write_bytes(b"\xff\xfe\x00invalid")
+    event = build_cli_event(
+        command="lite",
+        subcommand="models",
+        litellm_version="1.115.0",
+        env={"XDG_CONFIG_HOME": str(tmp_path)},
+    )
+    assert isinstance(event["distinct_id"], str)
+    assert len(event["distinct_id"]) == 32
+    repaired_id, ephemeral = load_or_create_machine_id(config_dir)
+    assert repaired_id == event["distinct_id"]
+    assert ephemeral is False

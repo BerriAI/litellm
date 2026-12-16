@@ -81,7 +81,7 @@ def _machine_id(env: Mapping[str, str]) -> tuple[str, bool]:
         existing: Final = id_file.read_text(encoding="utf-8").strip()
         if existing and len(existing) <= 64 and existing.replace("-", "").replace("_", "").isalnum():
             return existing, False
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         pass
     try:
         directory.mkdir(parents=True, exist_ok=True)
