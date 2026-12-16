@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -48,6 +49,7 @@ _CODEX_SERVERS_KEY: Final = "mcp_servers"
 _CLAUDE_OWNED: Final = frozenset(("type", "url", "headers", "headersHelper"))
 _CODEX_OWNED: Final = frozenset(("url", "http_headers", "http_headers_helper"))
 _HELPER_MIN_CODEX: Final = (0, 148, 0)
+_CODEX_SERVER_NAME: Final = re.compile(r"[a-zA-Z0-9_:@/.-]+")
 _GET_WITHOUT_REDIRECTS: Final = partial(requests.get, allow_redirects=False)
 
 
@@ -111,12 +113,20 @@ def fetch_mcp_server_names(
 
 
 def _listing_error(gateway: str, error: PiSyncError, credential: ClaudeCredential) -> str:
+    if error.kind is ListingFailure.REJECTED and error.status == 403:
+        return (
+            f"LiteLLM refused to list MCP servers (HTTP 403). Your key or login may not be allowed to, or {gateway} "
+            "may be a gateway with its management routes turned off."
+        )
     if error.kind is ListingFailure.REJECTED and isinstance(credential, ApiKeyHelper):
         return f"LiteLLM rejected your login (HTTP {error.status}). Run `lite login` again, or pass --api-key."
     if error.kind is ListingFailure.REJECTED:
         return f"LiteLLM rejected your key (HTTP {error.status}). Pass a valid --api-key."
     if error.kind is ListingFailure.UNREACHABLE:
-        return f"Could not connect. Is the proxy at {gateway} running, and is --gateway-url (or LITELLM_PROXY_URL) correct?"
+        return (
+            f"Could not connect. Is the proxy at {gateway} running, "
+            "and is --gateway-url (or LITELLM_PROXY_URL) correct?"
+        )
     return f"The proxy at {gateway} answered, so check that it is a LiteLLM proxy and is healthy."
 
 
@@ -275,13 +285,20 @@ def _plans(
         if _installed("codex", codex_path.parent)
         else "Codex is not installed."
     )
+    codex_urls: Final = {name: url for name, url in urls.items() if _CODEX_SERVER_NAME.fullmatch(name)}
+    codex_refused: Final = tuple(name for name in urls if name not in codex_urls)
     if not claude:
         click.echo("Claude Code: skipped. Claude Code is not installed.")
     if codex_skipped is not None:
         click.echo(f"Codex: skipped. {codex_skipped}")
+    if codex_skipped is None and codex_refused:
+        click.echo(
+            f"Codex: skipped {', '.join(codex_refused)}, since Codex only loads server names made of letters, "
+            "digits and _ - . : @ /."
+        )
     return (
         *((_plan_claude(claude_mcp_path(os.environ), urls, credential),) if claude else ()),
-        *((_plan_codex(codex_path, urls, credential),) if codex_skipped is None else ()),
+        *((_plan_codex(codex_path, codex_urls, credential),) if codex_skipped is None and codex_urls else ()),
     )
 
 
@@ -318,7 +335,7 @@ def configure_mcp_servers(
         return
     unroutable: Final = tuple(name for name in listed if "/" in name)
     if unroutable:
-        click.echo(f"Skipped {', '.join(unroutable)}, since the gateway has no URL for an MCP server name with '/'.")
+        click.echo(f"Skipped {', '.join(unroutable)}, since the gateway rejects non-admin keys on MCP names with '/'.")
     urls: Final = {name: f"{gateway}/{quote(name, safe='')}/mcp" for name in listed if "/" not in name}
     plans: Final = _plans(urls, credential, codex_version) if urls else ()
     for plan in plans:

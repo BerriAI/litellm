@@ -417,9 +417,10 @@ def test_a_server_is_named_by_its_alias_then_its_name_then_its_id_and_one_with_a
 ) -> None:
     rows: Final = [
         {"server_id": "id-1", "server_name": "internal name", "alias": "docs"},
-        {"server_id": "id-2", "server_name": "team wiki.v2", "alias": None},
+        {"server_id": "id-2", "server_name": "wiki.v2", "alias": None},
         {"server_id": "5b0e9d4c-71a2", "server_name": None, "alias": None},
         {"server_id": "id-4", "server_name": "team/wiki", "alias": None},
+        {"server_id": "id-5", "server_name": "org/team/wiki", "alias": None},
         {"server_name": None, "alias": None},
     ]
 
@@ -432,12 +433,12 @@ def test_a_server_is_named_by_its_alias_then_its_name_then_its_id_and_one_with_a
 
     expected: Final = {
         "docs": f"{GATEWAY}/docs/mcp",
-        "team wiki.v2": f"{GATEWAY}/team%20wiki.v2/mcp",
+        "wiki.v2": f"{GATEWAY}/wiki.v2/mcp",
         "5b0e9d4c-71a2": f"{GATEWAY}/5b0e9d4c-71a2/mcp",
     }
     assert {name: entry["url"] for name, entry in tools.claude_servers().items()} == expected
     assert {name: entry["url"] for name, entry in tools.codex_servers().items()} == expected
-    assert "Skipped team/wiki, since the gateway has no URL" in capsys.readouterr().out
+    assert "Skipped team/wiki, org/team/wiki, since the gateway rejects non-admin keys" in capsys.readouterr().out
 
 
 def test_a_gateway_that_lists_only_names_with_a_slash_writes_nothing_and_reports_no_credential(
@@ -455,6 +456,39 @@ def test_a_gateway_that_lists_only_names_with_a_slash_writes_nothing_and_reports
     output: Final = capsys.readouterr().out
     assert not tools.claude.exists() and not tools.codex.exists()
     assert "Skipped team/wiki" in output and "Credential" not in output
+
+
+def test_a_name_codex_would_not_load_is_written_for_claude_code_only_and_named_in_the_output(
+    tools: _Tools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_serving("docs", "team wiki"),
+        codex_version=_codex_with_helpers,
+    )
+
+    assert {name: entry["url"] for name, entry in tools.claude_servers().items()} == {
+        "docs": f"{GATEWAY}/docs/mcp",
+        "team wiki": f"{GATEWAY}/team%20wiki/mcp",
+    }
+    assert list(tools.codex_servers()) == ["docs"]
+    assert "Codex: skipped team wiki, since Codex only loads server names" in capsys.readouterr().out
+
+
+def test_when_codex_would_load_none_of_the_names_its_file_is_neither_read_nor_reported(
+    tools: _Tools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tools.codex.parent.mkdir()
+    tools.codex.write_text("not = [valid toml\n")
+
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("team wiki"), codex_version=_codex_with_helpers
+    )
+
+    output: Final = capsys.readouterr().out
+    assert list(tools.claude_servers()) == ["team wiki"]
+    assert "Codex: skipped team wiki" in output and "Codex (" not in output
 
 
 def test_a_gateway_that_lists_nothing_for_the_caller_writes_nothing(
@@ -477,10 +511,16 @@ def _unreachable(url: str, *, headers: dict[str, str], timeout: float) -> _Answe
     [
         (_Gateway(_Answer(401)), {"api_key": VIRTUAL_KEY}, "rejected your key (HTTP 401). Pass a valid --api-key"),
         (
+            _Gateway(_Answer(401)),
+            {"base_url_explicit": False},
+            "rejected your login (HTTP 401). Run `lite login` again",
+        ),
+        (
             _Gateway(_Answer(403)),
             {"base_url_explicit": False},
-            "rejected your login (HTTP 403). Run `lite login` again",
+            "refused to list MCP servers (HTTP 403). Your key or login may not be allowed to",
         ),
+        (_Gateway(_Answer(403)), {"api_key": VIRTUAL_KEY}, "management routes turned off"),
         (_unreachable, {"api_key": VIRTUAL_KEY}, f"Could not connect. Is the proxy at {GATEWAY} running"),
         (_Gateway(_Answer(302)), {"api_key": VIRTUAL_KEY}, "check that it is a LiteLLM proxy"),
         (_Gateway(_Answer(200, {"servers": []})), {"api_key": VIRTUAL_KEY}, "check that it is a LiteLLM proxy"),
