@@ -626,6 +626,7 @@ def _anthropic_image_family(model: str) -> str | None:
     provider, separator, _ = model.partition("/")
     if separator and provider not in (
         "anthropic",
+        "anthropic_google_cloud",
         "bedrock",
         "bedrock_converse",
         "bedrock_mantle",
@@ -2629,7 +2630,7 @@ def _count_anthropic_content(
     )
     tokens = 0
 
-    skip_fields: Final = {"type", "id", "tool_use_id", "cache_control", "is_error"}
+    skip_fields: Final = {"type", "id", "tool_use_id", "cache_control", "citations", "is_error"}
 
     for field_name in fields:
         if field_name in skip_fields:

@@ -135,7 +135,6 @@ func resourceLiteLLMModel() *schema.Resource {
 					"ocr",
 					"search",
 					"video_generation",
-					"evaluation",
 					"decisions",
 					"extraction",
 				}, false),

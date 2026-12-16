@@ -304,6 +304,9 @@ try:
     import yaml
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
     from apscheduler.schedulers.base import STATE_STOPPED
+    from apscheduler.triggers.cron import (
+        CronTrigger,  # pyright: ignore[reportUnknownVariableType]  # apscheduler ships no type information
+    )
 except ImportError as e:
     raise ImportError(f"Missing dependency {e}. Run `pip install 'litellm[proxy]'`")
 
@@ -432,6 +435,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_litellm_metadata_from_kwargs,
     get_parent_otel_span_from_kwargs,
     has_attributes,
+    http_response_status,
     iter_items,
     json_contains,
     normalize_drop_params,
@@ -618,8 +622,10 @@ from litellm.proxy.common_utils.hook_cache import HookCache
 from litellm.proxy.common_utils.html_forms.default_credentials_hint import should_hide_default_credentials_hint
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF100  # legacy module exports
     check_file_size_under_limit,
+    decode_form_fallbacks,
     dispatches_url_model,
     get_form_data,
+    read_json_route_body,
     read_request_body,
     resolve_inference_model,
     safe_get_request_headers,
@@ -1454,7 +1460,7 @@ async def flush_spend_counters_on_shutdown() -> None:
         return
     try:
         await proxy_logging_obj.db_spend_update_writer.db_update_spend_transaction_handler(
-            prisma_client=prisma_client, n_retry_times=3, proxy_logging_obj=proxy_logging_obj
+            prisma_client=prisma_client, n_retry_times=3, proxy_logging_obj=proxy_logging_obj, on_shutdown=True
         )
     except Exception as e:  # noqa: BLE001  # shutdown must continue even if the commit fails
         verbose_proxy_logger.exception("Error flushing spend counters on shutdown: %s", e)
@@ -2239,7 +2245,11 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
 
     model_info_refresh_disabled: Final = ProxyStartupEvent.model_info_refresh_disabled()
     model_info_scheduler: Final = (
-        None if model_info_refresh_disabled else scheduler if scheduler is not None else AsyncIOScheduler()
+        None
+        if model_info_refresh_disabled
+        else scheduler
+        if scheduler is not None
+        else AsyncIOScheduler(timezone=timezone.utc)
     )
     if model_info_scheduler is not None:
         model_info_scheduler.add_job(
@@ -2657,11 +2667,14 @@ async def openai_exception_handler(request: Request, exc: ProxyException):
     headers: Final = sendable_headers(exc.headers)
     if uses_anthropic_error_envelope(request):
         return anthropic_error_json_response(exc, request)
+    raised_status: Final = http_response_status(exc.code)
+    status_code: Final = raised_status or status.HTTP_500_INTERNAL_SERVER_ERROR
     error_dict: Final = with_call_id(
-        JSON_OBJECT.validate_python(exc.to_dict()),
+        JSON_OBJECT.validate_python(
+            exc.to_dict() if raised_status is not None else {**exc.to_dict(), "code": str(status_code)}
+        ),
         error_body_call_id(general_settings_view(), headers.get(LITELLM_CALL_ID_HEADER)),
     )
-    status_code: Final = int(exc.code) if exc.code else status.HTTP_500_INTERNAL_SERVER_ERROR
     _close_dangling_otel_server_span(request, status_code, exc=exc)
     otlp_response: Final = tracing_endpoints.otlp_error_response(request, status_code, headers)
     if otlp_response is not None:
@@ -4977,9 +4990,9 @@ def _resolve_coordination_redis_env_refs(raw_params: Mapping[str, object]) -> di
     return dict(
         litellm._redis.resolve_secret_references(
             raw_params,
-            kept_references=litellm._redis.refreshed_reference_keys(raw_params)
-            if litellm._redis.password_refresh_enabled(raw_params.get("password_refresh"))
-            else frozenset(),
+            kept_references=_kept_references(
+                raw_params.get("password_refresh"), litellm._redis.refreshed_reference_keys(raw_params)
+            ),
         )
     )
 
@@ -4999,12 +5012,8 @@ def _str_keyed(value: object) -> Mapping[str, object] | None:
         return None
 
 
-def _kept_references(
-    raw_block: Mapping[str, object], setting: object, password_key: str, url_key: str
-) -> frozenset[str]:
-    if not litellm._redis.password_refresh_enabled(setting):
-        return frozenset()
-    return litellm._redis.refreshed_reference_keys(raw_block, password_key, url_key)
+def _kept_references(setting: object, references: frozenset[str]) -> frozenset[str]:
+    return references if litellm._redis.password_refresh_enabled(setting) else frozenset()
 
 
 def _kept_raw_references(
@@ -5029,11 +5038,11 @@ def _router_settings_keeping_refreshed_reference(
     raw_cache_kwargs: Final = _str_keyed(raw.get("cache_kwargs")) or {}
     setting: Final = raw_cache_kwargs.get("password_refresh")
     refresh: Final = switch if setting is None else setting
-    kept: Final = _kept_references(raw, refresh, "redis_password", "redis_url")
+    kept: Final = _kept_references(refresh, litellm._redis.refreshed_reference_keys(raw, "redis_password", "redis_url"))
     kept_cache_kwargs: Final = _block_keeping_refreshed_reference(
         _str_keyed(resolved.get("cache_kwargs")) or {},
         raw_cache_kwargs,
-        _kept_references(raw_cache_kwargs, refresh, "password", "url"),
+        _kept_references(refresh, litellm._redis.refreshed_reference_keys(raw_cache_kwargs)),
     )
     if not kept and kept_cache_kwargs is None:
         return None
@@ -5072,7 +5081,7 @@ def _section_keeping_refreshed_password(section: str, settings: object, raw_sett
     kept_block: Final = _block_keeping_refreshed_reference(
         resolved_block,
         raw_block,
-        _kept_references(raw_block, switch if setting is None else setting, "password", "url"),
+        _kept_references(switch if setting is None else setting, litellm._redis.refreshed_reference_keys(raw_block)),
     )
     return settings if kept_block is None else {**resolved_settings, block_name: kept_block}
 
@@ -5095,13 +5104,12 @@ def keeping_refreshed_redis_passwords(
 def _resolved_cache_params(cache_params: Mapping[str, object]) -> Mapping[str, object]:
     """Resolve `os.environ/VAR` references in `cache_params`. A Redis cache with password refresh on keeps its
     password as the reference the refresh re-reads."""
-    refreshes: Final = cache_params.get("type", "redis") == "redis" and litellm._redis.password_refresh_enabled(
-        cache_params.get("password_refresh")
+    kept: Final[frozenset[str]] = (
+        _kept_references(cache_params.get("password_refresh"), litellm._redis.refreshed_reference_keys(cache_params))
+        if cache_params.get("type", "redis") == "redis"
+        else frozenset()
     )
-    return litellm._redis.resolve_secret_references(
-        cache_params,
-        kept_references=litellm._redis.refreshed_reference_keys(cache_params) if refreshes else frozenset(),
-    )
+    return litellm._redis.resolve_secret_references(cache_params, kept_references=kept)
 
 
 def build_redis_usage_cache(redis_params: Mapping[str, object]) -> RedisCache:
@@ -6874,7 +6882,6 @@ class ProxyConfig:
                                 }
                             )
 
-                        # Assuming cache_type, cache_host, and cache_port are strings
                         verbose_proxy_logger.debug(
                             "%sCache Type:%s %s",
                             blue_color_code,
@@ -11614,8 +11621,9 @@ class ProxyStartupEvent:
             executors={
                 "default": scheduler_executor,
             },
-            # Disable timezone awareness to reduce computation
-            timezone=None,
+            # APScheduler times each sleep by wall clock in this zone, so a zone with DST would
+            # stretch the sleep that spans a spring-forward by an hour
+            timezone=timezone.utc,
         )
 
         # Use fixed intervals with small random offset instead of jitter
@@ -12425,10 +12433,10 @@ class ProxyStartupEvent:
                 misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
             )
 
+            # a trigger built without a zone keeps the host's, and the report reads the host's local date
             scheduler.add_job(
                 traced_background_job("monthly_spend_report", _scheduled_monthly_spend_report),
-                "cron",
-                day=1,
+                CronTrigger(day=1),
                 id=MONTHLY_SPEND_REPORT_JOB_ID,
                 replace_existing=True,
             )
@@ -13814,7 +13822,7 @@ async def moderations(
     data: dict[str, object] = {"litellm_call_id": litellm_call_id}
     try:
         # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
-        body: Final = await request.body()
+        body: Final = await read_json_route_body(request)
         data = meteorjson.loads(body) | data
 
         # Include original request and headers in the data
@@ -13981,7 +13989,7 @@ async def audio_speech(
     data: dict[str, object] = {"litellm_call_id": litellm_call_id}
     try:
         # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
-        body: Final = await request.body()
+        body: Final = await read_json_route_body(request)
         data = meteorjson.loads(body) | data
 
         # Include original request and headers in the data
@@ -14165,7 +14173,7 @@ async def audio_transcriptions(
         # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
         form_data: Final = await get_form_data(request)
         requested_response_format: Final = form_data.get("response_format")
-        data = {**_form_fields_without_file(form_data), **data}
+        data = {**decode_form_fallbacks(_form_fields_without_file(form_data)), **data}
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -14796,6 +14804,7 @@ async def live_sessions_websocket_endpoint(
 from litellm.litellm_core_utils.tool_fields import DropPolicy, drop_policy
 from litellm.llms.anthropic.count_tokens.token_counter import AnthropicTokenCounter
 from litellm.llms.anthropic.count_tokens.transformation import COUNT_TOKEN_OPTION_NAMES, without_dropped_paths
+from litellm.llms.anthropic_google_cloud.count_tokens import anthropic_google_cloud_token_counter
 from litellm.llms.base_llm.base_utils import BaseTokenCounter
 from litellm.llms.mistral.count_tokens.token_counter import MistralTokenCounter
 from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter, chat_ends_in_responses
@@ -14829,7 +14838,7 @@ def _with_client_oauth_token(
 ) -> BaseTokenCounter | None:
     if client_oauth_token is None or not isinstance(counter, AnthropicTokenCounter):
         return counter
-    return AnthropicTokenCounter(client_oauth_token=client_oauth_token)
+    return counter.with_client_oauth_token(client_oauth_token)
 
 
 def _count_model_counter(settings: TokenCountSettings) -> BaseTokenCounter | None:
@@ -14895,6 +14904,8 @@ def _get_provider_token_counter(
         llm_provider_enum: Final = LlmProviders(custom_llm_provider)
         # Add more provider mappings as needed
 
+        if llm_provider_enum == LlmProviders.ANTHROPIC_GOOGLE_CLOUD:
+            return anthropic_google_cloud_token_counter(), model, custom_llm_provider
         if llm_provider_enum not in _PROVIDERS_WITH_LISTING_ONLY_MODEL_INFO:
             provider_model_info: Final = ProviderConfigManager.get_provider_model_info(
                 model=full_model, provider=llm_provider_enum

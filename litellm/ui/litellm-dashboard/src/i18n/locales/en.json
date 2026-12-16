@@ -6334,6 +6334,11 @@
           "description": "Hides Aria from navigation, Usage, and its workspace for all users, including admins. Active dashboards check for changes every 30 seconds.",
           "managedByConfig": "Managed by the deployment configuration."
         },
+        "disableBlogPosts": {
+          "label": "Hide blog posts for everyone",
+          "description": "Hides the What's new cards, the Updates feed, and the Blog links in navigation for all users, including admins.",
+          "managedByConfig": "Managed by the deployment configuration."
+        },
         "disableModelAdd": {
           "label": "Disable model add for internal users"
         },
@@ -21042,7 +21047,7 @@
     "accessGroupBudgetColumns": {
       "blocked": {
         "notAdmin": "Only a proxy admin can change an access group budget",
-        "slashInName": "A budget cannot be set on a group whose name contains a slash"
+        "unsafePathSegment": "A budget cannot be set on a group whose name has an unsafe path segment"
       },
       "actions": {
         "open": "Open budget actions for {{accessGroup}}",

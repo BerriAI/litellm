@@ -603,6 +603,21 @@ class TestProxyExceptionAnthropicEnvelope:
 
         assert response.status_code == status_code
         assert json.loads(response.body)["error"] == {"type": "api_error", "message": "scripted"}
+
+    @pytest.mark.parametrize("code", [0, 102, 204, 304, 600])
+    def test_a_failure_inside_the_handler_with_a_code_no_error_response_can_carry_answers_500(self, code: int) -> None:
+        import litellm.proxy.anthropic_endpoints.endpoints as ep
+        from litellm.proxy._types import ProxyException
+
+        request: Final = MagicMock(headers={})
+
+        response: Final = ep._anthropic_error_json_response(
+            ProxyException(message="guardrail rejected", type="guardrail_error", param=None, code=code), request
+        )
+
+        assert response.status_code == 500
+        assert json.loads(response.body)["error"]["type"] == "api_error"
+
     @staticmethod
     def _call_id_error_response(general_settings, provider_specific_fields=None):
         import litellm.proxy.anthropic_endpoints.endpoints as ep
@@ -1782,6 +1797,36 @@ async def _answer_messages(
 _HIT_TEST_BODY: Final = MappingProxyType(
     {"model": "claude-sonnet", "messages": [{"role": "user", "content": "header check"}], "max_tokens": 16}
 )
+
+
+@pytest.mark.asyncio
+async def test_non_streaming_messages_answers_the_provider_request_id_only_when_the_provider_was_called(
+    cached_proxy: _CachedProxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.llms.anthropic.messages.native import handler as native_messages
+
+    def provider_answering_a_request_id(**kwargs: object) -> object:  # kwargs-ok: the handler's full keyword call
+        logging_obj: Final = kwargs["litellm_logging_obj"]
+        assert isinstance(logging_obj, Logging)
+        logging_obj.model_call_details["response_headers"] = {
+            "x-amzn-requestid": "aws-request-1",
+            "x-litellm-call-id": "provider-chosen-call-id",
+        }
+        return cached_proxy.provider(**kwargs)
+
+    monkeypatch.setattr(native_messages, "anthropic_messages_handler", provider_answering_a_request_id)
+
+    fresh_headers, fresh_body = await _answer_messages(cached_proxy, dict(_HIT_TEST_BODY), "request-id-fresh")
+    cached_headers, cached_body = await _answer_messages(cached_proxy, dict(_HIT_TEST_BODY), "request-id-cached")
+
+    assert len(cached_proxy.provider.calls) == 1, "the repeat must be served from the response cache"
+    assert isinstance(fresh_body, dict) and fresh_body["content"] == _UPSTREAM_MESSAGE["content"]
+    assert cached_body == fresh_body and "_hidden_params" not in fresh_body
+    assert fresh_headers.get("llm_provider-x-amzn-requestid") == "aws-request-1"
+    assert fresh_headers["x-litellm-call-id"] == "request-id-fresh"
+    assert cached_headers.get("x-litellm-cache-key") in cached_proxy.store.cache_dict
+    assert "llm_provider-x-amzn-requestid" not in cached_headers
 
 
 @pytest.mark.asyncio

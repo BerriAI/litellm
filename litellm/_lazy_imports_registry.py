@@ -159,6 +159,10 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                     ".llms.bedrock.claude_platform.transformation",
                     "BedrockClaudePlatformConfig",
                 ),
+                "AnthropicGoogleCloudConfig": (
+                    ".llms.anthropic_google_cloud.chat.transformation",
+                    "AnthropicGoogleCloudConfig",
+                ),
                 "AnthropicTextConfig": (".llms.anthropic.completion.transformation", "AnthropicTextConfig"),
                 "GroqSTTConfig": (".llms.groq.stt.transformation", "GroqSTTConfig"),
                 "TritonConfig": (".llms.triton.completion.transformation", "TritonConfig"),
@@ -255,6 +259,10 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "BedrockClaudePlatformMessagesConfig": (
                     ".llms.bedrock.claude_platform.messages_transformation",
                     "BedrockClaudePlatformMessagesConfig",
+                ),
+                "AnthropicGoogleCloudMessagesConfig": (
+                    ".llms.anthropic_google_cloud.messages.transformation",
+                    "AnthropicGoogleCloudMessagesConfig",
                 ),
                 "AmazonAnthropicClaudeMessagesConfig": (
                     ".llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation",

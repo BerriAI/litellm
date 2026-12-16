@@ -14,6 +14,7 @@ from typing import (
     Literal,
     TypeAlias,
     get_args,
+    overload,
 )
 from urllib.parse import urlsplit
 
@@ -178,7 +179,20 @@ class LiteLLMCommonStrings(Enum):
 
 
 def is_decisions_model_mode(mode: str | None) -> bool:
-    return mode in ("decisions", "evaluation")
+    return mode == "decisions"
+
+
+@overload
+def normalize_legacy_decisions_mode(mode: str) -> str: ...
+@overload
+def normalize_legacy_decisions_mode(mode: None) -> None: ...
+def normalize_legacy_decisions_mode(mode: str | None) -> str | None:
+    """Map the legacy "evaluation" spelling to "decisions".
+
+    Only health checks and the decisions media capability gate use this, so a proxy on a pinned
+    older cost map or an old deployment config keeps working. Everything else is decisions only.
+    """
+    return "decisions" if mode == "evaluation" else mode
 
 
 SupportedCacheControls: Final = ["ttl", "s-maxage", "no-cache", "no-store"]
@@ -523,7 +537,6 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
             "audio_speech",
             "responses",
             "decisions",
-            "evaluation",
             "extraction",
             "ocr",
             "realtime",
@@ -4784,6 +4797,7 @@ class LlmProviders(str, Enum):
     CLARIFAI = "clarifai"
     ANTHROPIC = "anthropic"
     ANTHROPIC_TEXT = "anthropic_text"
+    ANTHROPIC_GOOGLE_CLOUD = "anthropic_google_cloud"
     BYTEZ = "bytez"
     REPLICATE = "replicate"
     REDUCTO = "reducto"

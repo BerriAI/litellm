@@ -145,8 +145,9 @@ class CitationWebLocationBlock(TypedDict, total=False):
 
 class CitationSearchResultLocationBlock(TypedDict, total=False):
     """
-    Character span of a Nova grounding citation within the cited content,
-    plus the index of the search result it refers to.
+    Which search result a citation points to (searchResultIndex) and the range of that
+    result's content array it cites (start inclusive, end exclusive). These are not
+    character offsets into the generated answer.
     """
 
     start: int
@@ -220,6 +221,7 @@ class ContentBlock(TypedDict, total=False):
     image: ImageBlock
     video: VideoBlock
     document: DocumentBlock
+    searchResult: ReadOnly[SearchResultBlock]
     toolResult: ToolResultBlock
     toolUse: ToolUseBlock
     cachePoint: CachePointBlock
@@ -400,13 +402,14 @@ class ContentBlockStartEvent(TypedDict, total=False):
 class ContentBlockDeltaEvent(TypedDict, total=False):
     """
     Either 'text' or 'toolUse' will be specified for Converse API streaming response.
-    May also include 'citationsContent' when Nova grounding is enabled.
+    A cited content block streams one 'citation' delta per citation alongside the block's 'text' deltas.
     """
 
     text: str
     toolUse: ToolBlockDeltaEvent
     reasoningContent: BedrockConverseReasoningContentBlockDelta
     citationsContent: CitationsContentBlock
+    citation: ReadOnly[CitationReferenceBlock]
 
 
 class PerformanceConfigBlock(TypedDict):
