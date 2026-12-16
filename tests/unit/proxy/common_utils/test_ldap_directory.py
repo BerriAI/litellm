@@ -125,7 +125,8 @@ def _parse(text: str) -> tuple[Predicate, str]:
 
 class Connection:
     """An in-process directory: the group search returns `selected`, other searches evaluate their filter over
-    `directory`, BASE reads of `member;range=...` answer from `ranges`, and entries carry only requested attributes."""
+    `directory` and end with a continuation reference for each of `references`, BASE reads of `member;range=...`
+    answer from `ranges`, and entries carry only requested attributes."""
 
     def __init__(
         self,
@@ -137,8 +138,10 @@ class Connection:
         stop_after_search: Event | None = None,
         failing: Mapping[str, Answer] = MappingProxyType({}),
         ranges: Mapping[tuple[str, str], Answer] = MappingProxyType({}),
+        references: Sequence[str] = (),
     ) -> None:
         self.selected = selected
+        self.references = references
         self.directory = directory
         self.failing = failing
         self.ranges = ranges
@@ -198,14 +201,13 @@ class Connection:
         if injected is not None:
             return self._answer(injected)
         matches: Final = _parse(search_filter)[0]
-        return self._answer(
-            tuple(
-                _project(item, attributes)
-                for item in self.directory
-                if str(item["dn"]).casefold().endswith(search_base.casefold())
-                and matches(_ATTRIBUTES.validate_python(item["attributes"]))
-            )
+        found: Final = tuple(
+            _project(item, attributes)
+            for item in self.directory
+            if str(item["dn"]).casefold().endswith(search_base.casefold())
+            and matches(_ATTRIBUTES.validate_python(item["attributes"]))
         )
+        return self._answer((*found, *({"type": "searchResRef", "uri": [uri]} for uri in self.references)))
 
     def search(
         self,
@@ -322,6 +324,18 @@ def test_ldap_attribute_names_are_case_insensitive():
     connection: Final = Connection(
         [entry(group_dn("project-a"), CN=["project-a"], MEMBER=[ALICE])],
         [entry(ALICE, UID=["alice"], MAIL=["alice@example.org"], OBJECTCLASS=["InetOrgPerson"])],
+    )
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice"),)
+
+
+def test_computer_account_member_is_not_a_user_and_its_group_keeps_the_other_members():
+    server: Final = f"cn=srv01,{PEOPLE}"
+    connection: Final = Connection(
+        [group(member=[ALICE, server])],
+        [
+            person("alice"),
+            entry(server, cn=["srv01"], objectClass=["top", "person", "organizationalPerson", "user", "computer"]),
+        ],
     )
     assert read_directory(SETTINGS, connection) == (team("project-a", "alice"),)
 
@@ -619,6 +633,46 @@ def test_failed_batch_is_not_masked_by_an_entry_a_later_batch_returned():
         group_dn("project-a"),
         group_dn("project-b"),
     ]
+
+
+DOMAIN_ROOT: Final = SETTINGS.model_copy(update={"user_search_base": "dc=example,dc=org"})
+CHILD_DOMAIN_USER: Final = "uid=carol,dc=child,dc=example,dc=org"
+
+
+def test_continuation_reference_to_another_partition_does_not_fail_members_the_search_returned():
+    connection: Final = Connection(
+        [group(member=[ALICE, BOB])],
+        [person("alice"), person("bob")],
+        references=["ldap://example.org/DC=DomainDnsZones,DC=example,DC=org"],
+    )
+    assert read_directory(DOMAIN_ROOT, connection) == (team("project-a", "alice", "bob"),)
+
+
+@pytest.mark.parametrize(
+    "reference",
+    ["ldap://child.example.org/DC=child,DC=example,DC=org??sub", "ldap://example.org/not%20a%20dn"],
+    ids=["referred_child_domain", "unparseable_reference"],
+)
+def test_member_the_search_did_not_return_under_a_reference_fails_only_its_group(reference: str):
+    connection: Final = Connection(
+        [group("project-a", member=[ALICE, CHILD_DOMAIN_USER]), group("project-b", member=[BOB])],
+        [person("alice"), person("bob")],
+        references=[reference],
+    )
+    assert read_directory(DOMAIN_ROOT, connection) == (
+        DirectoryError("LDAP member entry is in a referred partition", group_dn("project-a")),
+        team("project-b", "bob"),
+    )
+
+
+def test_member_uid_search_that_returns_a_reference_fails_its_groups():
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
+    connection: Final = Connection(
+        [group(memberUid=["alice"])], [person("alice")], references=["ldap://example.org/dc=other,dc=org"]
+    )
+    assert read_directory(settings, connection) == (
+        DirectoryError("LDAP search returned a referral or incomplete entry", group_dn("project-a")),
+    )
 
 
 def test_member_uid_values_are_resolved_in_one_batch_and_unknown_names_are_skipped():

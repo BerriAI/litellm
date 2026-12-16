@@ -7,7 +7,7 @@ from itertools import accumulate, chain, repeat
 from threading import Event
 from types import MappingProxyType
 from typing import Final, Protocol, TypeAlias, TypeVar, runtime_checkable
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, StrictStr, TypeAdapter
 
@@ -80,6 +80,7 @@ _Member: TypeAlias = DirectoryUser | _Subgroup | DirectoryError | None
 _Members: TypeAlias = tuple[str, ...] | DirectoryError
 _Outcomes: TypeAlias = tuple[DirectoryUser | DirectoryError, ...]
 _INCOMPLETE_RANGE: Final = DirectoryError("LDAP ranged membership read was incomplete")
+_REFERRED: Final = DirectoryError("LDAP member entry is in a referred partition")
 _MEMBER_SEARCH_FAILED: Final = "LDAP member search did not complete successfully"
 
 
@@ -89,6 +90,7 @@ class _Entry(BaseModel):
     type: str
     dn: str = ""
     attributes: Mapping[str, object] = {}
+    uri: tuple[str, ...] = ()
 
 
 _ENTRIES: Final = TypeAdapter(tuple[_Entry, ...])
@@ -210,11 +212,14 @@ def _one(entry: _Entry, attribute: str) -> str | None:
     return values[0] if len(values) == 1 and values[0].strip() else None
 
 
+def _without_referrals(items: tuple[_Entry, ...] | DirectoryError) -> tuple[_Entry, ...] | DirectoryError:
+    if isinstance(items, DirectoryError) or all(item.type == "searchResEntry" for item in items):
+        return items
+    return DirectoryError("LDAP search returned a referral or incomplete entry")
+
+
 def _entries(raw: object) -> tuple[_Entry, ...] | DirectoryError:
-    entries: Final = _ENTRIES.validate_python(raw)
-    if any(entry.type != "searchResEntry" for entry in entries):
-        return DirectoryError("LDAP search returned a referral or incomplete entry")
-    return entries
+    return _without_referrals(_ENTRIES.validate_python(raw))
 
 
 def _escape_filter(value: str) -> str:
@@ -227,7 +232,9 @@ def _any_of(terms: Iterable[str]) -> str:
     return f"(|{''.join(terms)})"
 
 
-_PERSON_FILTER: Final = _any_of(f"(objectClass={name})" for name in sorted(_PERSON_CLASSES))
+_PERSON_FILTER: Final = (
+    f"(&{_any_of(f'(objectClass={name})' for name in sorted(_PERSON_CLASSES))}(!(objectClass=computer)))"
+)
 _GROUP_FILTER: Final = _any_of(f"(objectClass={name})" for name in sorted(_GROUP_CLASSES))
 
 
@@ -304,7 +311,7 @@ def _search_pages(
     _check_cancelled(stop)
     if client.result.get("result") != 0:
         return DirectoryError(failure)
-    return _entries(items)
+    return _ENTRIES.validate_python(items)
 
 
 def _search_members(
@@ -323,6 +330,15 @@ def _search_members(
         return DirectoryError(_MEMBER_SEARCH_FAILED)
 
 
+def _referred_dn(uri: str) -> DnKey | None:
+    referred: Final = _parse_dn(unquote(urlsplit(uri).path).removeprefix("/"))
+    return referred.key if referred is not None else None
+
+
+def _in_referral(key: DnKey, referred: Sequence[DnKey | None]) -> bool:
+    return any(base is None or _under(key, base) for base in referred)
+
+
 def _lookup_batch(
     client: LDAPConnection,
     settings: LDAPSyncSettings,
@@ -332,14 +348,22 @@ def _lookup_batch(
     attributes: Sequence[str],
     stop: Event,
 ) -> Mapping[DnKey, _Entry | DirectoryError]:
-    entries: Final = _search_members(
+    items: Final = _search_members(
         client, settings, base, f"(&{object_filter}{_any_of(dn.term for dn in batch)})", attributes, stop
     )
-    if isinstance(entries, DirectoryError):
-        return MappingProxyType(dict.fromkeys((dn.key for dn in batch), entries))
+    if isinstance(items, DirectoryError):
+        return MappingProxyType(dict.fromkeys((dn.key for dn in batch), items))
     wanted: Final = frozenset(dn.key for dn in batch)
+    found: Final = MappingProxyType(
+        {
+            parsed.key: item
+            for item in items
+            if item.type == "searchResEntry" and (parsed := _parse_dn(item.dn)) is not None and parsed.key in wanted
+        }
+    )
+    referred: Final = tuple(_referred_dn(uri) for uri in chain.from_iterable(item.uri for item in items))
     return MappingProxyType(
-        {found.key: entry for entry in entries if (found := _parse_dn(entry.dn)) is not None and found.key in wanted}
+        {**{dn.key: _REFERRED for dn in batch if dn.key not in found and _in_referral(dn.key, referred)}, **found}
     )
 
 
@@ -468,13 +492,15 @@ def _uid_batch(
     client: LDAPConnection, settings: LDAPSyncSettings, names: Sequence[str], stop: Event
 ) -> Mapping[str, _Member]:
     lookup: Final = settings.member_lookup_attribute
-    entries: Final = _search_members(
-        client,
-        settings,
-        settings.user_search_base,
-        f"(&{_PERSON_FILTER}{_any_of(f'({lookup}={_escape_filter(name)})' for name in names)})",
-        (*_user_attributes(settings), lookup),
-        stop,
+    entries: Final = _without_referrals(
+        _search_members(
+            client,
+            settings,
+            settings.user_search_base,
+            f"(&{_PERSON_FILTER}{_any_of(f'({lookup}={_escape_filter(name)})' for name in names)})",
+            (*_user_attributes(settings), lookup),
+            stop,
+        )
     )
     if isinstance(entries, DirectoryError):
         return MappingProxyType(dict.fromkeys(names, entries))
@@ -634,14 +660,16 @@ def _read_group(
 
 
 def _read(client: LDAPConnection, settings: LDAPSyncSettings, stop: Event) -> DirectoryResult:
-    selected: Final = _search_pages(
-        client,
-        settings,
-        settings.group_search_base,
-        settings.group_filter,
-        (settings.group_id_attribute, settings.group_name_attribute, settings.member_attribute),
-        stop,
-        "LDAP group search did not complete successfully",
+    selected: Final = _without_referrals(
+        _search_pages(
+            client,
+            settings,
+            settings.group_search_base,
+            settings.group_filter,
+            (settings.group_id_attribute, settings.group_name_attribute, settings.member_attribute),
+            stop,
+            "LDAP group search did not complete successfully",
+        )
     )
     if isinstance(selected, DirectoryError):
         return selected
