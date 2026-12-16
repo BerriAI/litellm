@@ -367,6 +367,7 @@ def _raise_resource_owner_failure(failure: _ResourceOwnerFailure, url: AnyUrl | 
             assert_never(failure)
 
 
+_discovering_tools: Final[ContextVar[bool]] = ContextVar("mcp_discovering_tools", default=False)
 _mcp_server_admission_memo: Final[ContextVar[dict[str, asyncio.Task[ProxyRateLimitError | None]] | None]] = ContextVar(
     "mcp_server_admission_memo", default=None
 )
@@ -1607,6 +1608,7 @@ async def _get_tools_from_mcp_servers(
                 params,
                 allowed_mcp_servers,
                 _prefetched_oauth_creds,
+                discovery_only=_discovering_tools.get(),
                 record_listing=record_listing,
                 enforce_rate_limits=enforce_rate_limits,
                 use_tool_list_cache=use_tool_list_cache,
@@ -4015,12 +4017,15 @@ async def _discover_tools_listing(
 ) -> ListToolsResult:
     from litellm.proxy.mcp_server.catalog import ToolListingFailedOutright
 
+    token: Final = _discovering_tools.set(True)
     try:
         return await _execute_handle_list_tools(
             context, PaginatedRequestParams(), host_progress_callback, log_list_tools_to_spendlogs=False
         )
     except ToolListingFailedOutright:
         return ListToolsResult(tools=[])
+    finally:
+        _discovering_tools.reset(token)
 
 
 async def _execute_mcp_server_tool_call(

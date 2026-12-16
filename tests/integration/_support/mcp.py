@@ -166,7 +166,12 @@ def _cancel_on_disconnect(app: ASGIApp) -> ASGIApp:
     return connected
 
 
-def _capturing(app: Callable[[Scope, Receive, Send], object], observed: queue.Queue[dict[str, object]]):
+def _capturing(
+    app: Callable[[Scope, Receive, Send], object],
+    observed: queue.Queue[dict[str, object]],
+    *,
+    include_delete: bool = False,
+):
     async def capture(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await app(scope, receive, send)
@@ -178,6 +183,8 @@ def _capturing(app: Callable[[Scope, Receive, Send], object], observed: queue.Qu
         assert len(body) <= 65536
         if body:
             observed.put({"body": json.loads(body), "headers": dict(scope["headers"]), "path": scope["path"]})
+        elif scope["method"] == "DELETE" and include_delete:
+            observed.put({"method": "DELETE", "headers": dict(scope["headers"]), "path": scope["path"]})
         message: Final = {"type": "http.request", "body": body, "more_body": False}
         pending: Final = iter((message,))
 
@@ -726,19 +733,37 @@ class McpCaller:
         arguments: Final = dict(params or {})
         return self.gateway.client.post(
             self._path(),
-            json={"jsonrpc": "2.0", "id": 1, "method": method, "params": {
-                **arguments,
-                **({"_meta": {
-                    "io.modelcontextprotocol/protocolVersion": self.protocol_version,
-                    "io.modelcontextprotocol/clientInfo": {"name": "integration-caller", "version": "1"},
-                    "io.modelcontextprotocol/clientCapabilities": {},
-                }} if modern else {}),
-            }},
-            headers={**self._headers(), **({
-                "MCP-Protocol-Version": self.protocol_version,
-                "Mcp-Method": method,
-                "Mcp-Name": str(arguments.get("name", arguments.get("uri", ""))),
-            } if modern else {})},
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": {
+                    **arguments,
+                    **(
+                        {
+                            "_meta": {
+                                "io.modelcontextprotocol/protocolVersion": self.protocol_version,
+                                "io.modelcontextprotocol/clientInfo": {"name": "integration-caller", "version": "1"},
+                                "io.modelcontextprotocol/clientCapabilities": {},
+                            }
+                        }
+                        if modern
+                        else {}
+                    ),
+                },
+            },
+            headers={
+                **self._headers(),
+                **(
+                    {
+                        "MCP-Protocol-Version": self.protocol_version,
+                        "Mcp-Method": method,
+                        "Mcp-Name": str(arguments.get("name", arguments.get("uri", ""))),
+                    }
+                    if modern
+                    else {}
+                ),
+            },
         )
 
     def initialize(self) -> Outcome:
@@ -975,5 +1000,5 @@ def paginated_mcp_peer(
 
     app = Starlette(routes=[Mount("/mcp", app=manager.handle_request)], lifespan=lifespan)
     observed = queue.Queue()
-    with asgi_server(_capturing(app, observed)) as url:
+    with asgi_server(_capturing(app, observed, include_delete=session_bound)) as url:
         yield McpPeer(url + "/mcp/", observed)

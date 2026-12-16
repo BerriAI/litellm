@@ -2056,6 +2056,12 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
             llm_router=llm_router,
         )
 
+    if redis_usage_cache is None and os.getenv("LITELLM_MCP_SESSION_BOUND_LISTING_SERVERS"):
+        verbose_proxy_logger.warning(
+            "Session-bound MCP pagination requires a single worker or sticky routing without Redis. "
+            "Set general_settings.coordination_redis on every worker before sharing listing cursors."
+        )
+
     ## use_redis_transaction_buffer: fall back to a standalone Redis (REDIS_* env)
     ## when the proxy cache backend is not Redis ##
     transaction_buffer_redis_cache = redis_usage_cache
