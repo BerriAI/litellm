@@ -5,6 +5,7 @@ from typing import Final, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, create_model
 
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.types.llms.base import HiddenParams
 
 _HIDDEN_PARAMS_ATTR: Final = "_hidden_params"
@@ -125,6 +126,11 @@ def _as_hidden_params_mapping(hidden_params: object | None) -> MutableMapping[st
 def get_hidden_params(obj: object) -> MutableMapping[str, object] | None:
     hidden_params: Final[object | None] = _get_hidden_params_storage(obj)
     return _as_hidden_params_mapping(hidden_params)
+
+
+def recorded_model_prefix(obj: object) -> str | None:
+    prefix: Final = (get_hidden_params(obj) or {}).get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
+    return prefix if isinstance(prefix, str) else None
 
 
 def served_from_cache(obj: object) -> bool:

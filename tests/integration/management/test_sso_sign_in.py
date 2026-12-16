@@ -11,13 +11,14 @@ from typing import Final
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
+import jwt
 import pytest
 import yaml
 from pydantic import JsonValue
 
-from tests.integration._support.client import Gateway, gateway_from_environment
+from tests.integration._support.client import JSON_OBJECT, Gateway, gateway_from_environment, object_value, string_value
 from tests.integration._support.database import read_rows, write_rows
-from tests.integration._support.process import OWNED_STATE_VARIABLE, OwnedState, owned_proxy
+from tests.integration._support.process import OWNED_STATE_VARIABLE, OwnedProxy, OwnedState, owned_proxy_process
 from tests.integration._support.wire import Reply, Request, wire_server
 
 pytestmark: Final = [pytest.mark.timeout(300), pytest.mark.shares_worker_state]
@@ -27,7 +28,7 @@ CLIENT_SECRET: Final = "integration-sso-secret"
 IDP_PROVIDER: Final = "integration-idp"
 
 
-def _idp_reply(request: Request) -> Reply:
+def _idp_reply(request: Request, claims: Mapping[str, Mapping[str, JsonValue]] | None = None) -> Reply:
     target: Final = urlparse(request.target)
     query: Final = parse_qs(target.query)
     if target.path == "/authorize":
@@ -54,6 +55,7 @@ def _idp_reply(request: Request) -> Reply:
                     "provider": IDP_PROVIDER,
                     "dept": _dept(signed_in),
                     "groups": [_group(signed_in)],
+                    **(claims.get(signed_in, {}) if claims is not None else {}),
                 }
             ).encode()
         )
@@ -69,12 +71,14 @@ def _group(subject: str) -> str:
 
 
 @contextmanager
-def _sso_gateway(
+def _sso_proxy(
     directory: Path,
     litellm_settings: Mapping[str, JsonValue],
     general_settings: Mapping[str, JsonValue] | None = None,
     db_sso_settings: Mapping[str, JsonValue] | None = None,
-) -> Iterator[Gateway]:
+    *,
+    claims: Mapping[str, Mapping[str, JsonValue]] | None = None,
+) -> Iterator[OwnedProxy]:
     config: Final = directory / "sso_proxy_config.yaml"
     config.write_text(
         yaml.safe_dump(
@@ -89,7 +93,7 @@ def _sso_gateway(
             }
         )
     )
-    with wire_server(_idp_reply) as idp, gateway_from_environment() as rig:
+    with wire_server(partial(_idp_reply, claims=claims)) as idp, gateway_from_environment() as rig:
         environment: Final = {
             "GENERIC_CLIENT_ID": CLIENT_ID,
             "GENERIC_CLIENT_SECRET": CLIENT_SECRET,
@@ -98,20 +102,37 @@ def _sso_gateway(
             "GENERIC_USERINFO_ENDPOINT": f"{idp.url}/userinfo",
             "OAUTHLIB_INSECURE_TRANSPORT": "1",
         }
-        with owned_proxy(rig, directory, environment, config=config, remove_environment=("PROXY_BASE_URL",)) as gw:
+        with owned_proxy_process(
+            rig, directory, environment, config=config, remove_environment=("PROXY_BASE_URL",)
+        ) as owned:
             if db_sso_settings is None:
-                yield gw
+                yield owned
                 return
             with contextlib.ExitStack() as cleanups:
                 cleanups.callback(
                     write_rows,
                     'DELETE FROM "LiteLLM_SSOConfig" WHERE id = %s',
                     ("sso_config",),
-                    database_url=gw.database_url,
+                    database_url=owned.gateway.database_url,
                 )
-                stored: Final = _store_sso_settings(gw, {**_generic_sso_settings(environment), **db_sso_settings})
+                stored: Final = _store_sso_settings(
+                    owned.gateway, {**_generic_sso_settings(environment), **db_sso_settings}
+                )
                 assert stored.status_code == 200, stored.text
-                yield gw
+                yield owned
+
+
+@contextmanager
+def _sso_gateway(
+    directory: Path,
+    litellm_settings: Mapping[str, JsonValue],
+    general_settings: Mapping[str, JsonValue] | None = None,
+    db_sso_settings: Mapping[str, JsonValue] | None = None,
+    *,
+    claims: Mapping[str, Mapping[str, JsonValue]] | None = None,
+) -> Iterator[Gateway]:
+    with _sso_proxy(directory, litellm_settings, general_settings, db_sso_settings, claims=claims) as owned:
+        yield owned.gateway
 
 
 def _generic_sso_settings(environment: Mapping[str, str]) -> Mapping[str, JsonValue]:
@@ -136,6 +157,13 @@ def _sign_in(gateway: Gateway, subject: str) -> httpx.Response:
         at_idp: Final = browser.get(f"{start.headers['location']}&{urlencode({'login_hint': subject})}")
         assert at_idp.status_code == 302, f"{at_idp.status_code} {at_idp.text}"
         return browser.get(at_idp.headers["location"])
+
+
+def _dashboard_session(gateway: Gateway, subject: str) -> dict[str, JsonValue]:
+    callback: Final = _sign_in(gateway, subject)
+    assert callback.status_code == 303, callback.text
+    assert callback.headers["location"].startswith(f"{str(gateway.client.base_url).rstrip('/')}/ui/?login=success")
+    return JSON_OBJECT.validate_python(jwt.decode(callback.cookies["token"], gateway.key, algorithms=["HS256"]))
 
 
 def _delete_user(gateway: Gateway, subject: str) -> None:
@@ -171,6 +199,73 @@ def test_a_first_sso_sign_in_creates_the_user_with_the_default_role(
                 "user_role": expected_role,
                 "metadata": {"auth_provider": IDP_PROVIDER},
             }
+        ]
+
+
+def test_generic_sso_links_a_verified_private_email_to_the_existing_local_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subject: Final = f"directory-{uuid.uuid4().hex}"
+    email: Final = f"Dan-{uuid.uuid4().hex}@Corp.LOCAL"
+    claims: Final[Mapping[str, Mapping[str, JsonValue]]] = {subject: {"email": email, "email_verified": True}}
+    monkeypatch.setenv(OWNED_STATE_VARIABLE, OwnedState.PRIVATE.value)
+    monkeypatch.setenv("GENERIC_USER_ID_ATTRIBUTE", "sub")
+    monkeypatch.setenv("ALLOWED_EMAIL_DOMAINS", "corp.local")
+    with _sso_gateway(tmp_path, {}, claims=claims) as gateway, gateway.scenario() as scenario:
+        account: Final = scenario.user(user_email=email.lower(), user_role="internal_user")
+        for _ in range(2):
+            session: Final = _dashboard_session(gateway, subject)
+            assert session["user_id"] == account
+            own: Final = gateway.request("GET", "/user/info", key=string_value(session["key"]))
+            assert own.status_code == 200, own.text
+            assert object_value(JSON_OBJECT.validate_json(own.content)["user_info"])["user_id"] == account
+            assert gateway.rows(
+                'SELECT user_id, user_role, sso_user_id FROM "LiteLLM_UserTable" '
+                "WHERE lower(user_email) = %s OR user_id IN (%s, %s)",
+                (email.lower(), account, subject),
+            ) == [{"user_id": account, "user_role": "internal_user", "sso_user_id": subject}]
+
+
+def test_generic_sso_rejects_a_private_domain_outside_the_allowlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subject: Final = f"directory-{uuid.uuid4().hex}"
+    email: Final = f"{subject}@corp.local"
+    monkeypatch.setenv(OWNED_STATE_VARIABLE, OwnedState.PRIVATE.value)
+    monkeypatch.setenv("ALLOWED_EMAIL_DOMAINS", "example.com")
+    with _sso_gateway(tmp_path, {}, claims={subject: {"email": email, "email_verified": True}}) as gateway:
+        denied: Final = _sign_in(gateway, subject)
+        assert denied.status_code == 401, denied.text
+        assert "email domain=corp.local" in denied.text
+        assert "token" not in denied.cookies
+        assert (
+            gateway.rows(
+                'SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = %s OR lower(user_email) = %s',
+                (subject, email),
+            )
+            == []
+        )
+
+
+@pytest.mark.parametrize("domain", ["example.com", "corp.local"])
+@pytest.mark.parametrize("email_verified,existing_link", [(False, None), (True, "previous-directory-id")])
+def test_generic_sso_preserves_the_email_owner_when_the_directory_identity_cannot_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, domain: str, email_verified: bool, existing_link: str | None
+) -> None:
+    subject: Final = f"directory-{uuid.uuid4().hex}"
+    email: Final = f"member@{domain}"
+    claims: Final[Mapping[str, Mapping[str, JsonValue]]] = {subject: {"email": email, "email_verified": email_verified}}
+    monkeypatch.setenv(OWNED_STATE_VARIABLE, OwnedState.PRIVATE.value)
+    monkeypatch.setenv("LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER", "false")
+    with _sso_gateway(tmp_path, {}, claims=claims) as gateway, gateway.scenario() as scenario:
+        owner: Final = scenario.user(user_email=email, sso_user_id=existing_link)
+        session: Final = _dashboard_session(gateway, subject)
+        assert session["user_id"] == subject
+        assert gateway.rows(
+            'SELECT user_id, sso_user_id FROM "LiteLLM_UserTable" WHERE lower(user_email) = %s', (email,)
+        ) == [{"user_id": owner, "sso_user_id": existing_link}]
+        assert gateway.rows('SELECT user_email FROM "LiteLLM_UserTable" WHERE user_id = %s', (subject,)) == [
+            {"user_email": None}
         ]
 
 
@@ -269,3 +364,28 @@ def test_sso_sign_in_with_db_team_mappings_creates_the_team_id_jwt_field_team_an
         )
         user: Final = gateway.rows('SELECT teams FROM "LiteLLM_UserTable" WHERE user_id = %s', (subject,))
         assert (teams, user) == ([{"team_id": team_id}], [{"teams": [team_id]}])
+
+
+def test_sso_sign_in_warns_about_a_claimed_team_that_does_not_exist(tmp_path: Path) -> None:
+    subject: Final = f"sso-claimed-teams-{uuid.uuid4().hex[:12]}"
+    existing_team: Final = f"team-exists-{subject}"
+    missing_team: Final = f"team-missing-{subject}"
+    claims: Final[Mapping[str, Mapping[str, JsonValue]]] = {subject: {"litellm_teams": [missing_team, existing_team]}}
+    team_claim: Final = {"ui_access_mode": {"sso_group_jwt_field": "litellm_teams"}}
+    with _sso_proxy(tmp_path, {}, team_claim, claims=claims) as owned, contextlib.ExitStack() as cleanups:
+        gateway: Final = owned.gateway
+        cleanups.callback(gateway.request, "POST", "/team/delete", {"team_ids": [existing_team]})
+        cleanups.callback(_delete_user, gateway, subject)
+        created: Final = gateway.request("POST", "/team/new", {"team_id": existing_team})
+        assert created.status_code == 200, created.text
+
+        _dashboard_session(gateway, subject)
+
+        assert gateway.rows('SELECT teams FROM "LiteLLM_UserTable" WHERE user_id = %s', (subject,)) == [
+            {"teams": [existing_team]}
+        ]
+        warnings: Final = tuple(
+            line for line in owned.log.read_text(errors="replace").splitlines() if "WARNING" in line and subject in line
+        )
+        assert len(warnings) == 1, warnings
+        assert missing_team in warnings[0] and existing_team not in warnings[0], warnings[0]

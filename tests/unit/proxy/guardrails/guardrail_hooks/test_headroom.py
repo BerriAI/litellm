@@ -32,6 +32,7 @@ import respx
 from fastapi import HTTPException
 
 import litellm
+from litellm.litellm_core_utils.chat_completion_agentic_loop import billed_responses_follow_up
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy.guardrails.guardrail_hooks.headroom.headroom import (
     HEADROOM_RETRIEVE_TOOL_NAME,
@@ -43,6 +44,7 @@ from litellm.proxy.spend_tracking.compression_savings import (
     extract_compression_saved_tokens,
 )
 from litellm.types.integrations.custom_logger import HEADROOM_CONVERTED_STREAM_KEY, HEADROOM_STREAM_OPTIONS_KEY
+from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.guardrails.guardrail_hooks.headroom import (
     HEADROOM_REQUEST_CONTEXT_KEY,
@@ -834,6 +836,104 @@ async def test_responses_retrieval_followup_reuses_the_model_the_caller_requeste
     assert plan.request_patch.model == requested_model
 
 
+def _responses_round(output: list[dict[str, object]], input_tokens: int, output_tokens: int) -> ResponsesAPIResponse:
+    return ResponsesAPIResponse(
+        id="resp_1",
+        created_at=0,
+        model="gpt-4o-mini",
+        object="response",
+        status="completed",
+        output=output,
+        usage=ResponseAPIUsage(
+            input_tokens=input_tokens, output_tokens=output_tokens, total_tokens=input_tokens + output_tokens
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_responses_retrieval_bills_the_round_that_asked_for_the_retrieve_with_its_followup(
+    guardrail: HeadroomGuardrail,
+) -> None:
+    retrieve_hash: Final = "b573993006976af767214fac"
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=False,
+        call_type=CallTypes.aresponses.value,
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="call-1",
+        function_id="fn-headroom-billing",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-4o-mini", optional_params={}, litellm_params={}, custom_llm_provider="openai"
+    )
+    retrieve_round: Final = _responses_round(
+        [
+            {
+                "type": "function_call",
+                "id": "fc_abc123",
+                "call_id": "call_abc123",
+                "name": HEADROOM_RETRIEVE_TOOL_NAME,
+                "arguments": json.dumps({"hash": retrieve_hash}),
+                "status": "completed",
+            }
+        ],
+        input_tokens=1000,
+        output_tokens=50,
+    )
+    answer_round: Final = _responses_round(
+        [
+            {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "The word is zebra.", "annotations": []}],
+            }
+        ],
+        input_tokens=3000,
+        output_tokens=20,
+    )
+
+    with patch.object(
+        guardrail.async_handler,
+        "get",
+        new_callable=AsyncMock,
+        return_value=_make_retrieve_response("The full compressed content."),
+    ):
+        plan: Final = await guardrail.async_build_agentic_loop_plan(
+            tools={
+                "tool_calls": [
+                    {
+                        "id": "call_abc123",
+                        "type": "function",
+                        "name": HEADROOM_RETRIEVE_TOOL_NAME,
+                        "arguments": {"hash": retrieve_hash},
+                    }
+                ]
+            },
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": f"What does it say? hash={retrieve_hash}"}],
+            response=retrieve_round,
+            anthropic_messages_provider_config=None,
+            anthropic_messages_optional_request_params={},
+            logging_obj=logging_obj,
+            stream=False,
+            kwargs={HEADROOM_REQUEST_CONTEXT_KEY: _issued_context(retrieve_hash)},
+        )
+
+    billed: Final = billed_responses_follow_up(retrieve_round, answer_round, logging_obj, plan)
+
+    assert isinstance(billed, ResponsesAPIResponse)
+    assert billed.usage is not None
+    assert (billed.usage.input_tokens, billed.usage.output_tokens, billed.usage.total_tokens) == (4000, 70, 4070)
+    price: Final = litellm.model_cost["gpt-4o-mini"]
+    assert billed._hidden_params["response_cost"] == pytest.approx(
+        4000 * price["input_cost_per_token"] + 70 * price["output_cost_per_token"]
+    )
+    assert billed.output == answer_round.output
+
+
 @pytest.mark.asyncio
 async def test_async_build_agentic_loop_plan_builds_anthropic_tool_result_messages(
     guardrail: HeadroomGuardrail,
@@ -1017,6 +1117,153 @@ async def test_anthropic_assistant_history_never_reaches_compression_service(gua
     assert sent["messages"][1]["content"] == "Earlier follow-up. " + "B" * 5000
     assert table not in json.dumps(sent["messages"])
     assert result["messages"][1]["content"] == [{"type": "text", "text": table}]
+
+
+CLAUDE_CODE_TICKETS: Final = json.dumps([{"id": i, "title": f"Ticket {i}", "status": "open"} for i in range(500)])
+
+
+@pytest.fixture
+def model_groups() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {"model_name": "best-sonnet", "litellm_params": {"model": "bedrock/us.anthropic.claude-sonnet-5-5"}},
+            {"model_name": "best-gpt", "litellm_params": {"model": "openai/gpt-5.6"}},
+            {"model_name": "best-mixed", "litellm_params": {"model": "openai/gpt-5.6"}},
+            {"model_name": "best-mixed", "litellm_params": {"model": "bedrock/us.anthropic.claude-sonnet-5-5"}},
+            {"model_name": "best-flash", "litellm_params": {"model": "gemini/gemini-3.8-flash"}},
+            {
+                "model_name": "best-arn",
+                "litellm_params": {
+                    "model": "bedrock/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
+                },
+            },
+            {
+                "model_name": "model_name_team-1_sonnet",
+                "litellm_params": {"model": "bedrock/us.anthropic.claude-sonnet-5-5"},
+                "model_info": {"id": "team-sonnet", "team_id": "team-1", "team_public_model_name": "team-sonnet"},
+            },
+        ]
+    )
+
+
+def _claude_code_request(model: str, team_id: str | None = None) -> dict[str, object]:
+    return {
+        "model": model,
+        "metadata": {"user_api_key_team_id": team_id},
+        "system": [{"type": "text", "text": "You are a coding agent.", "cache_control": {"type": "ephemeral"}}],
+        "tools": [
+            {
+                "name": "search_tickets",
+                "description": "Search the ticket tracker",
+                "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}},
+            }
+        ],
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "List the open tickets."}]},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "tu_1", "name": "search_tickets", "input": {"query": "status:open"}}
+                ],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": CLAUDE_CODE_TICKETS}],
+            },
+            {"role": "assistant", "content": [{"type": "text", "text": "There are 500 open tickets."}]},
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "Which ones are P1?", "cache_control": {"type": "ephemeral"}}],
+            },
+        ],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "team_id"),
+    [
+        pytest.param("best-sonnet", None, id="alias"),
+        pytest.param("best-mixed", None, id="group_with_one_claude_deployment"),
+        pytest.param("best-flash", None, id="gemini_alias"),
+        pytest.param("best-arn", None, id="bedrock_arn_alias"),
+        pytest.param("team-sonnet", "team-1", id="team"),
+    ],
+)
+async def test_claude_code_cached_prefix_is_never_compressed_on_an_alias_that_caches(
+    guardrail: HeadroomGuardrail, model_groups: litellm.Router, model: str, team_id: str | None
+):
+    from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
+
+    data: Final = _claude_code_request(model, team_id)
+    client_request: Final = json.loads(json.dumps(data))
+    reached_compression_service: Final = AssertionError("the cached prefix was sent to the compression service")
+
+    with patch.object(
+        guardrail.async_handler, "post", new_callable=AsyncMock, side_effect=reached_compression_service
+    ) as mock_post:
+        result = await AnthropicMessagesHandler(deployment_lookup=model_groups.registry).process_input_messages(
+            data=data, guardrail_to_apply=guardrail
+        )
+
+    mock_post.assert_not_awaited()
+    assert result["messages"] == client_request["messages"]
+
+
+@pytest.mark.asyncio
+async def test_claude_code_history_is_compressed_on_an_alias_that_ignores_cache_control(
+    guardrail: HeadroomGuardrail, model_groups: litellm.Router
+):
+    from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
+
+    sent: Final[dict[str, object]] = {}
+
+    def _echo(**kwargs):
+        sent["messages"] = kwargs["json"]["messages"]
+        return _make_compress_response(json.loads(json.dumps(sent["messages"])))
+
+    with patch.object(guardrail.async_handler, "post", new_callable=AsyncMock, side_effect=_echo):
+        await AnthropicMessagesHandler(deployment_lookup=model_groups.registry).process_input_messages(
+            data=_claude_code_request("best-gpt"), guardrail_to_apply=guardrail
+        )
+
+    assert {"role": "tool", "tool_call_id": "tu_1", "content": CLAUDE_CODE_TICKETS} in sent["messages"]
+
+
+@pytest.mark.asyncio
+async def test_responses_retrieve_result_in_a_long_namespace_never_reaches_compression_service(
+    guardrail: HeadroomGuardrail,
+):
+    """The Responses bridge truncates a qualified tool name over 64 chars, which
+    drops the ``__headroom_retrieve`` suffix from the chat view, so the hold-back
+    has to pair the result with the call id read from the raw ``input``."""
+    from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
+
+    expansion: Final = "Recovered original content. " + "R" * 5000
+    responses_input: Final = [
+        {"type": "message", "role": "user", "content": "Earlier question. " + "A" * 5000},
+        {
+            "type": "function_call",
+            "call_id": "call_retrieve",
+            "name": HEADROOM_RETRIEVE_TOOL_NAME,
+            "namespace": "mcp__" + "s" * 45,
+            "arguments": json.dumps({"hash": "b573993006976af767214fac"}),
+        },
+        {"type": "function_call_output", "call_id": "call_retrieve", "output": expansion},
+        {"type": "message", "role": "assistant", "content": "The recovered content is a log."},
+        {"type": "message", "role": "user", "content": "Quote its first line."},
+    ]
+
+    def _echo(**kwargs):
+        return _make_compress_response(json.loads(json.dumps(kwargs["json"]["messages"])))
+
+    data: Final = {"model": "gpt-5.6", "input": json.loads(json.dumps(responses_input))}
+    with patch.object(guardrail.async_handler, "post", new_callable=AsyncMock, side_effect=_echo) as post:
+        await OpenAIResponsesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    sent: Final = json.dumps(post.call_args.kwargs["json"]["messages"])
+    assert "Earlier question" in sent
+    assert expansion not in sent
 
 
 def test_has_headroom_retrieve_tool_recognizes_anthropic_native_shape():
@@ -2523,6 +2770,104 @@ def test_sync_streaming_responses_resolves_ccr_retrieval_end_to_end(
     mock_get.assert_called_once()
     assert len(upstream.calls) == 2
     assert not json.loads(upstream.calls[1].request.content).get("stream")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True))
+async def test_chat_completion_on_a_responses_api_model_resolves_ccr_retrieval_end_to_end(
+    stream: bool,
+    guardrail: HeadroomGuardrail,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    original_content = "the full uncompressed document"
+    final_answer = "the document says hello"
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        side_effect=[
+            httpx.Response(200, json=_openai_responses_retrieve_call_payload()),
+            httpx.Response(200, json=_openai_responses_text_payload(final_answer)),
+        ]
+    )
+
+    with patch.object(
+        guardrail.async_handler,
+        "get",
+        new_callable=AsyncMock,
+        return_value=_make_retrieve_response(original_content),
+    ) as mock_get:
+        response = await litellm.acompletion(
+            model="openai/responses/gpt-4o",
+            messages=[{"role": "user", "content": f"summarize hash={CCR_HASH}"}],
+            tools=[_retrieve_tool_definition()],
+            stream=stream,
+            **{HEADROOM_REQUEST_CONTEXT_KEY: _issued_context(CCR_HASH, affinity="original-affinity")},
+        )
+        answer = (
+            "".join([chunk.choices[0].delta.content or "" async for chunk in response if chunk.choices])
+            if stream
+            else response.choices[0].message.content
+        )
+
+    assert answer == final_answer
+    mock_get.assert_called_once()
+    assert mock_get.call_args.kwargs["url"].endswith(CCR_HASH)
+    assert mock_get.call_args.kwargs["headers"]["x-headroom-affinity"] == "original-affinity"
+    assert len(upstream.calls) == 2
+    followup_body = json.loads(upstream.calls[1].request.content)
+    assert original_content in json.dumps(followup_body["input"])
+    assert not any(key.startswith("_headroom") for key in followup_body)
+
+
+@pytest.mark.parametrize("stream", (False, True))
+def test_sync_chat_completion_on_a_responses_api_model_resolves_ccr_retrieval_end_to_end(
+    stream: bool,
+    guardrail: HeadroomGuardrail,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    original_content = "the full uncompressed document"
+    final_answer = "the document says hello"
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        side_effect=[
+            httpx.Response(200, json=_openai_responses_retrieve_call_payload()),
+            httpx.Response(200, json=_openai_responses_text_payload(final_answer)),
+        ]
+    )
+
+    with patch.object(
+        guardrail.async_handler,
+        "get",
+        new_callable=AsyncMock,
+        return_value=_make_retrieve_response(original_content),
+    ) as mock_get:
+        response = litellm.completion(
+            model="openai/responses/gpt-4o",
+            messages=[{"role": "user", "content": f"summarize hash={CCR_HASH}"}],
+            tools=[_retrieve_tool_definition()],
+            stream=stream,
+            **{HEADROOM_REQUEST_CONTEXT_KEY: _issued_context(CCR_HASH, affinity="original-affinity")},
+        )
+        answer = (
+            "".join(chunk.choices[0].delta.content or "" for chunk in response if chunk.choices)
+            if stream
+            else response.choices[0].message.content
+        )
+
+    assert answer == final_answer
+    mock_get.assert_called_once()
+    assert mock_get.call_args.kwargs["headers"]["x-headroom-affinity"] == "original-affinity"
+    assert len(upstream.calls) == 2
+    followup_body = json.loads(upstream.calls[1].request.content)
+    assert original_content in json.dumps(followup_body["input"])
+    assert not any(key.startswith("_headroom") for key in followup_body)
 
 
 # ---------------------------------------------------------------------------

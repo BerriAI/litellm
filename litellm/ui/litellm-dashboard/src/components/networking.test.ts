@@ -188,6 +188,85 @@ describe("modelInfoCall", () => {
     expect(parsed.searchParams.has("search")).toBe(false);
     expect(parsed.searchParams.get("page")).toBe("2");
     expect(parsed.searchParams.get("exclude_auto_routers")).toBe("true");
+    expect(parsed.searchParams.get("include_team_models")).toBe("true");
+  });
+
+  it("sends include_team_models=false when includeTeamModels option is false", async () => {
+    const mockFetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: [] }), { status: 200 }));
+    global.fetch = mockFetch as any;
+
+    await Networking.modelInfoCall(
+      "token",
+      "user",
+      "Admin",
+      1,
+      1000,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { includeTeamModels: false, suppressToast: true },
+    );
+
+    const parsed = new URL(mockFetch.mock.calls[0][0] as string, "http://example.com");
+    expect(parsed.pathname).toBe("/v2/model/info");
+    expect(parsed.searchParams.get("include_team_models")).toBe("false");
+  });
+});
+
+describe("modelHubCall", () => {
+  let currentFetch: typeof global.fetch;
+
+  beforeEach(() => {
+    currentFetch = global.fetch;
+  });
+
+  afterEach(() => {
+    global.fetch = currentFetch;
+  });
+
+  it.each([
+    ["scopes the listing to the given team", "team-1", "team-1"],
+    ["sends no team scope without a team", undefined, null],
+  ])("%s", async (_name, teamId, expected) => {
+    const mockFetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: [] }), { status: 200 }));
+    global.fetch = mockFetch as any;
+
+    await Networking.modelHubCall("token", teamId);
+
+    const parsed = new URL(mockFetch.mock.calls[0][0] as string, "http://example.com");
+    expect(parsed.pathname).toBe("/model_group/info");
+    expect(parsed.searchParams.get("team_id")).toBe(expected);
+  });
+});
+
+describe("createGuardrailCall", () => {
+  let currentFetch: typeof global.fetch;
+
+  beforeEach(() => {
+    currentFetch = global.fetch;
+  });
+
+  afterEach(() => {
+    global.fetch = currentFetch;
+  });
+
+  it("asks for JSON, since POST /guardrails shares its path with the dashboard's guardrails page", async () => {
+    const mockFetch = vi.fn().mockResolvedValue({ ok: true, json: vi.fn().mockResolvedValue({}) });
+    global.fetch = mockFetch as unknown as typeof global.fetch;
+
+    await Networking.createGuardrailCall("token", { guardrail_name: "my-guard" });
+
+    const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+    expect(new URL(url, "http://example.com").pathname).toBe("/guardrails");
+    expect(init.method).toBe("POST");
+    expect(new Headers(init.headers).get("Accept")).toBe("application/json");
   });
 });
 
@@ -527,6 +606,25 @@ describe("teamInfoCall", () => {
     }
   });
 
+  it("asks the proxy to skip the roster only when includeMembers is false", async () => {
+    const mockFetch = vi.spyOn(global, "fetch").mockImplementation(async () => new Response("{}", { status: 200 }));
+
+    try {
+      await Networking.teamInfoCall("token", "team-1", { includeMembers: false });
+      await Networking.teamInfoCall("token", "team-1", { includeMembers: true });
+      await Networking.teamInfoCall("token", "team-1");
+
+      const includeMembers = mockFetch.mock.calls.map(([url]) =>
+        (url instanceof Request ? new URL(url.url) : new URL(url.toString(), "http://example.com")).searchParams.get(
+          "include_members",
+        ),
+      );
+      expect(includeMembers).toEqual(["false", null, null]);
+    } finally {
+      mockFetch.mockRestore();
+    }
+  });
+
   it("should not append team_id when teamID is null", async () => {
     const mockFetch = vi.fn().mockResolvedValue({
       ok: true,
@@ -599,6 +697,29 @@ describe("uiSpendLogsCall exclude_internal_health_checks serialization", () => {
     await callWith({});
 
     expect(lastUrl(mockFetch).searchParams.has("exclude_internal_health_checks")).toBe(false);
+  });
+
+  it("stops waiting on the proxy once the caller aborts the request", async () => {
+    const controller = new AbortController();
+    global.fetch = vi.fn<typeof fetch>(
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+        }),
+    );
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const request = {
+      accessToken: "token",
+      start_date: "2026-01-01 00:00:00",
+      end_date: "2026-01-02 00:00:00",
+      signal: controller.signal,
+    };
+
+    const pending = Networking.uiSpendLogsCall(request);
+    controller.abort();
+
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    consoleError.mockRestore();
   });
 });
 
@@ -1246,6 +1367,26 @@ describe("uploadClaudeCodeSkill", () => {
   });
 });
 
+describe("applyGuardrail", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("sends the attached image with the text to the guardrail endpoint", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(Response.json({ response_text: "" }));
+    vi.stubGlobal("fetch", fetch);
+    const image = "data:image/png;base64,Y2F0";
+
+    await Networking.applyGuardrail("token", "bedrock-image-guardrail", "Is this safe?", null, null, null, [image]);
+
+    const [url, init] = fetch.mock.calls[0];
+    expect(String(url)).toMatch(/\/guardrails\/apply_guardrail$/);
+    expect(JSON.parse(init?.body as string)).toEqual({
+      guardrail_name: "bedrock-image-guardrail",
+      text: "Is this safe?",
+      images: [image],
+    });
+  });
+});
+
 describe("modelPatchUpdateCall", () => {
   const originalFetch = global.fetch;
 
@@ -1265,5 +1406,45 @@ describe("modelPatchUpdateCall", () => {
     await expect(Networking.modelPatchUpdateCall("token", { model_name: "router" }, "model-1")).rejects.toThrow(
       "tool Read already has built-in semantics",
     );
+  });
+});
+
+describe("team member add error messages", () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  const rejectWith = (body: unknown) => {
+    const rejected = {
+      ok: false,
+      status: 400,
+      headers: new Headers(),
+      text: async () => JSON.stringify(body),
+    };
+    global.fetch = vi.fn().mockResolvedValue(rejected) as unknown as typeof global.fetch;
+  };
+
+  const member: Networking.Member = { role: "user", user_id: "oid-123" };
+
+  it.each([
+    ["teamMemberAddCall", () => Networking.teamMemberAddCall("token", "team-f", member), "Failed to add team member"],
+    [
+      "teamBulkMemberAddCall",
+      () => Networking.teamBulkMemberAddCall("token", "team-f", [member]),
+      "Failed to bulk add team members",
+    ],
+  ])("%s surfaces the server's reason from either error body shape", async (_name, addMember, fallback) => {
+    rejectWith({
+      error: { message: "User already in team. Member: user_id=oid-123", type: "team_member_already_in_team" },
+    });
+    await expect(addMember()).rejects.toThrow("User already in team. Member: user_id=oid-123");
+
+    rejectWith({ detail: { error: "Team not found" } });
+    await expect(addMember()).rejects.toThrow("Team not found");
+
+    rejectWith({});
+    await expect(addMember()).rejects.toThrow(fallback);
   });
 });

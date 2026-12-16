@@ -6,6 +6,7 @@ import LoadingScreen from "@/components/common_components/LoadingScreen";
 import {
   exchangeLoginCode,
   getProxyBaseUrl,
+  getServingProxyBaseUrl,
   getRuntimeBackendBaseUrl,
   switchToWorkerUrl,
 } from "@/components/networking";
@@ -25,13 +26,14 @@ import { isJwtExpired } from "@/utils/jwtUtils";
 import { consumeReturnUrl, getLoginUrl, getReturnUrl, isValidReturnUrl } from "@/utils/returnUrlUtils";
 import { navigateToUiPage } from "@/utils/uiNavigation";
 import { CircleAlert, Info, TriangleAlert, X } from "lucide-react";
-import { useRouter } from "next/navigation";
 import { useEffect, useId, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { z } from "zod";
 import { useWorker } from "@/hooks/useWorker";
 import i18n from "@/i18n/i18n";
+import { uiHref } from "@/utils/uiHref";
 import { productNames } from "@/i18n/untranslated/productNames";
+import { cn } from "@/lib/cva.config";
 
 const loginSchema = z.object({
   username: z.string().min(1, { error: () => i18n.t("login.schema.usernameRequired") }),
@@ -39,6 +41,31 @@ const loginSchema = z.object({
 });
 
 type LoginFormValues = z.infer<typeof loginSchema>;
+
+function LoginLogoImage({ sources, dark }: { sources: string[]; dark: boolean }) {
+  const [failed, setFailed] = useState<string[]>([]);
+  const src = sources.find((source) => !failed.includes(source)) ?? sources[sources.length - 1];
+  return (
+    <img
+      src={src}
+      alt={productNames.liteLLM}
+      onError={() => setFailed((urls) => (urls.includes(src) ? urls : [...urls, src]))}
+      className={cn("h-10 w-auto max-w-full object-contain", dark ? "hidden dark:block" : "dark:hidden")}
+    />
+  );
+}
+
+export function LoginLogo({ proxyBaseUrl }: { proxyBaseUrl?: string }) {
+  const bundled = uiHref("assets/logos/litellm_logo.png");
+  const bundledDark = uiHref("assets/logos/litellm_logo_dark.png");
+  const served = proxyBaseUrl !== undefined;
+  return (
+    <div className="flex justify-center">
+      <LoginLogoImage sources={served ? [`${proxyBaseUrl}/get_image`, bundled] : [bundled]} dark={false} />
+      <LoginLogoImage sources={served ? [`${proxyBaseUrl}/get_image?theme=dark`, bundledDark] : [bundledDark]} dark />
+    </div>
+  );
+}
 
 function SsoEnabledNotice() {
   const { t } = useTranslation();
@@ -80,7 +107,6 @@ function LoginPageContent() {
   const [isLoading, setIsLoading] = useState(true);
   const { data: uiConfig, isLoading: isConfigLoading } = useUIConfig();
   const loginMutation = useLogin();
-  const router = useRouter();
   const { workers, selectWorker } = useWorker();
   const [selectedWorkerId, setSelectedWorkerId] = useState<string | null>(null);
   const workerFieldId = useId();
@@ -149,12 +175,12 @@ function LoginPageContent() {
       if (returnUrl && isValidReturnUrl(returnUrl)) {
         ssoUrl += `?redirect_to=${encodeURIComponent(returnUrl)}`;
       }
-      router.push(ssoUrl);
+      window.location.assign(ssoUrl);
       return;
     }
 
     setIsLoading(false);
-  }, [isConfigLoading, router, uiConfig]);
+  }, [isConfigLoading, uiConfig]);
 
   const handleSubmit = ({ username, password }: LoginFormValues) => {
     // If a worker is selected, point proxyBaseUrl at it before login
@@ -201,9 +227,7 @@ function LoginPageContent() {
         <Card className="w-full max-w-lg shadow-md">
           <CardContent>
             <div className="flex w-full flex-col gap-4">
-              <div className="text-center">
-                <h2 className="text-3xl font-semibold text-foreground">{productNames.liteLLMWithLogo}</h2>
-              </div>
+              <LoginLogo proxyBaseUrl={getServingProxyBaseUrl()} />
 
               <Alert variant="warning">
                 <TriangleAlert />
@@ -228,9 +252,7 @@ function LoginPageContent() {
         <CardContent>
           <TooltipProvider>
             <div className="flex w-full flex-col gap-4">
-              <div className="text-center">
-                <h2 className="text-3xl font-semibold text-foreground">{productNames.liteLLMWithLogo}</h2>
-              </div>
+              <LoginLogo proxyBaseUrl={getServingProxyBaseUrl()} />
 
               <div className="text-center">
                 <h3 className="text-2xl font-semibold text-foreground">{t("login.form.title")}</h3>
@@ -355,7 +377,7 @@ function LoginPageContent() {
                         // include return_to so the callback redirects back here
                         const ssoBase = selectedWorker?.url ?? getProxyBaseUrl();
                         const returnTo = encodeURIComponent(getLoginUrl(window.location.origin));
-                        router.push(`${ssoBase}/sso/key/generate?return_to=${returnTo}`);
+                        window.location.assign(`${ssoBase}/sso/key/generate?return_to=${returnTo}`);
                       }}
                       className="w-full"
                     >
