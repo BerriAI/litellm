@@ -10704,6 +10704,31 @@ async def test_explicit_shorter_member_duration_takes_precedence_at_generation(
         )
 
 
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [
+        pytest.param(None, None, id="no-duration-requested"),
+        pytest.param("7d", datetime(2026, 2, 12, 12, tzinfo=timezone.utc), id="7d-requested"),
+    ],
+)
+@pytest.mark.parametrize("cleared", ["", "  "])
+async def test_cleared_team_member_key_duration_leaves_the_requested_expiry(
+    monkeypatch: pytest.MonkeyPatch, cleared: str, requested: str | None, expected: datetime | None
+) -> None:
+    import time_machine
+
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="team", metadata={"team_member_key_duration": cleared})
+    _wire_key_generation_prisma(monkeypatch)
+    with time_machine.travel(datetime(2026, 2, 5, 12, tzinfo=timezone.utc), tick=False):
+        result: Final = await _common_key_generation_helper(
+            data=GenerateKeyRequest(user_id="member", team_id=team.team_id, duration=requested),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+            litellm_changed_by=None,
+            team_table=team,
+        )
+    assert result.expires == expected
+
+
 async def test_team_member_key_keeps_the_expiry_approved_by_its_policy(monkeypatch: pytest.MonkeyPatch) -> None:
     import time_machine
 
@@ -21110,6 +21135,135 @@ async def test_execute_virtual_key_regeneration_stamps_settings_updated_at():
     sent = mock_prisma_client.db.litellm_verificationtoken.update.call_args.kwargs["data"]
     assert sent["max_budget"] == 42.0
     assert before <= sent["settings_updated_at"] <= after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send_invite_email", [True, False])
+async def test_regenerate_key_update_leaves_send_invite_email_out_of_the_key_row(send_invite_email: bool) -> None:
+    updated: Final = await prepare_key_update_data(
+        data=RegenerateKeyRequest(max_budget=42.0, send_invite_email=send_invite_email),
+        existing_key_row=LiteLLM_VerificationToken(token="hashed"),
+    )
+
+    assert updated == {"max_budget": 42.0, "metadata": {}}
+
+
+@pytest.mark.asyncio
+async def test_regenerate_key_update_leaves_new_master_key_out_of_the_key_row() -> None:
+    updated: Final = await prepare_key_update_data(
+        data=RegenerateKeyRequest(max_budget=42.0, new_master_key="next-master"),
+        existing_key_row=LiteLLM_VerificationToken(token="hashed"),
+    )
+
+    assert updated == {"max_budget": 42.0, "metadata": {}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "existing_budget_id,soft_budget,budget_write,key_row_budget_id",
+    [
+        (None, 3.0, {"soft_budget": 3.0, "created_by": "admin-user", "updated_by": "admin-user"}, "new-budget"),
+        ("tier", 3.0, {"where": {"budget_id": "tier"}, "soft_budget": 3.0, "updated_by": "admin-user"}, None),
+        ("tier", None, {"where": {"budget_id": "tier"}, "soft_budget": None, "updated_by": "admin-user"}, None),
+        (None, None, None, None),
+    ],
+    ids=["new_budget_row", "existing_budget_row", "clear_existing", "clear_without_budget_row"],
+)
+async def test_regenerate_key_writes_soft_budget_to_the_budget_row_not_the_key_row(
+    existing_budget_id: str | None,
+    soft_budget: float | None,
+    budget_write: dict[str, object] | None,
+    key_row_budget_id: str | None,
+) -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import _execute_virtual_key_regeneration
+
+    database: Final = _make_regenerate_mock_prisma()
+    database.tx = MagicMock()
+    tx: Final = database.tx.return_value.__aenter__.return_value
+    database.tx.return_value.__aexit__ = AsyncMock(return_value=None)
+    tx.litellm_verificationtoken.update = AsyncMock(return_value={"token": "new-hashed-token"})
+    tx.litellm_budgettable.create = AsyncMock(return_value=SimpleNamespace(budget_id="new-budget"))
+    tx.litellm_budgettable.update = AsyncMock()
+
+    with _patch_regenerate_side_effects():
+        response: Final = await _execute_virtual_key_regeneration(
+            prisma_client=database,
+            key_in_db=_make_regenerate_existing_key().model_copy(update={"budget_id": existing_budget_id}),
+            hashed_api_key="abc123",
+            key="abc123",
+            data=RegenerateKeyRequest(soft_budget=soft_budget),
+            user_api_key_dict=_make_regenerate_user_api_key_dict(),
+            litellm_changed_by=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+        )
+
+    key_row: Final = tx.litellm_verificationtoken.update.await_args.kwargs["data"]
+    budget_calls: Final = [call.kwargs["data"] for call in tx.litellm_budgettable.create.await_args_list] + [
+        {"where": call.kwargs["where"], **call.kwargs["data"]} for call in tx.litellm_budgettable.update.await_args_list
+    ]
+    assert response.key is not None
+    assert "soft_budget" not in key_row
+    assert key_row.get("budget_id") == key_row_budget_id
+    assert budget_calls == ([budget_write] if budget_write is not None else [])
+    assert database.db.litellm_verificationtoken.update.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_body",
+    [RegenerateKeyRequest(soft_budget=-1.0), RegenerateKeyRequest(soft_budget=3.0, budget_id="other")],
+    ids=["negative_soft_budget", "soft_budget_with_budget_id"],
+)
+async def test_regenerate_key_rejects_an_unusable_soft_budget_before_writing(request_body: RegenerateKeyRequest) -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import _execute_virtual_key_regeneration
+
+    database: Final = _make_regenerate_mock_prisma()
+
+    with _patch_regenerate_side_effects(), pytest.raises(HTTPException) as exc:
+        await _execute_virtual_key_regeneration(
+            prisma_client=database,
+            key_in_db=_make_regenerate_existing_key(),
+            hashed_api_key="abc123",
+            key="abc123",
+            data=request_body,
+            user_api_key_dict=_make_regenerate_user_api_key_dict(),
+            litellm_changed_by=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+        )
+
+    assert exc.value.status_code == 400
+    assert database.db.litellm_deletedverificationtoken.create.await_count == 0
+    assert database.db.litellm_deletedverificationtoken.create_many.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_regenerate_key_rolls_back_the_soft_budget_when_the_key_was_rotated_concurrently() -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import _execute_virtual_key_regeneration
+
+    database: Final = _make_regenerate_mock_prisma()
+    database.tx = MagicMock()
+    tx: Final = database.tx.return_value.__aenter__.return_value
+    database.tx.return_value.__aexit__ = AsyncMock(return_value=None)
+    tx.litellm_verificationtoken.update = AsyncMock(return_value=None)
+    tx.litellm_budgettable.create = AsyncMock(return_value=SimpleNamespace(budget_id="new-budget"))
+
+    with _patch_regenerate_side_effects(), pytest.raises(HTTPException) as exc:
+        await _execute_virtual_key_regeneration(
+            prisma_client=database,
+            key_in_db=_make_regenerate_existing_key(),
+            hashed_api_key="abc123",
+            key="abc123",
+            data=RegenerateKeyRequest(soft_budget=3.0),
+            user_api_key_dict=_make_regenerate_user_api_key_dict(),
+            litellm_changed_by=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+        )
+
+    assert exc.value.status_code == 404
+    assert database.tx.return_value.__aexit__.await_args.args[0] is HTTPException
 
 
 @pytest.mark.asyncio

@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import time
+from collections.abc import Awaitable
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
@@ -1616,6 +1617,7 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
         "_guardrail_pipelines": [{"name": "spoofed"}],
         "_pipeline_managed_guardrails": ["evaded"],
         "_failover_excluded_ids": ["pinned-deployment"],
+        "litellm_previous_response_ids": ["forged-turn"],
         "safe_user_metadata": "kept",
     }
     data = {
@@ -1679,6 +1681,7 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
         "_guardrail_pipelines",
         "_pipeline_managed_guardrails",
         "_failover_excluded_ids",
+        "litellm_previous_response_ids",
     }
     assert "litellm_metadata" not in updated
     for stripped_key in stripped_keys:
@@ -14872,3 +14875,174 @@ def test_inherited_tags_never_include_a_reserved_tag_stored_on_a_key_team_or_pro
     )
 
     assert inherited == ("key-tag", "LITELLM_REGION_EU", "project-tag")
+
+
+_SERVICE_KEY_TEXT: Final = json.dumps({"url": "http://auth.invalid", "clientid": "c", "clientsecret": "s"})
+_GDCH_KEY_TEXT: Final = json.dumps({"type": "gdch_service_account", "project": "p", "private_key": "k"})
+
+
+def _service_key_router() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {"model_name": "sap-grp", "litellm_params": {"model": "sap/gpt-4o", "api_key": "operator-key"}},
+            {"model_name": "openai-grp", "litellm_params": {"model": "openai/gpt-4o", "api_key": "operator-key"}},
+            {"model_name": "gdc-grp", "litellm_params": {"model": "gdc/model-a", "api_key": "operator-key"}},
+            {
+                "model_name": "sap-opt-in",
+                "litellm_params": {
+                    "model": "sap/gpt-4o",
+                    "api_key": "operator-key",
+                    "configurable_clientside_auth_params": ["api_key"],
+                },
+            },
+            {
+                "model_name": "openai-opt-in",
+                "litellm_params": {
+                    "model": "openai/gpt-4o",
+                    "api_key": "operator-key",
+                    "configurable_clientside_auth_params": ["api_key"],
+                },
+            },
+        ]
+    )
+
+
+def _forwarded_x_api_key_call(key: str, routing: dict[str, object], settings: dict[str, object]) -> Awaitable[dict]:
+    return add_litellm_data_to_request(
+        data={**routing, "messages": [{"role": "user", "content": "hello"}]},
+        request=_make_request_mock(
+            "/v1/chat/completions",
+            {"Content-Type": "application/json", "x-litellm-api-key": "Bearer VIRTUAL_KEY_STUB", "x-api-key": key},
+        ),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={"forward_llm_provider_auth_headers": True, **settings},
+        version="test-version",
+    )
+
+
+async def _assert_refused_with_401(call: Awaitable[dict]) -> None:
+    with pytest.raises(ProxyException) as exc_info:
+        await call
+    assert (exc_info.value.code, exc_info.value.type) == ("401", "auth_error")
+    assert exc_info.value.message.startswith("Authentication Error, Rejected Request: api_key is not allowed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", [_SERVICE_KEY_TEXT, _GDCH_KEY_TEXT, '{"project":"p"}'], ids=["sap", "gdch", "custom"])
+@pytest.mark.parametrize("router", [True, False], ids=["with-router", "without-router"])
+@pytest.mark.parametrize(
+    ("routing", "settings"),
+    [
+        ({"model": "openai-grp"}, {}),
+        ({"model": "sap-grp"}, {}),
+        ({"model": "gdc-grp"}, {}),
+        ({"model": "team-alias"}, {}),
+        ({"model": "team-alias"}, {"completion_model": "openai-grp"}),
+        ({"model": None}, {}),
+        ({}, {}),
+        ({"model": "openai-grp", "context_window_fallbacks": ["openai-grp"]}, {}),
+        ({"model": "openai-grp", "content_policy_fallbacks": ["openai-grp"]}, {}),
+        ({"model": "openai-grp"}, {"allow_client_side_credentials": "true"}),
+        ({"model": "openai-opt-in", "fallbacks": ["sap-grp"]}, {}),
+        ({"model": "openai-opt-in", "fallbacks": [{"model": "gdc-grp"}]}, {}),
+        ({"model": "openai-opt-in"}, {"completion_model": "sap-grp"}),
+        ({"model": "openai-opt-in"}, {}),
+        ({"model": "sap-opt-in"}, {}),
+        ({"model": "openai-opt-in", "fallbacks": ["sap-opt-in"]}, {}),
+        ({"model": "openai-opt-in"}, {"completion_model": "sap-opt-in"}),
+    ],
+    ids=[
+        "non-provider-group",
+        "sap-group",
+        "gdc-group",
+        "unknown-name",
+        "unknown-name-replaced-by-completion-model",
+        "null-model",
+        "no-model",
+        "context-window-fallbacks",
+        "content-policy-fallbacks",
+        "quoted-true",
+        "primary-opt-in-does-not-cover-a-fallback-group",
+        "primary-opt-in-does-not-cover-a-fallback-target-group",
+        "opt-in-does-not-cover-the-completion-model-the-proxy-substitutes",
+        "per-group-opt-in",
+        "per-group-opt-in-sap-group",
+        "opt-in-on-the-primary-and-the-fallback-group",
+        "opt-in-on-the-primary-and-the-completion-model-the-proxy-substitutes",
+    ],
+)
+async def test_a_forwarded_x_api_key_holding_a_credential_document_is_refused_whatever_the_model(
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    router: bool,
+    routing: dict[str, object],
+    settings: dict[str, object],
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", _service_key_router() if router else None)
+
+    await _assert_refused_with_401(_forwarded_x_api_key_call(key, routing, settings))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", [_SERVICE_KEY_TEXT, _GDCH_KEY_TEXT, '{"project":"p"}'], ids=["sap", "gdch", "custom"])
+@pytest.mark.parametrize(
+    ("routing", "settings"),
+    [
+        ({"model": "openai-grp"}, {"allow_client_side_credentials": True}),
+        ({"model": None}, {"allow_client_side_credentials": True}),
+        ({}, {"allow_client_side_credentials": True}),
+        ({"model": "team-alias"}, {"allow_client_side_credentials": True}),
+    ],
+)
+async def test_a_forwarded_x_api_key_holding_a_credential_document_is_forwarded_with_proxy_opt_in(
+    monkeypatch: pytest.MonkeyPatch, key: str, routing: dict[str, object], settings: dict[str, object]
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", _service_key_router())
+
+    assert (await _forwarded_x_api_key_call(key, routing, settings))["api_key"] == key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["PLAIN_KEY_STUB", "{opaque}"])
+@pytest.mark.parametrize("routing", [{"model": "sap-grp"}, {"model": "gdc-grp"}, {"model": None}, {}])
+async def test_a_forwarded_x_api_key_that_is_not_a_credential_document_is_forwarded(
+    monkeypatch: pytest.MonkeyPatch, key: str, routing: dict[str, object]
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", _service_key_router())
+
+    assert (await _forwarded_x_api_key_call(key, routing, {}))["api_key"] == key
+
+
+@pytest.mark.asyncio
+async def test_add_litellm_data_to_request_keeps_a_team_credential_holding_a_service_key_document(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "enable_model_config_credential_overrides", True)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="team-sap",
+                credential_info={},
+                credential_values={"api_key": _SERVICE_KEY_TEXT},
+            )
+        ],
+    )
+    team_key: Final = UserAPIKeyAuth(
+        api_key="hashed-key",
+        team_id="team-1",
+        team_metadata={"model_config": {"azure/gpt-4o": {"azure": {"litellm_credentials": "team-sap"}}}},
+    )
+
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "azure/gpt-4o", "messages": [{"role": "user", "content": "hello"}]},
+        request=_make_request_mock("/v1/chat/completions", {"Content-Type": "application/json"}),
+        user_api_key_dict=team_key,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert updated["api_key"] == _SERVICE_KEY_TEXT

@@ -4035,6 +4035,32 @@ async def test_startup_initializes_string_callbacks_after_all_litellm_settings_l
     assert "s3_v2" not in litellm.failure_callback
 
 
+@pytest.mark.parametrize(
+    ("config_text", "expected_warnings"),
+    [
+        ("assistant_settings:\n  custom_llm_provider: openai\n  litellm_params: {}\n", 1),
+        ("litellm_settings: {}\n", 0),
+    ],
+)
+@pytest.mark.asyncio
+async def test_load_config_warns_when_the_ignored_assistant_settings_is_configured(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, config_text: str, expected_warnings: int
+) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(config_text)
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await proxy_server_module.ProxyConfig().load_config(router=MagicMock(), config_file_path=str(config_file))
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "assistant_settings" in record.getMessage()
+    ]
+    assert len(warnings) == expected_warnings, caplog.text
+    assert all("/openai pass-through" in message for message in warnings), caplog.text
+
+
 def test_startup_hands_router_to_every_registered_prompt_injection_detector(monkeypatch):
     from litellm.proxy._types import LiteLLMPromptInjectionParams
     from litellm.proxy.hooks.prompt_injection_detection import OPTIONAL_PromptInjectionDetection
@@ -11777,6 +11803,17 @@ class TestTransformRequestBannedParams:
         assert response.status_code == 400, (
             f"Expected 400 for banned param '{banned}', got {response.status_code}: {response.json()}"
         )
+
+    def test_service_key_document_in_api_key_is_rejected(self, client: TestClient) -> None:
+        document: Final = json.dumps({"url": "http://auth.invalid", "clientid": "c", "clientsecret": "s"})
+
+        response: Final = client.post(
+            "/utils/transform_request",
+            json={"call_type": "completion", "request_body": {"model": "sap/gpt-4o", "api_key": document}},
+        )
+
+        assert response.status_code == 400, response.text
+        assert "api_key is not allowed in request body" in response.json()["detail"]["error"]
 
 
 class TestTransformRequestOffEventLoop:

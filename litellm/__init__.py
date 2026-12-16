@@ -1603,7 +1603,8 @@ from .exceptions import (
     ModelNotMappedError as ModelNotMappedError,
 )
 from .budget_manager import BudgetManager
-from .assistants.main import *
+from .types.llms.openai import *
+from .types.router import *
 from .batches.main import *
 from .images.main import *
 from .videos.main import *
@@ -2363,9 +2364,6 @@ if TYPE_CHECKING:
     )
     from .llms.inception.completion.transformation import (
         InceptionTextCompletionConfig as InceptionTextCompletionConfig,
-    )
-    from .llms.azure.azure import (
-        AzureOpenAIAssistantsAPIConfig as AzureOpenAIAssistantsAPIConfig,
     )
     from .llms.heroku.chat.transformation import HerokuChatConfig as HerokuChatConfig
     from .llms.cometapi.chat.transformation import CometAPIConfig as CometAPIConfig
