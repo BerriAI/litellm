@@ -516,6 +516,7 @@ async def responses_api(
                 proxy_logging_obj=proxy_logging_obj,
                 version=version,
             )
+        stamp_server_span_metadata(data)  # pyright: ignore[reportUnknownArgumentType]  # the route's request dict is untyped
 
         # Initialize polling handler with configured TTL (from global config)
         polling_handler: Final = ResponsePollingHandler(

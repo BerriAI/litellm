@@ -275,7 +275,11 @@ def _write_config(directory: Path, sink: str, keys: tuple[str, ...] | None, upst
                 {"path": PASS_THROUGH_ROUTE, "target": upstream + "/v1/chat/completions", "auth": True}
             ],
         },
-        "litellm_settings": {**settings, "callbacks": ["otel"]},
+        "litellm_settings": {
+            **settings,
+            "callbacks": ["otel"],
+            "responses": {"background_mode": {"polling_via_cache": "all"}},
+        },
         "callback_settings": {
             "otel": {
                 "exporter": "http/json",
@@ -458,7 +462,14 @@ ROUTES: Final = (
     BEDROCK_CONVERSE,
 )
 FILES_ROUTE: Final = next(route for route in ROUTES if route.name == "files")
-READS: Final = ("file retrieve", "file content", "file delete", "fine-tuning list", "apply guardrail")
+READS: Final = (
+    "file retrieve",
+    "file content",
+    "file delete",
+    "fine-tuning list",
+    "apply guardrail",
+    "background responses",
+)
 POST_CALL_ROUTES: Final = tuple(
     route for route in ROUTES if route.name in ("embeddings", "images", "files", "batches", "bedrock pass-through")
 )
@@ -813,6 +824,9 @@ def _send_read(rig: Rig, scenario: Scenario, read: str, tag: str) -> Sent:
     if read == "apply guardrail":
         body: Final[dict[str, JsonValue]] = {"guardrail_name": DECISION_GUARDRAIL, "text": "hi " + tag}
         return Sent(rig.proxy.client.post("/guardrails/apply_guardrail", json=body, headers=headers), trace_id)
+    if read == "background responses":
+        queued: Final[dict[str, JsonValue]] = {"model": model, "input": "hi " + tag, "background": True}
+        return Sent(rig.proxy.client.post("/v1/responses", json=queued, headers=headers), trace_id)
     if read == "fine-tuning list":
         listed: Final = rig.proxy.client.get(
             "/v1/fine_tuning/jobs", params={"target_model_names": model}, headers=headers
