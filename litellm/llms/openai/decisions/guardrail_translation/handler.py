@@ -175,6 +175,8 @@ class DecisionsHandler(BaseTranslation):
         *,
         keep_tool_errors: bool = False,
     ) -> list[AllMessageValues] | None:  # mutable-ok: BaseTranslation.get_structured_messages returns a list
+        if not data.get("questions"):
+            return None
         scan: Final = _merged((_free_form_scan(data.get("state"), ("state",)), _input_scan(data.get("input"))))
         if not scan.leaves:
             return None

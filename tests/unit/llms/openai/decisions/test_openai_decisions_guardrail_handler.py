@@ -310,3 +310,8 @@ def test_message_based_routers_still_see_the_decision_request_text(
     )
 
     assert messages == [{"role": "user", "content": _THREAT}]
+
+
+@pytest.mark.parametrize("request_body", ({"model": "embedder", "input": "hello"}, {"state": "hello"}))
+def test_a_request_without_questions_is_not_claimed_as_a_decision_request(request_body: dict[str, object]) -> None:
+    assert DecisionsHandler().get_structured_messages(request_body) is None
