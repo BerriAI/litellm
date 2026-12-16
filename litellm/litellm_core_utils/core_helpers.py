@@ -442,7 +442,7 @@ def lax_bool(value: object) -> bool | None:
 
 
 def apply_best_effort_alias(
-    params: MutableMapping[str, object],  # mutable-ok: consume the alias in the request that downstream hooks share
+    params: MutableMapping[str, _Value],  # mutable-ok: consume the alias in the request that downstream hooks share
 ) -> None:
     if "best_effort" in params:
         params.setdefault("drop_params", params.pop("best_effort"))

@@ -2623,7 +2623,7 @@ def client(original_function):
     def wrapper(*args, **kwargs):
         # DO NOT MOVE THIS. It always needs to run first
         # Check if this is an async function. If so only execute the async function
-        apply_best_effort_alias(kwargs)
+        apply_best_effort_alias(cast("dict[str, object]", kwargs))  # cast-ok: Python keyword names are strings
         call_type: Final = _get_call_type_from_public_name(original_function.__name__)
         reads_global, retries_itself = _retry_ownership(call_type, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
         if _is_async_request(kwargs):
@@ -2904,7 +2904,7 @@ def client(original_function):
     async def wrapper_async(*args, **kwargs):
         print_args_passed_to_litellm(original_function, args, kwargs)
         start_time: Final = datetime.datetime.now()
-        apply_best_effort_alias(kwargs)
+        apply_best_effort_alias(cast("dict[str, object]", kwargs))  # cast-ok: Python keyword names are strings
         call_type: Final = _get_call_type_from_public_name(original_function.__name__)
         reads_global, retries_itself = _retry_ownership(call_type, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
         result = None
@@ -5249,6 +5249,8 @@ def get_optional_params_transcription(
     timestamp_granularities: list[Literal["word", "segment"]] | None = None,
     stream: bool | None = None,
     drop_params: bool | None = None,
+    *,
+    best_effort: object = None,
     **kwargs,
 ):
     from litellm.constants import OPENAI_TRANSCRIPTION_PARAMS
@@ -5260,7 +5262,8 @@ def get_optional_params_transcription(
     passed_params.pop("model")
     passed_params.pop("custom_llm_provider")
     passed_params.pop("drop_params")
-    normalized_drop_params: Final = normalize_drop_params(drop_params, best_effort=kwargs.pop("best_effort", None))
+    passed_params.pop("best_effort")
+    normalized_drop_params: Final = normalize_drop_params(drop_params, best_effort=best_effort)
     special_params: Final = as_str_mapping(_OPAQUE_VALUE.validate_python(passed_params.pop("kwargs"))) or {}
     from litellm.litellm_core_utils.audio_utils.transcription_streaming import (
         transcription_stream_flag,
@@ -5567,7 +5570,7 @@ def get_optional_params_embeddings(
     drop_params: bool | None = None,
     additional_drop_params: list[str] | None = None,
     allowed_openai_params: list[str] | None = None,
-    **kwargs,
+    **kwargs: object,
 ):
     # Lazy load get_supported_openai_params
     get_supported_openai_params: Final[_SupportedOpenAIParamsGetter] = litellm_utils.get_supported_openai_params

@@ -770,7 +770,7 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
         2. Convert max_retries from string to int if needed.
         """
         if isinstance(data, dict):
-            filtered: Final = {k: v for k, v in data.items() if k not in _RESERVED_INIT_KEYS}
+            filtered: Final[dict[str, object]] = {k: v for k, v in data.items() if k not in _RESERVED_INIT_KEYS}
             apply_best_effort_alias(filtered)
             if "max_retries" in filtered and isinstance(filtered["max_retries"], str):
                 filtered["max_retries"] = int(filtered["max_retries"]) if filtered["max_retries"].strip() else None

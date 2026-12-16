@@ -6833,7 +6833,7 @@ class ProxyConfig:
             # value fails the boot instead of being swallowed by callback init.
             from litellm.types.integrations.prometheus import validate_caller_identity_settings
 
-            apply_best_effort_alias(litellm_settings)
+            apply_best_effort_alias(cast("dict[str, object]", litellm_settings))  # cast-ok: untyped config keys
             validate_caller_identity_settings(litellm_settings)
             if STARTUP_OUTPUT_SETTINGS.validate_python(litellm_settings).get("suppress_startup_output") is True:
                 litellm.suppress_startup_output = True

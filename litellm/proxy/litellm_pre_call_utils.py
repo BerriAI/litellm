@@ -3654,7 +3654,7 @@ async def add_litellm_data_to_request(
     from litellm.proxy.proxy_server import llm_router, premium_user
     from litellm.types.proxy.litellm_pre_call_utils import RedactedDict, SecretFields
 
-    apply_best_effort_alias(data)
+    apply_best_effort_alias(cast("dict[str, object]", data))  # cast-ok: JSON request keys are strings
     # Strip internal-only keys from user input before the proxy sets its own.
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.

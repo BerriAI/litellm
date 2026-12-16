@@ -400,7 +400,7 @@ async def _count_tokens(
 
     try:
         request_data: Final = await read_request_body(request=request)
-        data: Final[dict] = {**request_data}
+        data: Final[dict[str, JsonValue]] = {**request_data}
         apply_best_effort_alias(data)
 
         # Extract required fields
