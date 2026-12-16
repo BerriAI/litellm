@@ -1,10 +1,12 @@
 import asyncio
 import base64
+import binascii
 import copy
 import json
 import logging
 import os
 import re
+import struct
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import chain
 from typing import Final, Literal, TypeAlias, cast
@@ -1266,6 +1268,94 @@ def test_bedrock_converse_like_request_body_has_no_stream_field(respx_mock: resp
         "inferenceConfig": {},
         "additionalModelRequestFields": {"inferenceConfig": {"topK": 5}},
     }, f"stream={stream} must not reach the Converse body"
+
+
+def _converse_event_frame(event_type: str, body: Mapping[str, object]) -> bytes:
+    def header(name: str, value: str) -> bytes:
+        return bytes([len(name)]) + name.encode() + bytes([7]) + struct.pack(">H", len(value)) + value.encode()
+
+    payload: Final = json.dumps(body).encode()
+    headers: Final = b"".join(
+        header(name, value)
+        for name, value in {
+            ":event-type": event_type,
+            ":content-type": "application/json",
+            ":message-type": "event",
+        }.items()
+    )
+    prelude: Final = struct.pack(">II", 12 + len(headers) + len(payload) + 4, len(headers))
+    frame: Final = prelude + struct.pack(">I", binascii.crc32(prelude)) + headers + payload
+    return frame + struct.pack(">I", binascii.crc32(frame))
+
+
+def _converse_event_stream_response() -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "application/vnd.amazon.eventstream"},
+        content=b"".join(
+            (
+                _converse_event_frame("messageStart", {"role": "assistant"}),
+                _converse_event_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "Hello"}}),
+                _converse_event_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": " there"}}),
+                _converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
+                _converse_event_frame("messageStop", {"stopReason": "end_turn"}),
+                _converse_event_frame(
+                    "metadata",
+                    {"usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5}, "metrics": {"latencyMs": 10}},
+                ),
+            )
+        ),
+    )
+
+
+_CONVERSE_LIKE_STREAM_URL: Final = "https://some-api-url/model/nova/converse-stream"
+
+
+def _streamed_text_finish_reasons_and_token_counts(
+    chunks: Sequence[ModelResponse],
+) -> tuple[str, list[str], list[tuple[int, int, int]]]:
+    choices: Final = [chunk.choices[0] for chunk in chunks if chunk.choices]
+    usages: Final = [usage for chunk in chunks if (usage := getattr(chunk, "usage", None)) is not None]
+    return (
+        "".join(choice.delta.content or "" for choice in choices),
+        [choice.finish_reason for choice in choices if choice.finish_reason],
+        [(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) for usage in usages],
+    )
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_bedrock_converse_like_stream_decodes_the_aws_event_stream(respx_mock: respx.Router) -> None:
+    respx_mock.post(_CONVERSE_LIKE_STREAM_URL).mock(return_value=_converse_event_stream_response())
+
+    chunks: Final = list(
+        litellm.completion(
+            model="bedrock/converse_like/us.amazon.nova-pro-v1:0",
+            messages=[{"role": "user", "content": "Say hi"}],
+            api_key="Token",
+            api_base=_CONVERSE_LIKE_STREAM_URL,
+            stream=True,
+            stream_options={"include_usage": True},
+            client=HTTPHandler(),
+        )
+    )
+
+    assert _streamed_text_finish_reasons_and_token_counts(chunks) == ("Hello there", ["stop"], [(3, 2, 5)])
+
+
+@pytest.mark.asyncio
+async def test_bedrock_converse_like_async_stream_decodes_the_aws_event_stream() -> None:
+    stream: Final = await litellm.acompletion(
+        model="bedrock/converse_like/us.amazon.nova-pro-v1:0",
+        messages=[{"role": "user", "content": "Say hi"}],
+        api_key="Token",
+        api_base=_CONVERSE_LIKE_STREAM_URL,
+        stream=True,
+        stream_options={"include_usage": True},
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(lambda _: _converse_event_stream_response())),
+    )
+    chunks: Final = [chunk async for chunk in stream]
+
+    assert _streamed_text_finish_reasons_and_token_counts(chunks) == ("Hello there", ["stop"], [(3, 2, 5)])
 
 
 def test_transform_thinking_blocks_unwraps_redacted_content_to_claude_native_data():
@@ -9028,9 +9118,7 @@ def test_bedrock_json_mode_omits_whitespace_only_preamble():
 
 
 def test_bedrock_json_mode_preamble_preserves_reasoning_content_fields():
-    reasoning_content: Final = {
-        "reasoningText": {"text": "The answer is 42.", "signature": "signature-1"}
-    }
+    reasoning_content: Final = {"reasoningText": {"text": "The answer is 42.", "signature": "signature-1"}}
     preamble: Final = "Here is the result. "
     result: Final = _transform_json_mode_content_blocks(
         [

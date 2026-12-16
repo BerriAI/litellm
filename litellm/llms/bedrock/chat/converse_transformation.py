@@ -42,6 +42,7 @@ from litellm.litellm_core_utils.core_helpers import (
     map_finish_reason,
     safe_deep_copy,
 )
+from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message
 from litellm.litellm_core_utils.prompt_templates.factory import (
@@ -72,6 +73,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     reasoning_effort_from_thinking_silently,
     warn_dropped_reasoning,
 )
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.llms.anthropic.chat.transformation import (
     DROP_UNSUPPORTED_ADAPTIVE_THINKING_WARNING,
@@ -110,6 +112,7 @@ from litellm.llms.bedrock.request_metadata import (
     merge_bedrock_invoke_headers,
     resolve_bedrock_request_metadata,
 )
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.anthropic import ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER
 from litellm.types.llms.bedrock import *
 from litellm.types.llms.openai import (
@@ -602,6 +605,88 @@ class AmazonConverseConfig(BaseConfig):
     @property
     def supports_stream_param_in_request_body(self) -> bool:
         return False
+
+    @property
+    def has_custom_stream_wrapper(self) -> bool:
+        return True
+
+    async def get_async_custom_stream_wrapper(
+        self,
+        model: str,
+        custom_llm_provider: str,
+        logging_obj: Logging,
+        api_base: str,
+        headers: dict[str, object],  # mutable-ok: mirrors override contract
+        data: dict[str, object],  # mutable-ok: mirrors override contract
+        messages: list[AllMessageValues],  # mutable-ok: mirrors override contract
+        client: AsyncHTTPHandler | None = None,
+        json_mode: bool | None = None,
+        signed_json_body: bytes | None = None,
+        *,
+        litellm_params: Mapping[str, object],
+        timeout: float | httpx.Timeout | None = None,
+    ) -> CustomStreamWrapper:
+        from litellm.llms.bedrock.chat.invoke_handler import make_call
+
+        completion_stream, response_headers = await make_call(
+            client=client,
+            api_base=api_base,
+            headers=headers,
+            data=json.dumps(data),
+            signed_json_body=signed_json_body,
+            model=model,
+            messages=messages,
+            logging_obj=logging_obj,
+            json_mode=json_mode,
+            stream_chunk_size=stored_control_options(litellm_params).stream_chunk_size,
+            timeout=timeout,
+        )
+        return CustomStreamWrapper(
+            completion_stream=completion_stream,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            logging_obj=logging_obj,
+            _response_headers=response_headers,
+        )
+
+    def get_sync_custom_stream_wrapper(
+        self,
+        model: str,
+        custom_llm_provider: str,
+        logging_obj: Logging,
+        api_base: str,
+        headers: dict[str, object],  # mutable-ok: mirrors override contract
+        data: dict[str, object],  # mutable-ok: mirrors override contract
+        messages: list[AllMessageValues],  # mutable-ok: mirrors override contract
+        client: HTTPHandler | AsyncHTTPHandler | None = None,
+        json_mode: bool | None = None,
+        signed_json_body: bytes | None = None,
+        *,
+        litellm_params: Mapping[str, object],
+        timeout: float | httpx.Timeout | None = None,
+    ) -> CustomStreamWrapper:
+        from litellm.llms.bedrock.chat.invoke_handler import make_sync_call
+
+        completion_stream, response_headers = make_sync_call(
+            client=client if isinstance(client, HTTPHandler) else None,
+            api_base=api_base,
+            headers=headers,
+            data=json.dumps(data),
+            signed_json_body=signed_json_body,
+            model=model,
+            messages=messages,
+            logging_obj=logging_obj,
+            json_mode=json_mode,
+            stream_chunk_size=stored_control_options(litellm_params).stream_chunk_size,
+            timeout=timeout,
+        )
+        return CustomStreamWrapper(
+            completion_stream=completion_stream,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            logging_obj=logging_obj,
+            _response_headers=response_headers,
+        )
 
     @classmethod
     def get_config_blocks(
