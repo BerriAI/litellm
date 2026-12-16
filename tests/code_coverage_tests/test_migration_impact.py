@@ -1464,3 +1464,15 @@ def test_new_table_foreign_key_locks_the_referenced_table(statement: str) -> Non
 def test_new_table_references_only_other_new_tables() -> None:
     statement = """CREATE TABLE "New" (id TEXT REFERENCES "Other", note TEXT DEFAULT 'REFERENCES Live')"""
     assert _classify(statement, fresh=frozenset({"New", "Other"})).severity == impact.INFO
+
+
+@pytest.mark.parametrize("schema_available", [True, False])
+def test_redeclaring_an_existing_table_does_not_add_a_foreign_key(schema_available: bool) -> None:
+    statement = (
+        'CREATE TABLE IF NOT EXISTS public."LiteLLM_VerificationToken" '
+        '("budget_id" TEXT REFERENCES "LiteLLM_BudgetTable"("budget_id"))'
+    )
+    schema = _base_schema() if schema_available else None
+    assert _classify(statement, schema=schema).severity == impact.INFO
+    fresh_statement = statement.replace("LiteLLM_VerificationToken", "New")
+    assert _classify(fresh_statement, fresh=frozenset({"New"}), schema=schema).severity == impact.LOCK

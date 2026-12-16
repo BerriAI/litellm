@@ -137,7 +137,7 @@ _NULLS_NOT_DISTINCT: Final = re.compile(r"\bNULLS\s+NOT\s+DISTINCT\b", re.IGNORE
 _INDEX_CHANGE: Final = re.compile(r"\b(?:DROP|ALTER)\s+INDEX\b(?P<body>.*)", re.IGNORECASE | re.DOTALL)
 
 _CREATE_TABLE: Final = re.compile(
-    r'\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"?\w+"?\.)?"?(?P<table>\w+)"?', re.IGNORECASE
+    r'\bCREATE\s+TABLE\s+(?P<if_not_exists>IF\s+NOT\s+EXISTS\s+)?(?:"?\w+"?\.)?"?(?P<table>\w+)"?', re.IGNORECASE
 )
 _ALTER_TABLE: Final = re.compile(
     r'\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:"?\w+"?\.)?"?(?P<table>\w+)"?', re.IGNORECASE
@@ -754,11 +754,14 @@ class _Site:
 def _rule_new_table(site: _Site) -> Finding | None:
     if _TRUNCATE.search(site.statement) is not None or _DROP_TABLE.search(site.statement) is not None:
         return None
-    creating: Final = _CREATE_TABLE.search(site.statement) is not None
-    if not creating and site.table not in site.context.fresh_tables:
-        return None
+    create: Final = _CREATE_TABLE.search(site.statement)
+    if site.table not in site.context.fresh_tables:
+        if create is None:
+            return None
+        if create.group("if_not_exists"):
+            return site.rate(INFO, "Table already exists at the base, so IF NOT EXISTS skips this definition.")
     # Even an empty referencing table takes a SHARE ROW EXCLUSIVE lock on its parent.
-    if creating or _ALTER_TABLE.search(site.statement) is not None:
+    if create is not None or _ALTER_TABLE.search(site.statement) is not None:
         parents: Final = (match.group("table") for match in _REFERENCE.finditer(site.statement))
         for parent in parents:
             if (
@@ -768,7 +771,7 @@ def _rule_new_table(site: _Site) -> Finding | None:
                 and site.context.knows_table(parent)
             ):
                 return site.rate(LOCK, f"Adding a foreign key can block writes to {_inline_code(parent)} until commit.")
-    if creating:
+    if create is not None:
         return site.rate(INFO, "New table. The previous version does not read or write it.")
     return site.rate(INFO, "Table is created by this same upgrade, so no old pod reads or writes it yet.")
 
