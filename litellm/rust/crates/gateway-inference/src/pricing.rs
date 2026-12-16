@@ -38,7 +38,6 @@ use litellm_inference_messages::{OutputCount, PricedCall, Pricing, PricingIdenti
 use litellm_llms::{bedrock_mantle::messages::transformation as mantle, vertex_ai::common_utils};
 use litellm_model_catalog::wire::EntryWire;
 use litellm_model_catalog::{Catalog, CostLookup, CostMap, KnownNames, LoweredRow, PricingContext};
-use litellm_python_compat::{json::from_json, pydantic::validate_bool};
 use litellm_router_core::Deployment;
 use litellm_secrets::source::SecretSource;
 use litellm_token_counter::TokenCounter;
@@ -321,13 +320,8 @@ pub(crate) fn identity(
         &EntryWire::read(&deployment.raw_params),
     ) || sets_prices(model_info, &model_info_prices)
         || model_info_prices.off_peak.is_some();
-    let bills_reported_cost = deployment
-        .raw_params
-        .get("bill_provider_reported_cost")
-        .and_then(|value| validate_bool(&from_json(value.clone())))
-        == Some(true);
     if custom
-        || bills_reported_cost
+        || params.bill_provider_reported_cost == Some(true)
         || set(params.extra.get("model_id"))
         || set(model_info.get("pricing_provider"))
     {
@@ -732,9 +726,6 @@ mod tests {
     #[case::an_invoked_bedrock_model_id(json!({"model_id": "arn:aws:bedrock:model"}), json!({}), None)]
     #[case::billing_its_providers_reported_cost(json!({"bill_provider_reported_cost": true}), json!({}), None)]
     #[case::not_billing_its_providers_reported_cost(json!({"bill_provider_reported_cost": false}), json!({}), Some(None))]
-    #[case::billing_its_providers_reported_cost_as_text(json!({"bill_provider_reported_cost": "True"}), json!({}), None)]
-    #[case::billing_its_providers_reported_cost_as_one(json!({"bill_provider_reported_cost": 1}), json!({}), None)]
-    #[case::not_billing_its_providers_reported_cost_as_text(json!({"bill_provider_reported_cost": "false"}), json!({}), Some(None))]
     fn a_deployment_is_priced_unless_python_prices_it_another_way(
         #[case] params: Value,
         #[case] model_info: Value,

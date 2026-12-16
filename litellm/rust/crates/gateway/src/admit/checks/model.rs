@@ -9,7 +9,6 @@ use litellm_config::{LitellmParams, Model, Spelled};
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_inference::provider::resolve_llm_provider;
 use litellm_model_catalog::Catalog;
-use litellm_python_compat::{json::from_json, pydantic::validate_bool};
 use litellm_router_core::{Reached, registry::DeploymentFilter};
 use serde_json::{Map, Value};
 
@@ -62,9 +61,6 @@ const OFF_BY_DEFAULT_PARAMS: [&str; 4] = [
     "allow_client_keepalive_override",
     "merge_reasoning_content_in_choices",
 ];
-/// Asks for nothing when Python reads it as off: `null`, or a value its lax `bool` reads as `false`.
-/// Its `true` only Python's logging can bill.
-const BILL_PROVIDER_REPORTED_COST: &str = "bill_provider_reported_cost";
 /// `ModelInfo.member_auto_router`, which `/model/new` stores as `false`, its default.
 const OFF_BY_DEFAULT_MODEL_INFO: [&str; 1] = ["member_auto_router"];
 /// The `model_info.mode` values a native `/v1/messages` call serves as Python does: `chat` and
@@ -267,6 +263,7 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         default_api_key_rpm_limit,
         use_in_pass_through,
         use_chat_completions_api,
+        bill_provider_reported_cost,
         litellm_credential_name,
         provider_affinity_header,
         extra,
@@ -307,24 +304,22 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
             litellm_credential_name,
             provider_affinity_header,
         ],
-        on: [use_in_pass_through, use_chat_completions_api]
+        on: [
+            use_in_pass_through,
+            use_chat_completions_api,
+            bill_provider_reported_cost
+        ]
     )
     .chain(unsent)
     .chain(other(
         "model_list.litellm_params.",
-        extra
-            .iter()
-            .filter_map(|(key, value)| (!asks_for_nothing(key, value)).then_some(key)),
+        extra.iter().filter_map(|(key, value)| {
+            let off = *value == Value::Bool(false) && OFF_BY_DEFAULT_PARAMS.contains(&key.as_str());
+            (!off).then_some(key)
+        }),
         &HONORED_EXTRA_PARAMS,
     ))
     .collect()
-}
-
-fn asks_for_nothing(key: &str, value: &Value) -> bool {
-    if key == BILL_PROVIDER_REPORTED_COST {
-        return value.is_null() || validate_bool(&from_json(value.clone())) == Some(false);
-    }
-    *value == Value::Bool(false) && OFF_BY_DEFAULT_PARAMS.contains(&key)
 }
 
 fn deployment(model: &Model) -> Vec<Box<str>> {

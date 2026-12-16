@@ -80,6 +80,16 @@ config:
         model: anthropic/claude-haiku-5-5
         api_key: provider-key
         bill_provider_reported_cost: null
+    - model_name: claude-billing-its-providers-reported-cost-as-padded-text
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+        bill_provider_reported_cost: " true "
+    - model_name: claude-billing-its-providers-reported-cost-as-no-flag-word
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+        bill_provider_reported_cost: maybe
     - model_name: claude-backed
       litellm_params:
         model: anthropic/claude-haiku-5-5
@@ -178,4 +188,16 @@ requests:
   - name: a deployment that leaves billing its provider's reported cost unset as null
     headers: {authorization: Bearer gateway-key}
     body: {model: claude-leaving-billing-its-providers-reported-cost-unset, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a deployment that bills its provider's reported cost as text padded with spaces
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-billing-its-providers-reported-cost-as-padded-text, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: model_list.litellm_params.bill_provider_reported_cost
+
+  - name: a deployment that sets billing its provider's reported cost to a word that is no flag
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-billing-its-providers-reported-cost-as-no-flag-word, max_tokens: 16, messages: []}
     expect: rust

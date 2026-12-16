@@ -76,7 +76,11 @@ from litellm.cost.tools.a2a import A2ACostCalculator
 from litellm.cost.tools.mcp import MCPCostCalculator
 from litellm.cost.transcription.route import transcription_cost
 from litellm.cost.video.route import video_cost
-from litellm.litellm_core_utils.core_helpers import billable_header_cost, bills_provider_reported_cost
+from litellm.litellm_core_utils.core_helpers import (
+    billable_header_cost,
+    billed_usage_cost,
+    bills_provider_reported_cost,
+)
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
@@ -446,7 +450,10 @@ def completion_cost(
             return ws_tier_cost
 
     provider_usage_object: Final = get_usage_object(completion_response=completion_response)
-    if is_unbilled_anthropic_refusal(completion_response, model, routed_provider, provider_usage_object):
+    if is_unbilled_anthropic_refusal(completion_response, model, routed_provider, provider_usage_object) and not (
+        bills_reported_cost
+        and (billed_usage_cost(completion_response, routed_provider, bill_provider_reported_cost=True) or 0.0) > 0
+    ):
         return 0.0
 
     request: Final = _cost_request(

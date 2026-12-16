@@ -1292,9 +1292,13 @@ def _usage_field(usage: object, name: str) -> object:
 
 
 def finite_cost(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    return float(value)
+    try:
+        cost: Final = float(value)
+    except OverflowError:
+        return None
+    return cost if math.isfinite(cost) else None
 
 
 def single_log_line(value: object) -> str:

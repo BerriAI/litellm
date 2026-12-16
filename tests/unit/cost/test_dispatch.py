@@ -15408,11 +15408,12 @@ def test_completion_cost_leaves_to_python_a_claude_call_main_prices_another_way(
     assert _rust_priced(response, tools_params, reported_cost_applies) is None
 
 
-def _anthropic_refusal_usage(output_tokens: int) -> Usage:
+def _anthropic_refusal_usage(output_tokens: int, usage_cost: float | None = None) -> Usage:
     return Usage(
         prompt_tokens=6192,
         completion_tokens=output_tokens,
         total_tokens=6192 + output_tokens,
+        cost=usage_cost,
         prompt_tokens_details=PromptTokensDetailsWrapper(
             cached_tokens=0,
             cache_creation_tokens=6179,
@@ -15427,7 +15428,9 @@ def _refusal_stop_fields(category: str | None) -> dict[str, object]:
     return {"stop_reason": "refusal", "stop_details": {"type": "refusal", "category": category, "explanation": None}}
 
 
-def _refused_chat_completion(stop_fields: Mapping[str, object], output_tokens: int) -> ModelResponse:
+def _refused_chat_completion(
+    stop_fields: Mapping[str, object], output_tokens: int, usage_cost: float | None = None
+) -> ModelResponse:
     return ModelResponse(
         model="claude-fable-5-1",
         choices=[
@@ -15436,7 +15439,7 @@ def _refused_chat_completion(stop_fields: Mapping[str, object], output_tokens: i
                 message=Message(role="assistant", content=None, provider_specific_fields=dict(stop_fields)),
             )
         ],
-        usage=_anthropic_refusal_usage(output_tokens),
+        usage=_anthropic_refusal_usage(output_tokens, usage_cost),
     )
 
 
@@ -15549,6 +15552,111 @@ def test_completion_cost_charges_an_anthropic_refusal_only_where_anthropic_bills
     )
 
     assert (cost > 0) == billed
+
+
+_REFUSAL_MARGIN: Final = 0.001
+
+
+@pytest.mark.parametrize(
+    ("usage_cost", "opted_in_cost"),
+    [
+        pytest.param(_REPORTED_COST, _REPORTED_COST + _REFUSAL_MARGIN, id="positive"),
+        pytest.param(0.0, 0.0, id="zero"),
+        pytest.param(None, 0.0, id="absent"),
+        pytest.param(-_REPORTED_COST, 0.0, id="negative"),
+    ],
+)
+@pytest.mark.parametrize("bill_provider_reported_cost", (True, False), ids=("opted-in", "not-opted-in"))
+def test_an_unbilled_anthropic_refusal_bills_only_a_positive_cost_reported_to_an_opted_in_deployment(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    usage_cost: float | None,
+    opted_in_cost: float,
+    bill_provider_reported_cost: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "cost_margin_config", {"anthropic": {"fixed_amount": _REFUSAL_MARGIN}})
+
+    cost: Final = completion_cost(
+        completion_response=_refused_chat_completion(_refusal_stop_fields("cyber"), 0, usage_cost),
+        model="claude-fable-5-1",
+        custom_llm_provider="anthropic",
+        call_type="acompletion",
+        litellm_logging_obj=_deployment_logging_obj(bill_provider_reported_cost),
+    )
+
+    assert cost == pytest.approx(opted_in_cost if bill_provider_reported_cost else 0.0)
+
+
+@pytest.mark.parametrize(
+    "reported_cost",
+    [pytest.param(str(_REPORTED_COST), id="numeric-text"), pytest.param(10**400, id="oversized-integer")],
+)
+def test_an_unbilled_anthropic_refusal_ignores_a_malformed_cost_reported_to_an_opted_in_deployment(
+    local_model_cost_map: None, reported_cost: str | int
+) -> None:
+    body: Final = _refused_chat_completion_dict(_refusal_stop_fields("cyber"), 0)
+    usage: Final = TypeAdapter(dict[str, object]).validate_python(body["usage"])
+
+    cost: Final = completion_cost(
+        completion_response={**body, "usage": {**usage, "cost": reported_cost}},
+        model="claude-fable-5-1",
+        custom_llm_provider="anthropic",
+        call_type="acompletion",
+        litellm_logging_obj=_deployment_logging_obj(True),
+    )
+
+    assert cost == 0.0
+
+
+def _refused_anthropic_stream(usage_cost: float) -> bytes:
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_refused_stream",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-fable-5-1",
+                "content": [],
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {"input_tokens": 13, "cache_creation_input_tokens": 6179, "output_tokens": 0},
+            },
+        },
+        {
+            "type": "message_delta",
+            "delta": {**_refusal_stop_fields("cyber"), "stop_sequence": None},
+            "usage": {"output_tokens": 0, "cost": usage_cost},
+        },
+        {"type": "message_stop"},
+    )
+    return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_anthropic_refusal_bills_the_cost_reported_to_an_opted_in_deployment(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock as upstream:
+        upstream.post("http://gateway.test/v1/messages").mock(
+            return_value=httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, content=_refused_anthropic_stream(_REPORTED_COST)
+            )
+        )
+        stream: Final = await litellm.acompletion(
+            model="anthropic/claude-fable-5-1",
+            messages=[{"role": "user", "content": "hi"}],
+            api_base="http://gateway.test",
+            api_key="test-key",
+            stream=True,
+            stream_options={"include_usage": True},
+            bill_provider_reported_cost=True,
+        )
+        usage_chunks: Final = [chunk.usage async for chunk in stream if getattr(chunk, "usage", None) is not None]
+
+    assert stream._hidden_params["response_cost"] == pytest.approx(_REPORTED_COST)
+    assert usage_chunks[-1].cost == pytest.approx(_REPORTED_COST), usage_chunks[-1]
 
 
 @pytest.mark.parametrize("provider", ["azure_ai", "openai", "openrouter"])
