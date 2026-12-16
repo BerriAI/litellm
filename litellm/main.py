@@ -224,7 +224,6 @@ from litellm.types.utils import (
     ProviderRoutingHints,
     RawRequestTypedDict,
     StreamingChoices,
-    is_decisions_model_mode,
 )
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
 from litellm.utils import (
@@ -10389,7 +10388,7 @@ async def ahealth_check(
     """
     from litellm.litellm_core_utils.cached_imports import get_litellm_logging_class
     from litellm.litellm_core_utils.health_check_helpers import HealthCheckHelpers, default_health_check_mode
-    from litellm.types.utils import LIST_BATCHES_SUPPORTED_PROVIDERS
+    from litellm.types.utils import LIST_BATCHES_SUPPORTED_PROVIDERS, normalize_legacy_decisions_mode
 
     # Use cached import helper to lazy-load Logging class (only loads when function is called)
     Logging: Final = get_litellm_logging_class()
@@ -10434,6 +10433,7 @@ async def ahealth_check(
         mode = mode or default_health_check_mode(
             requested_model=requested_model, model=model, custom_llm_provider=custom_llm_provider
         )
+        health_mode: Final = normalize_legacy_decisions_mode(mode)
         litellm_logging_obj.model = requested_model
         litellm_logging_obj.call_type = {
             "completion": "atext_completion",
@@ -10451,7 +10451,7 @@ async def ahealth_check(
             "decisions": "asystemone",
             "extraction": "aextraction",
             "batch": ("alist_batches" if custom_llm_provider in LIST_BATCHES_SUPPORTED_PROVIDERS else "acompletion"),
-        }.get("decisions" if is_decisions_model_mode(mode) else mode, "acompletion")
+        }.get(health_mode, "acompletion")
         if "*" in model:
             with without_global_fallbacks():
                 return await HealthCheckHelpers.ahealth_check_wildcard_models(
@@ -10469,10 +10469,9 @@ async def ahealth_check(
             input=input,
         )
 
-        handler_mode: Final = "decisions" if is_decisions_model_mode(mode) else mode
-        if handler_mode in mode_handlers:
+        if health_mode in mode_handlers:
             with without_global_fallbacks():
-                _response: Final = await mode_handlers[handler_mode]()
+                _response: Final = await mode_handlers[health_mode]()
             _response_headers: Final = cast(  # cast-ok: provider headers are stored as a string-keyed mapping
                 Mapping[str, object], (get_hidden_params(_response) or {}).get("headers", {}) or {}
             )

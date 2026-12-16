@@ -18334,7 +18334,7 @@
         "input_cost_per_token": 1.5e-07,
         "litellm_provider": "cloudflare",
         "max_input_tokens": 64000,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://developers.cloudflare.com/workers-ai/models/clef-omni/",
         "supports_audio_input": true,
@@ -18345,7 +18345,7 @@
         "input_cost_per_token": 1.5e-07,
         "litellm_provider": "cloudflare",
         "max_input_tokens": 64000,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://developers.cloudflare.com/workers-ai/models/clef-omni/",
         "supports_audio_input": true,
@@ -18356,7 +18356,7 @@
         "input_cost_per_token": 2.4e-07,
         "litellm_provider": "cloudflare",
         "max_input_tokens": 65536,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
         "supports_vision": true
@@ -18365,7 +18365,7 @@
         "input_cost_per_token": 3.8e-08,
         "litellm_provider": "cloudflare",
         "max_input_tokens": 24576,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
         "supports_vision": true
@@ -18374,7 +18374,7 @@
         "input_cost_per_token": 2.4e-07,
         "litellm_provider": "cloudflare",
         "max_input_tokens": 65536,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
         "supports_vision": true
@@ -18383,7 +18383,7 @@
         "input_cost_per_token": 3.8e-08,
         "litellm_provider": "cloudflare",
         "max_input_tokens": 24576,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
         "supports_vision": true
@@ -27024,7 +27024,7 @@
         "metadata": {
             "notes": "Pay-per-token Foundation Model API decision endpoint (OpenJev, Qwen 3.5 4B) queried through the System One API. The serving-endpoints API lists it at 0.6 DBUs per 1M input tokens (input_price on the foundation_model entry, read 2026-10-27); input_cost_per_token is that dbu cost * $0.070, the same conversion as the other databricks rows. Output is free. Databricks publishes no cache rates for it, so cache tokens bill at the input rate."
         },
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "output_cost_per_token_priority": 0.0,
         "output_dbu_cost_per_token": 0.0,
@@ -27039,7 +27039,7 @@
         "metadata": {
             "notes": "TypeSafe AI Jev 1.14.0, provider-hosted by TypeSafe AI and served through Unity Gateway, queried through the System One API. The proprietary pricing page lists 'Jev 1.14' at 0.600 DBU per 1M input tokens; input_cost_per_token is that times $0.070 per DBU. Output is free. No cache rates are published, so cache tokens bill at the input rate."
         },
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "output_dbu_cost_per_token": 0.0,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
@@ -27057,7 +27057,7 @@
         "metadata": {
             "notes": "The ai_decide AI Function (Beta), called through POST /api/2.0/ai-functions/ai-decide. Its response carries no token usage, so LiteLLM records no spend for it."
         },
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.databricks.com/api/ai-functions/v1/ai-decide"
     },
@@ -35145,7 +35145,10 @@
         },
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
         "web_search_billing_unit": "per_query",
-        "google_maps_grounding_cost_per_query": 0.014
+        "google_maps_grounding_cost_per_query": 0.014,
+        "scheduled_pricing": [
+            {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":1.5e-07,"cache_read_input_token_cost_batches":7.5e-08,"cache_read_input_token_cost_flex":7.5e-08,"input_cost_per_token":1.5e-06,"input_cost_per_token_batches":7.5e-07,"input_cost_per_token_flex":7.5e-07,"output_cost_per_reasoning_token":7.5e-06,"output_cost_per_token":7.5e-06,"output_cost_per_token_batches":3.75e-06,"output_cost_per_token_flex":3.75e-06,"input_cost_per_token_priority":2.7e-06,"output_cost_per_token_priority":1.35e-05,"cache_read_input_token_cost_priority":2.7e-07,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
+        ]
     },
     "vertex_ai/gemini-3.7-flash": {
         "prompt_cache_min_tokens": 4096,
@@ -35211,7 +35214,10 @@
         },
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
         "web_search_billing_unit": "per_query",
-        "google_maps_grounding_cost_per_query": 0.014
+        "google_maps_grounding_cost_per_query": 0.014,
+        "scheduled_pricing": [
+            {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":1.5e-07,"cache_read_input_token_cost_batches":7.5e-08,"cache_read_input_token_cost_flex":7.5e-08,"input_cost_per_token":1.5e-06,"input_cost_per_token_batches":7.5e-07,"input_cost_per_token_flex":7.5e-07,"output_cost_per_reasoning_token":7.5e-06,"output_cost_per_token":7.5e-06,"output_cost_per_token_batches":3.75e-06,"output_cost_per_token_flex":3.75e-06,"input_cost_per_token_priority":2.7e-06,"output_cost_per_token_priority":1.35e-05,"cache_read_input_token_cost_priority":2.7e-07,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
+        ]
     },
     "vertex_ai/gemini-3.8-flash": {
         "cache_read_input_token_cost": 7.5e-08,
@@ -35270,7 +35276,10 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "scheduled_pricing": [
+            {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":1.5e-07,"cache_read_input_token_cost_batches":7.5e-08,"cache_read_input_token_cost_flex":7.5e-08,"cache_read_input_token_cost_priority":2.7e-07,"input_cost_per_token":1.5e-06,"input_cost_per_token_batches":7.5e-07,"input_cost_per_token_flex":7.5e-07,"input_cost_per_token_priority":2.7e-06,"output_cost_per_reasoning_token":7.5e-06,"output_cost_per_token":7.5e-06,"output_cost_per_token_batches":3.75e-06,"output_cost_per_token_flex":3.75e-06,"output_cost_per_token_priority":1.35e-05,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
+        ]
     },
     "vertex_ai/gemini-3.8-flash-cyber": {
         "cache_read_input_token_cost": 1.5e-07,
@@ -35604,7 +35613,10 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "scheduled_pricing": [
+            {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":2e-07,"cache_read_input_token_cost_batches":1e-07,"input_cost_per_audio_token":2e-06,"input_cost_per_token":2e-06,"input_cost_per_token_batches":1e-06,"output_cost_per_reasoning_token":1e-05,"output_cost_per_token":1e-05,"output_cost_per_token_batches":5e-06,"source":"https://ai.google.dev/gemini-api/docs/pricing"}
+        ]
     },
     "gemini-2.5-computer-use-preview-10-2025": {
         "input_cost_per_token": 1.25e-06,
@@ -37036,7 +37048,10 @@
         },
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
         "web_search_billing_unit": "per_query",
-        "google_maps_grounding_cost_per_query": 0.014
+        "google_maps_grounding_cost_per_query": 0.014,
+        "scheduled_pricing": [
+            {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":1.5e-07,"cache_read_input_token_cost_batches":7.5e-08,"cache_read_input_token_cost_flex":7.5e-08,"input_cost_per_token":1.5e-06,"input_cost_per_token_batches":7.5e-07,"input_cost_per_token_flex":7.5e-07,"output_cost_per_reasoning_token":7.5e-06,"output_cost_per_token":7.5e-06,"output_cost_per_token_batches":3.75e-06,"output_cost_per_token_flex":3.75e-06,"input_cost_per_token_priority":2.7e-06,"output_cost_per_token_priority":1.35e-05,"cache_read_input_token_cost_priority":2.7e-07,"source":"https://ai.google.dev/gemini-api/docs/pricing"}
+        ]
     },
     "gemini/gemini-3.7-flash": {
         "prompt_cache_min_tokens": 4096,
@@ -37101,7 +37116,10 @@
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
         "web_search_billing_unit": "per_query",
         "google_maps_grounding_cost_per_query": 0.014,
-        "successor_model": "gemini/gemini-3.8-flash"
+        "successor_model": "gemini/gemini-3.8-flash",
+        "scheduled_pricing": [
+            {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":1.5e-07,"cache_read_input_token_cost_batches":7.5e-08,"cache_read_input_token_cost_flex":7.5e-08,"input_cost_per_token":1.5e-06,"input_cost_per_token_batches":7.5e-07,"input_cost_per_token_flex":7.5e-07,"output_cost_per_reasoning_token":7.5e-06,"output_cost_per_token":7.5e-06,"output_cost_per_token_batches":3.75e-06,"output_cost_per_token_flex":3.75e-06,"input_cost_per_token_priority":2.7e-06,"output_cost_per_token_priority":1.35e-05,"cache_read_input_token_cost_priority":2.7e-07,"source":"https://ai.google.dev/gemini-api/docs/pricing"}
+        ]
     },
     "gemini/gemini-3.8-flash": {
         "prompt_cache_min_tokens": 4096,
@@ -37166,7 +37184,10 @@
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
         "web_search_billing_unit": "per_query",
         "google_maps_grounding_cost_per_query": 0.014,
-        "supports_computer_use": true
+        "supports_computer_use": true,
+        "scheduled_pricing": [
+            {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":1.5e-07,"cache_read_input_token_cost_batches":7.5e-08,"cache_read_input_token_cost_flex":7.5e-08,"input_cost_per_token":1.5e-06,"input_cost_per_token_batches":7.5e-07,"input_cost_per_token_flex":7.5e-07,"output_cost_per_reasoning_token":7.5e-06,"output_cost_per_token":7.5e-06,"output_cost_per_token_batches":3.75e-06,"output_cost_per_token_flex":3.75e-06,"input_cost_per_token_priority":2.7e-06,"output_cost_per_token_priority":1.35e-05,"cache_read_input_token_cost_priority":2.7e-07,"source":"https://ai.google.dev/gemini-api/docs/pricing"}
+        ]
     },
     "gemini/gemini-omni-flash-preview": {
         "input_cost_per_audio_token": 1.5e-06,
@@ -37565,7 +37586,10 @@
         },
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
         "web_search_billing_unit": "per_query",
-        "google_maps_grounding_cost_per_query": 0.014
+        "google_maps_grounding_cost_per_query": 0.014,
+        "scheduled_pricing": [
+            {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":1.5e-07,"cache_read_input_token_cost_batches":7.5e-08,"cache_read_input_token_cost_flex":7.5e-08,"input_cost_per_token":1.5e-06,"input_cost_per_token_batches":7.5e-07,"input_cost_per_token_flex":7.5e-07,"output_cost_per_reasoning_token":7.5e-06,"output_cost_per_token":7.5e-06,"output_cost_per_token_batches":3.75e-06,"output_cost_per_token_flex":3.75e-06,"input_cost_per_token_priority":2.7e-06,"output_cost_per_token_priority":1.35e-05,"cache_read_input_token_cost_priority":2.7e-07,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
+        ]
     },
     "gemini-3.7-flash": {
         "prompt_cache_min_tokens": 4096,
@@ -37630,7 +37654,10 @@
         },
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
         "web_search_billing_unit": "per_query",
-        "google_maps_grounding_cost_per_query": 0.014
+        "google_maps_grounding_cost_per_query": 0.014,
+        "scheduled_pricing": [
+            {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":1.5e-07,"cache_read_input_token_cost_batches":7.5e-08,"cache_read_input_token_cost_flex":7.5e-08,"input_cost_per_token":1.5e-06,"input_cost_per_token_batches":7.5e-07,"input_cost_per_token_flex":7.5e-07,"output_cost_per_reasoning_token":7.5e-06,"output_cost_per_token":7.5e-06,"output_cost_per_token_batches":3.75e-06,"output_cost_per_token_flex":3.75e-06,"input_cost_per_token_priority":2.7e-06,"output_cost_per_token_priority":1.35e-05,"cache_read_input_token_cost_priority":2.7e-07,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
+        ]
     },
     "gemini-3.8-flash": {
         "cache_read_input_token_cost": 7.5e-08,
@@ -37688,7 +37715,10 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "scheduled_pricing": [
+            {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":1.5e-07,"cache_read_input_token_cost_batches":7.5e-08,"cache_read_input_token_cost_flex":7.5e-08,"cache_read_input_token_cost_priority":2.7e-07,"input_cost_per_token":1.5e-06,"input_cost_per_token_batches":7.5e-07,"input_cost_per_token_flex":7.5e-07,"input_cost_per_token_priority":2.7e-06,"output_cost_per_reasoning_token":7.5e-06,"output_cost_per_token":7.5e-06,"output_cost_per_token_batches":3.75e-06,"output_cost_per_token_flex":3.75e-06,"output_cost_per_token_priority":1.35e-05,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
+        ]
     },
     "gemini-3.8-flash-cyber": {
         "cache_read_input_token_cost": 1.5e-07,
@@ -52609,7 +52639,7 @@
         "output_cost_per_token": 0.0,
         "litellm_provider": "parallel_ai",
         "max_input_tokens": 32000,
-        "mode": "evaluation",
+        "mode": "decisions",
         "source": "https://docs.parallel.ai/getting-started/pricing#decisions-api",
         "supported_endpoints": [
             "/v1/decisions",
@@ -52730,7 +52760,7 @@
         "input_cost_per_token": 2e-08,
         "litellm_provider": "perplexity",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.perplexity.ai/api-reference/decisions-post"
     },
@@ -52738,7 +52768,7 @@
         "input_cost_per_token": 2e-08,
         "litellm_provider": "perplexity",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.perplexity.ai/docs/getting-started/pricing"
     },
@@ -52746,7 +52776,7 @@
         "input_cost_per_token": 2e-08,
         "litellm_provider": "perplexity",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.perplexity.ai/docs/decisions/quickstart"
     },
@@ -52757,7 +52787,7 @@
         "input_cost_per_token": 1e-08,
         "litellm_provider": "perplexity",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.perplexity.ai/docs/decisions/quickstart"
     },
@@ -58926,7 +58956,7 @@
         "input_cost_per_token_above_272k_tokens": 2e-07,
         "litellm_provider": "vercel_ai_gateway",
         "max_input_tokens": 1050000,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://ai-gateway.vercel.sh/v1/models"
     },
@@ -59048,7 +59078,7 @@
         "metadata": {
             "notes": "Vercel AI Gateway model list entry typesafe-ai/jev, read 2026-11-09: input 0.000000042 per token, output 0, context window 32000. A direct /v1/decisions probe with a 768x768 input_image answered 200 on 2026-11-10, while a 96x96 one answered 400 invalid request body."
         },
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://ai-gateway.vercel.sh/v1/models",
         "supported_modalities": [
@@ -59065,7 +59095,7 @@
         "metadata": {
             "notes": "Vercel AI Gateway model list entry typesafe-ai/jev-1.13.0, read 2026-11-09: input 0.000000042 per token, output 0, context window 32000. Direct /v1/decisions probes on 2026-11-10 asking whether a 768x768 picture is a smooth gradient answered 0.99 for a gradient and 0.12 for solid gray."
         },
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://ai-gateway.vercel.sh/v1/models",
         "supported_modalities": [
@@ -59081,7 +59111,7 @@
         "metadata": {
             "notes": "Vercel AI Gateway model list entry typesafe-ai/jev-1.14.0, read 2026-11-09: input 0.000000042 per token, output 0, context window 32000. Direct /v1/decisions probes on 2026-11-10 asking whether a 768x768 picture is a smooth gradient answered 0.84 for a gradient and 0.13 for solid gray."
         },
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://ai-gateway.vercel.sh/v1/models",
         "supported_modalities": [
@@ -67809,7 +67839,10 @@
             "/v1/audio/speech"
         ],
         "supports_prompt_caching": false,
-        "supports_speech_metadata": true
+        "supports_speech_metadata": true,
+        "scheduled_pricing": [
+            {"effective_at":"2027-01-01T08:00:00Z","input_cost_per_token":1e-06,"input_cost_per_token_batches":5e-07,"input_cost_per_token_flex":5e-07,"input_cost_per_token_priority":1.8e-06,"output_cost_per_audio_token":1.8e-05,"output_cost_per_token":1.8e-05,"output_cost_per_token_batches":9e-06,"output_cost_per_token_flex":9e-06,"output_cost_per_token_priority":3.24e-05,"source":"https://ai.google.dev/gemini-api/docs/pricing"}
+        ]
     },
     "gemini/gemini-3.8-flash-lite-tts": {
         "input_cost_per_token": 5e-07,
@@ -67830,7 +67863,10 @@
             "/v1/audio/speech"
         ],
         "supports_prompt_caching": false,
-        "supports_speech_metadata": true
+        "supports_speech_metadata": true,
+        "scheduled_pricing": [
+            {"effective_at":"2027-01-01T08:00:00Z","input_cost_per_token":1e-06,"input_cost_per_token_batches":5e-07,"input_cost_per_token_flex":5e-07,"input_cost_per_token_priority":1.8e-06,"output_cost_per_audio_token":1.2e-05,"output_cost_per_token":1.2e-05,"output_cost_per_token_batches":6e-06,"output_cost_per_token_flex":6e-06,"output_cost_per_token_priority":2.16e-05,"source":"https://ai.google.dev/gemini-api/docs/pricing"}
+        ]
     },
     "gemini-2.5-flash-preview-tts": {
         "deprecation_date": "2026-12-18",
@@ -73822,7 +73858,10 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "scheduled_pricing": [
+            {"effective_at":"2027-01-01T08:00:00Z","input_cost_per_audio_token":2e-06,"input_cost_per_token":2e-06,"output_cost_per_token":1e-05,"source":"https://ai.google.dev/gemini-api/docs/pricing"}
+        ]
     },
     "mistral/mistral-small-2603": {
         "cache_read_input_token_cost": 1.5e-08,
@@ -84991,7 +85030,7 @@
         "input_cost_per_token": 0.0,
         "litellm_provider": "bespoke",
         "max_input_tokens": 8192,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://github.com/bespokelabsai/nimble",
         "supported_endpoints": [
@@ -85005,7 +85044,7 @@
         "input_cost_per_token": 0.0,
         "litellm_provider": "bespoke",
         "max_input_tokens": 8192,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://ollama.com/library/nimble",
         "supported_endpoints": [
@@ -85019,7 +85058,7 @@
         "input_cost_per_token": 0.0,
         "litellm_provider": "bespoke",
         "max_input_tokens": 8192,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://github.com/bespokelabsai/nimble",
         "supported_endpoints": [
@@ -85032,7 +85071,7 @@
     "laya/english": {
         "input_cost_per_token": 0.0,
         "litellm_provider": "laya",
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://github.com/NandhaKishorM/laya",
         "supported_endpoints": [
@@ -85045,7 +85084,7 @@
     "laya/multilingual": {
         "input_cost_per_token": 0.0,
         "litellm_provider": "laya",
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://github.com/NandhaKishorM/laya",
         "supported_endpoints": [
@@ -85058,7 +85097,7 @@
     "laya/typed-decisions": {
         "input_cost_per_token": 0.0,
         "litellm_provider": "laya",
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://github.com/NandhaKishorM/laya",
         "supported_endpoints": [
@@ -85071,7 +85110,7 @@
     "strands_decider/strands-decider-2B-hobson-v19": {
         "input_cost_per_token": 0.0,
         "litellm_provider": "strands_decider",
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://huggingface.co/StrandsAgents/strands-decider-2B-hobson-v19",
         "metadata": {
@@ -85082,7 +85121,7 @@
         "input_cost_per_token": 3e-08,
         "litellm_provider": "nace",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://console.nace.ai/docs/drex/reference/models",
         "supports_vision": true
@@ -85091,7 +85130,7 @@
         "input_cost_per_token": 3e-08,
         "litellm_provider": "nace",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://console.nace.ai/docs/drex/reference/models",
         "supports_vision": true
@@ -85100,7 +85139,7 @@
         "input_cost_per_token": 3e-08,
         "litellm_provider": "nace",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://console.nace.ai/docs/drex/reference/models"
     },
@@ -85108,7 +85147,7 @@
         "input_cost_per_token": 3e-08,
         "litellm_provider": "nace",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://console.nace.ai/docs/drex/reference/models",
         "supports_vision": true
@@ -85117,7 +85156,7 @@
         "input_cost_per_token": 3e-08,
         "litellm_provider": "nace",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://console.nace.ai/docs/drex/guides/drex-max",
         "supports_vision": true
@@ -85126,7 +85165,7 @@
         "input_cost_per_token": 3e-08,
         "litellm_provider": "nace",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://console.nace.ai/docs/drex/guides/drex-max",
         "supports_vision": true
@@ -85162,7 +85201,7 @@
         "input_cost_per_token": 4.2e-08,
         "litellm_provider": "typesafe",
         "max_input_tokens": 65536,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.typesafe.ai/models",
         "supports_vision": true
@@ -85171,7 +85210,7 @@
         "input_cost_per_token": 4.2e-08,
         "litellm_provider": "typesafe",
         "max_input_tokens": 65536,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.typesafe.ai/models",
         "supports_box_questions": true,
@@ -85181,7 +85220,7 @@
         "input_cost_per_token": 4.2e-08,
         "litellm_provider": "typesafe",
         "max_input_tokens": 65536,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.typesafe.ai/models",
         "supports_box_questions": true,
@@ -85191,7 +85230,7 @@
         "input_cost_per_token": 4.2e-08,
         "litellm_provider": "typesafe",
         "max_input_tokens": 65536,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.typesafe.ai/models",
         "supports_box_questions": true,
@@ -85201,7 +85240,7 @@
         "input_cost_per_token": 4.15e-08,
         "litellm_provider": "eu_jev",
         "max_input_tokens": 32768,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://eu-jev.com/docs",
         "supported_endpoints": [
@@ -85212,7 +85251,7 @@
         "input_cost_per_token": 4.15e-08,
         "litellm_provider": "eu_jev",
         "max_input_tokens": 32768,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://eu-jev.com/docs",
         "supported_endpoints": [
@@ -86334,7 +86373,7 @@
         "input_cost_per_token": 4.2e-08,
         "litellm_provider": "fireworks_ai",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.fireworks.ai"
     },
@@ -89660,7 +89699,10 @@
         "supported_endpoints": [
             "/v1/audio/speech"
         ],
-        "supports_speech_metadata": true
+        "supports_speech_metadata": true,
+        "scheduled_pricing": [
+            {"effective_at":"2027-01-01T08:00:00Z","input_cost_per_token":1e-06,"output_cost_per_audio_token":1.8e-05,"output_cost_per_token":1.8e-05,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
+        ]
     },
     "vertex_ai/gemini-3.8-flash-lite-tts": {
         "input_cost_per_token": 5e-07,
@@ -89674,7 +89716,10 @@
         "supported_endpoints": [
             "/v1/audio/speech"
         ],
-        "supports_speech_metadata": true
+        "supports_speech_metadata": true,
+        "scheduled_pricing": [
+            {"effective_at":"2027-01-01T08:00:00Z","input_cost_per_token":1e-06,"output_cost_per_audio_token":1.2e-05,"output_cost_per_token":1.2e-05,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
+        ]
     },
     "vertex_ai/xai/grok-4.7": {
         "cache_read_input_token_cost": 5e-07,
@@ -90901,7 +90946,7 @@
         "input_cost_per_token": 4.2e-08,
         "litellm_provider": "azure_ai",
         "max_input_tokens": 32768,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure"
     },
@@ -91052,7 +91097,10 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "scheduled_pricing": [
+            {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":2e-07,"input_cost_per_audio_token":2e-06,"input_cost_per_token":2e-06,"output_cost_per_reasoning_token":1e-05,"output_cost_per_token":1e-05,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
+        ]
     },
     "gemini-robotics-er-2-preview": {
         "cache_read_input_token_cost": 1e-07,
@@ -91096,7 +91144,10 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "scheduled_pricing": [
+            {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":2e-07,"input_cost_per_audio_token":2e-06,"input_cost_per_token":2e-06,"output_cost_per_reasoning_token":1e-05,"output_cost_per_token":1e-05,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
+        ]
     },
     "gemini/gemini-4-argon": {
         "supports_media_in_tool_response": true,
@@ -116926,7 +116977,7 @@
         "input_cost_per_token": 1.92e-07,
         "litellm_provider": "openrouter",
         "max_input_tokens": 65537,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/cloudflare/clef"
     },
@@ -116934,7 +116985,7 @@
         "input_cost_per_token": 1.9e-08,
         "litellm_provider": "openrouter",
         "max_input_tokens": 24576,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/cloudflare/clef-flash"
     },
@@ -116942,7 +116993,7 @@
         "input_cost_per_token": 2e-08,
         "litellm_provider": "openrouter",
         "max_input_tokens": 65536,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/inception/mercury-decide"
     },
@@ -116950,7 +117001,7 @@
         "input_cost_per_token": 0.0,
         "litellm_provider": "openrouter",
         "max_input_tokens": 65536,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/inception/mercury-decide:free"
     },
@@ -116958,7 +117009,7 @@
         "input_cost_per_token": 4.2e-08,
         "litellm_provider": "openrouter",
         "max_input_tokens": 8192,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/jaredpalmer/kev-4b"
     },
@@ -116966,7 +117017,7 @@
         "input_cost_per_token": 2e-08,
         "litellm_provider": "openrouter",
         "max_input_tokens": 65536,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/liquid/d1"
     },
@@ -116974,7 +117025,7 @@
         "input_cost_per_token": 1e-07,
         "litellm_provider": "openrouter",
         "max_input_tokens": 1050000,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/openai/gpt-6-luna-decisions"
     },
@@ -116982,28 +117033,28 @@
         "input_cost_per_token": 2e-08,
         "litellm_provider": "openrouter",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/perplexity/pplx-decider-v1.1-27b"
     },
     "openrouter/respan/span-01": {
         "input_cost_per_token": 2e-08,
         "litellm_provider": "openrouter",
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/respan/span-01"
     },
     "openrouter/respan/span-01-lite": {
         "input_cost_per_token": 0.0,
         "litellm_provider": "openrouter",
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/respan/span-01-lite"
     },
     "openrouter/respan/span-01-lite:free": {
         "input_cost_per_token": 0.0,
         "litellm_provider": "openrouter",
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/respan/span-01-lite:free"
     },
@@ -117011,7 +117062,7 @@
         "input_cost_per_token": 4.2e-08,
         "litellm_provider": "openrouter",
         "max_input_tokens": 32768,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/togethercomputer/tev1-4b-experimental"
     },
@@ -117019,7 +117070,7 @@
         "input_cost_per_token": 5e-08,
         "litellm_provider": "openrouter",
         "max_input_tokens": 524288,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/upstage/solar-decide"
     },
@@ -117027,7 +117078,7 @@
         "input_cost_per_token": 5e-08,
         "litellm_provider": "openrouter",
         "max_input_tokens": 524288,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/upstage/solar-decide-flash"
     },
@@ -117035,7 +117086,7 @@
         "input_cost_per_token": 4.2e-08,
         "litellm_provider": "openrouter",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/~typesafe/jev-latest"
     },
@@ -133325,7 +133376,7 @@
         "input_cost_per_token": 2e-08,
         "litellm_provider": "perplexity",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.perplexity.ai/docs/decisions/decisions"
     },
@@ -133333,7 +133384,7 @@
         "input_cost_per_token": 1e-08,
         "litellm_provider": "perplexity",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
         "source": "https://docs.perplexity.ai/docs/decisions/decisions"
     },
@@ -135224,7 +135275,10 @@
         "supports_video_input": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "scheduled_pricing": [
+            {"effective_at":"2027-01-01T08:00:00Z","input_cost_per_audio_token":2e-06,"input_cost_per_token":2e-06,"output_cost_per_reasoning_token":1e-05,"output_cost_per_token":1e-05,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
+        ]
     },
     "gemini-nano-banana-3": {
         "cache_read_input_token_cost": 1.5e-07,
