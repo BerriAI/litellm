@@ -189,7 +189,7 @@ def _semconv_message(message: Mapping[str, object], default_role: str) -> Mappin
         ({"type": "tool_call_response", "id": tool_call_id, "response": content},)
         if role == "tool" and tool_call_id is not None
         else (
-            *_semconv_reasoning_parts(message.get("reasoning_content")),
+            *_semconv_reasoning_parts(message),
             *_semconv_content_parts(content),
             *_semconv_content_parts(message.get("refusal")),
             *(call.to_semconv_part() for call in _semconv_tool_calls(message)),
@@ -216,8 +216,16 @@ def _custom_tool_as_function(call: object) -> object:
     return {**fields, "function": {"name": custom.get("name"), "arguments": custom.get("input")}}
 
 
-def _semconv_reasoning_parts(reasoning: object) -> tuple[object, ...]:
-    return ({"type": "reasoning", "content": reasoning},) if isinstance(reasoning, str) and reasoning else ()
+def _semconv_reasoning_parts(message: Mapping[str, object]) -> tuple[object, ...]:
+    """Reasoning text of ``message``: ``reasoning_content``, else the text of its ``thinking_blocks``."""
+    reasoning: Final = message.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        return ({"type": "reasoning", "content": reasoning},)
+    return tuple(
+        {"type": "reasoning", "content": thinking}
+        for block in parts_of(message.get("thinking_blocks"))
+        if (fields := as_str_mapping(block)) is not None and isinstance(thinking := fields.get("thinking"), str)
+    )
 
 
 def _semconv_content_parts(content: object) -> tuple[object, ...]:

@@ -403,6 +403,14 @@ def test_genai_mapper_writes_reasoning_and_anthropic_blocks_as_semconv_parts():
                 ],
             },
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18C"}]},
+            {
+                "role": "assistant",
+                "content": "18C",
+                "thinking_blocks": [
+                    {"type": "thinking", "thinking": "replayed turn", "signature": "sig"},
+                    {"type": "redacted_thinking", "data": "opaque"},
+                ],
+            },
         ),
         choices_out=(
             {
@@ -421,6 +429,10 @@ def test_genai_mapper_writes_reasoning_and_anthropic_blocks_as_semconv_parts():
             ],
         },
         {"role": "user", "parts": [{"type": "tool_call_response", "id": "toolu_1", "response": "18C"}]},
+        {
+            "role": "assistant",
+            "parts": [{"type": "reasoning", "content": "replayed turn"}, {"type": "text", "content": "18C"}],
+        },
     ]
     assert json.loads(str(attrs[GenAI.OUTPUT_MESSAGES])) == [
         {
