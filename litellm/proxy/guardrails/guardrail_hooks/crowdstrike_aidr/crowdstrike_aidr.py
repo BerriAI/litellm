@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Final, Literal, NamedTuple, Optional, cast
 
 from fastapi import HTTPException
-from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import override
 
 from litellm._logging import verbose_proxy_logger
@@ -130,6 +130,16 @@ def _normalize_content(raw: object) -> str | list[_ContentPart] | None:
         # Any other types are not recognized by the CrowdStrike AIDR API.
 
     return parts
+
+
+def _without_nul(value: JsonValue) -> JsonValue:
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, list):
+        return [_without_nul(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _without_nul(item) for key, item in value.items()}
+    return value
 
 
 def _extract_text_from_content(content: object) -> str:
@@ -528,7 +538,7 @@ class CrowdStrikeAIDRHandler(CustomGuardrail):
             hook_name = "apply_guardrail (response)"
 
         ai_guard_payload: Final[dict[str, object]] = {
-            "guard_input": guard_input.model_dump(mode="json"),
+            "guard_input": _without_nul(guard_input.model_dump(mode="json")),
             "event_type": event_type,
         }
 

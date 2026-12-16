@@ -1893,3 +1893,63 @@ async def test_structured_rewrite_lands_on_shapes_the_flat_path_cannot_align(
 
     assert data["input"] == redacted_input, case
     assert data["instructions"] == "be terse", case
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("input_type", "inputs", "scanned"),
+    [
+        ("request", {"structured_messages": [{"role": "user", "content": "abc\x00def"}]}, "abcdef"),
+        (
+            "request",
+            {"structured_messages": [{"role": "user", "content": [{"type": "text", "text": "abc\x00def"}]}]},
+            "abcdef",
+        ),
+        (
+            "request",
+            {
+                "structured_messages": [
+                    {"role": "user", "content": "first"},
+                    {"role": "tool", "tool_call_id": "t1", "content": "ELF\x00\x00binary"},
+                ]
+            },
+            "ELFbinary",
+        ),
+        (
+            "request",
+            {
+                "structured_messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "f", "description": "abc\x00def"}}],
+            },
+            "abcdef",
+        ),
+        ("request", {"texts": ["clean", "abc\x00def"]}, "abcdef"),
+        ("response", {"texts": ["abc\x00def"]}, "abcdef"),
+    ],
+    ids=["string-content", "text-block", "later-tool-message", "tool-definition", "later-text", "response-text"],
+)
+async def test_apply_guardrail_sends_aidr_a_nul_free_copy_and_returns_the_original(
+    input_type: str, inputs: GenericGuardrailAPIInputs, scanned: str
+) -> None:
+    sent: Final[list[bytes]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content)
+        return httpx.Response(200, json={"result": {"blocked": False, "transformed": False}}, request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        handler: Final = AsyncHTTPHandler()
+        handler.client = client
+        guardrail: Final = CrowdStrikeAIDRHandler(
+            mode="pre_call",
+            guardrail_name="crowdstrike-aidr-guard",
+            api_key="pts_crowdstrike_tokenid",
+            api_base="https://api.crowdstrike.com/aidr/aiguard",
+            async_handler=handler,
+        )
+        result: Final = await guardrail.apply_guardrail(inputs=inputs, request_data={}, input_type=input_type)
+
+    assert len(sent) == 1
+    assert "\\u0000" not in sent[0].decode()
+    assert scanned in sent[0].decode()
+    assert result is inputs
