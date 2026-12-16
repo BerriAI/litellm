@@ -20,6 +20,7 @@ import re
 import sys
 import threading
 from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, cast
@@ -28,6 +29,7 @@ from unittest.mock import Mock, patch
 import httpx
 import pytest
 import respx
+import time_machine
 
 import litellm
 from litellm import Router
@@ -5237,3 +5239,40 @@ def test_pricing_provider_fills_unset_rates_from_that_providers_catalog_row() ->
     finally:
         _restore_model_cost_entries(model_cost_entries)
         litellm.get_model_info.cache_clear()
+
+
+def test_a_routers_cached_deployment_price_follows_a_scheduled_switch_of_its_backend_row() -> None:
+    litellm.register_model(
+        {
+            "lit-scheduled-backend": {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 1.0,
+                "output_cost_per_token": 1.0,
+                "scheduled_pricing": [{"effective_at": "2026-12-01T00:00:00Z", "input_cost_per_token": 2.0}],
+            }
+        }
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "scheduled-group",
+                "litellm_params": {"model": "azure/lit-deployment", "api_key": "k", "api_base": "https://example.com"},
+                "model_info": {"id": "lit-scheduled-id", "base_model": "lit-scheduled-backend"},
+            }
+        ]
+    )
+
+    def shown() -> tuple[object, object]:
+        deployment: Final = router.registry().deployment_model_info("lit-scheduled-id", "azure/lit-deployment", cached=True)
+        group: Final = router.registry().group("scheduled-group")
+        assert deployment is not None and group is not None
+        return deployment["input_cost_per_token"], group.input_cost_per_token
+
+    switch: Final = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    with time_machine.travel(switch - timedelta(hours=1), tick=False):
+        before: Final = shown()
+    with time_machine.travel(switch, tick=False):
+        after: Final = shown()
+
+    assert (before, after) == ((1.0, 1.0), (2.0, 2.0))

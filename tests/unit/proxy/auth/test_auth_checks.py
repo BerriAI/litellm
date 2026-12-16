@@ -14,12 +14,14 @@ load_dotenv()
 from collections import UserDict
 from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from functools import reduce
 from types import SimpleNamespace
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import time_machine
 from fastapi import HTTPException, Request, status
 
 import litellm
@@ -2905,3 +2907,36 @@ async def test_common_checks_enforces_key_max_budget_for_custom_auth_keys(
         assert (exc_info.value.current_cost, exc_info.value.max_budget) == (spend, max_budget)
     else:
         assert await run() is True
+
+
+def test_is_model_cost_zero_stops_waiving_a_free_model_once_its_scheduled_price_is_due(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    switch: Final = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    with time_machine.travel(switch - timedelta(hours=1), tick=False):
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "free-until-december",
+                    "litellm_params": {"model": "openai/lit-free-until-december", "api_key": "fake"},
+                    "model_info": {
+                        "id": "lit-free-until-december-id",
+                        "input_cost_per_token": 0.0,
+                        "output_cost_per_token": 0.0,
+                        "scheduled_pricing": [
+                            {
+                                "effective_at": "2026-12-01T00:00:00Z",
+                                "input_cost_per_token": 2.0,
+                                "output_cost_per_token": 2.0,
+                            }
+                        ],
+                    },
+                }
+            ]
+        )
+        before: Final = is_model_cost_zero(model="free-until-december", llm_router=router)
+    with time_machine.travel(switch, tick=False):
+        after: Final = is_model_cost_zero(model="free-until-december", llm_router=router)
+
+    assert (before, after) == (True, False)
