@@ -199,6 +199,17 @@ def _unfinished_placeholder_length(text: str, pii_tokens: Mapping[str, str]) -> 
     )
 
 
+def _string_pii_tokens(pii_tokens: object) -> Mapping[str, str]:
+    """The request's placeholder map without entries a client sent that are not text."""
+    if not isinstance(pii_tokens, Mapping):
+        return {}
+    return {
+        token: original
+        for token, original in cast("Mapping[object, object]", pii_tokens).items()  # cast-ok: checked per entry
+        if isinstance(token, str) and isinstance(original, str)
+    }
+
+
 def _streams_only_text(chunk: ModelResponseStream) -> bool:
     return all(
         not choice.delta.tool_calls
@@ -2149,7 +2160,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
     ) -> AsyncGenerator[object, None]:
         """Apply PII unmasking to streaming output (output_parse_pii=True path)."""
         metadata: Final = (request_data.get("metadata") or {}) if request_data else {}
-        pii_tokens: Final = cast("dict[str, str]", metadata.get("pii_tokens", {}))  # cast-ok: this hook's map
+        raw_pii_tokens: Final = cast("object", metadata.get("pii_tokens"))  # cast-ok: untyped request metadata
+        pii_tokens: Final = _string_pii_tokens(raw_pii_tokens)
 
         remaining_chunks: list[ModelResponseStream] = []
         held_text: Mapping[int, str] = {}  # rebind-ok: each text chunk hands its unfinished placeholder to the next
@@ -2168,7 +2180,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                         yield unmasked_chunk
                 elif isinstance(chunk, bytes):
                     if pii_tokens:
-                        yield self._unmask_sse_bytes_chunk(chunk, pii_tokens)
+                        yield self._unmask_sse_bytes_chunk(chunk, dict(pii_tokens))
                     else:
                         yield chunk
                     continue
@@ -2180,7 +2192,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                         held_text = {}
                     chunk_type = getattr(chunk, "type", None)
                     if chunk_type in ("response.completed", "response.incomplete") and pii_tokens:
-                        self._unmask_responses_api_completed_chunk(chunk, pii_tokens)
+                        self._unmask_responses_api_completed_chunk(chunk, dict(pii_tokens))
                     saw_non_chat_chunk = True
                     yield chunk
 

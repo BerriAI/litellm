@@ -5288,6 +5288,35 @@ async def test_output_parse_pii_streaming_leaves_the_upstream_chunks_unchanged()
 
 
 @pytest.mark.asyncio
+async def test_output_parse_pii_streaming_passes_the_text_through_when_a_placeholder_value_is_not_text():
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
+    upstream_chunks: Final = [
+        _chat_text_chunk("Hi <PER"),
+        _chat_text_chunk("SON_1> there"),
+        _chat_text_chunk(None, finish_reason="stop"),
+    ]
+
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        for chunk in upstream_chunks:
+            yield chunk
+
+    chunks: Final = [
+        chunk
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+            response=upstream(),
+            request_data={"metadata": {"pii_tokens": {"<PERSON_1>": 5}}},
+        )
+    ]
+
+    assert [(chunk.choices[0].delta.content, chunk.choices[0].finish_reason) for chunk in chunks] == [
+        ("Hi <PER", None),
+        ("SON_1> there", None),
+        (None, "stop"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_output_parse_pii_streaming_restores_a_tool_call_that_follows_streamed_text():
     guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
 
