@@ -160,14 +160,14 @@ def _runtime_rejected_claude_model(outcome: CountTokensOutcome, resolved_model: 
     )
 
 
-def _only_mantle_could_count(runtime: CountTokensFailure, mantle: CountTokensFailure) -> bool:
-    return (runtime.status_code == 404 or cannot_count_model(runtime.message)) and mantle.status_code != 404
+def _mantle_answered_for_a_model_only_it_counts(runtime: CountTokensFailure, mantle: CountTokensFailure) -> bool:
+    return cannot_count_model(runtime.message) and mantle.status_code != 404 and mantle.status_code < 500
 
 
 def _mantle_retry_outcome(runtime: CountTokensOutcome, mantle: CountTokensOutcome) -> CountTokensOutcome:
     match runtime, mantle:
-        case CountTokensFailure() as refused, CountTokensFailure() as retried if not _only_mantle_could_count(
-            refused, retried
+        case CountTokensFailure() as refused, CountTokensFailure() as retried if (
+            not _mantle_answered_for_a_model_only_it_counts(refused, retried)
         ):
             return runtime
         case _:

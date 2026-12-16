@@ -401,12 +401,13 @@ MANTLE_UNREACHABLE: Final = httpx.ConnectError("bedrock-mantle is not served in 
         ((400, UNSUPPORTED), MANTLE_BODY_REJECTION, "mantle"),
         ((400, UNSUPPORTED), MANTLE_DENIED, "mantle"),
         ((400, UNSUPPORTED), MANTLE_THROTTLED, "mantle"),
-        ((400, UNSUPPORTED), MANTLE_UNAVAILABLE, "mantle"),
+        ((400, UNSUPPORTED), MANTLE_UNAVAILABLE, "runtime"),
+        ((400, UNSUPPORTED), MANTLE_UNREACHABLE, "runtime"),
         ((404, UNSUPPORTED), MANTLE_BODY_REJECTION, "mantle"),
-        (RUNTIME_MODEL_RETIRED, MANTLE_DENIED, "mantle"),
+        (RUNTIME_MODEL_RETIRED, MANTLE_DENIED, "runtime"),
     ),
 )
-async def test_failed_mantle_retry_reports_the_runtime_error_unless_only_mantle_could_count_the_model(
+async def test_failed_mantle_retry_reports_the_runtime_error_unless_mantle_answered_for_a_model_only_it_counts(
     caplog: pytest.LogCaptureFixture,
     runtime: tuple[int, Mapping[str, object]],
     mantle: BedrockAnswer,
