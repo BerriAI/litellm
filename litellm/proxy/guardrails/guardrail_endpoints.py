@@ -19,6 +19,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.exceptions import ModifyResponseException
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     GuardrailSetupError,
@@ -73,6 +74,7 @@ from litellm.repositories.table_repositories import GuardrailsRepository
 from litellm.types.guardrails import (
     PII_ENTITY_CATEGORIES_MAP,
     ApplyGuardrailRequest,
+    ApplyGuardrailResponse,
     BaseLitellmParams,
     BedrockGuardrailConfigModel,
     BedrockGuardrailStreamingParams,
@@ -2648,6 +2650,39 @@ async def _run_guardrail(
     )
 
 
+async def _execute_guardrail_request(
+    active_guardrail: CustomGuardrail,
+    request: ApplyGuardrailRequest,
+    response_handler: StandardGuardrailResponseHandler,
+    request_data: dict[str, object],  # mutable-ok: the guardrail records its verdict on the request dict
+    input_type: Literal["request", "response"],
+) -> GuardrailEndpointResponse:
+    try:
+        guardrailed_inputs: Final = await _run_guardrail(active_guardrail, request, request_data, input_type)
+    except ModifyResponseException as exc:
+        return _build_blocked_guardrail_response(response_handler, request, exc, request_data)
+    return response_handler.build_response(request, guardrailed_inputs, request_data)
+
+
+def _build_blocked_guardrail_response(
+    response_handler: StandardGuardrailResponseHandler,
+    request: ApplyGuardrailRequest,
+    exc: ModifyResponseException,
+    request_data: Mapping[str, object],
+) -> GuardrailEndpointResponse:
+    """Return a 200 response carrying the block message or recorded native findings."""
+    blocked_inputs: Final[GenericGuardrailAPIInputs] = {"texts": [exc.message]}
+    verdict_data: Final[Mapping[str, object]] = exc.request_data if exc.request_data else request_data
+    try:
+        return response_handler.build_response(request, blocked_inputs, verdict_data)
+    except HTTPException as build_error:
+        if build_error.status_code != 422:
+            raise
+        # Guardrails that raise ModifyResponseException without recording native
+        # findings still provide the block message via exc.message.
+        return ApplyGuardrailResponse(response_text=exc.message)
+
+
 def _record_verdict_for_logging(
     request_data: dict[str, object],  # mutable-ok: the logging bridge takes the request dict itself
     data: dict[str, object],  # mutable-ok: the logged request receives the guardrail's verdict
@@ -2782,10 +2817,15 @@ async def apply_guardrail(
         request_data: Final = dict(response_handler.prepare_request_data(request))
         input_type: Final = response_handler.resolve_input_type(request, active_guardrail)
         try:
-            guardrailed_inputs: Final = await _run_guardrail(active_guardrail, request, request_data, input_type)
+            response: Final = await _execute_guardrail_request(
+                active_guardrail=active_guardrail,
+                request=request,
+                response_handler=response_handler,
+                request_data=request_data,
+                input_type=input_type,
+            )
         finally:
             _record_verdict_for_logging(request_data, data, litellm_logging_obj)
-        response: Final = response_handler.build_response(request, guardrailed_inputs, request_data)
     except Exception as e:
         if litellm_logging_obj is not None:
             data[GUARDRAIL_ENDPOINT_FAILURE_KEY] = GUARDRAIL_ENDPOINT_FAILURE

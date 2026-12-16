@@ -4537,6 +4537,95 @@ async def test_apply_guardrail_logs_a_blocked_request_with_the_guardrail_verdict
 
 
 @pytest.mark.asyncio
+async def test_apply_guardrail_returns_200_with_block_text_when_disable_exception_on_block_is_enabled(
+    mocker: MockerFixture,
+) -> None:
+    def guard(handler: AsyncHTTPHandler) -> CustomGuardrail:
+        return BedrockGuardrail(
+            guardrail_name="bedrock-guard",
+            guardrailIdentifier="gr-1",
+            guardrailVersion="1",
+            aws_region_name="us-east-1",
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+            async_handler=handler,
+            disable_exception_on_block=True,
+            event_hook=GuardrailEventHooks.pre_call,
+        )
+
+    call: Final = await _apply_bedrock_guardrail_over_http(
+        mocker, (_BEDROCK_BLOCKED,), {"text": "hello"}, guardrail=guard
+    )
+
+    assert call.response.status_code == 200
+    assert call.response.json() == {"response_text": "blocked"}
+    assert call.logged["status"] == "success"
+    assert _logged_verdicts(call) == [("bedrock-guard", "guardrail_intervened")]
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_native_returns_200_with_bedrock_findings_when_disable_exception_on_block_is_enabled(
+    mocker: MockerFixture,
+) -> None:
+    def guard(handler: AsyncHTTPHandler) -> CustomGuardrail:
+        return BedrockGuardrail(
+            guardrail_name="bedrock-guard",
+            guardrailIdentifier="gr-1",
+            guardrailVersion="1",
+            aws_region_name="us-east-1",
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+            async_handler=handler,
+            disable_exception_on_block=True,
+            event_hook=GuardrailEventHooks.pre_call,
+        )
+
+    call: Final = await _apply_bedrock_guardrail_over_http(
+        mocker,
+        (_BEDROCK_BLOCKED,),
+        {"text": "hello", "response_format": "native"},
+        guardrail=guard,
+    )
+
+    assert call.response.status_code == 200
+    assert call.response.json() == _BEDROCK_BLOCKED
+    assert call.logged["status"] == "success"
+    assert _logged_verdicts(call) == [("bedrock-guard", "guardrail_intervened")]
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_modify_response_native_without_findings_falls_back_to_block_text(
+    mocker: MockerFixture,
+) -> None:
+    from litellm.exceptions import ModifyResponseException
+
+    class _ModifyOnlyGuardrail(CustomGuardrail):
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict[str, object],
+            input_type: Literal["request", "response"],
+            logging_obj: Logging | None = None,
+        ) -> GenericGuardrailAPIInputs:
+            raise ModifyResponseException(
+                message="blocked text",
+                model="guardrail",
+                request_data=request_data,
+                guardrail_name=self.guardrail_name,
+            )
+
+    result: Final = await _apply_finding_guardrail_over_http(
+        mocker,
+        (),
+        {"guardrail_name": "grounding", "text": "hello", "response_format": "native"},
+        guardrail=_ModifyOnlyGuardrail(guardrail_name="grounding", event_hook=GuardrailEventHooks.pre_call),
+    )
+
+    assert result.status_code == 200
+    assert result.json() == {"response_text": "blocked text"}
+
+
+@pytest.mark.asyncio
 async def test_apply_guardrail_logs_an_allowed_request_with_the_guardrail_verdict(mocker: MockerFixture) -> None:
     call: Final = await _apply_bedrock_guardrail_over_http(mocker, (_BEDROCK_TEXT_ALLOWED,), {"text": "hello"})
 
