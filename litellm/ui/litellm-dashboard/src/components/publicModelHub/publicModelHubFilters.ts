@@ -1,6 +1,5 @@
 import type { ColumnFilter, ColumnFiltersState } from "@tanstack/react-table";
 
-
 export const MODE_FILTER_ID = "mode";
 export const PROVIDER_FILTER_ID = "providers";
 export const FEATURE_FILTER_ID = "features";
