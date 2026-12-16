@@ -1423,6 +1423,38 @@ async def test_a_tool_only_mcp_apps_sessions_were_listed_is_refused_to_a_call_wi
 
 
 @pytest.mark.asyncio
+async def test_a_plain_tool_stays_callable_with_a_per_server_auth_header_after_an_mcp_apps_listing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager: Final = MCPServerManager(
+        upstream_transport=httpx2.MockTransport(_upstream_listing_a_ui_tool_for_ui_clients([]))
+    )
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    manager.registry[_STATIC.server_id] = _STATIC
+    per_server_headers: Final = {"docs": {"Authorization": "per-server"}}
+    context: Final = mcp_operations.prepare_context(
+        UserAPIKeyAuth(token="h", user_id="u1"), mcp_server_auth_headers=per_server_headers
+    )
+    gate: Final = OAuthScopeResponse(AsyncMock(), _GATEWAY, "/docs/mcp", reauthorize_as="docs")
+    token: Final = active_mcp_request_ctx_var.set(
+        _request_context(gate, "tools/list", ClientCapabilities(extensions=_UI_EXTENSION))
+    )
+    try:
+        await catalog.get_filtered_server_tools(
+            _STATIC, context=context, allowed_mcp_servers=[_STATIC], prefetched_oauth_creds={}, record_listing=True
+        )
+    finally:
+        active_mcp_request_ctx_var.reset(token)
+
+    result: Final = await manager.call_tool(
+        "docs", "report", {}, user_api_key_auth=context.user_api_key_auth, mcp_server_auth_headers=per_server_headers
+    )
+
+    assert isinstance(result, CallToolResult)
+    assert result.content[0].text == "ran report"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("request_name", ["ListPromptsRequest", "ListResourcesRequest", "ListResourceTemplatesRequest"])
 @pytest.mark.parametrize(
     ("server", "challenged"),
