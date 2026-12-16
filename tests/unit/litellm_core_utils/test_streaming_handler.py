@@ -12602,6 +12602,66 @@ def test_openai_stream_keeps_the_text_of_a_later_choice_packed_behind_a_choice_w
     ], emitted
 
 
+def test_openai_stream_keeps_the_tool_call_of_a_later_choice_packed_behind_a_choice_without_text(
+    logging_obj: Logging,
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]
+                )
+                for index in (0, 1)
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 0, "delta": {}, "finish_reason": None},
+                    {
+                        "index": 1,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "get_weather", "arguments": '{"city"'},
+                                }
+                            ]
+                        },
+                        "finish_reason": None,
+                    },
+                ]
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 0, "delta": {"content": "Hi"}, "finish_reason": None},
+                    {
+                        "index": 1,
+                        "delta": {"tool_calls": [{"index": 0, "function": {"arguments": ': "Paris"}'}}]},
+                        "finish_reason": None,
+                    },
+                ]
+            ),
+            _openai_chat_chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+            _openai_chat_chunk([{"index": 1, "delta": {}, "finish_reason": "tool_calls"}]),
+        ),
+    )
+
+    later_choice_tool_calls: Final = tuple(
+        tool_call
+        for choice in chain.from_iterable(chunk.choices for chunk in emitted)
+        if choice.index == 1
+        for tool_call in choice.delta.tool_calls or ()
+    )
+    assert [tool_call.function.name for tool_call in later_choice_tool_calls if tool_call.function.name] == [
+        "get_weather"
+    ], emitted
+    assert (
+        "".join(tool_call.function.arguments or "" for tool_call in later_choice_tool_calls) == '{"city": "Paris"}'
+    ), emitted
+
+
 def test_openai_stream_keeps_the_first_choices_own_reason_when_it_finishes_behind_another_choice(
     logging_obj: Logging,
 ) -> None:
