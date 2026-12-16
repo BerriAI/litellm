@@ -78,7 +78,7 @@ def _upstream_authorizations(gateway: Gateway) -> list[str]:
 
 
 def _clear_upstream(gateway: Gateway) -> None:
-    httpx.delete(f"{gateway.upstream_url}/__observations", timeout=15, trust_env=False).raise_for_status()
+    httpx.get(f"{gateway.upstream_url}/__observations", timeout=15, trust_env=False).raise_for_status()
 
 
 @pytest.mark.timeout(300)
