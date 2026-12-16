@@ -7,7 +7,10 @@ proxy's OpenAPI, plus ``litellm/proxy/_lazy_openapi_snapshot.json`` and the gene
 types under ``litellm/ui/litellm-dashboard/src/lib/http/``, so real team emails, phone
 numbers, and realistic keys do not re-enter API docstrings or generated types. The rules
 follow the litellm-docs example-pii check, plus this repo's public inboxes, ``%40``
-decoding, and the common non-``sk-`` key prefixes.
+decoding, the common non-``sk-`` key prefixes, and a lower entropy floor for hex keys,
+and a line whose exact text the same diff removes counts as moved, not added.
+There is no per-line opt-out, because the line that holds a value is the line FastAPI
+publishes.
 
 Never prints the flagged value to stdout or stderr so a real key or address is never
 copied into public CI logs.
@@ -17,14 +20,12 @@ from __future__ import annotations
 
 import argparse
 import collections
-import io
 import itertools
 import math
 import os
 import re
 import subprocess
 import sys
-import tokenize
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Final, Literal, NamedTuple
@@ -32,12 +33,13 @@ from typing import Final, Literal, NamedTuple
 REPO_ROOT: Final = Path(__file__).resolve().parents[2]
 DEFAULT_ROOTS: Final[tuple[str, ...]] = ("litellm",)
 GENERATED_TYPES_DIR: Final = "litellm/ui/litellm-dashboard/src/lib/http/"
-KEEP_MARKER: Final = "keep-example-pii"
+ESCAPED_LINE_BREAK: Final = r"(?<=\\[nrt])"
 
 Kind = Literal["email address", "phone number", "key"]
 
 EXAMPLE_EMAIL_RE: Final = re.compile(
-    r"(?<![\w.%+-])([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})(?![\w-])"
+    rf"(?:(?<![\w.%+\\-])|{ESCAPED_LINE_BREAK})"
+    r"([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})(?![\w-])"
 )
 EXAMPLE_EMAIL_DOMAIN_RE: Final = re.compile(
     r"(?:^|\.)(?:example\.(?:com|org|net)|[a-z0-9-]+\.(?:example|test|invalid|localhost))$",
@@ -53,17 +55,22 @@ GITHUB_NOREPLY_DOMAINS: Final[frozenset[str]] = frozenset(
     ("noreply.github.com", "users.noreply.github.com")
 )
 EXAMPLE_PHONE_RE: Final = re.compile(
-    r"(?<![\w.+-])(?<!\d[ \t])(?:\+1(\d{3})(\d{3})\d{4}"
+    rf"(?:(?<![\w.+-])|{ESCAPED_LINE_BREAK})(?<!\d[ \t])"
+    r"(?:\+1(\d{3})(\d{3})\d{4}"
     r"|(?:(?:\+\d{1,3}|1)[\s.-]?)?(?:\((\d{3})\)[\s.-]?|(\d{3})[\s.-])(\d{3})[\s.-]\d{4})(?![\w-]|[ \t]+\d[\d.]*(?![\w/:]))"
 )
 EXAMPLE_KEY_RE: Final = re.compile(
-    r"(?<![\w-])(?:sk-|sk_live_|rk_live_|gh[pousr]_|github_pat_|AIza)([A-Za-z0-9_-]{16,})"
-    r"|(?<![\w-])xox[abprs]-([A-Za-z0-9-]{16,})"
-    r"|(?<![\w-])(?:AKIA|ASIA)([A-Z0-9]{16})(?![\w-])"
+    rf"(?:(?<![\w-])|{ESCAPED_LINE_BREAK})"
+    r"(?:(?:sk-|sk_live_|rk_live_|gh[pousr]_|github_pat_|AIza)([A-Za-z0-9_-]{16,})"
+    r"|xox[abprs]-([A-Za-z0-9-]{16,})"
+    r"|(?:AKIA|ASIA)([A-Z0-9]{16})(?![\w-]))"
 )
 URL_USERINFO_RE: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*\Z")
-PLACEHOLDER_KEY_RE: Final = re.compile(r"your|example|placeholder|test|(.)\1{3}", re.IGNORECASE)
+PLACEHOLDER_KEY_RE: Final = re.compile(r"your|example|placeholder|test", re.IGNORECASE)
+HEX_SECRET_RE: Final = re.compile(r"(?:^|-)(?:[0-9a-f]{16,}|[0-9A-F]{16,})$")
+CHARS_PER_ALLOWED_RUN: Final = 64
 MIN_KEY_BITS_PER_CHAR: Final = 3.5
+MIN_HEX_KEY_BITS_PER_CHAR: Final = 3.0
 DIFF_FILE_RE: Final = re.compile(r"^diff --git .*$", re.MULTILINE)
 DIFF_HUNK_RE: Final = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@.*$", re.MULTILINE)
 DIFF_NEW_PATH_RE: Final = re.compile(r"^\+\+\+ (.*)$", re.MULTILINE)
@@ -89,20 +96,6 @@ def is_checked_path(path: str) -> bool:
     )
 
 
-def comment_marker_lines(source_path: Path) -> frozenset[int]:
-    try:
-        tokens: Final = tuple(tokenize.tokenize(io.BytesIO(source_path.read_bytes()).readline))
-    except (OSError, SyntaxError, tokenize.TokenError):
-        return frozenset()
-    return frozenset(
-        token.start[0] for token in tokens if token.type == tokenize.COMMENT and KEEP_MARKER in token.string
-    )
-
-
-def is_kept(repo_root: Path, path: str, line_no: int, text: str) -> bool:
-    return KEEP_MARKER in text and path.endswith(".py") and line_no in comment_marker_lines(repo_root / path)
-
-
 def is_real_email(match: re.Match[str], line: str) -> bool:
     local: Final = match.group(1)
     domain: Final = match.group(2).lower()
@@ -125,15 +118,23 @@ def bits_per_char(text: str) -> float:
     return -sum(count / len(text) * math.log2(count / len(text)) for count in counts)
 
 
-def has_sequential_run(text: str) -> bool:
-    return any(
-        ord(b) - ord(a) == ord(c) - ord(b) == ord(d) - ord(c) in (1, -1)
+def patterned_run_count(text: str) -> int:
+    return sum(
+        ord(b) - ord(a) == ord(c) - ord(b) == ord(d) - ord(c) in (-1, 0, 1)
         for a, b, c, d in zip(text, text[1:], text[2:], text[3:])
     )
 
 
+def has_hex_secret(suffix: str) -> bool:
+    return HEX_SECRET_RE.search(suffix) is not None
+
+
+def allowed_patterned_runs(suffix: str) -> int:
+    return max(len(suffix) // CHARS_PER_ALLOWED_RUN, int(has_hex_secret(suffix)))
+
+
 def is_placeholder_key(suffix: str) -> bool:
-    return bool(PLACEHOLDER_KEY_RE.search(suffix)) or has_sequential_run(suffix)
+    return bool(PLACEHOLDER_KEY_RE.search(suffix)) or patterned_run_count(suffix) > allowed_patterned_runs(suffix)
 
 
 def has_key_alphabet(suffix: str) -> bool:
@@ -142,9 +143,8 @@ def has_key_alphabet(suffix: str) -> bool:
 
 
 def is_real_key(suffix: str) -> bool:
-    return (
-        not is_placeholder_key(suffix) and has_key_alphabet(suffix) and bits_per_char(suffix) >= MIN_KEY_BITS_PER_CHAR
-    )
+    min_bits: Final = MIN_HEX_KEY_BITS_PER_CHAR if has_hex_secret(suffix) else MIN_KEY_BITS_PER_CHAR
+    return not is_placeholder_key(suffix) and has_key_alphabet(suffix) and bits_per_char(suffix) >= min_bits
 
 
 def is_real_key_match(match: re.Match[str]) -> bool:
@@ -182,19 +182,13 @@ def _example_replacement(kind: Kind) -> str:
 
 
 def example_pii_message(kind: Kind, path: str) -> str:
-    use: Final = f"real-looking {kind}; use {_example_replacement(kind)} instead"
-    match (kind, path.endswith(".py")):
-        case ("email address", True):
-            return (
-                f"{use}, or when the real one is the point list a public inbox in PUBLIC_CONTACT_EMAILS"
-                " or add a `# keep-example-pii` comment"
-            )
-        case (_, True):
-            return f"{use}, or when the real one is the point add a `# keep-example-pii` comment"
-        case ("email address", False):
-            return f"{use} in the source this file is generated from, or list a public inbox in PUBLIC_CONTACT_EMAILS"
+    where: Final = "" if path.endswith(".py") else " in the source this file is generated from"
+    use: Final = f"real-looking {kind}; use {_example_replacement(kind)}{where} instead"
+    match kind:
+        case "email address":
+            return f"{use}, or list a public inbox in PUBLIC_CONTACT_EMAILS"
         case _:
-            return f"{use} in the source this file is generated from"
+            return use
 
 
 def unquote_git_path(raw_path: str) -> str:
@@ -229,6 +223,14 @@ def _file_added_lines(file_diff: str) -> Iterator[AddedLine]:
 
 def _parse_diff_added_lines(stdout: str) -> Iterator[AddedLine]:
     return itertools.chain.from_iterable(_file_added_lines(file_diff) for file_diff in DIFF_FILE_RE.split(stdout))
+
+
+def _removed_line_texts(stdout: str) -> frozenset[str]:
+    hunk_bodies: Final = itertools.chain.from_iterable(
+        DIFF_HUNK_RE.split(file_diff)[2::2] for file_diff in DIFF_FILE_RE.split(stdout)
+    )
+    diff_lines: Final = itertools.chain.from_iterable(body.split("\n") for body in hunk_bodies)
+    return frozenset(line[1:].strip() for line in diff_lines if line.startswith("-"))
 
 
 def _untracked_file_lines(repo_root: Path, raw_entry: bytes) -> Iterator[AddedLine]:
@@ -279,14 +281,16 @@ def added_lines(base_ref: str, roots: Sequence[str], repo_root: Path) -> tuple[A
     if untracked.returncode != 0:
         return DiffError(untracked.stderr.decode("utf-8", errors="replace").strip())
 
-    return tuple(_parse_diff_added_lines(diff.stdout)) + tuple(
-        _read_untracked_lines(untracked.stdout, repo_root)
+    moved_texts: Final = _removed_line_texts(diff.stdout)
+    candidates: Final = itertools.chain(
+        _parse_diff_added_lines(diff.stdout), _read_untracked_lines(untracked.stdout, repo_root)
     )
+    return tuple(line for line in candidates if line[2].strip() not in moved_texts)
 
 
-def _iter_findings(lines: Sequence[AddedLine], repo_root: Path) -> Iterator[Finding]:
+def _iter_findings(lines: Sequence[AddedLine]) -> Iterator[Finding]:
     for path, line_no, text in lines:
-        if not is_checked_path(path) or is_kept(repo_root, path, line_no, text):
+        if not is_checked_path(path):
             continue
         for kind in example_pii_kinds(text):
             yield Finding(path=path, line_no=line_no, kind=kind, message=example_pii_message(kind, path))
@@ -301,7 +305,7 @@ def example_pii_findings(
     lines_result: Final = added_lines(base_ref, rel_roots, repo_root)
     if isinstance(lines_result, DiffError):
         return lines_result
-    return tuple(_iter_findings(lines_result, repo_root))
+    return tuple(_iter_findings(lines_result))
 
 
 def main(argv: Sequence[str] | None = None) -> int:

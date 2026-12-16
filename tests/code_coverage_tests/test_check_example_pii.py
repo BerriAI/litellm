@@ -75,6 +75,7 @@ def test_team_personal_and_percent_encoded_addresses_are_flagged() -> None:
         "owner support@litellm.ai",
         'DEFAULT_LITELLM_EMAIL = "notifications@alerts.litellm.ai"',
         '@router.post("/key/generate")',
+        "<service-account>@<project>.iam.gserviceaccount.com",
     ],
 )
 def test_example_domains_public_inboxes_and_connection_strings_pass(line: str) -> None:
@@ -142,6 +143,57 @@ def test_documented_aws_example_key_and_region_constants_pass() -> None:
     assert checks.example_pii_kinds("ASIA_PACIFIC_SOUTHEAST_1 = 'ap-southeast-1'") == ()
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        "sk-" + "6454dc3a3868d805" + "88acc2cbdb6dc906",
+        "sk-or-v1-" + "1590fe1313dc2b7231bec048204f7350" + "72c012aaafa96766a123461496fb448e",
+        "xoxp-" + "900648952705-978578862751-490626953420-" + "09d5a2aba1f411bf" + "dcbaf895c8945d7b",
+    ],
+    ids=["hex_below_the_base64_entropy_floor", "long_hex_with_one_run", "slack_hex_secret_with_one_run"],
+)
+def test_random_hex_keys_are_flagged_despite_their_smaller_alphabet(key: str) -> None:
+    assert checks.example_pii_kinds(f'api_key="{key}"') == ("key",)
+
+
+def test_a_long_random_key_with_one_chance_run_is_flagged() -> None:
+    key: Final = (
+        "sk-"
+        + "ant-api03-HCUjhVvX5FLFtK30JDqPGfbS6J"
+        + "IF2JZvWX6qag4SEX2K8l0R5HfCvQddddrqUI"
+        + "yuLfXCbNZH8rs29wKVNNDDHzoHKdHV5"
+        + "key"
+    )
+    assert checks.example_pii_kinds(key) == ("key",)
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    ["0123456789abcdef0123456789abcdef", "deadbeefdeadbeefdeadbeefdeadbeef", "1234abcd5678ef901234abcd5678ef90"],
+    ids=["sequential", "repeated_word", "two_runs"],
+)
+def test_patterned_hex_placeholders_pass(suffix: str) -> None:
+    assert checks.example_pii_kinds("sk-" + suffix) == ()
+
+
+@pytest.mark.parametrize(
+    ("value", "kind"),
+    [
+        (REAL_KEY, "key"),
+        ("AKIA" + "Q7VZ2MK9PW4XR8NB", "key"),
+        (REAL_PHONE, "phone number"),
+        (TEAM_EMAIL, "email address"),
+    ],
+    ids=["sk_key", "aws_key_id", "phone", "email"],
+)
+def test_values_starting_an_escaped_line_in_the_snapshot_are_flagged(value: str, kind: str) -> None:
+    assert checks.example_pii_kinds('"description": "Example:\\n' + value + '"') == (kind,)
+
+
+def test_public_inbox_starting_an_escaped_line_in_the_snapshot_passes() -> None:
+    assert checks.example_pii_kinds('"description": "Contact:\\n' + "support" + "@" + "berri.ai" + '"') == ()
+
+
 def test_keys_without_mixed_case_are_flagged_and_low_entropy_or_sequential_placeholders_pass() -> None:
     assert checks.example_pii_kinds("sk-" + "9f86d081884c7d65" + "9a2feaa0c55ad015") == ("key",)
     assert checks.example_pii_kinds("sk-" + "q8w3e9r2t7y4u1i6o5p0a9s8d7f6g5h4j3k2l1z0x9c8v7b6") == ("key",)
@@ -171,31 +223,19 @@ def test_one_placeholder_word_makes_an_otherwise_random_key_pass(word: str) -> N
     assert checks.example_pii_kinds("sk-" + word + random_part) == ()
 
 
-def test_marker_counts_only_as_a_python_comment_never_inside_a_docstring(tmp_path: Path) -> None:
+def test_a_keep_marker_comment_never_keeps_a_real_value(tmp_path: Path) -> None:
     _init_repo(tmp_path)
     _commit_all(tmp_path)
     _write(
         tmp_path,
         "litellm/proxy/vendor.py",
-        f'VENDOR_SUPPORT = "{TEAM_EMAIL}"  # keep-example-pii\n'
-        f'def route():\n    """Contact {PERSONAL_EMAIL}  # keep-example-pii"""\n',
+        f'owner: str = Field(description="Escalate to {TEAM_EMAIL}")  # keep-example-pii\n'
+        f'def route():\n    """Key {REAL_KEY}"""  # keep-example-pii\n',
     )
 
     findings: Final = checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path)
     assert not isinstance(findings, checks.DiffError)
-    assert [(f.path, f.line_no) for f in findings] == [("litellm/proxy/vendor.py", 3)]
-
-
-def test_generated_files_never_suggest_the_marker_they_cannot_keep(tmp_path: Path) -> None:
-    _init_repo(tmp_path)
-    _commit_all(tmp_path)
-    _write(tmp_path, "litellm/ui/litellm-dashboard/src/lib/http/schema.d.ts", f"/** Key {REAL_KEY} */\n")
-    _write(tmp_path, "litellm/proxy/route.py", f'"""Key {REAL_KEY}"""\n')
-
-    findings: Final = checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path)
-    assert not isinstance(findings, checks.DiffError)
-    hints: Final = {f.path: "keep-example-pii" in f.message for f in findings}
-    assert hints == {"litellm/ui/litellm-dashboard/src/lib/http/schema.d.ts": False, "litellm/proxy/route.py": True}
+    assert [(f.line_no, f.kind) for f in findings] == [(1, "email address"), (3, "key")]
 
 
 def test_only_added_lines_in_proxy_and_generated_types_are_reported(tmp_path: Path) -> None:
@@ -228,6 +268,24 @@ def test_only_added_lines_in_proxy_and_generated_types_are_reported(tmp_path: Pa
         ("litellm/proxy/new_endpoint.py", 1, "key"),
         ("litellm/ui/litellm-dashboard/src/lib/http/schema.d.ts", 2, "key"),
     ]
+
+
+def test_a_line_moved_to_another_file_passes_and_an_edited_one_is_flagged(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _write(tmp_path, "litellm/proxy/old_module.py", f'import os\nOWNER = "{TEAM_EMAIL}"\nKEY = "{REAL_KEY}"\n')
+    _commit_all(tmp_path)
+
+    _write(tmp_path, "litellm/proxy/old_module.py", "import os\n")
+    _write(
+        tmp_path,
+        "litellm/proxy/new_module.py",
+        f'class Settings:\n    OWNER = "{TEAM_EMAIL}"\n    API_KEY = "{REAL_KEY}"\n',
+    )
+    _git(tmp_path, "add", "-A")
+
+    findings: Final = checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path)
+    assert not isinstance(findings, checks.DiffError)
+    assert [(f.path, f.line_no, f.kind) for f in findings] == [("litellm/proxy/new_module.py", 3, "key")]
 
 
 def test_added_lines_starting_with_plus_signs_are_checked(tmp_path: Path) -> None:
