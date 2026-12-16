@@ -486,7 +486,7 @@ def _with_plugin_path(
     file detector only from its path."""
     name: Final = plugin.get("name")
     given: Final = plugin.get("path")
-    given_classes: Final = own_classes.get(given, frozenset()) if isinstance(given, str) else frozenset()
+    given_classes: Final = own_classes.get(given, frozenset()) if isinstance(given, str) else frozenset[str]()
     if (
         isinstance(name, str)
         and isinstance(given, str)
