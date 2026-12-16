@@ -1304,6 +1304,7 @@ _UI_EXTENSION: Final = {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;
 def _upstream_listing_a_ui_tool_for_ui_clients(
     advertised_extensions: list[object],
     called_tools: list[str] | None = None,
+    listed_to_plain_clients: Sequence[str] = ("report",),
 ) -> Callable[[httpx2.Request], httpx2.Response]:
     def respond(request: httpx2.Request) -> httpx2.Response:
         if request.method != "POST":
@@ -1329,7 +1330,7 @@ def _upstream_listing_a_ui_tool_for_ui_clients(
                 called_tools.append(payload["params"]["name"])
             ran: Final = {"content": [{"type": "text", "text": f"ran {payload['params']['name']}"}]}
             return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": ran})
-        names: Final = ["report", "dashboard"] if request.headers["mcp-session-id"] == "ui" else ["report"]
+        names: Final = ["report", "dashboard"] if request.headers["mcp-session-id"] == "ui" else listed_to_plain_clients
         tools: Final = [{"name": name, "inputSchema": {"type": "object"}} for name in names]
         return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": {"tools": tools}})
 
@@ -1446,6 +1447,43 @@ async def test_a_tool_only_mcp_apps_sessions_were_listed_is_refused_to_a_call_wi
     with pytest.raises(ValueError, match="Tool dashboard not found"):
         await called_outside_an_mcp_session("dashboard")
     assert called_tools == ["report"]
+
+
+@pytest.mark.asyncio
+async def test_a_tool_the_upstream_stopped_listing_to_plain_clients_is_refused_once_the_server_caches_are_invalidated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    called_tools: Final[list[str]] = []
+    listed_to_plain_clients: Final = ["report", "dashboard"]
+    manager: Final = MCPServerManager(
+        upstream_transport=httpx2.MockTransport(
+            _upstream_listing_a_ui_tool_for_ui_clients([], called_tools, listed_to_plain_clients)
+        )
+    )
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    manager.registry[_STATIC.server_id] = _STATIC
+    context: Final = mcp_operations.prepare_context(UserAPIKeyAuth(token="h", user_id="u1"))
+
+    async def lists_tools() -> None:
+        await catalog.get_filtered_server_tools(
+            _STATIC, context=context, allowed_mcp_servers=[_STATIC], prefetched_oauth_creds={}
+        )
+
+    await lists_tools()
+    listed_to_plain_clients.remove("dashboard")
+    gate: Final = OAuthScopeResponse(AsyncMock(), _GATEWAY, "/docs/mcp", reauthorize_as="docs")
+    token: Final = active_mcp_request_ctx_var.set(
+        _request_context(gate, "tools/list", ClientCapabilities(extensions=_UI_EXTENSION))
+    )
+    try:
+        await lists_tools()
+    finally:
+        active_mcp_request_ctx_var.reset(token)
+    manager.invalidate_server_definition_caches(_STATIC.server_id)
+
+    with pytest.raises(ValueError, match="Tool dashboard not found"):
+        await manager.call_tool("docs", "dashboard", {}, user_api_key_auth=context.user_api_key_auth)
+    assert called_tools == []
 
 
 class _ReportHidingGuardrail(CustomGuardrail):
