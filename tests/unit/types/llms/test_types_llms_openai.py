@@ -876,3 +876,20 @@ def test_writing_the_deprecated_reasoning_attribute_of_a_reasoning_text_part_rew
     part.reasoning = "a quince"
 
     assert part.model_dump() == {"type": "reasoning_text", "text": "a quince"}
+
+
+def test_allowed_tools_tool_choice_echo_survives_every_serialization():
+    choice: Final = {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "get_weather"}]}
+    response: Final = ResponsesAPIResponse.model_validate(
+        {
+            "id": "resp_1",
+            "created_at": 1741476542,
+            "object": "response",
+            "status": "completed",
+            "output": [],
+            "tool_choice": choice,
+        }
+    )
+
+    assert [json.loads(response.model_dump_json())["tool_choice"] for _ in range(2)] == [choice, choice]
+    assert json.loads(json.dumps(response.model_dump()))["tool_choice"] == choice

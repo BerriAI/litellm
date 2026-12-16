@@ -153,6 +153,7 @@ def _openai_responses_reply(
         "status": "completed",
         "model": body["model"],
         "output": output,
+        "tool_choice": body.get("tool_choice", "auto"),
         "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
     }
 

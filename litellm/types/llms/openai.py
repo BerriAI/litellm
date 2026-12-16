@@ -1515,6 +1515,17 @@ def replayable_responses_input(value: object, *, drops_set_created_by: bool = Fa
     ]
 
 
+class ResponsesAPIAllowedToolsToolChoice(TypedDict):
+    type: ReadOnly[Literal["allowed_tools"]]
+    mode: ReadOnly[Literal["auto", "required"]]
+    tools: ReadOnly[Sequence[Mapping[str, builtins.object]]]
+
+
+ResponsesAPIResponseToolChoice: TypeAlias = Annotated[
+    ResponsesAPIAllowedToolsToolChoice | ToolChoice, Field(union_mode="left_to_right")
+]
+
+
 class ResponsesAPIResponse(BaseLiteLLMOpenAIResponseObject):
     id: str
     created_at: int
@@ -1541,7 +1552,7 @@ class ResponsesAPIResponse(BaseLiteLLMOpenAIResponseObject):
     )
     parallel_tool_calls: bool | None = None
     temperature: float | None = None
-    tool_choice: ToolChoice | None = None
+    tool_choice: ResponsesAPIResponseToolChoice | None = None
     tools: list[Tool] | list[ResponseFunctionToolCall] | list[dict[str, builtins.object]] | None = None
     top_p: float | None = None
     max_output_tokens: int | None = None
