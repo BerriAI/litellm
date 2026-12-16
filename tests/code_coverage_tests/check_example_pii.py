@@ -66,14 +66,17 @@ EXAMPLE_PHONE_RE: Final = re.compile(
 )
 EXAMPLE_KEY_RE: Final = re.compile(
     rf"(?:(?<![\w-])|{ESCAPE_BOUNDARY})"
-    r"(?:(?:sk-|sk_live_|rk_live_|gh[pousr]_|github_pat_|AIza|hf_|gsk_|pplx-|r8_|xai-|glpat-)([A-Za-z0-9_-]{16,})"
+    r"(?:(?:sk-|sk_live_|rk_live_|gh[pousr]_|github_pat_|AIza|glpat-)([A-Za-z0-9_-]{16,})"
+    r"|(?:hf_|gsk_|pplx-|r8_|xai-)([A-Za-z0-9]{16,})(?![\w-])"
     r"|(?:xox[abprs]|xapp)-([A-Za-z0-9-]{16,})"
     r"|(?:AKIA|ASIA)([A-Z0-9]{16})(?![\w-])"
     r"|pypi-AgEIcHlwaS5vcmc([A-Za-z0-9_-]{30,})"
     r"|SG\.([A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43})(?![\w-]))"
 )
 CREDENTIAL_BOUNDARY: Final = rf"(?:(?<![\w-])|{ESCAPE_BOUNDARY})"
-JWT_RE: Final = re.compile(rf"{CREDENTIAL_BOUNDARY}eyJ[A-Za-z0-9_-]{{8,}}\.eyJ[A-Za-z0-9_-]{{8,}}\.[A-Za-z0-9_-]{{8,}}")
+JWT_RE: Final = re.compile(
+    rf"{CREDENTIAL_BOUNDARY}eyJ[A-Za-z0-9_-]{{8,}}\.eyJ[A-Za-z0-9_-]{{8,}}\.([A-Za-z0-9_-]{{8,}})"
+)
 BEARER_RE: Final = re.compile(rf"{CREDENTIAL_BOUNDARY}Bearer\s+([A-Za-z0-9._~+/-]{{26,}})")
 BEARER_PLACEHOLDER_RE: Final = re.compile(
     r"^os\.environ/|\.\.\.|[*<${}]"
@@ -83,7 +86,7 @@ BEARER_PLACEHOLDER_RE: Final = re.compile(
 BASIC_RE: Final = re.compile(rf"{CREDENTIAL_BOUNDARY}Basic\s+([A-Za-z0-9+/]{{8,}}={{0,2}})(?![A-Za-z0-9+/=])")
 BASIC_CREDENTIALS_RE: Final = re.compile(r"[\x21-\x7e]+:([\x21-\x7e]+)")
 CONNECTION_STRING_RE: Final = re.compile(
-    r"(?<![\w+.-])(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?|mssql)://[^\s:@/]+:([^\s@/]+)@[^\s/]+",
+    r"(?<![\w+.-])(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?|mssql)://[^\s:@/]*:([^\s@/]+)@[^\s/]+",
     re.IGNORECASE,
 )
 PLACEHOLDER_PASSWORD_RE: Final = re.compile(
@@ -94,7 +97,9 @@ PLACEHOLDER_PASSWORD_RE: Final = re.compile(
 )
 SLACK_WEBHOOK_RE: Final = re.compile(r"hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/([A-Za-z0-9]{20,})")
 DISCORD_WEBHOOK_RE: Final = re.compile(r"discord(?:app)?\.com/api/webhooks/\d+/([A-Za-z0-9_-]{60,})")
-PEM_PRIVATE_KEY_RE: Final = re.compile(r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----(?:\\n|\r?\n)[ \t]*[A-Za-z0-9+/=]{16,}")
+PEM_PRIVATE_KEY_RE: Final = re.compile(
+    r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----(?:\\n|\r?\n)[ \t]*([A-Za-z0-9+/=]{16,})"
+)
 URL_USERINFO_RE: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*\Z")
 PLACEHOLDER_KEY_RE: Final = re.compile(r"your|example|placeholder|test", re.IGNORECASE)
 HEX_KEY_RE: Final = re.compile(r"[0-9a-f]+|[0-9A-F]+")
@@ -180,9 +185,10 @@ def is_real_key(suffix: str) -> bool:
 
 
 def is_real_key_match(match: re.Match[str]) -> bool:
-    prefixed_suffix, slack_suffix, aws_suffix, pypi_suffix, sendgrid_suffix = match.groups()
-    if prefixed_suffix is not None:
-        return is_real_key(prefixed_suffix)
+    prefixed_suffix, vendor_suffix, slack_suffix, aws_suffix, pypi_suffix, sendgrid_suffix = match.groups()
+    key_suffix: Final = prefixed_suffix or vendor_suffix
+    if key_suffix is not None:
+        return is_real_key(key_suffix)
     if slack_suffix is not None:
         return is_real_key(slack_suffix.rsplit("-", 1)[-1])
     return not is_placeholder_key(aws_suffix or pypi_suffix or sendgrid_suffix)
@@ -190,7 +196,12 @@ def is_real_key_match(match: re.Match[str]) -> bool:
 
 def is_real_bearer(match: re.Match[str]) -> bool:
     token: Final = match.group(1)
-    return EXAMPLE_KEY_RE.match(token) is None and BEARER_PLACEHOLDER_RE.search(token) is None and is_real_key(token)
+    return (
+        EXAMPLE_KEY_RE.match(token) is None
+        and JWT_RE.match(token) is None
+        and BEARER_PLACEHOLDER_RE.search(token) is None
+        and is_real_key(token)
+    )
 
 
 def is_real_password(password: str) -> bool:
@@ -216,13 +227,13 @@ def is_real_basic(match: re.Match[str]) -> bool:
 
 def credential_count(line: str, next_line: str) -> int:
     return (
-        len(JWT_RE.findall(line))
+        sum(is_real_key(match.group(1)) for match in JWT_RE.finditer(line))
         + sum(is_real_bearer(match) for match in BEARER_RE.finditer(line))
         + sum(is_real_basic(match) for match in BASIC_RE.finditer(line))
         + sum(is_real_password(match.group(1)) for match in CONNECTION_STRING_RE.finditer(line))
         + sum(is_real_key(match.group(1)) for match in SLACK_WEBHOOK_RE.finditer(line))
         + sum(is_real_key(match.group(1)) for match in DISCORD_WEBHOOK_RE.finditer(line))
-        + len(PEM_PRIVATE_KEY_RE.findall(f"{line}\n{next_line}"))
+        + sum(not is_placeholder_key(match.group(1)) for match in PEM_PRIVATE_KEY_RE.finditer(f"{line}\n{next_line}"))
     )
 
 

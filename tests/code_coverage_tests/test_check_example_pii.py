@@ -24,6 +24,7 @@ PERSONAL_EMAIL: Final = "jane.doe" + "@" + "corp.internal"
 LOOKALIKE_NOREPLY: Final = "user" + "@" + "evilnoreply.github.com"
 REAL_PHONE: Final = "+1 099-" + "612-9992"
 REAL_KEY: Final = "sk-" + "tXL0wt5lOOVK" + "9sfY2UacA"
+REAL_JWT: Final = "eyJhbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiJxN3Z6Mm1rOSJ9" + "." + "Zk9pW4xR8nB3hT6yU1oL5zC0dE9f"
 DIGIT_FREE_KEY: Final = "sk-" + "tXLawtflOOVK" + "bsfYAUacA"
 REDIS_URL: Final = "redis://" + "default" + ":" + "pass" + "word" + "@cache.internal.net:6379"
 DATABASE_URL_LINE: Final = "DATABASE_URL=postgresql://admin:" + "password" + "@db.corp.io:5432/litellm"
@@ -154,12 +155,15 @@ def test_common_non_sk_key_formats_are_flagged(key: str) -> None:
 @pytest.mark.parametrize(
     "line",
     [
-        "token = " + "eyJhbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiJxN3Z6Mm1rOSJ9" + "." + "Zk9pW4xR8nB3hT6yU1oL5zC0dE9f",
+        "token = " + REAL_JWT,
         "Authorization: Bearer " + "Zk9pW4xR8nB3hT6yU1oL5zC0dE9fA2s",
         "Authorization: Basic " + base64.b64encode(b"admin:" + b"Zk9pW4xR8nB3").decode(),
         "postgresql://admin:" + "Zk9pW4xR8nB3" + "@db.corp.io:5432/litellm",
         "-----BEGIN PRIVATE KEY-----" + "\\n" + "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
         "url: https://hooks.slack.com/services/" + "T04Q7VZ2M" + "/B06K9PW4X" + "/fHOzP9UIfyzuNPxdOvYpEAlH",
+        "redis://:" + "Zk9pW4xR8nB3" + "@cache.corp.io:6379",
+        "postgresql://admin:" + "Zk9pW4xR8" + "@db.corp.io:5432/litellm",
+        "postgresql://admin:" + "Zk9passW4xR8" + "@db.corp.io:5432/litellm",
         "url: https://discord.com/api/webhooks/"
         + "1184729305618273940/"
         + "Zk9pW4xR8nB3hT6yU1oL5zC0dE9f-A2sWqJ7vQ2mK9pW4xR8nB3_hT6yU1oL5zC0dE9fA2sW",
@@ -171,6 +175,9 @@ def test_common_non_sk_key_formats_are_flagged(key: str) -> None:
         "connection_string_password",
         "escaped_private_key",
         "slack_webhook",
+        "redis_password_without_username",
+        "nine_character_password",
+        "password_containing_a_placeholder_word",
         "discord_webhook",
     ],
 )
@@ -213,6 +220,9 @@ def test_a_private_key_block_split_across_lines_is_flagged() -> None:
         + "xapp-"
         + "1-A00000000-0000000000000-"
         + "0000000000000000000000000000000000000000000000000000000000000000",
+        "token = " + "eyJhbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0" + "." + "xxxxxxxxxxxxxxxx",
+        "-----BEGIN PRIVATE KEY-----" + "\\n" + "MIIxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "redis://:" + "<password>" + "@cache.corp.io:6379",
     ],
     ids=[
         "bearer_angle",
@@ -235,10 +245,35 @@ def test_a_private_key_block_split_across_lines_is_flagged() -> None:
         "sendgrid_placeholder",
         "discord_webhook_placeholder",
         "slack_app_placeholder",
+        "jwt_placeholder_signature",
+        "pem_placeholder_body",
+        "redis_angle_password",
     ],
 )
 def test_credential_placeholders_pass(line: str) -> None:
     assert checks.example_pii_kinds(line) == ()
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "- perplexity/" + "pplx-" + "embed-context-v1-0.6b",
+        "path = self." + "hf_" + "model_cache_dir_v2 / name",
+        'model = "' + "xai-" + 'grok-code-fast-1-preview"',
+        "repo = " + "hf_" + "MetaLlama31Instruct8B" + "_weights",
+    ],
+    ids=["perplexity_model_name", "hf_identifier", "xai_model_name", "hf_identifier_with_a_long_mixed_case_part"],
+)
+def test_names_that_start_with_a_vendor_key_prefix_pass(line: str) -> None:
+    assert checks.example_pii_kinds(line) == ()
+
+
+def test_a_bearer_jwt_is_reported_once() -> None:
+    assert checks.example_pii_kinds("Authorization: Bearer " + REAL_JWT) == ("credential",)
+
+
+def test_credential_findings_suggest_a_placeholder() -> None:
+    assert "`<API_KEY>`" in checks.example_pii_message("credential", "litellm/proxy/auth/user_api_key_auth.py")
 
 
 def test_a_bearer_key_with_a_known_prefix_is_reported_once_as_a_key() -> None:
@@ -341,8 +376,9 @@ def test_repeated_descending_and_word_placeholders_pass(value: str) -> None:
         ("AKIA" + "Q7VZ2MK9PW4XR8NB", "key"),
         (REAL_PHONE, "phone number"),
         (TEAM_EMAIL, "email address"),
+        (REAL_JWT, "credential"),
     ],
-    ids=["sk_key", "aws_key_id", "phone", "email"],
+    ids=["sk_key", "aws_key_id", "phone", "email", "jwt"],
 )
 @pytest.mark.parametrize("escape", ["\\n", "\\r", "\\t", "\\u2014"], ids=["newline", "return", "tab", "unicode"])
 def test_values_right_after_an_escape_in_the_snapshot_are_flagged(value: str, kind: str, escape: str) -> None:
