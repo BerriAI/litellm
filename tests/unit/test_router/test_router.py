@@ -22706,8 +22706,9 @@ async def test_a_drop_listed_region_from_the_deployment_credential_is_the_region
         ({"vertex_location": "eu"}, {}),
         ({"vertex_location": "eu"}, {"vertex_location": "us-east5"}),
         ({"litellm_credential_name": "vertex-eu"}, {}),
+        ({"vertex_ai_location": "eu"}, {"vertex_location": "us-east5"}),
     ],
-    ids=["deployment-region", "client-region", "credential-region"],
+    ids=["deployment-region", "client-region", "credential-region", "alias-region"],
 )
 async def test_a_drop_listed_deployment_region_is_the_region_the_messages_route_calls(
     vertex_service_account: str,
@@ -22726,7 +22727,7 @@ async def test_a_drop_listed_deployment_region_is_the_region_the_messages_route_
         router: Final = _vertex_claude_router(
             vertex_service_account,
             api_base=vertex.base_url,
-            additional_drop_params=["vertex_location"],
+            additional_drop_params=["vertex_location", "vertex_ai_location"],
             **deployment_params,
         )
 

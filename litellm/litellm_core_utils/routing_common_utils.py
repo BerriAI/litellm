@@ -96,6 +96,13 @@ def _listed_names(drop_list: object) -> tuple[str, ...]:
     return tuple(name for name in iter_items(drop_list) if isinstance(name, str))
 
 
+_VERTEX_SETTING_NAMES: Final = (
+    frozenset(("vertex_location", "vertex_ai_location")),
+    frozenset(("vertex_project", "vertex_ai_project")),
+    frozenset(("vertex_credentials", "vertex_ai_credentials")),
+)
+
+
 def drop_listed_deployment_settings(
     deployment_litellm_params: Mapping[str, object], router_drop_list: object = None
 ) -> frozenset[str]:
@@ -110,6 +117,13 @@ def drop_listed_deployment_settings(
         return frozenset()
     params: Final = _with_its_credential_values(deployment_litellm_params)
     provider: Final = provider_for_generic_call(params)
+    if provider in _VERTEX_PROVIDERS:
+        protected_groups: Final = (
+            names
+            for names in _VERTEX_SETTING_NAMES
+            if not names.isdisjoint(named) and any(deployment_sets_litellm_param(params, key) for key in names)
+        )
+        return frozenset(chain.from_iterable(protected_groups))
     return frozenset(
         name
         for name in named

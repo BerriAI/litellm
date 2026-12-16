@@ -776,11 +776,12 @@ def update_kwargs_with_deployment(
     deployment_params: Final = as_dict(deployment.get("litellm_params"))
     defaults: Final = shaping.default_litellm_params
     router_drop_list: Final = defaults.get("additional_drop_params")
+    protected_settings: Final = drop_listed_deployment_settings(deployment_params, router_drop_list)
     for key in (
         *_forwarded_alias_marker_keys_the_deployment_sets(
             deployment_params, kwargs.pop(_ALIAS_MARKER_FORWARDED_PARAMS_KWARG, ())
         ),
-        *drop_listed_deployment_settings(deployment_params, router_drop_list),
+        *protected_settings,
     ):
         kwargs.pop(key, None)
     if kwargs.pop(_EFFORT_NONE_TIER_PIN_KWARG, False) and kwargs.get("reasoning_effort") == "none":
@@ -900,7 +901,9 @@ def update_kwargs_with_deployment(
         kwargs[  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
             STREAM_USAGE_INJECTED_FIELD
         ] = True
-    update_kwargs_with_default_litellm_params(shaping, kwargs, metadata_variable_name, caller_only_keys)
+    update_kwargs_with_default_litellm_params(
+        shaping, kwargs, metadata_variable_name, caller_only_keys | protected_settings
+    )
     spared_drop_list: Final = drop_list_keeping_deployment_settings(
         deployment_params,
         kwargs.get("additional_drop_params", deployment_params.get("additional_drop_params")),
