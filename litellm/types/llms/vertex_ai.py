@@ -310,7 +310,6 @@ class GenerationConfig(TypedDict, total=False):
     thinkingConfig: GeminiThinkingConfig
     mediaResolution: str
     speechConfig: SpeechConfig
-    translationConfig: ReadOnly[TranslationConfig]
 
 
 class VertexToolName(str, Enum):

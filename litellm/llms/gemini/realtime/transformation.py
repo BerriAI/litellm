@@ -181,16 +181,17 @@ class _TranslationGenerationConfig(TypedDict, total=False):
 
 def _translation_generation_config(value: object) -> _TranslationGenerationConfig:
     empty: Final[_TranslationGenerationConfig] = {}
-    if not isinstance(value, Mapping):
+    settings: Final = as_str_mapping(value)
+    if settings is None:
         return empty
-    target: Final = value.get("target_language_code", value.get("targetLanguageCode"))
+    target: Final = settings.get("target_language_code", settings.get("targetLanguageCode"))
     if not isinstance(target, str) or not target:
         verbose_logger.warning(
             "Gemini Realtime: translation_config without target_language_code dropped; "
             "live-translate models stream silence without one."
         )
         return empty
-    echo: Final = value.get("echo_target_language", value.get("echoTargetLanguage"))
+    echo: Final = settings.get("echo_target_language", settings.get("echoTargetLanguage"))
     if isinstance(echo, bool):
         with_echo: Final[_TranslationGenerationConfig] = {
             "translationConfig": TranslationConfig(targetLanguageCode=target, echoTargetLanguage=echo)
