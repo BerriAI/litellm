@@ -1980,6 +1980,31 @@ async def test_claude_converse_messages_count_leaves_out_the_adaptive_thinking_a
 
 
 @pytest.mark.asyncio
+async def test_claude_converse_messages_count_sends_the_effort_and_context_management_betas_together() -> None:
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 27}), mantle=(200, {"input_tokens": 1}))
+    spec: Final[dict[str, JsonValue]] = {"edits": [{"type": "clear_tool_uses_20250919"}]}
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use=_OPUS_4_5,
+        messages=MESSAGES,
+        contents=None,
+        deployment={"litellm_params": {**DEPLOYMENT["litellm_params"], "model": f"bedrock/converse/{_OPUS_4_5}"}},
+        request_model=_OPUS_4_5,
+        context_management=CountContextManagement(spec=spec, drop_invalid_edits=False),
+        count_options={"output_config": {"effort": "low"}},
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens) == (False, 27)
+    counted_body: Final = _invoke_body(bedrock.requests[0])
+    betas: Final = counted_body["anthropic_beta"]
+    assert isinstance(betas, list)
+    assert {"context-management-2025-06-27", "effort-2025-11-24"} <= set(betas)
+    assert counted_body["context_management"] == spec
+    assert _thinking_and_effort_sent(counted_body)[1] == "low"
+
+
+@pytest.mark.asyncio
 async def test_claude_converse_messages_count_leaves_room_above_the_thinking_budget() -> None:
     _, counted_body = await _messages_inference_and_count_bodies(
         f"bedrock/converse/{_OPUS_4_1}",
