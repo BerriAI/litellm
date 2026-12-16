@@ -416,5 +416,9 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "bee": {
+    "base_url": "https://api.bee.heossi.com/bee",
+    "api_key_env": "BEE_API_KEY"
   }
 }
