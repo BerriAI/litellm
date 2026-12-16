@@ -115581,6 +115581,14 @@
         "output_cost_per_token": 9.37503e-06,
         "output_cost_per_token_priority": 1.687497e-05,
         "output_dbu_cost_per_token": 0.000133929,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2027-01-12T08:00:00Z",
+                "cache_creation_input_token_cost": 2.34374e-06,
+                "cache_creation_input_token_cost_priority": 4.21876e-06,
+                "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving"
+            }
+        ],
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
         "supported_modalities": [
             "text",
@@ -116537,7 +116545,21 @@
         "supports_sampling_params": false,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2027-03-01T08:00:00Z",
+                "cache_creation_input_token_cost_above_272k_tokens_ultrafast": 0.00012,
+                "cache_creation_input_token_cost_ultrafast": 6e-05,
+                "cache_read_input_token_cost_above_272k_tokens_ultrafast": 4.8e-06,
+                "cache_read_input_token_cost_ultrafast": 2.4e-06,
+                "input_cost_per_token_above_272k_tokens_ultrafast": 9.6e-05,
+                "input_cost_per_token_ultrafast": 4.8e-05,
+                "output_cost_per_token_above_272k_tokens_ultrafast": 0.00036,
+                "output_cost_per_token_ultrafast": 0.00024,
+                "source": "https://aws.amazon.com/bedrock/pricing/"
+            }
+        ]
     },
     "global.openai.gpt-6.2-sol": {
         "cache_creation_input_token_cost": 2.5e-06,
@@ -116623,7 +116645,21 @@
         "supports_sampling_params": false,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2027-03-01T08:00:00Z",
+                "cache_creation_input_token_cost_above_272k_tokens_ultrafast": 0.000132,
+                "cache_creation_input_token_cost_ultrafast": 6.6e-05,
+                "cache_read_input_token_cost_above_272k_tokens_ultrafast": 5.28e-06,
+                "cache_read_input_token_cost_ultrafast": 2.64e-06,
+                "input_cost_per_token_above_272k_tokens_ultrafast": 0.0001056,
+                "input_cost_per_token_ultrafast": 5.28e-05,
+                "output_cost_per_token_above_272k_tokens_ultrafast": 0.000396,
+                "output_cost_per_token_ultrafast": 0.000264,
+                "source": "https://aws.amazon.com/bedrock/pricing/"
+            }
+        ]
     },
     "us.openai.gpt-6.2-sol": {
         "cache_creation_input_token_cost": 2.75e-06,
@@ -116704,7 +116740,21 @@
         "supports_sampling_params": false,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2027-03-01T08:00:00Z",
+                "cache_creation_input_token_cost_above_272k_tokens_ultrafast": 0.00012,
+                "cache_creation_input_token_cost_ultrafast": 6e-05,
+                "cache_read_input_token_cost_above_272k_tokens_ultrafast": 4.8e-06,
+                "cache_read_input_token_cost_ultrafast": 2.4e-06,
+                "input_cost_per_token_above_272k_tokens_ultrafast": 9.6e-05,
+                "input_cost_per_token_ultrafast": 4.8e-05,
+                "output_cost_per_token_above_272k_tokens_ultrafast": 0.00036,
+                "output_cost_per_token_ultrafast": 0.00024,
+                "source": "https://aws.amazon.com/bedrock/pricing/"
+            }
+        ]
     },
     "openai.gpt-6.2-sol": {
         "cache_creation_input_token_cost": 2.5e-06,
@@ -116916,6 +116966,15 @@
         "max_output_tokens": 128000,
         "mode": "responses",
         "output_cost_per_token": 2.5e-06,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2027-05-17T08:00:00Z",
+                "cache_read_input_token_cost": 5e-08,
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 5e-06,
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing"
+            }
+        ],
         "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
         "supported_endpoints": [
             "/v1/responses"
@@ -116934,6 +116993,15 @@
         "max_output_tokens": 128000,
         "mode": "responses",
         "output_cost_per_token": 2.5e-07,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2027-05-17T08:00:00Z",
+                "cache_read_input_token_cost": 1e-08,
+                "input_cost_per_token": 1e-07,
+                "output_cost_per_token": 5e-07,
+                "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing"
+            }
+        ],
         "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
         "supported_endpoints": [
             "/v1/responses"
@@ -134482,6 +134550,14 @@
         "output_cost_per_token": 1.874999e-05,
         "output_cost_per_token_priority": 3.375001e-05,
         "output_dbu_cost_per_token": 0.000267857,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2027-01-12T08:00:00Z",
+                "cache_creation_input_token_cost": 4.68748e-06,
+                "cache_creation_input_token_cost_priority": 8.43752e-06,
+                "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving"
+            }
+        ],
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
         "supported_modalities": [
             "text",
@@ -135071,6 +135147,16 @@
         "output_cost_per_second_1080p": 0.14,
         "output_cost_per_second_480p": 0.034,
         "output_cost_per_second_720p": 0.07,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2027-01-14T00:00:00Z",
+                "output_cost_per_second": 0.28,
+                "output_cost_per_second_1080p": 0.28,
+                "output_cost_per_second_480p": 0.068,
+                "output_cost_per_second_720p": 0.14,
+                "source": "https://fal.ai/models/alibaba/happy-wan/prime/image-to-video"
+            }
+        ],
         "source": "https://fal.ai/models/alibaba/happy-wan/prime/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -135091,6 +135177,16 @@
         "output_cost_per_second_1080p": 0.14,
         "output_cost_per_second_480p": 0.034,
         "output_cost_per_second_720p": 0.07,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2027-01-14T00:00:00Z",
+                "output_cost_per_second": 0.28,
+                "output_cost_per_second_1080p": 0.28,
+                "output_cost_per_second_480p": 0.068,
+                "output_cost_per_second_720p": 0.14,
+                "source": "https://fal.ai/models/alibaba/happy-wan/prime/text-to-video"
+            }
+        ],
         "source": "https://fal.ai/models/alibaba/happy-wan/prime/text-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -135751,6 +135847,16 @@
         "output_cost_per_second_1080p": 0.14,
         "output_cost_per_second_480p": 0.034,
         "output_cost_per_second_720p": 0.07,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2027-01-14T00:00:00Z",
+                "output_cost_per_second": 0.28,
+                "output_cost_per_second_1080p": 0.28,
+                "output_cost_per_second_480p": 0.068,
+                "output_cost_per_second_720p": 0.14,
+                "source": "https://fal.ai/models/alibaba/happy-wan/us/prime/text-to-video"
+            }
+        ],
         "source": "https://fal.ai/models/alibaba/happy-wan/us/prime/text-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -135770,6 +135876,16 @@
         "output_cost_per_second_1080p": 0.14,
         "output_cost_per_second_480p": 0.034,
         "output_cost_per_second_720p": 0.07,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2027-01-14T00:00:00Z",
+                "output_cost_per_second": 0.28,
+                "output_cost_per_second_1080p": 0.28,
+                "output_cost_per_second_480p": 0.068,
+                "output_cost_per_second_720p": 0.14,
+                "source": "https://fal.ai/models/alibaba/happy-wan/us/prime/image-to-video"
+            }
+        ],
         "source": "https://fal.ai/models/alibaba/happy-wan/us/prime/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
