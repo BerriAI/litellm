@@ -75,12 +75,9 @@ def _request_snapshot_safe_to_log(value: object) -> object:
     body: Final = as_str_mapping(snapshot.get("body")) if snapshot is not None else None
     if snapshot is None or body is None:
         return mask_credentials_in_payload(value, _CREDENTIAL_NAMES)
+    request_line: Final = {name: item for name, item in snapshot.items() if name != "body"}
     return {
-        **{
-            name: mask_credentials_in_payload(item, _CREDENTIAL_NAMES)
-            for name, item in snapshot.items()
-            if name != "body"
-        },
+        **(as_str_mapping(mask_credentials_in_payload(request_line, _CREDENTIAL_NAMES)) or {}),
         "body": {
             name: item if name in _RERANK_INPUT else mask_credentials_in_payload(item, _CREDENTIAL_NAMES)
             for name, item in _request_fields_safe_to_log(body).items()

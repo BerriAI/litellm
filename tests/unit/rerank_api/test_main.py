@@ -868,6 +868,7 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
     proxy_server_request: Final = {
         "method": "POST",
         "headers": {"x-api-key": credential, "content-type": "application/json"},
+        "token": credential,
         "body": {
             "model": "rerank",
             "query": "hello",
@@ -900,6 +901,7 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
         "proxy_server_request": {
             "method": "POST",
             "headers": {"x-api-key": masked, "content-type": "application/json"},
+            "token": masked,
             "body": {
                 "model": "rerank",
                 "query": "hello",
