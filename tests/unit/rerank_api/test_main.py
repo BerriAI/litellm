@@ -834,6 +834,41 @@ def test_nvidia_nim_rerank_callbacks_receive_request_params_without_the_provider
     assert recorder.optional_params == {"pre_call": expected_params, event: expected_params}, recorder.optional_params
 
 
+def test_nvidia_nim_rerank_callbacks_receive_no_headers_and_no_nested_credentials(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder: Final = _RerankCallbackParamsRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    respx_mock.post("https://nim.example/v1/ranking").return_value = httpx.Response(
+        200, json={"rankings": [{"index": 0, "logit": 1.0}]}
+    )
+    credential: Final = _runtime_built_credential("nvidia_nim")
+
+    litellm.rerank(
+        model="nvidia_nim/ranking/nvidia/llama-3.2-nv-rerankqa-1b-v2",
+        query="hello",
+        documents=["hello", "world"],
+        api_key=credential,
+        api_base="https://nim.example",
+        extra_headers={"x-gateway-auth": credential},
+        extra_body={"priority": "high", "apiKey": credential, "upstreams": [{"name": "a", "access_token": credential}]},
+        apikey=credential,
+    )
+
+    deadline: Final = datetime.now().timestamp() + 10
+    while "success" not in recorder.optional_params and datetime.now().timestamp() < deadline:
+        threading.Event().wait(0.01)
+    expected_params: Final = {
+        "query": "hello",
+        "documents": ["hello", "world"],
+        "return_documents": True,
+        "extra_body": {"priority": "high", "upstreams": [{"name": "a"}]},
+    }
+    assert recorder.optional_params == {"pre_call": expected_params, "success": expected_params}, (
+        recorder.optional_params
+    )
+
+
 @pytest.mark.parametrize("credentials_param", ["vertex_credentials", "vertex_ai_credentials"])
 def test_vertex_ai_rerank_callbacks_receive_request_params_without_vertex_credentials(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, credentials_param: str
