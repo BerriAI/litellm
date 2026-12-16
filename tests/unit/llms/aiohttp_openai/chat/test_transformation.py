@@ -117,3 +117,56 @@ async def test_transform_response_does_not_invent_a_served_tier_when_omitted() -
     serialized: Final = TypeAdapter(dict[str, object]).validate_json(response.model_dump_json())
 
     assert "service_tier" not in serialized
+
+
+_CHOICES: Final = [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Hi"}}]
+
+
+async def test_transform_response_forwards_the_provider_usage_with_its_token_details() -> None:
+    provider_usage: Final = {
+        "completion_tokens": 50,
+        "prompt_tokens": 1095,
+        "total_tokens": 1145,
+        "prompt_tokens_details": {"cached_tokens": 1088},
+        "completion_tokens_details": {"reasoning_tokens": 4},
+    }
+
+    response: Final = await _transform({"id": "chatcmpl-1", "choices": _CHOICES, "usage": provider_usage})
+    serialized: Final = TypeAdapter(dict[str, object]).validate_json(response.model_dump_json(exclude_none=True))
+
+    assert serialized["usage"] == provider_usage
+
+
+async def test_transform_response_forwards_usage_together_with_the_served_tier() -> None:
+    response: Final = await _transform(
+        {
+            "id": "chatcmpl-1",
+            "choices": _CHOICES,
+            "service_tier": "flex",
+            "usage": {"completion_tokens": 2, "prompt_tokens": 3, "total_tokens": 5},
+        }
+    )
+    serialized: Final = TypeAdapter(dict[str, object]).validate_json(response.model_dump_json(exclude_none=True))
+
+    assert serialized["service_tier"] == "flex"
+    assert serialized["usage"] == {"completion_tokens": 2, "prompt_tokens": 3, "total_tokens": 5}
+
+
+async def test_transform_response_reads_null_token_counts_as_zero() -> None:
+    response: Final = await _transform(
+        {
+            "id": "chatcmpl-1",
+            "choices": _CHOICES,
+            "usage": {"completion_tokens": None, "prompt_tokens": None, "total_tokens": None},
+        }
+    )
+    serialized: Final = TypeAdapter(dict[str, object]).validate_json(response.model_dump_json(exclude_none=True))
+
+    assert serialized["usage"] == {"completion_tokens": 0, "prompt_tokens": 0, "total_tokens": 0}
+
+
+@pytest.mark.parametrize("body", [{"id": "chatcmpl-1", "choices": _CHOICES}, {"choices": _CHOICES, "usage": None}])
+async def test_transform_response_reports_no_usage_when_the_provider_sends_none(body: object) -> None:
+    response: Final = await _transform(body)
+
+    assert "usage" not in response.model_dump()

@@ -37,6 +37,8 @@ struct ScriptedHost {
     deferred: bool,
     /// [`Served::tracks_usage`] on every success.
     tracks_usage: Option<bool>,
+    /// [`Served::cached_tokens`] on every success.
+    cached_tokens: u64,
     /// Refuse every fallback chain with a dict target.
     refuses_dict_targets: bool,
     /// Every fallback check raises this exception class, as a host's sync check does.
@@ -269,6 +271,7 @@ impl RouterHost for ScriptedHost {
             None => Ok(Served {
                 deferred: self.deferred,
                 tracks_usage: self.tracks_usage,
+                cached_tokens: self.cached_tokens,
                 ..Served::new(attempt.deployment.id.clone(), 10)
             }),
         }
@@ -557,6 +560,27 @@ fn over_every_tpm_limit() -> AttemptError {
     failed.classes = [
         "RequestOverDeploymentTpmError".into(),
         "RateLimitError".into(),
+    ]
+    .into();
+    failed
+}
+
+fn image_refusal() -> AttemptError {
+    let mut failed = failure(FailureKind::Declined, 400);
+    failed.classes = [
+        "ImageRefusalError".into(),
+        "ContentPolicyViolationError".into(),
+        "BadRequestError".into(),
+    ]
+    .into();
+    failed
+}
+
+fn unserved_image() -> AttemptError {
+    let mut failed = failure(FailureKind::Declined, 422);
+    failed.classes = [
+        "UnservedImageError".into(),
+        "UnprocessableEntityError".into(),
     ]
     .into();
     failed
@@ -2627,6 +2651,8 @@ async fn a_num_retries_that_raises_leaves_a_context_window_error_standing(config
 #[case::agentic_followup(agentic_followup())]
 #[case::over_every_tpm_limit(over_every_tpm_limit())]
 #[case::follow_up_to_a_provider_held_response(follow_up_to_a_provider_held_response())]
+#[case::image_refusal(image_refusal())]
+#[case::unserved_image(unserved_image())]
 #[tokio::test]
 async fn a_failure_no_retry_clears_is_not_retried_but_still_falls_back(
     config: RouterConfig,
@@ -2774,6 +2800,8 @@ async fn a_provider_held_follow_up_falls_back_without_fallback_on_unsupported_pa
 #[rstest]
 #[case::agentic_followup(agentic_followup())]
 #[case::over_every_tpm_limit(over_every_tpm_limit())]
+#[case::image_refusal(image_refusal())]
+#[case::unserved_image(unserved_image())]
 #[tokio::test]
 async fn a_failure_no_retry_clears_skips_the_retry_policy_lookup(
     config: RouterConfig,
@@ -5070,6 +5098,97 @@ async fn a_dict_target_without_a_model_serves_the_group_that_failed_again(config
     );
 }
 
+#[rstest]
+#[case::the_routers_content_policy_list(
+    json!({"content_policy_fallbacks": [{"primary": [{"model": "primary", "_target_order": 2}]}]}),
+    None,
+    FailureKind::ContentPolicyViolation,
+    "p2"
+)]
+#[case::the_routers_context_window_list(
+    json!({"context_window_fallbacks": [{"primary": [{"model": "primary", "_target_order": 2}]}]}),
+    None,
+    FailureKind::ContextWindowExceeded,
+    "p2"
+)]
+#[case::a_router_target_without_an_order(
+    json!({"content_policy_fallbacks": [{"primary": [{"model": "primary", "temperature": 0.5}]}]}),
+    None,
+    FailureKind::ContentPolicyViolation,
+    "p1"
+)]
+#[case::a_list_the_request_passed(
+    json!({}),
+    Some(json!([{"primary": [{"model": "primary", "_target_order": 2}]}])),
+    FailureKind::ContentPolicyViolation,
+    "p1"
+)]
+#[tokio::test]
+async fn a_dict_target_pins_its_order_level_only_from_the_routers_own_lists(
+    #[case] settings: Value,
+    #[case] passed: Option<Value>,
+    #[case] kind: FailureKind,
+    #[case] served_by: &str,
+) {
+    let host = Arc::new(ScriptedHost::failing("primary", vec![failure(kind, 400)]));
+    let mut dynamic = json!({"num_retries": 0});
+    dynamic
+        .as_object_mut()
+        .unwrap()
+        .extend(settings.as_object().unwrap().clone());
+    let router = router(tiers(true), dynamic, host.clone());
+    let request = RouterRequest {
+        content_policy_fallbacks: passed.map(|list| Some(fallback_list(list))),
+        ..request()
+    };
+    let response = router.call(Op::from("acompletion"), request).await.unwrap();
+    assert_eq!(
+        (response.model_group.as_str(), response.attempted_fallbacks),
+        ("primary", 1)
+    );
+    assert_eq!(host.selected(), ["p1", served_by]);
+}
+
+#[rstest]
+#[case::the_routers_list(json!({"fallbacks": [{"primary": [{"model": "backup", "_target_order": 2}]}]}), None, "b2")]
+#[case::a_list_the_request_passed(
+    json!({}),
+    Some(json!([{"primary": [{"model": "backup", "_target_order": 2}]}])),
+    "b1"
+)]
+#[tokio::test]
+async fn a_regular_fallback_dict_target_pins_its_order_level_only_from_the_routers_own_list(
+    #[case] settings: Value,
+    #[case] passed: Option<Value>,
+    #[case] served_by: &str,
+) {
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/p1"}, "model_info": {"id": "p1"}},
+            {"model_name": "backup", "litellm_params": {"model": "anthropic/b1", "order": 1}, "model_info": {"id": "b1"}},
+            {"model_name": "backup", "litellm_params": {"model": "anthropic/b2", "order": 2}, "model_info": {"id": "b2"}},
+        ]
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost::failing("primary", vec![server_error()]));
+    let mut dynamic = json!({"num_retries": 0});
+    dynamic
+        .as_object_mut()
+        .unwrap()
+        .extend(settings.as_object().unwrap().clone());
+    let router = router(config, dynamic, host.clone());
+    let request = RouterRequest {
+        fallbacks: passed.map(|list| Some(fallback_list(list))),
+        ..request()
+    };
+    let response = router.call(Op::from("acompletion"), request).await.unwrap();
+    assert_eq!(
+        (response.model_group.as_str(), response.attempted_fallbacks),
+        ("backup", 1)
+    );
+    assert_eq!(host.selected(), ["p1", served_by]);
+}
+
 fn weighted_failover() -> RouterConfig {
     serde_json::from_value(json!({
         "model_list": [
@@ -6063,6 +6182,85 @@ async fn a_streams_tokens_count_once_the_host_reports_its_end() {
         refusal(after).3,
         "Model rate limit exceeded. TPM limit=10, current usage=10"
     );
+}
+
+/// The minute and day tokens the rate limit check holds for `p1`, and the minute tokens the
+/// router's own usage holds for it.
+async fn counted_tokens(hosted: &Hosted) -> (Option<f64>, Option<f64>, u64) {
+    let host = &hosted.host;
+    let minute = host
+        .cache
+        .limit_usage(&limit_counter(LimitKind::Tpm, "10-00"), 1000.0)
+        .await
+        .unwrap();
+    let day = host
+        .cache
+        .limit_usage(&limit_counter(LimitKind::Tpd, "2026-01-01"), 1000.0)
+        .await
+        .unwrap();
+    let deployment = hosted.router.registry().deployment("p1").unwrap();
+    let (usage, _) = hosted
+        .health()
+        .read_minute_usage(&deployment)
+        .await
+        .unwrap();
+    (minute, day, usage)
+}
+
+/// Each success uses 10 tokens, 8 of them read from the provider's cache.
+#[rstest]
+#[case::unset_counts_cache_reads(json!({"tpm": 1000}), (Some(10.0), Some(10.0), 10))]
+#[case::true_counts_cache_reads(
+    json!({"tpm": 1000, "tpm_counts_cached_tokens": true}),
+    (Some(10.0), Some(10.0), 10)
+)]
+#[case::false_leaves_cache_reads_out_of_the_minute_alone(
+    json!({"tpm": 1000, "tpm_counts_cached_tokens": false}),
+    (Some(2.0), Some(10.0), 2)
+)]
+#[tokio::test]
+async fn tpm_counts_cached_tokens_decides_whether_cache_reads_count_against_the_minute(
+    #[case] limits: Value,
+    #[case] counted: (Option<f64>, Option<f64>, u64),
+) {
+    let host = Arc::new(ScriptedHost {
+        cached_tokens: 8,
+        ..ScriptedHost::default()
+    });
+    let router = rate_limiting(limits, true, host.clone());
+
+    router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+
+    assert_eq!(counted_tokens(&router).await, counted);
+}
+
+#[rstest]
+#[case::unset_counts_cache_reads(json!({"tpm": 1000}), (Some(10.0), Some(10.0), 10))]
+#[case::false_leaves_cache_reads_out_of_the_minute_alone(
+    json!({"tpm": 1000, "tpm_counts_cached_tokens": false}),
+    (Some(2.0), Some(10.0), 2)
+)]
+#[tokio::test]
+async fn a_streams_cache_reads_follow_tpm_counts_cached_tokens_once_the_host_reports_its_end(
+    #[case] limits: Value,
+    #[case] counted: (Option<f64>, Option<f64>, u64),
+) {
+    let host = Arc::new(ScriptedHost::default());
+    let router = rate_limiting(limits, true, host.clone());
+    let report = SuccessReport {
+        cached_tokens: 8.0,
+        ..SuccessReport::default()
+    };
+
+    router
+        .report_success("p1", 10.0, 0.0, report)
+        .await
+        .unwrap();
+
+    assert_eq!(counted_tokens(&router).await, counted);
 }
 
 #[tokio::test]

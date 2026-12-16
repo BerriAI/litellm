@@ -54,11 +54,18 @@ from litellm.litellm_core_utils.token_counter import (
     messages_reach_token_count,
     offload_token_count,
     openai_tokenizer_encoding,
+    split_embedding_input_tokens,
 )
 from litellm.litellm_core_utils.token_counter import token_counter as token_counter_new
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam
-from litellm.types.utils import SelectTokenizerResponse
+from litellm.types.utils import (
+    ChatCompletionCustomToolCallPayload,
+    ChatCompletionMessageCustomToolCall,
+    ChatCompletionMessageToolCall,
+    Function,
+    SelectTokenizerResponse,
+)
 from tests.large_text import text
 from tests.unit.litellm_core_utils.event_loop_lag import (
     assert_loop_stayed_free,
@@ -148,14 +155,13 @@ def test_token_counter_counts_with_a_custom_openai_tokenizer_encoding():
 
 
 @pytest.mark.parametrize("model", ["gpt-5.6-luna", "openai/gpt-5.6-luna", "azure/gpt-5.6-luna"])
-def test_a_selected_tokenizer_never_overrides_an_openai_models_own_encoding(model: str):
+def test_a_custom_openai_tokenizer_never_overrides_an_openai_models_own_encoding(model: str):
     japanese: Final = "日本語のテキストを数えます。" * 50
     own_encoding: Final = openai_tokenizer_encoding(model)
-    selected: Final = litellm.utils.select_tokenizer(model)
-    assert selected["type"] == "openai_tokenizer"
-    assert len(own_encoding.encode(japanese)) != len(selected["tokenizer"].encode(japanese))
+    other: Final = {"type": "openai_tokenizer", "tokenizer": tiktoken.get_encoding("cl100k_base")}
+    assert len(own_encoding.encode(japanese)) != len(other["tokenizer"].encode(japanese))
 
-    assert token_counter_new(model=model, custom_tokenizer=selected, text=japanese) == token_counter_new(
+    assert token_counter_new(model=model, custom_tokenizer=other, text=japanese) == token_counter_new(
         model=model, text=japanese
     )
 
@@ -446,6 +452,234 @@ def test_token_counter_legacy_function_call_counts_arguments():
         f"got function_call={fc_tokens}, tool_calls={tc_tokens}"
     )
     assert fc_tokens > 500, f"4000-char arguments payload must contribute real tokens, got {fc_tokens}"
+
+
+def _tool_call_turn(tool_call: object) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "run the code"},
+        {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "done"},
+    ]
+
+
+_CUSTOM_CODE = "print('hello world from a custom tool')\n" * 50
+
+
+@pytest.mark.parametrize(
+    "custom_call",
+    (
+        {"id": "call_1", "type": "custom", "custom": {"name": "code_exec", "input": _CUSTOM_CODE}},
+        {"id": "call_1", "type": "custom", "function": None, "custom": {"name": "code_exec", "input": _CUSTOM_CODE}},
+        {"id": "call_1", "custom": {"name": "code_exec", "input": _CUSTOM_CODE}},
+    ),
+    ids=("typed", "sdk-shaped-null-function", "typeless"),
+)
+def test_token_counter_custom_tool_call_counts_input_like_function_arguments(custom_call: dict[str, object]):
+    custom_tokens = token_counter(model="gpt-4o", messages=_tool_call_turn(custom_call))
+    function_tokens = token_counter(
+        model="gpt-4o",
+        messages=_tool_call_turn(
+            {"id": "call_1", "type": "function", "function": {"name": "code_exec", "arguments": _CUSTOM_CODE}}
+        ),
+    )
+
+    assert custom_tokens == function_tokens, (
+        f"custom tool call input must count like function arguments, got {custom_tokens} vs {function_tokens}"
+    )
+    assert custom_tokens > 300, f"custom tool call input must contribute real tokens, got {custom_tokens}"
+
+
+_FUNCTION_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "code_exec", "arguments": _CUSTOM_CODE}}
+
+
+@pytest.mark.parametrize(
+    "call_with_function_payload",
+    (
+        {**_FUNCTION_CALL, "custom": {}},
+        {"id": "call_1", "function": _FUNCTION_CALL["function"], "custom": {}},
+        {"id": "call_1", "type": "custom", "function": _FUNCTION_CALL["function"], "custom": {"name": "code_exec"}},
+    ),
+    ids=("function-typed-stray-custom", "typeless-stray-custom", "custom-typed-with-function"),
+)
+def test_token_counter_tool_call_carrying_a_function_payload_counts_its_arguments(
+    call_with_function_payload: dict[str, object],
+):
+    assert token_counter(model="gpt-4o", messages=_tool_call_turn(call_with_function_payload)) == token_counter(
+        model="gpt-4o", messages=_tool_call_turn(_FUNCTION_CALL)
+    )
+
+
+@pytest.mark.parametrize(
+    "text_call",
+    (
+        {"id": "call_1", "type": "function", "function": _CUSTOM_CODE},
+        {"id": "call_1", "type": "custom", "custom": _CUSTOM_CODE},
+    ),
+    ids=("function", "custom"),
+)
+def test_token_counter_counts_a_plain_text_tool_call_payload_by_its_text(text_call: dict[str, object]):
+    assert token_counter(model="gpt-4o", messages=_tool_call_turn(text_call)) == token_counter(
+        model="gpt-4o", messages=_tool_call_turn(_FUNCTION_CALL)
+    )
+
+
+_CUSTOM_CALL: Final = {"id": "call_1", "type": "custom", "custom": {"name": "code_exec", "input": _CUSTOM_CODE}}
+
+
+@pytest.mark.parametrize(
+    "call_with_custom_input",
+    (
+        {**_CUSTOM_CALL, "function": {}},
+        {**_CUSTOM_CALL, "type": "function"},
+    ),
+    ids=("custom-typed-empty-function", "function-typed-custom-only"),
+)
+def test_token_counter_counts_the_custom_input_of_a_call_whatever_else_it_carries(
+    call_with_custom_input: dict[str, object],
+):
+    assert token_counter(model="gpt-4o", messages=_tool_call_turn(call_with_custom_input)) == token_counter(
+        model="gpt-4o", messages=_tool_call_turn(_CUSTOM_CALL)
+    )
+
+
+def test_token_counter_counts_both_payloads_of_a_call_carrying_both():
+    both, neither, custom_only, function_only = (
+        token_counter(model="gpt-4o", messages=_tool_call_turn(call))
+        for call in (
+            {**_CUSTOM_CALL, "function": _FUNCTION_CALL["function"]},
+            {**_FUNCTION_CALL, "function": {"name": "code_exec", "arguments": ""}},
+            _CUSTOM_CALL,
+            _FUNCTION_CALL,
+        )
+    )
+
+    assert both - neither == (custom_only - neither) + (function_only - neither)
+
+
+@pytest.mark.parametrize(
+    ("sdk_call", "dict_call"),
+    (
+        (
+            ChatCompletionMessageToolCall(
+                id="call_1", type="function", function=Function(name="code_exec", arguments=_CUSTOM_CODE)
+            ),
+            {"id": "call_1", "type": "function", "function": {"name": "code_exec", "arguments": _CUSTOM_CODE}},
+        ),
+        (
+            ChatCompletionMessageCustomToolCall(
+                id="call_1", custom=ChatCompletionCustomToolCallPayload(name="code_exec", input=_CUSTOM_CODE)
+            ),
+            {"id": "call_1", "type": "custom", "custom": {"name": "code_exec", "input": _CUSTOM_CODE}},
+        ),
+        (
+            {"id": "call_1", "type": "function", "function": Function(name="code_exec", arguments=_CUSTOM_CODE)},
+            {"id": "call_1", "type": "function", "function": {"name": "code_exec", "arguments": _CUSTOM_CODE}},
+        ),
+    ),
+    ids=("function", "custom", "dict-holding-function-object"),
+)
+def test_token_counter_counts_reused_sdk_tool_call_objects_like_their_dicts(
+    sdk_call: object, dict_call: dict[str, object]
+):
+    sdk_tokens = token_counter(model="gpt-4o", messages=_tool_call_turn(sdk_call))
+
+    assert sdk_tokens == token_counter(model="gpt-4o", messages=_tool_call_turn(dict_call))
+    assert sdk_tokens > 300, f"a reused SDK tool call must contribute its payload tokens, got {sdk_tokens}"
+
+
+@pytest.mark.parametrize(
+    ("null_call", "empty_call"),
+    (
+        (
+            {"id": "call_1", "type": "custom", "custom": None},
+            {"id": "call_1", "type": "custom", "custom": {"name": "code_exec", "input": ""}},
+        ),
+        (
+            {"id": "call_1", "type": "function", "function": None},
+            {"id": "call_1", "type": "function", "function": {"name": "code_exec", "arguments": ""}},
+        ),
+    ),
+    ids=("custom", "function"),
+)
+def test_token_counter_null_tool_call_payload_counts_as_empty_call(
+    null_call: dict[str, object], empty_call: dict[str, object]
+):
+    assert token_counter(model="gpt-4o", messages=_tool_call_turn(null_call)) == token_counter(
+        model="gpt-4o", messages=_tool_call_turn(empty_call)
+    )
+
+
+def test_token_counter_rejects_tool_call_without_function_or_custom_payload():
+    with pytest.raises(ValueError, match="must contain a function or custom key"):
+        token_counter(model="gpt-4o", messages=_tool_call_turn({"id": "call_1", "type": "function"}))
+
+
+def test_token_counter_counts_custom_tool_definition_description_and_grammar():
+    messages = [{"role": "user", "content": "run the code"}]
+    grammar = "start: " + " | ".join(f'"command_{index}"' for index in range(100))
+
+    def custom_tool(**fields: object) -> dict[str, object]:
+        return {"type": "custom", "custom": {"name": "code_exec", **fields}}
+
+    no_tools = token_counter(model="gpt-4o", messages=messages)
+    bare = token_counter(model="gpt-4o", messages=messages, tools=[custom_tool()])
+    described = token_counter(
+        model="gpt-4o",
+        messages=messages,
+        tools=[
+            custom_tool(
+                description="Runs one shell command",
+                format={"type": "grammar", "grammar": {"syntax": "lark", "definition": grammar}},
+            )
+        ],
+    )
+
+    assert bare > no_tools, f"a custom tool's name must count, got {bare} vs {no_tools} without tools"
+    assert described - bare > 300, f"description and grammar must count, got {described} vs {bare} bare"
+
+
+@pytest.mark.parametrize("type_field", ({"type": "function"}, {}), ids=("function-typed", "typeless"))
+def test_token_counter_counts_a_flat_function_tool_with_a_stray_custom_key_like_without_it(
+    type_field: dict[str, str],
+) -> None:
+    messages = [{"role": "user", "content": "run the code"}]
+    flat_tool = {
+        **type_field,
+        "name": "code_exec",
+        "description": "Runs one shell command",
+        "parameters": {
+            "type": "object",
+            "properties": {f"arg_{index}": {"type": "string", "description": "A command flag"} for index in range(40)},
+        },
+    }
+
+    assert token_counter(model="gpt-4o", messages=messages, tools=[{**flat_tool, "custom": {}}]) == token_counter(
+        model="gpt-4o", messages=messages, tools=[flat_tool]
+    )
+
+
+def test_token_counter_counts_responses_shaped_custom_tool_like_the_chat_shape():
+    messages = [{"role": "user", "content": "run the code"}]
+    grammar = "start: " + " | ".join(f'"command_{index}"' for index in range(100))
+    chat_tool = {
+        "type": "custom",
+        "custom": {
+            "name": "code_exec",
+            "description": "Runs one shell command",
+            "format": {"type": "grammar", "grammar": {"syntax": "lark", "definition": grammar}},
+        },
+    }
+    responses_tool = {
+        "type": "custom",
+        "name": "code_exec",
+        "description": "Runs one shell command",
+        "format": {"type": "grammar", "syntax": "lark", "definition": grammar},
+    }
+
+    chat_count = token_counter(model="gpt-4o", messages=messages, tools=[chat_tool])
+
+    assert token_counter(model="gpt-4o", messages=messages, tools=[responses_tool]) == chat_count
+    assert token_counter(model="gpt-4o", messages=messages, tools=[{**responses_tool, "custom": {}}]) == chat_count
 
 
 @pytest.mark.parametrize(
@@ -961,6 +1195,7 @@ def test_token_counter_counts_anthropic_tool_choices_like_openai_choices(
         {**_anthropic_tool(_WEATHER_FUNCTION), "strict": True},
         {**_anthropic_tool(_WEATHER_FUNCTION), "defer_loading": True, "input_examples": [{"location": "Paris"}]},
         {**_anthropic_tool(_WEATHER_FUNCTION), "custom": {"eager_input_streaming": True}},
+        {**_anthropic_tool(_WEATHER_FUNCTION), "type": "custom", "custom": {"eager_input_streaming": True}},
         _anthropic_tool(_WEB_SEARCH_FUNCTION),
     ],
 )
@@ -3792,6 +4027,120 @@ def test_image_estimate_uses_model_resolution_and_detail(
     assert estimate_image_tokens(model, _png_data_url(width, height), detail) == expected
 
 
+# Billed tokens measured 2026-12-11: api.cohere.com /v2/embed meta.billed_units.image_tokens, Bedrock
+# InvokeModel's x-amzn-bedrock-input-token-count header, and Azure AI Foundry /models/images/embeddings
+# usage.prompt_tokens, for one image per request
+@pytest.mark.parametrize(
+    ("model", "width", "height", "billed"),
+    [
+        ("cohere/embed-v4.0", 20, 20, 6),
+        ("cohere/embed-v4.0", 15, 30, 8),
+        ("cohere/embed-v4.0", 12, 70, 7),
+        ("cohere/embed-v4.0", 100, 100, 18),
+        ("cohere/embed-v4.0", 640, 640, 531),
+        ("cohere/embed-v4.0", 1000, 750, 974),
+        ("cohere/embed-v4.0", 30, 500, 20),
+        ("cohere/embed-v4.0", 3000, 200, 751),
+        ("cohere/embed-v4.0", 1700, 1400, 3052),
+        ("cohere/embed-v4.0", 1569, 1566, 3082),
+        ("cohere/embed-v4.0", 4000, 3000, 3074),
+        ("embed-v4.0", 1024, 1024, 1371),
+        ("cohere/embed-v5.0-pro", 40, 40, 6),
+        ("cohere/embed-v5.0-pro", 25, 45, 8),
+        ("cohere/embed-v5.0-fast", 50, 30, 10),
+        ("cohere/embed-v5.0-pro", 100, 100, 11),
+        ("cohere/embed-v5.0-pro", 30, 500, 18),
+        ("cohere/embed-v5.0-pro", 1700, 1400, 2334),
+        ("cohere/embed-v5.0-pro", 4000, 3000, 2354),
+        ("cohere/embed-v5.0-fast", 3000, 200, 568),
+        ("cohere/embed-v5.0-fast", 1569, 1566, 2356),
+        ("bedrock/cohere.embed-v4:0", 40, 40, 24),
+        ("bedrock/cohere.embed-v4:0", 1000, 750, 3819),
+        ("bedrock/cohere.embed-v4:0", 1568, 1568, 12301),
+        ("bedrock/cohere.embed-v4:0", 2000, 1500, 12051),
+        ("bedrock/us.cohere.embed-v4:0", 640, 640, 2082),
+        ("bedrock/us.cohere.embed-v4:0", 3000, 200, 2944),
+        ("cohere/embed-v4.0", 70, 70, 11),
+        ("cohere/embed-v4.0", 350, 350, 171),
+        ("cohere/embed-v4.0", 1078, 630, 899),
+        ("cohere/embed-v4.0", 294, 1022, 409),
+        ("cohere/embed-v4.0", 1582, 1540, 3137),
+        ("cohere/embed-v5.0-pro", 1280, 720, 922),
+        ("cohere/embed-v5.0-fast", 400, 400, 173),
+        ("bedrock/cohere.embed-v4:0", 350, 350, 671),
+        ("bedrock/cohere.embed-v4:0", 1022, 1022, 5375),
+        ("azure_ai/embed-v-4-0", 640, 640, 2082),
+        ("azure_ai/embed-v-4-0", 12, 70, 28),
+        ("azure_ai/embed-v-4-0", 1078, 630, 3525),
+        ("azure_ai/embed-v-4-0", 1582, 1540, 12298),
+        ("azure_ai/embed-v-4-0", 4000, 3000, 12051),
+    ],
+)
+def test_cohere_embed_image_estimate_matches_the_billed_tokens(model: str, width: int, height: int, billed: int) -> None:
+    assert estimate_image_tokens(model, _png_data_url(width, height)) == billed
+
+
+@pytest.mark.parametrize("model", ["cohere/embed-v4.0", "cohere/embed-v5.0-fast", "bedrock/cohere.embed-v4:0"])
+@pytest.mark.parametrize(("width", "height"), [(100_000, 10), (10, 100_000), (65_535, 65_535), (2, 2)])
+def test_cohere_embed_image_estimate_stays_between_the_smallest_image_and_the_unknown_size_ceiling(
+    model: str, width: int, height: int
+) -> None:
+    estimate: Final = estimate_image_tokens(model, _png_data_url(width, height))
+    assert estimate_image_tokens(model, _png_data_url(1, 1)) <= estimate
+    assert estimate <= estimate_image_tokens(model, "https://image.invalid/photo.png")
+
+
+# Measured 2026-12-11 with one request holding a 640x640 and a 1000x750 image. Bedrock rounds the batch total once,
+# so the per-image estimate may run one token over per image
+@pytest.mark.parametrize(
+    ("backend", "billed"),
+    [("cohere/embed-v4.0", 1505), ("bedrock/us.cohere.embed-v4:0", 5900), ("azure_ai/embed-v-4-0", 5900)],
+    ids=["cohere", "bedrock", "azure_ai"],
+)
+def test_cohere_image_embedding_batch_reserves_its_billed_image_tokens(backend: str, billed: int) -> None:
+    images: Final = [_png_data_url(640, 640), _png_data_url(1000, 750)]
+    _, media_tokens = split_embedding_input_tokens(images, lambda: (backend,))
+    assert billed <= media_tokens <= billed + len(images)
+
+
+def _jpeg_640(exif: bytes = b"", icc_profile: bytes = b"") -> bytes:
+    buffer: Final = io.BytesIO()
+    Image.new("RGB", (640, 640)).save(buffer, "JPEG", exif=exif, icc_profile=icc_profile)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("model", ["bedrock/cohere.embed-v4:0", "cohere/embed-v5.0-pro", "claude-haiku-5-5", "gpt-4o"])
+@pytest.mark.parametrize(
+    "jpeg",
+    [
+        _jpeg_640(exif=b"Exif\x00\x00" + bytes(60_000)),
+        _jpeg_640(icc_profile=bytes(200_000)),
+        _jpeg_640().replace(b"\xff\xc0", b"\xff\xff\xff\xc0", 1),
+        b"\xff\xd8" + b"\xff\xfe\x00\x02" * 5_000 + _jpeg_640()[2:],
+    ],
+    ids=["large-exif", "large-icc-profile", "fill-bytes-before-frame", "many-segments-before-frame"],
+)
+def test_image_estimate_reads_the_jpeg_size_past_its_metadata(model: str, jpeg: bytes) -> None:
+    data_url: Final = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
+    assert estimate_image_tokens(model, data_url) == estimate_image_tokens(model, _png_data_url(640, 640))
+
+
+@pytest.mark.parametrize(
+    "jpeg",
+    [
+        b"\xff\xd8\xff\xe0\x00\x10" + bytes(14) + b"\x00\xc0\x00\x11\x08\x02\x80\x02\x80" + bytes(32),
+        b"\xff\xd8" + b"\xff" * 52_000 + _jpeg_640()[2:],
+        b"\xff\xd8\xff\xe1\xff\xff" + bytes(65_533) + b"\xff\xfe\x00\x02" * 1_100 + _jpeg_640()[2:],
+        b"\xff\xd8\xff\xe0\x00\x10" + bytes(16),
+    ],
+    ids=["broken-marker-chain", "fill-bytes-past-the-header", "too-many-markers-past-the-header", "truncated"],
+)
+def test_image_estimate_reserves_the_unknown_size_ceiling_for_an_unreadable_jpeg(jpeg: bytes) -> None:
+    data_url: Final = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
+    unknown_size: Final = estimate_image_tokens("cohere/embed-v4.0", "https://image.invalid/photo.png")
+    assert estimate_image_tokens("cohere/embed-v4.0", data_url) == unknown_size
+
+
 @pytest.mark.parametrize(
     ("models", "fallback", "expected_model"),
     [
@@ -3812,6 +4161,14 @@ def test_image_estimate_uses_model_resolution_and_detail(
         (("azure_ai/claude-haiku-5-5",), None, "claude-haiku-5-5"),
         (("anthropic/claude-haiku-5-5", "openai/gpt-4o"), "gpt-4o-mini", "claude-haiku-5-5"),
         (("other/claude-haiku-5-5",), None, "unregistered-model"),
+        (("bedrock/global.cohere.embed-v4:0",), None, "bedrock/cohere.embed-v4:0"),
+        (("eu.cohere.embed-v4:0",), "cohere/embed-v4.0", "bedrock/cohere.embed-v4:0"),
+        (("cohere/embed-v4.0", "bedrock/cohere.embed-v4:0"), None, "bedrock/cohere.embed-v4:0"),
+        (("unknown",), "cohere/embed-v5.0-fast", "cohere/embed-v5.0-fast"),
+        (("other/embed-v4.0",), None, "unregistered-model"),
+        (("cohere/embed-v4.0",), "eu", "cohere/embed-v4.0"),
+        (("gpt-4o-mini",), "global", "gpt-4o-mini"),
+        (("unknown",), "us", "unregistered-model"),
     ],
 )
 def test_image_estimate_prefers_each_backend_policy_over_the_requested_model(
@@ -3831,6 +4188,8 @@ def test_image_estimate_prefers_each_backend_policy_over_the_requested_model(
         ("gpt-4o", "original"),
         ("gpt-5.2", "original"),
         ("gpt-6-astra", "invalid"),
+        ("cohere/embed-english-v3.0", "auto"),
+        ("bedrock/cohere.embed-multilingual-v3", "auto"),
     ],
 )
 def test_image_estimate_preserves_default_when_policy_is_unavailable(model: str, detail: str) -> None:
@@ -3851,7 +4210,7 @@ def test_image_estimate_preserves_default_when_policy_is_unavailable(model: str,
     ],
 )
 # Accepted patch limits verified 2026-10-28: https://developers.openai.com/api/docs/guides/images-vision
-# and https://platform.claude.com/docs/en/build-with-claude/vision
+# and https://platform.claude.com/docs/en/build-with-claude/vision. Cohere's largest bills measured 2026-12-11
 @pytest.mark.parametrize(
     ("model", "detail", "bound"),
     [
@@ -3860,6 +4219,8 @@ def test_image_estimate_preserves_default_when_policy_is_unavailable(model: str,
         ("gpt-6-astra", "auto", 36000),
         ("claude-haiku-5-5", "auto", 4784),
         ("claude-haiku-4-5", "auto", 1568),
+        ("cohere/embed-v4.0", "auto", 3138),
+        ("bedrock/cohere.embed-v4:0", "auto", 12301),
     ],
 )
 def test_image_estimate_uses_bounded_fallback_without_fetching_media(

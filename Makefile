@@ -5,7 +5,7 @@
 	test-unit-integrations test-unit-core-utils test-unit-other test-unit-root \
 	test-proxy-unit-a test-proxy-unit-b test-integration test-unit-helm \
 	test-rust-extension rust-sqlx-prepare lint-rust-clippy \
-	info lint lint-inner lint-dev lint-checks format \
+	info lint lint-inner lint-dev lint-checks check-light format \
 	lint-basedpyright lint-e2e-basedpyright lint-type-discipline \
 	lint-ruff-strict lint-gate lint-test-quality lint-openapi-docs \
 	install-dev install-proxy-dev install-test-deps install-hooks \
@@ -16,7 +16,7 @@
 help:
 	@echo "Available commands:"
 	@echo "  make bootstrap          - Provision a fresh clone/worktree"
-	@echo "  make run-proxy          - Install the proxy dependencies and start the local LiteLLM proxy with config.yaml and .env if present (more flags: ARGS=\"--reload\")"
+	@echo "  make run-proxy          - Install the proxy dependencies and start the local LiteLLM proxy with config.yaml and .env if present (more flags: make run-proxy ARGS=\"--detailed_debug\")"
 	@echo "  make install-dev        - Install development dependencies"
 	@echo "  make install-proxy-dev  - Install proxy development dependencies"
 	@echo "  make install-dev-ci     - Install dev dependencies (CI-compatible, pins OpenAI)"
@@ -26,6 +26,7 @@ help:
 	@echo "  make install-hooks      - Install git hooks (Conventional Commits)"
 	@echo "  make check              - Run CI-equivalent lint on staged files, or on the diff vs the base branch when nothing is staged"
 	@echo "  make pre-commit         - Legacy alias for make check"
+	@echo "  make check-light        - Seconds-long pre-push lint over only the changed Python files (CI still runs the whole-tree gates)"
 	@echo "  make format             - Apply ruff format code formatting"
 	@echo "  make format-check       - Check ruff format code formatting (matches CI)"
 	@echo "  make lint               - Run all linting (Ruff, basedpyright, format check, circular imports, import safety)"
@@ -280,6 +281,12 @@ check:
 check-inner: bootstrap
 	./litellm/scripts/pre_commit_lint.sh
 
+# The gates' "no rule may grow" comparison narrowed to the changed Python files, so it
+# takes seconds instead of minutes. It cannot see an error the change causes in a file
+# it didn't touch, so make check and CI stay the final word.
+check-light: install-dev
+	@$(UV_RUN) python litellm/scripts/light_check.py --base "$(BASE_REF)"
+
 pre-commit:
 	@echo "make pre-commit is a legacy alias; use make check" >&2
 	@$(MAKE) check
@@ -370,9 +377,11 @@ test-llm-translation-single: install-test-deps
 test-llm-translation-flush-vcr-cache:
 	$(UV_RUN) python tests/_flush_vcr_cache.py
 
+RUN_PROXY_ENV_ARGS := $(if $(filter environment%,$(origin ARGS)),$(strip $(ARGS)))
 run-proxy: ARGS :=
 run-proxy:
+	$(if $(RUN_PROXY_ENV_ARGS),$(info run-proxy ignores ARGS from the environment so pass proxy flags as make run-proxy ARGS="..."))
 	$(if $(wildcard config.yaml),,$(info No config.yaml in the repo root so run-proxy passes no --config of its own))
 	$(UV) sync --inexact --frozen --extra proxy --group proxy-dev
 	-$(UV_RUN) python litellm/scripts/prisma_generate_if_needed.py
-	$(UV_RUN) python litellm/proxy/proxy_cli.py $(if $(wildcard config.yaml),--config config.yaml,) $(ARGS)
+	$(UV_RUN) litellm $(if $(wildcard config.yaml),--config config.yaml,) $(ARGS)

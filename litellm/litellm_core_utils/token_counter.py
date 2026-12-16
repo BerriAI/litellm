@@ -10,6 +10,7 @@ from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from functools import cached_property, partial
 from itertools import accumulate, chain, islice
 from types import MappingProxyType
@@ -51,13 +52,16 @@ from litellm.constants import (
     TRUNCATED_BASE64_MARKER,
 )
 from litellm.litellm_core_utils.asyncify import asyncify
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes
 from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     OPENAI_TOOL_CHOICE_TOKENS,
     ChatTemplateToolSection,
     ToolChoiceTokens,
     chat_template_tool_choice_tokens,
     chat_template_tool_section,
+)
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    convert_custom_tool_format_to_responses_shape,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEncoding
@@ -88,7 +92,7 @@ from litellm.types.llms.openai import (
     ChatCompletionToolParam,
     OpenAIMessageContentListBlock,
 )
-from litellm.types.utils import Message, SelectTokenizerResponse
+from litellm.types.utils import Message, SelectTokenizerResponse, is_custom_tool_fields
 
 
 class UnsupportedContentTypeError(ValueError):
@@ -409,6 +413,7 @@ def calculate_img_tokens(
 
 
 _IMAGE_HEADER_BASE64_CHARS: Final = 65_536
+_JPEG_MAX_MARKERS_PAST_HEADER: Final = 1024
 _MAX_IMAGE_PATCHES: Final = 30_000
 _ANTHROPIC_IMAGE_LIMITS: Final = MappingProxyType(
     {"claude-standard": (ANTHROPIC_IMAGE_MAX_LONG_EDGE_PX, 1568), "claude-high": (2576, 4784)}
@@ -441,6 +446,59 @@ _PATCH_IMAGE_MULTIPLIERS: Final = MappingProxyType(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _CohereImagePolicy:
+    patch_px: int
+    overhead_patches: int
+    tokens_per_patch: Fraction = Fraction(1)
+
+
+_COHERE_IMAGE_MIN_PIXELS: Final = 3136
+_COHERE_IMAGE_MAX_PIXELS: Final = 2_458_624
+_COHERE_EMBED_IMAGE_POLICIES: Final = MappingProxyType(
+    {
+        "cohere/embed-v4.0": _CohereImagePolicy(28, 2),
+        "cohere/embed-v5.0-pro": _CohereImagePolicy(32, 2),
+        "cohere/embed-v5.0-fast": _CohereImagePolicy(32, 4),
+        "bedrock/cohere.embed-v4:0": _CohereImagePolicy(28, 2, Fraction(98, 25)),
+        "azure_ai/embed-v-4-0": _CohereImagePolicy(28, 2, Fraction(98, 25)),
+    }
+)
+
+
+def _base64_bytes(data: str, payload_start: int, offset: int, length: int) -> bytes:
+    first_group: Final = offset // 3
+    end_group: Final = -(-(offset + length) // 3)
+    decoded: Final = base64.b64decode(
+        data[payload_start + first_group * 4 : payload_start + end_group * 4], validate=True
+    )
+    return decoded[offset - first_group * 3 : offset - first_group * 3 + length]
+
+
+def _jpeg_bytes(data: str, payload_start: int, header: bytes, offset: int, length: int) -> bytes:
+    if offset + length <= len(header):
+        return header[offset : offset + length]
+    return _base64_bytes(data, payload_start, offset, length)
+
+
+def _jpeg_frame_dimensions(data: str, payload_start: int, header: bytes) -> tuple[int, int] | None:
+    offset: int = 2  # rebind-ok: each segment's length says where the next marker starts, recursion is banned
+    markers_past_header: int = 0  # rebind-ok: each marker past the header costs its own base64 decode
+    for _ in range(len(header) + _JPEG_MAX_MARKERS_PAST_HEADER):
+        if offset + 4 > len(header):
+            markers_past_header = markers_past_header + 1
+        if markers_past_header > _JPEG_MAX_MARKERS_PAST_HEADER:
+            return None
+        marker, marker_type, segment_length = _unpack_ints(">BBH", _jpeg_bytes(data, payload_start, header, offset, 4))
+        if marker != 0xFF:
+            return None
+        if 0xC0 <= marker_type <= 0xCF and marker_type not in (0xC4, 0xC8, 0xCC):
+            height, width = _unpack_ints(">HH", _jpeg_bytes(data, payload_start, header, offset + 5, 4))
+            return width, height
+        offset = offset + 1 if marker_type == 0xFF else offset + 2 + segment_length
+    return None
+
+
 def _inline_image_dimensions(data: str) -> tuple[int, int] | None:
     separator: Final = data.find(",", 0, 256)
     if not data.startswith("data:") or separator < 0 or not data[:separator].endswith(";base64"):
@@ -453,8 +511,14 @@ def _inline_image_dimensions(data: str) -> tuple[int, int] | None:
             return None
         if image_type == "webp" and header[12:16] not in (b"VP8X", b"VP8 ", b"VP8L"):
             return None
-        dimensions: Final = _image_dimensions_from_bytes(header)
+        dimensions: Final = (
+            _jpeg_frame_dimensions(data, separator + 1, header)
+            if image_type == "jpeg"
+            else _image_dimensions_from_bytes(header)
+        )
     except (ValueError, TypeError, struct.error):
+        return None
+    if dimensions is None:
         return None
     width, height = dimensions
     return (width, height) if width > 0 and height > 0 else None
@@ -559,22 +623,70 @@ def _anthropic_image_tokens(dimensions: tuple[int, int] | None, limits: tuple[in
     return tokens_at_edge(max(fitted_edge, 1))
 
 
+def _cohere_embed_family_name(name: str, provider: str) -> str | None:
+    from litellm.llms.bedrock.common_utils import BedrockModelInfo
+
+    if provider != "bedrock":
+        return f"{provider}/{name}"
+    if "." not in name:
+        return None
+    return f"bedrock/{BedrockModelInfo.get_base_model(name)}"
+
+
+def _cohere_embed_image_family(model: str) -> str | None:
+    provider, separator, provider_model = model.partition("/")
+    providers: Final = (provider,) if separator else ("cohere", "bedrock")
+    families: Final = map(partial(_cohere_embed_family_name, provider_model if separator else model), providers)
+    return next((family for family in families if family in _COHERE_EMBED_IMAGE_POLICIES), None)
+
+
+def _round_half_up_to_patch(length: int, patch_px: int) -> int:
+    return (2 * length + patch_px) // (2 * patch_px) * patch_px
+
+
+def _cohere_image_patches(width: int, height: int, patch_px: int) -> int:
+    rounded_width: Final = max(patch_px, _round_half_up_to_patch(width, patch_px))
+    rounded_height: Final = max(patch_px, _round_half_up_to_patch(height, patch_px))
+    if rounded_width * rounded_height >= _COHERE_IMAGE_MAX_PIXELS:
+        shrink: Final = math.sqrt(width * height / _COHERE_IMAGE_MAX_PIXELS)
+        return max(1, math.floor(width / shrink / patch_px)) * max(1, math.floor(height / shrink / patch_px))
+    if rounded_width * rounded_height < _COHERE_IMAGE_MIN_PIXELS:
+        grow: Final = math.sqrt(_COHERE_IMAGE_MIN_PIXELS / (width * height))
+        return math.ceil(width * grow / patch_px) * math.ceil(height * grow / patch_px)
+    return (rounded_width // patch_px) * (rounded_height // patch_px)
+
+
+def _cohere_image_tokens(dimensions: tuple[int, int] | None, policy: _CohereImagePolicy) -> int:
+    max_patches: Final = _COHERE_IMAGE_MAX_PIXELS // policy.patch_px**2
+    patches: Final = (
+        max_patches if dimensions is None else min(max_patches, _cohere_image_patches(*dimensions, policy.patch_px))
+    )
+    return math.ceil((patches + policy.overhead_patches) * policy.tokens_per_patch)
+
+
+def _provider_image_family(model: str) -> str | None:
+    return _anthropic_image_family(model) or _cohere_embed_image_family(model)
+
+
 def _image_model_family(model: str) -> str | None:
     provider_model: Final = _image_policy_model_name(model)
     if provider_model is None:
-        return _anthropic_image_family(model)
+        return _provider_image_family(model)
     family: Final = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", provider_model)
     canonical: Final = litellm.azure_llms.get(f"azure/{family}", family) if model.startswith("azure/") else family
     return (
         canonical
         if canonical in _TILE_IMAGE_TOKEN_COSTS or canonical in _PATCH_IMAGE_MULTIPLIERS
-        else _anthropic_image_family(model)
+        else _provider_image_family(model)
     )
 
 
 def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None, detail: str) -> int:
     if family is None:
         return DEFAULT_IMAGE_TOKEN_COUNT
+    cohere_policy: Final = _COHERE_EMBED_IMAGE_POLICIES.get(family)
+    if cohere_policy is not None:
+        return _cohere_image_tokens(dimensions, cohere_policy)
     anthropic_limits: Final = _ANTHROPIC_IMAGE_LIMITS.get(family)
     if anthropic_limits is not None:
         return _anthropic_image_tokens(dimensions, anthropic_limits)
@@ -607,7 +719,7 @@ def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None,
 def estimate_image_tokens(
     model: str | Sequence[str], data: str, detail: str = "auto", *, fallback_model: str | None = None
 ) -> int:
-    """Estimate image policies from at most 48 KiB of inline headers, without fetching media."""
+    """Estimate image policies from inline image headers, without fetching media."""
     if detail not in ("low", "high", "auto", "original"):
         return DEFAULT_IMAGE_TOKEN_COUNT
     models: Final = (model,) if isinstance(model, str) else model
@@ -1124,16 +1236,38 @@ def _count_function_call_tokens(
             raise ValueError(f"Unsupported type {type(value)} for key tool_calls in message {message}")
         total = 0
         for tool_call in value:
-            if "function" not in tool_call:
-                raise ValueError(f"Unsupported tool call {tool_call} must contain a function key")
-            function_arguments = tool_call["function"].get("arguments", "")
-            total += count_function(str(function_arguments))
+            if (fields := _tool_call_fields(tool_call)) is None or (
+                "function" not in fields and "custom" not in fields
+            ):
+                raise ValueError(f"Unsupported tool call {tool_call} must contain a function or custom key")
+            total += sum(count_function(text) for text in _tool_call_texts(fields) if text)
         return total
     if key == "function_call":
         if not isinstance(value, Mapping):
             raise ValueError(f"Unsupported type {type(value)} for key function_call in message {message}")
         return count_function(str(value.get("arguments", "")))
     raise ValueError(f"Unexpected key {key!r}; expected 'tool_calls' or 'function_call'")
+
+
+class _ToolCallFields(Protocol):
+    def get(self, key: str, default: object = None, /) -> object: ...
+
+    def __contains__(self, key: object, /) -> bool: ...
+
+
+def _tool_call_fields(value: object) -> _ToolCallFields | None:
+    return value if has_attributes(value, _ToolCallFields, "get", "__contains__") else None
+
+
+def _payload_text(payload: object, text_key: str) -> str:
+    fields: Final = _tool_call_fields(payload)
+    if fields is None:
+        return "" if payload is None else str(payload)
+    return str(fields.get(text_key, ""))
+
+
+def _tool_call_texts(tool_call: _ToolCallFields) -> tuple[str, str]:
+    return _payload_text(tool_call.get("function"), "arguments"), _payload_text(tool_call.get("custom"), "input")
 
 
 def _count_messages(
@@ -1496,6 +1630,12 @@ def deployment_openai_model(deployment: object) -> str | None:
     """The OpenAI model a router deployment serves, read from its base model first, since a custom deployment name
     (`azure/my-gpt-5`) says nothing about its tokenizer, or None when it serves no OpenAI model."""
     return _as_openai_model(_served_model(deployment))
+
+
+def deployment_openai_models(deployments: Mapping[str, object]) -> Mapping[str, str | None]:
+    served: Final = {key: _served_model(deployment) for key, deployment in deployments.items()}
+    openai_models: Final = {model: _as_openai_model(model) for model in frozenset(served.values())}
+    return {key: openai_models[model] for key, model in served.items()}
 
 
 def served_openai_models(deployments: Iterable[object]) -> tuple[str | None, ...]:
@@ -2480,6 +2620,10 @@ def _function_definitions_for_tool(tool: Mapping[str, object]) -> Iterable[Mappi
     if isinstance(function, Mapping):
         yield function
         return
+    custom: Final = as_str_mapping(tool.get("custom")) or None
+    if "input_schema" not in tool and is_custom_tool_fields(tool.get("type"), function, custom):
+        yield _custom_tool_definition(custom if custom is not None else tool)
+        return
     declarations: Final = tool.get("function_declarations") or tool.get("functionDeclarations")
     if isinstance(declarations, list):
         for declaration in declarations:
@@ -2501,6 +2645,18 @@ def _function_definitions_for_tool(tool: Mapping[str, object]) -> Iterable[Mappi
         "parameters": {**normalized_parameters, **unmapped_anthropic_keys},
         **({"description": description} if description is not None else {}),
         **({"strict": bool(strict)} if strict is not None else {}),
+    }
+
+
+def _custom_tool_definition(custom: Mapping[str, object]) -> Mapping[str, object]:
+    format_obj: Final = as_str_mapping(custom.get("format"))
+    grammar: Final = (
+        convert_custom_tool_format_to_responses_shape(format_obj).get("definition") if format_obj is not None else None
+    )
+    description_parts: Final = tuple(str(part) for part in (custom.get("description"), grammar) if part)
+    return {
+        "name": custom.get("name"),
+        **({"description": "\n".join(description_parts)} if description_parts else {}),
     }
 
 
@@ -2532,7 +2688,7 @@ def _format_object_parameters(parameters: Mapping[str, object], indent: int) -> 
     if not isinstance(properties, Mapping) or not properties:
         return ""
     required: Final = parameters.get("required")
-    required_params: Final = tuple(as_object_list(required) or ())
+    required_params: Final = frozenset(item for item in as_object_list(required) or () if isinstance(item, str))
     lines: Final[list[str]] = []
     for key, props in properties.items():
         description = props.get("description") if isinstance(props, Mapping) else None
