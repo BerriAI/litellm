@@ -17,7 +17,7 @@ from pydantic import (
     TypeAdapter,
     ValidationError,
 )
-from typing_extensions import ReadOnly, Required, TypedDict
+from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
 
 from litellm import verbose_logger
 from litellm.exceptions import BadRequestError
@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
 from litellm.litellm_core_utils.json_validation_rule import normalize_json_schema_types, normalize_tool_schema
 from litellm.litellm_core_utils.prompt_templates.common_utils import filter_value_from_dict
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.llms.custom_httpx.stream_close import aclose_if_supported, close_if_supported
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -69,6 +70,7 @@ class _GenAICompletionRequest(TypedDict, extra_items=object):
 class _ToolCallAccumulator(TypedDict):
     name: ReadOnly[str]
     arguments: ReadOnly[str]
+    thought_signature: NotRequired[ReadOnly[str]]
 
 
 class _GenAIFunctionCall(TypedDict):
@@ -79,6 +81,7 @@ class _GenAIFunctionCall(TypedDict):
 class _GenAIPart(TypedDict, total=False):
     text: ReadOnly[str]
     functionCall: ReadOnly[_GenAIFunctionCall]
+    thoughtSignature: ReadOnly[str]
 
 
 class _GenAIFunctionResponse(TypedDict, total=False):
@@ -90,6 +93,8 @@ class _GenAIFunctionResponse(TypedDict, total=False):
 class _GenAIRequestFunctionCall(TypedDict, total=False):
     name: ReadOnly[str]
     args: ReadOnly[object]
+    thoughtSignature: ReadOnly[str]
+    thought_signature: ReadOnly[str]
 
 
 class _GenAIInlineData(TypedDict, total=False):
@@ -368,6 +373,62 @@ def _genai_tool_response(part: object) -> ChatCompletionToolMessage | None:
     )
 
 
+_THINKING_CONFIG_KEYS: Final = ("thinkingConfig", "thinking_config")
+_THINKING_LEVEL_TO_REASONING_EFFORT: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "MINIMAL": "low",
+        "LOW": "low",
+        "MEDIUM": "medium",
+        "HIGH": "high",
+    }
+)
+_THOUGHT_SIGNATURE_ID_SEPARATORS: Final = (THOUGHT_SIGNATURE_SEPARATOR, "__sig_")
+
+
+def _extract_thought_signature_from_provider_fields(container: object) -> str | None:
+    fields: Final = as_str_mapping(attribute_or_none(container, "provider_specific_fields"))
+    if fields is None:
+        return None
+    for key in ("thought_signature", "thoughtSignature"):
+        sig = fields.get(key)
+        if isinstance(sig, str) and sig:
+            return sig
+    return None
+
+
+def _extract_tool_call_thought_signature(tool_call: object) -> str | None:
+    sig: Final = _extract_thought_signature_from_provider_fields(tool_call)
+    if sig:
+        return sig
+    function_obj: Final = attribute_or_none(tool_call, "function")
+    if function_obj is not None:
+        func_sig: Final = _extract_thought_signature_from_provider_fields(function_obj)
+        if func_sig:
+            return func_sig
+    tool_call_id: Final = attribute_or_none(tool_call, "id")
+    if isinstance(tool_call_id, str):
+        for sep in _THOUGHT_SIGNATURE_ID_SEPARATORS:
+            if sep in tool_call_id:
+                extracted = tool_call_id.split(sep, 1)[1]
+                if extracted:
+                    return extracted
+    return None
+
+
+def _translate_thinking_config(config: Mapping[str, object]) -> str | None:
+    thinking_cfg: Final = _validated(_CONFIG_FIELDS, _first_present(config, _THINKING_CONFIG_KEYS))
+    if thinking_cfg is None:
+        return None
+    level: Final = _first_present(thinking_cfg, ("thinkingLevel", "thinking_level"))
+    if isinstance(level, str) and level:
+        return _THINKING_LEVEL_TO_REASONING_EFFORT.get(level.upper())
+    budget: Final = _first_present(thinking_cfg, ("thinkingBudget", "thinking_budget"))
+    coerced_budget: Final = _google_int(budget)
+    if isinstance(coerced_budget, int) and not isinstance(coerced_budget, bool) and coerced_budget > 0:
+        return "low" if coerced_budget < 8000 else ("medium" if coerced_budget <= 24000 else "high")
+    return None
+
+
 def _genai_tool_call(part: object) -> ChatCompletionAssistantToolCall | None:
     fields: Final = _validated(_CONFIG_FIELDS, part)
     if fields is None:
@@ -377,12 +438,18 @@ def _genai_tool_call(part: object) -> ChatCompletionAssistantToolCall | None:
     )
     if call is None:
         return None
+    thought_sig: Final = _first_present(fields, ("thoughtSignature", "thought_signature")) or _first_present(
+        call, ("thoughtSignature", "thought_signature")
+    )
+    function_chunk: ChatCompletionToolCallFunctionChunk = ChatCompletionToolCallFunctionChunk(
+        name=call.get("name", ""), arguments=json.dumps(call.get("args", {}))
+    )
+    if isinstance(thought_sig, str) and thought_sig:
+        function_chunk["provider_specific_fields"] = {"thought_signature": thought_sig}
     return ChatCompletionAssistantToolCall(
         id=f"call_{call.get('name', 'unknown')}",
         type="function",
-        function=ChatCompletionToolCallFunctionChunk(
-            name=call.get("name", ""), arguments=json.dumps(call.get("args", {}))
-        ),
+        function=function_chunk,
     )
 
 
@@ -513,12 +580,16 @@ class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
                             parsed_args: Mapping[str, object] = self._parse_accumulated_args(
                                 tool_call_data["arguments"] or "{}"
                             )
-                            function_call_part: _GenAIPart = {
-                                "functionCall": {
-                                    "name": tool_call_data["name"] or "undefined_tool_name",
-                                    "args": parsed_args,
-                                }
+                            accumulated_sig = tool_call_data.get("thought_signature")
+                            fn_call_payload: _GenAIFunctionCall = {
+                                "name": tool_call_data["name"] or "undefined_tool_name",
+                                "args": parsed_args,
                             }
+                            function_call_part: _GenAIPart = (
+                                {"functionCall": fn_call_payload, "thoughtSignature": accumulated_sig}
+                                if accumulated_sig
+                                else {"functionCall": fn_call_payload}
+                            )
                             parts.append(function_call_part)
                         except json.JSONDecodeError:
                             # This can happen if the stream is abruptly cut off mid-argument string.
@@ -657,6 +728,10 @@ class GoogleGenAIAdapter:
             model, litellm_params.custom_llm_provider if litellm_params else None
         ):
             completion_request["response_format"] = response_format
+
+        reasoning_effort: Final = _translate_thinking_config(config_fields)
+        if reasoning_effort is not None:
+            completion_request["reasoning_effort"] = reasoning_effort
 
         # Handle tools transformation
         if tools:
@@ -934,12 +1009,16 @@ class GoogleGenAIAdapter:
                     except json.JSONDecodeError:
                         args = {}
 
-                    function_call_part: _GenAIPart = {
-                        "functionCall": {
-                            "name": function.name or "undefined_tool_name",
-                            "args": args,
-                        }
+                    thought_sig = _extract_tool_call_thought_signature(tool_call)
+                    fn_call_payload: _GenAIFunctionCall = {
+                        "name": function.name or "undefined_tool_name",
+                        "args": args,
                     }
+                    function_call_part: _GenAIPart = (
+                        {"functionCall": fn_call_payload, "thoughtSignature": thought_sig}
+                        if thought_sig
+                        else {"functionCall": fn_call_payload}
+                    )
                     parts.append(function_call_part)
 
         return parts if parts else [{"text": ""}]
@@ -979,20 +1058,25 @@ class GoogleGenAIAdapter:
                     "arguments": "",
                 }
 
-            # Accumulate name and arguments
+            # Accumulate name, arguments, and optional thought_signature
             delta_function: Function | None = getattr(tool_call, "function", None)
             function_name: str | None = getattr(delta_function, "name", None)
             args_chunk: str | None = getattr(delta_function, "arguments", None)
+            delta_sig: str | None = _extract_tool_call_thought_signature(tool_call)
 
             # Optimization: Skip chunks that have no new data
-            if not function_name and not args_chunk:
+            if not function_name and not args_chunk and not delta_sig:
                 verbose_logger.debug("Skipping empty tool call chunk for index: %s", tool_call_index)
                 continue
 
             previous_data: _ToolCallAccumulator = wrapper.accumulated_tool_calls[tool_call_index]
-            wrapper.accumulated_tool_calls[tool_call_index] = _ToolCallAccumulator(
-                name=function_name or previous_data["name"],
-                arguments=previous_data["arguments"] + (args_chunk or ""),
+            merged_sig: str | None = delta_sig or previous_data.get("thought_signature")
+            merged_name: str = function_name or previous_data["name"]
+            merged_args: str = previous_data["arguments"] + (args_chunk or "")
+            wrapper.accumulated_tool_calls[tool_call_index] = (
+                _ToolCallAccumulator(name=merged_name, arguments=merged_args, thought_signature=merged_sig)
+                if merged_sig
+                else _ToolCallAccumulator(name=merged_name, arguments=merged_args)
             )
 
             # Attempt to parse and emit a complete tool call
@@ -1009,7 +1093,13 @@ class GoogleGenAIAdapter:
                 # The part will be created by a later chunk that brings the name.
                 if accumulated_name:
                     # If successful, create the part and clean up
-                    function_call_part: _GenAIPart = {"functionCall": {"name": accumulated_name, "args": parsed_args}}
+                    accumulated_sig = accumulated_data.get("thought_signature")
+                    fn_call_payload: _GenAIFunctionCall = {"name": accumulated_name, "args": parsed_args}
+                    function_call_part: _GenAIPart = (
+                        {"functionCall": fn_call_payload, "thoughtSignature": accumulated_sig}
+                        if accumulated_sig
+                        else {"functionCall": fn_call_payload}
+                    )
                     parts.append(function_call_part)
 
                     # Remove the completed tool call from the accumulator

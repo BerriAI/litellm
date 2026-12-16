@@ -1844,3 +1844,171 @@ async def test_generate_content_sends_response_schema_and_tool_parameters_to_the
     }
     assert response["candidates"][0]["content"]["parts"] == [{"text": '{"park_name": "EPCOT"}'}]
     assert "text" not in response
+
+
+@pytest.mark.parametrize(
+    ("tool_call_id", "provider_fields"),
+    [
+        ("call_1__thought__c2lnbmF0dXJlMQ==", None),
+        ("vertex_tool_1__sig_c2lnbmF0dXJlMQ==", None),
+        ("call_1", {"thought_signature": "c2lnbmF0dXJlMQ=="}),
+    ],
+    ids=["thought-separator-id", "sig-separator-id", "provider-specific-fields"],
+)
+def test_non_streaming_tool_call_preserves_thought_signature(
+    tool_call_id: str,
+    provider_fields: dict[str, str] | None,
+) -> None:
+    from litellm.types.utils import ChatCompletionMessageToolCall, Choices, Function, Message, ModelResponse
+
+    adapter: Final = GoogleGenAIAdapter()
+    tool_call = ChatCompletionMessageToolCall(
+        id=tool_call_id,
+        type="function",
+        function=Function(name="get_weather", arguments='{"city": "Paris"}'),
+    )
+    if provider_fields is not None:
+        tool_call.provider_specific_fields = provider_fields
+
+    response = ModelResponse(
+        id="test-sig",
+        choices=[Choices(finish_reason="tool_calls", index=0, message=Message(role="assistant", tool_calls=[tool_call]))],
+        created=1234567890,
+        model="gemini-3.5-pro",
+        object="chat.completion",
+    )
+
+    result = adapter.translate_completion_to_generate_content(response)
+    parts = result["candidates"][0]["content"]["parts"]
+    assert parts == [
+        {
+            "functionCall": {"name": "get_weather", "args": {"city": "Paris"}},
+            "thoughtSignature": "c2lnbmF0dXJlMQ==",
+        }
+    ]
+
+
+def test_streaming_tool_call_preserves_thought_signature_across_chunks() -> None:
+    from litellm.google_genai.adapters.transformation import GoogleGenAIStreamWrapper
+    from litellm.types.utils import ChatCompletionDeltaToolCall, Delta, Function, ModelResponseStream, StreamingChoices
+
+    adapter: Final = GoogleGenAIAdapter()
+    wrapper: Final = GoogleGenAIStreamWrapper(completion_stream=None)
+
+    chunks = [
+        ModelResponseStream(
+            id="s1",
+            choices=[
+                StreamingChoices(
+                    finish_reason=None,
+                    index=0,
+                    delta=Delta(
+                        tool_calls=[
+                            ChatCompletionDeltaToolCall(
+                                id="vertex_tool_1__sig_c2lnX3N0cmVhbQ==",
+                                type="function",
+                                function=Function(name="lookup", arguments='{"q":'),
+                                index=0,
+                            )
+                        ]
+                    ),
+                )
+            ],
+            created=1234567890,
+            model="gemini-3.5-pro",
+            object="chat.completion.chunk",
+        ),
+        ModelResponseStream(
+            id="s2",
+            choices=[
+                StreamingChoices(
+                    finish_reason=None,
+                    index=0,
+                    delta=Delta(
+                        tool_calls=[
+                            ChatCompletionDeltaToolCall(
+                                id=None,
+                                type="function",
+                                function=Function(name=None, arguments=' "ok"}'),
+                                index=0,
+                            )
+                        ]
+                    ),
+                )
+            ],
+            created=1234567890,
+            model="gemini-3.5-pro",
+            object="chat.completion.chunk",
+        ),
+    ]
+
+    emitted = [
+        out
+        for chunk in chunks
+        if (out := adapter.translate_streaming_completion_to_generate_content(chunk, wrapper)) is not None
+    ]
+    assert len(emitted) == 1
+    assert emitted[0]["candidates"][0]["content"]["parts"] == [
+        {
+            "functionCall": {"name": "lookup", "args": {"q": "ok"}},
+            "thoughtSignature": "c2lnX3N0cmVhbQ==",
+        }
+    ]
+
+
+def test_inbound_function_call_preserves_thought_signature_in_provider_specific_fields() -> None:
+    adapter: Final = GoogleGenAIAdapter()
+    sig: Final = "c2lnbmF0dXJlX2luYm91bmQ="
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [
+                {
+                    "functionCall": {"name": "lookup", "args": {"q": "paris"}},
+                    "thoughtSignature": sig,
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [{"functionResponse": {"name": "lookup", "response": {"ok": True}}}],
+        },
+    ]
+
+    request = adapter.translate_generate_content_to_completion(model="gemini/gemini-3.5-pro", contents=contents)
+    tool_call = request["messages"][0]["tool_calls"][0]
+    assert tool_call["function"]["provider_specific_fields"] == {"thought_signature": sig}
+
+    converted = gemini_convert_messages_with_history(request["messages"], model="gemini-3.5-pro")
+    assert converted[0]["parts"][0]["thoughtSignature"] == sig
+
+
+@pytest.mark.parametrize(
+    ("thinking_config", "expected_effort"),
+    [
+        ({"thinkingConfig": {"thinkingLevel": "MINIMAL"}}, "low"),
+        ({"thinkingConfig": {"thinkingLevel": "LOW"}}, "low"),
+        ({"thinkingConfig": {"thinkingLevel": "MEDIUM"}}, "medium"),
+        ({"thinkingConfig": {"thinkingLevel": "HIGH"}}, "high"),
+        ({"thinking_config": {"thinking_level": "medium"}}, "medium"),
+        ({"thinkingConfig": {"thinkingBudget": 4096}}, "low"),
+        ({"thinkingConfig": {"thinkingBudget": "16000"}}, "medium"),
+        ({"thinkingConfig": {"thinkingBudget": 32768}}, "high"),
+        ({"thinkingConfig": {"thinkingBudget": 0}}, None),
+        ({"thinkingConfig": {"thinkingBudget": -1}}, None),
+    ],
+)
+def test_thinking_config_maps_to_reasoning_effort(
+    thinking_config: Mapping[str, object],
+    expected_effort: str | None,
+) -> None:
+    adapter: Final = GoogleGenAIAdapter()
+    request = adapter.translate_generate_content_to_completion(
+        model="gpt-4.1",
+        contents={"role": "user", "parts": [{"text": "Think carefully"}]},
+        config=thinking_config,
+    )
+    if expected_effort is None:
+        assert "reasoning_effort" not in request
+    else:
+        assert request["reasoning_effort"] == expected_effort
