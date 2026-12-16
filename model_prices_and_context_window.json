@@ -93587,6 +93587,20 @@
         "output_cost_per_token_above_272k_tokens": 6.6e-05,
         "output_cost_per_token_above_272k_tokens_ultrafast": 0.000198,
         "output_cost_per_token_ultrafast": 0.000132,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2027-03-01T08:00:00Z",
+                "cache_creation_input_token_cost_above_272k_tokens_ultrafast": 0.000132,
+                "cache_creation_input_token_cost_ultrafast": 6.6e-05,
+                "cache_read_input_token_cost_above_272k_tokens_ultrafast": 5.28e-06,
+                "cache_read_input_token_cost_ultrafast": 2.64e-06,
+                "input_cost_per_token_above_272k_tokens_ultrafast": 0.0001056,
+                "input_cost_per_token_ultrafast": 5.28e-05,
+                "output_cost_per_token_above_272k_tokens_ultrafast": 0.000396,
+                "output_cost_per_token_ultrafast": 0.000264,
+                "source": "https://aws.amazon.com/bedrock/pricing/"
+            }
+        ],
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-astra.html",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -115743,6 +115757,22 @@
         ],
         "regional_processing_uplift_multiplier_eu": 1.1,
         "regional_processing_uplift_multiplier_us": 1.1,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2027-03-01T08:00:00Z",
+                "cache_creation_input_token_cost_above_12hr_above_272k_tokens_ultrafast": 0.00024,
+                "cache_creation_input_token_cost_above_12hr_ultrafast": 0.00012,
+                "cache_creation_input_token_cost_above_272k_tokens_ultrafast": 0.00012,
+                "cache_creation_input_token_cost_ultrafast": 6e-05,
+                "cache_read_input_token_cost_above_272k_tokens_ultrafast": 4.8e-06,
+                "cache_read_input_token_cost_ultrafast": 2.4e-06,
+                "input_cost_per_token_above_272k_tokens_ultrafast": 9.6e-05,
+                "input_cost_per_token_ultrafast": 4.8e-05,
+                "output_cost_per_token_above_272k_tokens_ultrafast": 0.00036,
+                "output_cost_per_token_ultrafast": 0.00024,
+                "source": "https://developers.openai.com/api/docs/pricing"
+            }
+        ],
         "search_context_cost_per_query": {"search_context_size_high":0.01,"search_context_size_low":0.01,"search_context_size_medium":0.01},
         "source": "https://developers.openai.com/api/docs/pricing",
         "supported_endpoints": [
@@ -115853,6 +115883,22 @@
         ],
         "regional_processing_uplift_multiplier_eu": 1.1,
         "regional_processing_uplift_multiplier_us": 1.1,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2027-03-01T08:00:00Z",
+                "cache_creation_input_token_cost_above_12hr_above_272k_tokens_ultrafast": 6e-05,
+                "cache_creation_input_token_cost_above_12hr_ultrafast": 3e-05,
+                "cache_creation_input_token_cost_above_272k_tokens_ultrafast": 3e-05,
+                "cache_creation_input_token_cost_ultrafast": 1.5e-05,
+                "cache_read_input_token_cost_above_272k_tokens_ultrafast": 1.2e-06,
+                "cache_read_input_token_cost_ultrafast": 6e-07,
+                "input_cost_per_token_above_272k_tokens_ultrafast": 2.4e-05,
+                "input_cost_per_token_ultrafast": 1.2e-05,
+                "output_cost_per_token_above_272k_tokens_ultrafast": 9e-05,
+                "output_cost_per_token_ultrafast": 6e-05,
+                "source": "https://developers.openai.com/api/docs/pricing"
+            }
+        ],
         "search_context_cost_per_query": {"search_context_size_high":0.01,"search_context_size_low":0.01,"search_context_size_medium":0.01},
         "source": "https://developers.openai.com/api/docs/pricing",
         "supported_endpoints": [
