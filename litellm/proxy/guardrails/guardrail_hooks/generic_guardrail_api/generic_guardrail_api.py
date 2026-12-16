@@ -493,13 +493,13 @@ class GenericGuardrailAPI(CustomGuardrail):
         """Build HTTP headers for the guardrail API request."""
         return {"Content-Type": "application/json", **self.headers}
 
-    async def _post_to_callback(self, *, json: Mapping[str, object], headers: Mapping[str, str]) -> httpx.Response:
+    async def _post_to_callback(
+        self, handler: AsyncHTTPHandler, *, json: Mapping[str, object], headers: Mapping[str, str]
+    ) -> httpx.Response:
         body: Final = dict(json)
         if not (self.team_submitted and litellm.user_url_validation):
-            return await self.async_handler.post(
-                url=self.api_base, json=body, headers=dict(headers), timeout=self.timeout
-            )
-        configured_timeout: Final = self.timeout if self.timeout is not None else self.async_handler.timeout
+            return await handler.post(url=self.api_base, json=body, headers=dict(headers), timeout=self.timeout)
+        configured_timeout: Final = self.timeout if self.timeout is not None else handler.timeout
         # The address check resolves the name, so it runs inside the connect timeout as the transport's own lookup did
         lookup_deadline: Final = (
             configured_timeout.connect if isinstance(configured_timeout, httpx.Timeout) else configured_timeout
@@ -515,13 +515,9 @@ class GenericGuardrailAPI(CustomGuardrail):
         except SSRFError as e:
             # A name that does not resolve is an unreachable callback, as it was before the check
             raise httpx.ConnectError(str(e)) from e
-        client: Final = self.async_handler.client
+        client: Final = handler.client
         extensions, sni_rewritten = _sni_hop_options(client, self.api_base, url, None)
         pinned_headers: Final = _hop_headers(headers, host_header, close_connection=sni_rewritten)
-        if extensions is None:
-            return await self.async_handler.post(
-                url=url, json=body, headers=pinned_headers, timeout=self.timeout, follow_redirects=False
-            )
         return await client.post(
             url,
             json=body,
@@ -616,9 +612,7 @@ class GenericGuardrailAPI(CustomGuardrail):
     ) -> httpx.Response:
         handler: Final = self.fresh_handler_factory() if fresh else self.async_handler
         try:
-            return await handler.post(
-                url=self.api_base, json=dict(payload), headers=dict(headers), timeout=self.timeout
-            )
+            return await self._post_to_callback(handler, json=payload, headers=headers)
         except (Timeout, httpx.TransportError) as error:
             failure: Final = _after_connect_failure(error)
             if retries_left < 1 or failure is None:

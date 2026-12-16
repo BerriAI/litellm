@@ -3,8 +3,6 @@ Unit tests for auth_utils functions related to rate limiting and customer ID ext
 """
 
 import base64
-import json
-import logging
 import traceback
 import logging
 import time
@@ -57,6 +55,7 @@ from litellm.proxy.utils import ProxyLogging
 from litellm.router import Router
 from litellm.types.utils import oauth_token_exchange_litellm_params, server_owned_wif_litellm_params
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
+import json
 
 
 @pytest.mark.parametrize(
@@ -7065,11 +7064,23 @@ _SAP_KEY: Final = {
     "clientsecret": "s",
     "serviceurls": {"AI_API_URL": "http://api.invalid"},
 }
+
+
 _SAP_KEY_TEXT: Final = json.dumps(_SAP_KEY)
+
+
 _GDC_KEY_TEXT: Final = json.dumps({"type": "gdch_service_account", "project": "p", "private_key": "k"})
+
+
 _OTHER_GOOGLE_KEY_TEXT: Final = json.dumps({"type": "service_account", "project": "p", "private_key": "k"})
+
+
 _CUSTOM_KEY_TEXT: Final = json.dumps({"project": "p", "region": "r"})
+
+
 _DOCUMENT_REFUSAL: Final = "api_key is not allowed in request body.*allow_client_side_credentials: true"
+
+
 _DOCUMENTS: Final = {
     "sap-text": _SAP_KEY_TEXT,
     "sap-dict": _SAP_KEY,
@@ -7084,7 +7095,11 @@ _DOCUMENTS: Final = {
     "custom-double-encoded": json.dumps(_CUSTOM_KEY_TEXT),
     "binary": _CUSTOM_KEY_TEXT.encode(),
 }
+
+
 _OPERATOR_KEY: Final = "operator-key"
+
+
 _DOCUMENT_DEPLOYMENTS: Final = (
     {"model_name": "sap-grp", "litellm_params": {"model": "sap/gpt-4o", "api_key": _OPERATOR_KEY}},
     {"model_name": "gdc-grp", "litellm_params": {"model": "gdc/model-a", "api_key": _OPERATOR_KEY}},
@@ -7114,17 +7129,31 @@ _DOCUMENT_DEPLOYMENTS: Final = (
         },
     },
 )
+
+
 _NO_FALLBACKS: Final = "no-fallbacks"
+
+
 _OPT_IN_FALLS_BACK_TO_SAP: Final = "opt-in-falls-back-to-sap"
+
+
 _OPT_IN_FALLS_BACK_TO_OPTED_IN: Final = "opt-in-falls-back-to-opted-in"
+
+
 _OPT_IN_CONTEXT_WINDOW_FALLS_BACK_TO_SAP: Final = "opt-in-context-window-falls-back-to-sap"
+
+
 _OPT_IN_CONTENT_POLICY_FALLS_BACK_TO_SAP: Final = "opt-in-content-policy-falls-back-to-sap"
+
+
 _ROUTER_FALLBACKS: Final[dict[str, dict[str, object]]] = {
     _OPT_IN_FALLS_BACK_TO_SAP: {"fallbacks": [{"openai-opt-in": ["sap-grp"]}]},
     _OPT_IN_FALLS_BACK_TO_OPTED_IN: {"fallbacks": [{"openai-opt-in": ["sap-opt-in", "gdc-opt-in"]}]},
     _OPT_IN_CONTEXT_WINDOW_FALLS_BACK_TO_SAP: {"context_window_fallbacks": [{"openai-opt-in": ["sap-grp"]}]},
     _OPT_IN_CONTENT_POLICY_FALLS_BACK_TO_SAP: {"content_policy_fallbacks": [{"openai-opt-in": ["sap-grp"]}]},
 }
+
+
 _PROXY_WIDE_OPT_IN: Final = {"allow_client_side_credentials": True}
 
 

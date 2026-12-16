@@ -14,7 +14,6 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from io import BytesIO
-from pathlib import Path
 from types import MappingProxyType, ModuleType, SimpleNamespace
 from typing import Final, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -108,6 +107,7 @@ from tests._master_key import MASTER_KEY
 from tests._support.rust_parallel_request_limiter import RustParallelRequestLimiter
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
+from pathlib import Path
 
 MESSAGE_START_SSE_FRAME = b'event: message_start\ndata: {"type": "message_start"}\n\n'
 PROTOCOL_CONSTRAINED_PASS_THROUGH_ROUTES: Final = MappingProxyType(
@@ -7765,6 +7765,7 @@ async def test_websocket_passthrough_team_guardrail_follows_the_key_team(key_tea
         mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=_pre_call)
         mock_proxy_logging.post_call_success_hook = AsyncMock(side_effect=_post_call)
         mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        mock_proxy_logging.arelease_responses_websocket_slot = AsyncMock()
         mock_worker.ensure_initialized_and_enqueue = MagicMock(
             side_effect=lambda async_coroutine: async_coroutine.close()
         )
@@ -14639,9 +14640,17 @@ async def test_parse_request_data_by_content_type_reads_json_sent_as_multipart(
 _LANGFUSE_HOST_ADDRESSES: Final = MappingProxyType(
     {"a.test": "93.184.216.34", "b.test": "93.184.216.35", "lan.test": "10.0.0.5"}
 )
+
+
 _GET: Final = MappingProxyType({"method": "GET"})
+
+
 _POST: Final = MappingProxyType({"method": "POST", "json": {"q": 1}})
+
+
 _STREAM: Final = MappingProxyType({"method": "POST", "json": {"q": 1, "stream": True}})
+
+
 _FILES: Final = MappingProxyType({"method": "POST", "files": {"file": ("t.txt", b"trace")}})
 
 
@@ -14759,8 +14768,13 @@ async def test_langfuse_route_checks_redirect_hops_only_for_a_key_or_team_host(
     callback_vars: Final = {"langfuse_public_key": "pk", "langfuse_secret_key": "sk", "langfuse_host": "http://a.test"}
     callback: Final = {"callback_name": "langfuse", "callback_type": "success", "callback_vars": callback_vars}
     user_api_key_cache.set_cache(
+        key=AuthObject.virtual_key(hash_token(key)),
         value=UserAPIKeyAuth(
             token=hash_token(key),
+            metadata={
+                "allowed_passthrough_routes": ["/langfuse"],
+                **({"logging": [callback]} if dynamic_host and metadata_source == "key" else {}),
+            },
             team_metadata={"logging": [callback]} if dynamic_host and metadata_source == "team" else {},
         ),
     )

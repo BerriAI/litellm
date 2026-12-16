@@ -10,8 +10,8 @@ import logging
 import pickle
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import chain
-from typing import Final, Literal
 from types import SimpleNamespace
+from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -2715,4 +2715,3 @@ async def test_the_pipeline_preview_runs_a_team_guardrail_for_its_own_team(monke
     )
 
     assert post.await_count == expected_calls
-

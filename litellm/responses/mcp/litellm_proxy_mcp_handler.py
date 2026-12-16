@@ -65,6 +65,7 @@ if TYPE_CHECKING:
     from mcp.types import CallToolResult
     from mcp.types import Tool as MCPTool
 
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
     from litellm.proxy.mcp_server.ui_session_utils import GrantedToolsetIds
     from litellm.proxy.utils import ProxyLogging
     from litellm.responses.mcp.mcp_streaming_iterator import MCPEnhancedStreamingIterator
@@ -219,11 +220,11 @@ async def _servers_the_key_holds(
     """The toolset's servers and the servers the request names, each limited to those the key may already call.
     A name is read the way the MCP gateway reads it: a held server that answers to it, else the access group it
     names."""
-    from litellm.proxy._experimental.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 
     if not toolset_servers and not named:
         return frozenset(), frozenset()
-    from litellm.proxy._experimental.mcp_server.utils import server_answers_to
+    from litellm.proxy.mcp_server.utils import server_answers_to
 
     try:
         held: Final = frozenset(await manager.get_allowed_mcp_servers(user_api_key_auth))
@@ -248,7 +249,7 @@ async def _servers_the_key_holds(
 
 async def _group_granted_servers(user_api_key_auth: "UserAPIKeyAuth") -> frozenset[str]:
     """Servers the key's unified access groups grant. The lookup reports a failure as no servers."""
-    from litellm.proxy._experimental.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 
     try:
         return frozenset(await MCPRequestHandler._get_key_access_group_mcp_server_extras(user_api_key_auth))
@@ -331,13 +332,15 @@ class LiteLLM_Proxy_MCP_Handler:
         from litellm.proxy._types import LiteLLM_ObjectPermissionTable, SpecialMCPServerNames
 
         try:
+            from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
             from litellm.proxy.mcp_server.mcp_server_manager import (
                 global_mcp_server_manager,
             )
-            from litellm.proxy._experimental.mcp_server.ui_session_utils import acting_user_auth
+            from litellm.proxy.mcp_server.ui_session_utils import acting_user_auth
 
             acting: Final = await acting_user_auth(user_api_key_auth)
             tool_permissions: Final = global_mcp_server_manager.expand_tool_permissions(
+                await global_mcp_server_manager.resolve_toolset_tool_permissions(toolset_ids=list(resolved_toolset_ids))
             )
             in_toolset, named_ids = await _servers_the_key_holds(
                 global_mcp_server_manager, list(tool_permissions), resolved_mcp_servers, acting
@@ -1019,7 +1022,7 @@ class LiteLLM_Proxy_MCP_Handler:
         from litellm.proxy.mcp_server.mcp_server_manager import (
             global_mcp_server_manager,
         )
-        from litellm.proxy._experimental.mcp_server.ui_session_utils import acting_user_auth
+        from litellm.proxy.mcp_server.ui_session_utils import acting_user_auth
         from litellm.proxy.proxy_server import proxy_logging_obj
 
         mark_parallel_slot_reused_by_tool_calls()

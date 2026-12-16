@@ -1033,6 +1033,14 @@ def raise_on_invalid_key_metadata(metadata: Mapping[str, object] | None) -> None
     validate_required_customer_headers_metadata(metadata)
 
 
+def raise_on_key_config_model_list_change(
+    requested_config: object, existing_config: object, user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    denial: Final = key_config_model_list_denial(requested_config, existing_config, user_api_key_dict)
+    if denial is not None:
+        raise HTTPException(status_code=403, detail={"error": denial})
+
+
 def raise_on_logging_credential_change(
     requested_metadata: object, existing_key_row: LiteLLM_VerificationToken | None, user_api_key_dict: UserAPIKeyAuth
 ) -> None:

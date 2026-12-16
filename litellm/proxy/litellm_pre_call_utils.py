@@ -100,6 +100,11 @@ from litellm.proxy._types import (
     TeamCallbackMetadata,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.auth_utils import (
+    get_request_route,
+    get_request_route_template,
+    reject_unopted_credential_document,
+)
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.callback_config_validation import has_invalid_logging_callback_vars
 from litellm.proxy.common_utils.callback_utils import (
@@ -1955,6 +1960,34 @@ class TenantLoggingMetadata(TypedDict):
 
 
 class LiteLLMProxyRequestSetup:
+    @staticmethod
+    def get_exact_cache_partition(user_api_key_dict: UserAPIKeyAuth, scope: ExactCacheScope) -> str:
+        """The caller's exact-cache partition, or ``EXACT_CACHE_NO_PARTITION`` for a caller with no key or user."""
+        team: Final = user_api_key_dict.team_id
+        if scope == ExactCacheScope.TEAM and team and team != UI_SESSION_TOKEN_TEAM_ID:
+            return _exact_cache_partition_digest((scope.value, team))
+        api_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
+        if not (api_key or user_api_key_dict.user_id or user_api_key_dict.user_email):
+            return EXACT_CACHE_NO_PARTITION
+        return _exact_cache_partition_digest(
+            (
+                ExactCacheScope.KEY.value,
+                user_api_key_dict.org_id,
+                team,
+                api_key,
+                user_api_key_dict.user_id,
+                user_api_key_dict.user_email,
+            )
+        )
+
+    @staticmethod
+    def get_configured_exact_cache_partition(user_api_key_dict: UserAPIKeyAuth, proxy_config: object) -> str:
+        """The partition for ``user_api_key_dict`` under the proxy's ``exact_cache_scope``; read it before header mappings."""
+        configured: Final[object] = getattr(proxy_config, "exact_cache_scope", None)
+        return LiteLLMProxyRequestSetup.get_exact_cache_partition(
+            user_api_key_dict, configured if isinstance(configured, ExactCacheScope) else ExactCacheScope.KEY
+        )
+
     @staticmethod
     def get_tenant_logging_metadata(user_api_key_dict: UserAPIKeyAuth) -> TenantLoggingMetadata:
         return {

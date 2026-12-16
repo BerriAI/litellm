@@ -6414,6 +6414,7 @@ async def test_user_duration_edits_use_the_writers_current_schedule(
     stored_duration: str, stored_reset: str, expected: str,
 ) -> None:
     import time_machine
+
     from litellm.proxy.management_endpoints.internal_user_endpoints import _write_user_update
     from litellm.proxy.utils import PrismaClient
 

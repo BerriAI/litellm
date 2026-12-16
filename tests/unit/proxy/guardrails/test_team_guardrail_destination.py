@@ -348,4 +348,3 @@ async def test_a_slow_callback_address_lookup_follows_the_unreachable_fallback(m
 
     assert (passed, seen) == (passes, [])
     assert time.monotonic() - started < 0.9
-

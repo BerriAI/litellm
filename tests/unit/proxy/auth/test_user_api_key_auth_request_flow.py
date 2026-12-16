@@ -12782,7 +12782,7 @@ async def _oauth2_proxy_identity(
 
     import litellm.proxy.proxy_server as _proxy_server_mod
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_builder
-    from litellm.rust_bridge._rust import RustUserRepository
+    from litellm.rust_bridge._native import RustUserRepository
     from tests.unit.proxy.rust_auth_stores import FakeUserStore
 
     lookups: Final[list[str]] = []
