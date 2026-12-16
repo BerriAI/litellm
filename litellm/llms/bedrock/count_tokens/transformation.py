@@ -8,6 +8,7 @@ to AWS Bedrock's CountTokens API format and vice versa.
 import copy
 import re
 from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import Final, Literal
 
 from pydantic import JsonValue
@@ -16,6 +17,8 @@ from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.common_utils import (
     anthropic_message_objects,
+    context_management_betas,
+    context_management_with_edits,
     eager_input_streaming_flag,
     is_claude_model_target,
     json_message_without_provider_specific_fields,
@@ -24,6 +27,7 @@ from litellm.llms.anthropic.common_utils import (
 )
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.common_utils import (
+    BEDROCK_INVOKE_CONTEXT_MANAGEMENT_EDIT_BETAS,
     ensure_bedrock_anthropic_messages_tool_names,
     get_bedrock_base_model,
     get_bedrock_cross_region_inference_regions,
@@ -85,6 +89,15 @@ def _sanitized_bedrock_tool_name(raw_name: JsonValue) -> str:
     return prefixed[:64]
 
 
+def _invoke_max_tokens(thinking: JsonValue) -> int:
+    budget_tokens: Final = thinking.get("budget_tokens") if isinstance(thinking, dict) else None
+    return (
+        max(DEFAULT_ANTHROPIC_INVOKE_MODEL_MAX_TOKENS, budget_tokens + 1)
+        if isinstance(budget_tokens, int) and not isinstance(budget_tokens, bool)
+        else DEFAULT_ANTHROPIC_INVOKE_MODEL_MAX_TOKENS
+    )
+
+
 def _eager_input_streaming_problem(tool: JsonValue) -> str | None:
     try:
         eager_input_streaming_flag(tool)
@@ -109,7 +122,43 @@ def _shaped_for_bedrock_invoke(body: Mapping[str, JsonValue], model: str) -> Map
     )
     normalize_tool_input_schema_types_for_bedrock_invoke(shaped)
     ensure_bedrock_anthropic_messages_tool_names(shaped)
-    return shaped
+    return _with_invoke_context_management(shaped)
+
+
+def _invoke_supports_edit(edit: JsonValue) -> bool:
+    edit_type: Final = edit.get("type") if isinstance(edit, dict) else None
+    return isinstance(edit_type, str) and edit_type in BEDROCK_INVOKE_CONTEXT_MANAGEMENT_EDIT_BETAS
+
+
+def invoke_context_management(context_management: JsonValue) -> Mapping[str, JsonValue]:
+    spec: Final = context_management_with_edits(context_management)
+    edits: Final = spec.get("edits") if isinstance(spec, dict) else None
+    supported_edits: Final = tuple(filter(_invoke_supports_edit, edits if isinstance(edits, list) else ()))
+    if not isinstance(spec, dict) or not supported_edits:
+        return MappingProxyType({})
+    supported_spec: Final[JsonValue] = {**spec, "edits": list(supported_edits)}
+    return MappingProxyType(
+        {
+            "context_management": supported_spec,
+            "anthropic_beta": list(context_management_betas(supported_spec)),
+        }
+    )
+
+
+def _with_invoke_context_management(body: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    native: Final = invoke_context_management(body.get("context_management"))
+    without_context_management: Final = {key: value for key, value in body.items() if key != "context_management"}
+    if not native:
+        return without_context_management
+    sent_betas: Final = _json_list(body.get("anthropic_beta"))
+    return {
+        **without_context_management,
+        "context_management": native["context_management"],
+        "anthropic_beta": [
+            *sent_betas,
+            *(beta for beta in _json_list(native["anthropic_beta"]) if beta not in sent_betas),
+        ],
+    }
 
 
 def _to_bedrock_tool_spec(tool: JsonValue) -> dict[str, JsonValue]:
@@ -289,7 +338,7 @@ class BedrockCountTokensConfig(BaseAWSLLM):
             # Bedrock validates the body against the model's InvokeModel schema;
             # Anthropic Messages bodies require these fields.
             body_data.setdefault("anthropic_version", "bedrock-2023-05-31")
-            body_data.setdefault("max_tokens", DEFAULT_ANTHROPIC_INVOKE_MODEL_MAX_TOKENS)
+            body_data.setdefault("max_tokens", _invoke_max_tokens(request_data.get("thinking")))
 
         # The CountTokens API expects invokeModel.body as a base64-encoded blob
         encoded_body: Final = base64.b64encode(json.dumps(body_data).encode()).decode()

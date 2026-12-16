@@ -492,6 +492,63 @@ def test_count_tokens_refuses_the_eager_streaming_value_bedrock_invoke_refuses(c
     assert problem == refused.value.message
 
 
+@pytest.mark.parametrize("tools", [None, False, 0])
+def test_count_tokens_counts_a_body_whose_tools_is_not_a_list_like_one_without_tools(tools):
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    messages: Final = [{"role": "user", "content": "Hi"}]
+    config: Final = BedrockCountTokensConfig()
+
+    assert config.transform_anthropic_to_bedrock_count_tokens(
+        {"model": model, "messages": messages, "tools": tools}, model
+    ) == config.transform_anthropic_to_bedrock_count_tokens({"model": model, "messages": messages}, model)
+
+
+@pytest.mark.parametrize("budget_tokens", [1024, 4096])
+def test_count_tokens_asks_for_more_output_than_the_thinking_budget_bedrock_requires(budget_tokens):
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    transformed: Final = BedrockCountTokensConfig().transform_anthropic_to_bedrock_count_tokens(
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
+            "thinking": {"type": "enabled", "budget_tokens": budget_tokens},
+        },
+        model,
+    )
+    counted: Final = json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
+
+    assert counted["max_tokens"] > counted["thinking"]["budget_tokens"]
+
+
+@pytest.mark.parametrize(
+    "edits",
+    [
+        [{"type": "clear_thinking_20251015", "keep": "all"}, {"type": "clear_tool_uses_20250919"}],
+        [{"type": "clear_thinking_20251015", "keep": "all"}],
+    ],
+)
+def test_count_tokens_counts_the_context_management_bedrock_invoke_sends(edits):
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    messages: Final = [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}]
+    context_management: Final = {"edits": edits}
+    sent: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=messages,
+        anthropic_messages_optional_request_params={"max_tokens": 4096, "context_management": context_management},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    transformed: Final = BedrockCountTokensConfig().transform_anthropic_to_bedrock_count_tokens(
+        {"model": model, "messages": messages, "context_management": context_management}, model
+    )
+    counted: Final = json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
+
+    assert (counted.get("context_management"), counted.get("anthropic_beta")) == (
+        sent.get("context_management"),
+        sent.get("anthropic_beta"),
+    )
+
+
 def test_count_tokens_judges_the_deployment_model_and_not_the_alias_the_caller_named():
     counted: Final = _counted_invoke_body(
         "team-sonnet", _GEMINI_THOUGHT_HISTORY, "bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0"
