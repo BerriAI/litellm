@@ -6338,6 +6338,46 @@ def test_numbered_tokens_collapse_overlapping_detections_into_one_token_per_run(
             {"<PERSON_1>": "Ann Lee", "<PERSON_2>": "Bob Ray", "<PERSON_3>": "John Smith"},
             id="spare-number-starts-above-every-earlier-part",
         ),
+        pytest.param(
+            (
+                (
+                    "Ann Lee leads, Bob Ray executes.",
+                    [
+                        {"entity_type": "PERSON", "start": 0, "end": 7, "score": 0.85},
+                        {"entity_type": "PERSON", "start": 15, "end": 22, "score": 0.85},
+                    ],
+                ),
+                ("Bob Ray called.", [{"entity_type": "PERSON", "start": 0, "end": 7, "score": 0.85}]),
+            ),
+            ("<PERSON_1> leads, <PERSON_2> executes.", "<PERSON_2> called."),
+            {"<PERSON_1>": "Ann Lee", "<PERSON_2>": "Bob Ray"},
+            id="same-value-at-another-position-keeps-its-token",
+        ),
+        pytest.param(
+            (
+                ("Ann Lee.", [{"entity_type": "PERSON", "start": 0, "end": 7, "score": 0.85}]),
+                (
+                    "Bob Ray and Ann Lee.",
+                    [
+                        {"entity_type": "PERSON", "start": 0, "end": 7, "score": 0.85},
+                        {"entity_type": "PERSON", "start": 12, "end": 19, "score": 0.85},
+                    ],
+                ),
+                ("Cy Dee.", [{"entity_type": "PERSON", "start": 0, "end": 6, "score": 0.85}]),
+            ),
+            ("<PERSON_1>.", "<PERSON_3> and <PERSON_1>.", "<PERSON_4>."),
+            {"<PERSON_1>": "Ann Lee", "<PERSON_3>": "Bob Ray", "<PERSON_4>": "Cy Dee"},
+            id="spare-number-skips-a-token-numbered-above-the-map-size",
+        ),
+        pytest.param(
+            (
+                ("Fax 555-0100.", [{"entity_type": "PHONE_NUMBER", "start": 4, "end": 12, "score": 0.9}]),
+                ("Call 555-0100.", [{"entity_type": "PHONE", "start": 5, "end": 13, "score": 0.9}]),
+            ),
+            ("Fax <PHONE_NUMBER_1>.", "Call <PHONE_1>."),
+            {"<PHONE_NUMBER_1>": "555-0100", "<PHONE_1>": "555-0100"},
+            id="reuse-matches-the-exact-entity-type-not-a-prefix",
+        ),
     ],
 )
 def test_numbered_tokens_stay_unique_across_parts_of_one_request(

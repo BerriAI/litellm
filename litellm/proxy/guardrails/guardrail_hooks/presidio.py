@@ -654,6 +654,26 @@ def _resolve_overlapping_spans(analyze_results: Sequence[_DetectionFields]) -> t
     return tuple(_collapse_run(detections[first:last]) for first, last in pairwise(boundaries) if first < last)
 
 
+def _token_holding(pii_tokens: Mapping[str, str], entity_type: str, original: str) -> str | None:
+    """
+    The ``<{entity_type}_{n}>`` token that already masks ``original``, if any.
+
+    The suffix must be all digits, so PHONE does not pick up a ``<PHONE_NUMBER_1>`` token.
+    """
+    prefix: Final = f"<{entity_type}_"
+    return next(
+        (
+            token
+            for token, value in pii_tokens.items()
+            if value == original
+            and token.startswith(prefix)
+            and token.endswith(">")
+            and token[len(prefix) : -1].isdigit()
+        ),
+        None,
+    )
+
+
 class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
     user_api_key_cache = None
     ad_hoc_recognizers: list[str] | None = None
@@ -1299,18 +1319,23 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         pii_tokens: Final = cast("dict[str, str]", request_data["metadata"]["pii_tokens"])  # cast-ok: this hook's map
 
         runs: Final = _resolve_overlapping_spans(_analyze_items(analyze_results))
-        # Every message and content part numbers its runs from 1 into this one map, so a
-        # token another part already holds for a different value takes a spare number.
-        # No token in the map is numbered above its size, so spares start above both.
+        # Every message and content part numbers its runs from 1 into this one map. A value
+        # another part already masked keeps that part's token, whatever its position here,
+        # and a token another part holds for a different value takes a spare number that no
+        # token in the map holds yet.
         spare_numbers: Final = count(max(len(pii_tokens), len(runs)) + 1)
 
         for seq, run in reversed(tuple(enumerate(runs, start=1))):
             original = text[run.start : run.end]
             numbered = f"<{run.entity_type}_{seq}>"
-            replacement = (
+            replacement = _token_holding(pii_tokens, run.entity_type, original) or (
                 numbered
                 if pii_tokens.get(numbered, original) == original
-                else f"<{run.entity_type}_{next(spare_numbers)}>"
+                else next(
+                    spare
+                    for spare in (f"<{run.entity_type}_{number}>" for number in spare_numbers)
+                    if spare not in pii_tokens
+                )
             )
             pii_tokens[replacement] = original
             new_text = new_text[: run.start] + replacement + new_text[run.end :]
