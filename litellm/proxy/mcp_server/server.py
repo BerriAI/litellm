@@ -29,6 +29,7 @@ from starlette.routing import Route
 from starlette.types import Message, Receive, Scope, Send
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.constants import (
     MCP_ADMISSION_BODY_PEEK_TIMEOUT_SECONDS,
@@ -130,6 +131,7 @@ if TYPE_CHECKING:
 _redact_mcp_resource_url: Final = redact_mcp_resource_url
 
 _STATEFUL_SESSION_IDLE_TIMEOUT_SECONDS: Final = 30 * 60
+_SESSION_UI_EXTENSIONS_TARGET: Final = "mcp_session_ui_extensions"
 # Upper bound on concurrent stateful sessions a single caller may hold. Each
 # `initialize` creates a session that survives until the idle timeout, so
 # without a cap an authenticated client could spam `initialize` and exhaust
@@ -1632,6 +1634,7 @@ if MCP_AVAILABLE:
             return None
         return ui_extension_settings((capabilities.extensions or {}).get(MCP_UI_EXTENSION))
 
+    @with_service_target(_SESSION_UI_EXTENSIONS_TARGET)
     async def _share_session_ui_extension(
         session_id: str, owner_fingerprint: str, ui_extension: Mapping[str, object]
     ) -> None:
@@ -1649,6 +1652,7 @@ if MCP_AVAILABLE:
         )
         _stateful_session_ui_extensions[session_id] = _SessionUIExtension(ui_extension, time.monotonic())
 
+    @with_service_target(_SESSION_UI_EXTENSIONS_TARGET)
     async def _shared_session_ui_extension(session_id: str, owner_fingerprint: str) -> Mapping[str, object] | None:
         from litellm.proxy.proxy_server import mcp_session_cache  # noqa: PLC0415  # proxy imports this module
 
