@@ -224,7 +224,9 @@ def _semconv_reasoning_parts(message: Mapping[str, object]) -> tuple[object, ...
     return tuple(
         {"type": "reasoning", "content": thinking}
         for block in parts_of(message.get("thinking_blocks"))
-        if (fields := as_str_mapping(block)) is not None and isinstance(thinking := fields.get("thinking"), str)
+        if (fields := as_str_mapping(block)) is not None
+        and isinstance(thinking := fields.get("thinking"), str)
+        and thinking
     )
 
 

@@ -409,6 +409,7 @@ def test_genai_mapper_writes_reasoning_and_anthropic_blocks_as_semconv_parts():
                 "thinking_blocks": [
                     {"type": "thinking", "thinking": "replayed turn", "signature": "sig"},
                     {"type": "redacted_thinking", "data": "opaque"},
+                    {"type": "thinking", "thinking": "", "signature": "sig"},
                 ],
             },
         ),
