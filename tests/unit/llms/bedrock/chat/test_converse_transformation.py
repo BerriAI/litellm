@@ -1925,6 +1925,9 @@ def test_map_openai_params_enforces_minimum_max_tokens_for_openai_compat_models(
         "bedrock/converse/us.openai.gpt-5.6-luna",
         "us.openai.gpt-6-astra",
         "bedrock/converse/global.openai.gpt-6-astra",
+        "global.openai.gpt-daybreak-blue-6-sol",
+        "bedrock/converse/us.openai.gpt-daybreak-blue-6-luna",
+        "us.openai.gpt-daybreak-blue-5.6-sol",
     ],
 )
 def test_reasoning_effort_maps_to_reasoning_effort_for_openai_gpt5_converse(model, local_model_cost_map):
@@ -1996,6 +1999,8 @@ def test_openai_gpt5_converse_rejects_effort_level_disabled_in_model_map(
         "us.openai.gpt-5.6-sol",
         "bedrock/converse/global.openai.gpt-5.6-luna",
         "us.openai.gpt-6-astra",
+        "global.openai.gpt-daybreak-blue-6-sol",
+        "bedrock/converse/us.openai.gpt-daybreak-blue-5.6-sol",
     ],
 )
 def test_openai_gpt5_converse_never_forwards_thinking(model, local_model_cost_map):
@@ -2023,6 +2028,56 @@ def test_openai_gpt5_converse_never_forwards_thinking(model, local_model_cost_ma
         _, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
         assert additional_request_params["reasoning"] == {"effort": "high"}
         assert "thinking" not in additional_request_params
+
+
+@pytest.mark.parametrize(
+    "model", ["global.openai.gpt-daybreak-blue-6-sol", "bedrock/converse/us.openai.gpt-daybreak-blue-6-luna"]
+)
+def test_daybreak_blue_converse_effort_adds_no_thinking_budget(model: str, local_model_cost_map: None) -> None:
+    """Daybreak Blue's name has no version digit after ``openai.gpt-``, so the GPT gate missed it and
+    ``reasoning_effort`` left as an Anthropic ``thinking`` budget (Bedrock 400 "Unknown parameter: 'thinking'"),
+    with a ``maxTokens`` bump and a thinking-usage response path riding along. It must look like any GPT id."""
+    config: Final = AmazonConverseConfig()
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "high", "max_tokens": 1024},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    assert optional_params["maxTokens"] == 1024
+
+    request: Final = config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=dict(optional_params),
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["additionalModelRequestFields"] == {"reasoning": {"effort": "high"}}
+    assert request["inferenceConfig"]["maxTokens"] == 1024
+    assert "additionalModelResponseFieldPaths" not in request
+
+
+@pytest.mark.parametrize("model", ["openai.gpt-oss-120b-1:0", "us.openai.gpt-oss-20b-1:0"])
+def test_gpt_oss_converse_keeps_reasoning_effort_passthrough(model: str, local_model_cost_map: None) -> None:
+    """The GPT gate matches every ``openai.gpt-`` name except gpt-oss, which takes ``reasoning_effort``
+    verbatim and is not an OpenAI GPT reasoning model for the effort-block, max-tokens or text-format rules."""
+    config: Final = AmazonConverseConfig()
+
+    assert not AmazonConverseConfig._is_openai_gpt_reasoning_model(model)
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "low"},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    _, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
+
+    assert additional_request_params["reasoning_effort"] == "low"
+    assert "reasoning" not in additional_request_params
+    assert "thinking" not in additional_request_params
 
 
 _AMAZON_ERGO_ROUTES: Final = (

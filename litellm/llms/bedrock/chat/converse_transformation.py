@@ -1003,7 +1003,8 @@ class AmazonConverseConfig(BaseConfig):
 
     @staticmethod
     def _is_openai_gpt_reasoning_model(model: str) -> bool:
-        return re.search(r"openai\.gpt-\d", model) is not None
+        # Any OpenAI GPT id, named ones (gpt-daybreak-blue-*) included. gpt-oss keeps its own passthrough arms.
+        return re.search(r"openai\.gpt-(?!oss)", model) is not None
 
     @classmethod
     def _takes_reasoning_effort_block(cls, model: str) -> bool:
