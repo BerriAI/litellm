@@ -1,9 +1,11 @@
 import asyncio
 import base64
+import copy
 import json
 import logging
 import os
 import pathlib
+import pickle
 import re
 import time
 import traceback
@@ -26,7 +28,7 @@ from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE, DEFAULT_MAX_RECURSE_DE
 import litellm
 from litellm._logging import verbose_logger
 from litellm.llms.vertex_ai.vertex_ai_aws_wif import VertexAIAwsWifAuth
-from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+from litellm.llms.vertex_ai.vertex_llm_base import GoogleProjectNotResolvedError, VertexBase
 from litellm.types.llms.vertex_ai import VertexPartnerProvider
 
 
@@ -3004,3 +3006,16 @@ def test_a_vertex_getter_takes_both_spellings_out_of_the_params_and_prefers_the_
 
     assert getter(params) == "canonical-value"
     assert params == {"temperature": 0.2}
+
+
+@pytest.mark.parametrize(
+    "roundtrip",
+    (copy.copy, copy.deepcopy, lambda error: pickle.loads(pickle.dumps(error))),
+    ids=("copy", "deepcopy", "pickle"),
+)
+def test_google_project_not_resolved_error_survives_copy_and_pickle(
+    roundtrip: Callable[[GoogleProjectNotResolvedError], object],
+) -> None:
+    restored: Final = roundtrip(GoogleProjectNotResolvedError())
+    assert isinstance(restored, GoogleProjectNotResolvedError)
+    assert str(restored) == "Could not resolve project_id"

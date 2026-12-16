@@ -23,8 +23,8 @@ interface ModelGroupInfo {
 
 const DECISION_AND_CHAT_MODELS: ModelGroupInfo[] = [
   { model_group: "gpt-5.5", mode: "chat" },
-  { model_group: "jev-latest", mode: "evaluation" },
-  { model_group: "pplx-decider", mode: "evaluation" },
+  { model_group: "jev-latest", mode: "decisions" },
+  { model_group: "pplx-decider", mode: "decisions" },
 ];
 
 const responseBody: SystemOneResponse = {
@@ -473,7 +473,7 @@ describe("SystemOneUI integration", () => {
   it("routes a configured TypeSafe model through the same proxy endpoint", async () => {
     const user = userEvent.setup();
     mockModelLookup.mockResolvedValue(
-      modelGroupInfoResponse([{ model_group: "typesafe/jev-latest", mode: "evaluation" }]),
+      modelGroupInfoResponse([{ model_group: "typesafe/jev-latest", mode: "decisions" }]),
     );
     await renderPopulated(<SystemOneUI accessToken="session-key" />);
     await waitFor(() =>
