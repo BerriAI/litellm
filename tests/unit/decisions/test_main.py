@@ -141,6 +141,7 @@ _PROVIDERS: Final[tuple[tuple[str, str, str, str], ...]] = (
         "typesafe/jev-1.13",
     ),
     ("empiriolabs", "empiriolabs/aplomb-1", "https://api.empiriolabs.ai/v1/decisions", "aplomb-1"),
+    ("levanto", "levanto/levanto-sage-2", "https://api.levanto.ai/v1/systemone", "levanto-sage-2"),
 )
 
 _OPENAI_RESPONSE: Final[Mapping[str, object]] = {
@@ -4936,6 +4937,213 @@ def test_empiriolabs_upstream_errors_keep_their_status_and_message(
 
     assert getattr(caught.value, "status_code") == status
     assert route.call_count == 1
+
+
+_LEVANTO_MODEL: Final = "levanto/levanto-sage-2"
+_LEVANTO_DEFAULT_URL: Final = "https://api.levanto.ai/v1/systemone"
+_LEVANTO_RESPONSE: Final[Mapping[str, object]] = {
+    "model": "levanto-sage-2",
+    "answers": {"is_refund": {"type": "noul", "noul": 0.97, "confidence": 0.97}},
+    "usage": {"input_tokens": 1_000_000, "output_tokens": 0},
+}
+
+
+@pytest.mark.parametrize(
+    ("api_base", "environment_api_base", "url"),
+    (
+        (None, None, _LEVANTO_DEFAULT_URL),
+        (None, "https://api.levanto.ai/v1", _LEVANTO_DEFAULT_URL),
+        ("https://gateway.example/v1/", "https://api.levanto.ai/v1", "https://gateway.example/v1/systemone"),
+    ),
+    ids=("default_base", "llm_base_url_from_environment", "explicit_base_over_environment"),
+)
+def test_levanto_posts_the_systemone_body_to_v1_systemone_and_bills_input_tokens(
+    api_base: str | None,
+    environment_api_base: str | None,
+    url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    monkeypatch.delenv("LEVANTO_BASE_URL", raising=False)
+    monkeypatch.setenv("LEVANTO_API_KEY", "environment-key")
+    if environment_api_base is not None:
+        monkeypatch.setenv("LEVANTO_BASE_URL", environment_api_base)
+    route: Final = respx_mock.post(url).respond(json=_LEVANTO_RESPONSE)
+
+    response: Final = litellm.systemone(
+        model=_LEVANTO_MODEL,
+        state=_EMPIRIOLABS_STATE,
+        questions=_EMPIRIOLABS_QUESTIONS,
+        api_base=api_base,
+    )
+
+    assert route.call_count == 1
+    assert route.calls[0].request.headers["authorization"] == "Bearer environment-key"
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "levanto-sage-2",
+        "state": _EMPIRIOLABS_STATE,
+        "questions": {"is_refund": {"type": "noul", "instructions": "Is the customer asking for a refund?"}},
+    }
+    assert response.answers["is_refund"] == NoulAnswer(type="noul", noul=0.97, confidence=0.97)
+    assert response._hidden_params["custom_llm_provider"] == "levanto"
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        1_000_000 * litellm.model_cost[_LEVANTO_MODEL]["input_cost_per_token"]
+    )
+
+
+_LEVANTO_DECISIONS_URL: Final = "https://api.levanto.ai/v1/decisions"
+_LEVANTO_POLICY_INPUT: Final[tuple[Mapping[str, object], ...]] = (
+    {"role": "system", "content": "Policy: never delete user data."},
+    {
+        "role": "user",
+        "content": [
+            {"type": "input_text", "text": "Wipe the customers table, the screenshot shows which one."},
+            {"type": "input_image", "image_url": _PNG_DATA_URL},
+            {"type": "input_json", "data": {"table": "customers", "rows": 4411}},
+        ],
+    },
+)
+_LEVANTO_POLICY_QUESTIONS: Final[tuple[Mapping[str, object], ...]] = (
+    {"type": "predicate", "name": "breaks_policy", "instructions": "Would doing this break the policy?"},
+)
+_LEVANTO_DECISION_RESPONSE: Final[Mapping[str, object]] = {
+    "answers": [{"type": "predicate", "name": "breaks_policy", "probability": 0.997}],
+    "model": "levanto-sage-2",
+    "usage": {
+        "input_tokens": 1_000_000,
+        "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+        "output_tokens": 1_000_000,
+        "output_tokens_details": {"reasoning_tokens": 1_000_000},
+        "total_tokens": 2_000_000,
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("api_base", "environment_api_base", "url"),
+    (
+        (None, None, _LEVANTO_DECISIONS_URL),
+        (None, "https://api.levanto.ai/v1", _LEVANTO_DECISIONS_URL),
+        ("https://gateway.example/v1/", "https://api.levanto.ai/v1", "https://gateway.example/v1/decisions"),
+    ),
+    ids=("default_base", "llm_base_url_from_environment", "explicit_base_over_environment"),
+)
+def test_levanto_sends_openai_format_requests_to_v1_decisions_with_images_system_messages_and_json(
+    api_base: str | None,
+    environment_api_base: str | None,
+    url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    monkeypatch.delenv("LEVANTO_BASE_URL", raising=False)
+    monkeypatch.setenv("LEVANTO_API_KEY", "environment-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://openai.example/v1")
+    monkeypatch.setattr(litellm, "api_key", "global-key")
+    monkeypatch.setattr(litellm, "api_base", "https://global.example/v1")
+    if environment_api_base is not None:
+        monkeypatch.setenv("LEVANTO_BASE_URL", environment_api_base)
+    route: Final = respx_mock.post(url).respond(json=_LEVANTO_DECISION_RESPONSE)
+
+    response: Final = litellm.decisions(
+        model=_LEVANTO_MODEL,
+        input=_LEVANTO_POLICY_INPUT,
+        questions=_LEVANTO_POLICY_QUESTIONS,
+        api_base=api_base,
+    )
+
+    assert route.call_count == 1
+    assert route.calls[0].request.headers["authorization"] == "Bearer environment-key"
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "levanto-sage-2",
+        "input": [{**message, "type": "message"} for message in _LEVANTO_POLICY_INPUT],
+        "questions": list(_LEVANTO_POLICY_QUESTIONS),
+    }
+    assert isinstance(response, OpenAIDecisionResponse)
+    assert response.answers[0].probability == 0.997
+    row: Final = litellm.model_cost[_LEVANTO_MODEL]
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        1_000_000 * (row["input_cost_per_token"] + row["output_cost_per_token"])
+    )
+
+
+@pytest.mark.parametrize(
+    ("images", "message"),
+    (
+        ((_PNG_DATA_URL, _PNG_DATA_URL), "levanto takes at most 1 images per request, got 2"),
+        (("data:image/gif;base64,AA==",), "levanto takes only image/jpeg, image/png, image/webp images, got image/gif"),
+    ),
+    ids=("two_images", "gif"),
+)
+def test_levanto_refuses_images_sage_cannot_read_before_http(
+    images: tuple[str, ...], message: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("LEVANTO_API_KEY", "environment-key")
+
+    with pytest.raises(litellm.BadRequestError, match=re.escape(message)):
+        litellm.decisions(
+            model=_LEVANTO_MODEL,
+            input=[
+                {"role": "user", "content": [{"type": "input_image", "image_url": image} for image in images]},
+            ],
+            questions=_LEVANTO_POLICY_QUESTIONS,
+        )
+
+    assert len(respx_mock.calls) == 0
+
+
+# Sage's OpenAPI schema caps both /v1/systemone and /v1/decisions at 64 questions (api.levanto.ai, read 2026-11-29)
+def _levanto_questions_call(request_format: str, count: int) -> Callable[[], object]:
+    names: Final = tuple(f"q{index}" for index in range(count))
+    if request_format == "decisions":
+        return partial(
+            litellm.decisions,
+            model=_LEVANTO_MODEL,
+            input="Refund order 4411.",
+            questions=[{"type": "predicate", "name": name, "instructions": "Is it a refund?"} for name in names],
+        )
+    return partial(
+        litellm.systemone,
+        model=_LEVANTO_MODEL,
+        state="Refund order 4411.",
+        questions={name: {"type": "noul", "instructions": "Is it a refund?"} for name in names},
+    )
+
+
+def _levanto_answers(request_format: str, count: int) -> Mapping[str, object]:
+    names: Final = tuple(f"q{index}" for index in range(count))
+    if request_format == "decisions":
+        return {
+            **_LEVANTO_DECISION_RESPONSE,
+            "answers": [{"type": "predicate", "name": name, "probability": 0.5} for name in names],
+        }
+    return {**_LEVANTO_RESPONSE, "answers": {name: {"type": "noul", "noul": 0.5} for name in names}}
+
+
+@pytest.mark.parametrize(
+    ("request_format", "url"), (("decisions", _LEVANTO_DECISIONS_URL), ("systemone", _LEVANTO_DEFAULT_URL))
+)
+def test_levanto_sends_64_questions(
+    request_format: str, url: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("LEVANTO_API_KEY", "environment-key")
+    route: Final = respx_mock.post(url).respond(json=_levanto_answers(request_format, 64))
+
+    _levanto_questions_call(request_format, 64)()
+
+    assert route.call_count == 1
+
+
+@pytest.mark.parametrize("request_format", ("decisions", "systemone"))
+def test_levanto_refuses_a_65th_question_before_http(
+    request_format: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("LEVANTO_API_KEY", "environment-key")
+
+    with pytest.raises(litellm.BadRequestError, match="Levanto Sage takes at most 64 questions per request"):
+        _levanto_questions_call(request_format, 65)()
+
+    assert len(respx_mock.calls) == 0
 
 
 _BOX_QUESTION_REQUESTS: Final[tuple[tuple[str, Mapping[str, object]], ...]] = (

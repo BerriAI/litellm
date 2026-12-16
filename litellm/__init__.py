@@ -736,6 +736,7 @@ streamlake_models: Final[Set[str]] = set()
 resetdata_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 wally_models: Final[Set[str]] = set()
 huawei_maas_models: Final[Set[str]] = set()
+levanto_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 lyceum_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 zerogpu_models: Final[Set[str]] = set()
 v0_models: Set[str] = set()
@@ -921,6 +922,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "resetdata": resetdata_models,
             "wally": wally_models,
             "huawei_maas": huawei_maas_models,
+            "levanto": levanto_models,
             "lyceum": lyceum_models,
             "zerogpu": zerogpu_models,
             "v0": v0_models,
@@ -1259,6 +1261,7 @@ def _known_models() -> frozenset[str]:
         | resetdata_models
         | wally_models
         | huawei_maas_models
+        | levanto_models
         | lyceum_models
         | zerogpu_models
         | v0_models
@@ -1402,6 +1405,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "resetdata": resetdata_models,
         "wally": wally_models,
         "huawei_maas": huawei_maas_models,
+        "levanto": levanto_models,
         "lyceum": lyceum_models,
         "zerogpu": zerogpu_models,
         "v0": v0_models,
@@ -1961,6 +1965,12 @@ if TYPE_CHECKING:
     )
     from .llms.eu_jev.decisions.transformation import (
         EuJevDecisionsConfig as EuJevDecisionsConfig,
+    )
+    from .llms.levanto.decisions.transformation import (
+        LevantoDecisionsConfig as LevantoDecisionsConfig,
+    )
+    from .llms.levanto.extraction.transformation import (
+        LevantoExtractionConfig as LevantoExtractionConfig,
     )
     from .llms.openai.decisions.transformation import (
         OpenAIDecisionsConfig as OpenAIDecisionsConfig,

@@ -43,7 +43,13 @@ AUTHOR_TYPE_ENV: Final = "COST_MAP_GUARD_AUTHOR_TYPE"
 BOT_AUTHOR_TYPE: Final = "Bot"
 MERGE_CONFLICT_EXIT_CODE: Final = 1
 SPECIAL_ROOT_KEYS: Final = frozenset({"sample_spec", "fallback_generalizations"})
-EVALUATION_OUTPUT_PRICE_SOURCES: Final[Mapping[str, str]] = MappingProxyType({})
+EVALUATION_OUTPUT_PRICE_SOURCES: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        # Sage bills output tokens for extraction, streaming and reasoning
+        "levanto/levanto-sage-2": "https://docs.levanto.ai/pricing",
+        "levanto/sage-latest": "https://docs.levanto.ai/pricing",
+    }
+)
 
 CostMap = dict[str, object]
 _MISSING: Final = object()

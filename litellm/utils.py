@@ -11311,6 +11311,7 @@ class ProviderConfigManager:
             LlmProviders.AZURE,
             LlmProviders.AZURE_AI,
             LlmProviders.EU_JEV,
+            LlmProviders.LEVANTO,
             LlmProviders.PARALLEL_AI,
             LlmProviders.VERCEL_AI_GATEWAY,
             LlmProviders.LITELLM_PROXY,
@@ -11321,6 +11322,7 @@ class ProviderConfigManager:
                 LlmProviders.AZURE: litellm.AzureDecisionsConfig,
                 LlmProviders.AZURE_AI: litellm.AzureAIDecisionsConfig,
                 LlmProviders.EU_JEV: litellm.EuJevDecisionsConfig,
+                LlmProviders.LEVANTO: litellm.LevantoDecisionsConfig,
                 LlmProviders.PARALLEL_AI: litellm.ParallelAIDecisionsConfig,
                 LlmProviders.VERCEL_AI_GATEWAY: litellm.VercelAIGatewayDecisionsConfig,
                 LlmProviders.LITELLM_PROXY: litellm.LiteLLMProxyDecisionsConfig,
@@ -11332,6 +11334,8 @@ class ProviderConfigManager:
     def get_provider_extraction_config(model: str, provider: LlmProviders) -> BaseExtractionConfig | None:
         if provider == LlmProviders.CLOUDFLARE:
             return litellm.CloudflareExtractionConfig()
+        if provider == LlmProviders.LEVANTO:
+            return litellm.LevantoExtractionConfig()
         return None
 
     @staticmethod
