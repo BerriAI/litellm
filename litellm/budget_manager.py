@@ -11,6 +11,7 @@ import json
 import os
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from typing import Final, Literal
 
 from pydantic import TypeAdapter
@@ -104,9 +105,13 @@ class BudgetManager:
         self._save_data_thread()  # [Non-Blocking] Update persistent storage without blocking execution
         return self.user_dict[user]
 
-    def projected_cost(self, model: str, messages: list, user: str):
-        text: Final = "".join(message["content"] for message in messages)
-        prompt_tokens: Final = litellm.token_counter(model=model, text=text)
+    def projected_cost(self, model: str, messages: Sequence[Mapping[str, object]], user: str):
+        text_parts: Final = tuple(content for message in messages if isinstance(content := message.get("content"), str))
+        prompt_tokens: Final = (
+            litellm.token_counter(model=model, text="".join(text_parts))
+            if len(text_parts) == len(messages)
+            else litellm.token_counter(model=model, messages=messages, use_default_image_token_count=True)
+        )
         prompt_cost, _ = litellm.cost_per_token(model=model, prompt_tokens=prompt_tokens, completion_tokens=0)
         current_cost: Final = self.user_dict[user].get("current_cost", 0)
         projected_cost: Final = prompt_cost + current_cost
