@@ -83,6 +83,7 @@ _PROVIDER_ROUTING_HINTS: Final = TypeAdapter(ProviderRoutingHints)
 _OPTIONAL_OBJECT_DICT_ADAPTER: Final = TypeAdapter[dict[str, object] | None](dict[str, object] | None)
 _OPTIONAL_STRING_DICT_ADAPTER: Final = TypeAdapter[dict[str, str] | None](dict[str, str] | None)
 _OBJECT_DICT_ADAPTER: Final = TypeAdapter[dict[str, object]](dict[str, object])
+_EXTRA_BODY_ADAPTER: Final = TypeAdapter[dict[object, object] | None](dict[object, object] | None)
 _MAX_RETRIES: Final = TypeAdapter(int)
 _ASYNC_IMAGE_HANDLER_PROVIDERS: Final = frozenset({LlmProviders.REPLICATE.value, LlmProviders.VOLCENGINE.value})
 
@@ -132,12 +133,12 @@ def _get_ImageEditRequestUtils() -> type["ImageEditRequestUtils"]:
 def _with_only_caller_extra_headers_in_extra_body(
     optional_params: Mapping[str, object], caller_extra_body: object
 ) -> Mapping[str, object]:
-    extra_body: Final = _OPTIONAL_OBJECT_DICT_ADAPTER.validate_python(optional_params.get("extra_body"))
+    extra_body: Final = _EXTRA_BODY_ADAPTER.validate_python(optional_params.get("extra_body"))
     if extra_body is None or "extra_headers" not in extra_body:
         return optional_params
     caller_fields: Final = (
-        _OBJECT_DICT_ADAPTER.validate_python(caller_extra_body) if isinstance(caller_extra_body, dict) else {}
-    )
+        _EXTRA_BODY_ADAPTER.validate_python(caller_extra_body) if isinstance(caller_extra_body, dict) else None
+    ) or {}
     body_fields: Final = {
         **{key: value for key, value in extra_body.items() if key != "extra_headers"},
         **({"extra_headers": caller_fields["extra_headers"]} if "extra_headers" in caller_fields else {}),
