@@ -14,7 +14,6 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Toggle } from "@/components/ui/toggle";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { displayMode } from "@/lib/decisionModels";
 
 import { CatalogDetails } from "./CatalogDetails";
 import { CatalogFilters } from "./CatalogFilters";
@@ -211,7 +210,7 @@ function ModelFilters({ hub }: { hub: HubData }) {
 function ModeFilters({ hub }: { hub: HubData }) {
   const { t } = useTranslation();
   const { models, facets } = hub;
-  const modes = [...new Set(facets.modes.map((mode) => displayMode(mode) ?? mode))];
+  const modes = [...new Set(facets.modes)];
   return (
     <div
       data-slot="catalog-modes"
