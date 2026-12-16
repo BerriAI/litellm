@@ -2,7 +2,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import aclosing
-from itertools import count
+from itertools import chain, count
 from queue import SimpleQueue
 from typing import Final
 
@@ -267,6 +267,52 @@ async def test_bridge_uses_one_opaque_context_for_send_and_stream(monkeypatch: p
             artifact: Final = as_str_mapping(update["artifact"])
             assert artifact is not None and artifact["parts"] == [{"kind": "text", "text": block}]
         assert len(upstream.calls) == 6
+
+
+async def test_oidc_role_credential_session_may_call_every_managed_agent_action(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timezone
+    from unittest.mock import MagicMock, patch
+
+    import litellm
+    from litellm.models.credentials import CredentialItem
+
+    credential: Final = CredentialItem(
+        credential_name=_CONFIG.litellm_credential_name,
+        credential_info={"custom_llm_provider": "bedrock"},
+        credential_values={
+            "aws_role_name": "arn:aws:iam::123456789012:role/managed-agents",
+            "aws_web_identity_token": "oidc/google/managed-agents",
+            "aws_session_name": "managed-agents-oidc",
+        },
+    )
+    monkeypatch.setattr(litellm, "credential_list", [credential])
+    sts: Final = MagicMock()
+    sts.assume_role_with_web_identity.return_value = {
+        "Credentials": {
+            "AccessKeyId": "federated",
+            "SecretAccessKey": "secret",
+            "SessionToken": "token",
+            "Expiration": datetime(2099, 1, 1, tzinfo=timezone.utc),
+        },
+        "PackedPolicySize": 0,
+    }
+    with (
+        patch("boto3.client", return_value=sts),
+        patch("litellm.llms.bedrock.base_aws_llm.get_secret", return_value="oidc-jwt"),
+    ):
+        request: Final = await BedrockSessions.connect(_CONFIG).prepare_message("sesn_private", "hello")
+    assert "Credential=federated/" in request.headers["authorization"]
+    statements: Final = json.loads(sts.assume_role_with_web_identity.call_args.kwargs["Policy"])["Statement"]
+    granted: Final = frozenset(chain.from_iterable(statement["Action"] for statement in statements))
+    assert {
+        "bedrock:CreateAnthropicSession",
+        "bedrock:GetAnthropicSession",
+        "bedrock:SendAnthropicSessionEvents",
+        "bedrock:GetAnthropicSessionEvents",
+        "bedrock:GetAnthropicSessionEventsWithResponseStream",
+    } <= granted
 
 
 @pytest.mark.parametrize(

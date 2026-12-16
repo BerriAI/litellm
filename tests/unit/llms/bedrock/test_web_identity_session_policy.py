@@ -43,6 +43,7 @@ import pytest
 from botocore.session import get_session
 from pydantic import TypeAdapter
 
+from litellm.a2a_protocol.providers.claude_managed_agents.client import managed_agent_signer
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.integrations.sqs import SQSLogger
 from litellm.llms.aws_polly.text_to_speech.transformation import AWSPollyTextToSpeechConfig
@@ -511,6 +512,16 @@ _CALLER_ROUTE_ACTIONS: Final[MappingProxyType[str, _CallerAndActions]] = Mapping
             ),
         ),
         "bedrock realtime": (BedrockRealtime, ("bedrock:InvokeModel", "bedrock:ApplyGuardrail")),
+        "bedrock claude managed agents": (
+            managed_agent_signer,
+            (
+                "bedrock:CreateAnthropicSession",
+                "bedrock:GetAnthropicSession",
+                "bedrock:SendAnthropicSessionEvents",
+                "bedrock:GetAnthropicSessionEvents",
+                "bedrock:GetAnthropicSessionEventsWithResponseStream",
+            ),
+        ),
         "bedrock agent runtime passthrough": (
             BedrockAgentRuntimeAWS,
             (

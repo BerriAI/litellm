@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, run_aws_signing, sign_aws_request
+from litellm.llms.bedrock.web_identity_session_policy import BEDROCK_CLAUDE_MANAGED_AGENTS_SESSION_POLICY
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.types.llms.bedrock import AwsAuthParams
 
@@ -115,15 +116,26 @@ async def _rejected(response: httpx.Response) -> bool:
             return False
 
 
+def _project_in_region(project: str, region: str) -> bool:
+    fields: Final = project.split(":")
+    return fields[0] != "arn" or (len(fields) > 3 and fields[3] == region)
+
+
+def managed_agent_signer() -> BaseAWSLLM:
+    return BaseAWSLLM(web_identity_session_policy=BEDROCK_CLAUDE_MANAGED_AGENTS_SESSION_POLICY)
+
+
 def credential_for(config: Registration) -> AwsAuthParams:
     values: Final = CredentialAccessor.get_credential_values(config.litellm_credential_name)
     auth: Final = AwsAuthParams.model_validate(values)
     if auth.aws_profile_name or auth.aws_sts_endpoint or values.get("api_key"):
         raise ManagedAgentError("Configure a named AWS role or temporary credentials without endpoint overrides")
-    if config.environment_id.split(":")[3] != config.aws_region_name or (
-        values.get("aws_region_name", config.aws_region_name) != config.aws_region_name
+    if (
+        config.environment_id.split(":")[3] != config.aws_region_name
+        or values.get("aws_region_name", config.aws_region_name) != config.aws_region_name
+        or not _project_in_region(config.aws_project_id, config.aws_region_name)
     ):
-        raise ManagedAgentError("The environment, credential and agent must use the same AWS region")
+        raise ManagedAgentError("The environment, project, credential and agent must use the same AWS region")
     if bool(auth.aws_access_key_id) != bool(auth.aws_secret_access_key):
         raise ManagedAgentError("Incomplete AWS credential")
     if not (auth.aws_role_name or (auth.aws_access_key_id and auth.aws_session_token)):
@@ -152,7 +164,7 @@ class BedrockSessions:
 
         def credentials() -> Credentials:
             if self.auth.aws_role_name:
-                return BaseAWSLLM().resolve_credentials(self.auth, self.config.aws_region_name)
+                return managed_agent_signer().resolve_credentials(self.auth, self.config.aws_region_name)
             if self.auth.aws_access_key_id and self.auth.aws_secret_access_key and self.auth.aws_session_token:
                 return Credentials(
                     self.auth.aws_access_key_id, self.auth.aws_secret_access_key, self.auth.aws_session_token

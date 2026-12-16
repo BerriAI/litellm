@@ -6,24 +6,22 @@ from uuid import uuid4
 import httpx
 import pytest
 import time_machine
+from fastapi import HTTPException
 
 from litellm.a2a_protocol.providers.claude_managed_agents.client import BedrockSessions, ManagedAgentError, Registration
 from litellm.exceptions import BadRequestError
+from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy._types import AgentCaller, UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.managed_agent_sessions import managed_turn, principal_for
+from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.types.llms.bedrock import AwsAuthParams
 from litellm.types.proxy.agent_identity import ManagedAgentContext
 
 
-def test_only_verified_custom_auth_subjects_partition_a_shared_key() -> None:
+def test_every_caller_identity_partitions_the_principal() -> None:
     first: Final = UserAPIKeyAuth(api_key="app-key", user_id="first", team_id="team")
-    second: Final = first.model_copy(update={"user_id": "second"})
-    assert principal_for("research", first) == principal_for("research", second)
-    verified: Final = first.model_copy(update={"authenticated_by_custom_auth": True})
-    assert principal_for("research", verified) != principal_for(
-        "research", second.model_copy(update={"authenticated_by_custom_auth": True})
-    )
+    assert principal_for("research", first) != principal_for("research", first.model_copy(update={"user_id": "second"}))
     assert principal_for("research", first) != principal_for("other", first)
     assert principal_for("research", first) != principal_for("research", first.model_copy(update={"team_id": "other"}))
     assert principal_for("research", first) != principal_for("research", first.model_copy(update={"api_key": "other"}))
@@ -32,8 +30,30 @@ def test_only_verified_custom_auth_subjects_partition_a_shared_key() -> None:
         alice = first.model_copy(update={key: identity})
         bob = first.model_copy(update={key: identity.model_copy(update={"user_id": "second"})})
         assert principal_for("research", alice) != principal_for("research", bob)
-    with pytest.raises(ManagedAgentError, match="verified caller"):
-        principal_for("research", UserAPIKeyAuth(user_id="unverified"))
+    token_user: Final = UserAPIKeyAuth(user_id="first", team_id="team")
+    assert principal_for("research", token_user) != principal_for(
+        "research", token_user.model_copy(update={"user_id": "second"})
+    )
+    with pytest.raises(HTTPException) as refused:
+        principal_for("research", UserAPIKeyAuth(team_id="team", authenticated_by_custom_auth=True))
+    assert refused.value.status_code == 403
+
+
+def _dashboard_session(user_id: str) -> UserAPIKeyAuth:
+    minted: Final = ExperimentalUIJWTToken.get_experimental_ui_login_jwt_auth_token(
+        LiteLLM_UserTable(user_id=user_id, user_role="internal_user", models=[], max_budget=None)
+    )
+    session: Final = ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(minted)
+    assert session is not None
+    return UserAPIKeyAuth(api_key=session.token, user_id=session.user_id, team_id=session.team_id)
+
+
+def test_dashboard_sessions_of_different_users_get_different_principals(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", uuid4().hex)
+    alice: Final = _dashboard_session("alice")
+    bob: Final = _dashboard_session("bob")
+    assert (alice.api_key, alice.team_id) == (bob.api_key, bob.team_id)
+    assert principal_for("research", alice) != principal_for("research", bob)
 
 
 async def test_encrypted_context_works_without_redis_and_rejects_foreign_reuse(monkeypatch: pytest.MonkeyPatch) -> None:

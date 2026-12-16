@@ -243,18 +243,17 @@ def _bridge_session_principal(auth: UserAPIKeyAuth, method: str | None, provider
     return key
 
 
+def _managed_agent_auth(litellm_params: Mapping[str, object], agent_id: str, auth: UserAPIKeyAuth) -> AgentBackendAuth:
+    from litellm.proxy.agent_endpoints.managed_agent_sessions import bind_managed_agent
+
+    return AgentBackendAuth(bind_managed_agent(litellm_params, agent_id, auth), None)
+
+
 async def _resolve_backend_auth(
     litellm_params: dict[str, object],
     custom_llm_provider: object,
     agent_extra_headers: Mapping[str, str] | None = None,
-    *,
-    agent_id: str,
-    auth: UserAPIKeyAuth,
 ) -> AgentBackendAuth:
-    if custom_llm_provider == "bedrock_claude_managed_agents":
-        from litellm.proxy.agent_endpoints.managed_agent_sessions import bind_managed_agent
-
-        return AgentBackendAuth(bind_managed_agent(litellm_params, agent_id, auth), None)
     databricks_auth: Final = await resolve_databricks_backend_auth(litellm_params)
     if has_databricks_oauth(litellm_params):
         return databricks_auth
@@ -964,6 +963,10 @@ async def invoke_agent_a2a(
             return _jsonrpc_error(request_id, -32601, "Managed agents support messaging only")
         if managed_agent and any((agent_url, agent.static_headers, agent.extra_headers)):
             return _jsonrpc_error(request_id, -32602, "Managed agents cannot use a custom URL or headers", 400)
+        # Bound before pre-call processing, which can replace user_id with a header-mapped value
+        managed_agent_auth: Final = (
+            _managed_agent_auth(litellm_params, agent.agent_id, user_api_key_dict) if managed_agent else None
+        )
         if custom_llm_provider and not managed_agent:
             from litellm.a2a_protocol.litellm_completion_bridge.handler import (
                 A2A_USER_API_KEY_HASH_PARAM,
@@ -1067,8 +1070,8 @@ async def invoke_agent_a2a(
             dynamic_headers=dynamic_headers or None,
             static_headers=static_headers or None,
         )
-        backend_auth: Final = await _resolve_backend_auth(
-            litellm_params, custom_llm_provider, merged_agent_headers, agent_id=agent.agent_id, auth=user_api_key_dict
+        backend_auth: Final = managed_agent_auth or await _resolve_backend_auth(
+            litellm_params, custom_llm_provider, merged_agent_headers
         )
         agent_extra_headers: Final = (
             None

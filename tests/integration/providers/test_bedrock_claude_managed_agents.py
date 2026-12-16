@@ -1,5 +1,6 @@
 import itertools
 import json
+import os
 import threading
 import uuid
 from collections.abc import Iterator
@@ -22,12 +23,16 @@ from integration._support.tls import server_context, write_self_signed_cert
 from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import JsonValue, TypeAdapter
 
+from litellm.models.user import LiteLLM_UserTable
+from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
+
 _HOST: Final = "bedrock.us-east-1.amazonaws.com"
 _SESSIONS: Final = "/anthropic/v1/sessions"
 _EVENTS: Final = _SESSIONS + "/sesn_private/events"
 _RUNTIME: Final = "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/assistant-abcdefghij"
 _CREDENTIAL: Final = "research-bedrock"
 _SECRET: Final = "synthetic-bedrock-secret"
+_USER_HEADER: Final = "x-integration-user"
 
 
 def _config(directory: Path, shared: bool) -> Path:
@@ -36,6 +41,7 @@ def _config(directory: Path, shared: bool) -> Path:
     )
     settings: Final = {
         **object_value(template["general_settings"]),
+        "user_header_mappings": [{"header_name": _USER_HEADER, "litellm_user_role": "internal_user"}],
         **(
             {"coordination_redis": {"host": "os.environ/REDIS_HOST", "port": "os.environ/REDIS_PORT"}} if shared else {}
         ),
@@ -95,7 +101,7 @@ def managed_gateway(
 ) -> Iterator[tuple[Gateway, Wire, threading.Event]]:
     shared: Final = request.param is True  # pyright: ignore[reportAny]  # pytest marks fixture parameters as Any
     tmp_path: Final = tmp_path_factory.mktemp("managed")
-    gates: Final = tuple(threading.Event() for _ in range(3))
+    gates: Final = tuple(threading.Event() for _ in range(6))
     streams: Final = itertools.count()
     sends: Final = itertools.count()
 
@@ -375,4 +381,28 @@ def test_registered_agent_alternates_send_and_stream_on_one_bedrock_session(
         ):
             refused = proxy.request("POST", route, turn, key=caller)
             assert refused.status_code >= 400 or "error" in refused.json(), refused.text
+        assert peer.drain() == ()
+
+
+def _dashboard_session(user_id: str) -> str:
+    user: Final = LiteLLM_UserTable(user_id=user_id, user_role="internal_user", models=[])
+    return ExperimentalUIJWTToken.get_experimental_ui_login_jwt_auth_token(user)
+
+
+def test_dashboard_session_cannot_resume_another_users_context(
+    registered: tuple[Gateway, Wire, threading.Event, str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy, peer, _, name, _ = registered
+    monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+    with proxy.scenario() as scenario:
+        owner: Final = scenario.user(user_role="internal_user")
+        intruder: Final = _dashboard_session(scenario.user(user_role="internal_user"))
+        route: Final = "/a2a/" + name
+        started: Final = proxy.request("POST", route, _turn("dashboard"), key=_dashboard_session(owner))
+        assert started.status_code == 200 and "result" in started.json(), started.text
+        context: Final = string_value(object_value(JSON_OBJECT.validate_json(started.content)["result"])["contextId"])
+        assert len(peer.drain()) == 3
+        for attempt, headers in enumerate(({}, {_USER_HEADER: owner})):
+            refused = proxy.request("POST", route, _turn(f"intrusion{attempt}", context), key=intruder, headers=headers)
+            assert refused.status_code == 400 and "sesn_private" not in refused.text, refused.text
         assert peer.drain() == ()

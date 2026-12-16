@@ -1413,6 +1413,59 @@ async def test_patch_managed_agent_rate_limit_after_credential_is_removed(echo_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("region", "accepted"), (("us-east-1", True), ("us-west-2", False)))
+async def test_managed_agent_project_arn_must_use_the_agent_region(
+    monkeypatch: pytest.MonkeyPatch, region: str, accepted: bool
+) -> None:
+    from fastapi import HTTPException
+
+    import litellm
+    from litellm.models.credentials import CredentialItem
+
+    credential: Final = CredentialItem(
+        credential_name="research-bedrock",
+        credential_info={"custom_llm_provider": "bedrock"},
+        credential_values={"aws_role_name": "arn:aws:iam::123456789012:role/research"},
+    )
+    monkeypatch.setattr(litellm, "credential_list", [credential])
+    params: Final = {
+        "custom_llm_provider": "bedrock_claude_managed_agents",
+        "aws_region_name": "us-east-1",
+        "agent_id": "agent_research",
+        "environment_id": "arn:aws:bedrock:us-east-1:123456789012:project/default/anthropic-self-hosted",
+        "litellm_credential_name": "research-bedrock",
+    }
+    project: Final = f"arn:aws:bedrock:{region}:123456789012:project/research"
+    database: Final = MagicMock()
+    database.db.litellm_agentstable.find_unique = AsyncMock(return_value=_stored_agent_row({"litellm_params": params}))
+    database.db.litellm_agentstable.update = AsyncMock(return_value=_agent_row_mock([]))
+    database.db.litellm_agentstable.create = AsyncMock(return_value=_agent_row_mock([]))
+    writes: Final = (
+        AgentRegistry().add_agent_to_db(
+            agent={
+                "agent_name": "research",
+                "agent_card_params": {"name": "research"},
+                "litellm_params": {**params, "aws_project_id": project},
+            },
+            prisma_client=database,
+            created_by="admin",
+        ),
+        AgentRegistry().patch_agent_in_db(
+            "agent-123", {"litellm_params": {"aws_project_id": project}}, database, updated_by="admin"
+        ),
+    )
+    for write, saved in zip(writes, (database.db.litellm_agentstable.create, database.db.litellm_agentstable.update)):
+        if accepted:
+            await write
+            assert json.loads(saved.call_args.kwargs["data"]["litellm_params"])["aws_project_id"] == project
+            continue
+        with pytest.raises(HTTPException) as rejected:
+            await write
+        assert rejected.value.status_code == 400
+        saved.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_patch_agent_in_db_keeps_kill_switch_when_omitted_and_clears_it_on_null():
     registry: Final = AgentRegistry()
     mock_prisma: Final = MagicMock()

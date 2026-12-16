@@ -81,7 +81,11 @@ session, agent and environment resources plus `bedrock:SendAnthropicSessionEvent
 `bedrock:GetAnthropicSessionEventsWithResponseStream`,
 `bedrock:GetAnthropicSessionEvents` and `bedrock:GetAnthropicSession` on the sessions it uses. See the
 [Bedrock IAM guide](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-security.html)
-for resource scopes. The agent keeps its own execution role.
+for resource scopes. The agent keeps its own execution role. A role that
+federates through web identity (`aws_web_identity_token`) works too, and the
+gateway limits that session to the five actions above. Like other Bedrock calls,
+AWS settings the credential leaves out, such as the web identity token file,
+STS endpoint or external ID, come from the gateway's environment.
 
 ```yaml
 credential_list:
@@ -101,7 +105,7 @@ Enter the following fields in the form or register them through the API with
 an admin key. Use the [Bedrock region and environment](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-api-reference.html)
 that own the agent. The environment can be an AgentCore runtime ARN, its
 endpoint ARN or the project's self-hosted ID. Omit `aws_project_id` to use the
-default project. Registration checks the configuration locally. Bedrock checks
+default project. A project ARN must be in the agent's region. Registration checks the configuration locally. Bedrock checks
 access on the first message.
 
 ```bash
@@ -155,8 +159,9 @@ Use the same stable `LITELLM_SALT_KEY` on all gateway workers. Rotating the
 encryption key invalidates existing contexts. LiteLLM does not expire contexts
 or store a session mapping. Bedrock controls the session lifetime. Each
 context belongs to its registered agent, AWS destination and authenticated
-caller. Applications sharing a virtual key share one identity unless custom
-authentication verifies each user.
+caller, meaning the key, the signed-in user, the team and any delegating agent.
+User IDs taken from request headers do not count. Applications sharing a
+virtual key share one identity unless custom authentication verifies each user.
 
 Send one turn at a time. Before accepting a follow-up the gateway checks
 that the Bedrock session is idle. With coordination Redis configured, workers

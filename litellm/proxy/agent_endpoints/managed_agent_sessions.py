@@ -7,6 +7,7 @@ from typing import Final
 from uuid import uuid4
 
 from cachetools import TTLCache
+from fastapi import HTTPException
 from pydantic import BaseModel, Field, ValidationError
 
 from litellm.a2a_protocol.providers.claude_managed_agents.client import BedrockSessions, ManagedAgentError
@@ -52,15 +53,14 @@ def _invalid(message: str) -> BadRequestError:
 
 
 def principal_for(agent_id: str, auth: UserAPIKeyAuth) -> str:
-    subject: Final = auth.user_id if auth.authenticated_by_custom_auth else None
     caller: Final = auth.agent_caller
     delegated: Final = auth.managed_agent_context
-    if not (auth.api_key or subject or (delegated and delegated.agent_id)):
-        raise ManagedAgentError("A verified caller is required to invoke this managed agent")
+    if not (auth.api_key or auth.user_id or (delegated and delegated.agent_id)):
+        raise HTTPException(403, "A verified caller is required to invoke this managed agent")
     return _digest(
         agent_id,
         auth.api_key,
-        subject,
+        auth.user_id,
         auth.team_id,
         caller.user_id if caller else None,
         caller.team_id if caller else None,

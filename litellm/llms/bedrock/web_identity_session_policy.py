@@ -138,6 +138,19 @@ BEDROCK_SESSION_POLICY: Final = _policy(
     _allow("BedrockMantleLiteLLM", ("bedrock-mantle:CreateInference", "bedrock-mantle:CountTokens")),
 )
 
+BEDROCK_CLAUDE_MANAGED_AGENTS_SESSION_POLICY: Final = _policy(
+    _allow(
+        "BedrockClaudeManagedAgentsLiteLLM",
+        (
+            "bedrock:CreateAnthropicSession",
+            "bedrock:GetAnthropicSession",
+            "bedrock:SendAnthropicSessionEvents",
+            "bedrock:GetAnthropicSessionEvents",
+            "bedrock:GetAnthropicSessionEventsWithResponseStream",
+        ),
+    ),
+)
+
 BEDROCK_REALTIME_SESSION_POLICY: Final = _policy(
     _allow_over_any_transport("BedrockRealtimeLiteLLM", ("bedrock:InvokeModel", "bedrock:ApplyGuardrail")),
 )
