@@ -40,6 +40,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import os
 import secrets
 from base64 import urlsafe_b64encode
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -58,6 +59,8 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict, assert_never
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
+from litellm.caching.redis_cache import RedisCache
+from litellm.constants import CLI_LOCAL_PROXY_RESOURCE_PATH, CLI_LOCAL_PROXY_ROUTE_GRANT, CLI_LOCAL_PROXY_TOKEN_TTL
 from litellm.proxy.auth.dpop import DPOP_ALGORITHM, DPOP_PROOF_WINDOW_SECONDS, DpopProof, open_dpop_proof
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_bearer_token,
@@ -140,6 +143,7 @@ _USED_REFRESH_CACHE_PREFIX: Final = "mcp_gateway_dcr_refresh_used:"
 _REFRESH_REPLAYED_DESCRIPTION: Final = "the refresh token was already used"
 _REVOKED_REFRESH_FAMILY_CACHE_PREFIX: Final = "mcp_gateway_dcr_refresh_family_revoked:"
 _REFRESH_FAMILY_REVOKED_DESCRIPTION: Final = "the refresh token was revoked"
+_LOCAL_PROXY_SIGN_IN_AGAIN: Final = "This local proxy sign-in has ended. Run lite local-proxy to sign in again."
 
 MAX_REDIRECT_URIS: Final = 4
 MAX_REDIRECT_URI_LENGTH: Final = 256
@@ -181,6 +185,7 @@ _DB_FAULTED_DESCRIPTION: Final = (
 )
 
 PROXY_API_AUDIENCE: Final[SessionAudience] = "proxy_api"
+PROXY_INFERENCE_AUDIENCE: Final[SessionAudience] = "proxy_inference"
 HOSTED_CLIENT_ROUTES: Final = ("llm_api_routes", "skill_hub_catalog_routes", "skill_hub_upload_routes")
 HOSTED_CREDENTIAL_TTL_SECONDS: Final = 600
 """What a proxy-API credential delivered to a hosted callback may call, and for how long: it lives on
@@ -227,6 +232,7 @@ class MintProxyCredential(Protocol):
         expires_in: int | None = None,
         dpop_jkt: str | None = None,
         agent: AgentStamp | None = None,
+        refresh_family: str | None = None,
     ) -> Awaitable[MintedProxyCredential | ProxyCredentialMintFailure]: ...
 
 
@@ -333,6 +339,7 @@ async def _refuse_proxy_credential(
     expires_in: int | None = None,
     dpop_jkt: str | None = None,
     agent: AgentStamp | None = None,
+    refresh_family: str | None = None,
 ) -> ProxyCredentialMintFailure:
     return "unresolvable"
 
@@ -848,6 +855,7 @@ async def native_client_authorize(
     lookup_consent_teams: LookupConsentTeams,
     lookup_teams_from_database: LookupConsentTeams,
     lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]] = _no_hosted_redirect_origin,
+    audience: SessionAudience = PROXY_API_AUDIENCE,
 ) -> Response:
     """The authorize verb for a native client that named the proxy API itself as its
     RFC 8707 ``resource``: the same client, redirect, PKCE, and sign-in checks as the
@@ -866,6 +874,11 @@ async def native_client_authorize(
     )
     if rejected is not None:
         return rejected
+    if audience == PROXY_INFERENCE_AUDIENCE:
+        if not cli_local_proxy_enabled():
+            return _oauth_error(400, "invalid_target", "local proxy sign-in is disabled on this gateway")
+        if not is_loopback_redirect_host(urlparse(redirect_uri)):
+            return _oauth_error(400, "invalid_request", "a local proxy grant needs a loopback redirect")
     base_url: Final = get_request_base_url(request)
     if session_user_id is None:
         return _login_redirect(base_url, request)
@@ -886,7 +899,7 @@ async def native_client_authorize(
         state=state,
         code_challenge=code_challenge or "",
         resource_server_ids=None,
-        audience=PROXY_API_AUDIENCE,
+        audience=audience,
     )
     if hosted and len(teams) <= 1:
         team_id: Final = teams[0].team_id if teams else None
@@ -926,6 +939,7 @@ class NativeClientAuthContract(TypedDict):
     registration_endpoint: ReadOnly[str]
     revocation_endpoint: ReadOnly[str]
     resource: ReadOnly[str]
+    inference_resource: NotRequired[ReadOnly[str]]
     response_types_supported: ReadOnly[tuple[str, ...]]
     grant_types_supported: ReadOnly[tuple[str, ...]]
     code_challenge_methods_supported: ReadOnly[tuple[str, ...]]
@@ -957,7 +971,17 @@ def native_client_auth_contract(
         "revocation_endpoint_auth_methods_supported": ("none",),
         "dpop_signing_alg_values_supported": (DPOP_ALGORITHM,),
     }
+    if cli_local_proxy_enabled():
+        return {**contract, "inference_resource": f"{base_url}{CLI_LOCAL_PROXY_RESOURCE_PATH}"}
     return contract
+
+
+def cli_local_proxy_enabled() -> bool:
+    return os.getenv("LITELLM_ENABLE_CLI_LOCAL_PROXY", "").strip().lower() in ("1", "true")
+
+
+def is_proxy_inference_resource(request: Request, resource: str | None) -> bool:
+    return resource == f"{get_request_base_url(request)}{CLI_LOCAL_PROXY_RESOURCE_PATH}"
 
 
 def is_proxy_api_resource(request: Request, resource: str | None) -> bool:
@@ -1429,7 +1453,7 @@ def _approved_flow_response(flow: _ConnectFlow, delivery: str | None, team_id: s
             exp=int(now.timestamp()) + code_ttl,
             resource_server_ids=flow.resource_server_ids,
             audience=flow.audience,
-            team_id=(team_id or None) if flow.audience == PROXY_API_AUDIENCE else None,
+            team_id=(team_id or None) if flow.audience is not None else None,
         ),
     )
     callback_url: Final = _append_query_params(flow.redirect_uri, (("code", code), *_state_param(flow.state)))
@@ -1518,22 +1542,28 @@ class _SingleUseGuard:
     The id's own TTL is the outer bound. For the auth code, PKCE binding is the primary defense against
     interception; this makes the RFC 6749 4.1.2 single-use property reliable on top of it."""
 
-    def __init__(self, cache: DualCache) -> None:
+    def __init__(self, cache: DualCache, *, require_shared: bool = False) -> None:
         self._cache = cache
+        self._require_shared = require_shared
+
+    def requiring_shared(self) -> _SingleUseGuard:
+        return _SingleUseGuard(self._cache, require_shared=True)
+
+    def _shared_backend(self) -> RedisCache | None:
+        from litellm.proxy.proxy_server import redis_usage_cache  # noqa: PLC0415  # circular import at module load
+
+        # The default MCP state cache has no Redis unless Redis auth caching is enabled.
+        return redis_usage_cache or self._cache.redis_cache
+
+    def has_shared_backend(self) -> bool:
+        return self._shared_backend() is not None
 
     @with_service_target(_DCR_CLAIMS_TARGET)
     async def claim(self, key: str, ttl_seconds: int) -> ClaimOutcome:
         """Atomically claim ``key``. ``"first"`` iff this caller is the first (increment to 1),
         ``"replayed"`` on a replay (>1), and ``"unavailable"`` when the claim could not be recorded in
         the shared backend, which every caller treats as a refusal (fail closed)."""
-        from litellm.proxy.proxy_server import redis_usage_cache  # noqa: PLC0415  # circular import at module load
-
-        # Resolve the shared authority HERE rather than trusting the injected cache: callers pass
-        # mcp_state_cache, which only carries a redis_cache when enable_redis_auth_cache is set
-        # (off by default), so a guard that read its injected cache silently degraded every claim to
-        # a per-worker count on a stock multi-worker deployment. redis_usage_cache is the store the
-        # proxy already treats as cross-worker, so no call site can wire the guarantee away.
-        redis_cache: Final = redis_usage_cache or getattr(self._cache, "redis_cache", None)
+        redis_cache: Final = self._shared_backend()
         if redis_cache is not None:
             # Shared, atomic authority for multi-replica deployments. Claim ONLY against Redis and fail
             # CLOSED on any Redis fault (async_increment re-raises) rather than fall back to the
@@ -1546,6 +1576,8 @@ class _SingleUseGuard:
                 )
                 return "unavailable"
             return "first" if count == 1 else "replayed"
+        if self._require_shared:
+            return "unavailable"
         # No shared backend configured (single-replica): the in-memory increment is authoritative.
         count = await self._cache.async_increment_cache(key, 1, ttl=ttl_seconds, local_only=True)
         return "first" if count == 1 else "replayed"
@@ -1559,9 +1591,7 @@ class _SingleUseGuard:
         into ``None``, and ``None`` here would pass as unclaimed. The key is namespaced exactly as the
         wrapper namespaces every write, or a ``namespace`` configured under ``coordination_redis`` or
         ``cache_params`` would hide the marker."""
-        from litellm.proxy.proxy_server import redis_usage_cache  # noqa: PLC0415  # circular import at module load
-
-        redis_cache: Final = redis_usage_cache or getattr(self._cache, "redis_cache", None)
+        redis_cache: Final = self._shared_backend()
         if redis_cache is not None:
             try:
                 value = await redis_cache.init_async_client().get(redis_cache.check_and_fix_namespace(key=key))
@@ -1569,6 +1599,8 @@ class _SingleUseGuard:
                 verbose_logger.warning("mcp gateway single-use peek: shared cache backend unavailable: %s", e)
                 return "unavailable"
             return "unclaimed" if value is None else "claimed"
+        if self._require_shared:
+            return "unavailable"
         local: Final = await self._cache.async_get_cache(key, local_only=True)
         return "unclaimed" if local is None else "claimed"
 
@@ -1853,29 +1885,53 @@ class _ProxyCredentialIssuer:
         replayed: str,
         family: str | None = None,
     ) -> Response:
-        ended: Final = await _family_refusal(self._guard, family)
+        inference_grant: Final = principal.audience == PROXY_INFERENCE_AUDIENCE
+        if inference_grant and not cli_local_proxy_enabled():
+            return _oauth_error(400, "invalid_grant", "local proxy sign-in is disabled on this gateway")
+        guard: Final = self._guard.requiring_shared() if inference_grant else self._guard
+        if inference_grant and not guard.has_shared_backend():
+            return _oauth_error(503, "temporarily_unavailable", "local proxy sign-in requires shared Redis")
+        ended: Final = await _family_refusal(guard, family)
         if ended is not None:
             return ended
-        minted: Final = await (
-            self._mint_proxy_credential(
+        chain: Final = secrets.token_urlsafe(16) if inference_grant and family is None else family
+        minted: Final = await self._mint(principal, chain)
+        if not isinstance(minted, MintedProxyCredential):
+            return _mint_failure_response(minted)
+        claimed: Final = await guard.claim(claim_key, claim_ttl_seconds)
+        if inference_grant and family is not None and claimed == "replayed":
+            # One local relay owns refresh, so reuse ends its rotation chain.
+            ended_on_replay: Final = await guard.claim(_refresh_family_key(family), _REFRESH_CLAIM_TTL_SECONDS)
+            if ended_on_replay == "unavailable":
+                return _oauth_error(503, "temporarily_unavailable", _CLAIM_UNAVAILABLE_DESCRIPTION)
+        refusal: Final = _claim_refusal(
+            claimed,
+            replayed=lambda: _oauth_error(400, "invalid_grant", replayed),
+        )
+        if refusal is not None:
+            return refusal
+        return proxy_credential_response(minted, principal, self._signing, family=chain)
+
+    async def _mint(
+        self, principal: SessionPrincipal, family: str | None
+    ) -> MintedProxyCredential | ProxyCredentialMintFailure:
+        if principal.audience == PROXY_INFERENCE_AUDIENCE:
+            return await self._mint_proxy_credential(
+                principal.user_id,
+                principal.team_id,
+                allowed_routes=(CLI_LOCAL_PROXY_ROUTE_GRANT,),
+                expires_in=CLI_LOCAL_PROXY_TOKEN_TTL,
+                refresh_family=family,
+            )
+        if principal.dpop_jkt is not None:
+            return await self._mint_proxy_credential(
                 principal.user_id,
                 principal.team_id,
                 allowed_routes=HOSTED_CLIENT_ROUTES,
                 expires_in=HOSTED_CREDENTIAL_TTL_SECONDS,
                 dpop_jkt=principal.dpop_jkt,
             )
-            if principal.dpop_jkt is not None
-            else self._mint_proxy_credential(principal.user_id, principal.team_id)
-        )
-        if not isinstance(minted, MintedProxyCredential):
-            return _mint_failure_response(minted)
-        refusal: Final = _claim_refusal(
-            await self._guard.claim(claim_key, claim_ttl_seconds),
-            replayed=lambda: _oauth_error(400, "invalid_grant", replayed),
-        )
-        if refusal is not None:
-            return refusal
-        return proxy_credential_response(minted, principal, self._signing, family=family)
+        return await self._mint_proxy_credential(principal.user_id, principal.team_id)
 
 
 class _GrantIssuer:
@@ -1912,7 +1968,7 @@ class _GrantIssuer:
         match principal.audience:
             case None:
                 return await self._issue_session_pair(principal, claim_key, claim_ttl_seconds, replayed, family)
-            case "proxy_api":
+            case "proxy_api" | "proxy_inference":
                 return await self._issue_proxy_credential(principal, claim_key, claim_ttl_seconds, replayed, family)
             case _:
                 assert_never(principal.audience)
@@ -1947,6 +2003,10 @@ class _GrantIssuer:
     async def _issue_proxy_credential(
         self, principal: SessionPrincipal, claim_key: str, claim_ttl_seconds: int, replayed: str, family: str | None
     ) -> Response:
+        if principal.audience == PROXY_INFERENCE_AUDIENCE:
+            if not is_proxy_inference_resource(self._request, self._resource):
+                return _oauth_error(400, "invalid_target", "resource does not match the local proxy grant")
+            return await self._proxy_credential(principal, claim_key, claim_ttl_seconds, replayed, family)
         target_refusal: Final = self._proxy_api_target_refusal()
         if target_refusal is not None:
             return target_refusal
@@ -2107,6 +2167,24 @@ async def require_dpop_proof(
     )
 
 
+async def require_unrevoked_refresh_family(family: object, cache: DualCache) -> None:
+    """Refuse a local proxy credential once ``lite logout`` or detected reuse ended the refresh
+    chain it was issued with, instead of letting it run out its lifetime. A credential with no
+    chain, or a shared backend that cannot answer, is refused too."""
+    if not isinstance(family, str) or not family:
+        raise HTTPException(status_code=401, detail=_LOCAL_PROXY_SIGN_IN_AGAIN)
+    peeked: Final = await _SingleUseGuard(cache, require_shared=True).peek(_refresh_family_key(family))
+    match peeked:
+        case "unclaimed":
+            return
+        case "claimed":
+            raise HTTPException(status_code=401, detail=_LOCAL_PROXY_SIGN_IN_AGAIN)
+        case "unavailable":
+            raise HTTPException(status_code=503, detail=_CLAIM_UNAVAILABLE_DESCRIPTION)
+        case _:
+            assert_never(peeked)
+
+
 def _open_presented_refresh_token(
     refresh_token: str | None, client_id: str, signing: SessionSigning
 ) -> SessionRefreshOpened | Response:
@@ -2142,10 +2220,8 @@ async def _refresh_token_grant(
             return _oauth_error(400, "invalid_grant", _MOYAI_NOT_CONNECTED)
     # Refresh-token rotation (OAuth 2.0 Security BCP section 4.13): the presented refresh token is
     # single-use, so a captured or replayed refresh token cannot mint a second pair after the
-    # legitimate holder rotated. A replay refuses only itself, never the chain (section 4.13.2's
-    # chain ending): Claude Code renews from its in-memory copy, so a second terminal on the same
-    # machine presents the token the first one already rotated, then recovers from the shared
-    # credential file, and the chain it recovers into has to be alive. Only a revocation ends it.
+    # legitimate holder rotated. The inference-only relay has one refresh owner, so detected reuse
+    # ends its chain. Other clients can recover into the current chain through shared local storage.
     return await issue(
         opened.principal,
         claim_key=_refresh_claim_key(opened.jti),
@@ -2253,9 +2329,11 @@ async def revoke_session_refresh_token(
     signing: Final = resolve_session_signing(master_key, "mcp_gateway revoke")
     if isinstance(signing, Response):
         return signing
-    opened: Final = open_session_refresh_bearer(token, signing.keys, signing.now, expected_client_id=client_id)
+    opened: Final = open_session_refresh_bearer(
+        token, signing.keys, signing.now, expected_client_id=client_id, for_revocation=True
+    )
     if isinstance(opened, SessionRefreshOpened):
-        guard: Final = _SingleUseGuard(cache)
+        guard: Final = _SingleUseGuard(cache, require_shared=opened.principal.audience == PROXY_INFERENCE_AUDIENCE)
         ended: Final = await guard.claim(_refresh_family_key(opened.family), _REFRESH_CLAIM_TTL_SECONDS)
         burned: Final = await guard.claim(_refresh_claim_key(opened.jti), _REFRESH_CLAIM_TTL_SECONDS)
         if "unavailable" in (burned, ended):
@@ -2341,7 +2419,7 @@ async def introspect_gateway_token(
     if not isinstance(opened, OpenedSessionToken):
         return _inactive_introspection_response()
     if opened.kind == "session_refresh":
-        guard: Final = _SingleUseGuard(cache)
+        guard: Final = _SingleUseGuard(cache, require_shared=opened.principal.audience == PROXY_INFERENCE_AUDIENCE)
         used: Final = await guard.peek(_refresh_claim_key(opened.jti))
         ended: Final = await guard.peek(_refresh_family_key(opened.family))
         if "unavailable" in (used, ended):

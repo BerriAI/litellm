@@ -8,6 +8,12 @@ import httpx
 from fastapi import HTTPException, Request, status
 
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import (
+    CLI_LOCAL_PROXY_MODEL_LIST_OPTIONS,
+    CLI_LOCAL_PROXY_ROUTE_GRANT,
+    CLI_LOCAL_PROXY_ROUTE_METHODS,
+)
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.proxy._types import (
     MODEL_LIST_ROUTES,
     UI_TEAM_ID,
@@ -157,6 +163,47 @@ def _allowed_passthrough_routes(metadata: Mapping[str, object] | None) -> object
     return (metadata or {}).get("allowed_passthrough_routes")
 
 
+def is_cli_inference_session(token: UserAPIKeyAuth) -> bool:
+    routes: Final = cast(  # cast-ok: the Pydantic field validates the list container but leaves its items untyped
+        "Collection[object] | None",
+        token.allowed_routes,
+    )
+    return token.is_session_token and routes is not None and CLI_LOCAL_PROXY_ROUTE_GRANT in routes
+
+
+def _cli_inference_query_allowed(route: str, request: Request | None) -> bool:
+    if route != "/v1/models" or request is None:
+        return True
+    options: Final = request.query_params.multi_items()
+    return len(options) <= len(CLI_LOCAL_PROXY_MODEL_LIST_OPTIONS) and all(
+        name in CLI_LOCAL_PROXY_MODEL_LIST_OPTIONS for name, _ in options
+    )
+
+
+def _includes_mcp_fields(fields: Mapping[str, object]) -> bool:
+    if as_object_list(fields.get("mcp_servers")):
+        return True
+
+    pending_tools: Final = list(as_object_list(fields.get("tools")) or ())
+    while pending_tools:
+        tool = as_str_mapping(pending_tools.pop())
+        if tool is None:
+            continue
+        tool_type = tool.get("type")
+        if tool_type in ("mcp", "mcp_toolset", "url"):
+            return True
+        if tool_type == "namespace":
+            pending_tools.extend(as_object_list(tool.get("tools")) or ())
+    return False
+
+
+def _includes_mcp_configuration(request_data: Mapping[str, object]) -> bool:
+    if _includes_mcp_fields(request_data):
+        return True
+    extra_body: Final = as_str_mapping(request_data.get("extra_body"))
+    return extra_body is not None and _includes_mcp_fields(extra_body)
+
+
 class RouteChecks:
     @staticmethod
     def check_route_enabled(route: str) -> None:
@@ -174,6 +221,8 @@ class RouteChecks:
         route: str,
         valid_token: UserAPIKeyAuth,
         request: Request | None = None,
+        *,
+        request_data: Mapping[str, object] | None = None,
     ):
         """
         Check if management route is disabled and raise exception
@@ -181,6 +230,17 @@ class RouteChecks:
         RouteChecks.check_route_enabled(route)
         # Check if Virtual Key is allowed to call the route - Applies to all Roles
         RouteChecks.is_virtual_key_allowed_to_call_route(route=route, valid_token=valid_token, request=request)
+        # Inference routes can dispatch gateway MCP tools without calling an MCP route.
+        if (
+            request_data is not None
+            and is_cli_inference_session(valid_token)
+            and _includes_mcp_configuration(request_data)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                headers={"x-litellm-error-code": "key_route_not_allowed"},
+                detail="This inference session does not allow MCP tools.",
+            )
         return True
 
     @staticmethod
@@ -192,7 +252,11 @@ class RouteChecks:
         """
         Raises Exception if Virtual Key is not allowed to call the route
         """
-        if route in LiteLLMRoutes.own_spend_log_routes.value and not RouteChecks.password_reset_required(valid_token):
+        if (
+            route in LiteLLMRoutes.own_spend_log_routes.value
+            and not is_cli_inference_session(valid_token)
+            and not RouteChecks.password_reset_required(valid_token)
+        ):
             return True
         return RouteChecks.assert_key_allowed_routes_grant(route=route, valid_token=valid_token, request=request)
 
@@ -213,6 +277,19 @@ class RouteChecks:
         valid_token: UserAPIKeyAuth,
         request: Request | None = None,
     ) -> bool:
+        if is_cli_inference_session(valid_token):
+            method: Final = CLI_LOCAL_PROXY_ROUTE_METHODS.get(route)
+            if (
+                method is not None
+                and method == RouteChecks.get_request_method(request)
+                and _cli_inference_query_allowed(route, request)
+            ):
+                return True
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                headers={"x-litellm-error-code": "key_route_not_allowed"},
+                detail="This inference session does not allow the requested method, route, or query parameters.",
+            )
 
         # Only check if valid_token.allowed_routes is set and is a list with at least one item
         if valid_token.allowed_routes is None:

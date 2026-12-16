@@ -9,6 +9,7 @@ import pytest
 from fastapi import HTTPException, Request
 from starlette.routing import compile_path
 
+from litellm.constants import CLI_LOCAL_PROXY_ROUTE_GRANT
 from litellm.proxy._types import (
     LiteLLM_JWTAuth,
     LiteLLM_OrganizationMembershipTable,
@@ -20,8 +21,122 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_checks import _is_api_route_allowed
 from litellm.proxy.auth.auth_checks_organization import user_is_org_admin
 from litellm.proxy.auth.login_utils import PASSWORD_RESET_ALLOWED_ROUTES
-from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.auth.route_checks import RouteChecks, _includes_mcp_fields
+from litellm.proxy.auth.user_api_key_auth import _authorize_authenticated_request
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router as llm_passthrough_router
+
+
+@pytest.mark.parametrize(
+    ("method", "route", "allowed"),
+    [
+        ("POST", "/v1/chat/completions", True),
+        ("POST", "/v1/responses", True),
+        ("POST", "/v1/messages", True),
+        ("GET", "/v1/models", True),
+        ("POST", "/v1/embeddings", True),
+        ("GET", "/v1/responses", False),
+        ("GET", "/v1/responses/{response_id}", False),
+        ("DELETE", "/v1/responses/{response_id}", False),
+        ("POST", "/v1/models", False),
+        ("GET", LiteLLMRoutes.own_spend_log_routes.value[0], False),
+    ],
+)
+def test_inference_session_allows_only_relay_methods_and_routes(method: str, route: str, allowed: bool) -> None:
+    token = UserAPIKeyAuth(is_session_token=True, allowed_routes=[CLI_LOCAL_PROXY_ROUTE_GRANT])
+    request = Request({"type": "http", "method": method, "path": route, "query_string": b""})
+
+    if allowed:
+        assert RouteChecks.should_call_route(route=route, valid_token=token, request=request)
+    else:
+        with pytest.raises(HTTPException) as denied:
+            RouteChecks.should_call_route(route=route, valid_token=token, request=request)
+        assert denied.value.status_code == 403
+        assert denied.value.headers == {"x-litellm-error-code": "key_route_not_allowed"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "tool_config"),
+    [
+        ("/v1/chat/completions", {"tools": [{"type": "mcp"}]}),
+        ("/v1/chat/completions", {"tools": [{"type": "namespace", "tools": [{"type": "mcp"}]}]}),
+        ("/v1/chat/completions", {"tools": [{"type": "url"}]}),
+        ("/v1/chat/completions", {"extra_body": {"mcp_servers": [{}]}}),
+        ("/v1/responses", {"tools": [{"type": "mcp"}]}),
+        ("/v1/messages", {"tools": [{"type": "mcp"}]}),
+        ("/v1/messages", {"tools": [{"type": "mcp_toolset"}]}),
+        ("/v1/messages", {"mcp_servers": [{}]}),
+    ],
+)
+async def test_inference_session_refuses_mcp_tools_during_gateway_authorization(
+    route: str, tool_config: Mapping[str, object]
+) -> None:
+    identity: Final = UserAPIKeyAuth(is_session_token=True, allowed_routes=[CLI_LOCAL_PROXY_ROUTE_GRANT])
+    request: Final = Request({"type": "http", "method": "POST", "path": route, "query_string": b""})
+
+    with pytest.raises(HTTPException) as denied:
+        await _authorize_authenticated_request(
+            identity, request, {"model": "qa-model", **tool_config}, route, "verified-test-key"
+        )
+
+    assert denied.value.status_code == 403
+    assert denied.value.detail == "This inference session does not allow MCP tools."
+
+
+@pytest.mark.parametrize(("tool_type", "includes_mcp"), [("function", False), ("mcp", True)])
+def test_tool_policy_checks_deep_namespaces(tool_type: str, includes_mcp: bool) -> None:
+    tool: dict[str, object] = {"type": tool_type}
+    for _ in range(1200):
+        tool = {"type": "namespace", "tools": [tool]}
+
+    assert _includes_mcp_fields({"tools": [tool]}) is includes_mcp
+
+
+@pytest.mark.parametrize(
+    ("is_inference_session", "route", "tool_config"),
+    [
+        (True, "/v1/chat/completions", {"tools": [{"type": "function"}]}),
+        (True, "/v1/chat/completions", {"tools": [{"type": "namespace", "tools": [{"type": "function"}]}]}),
+        (True, "/v1/chat/completions", {"extra_body": {"temperature": 0.5}}),
+        (True, "/v1/messages", {"tools": [{"name": "answer"}], "mcp_servers": []}),
+        (False, "/v1/chat/completions", {"tools": [{"type": "mcp"}]}),
+        (False, "/v1/messages", {"mcp_servers": [{}]}),
+    ],
+)
+def test_tool_scope_keeps_client_functions_and_ordinary_keys_allowed(
+    is_inference_session: bool, route: str, tool_config: Mapping[str, object]
+) -> None:
+    identity: Final = UserAPIKeyAuth(
+        is_session_token=is_inference_session,
+        allowed_routes=[CLI_LOCAL_PROXY_ROUTE_GRANT] if is_inference_session else None,
+    )
+    request: Final = Request({"type": "http", "method": "POST", "path": route, "query_string": b""})
+
+    assert RouteChecks.should_call_route(route, identity, request, request_data=tool_config)
+
+
+@pytest.mark.parametrize(
+    ("query", "allowed"),
+    [
+        (b"", True),
+        (b"include_metadata=true&healthy_only=true", True),
+        (b"team_id=other", False),
+        (b"scope=expand", False),
+        (b"%74eam_id=other", False),
+        (b"include_metadata=true&scope=expand", False),
+    ],
+)
+def test_inference_session_cannot_expand_model_discovery(query: bytes, allowed: bool) -> None:
+    token = UserAPIKeyAuth(is_session_token=True, allowed_routes=[CLI_LOCAL_PROXY_ROUTE_GRANT], team_id="approved")
+    path = "/v1/models"
+    request = Request({"type": "http", "method": "GET", "path": path, "query_string": query})
+    if allowed:
+        assert RouteChecks.should_call_route(path, token, request)
+    else:
+        with pytest.raises(HTTPException) as denied:
+            RouteChecks.should_call_route(path, token, request)
+        assert denied.value.status_code == 403
+
 
 DAILY_ACTIVITY_ROUTE_PAIRS: Final[tuple[tuple[str, str], ...]] = (
     ("/user/daily/activity", "/user/daily/activity/aggregated"),
@@ -217,7 +332,7 @@ def test_user_banner_read_open_to_non_admin_roles(role):
         LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
     ],
 )
-def test_latest_release_info_read_open_to_non_admin_roles(role):  # test-quality-ok: allowed path returns None, not raising is the observable
+def test_latest_release_info_read_open_to_non_admin_roles(role):
     user_obj = LiteLLM_UserTable(
         user_id="test_user",
         user_email="test@example.com",
@@ -227,7 +342,7 @@ def test_latest_release_info_read_open_to_non_admin_roles(role):  # test-quality
     request = MagicMock(spec=Request)
     request.query_params = {}
 
-    RouteChecks.non_proxy_admin_allowed_routes_check(
+    result = RouteChecks.non_proxy_admin_allowed_routes_check(
         user_obj=user_obj,
         _user_role=role,
         route="/get/latest_release_info",
@@ -235,6 +350,7 @@ def test_latest_release_info_read_open_to_non_admin_roles(role):  # test-quality
         valid_token=valid_token,
         request_data={},
     )
+    assert result is None
 
 
 @pytest.mark.parametrize(
@@ -244,8 +360,8 @@ def test_latest_release_info_read_open_to_non_admin_roles(role):  # test-quality
         LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
     ],
 )
-def test_reference_exchange_rates_read_open_to_non_admin_roles(role: str) -> None:  # test-quality-ok: allowed path returns None, not raising is the observable
-    RouteChecks.non_proxy_admin_allowed_routes_check(
+def test_reference_exchange_rates_read_open_to_non_admin_roles(role: str) -> None:
+    result = RouteChecks.non_proxy_admin_allowed_routes_check(
         user_obj=LiteLLM_UserTable(user_id="test_user", user_email="test@example.com", user_role=role),
         _user_role=role,
         route="/get/reference_exchange_rates",
@@ -253,6 +369,7 @@ def test_reference_exchange_rates_read_open_to_non_admin_roles(role: str) -> Non
         valid_token=UserAPIKeyAuth(user_id="test_user", user_role=role),
         request_data={},
     )
+    assert result is None
 
 
 def test_user_banner_update_rejected_for_non_admin():

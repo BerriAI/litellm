@@ -4,7 +4,6 @@ import hashlib
 import json
 import re
 import socket
-import sys
 import threading
 import time
 import urllib.error
@@ -18,6 +17,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 import requests
 
+from litellm.constants import CLI_LOCAL_PROXY_RESOURCE_PATH
 from litellm.litellm_core_utils.cli_token_utils import cli_token_lock, is_cli_token_fresh
 from litellm.proxy.client.cli.commands.pkce_login import (
     CallbackCode,
@@ -31,6 +31,7 @@ from litellm.proxy.client.cli.commands.pkce_login import (
     authorize_url,
     discover_cli_auth,
     fresh_api_key,
+    gateway_urls_match,
     pkce_pair,
     pkce_token_record,
     redeem_code,
@@ -637,6 +638,72 @@ def test_fresh_api_key_falls_back_to_the_old_key_only_while_it_is_still_valid():
     assert saved == []
 
 
+def test_fresh_api_key_does_not_return_a_key_that_expires_during_a_failed_refresh() -> None:
+    timestamp = 999_999.0  # rebind-ok: the refresh response advances the simulated clock
+
+    def refresh_fails(_data: object, _json: object) -> _FakeResponse:
+        nonlocal timestamp
+        timestamp = 1_000_001.0  # rebind-ok: model expiry while waiting for the gateway
+        return _FakeResponse(503, {"error": "temporarily_unavailable"})
+
+    http: Final = _FakeHttp({("POST", f"{BASE}/token"): refresh_fails})
+    saved: Final[list[object]] = []
+    assert _fresh(STORED, saved.append, http, now=lambda: timestamp) is None
+    assert saved == []
+
+
+def test_gateway_resource_identity_normalizes_host_port_and_trailing_slash() -> None:
+    assert gateway_urls_match(
+        f"https://LLM.example.com:443{CLI_LOCAL_PROXY_RESOURCE_PATH}/", f"{BASE}{CLI_LOCAL_PROXY_RESOURCE_PATH}"
+    )
+
+
+@pytest.mark.parametrize(
+    "resource",
+    [
+        f"https://llm.example.com:444{CLI_LOCAL_PROXY_RESOURCE_PATH}",
+        f"https://llm.example.com{CLI_LOCAL_PROXY_RESOURCE_PATH}?scope=extra",
+        f"https://llm.example.com{CLI_LOCAL_PROXY_RESOURCE_PATH};params",
+    ],
+)
+def test_inference_only_login_refuses_a_different_gateway_resource(resource: str) -> None:
+    http: Final = _FakeHttp(
+        {("GET", DISCOVERY_URL): _FakeResponse(200, {**CONTRACT_DOC, "inference_resource": resource})}
+    )
+    assert run_pkce_login(BASE, http, inference_only=True) == PkceFailure(
+        "the gateway has not enabled local proxy sign-in"
+    )
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "path"),
+    [
+        ("authorization_endpoint", "/unexpected"),
+        ("registration_endpoint", "/unexpected"),
+        ("token_endpoint", "/unexpected"),
+        ("token_endpoint", "/token/"),
+        ("token_endpoint", "/token/extra"),
+        ("token_endpoint", "/token;scope=extra"),
+        ("token_endpoint", "/token?scope=extra"),
+        ("token_endpoint", "/token#fragment"),
+        ("revocation_endpoint", "/unexpected"),
+    ],
+)
+def test_inference_only_login_rejects_unexpected_endpoint_paths_before_sign_in(endpoint: str, path: str) -> None:
+    document: Final = {
+        **CONTRACT_DOC,
+        "inference_resource": f"{BASE}{CLI_LOCAL_PROXY_RESOURCE_PATH}",
+        endpoint: f"{BASE}{path}",
+    }
+    http: Final = _FakeHttp({("GET", DISCOVERY_URL): _FakeResponse(200, document)})
+    opened: list[str] = []
+
+    assert run_pkce_login(BASE, http, open_browser=opened.append, inference_only=True) == PkceFailure(
+        "the gateway advertised unexpected local proxy sign-in endpoints"
+    )
+    assert not opened
+
+
 def test_fresh_api_key_reports_why_a_renewal_failed_unless_a_sibling_rotated_first():
     failing = _FakeHttp({("POST", f"{BASE}/token"): _FakeResponse(503, {"error": "temporarily_unavailable"})})
     rotated = {**STORED, "key": "sk-cli-sibling", "refresh_token": "llm_srefresh_sibling", "expires_at": 1_003_600.0}
@@ -725,20 +792,20 @@ def test_fresh_api_key_does_not_renew_a_cleared_or_replaced_login(current):
 
 @pytest.mark.parametrize(("now", "expected"), [(999_950.0, "sk-cli-old"), (1_000_001.0, None)])
 def test_fresh_api_key_reports_a_lock_failure_without_reading_or_spending_the_refresh_token(
-    capsys: pytest.CaptureFixture[str],
     now: float,
     expected: str | None,
 ) -> None:
     Path(cli_token_lock().lock_file).mkdir()
     http: Final = _FakeHttp({("POST", f"{BASE}/token"): _FakeResponse(200, TOKEN_JSON)})
     lock_failure: Final = Mock()
+    warn: Final = Mock()
     key: Final = _fresh(
         STORED,
         lambda _: pytest.fail("Unexpected credential save"),
         http,
         reload=lambda: pytest.fail("Credential read without the lock"),
         now=lambda: now,
-        warn=lambda message: print(message, file=sys.stderr),
+        warn=warn,
         lock_failure=lock_failure,
     )
     assert tuple(lock_failure.call_args_list) == (
@@ -748,11 +815,8 @@ def test_fresh_api_key_reports_a_lock_failure_without_reading_or_spending_the_re
     )
     assert key == expected
     assert http.calls == []
-    captured: Final = capsys.readouterr()
-    assert captured.out == ""
-    assert (
-        captured.err
-        == "Could not renew the key: the CLI credential store could not be locked; no refresh was attempted\n"
+    assert tuple(warn.call_args_list) == (
+        call("Could not renew the key: the CLI credential store could not be locked; no refresh was attempted"),
     )
 
 

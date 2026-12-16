@@ -276,6 +276,8 @@ def open_session_refresh_bearer(
     keys: SessionSigningKeys,
     now: datetime,
     expected_client_id: str,
+    *,
+    for_revocation: bool = False,
 ) -> SessionRefreshResult:
     """Open a session refresh token presented on a ``refresh_token`` grant.
 
@@ -290,7 +292,7 @@ def open_session_refresh_bearer(
     candidate: Final = _strip_bearer(refresh_value)
     if not is_session_refresh_token(candidate):
         return SessionRefreshInvalid()
-    opened: Final = open_session_refresh_token(candidate, keys, now)
+    opened: Final = open_session_refresh_token(candidate, keys, now, for_revocation=for_revocation)
     if not isinstance(opened, OpenedSessionToken):
         return SessionRefreshInvalid()
     if opened.principal.client_id != expected_client_id:
