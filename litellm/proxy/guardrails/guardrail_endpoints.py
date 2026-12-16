@@ -18,6 +18,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.exceptions import ModifyResponseException
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     GuardrailSetupError,
@@ -2759,6 +2760,15 @@ async def apply_guardrail(
         input_type: Final = response_handler.resolve_input_type(request, active_guardrail)
         try:
             guardrailed_inputs: Final = await _run_guardrail(active_guardrail, request, request_data, input_type)
+        except ModifyResponseException as e:
+            # A guardrail configured with disable_exception_on_block=True signals a
+            # block by raising ModifyResponseException, which every other proxy
+            # endpoint turns into a 200 synthetic reply. Do the same here instead
+            # of letting it fall through to the generic handler as a 500: the
+            # standard handler returns the block message as response_text, and
+            # the native handler reads the structured findings the guardrail
+            # recorded on request_data before raising.
+            guardrailed_inputs = {"texts": [e.message]}
         finally:
             _record_verdict_for_logging(request_data, data, litellm_logging_obj)
         response: Final = response_handler.build_response(request, guardrailed_inputs, request_data)
