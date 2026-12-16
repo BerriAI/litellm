@@ -83,7 +83,7 @@ On the trusted setup host only, bind `ATLASSIAN_QA` to the gateway's upstream to
 
 For Slack, supply `E2E_MCP_SLACK_` variables ending in `KEY`, `SERVER_ID`, `ALIAS`, `CHANNEL_ID`, `THREAD_TS`, `REPLY_TS`, and `REPLY_MARKER`. Keep both timestamps as exact Slack strings. Seed the marker as the full text of a reply, not the parent message. The `slack_read_thread` name, `channel_id` and `message_ts` arguments, and response envelope still need verification in the approved sandbox.
 
-Run `pytest tests/e2e/mcp -m mcp_hosted --reruns 0` with every hosted fixture configured. A matching read proves gateway delivery. Fresh consent and upstream execution need separate observations.
+Run the on-demand five-provider reconciliation through `E2E_MCP_HOSTED=1 E2E_FIXTURE_MODE=live uv run --group e2e-dev python tests/e2e/mcp/run_hosted.py --run-id "<run-id>" --revision "$(git rev-parse HEAD)"` (pass `--output-dir` for a custom fresh directory and `--history` to carry forward prior UTC read and consent records without inferring consent from reads). The wrapper invokes `pytest tests/e2e/mcp -m mcp_hosted --reruns 0 --junitxml=<output-dir>/hosted.xml`, refuses to overwrite an existing output directory, keeps Datadog REST outside the five-provider set, reconciles partial or nonzero runs into a redacted `summary.json` and console table, and exits nonzero unless all five expected nodes pass once with clean teardown and complete metadata. Raw `pytest tests/e2e/mcp -m mcp_hosted --reruns 0 --junitxml=hosted.xml` is diagnostic only. A matching read proves gateway delivery. Fresh consent and upstream execution need separate observations.
 
 ## Codex compatibility table
 
