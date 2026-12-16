@@ -14174,7 +14174,7 @@ def _make_regenerate_mock_prisma():
     return mock_prisma_client
 
 
-def _run_transactions_on_db(mock_prisma_client) -> None:
+def _run_transactions_on_db(mock_prisma_client: MagicMock) -> None:
     mock_prisma_client.tx = MagicMock()
     mock_prisma_client.tx.return_value.__aenter__ = AsyncMock(return_value=mock_prisma_client.db)
     mock_prisma_client.tx.return_value.__aexit__ = AsyncMock(return_value=None)
@@ -21268,7 +21268,7 @@ async def test_regenerate_key_that_lost_a_concurrent_rotation_writes_nothing(
         patch(  # test-quality-ok: deterministic token setup, the grace-period and archive writes run for real
             "litellm.proxy.management_endpoints.key_management_endpoints.get_new_token",
             new_callable=AsyncMock,
-            return_value="sk-newtoken1234ab12",
+            return_value="replacement-key",
         ),
         pytest.raises(HTTPException) as exc,
     ):

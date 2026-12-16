@@ -10,6 +10,7 @@ from prisma import Json
 from litellm.proxy.utils import hash_token
 
 from tests.integration._support.actors import TEAM_ALPHA, TEAM_BETA, Actor
+from tests.integration._support.actors import ActorSet, GatewayClient, ManagementDatabase, ScratchResources
 from tests.integration._support.actors import create_scratch_key, create_scratch_team
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
@@ -858,44 +859,48 @@ async def test_regenerate_with_grace_period_inserts_deprecated_row(
     )
 
 
+async def _race_two_regenerates_with_grace_period(
+    client: httpx.AsyncClient, db: ManagementDatabase, seeder: str, cleartext: str
+) -> tuple[list[int], bool, int, int]:
+    old_hash: Final = hash_token(cleartext)
+    responses: Final = await asyncio.gather(
+        *(
+            client.post(
+                "/key/regenerate",
+                headers={"Authorization": f"Bearer {seeder}"},
+                json={"key": cleartext, "grace_period": "1h"},
+            )
+            for _ in range(2)
+        )
+    )
+    rotated: Final = [hash_token(resp.json()["key"]) for resp in responses if resp.status_code == 200]
+    grace_row: Final = await db.db.litellm_deprecatedverificationtoken.find_unique(where={"token": old_hash})
+    archived: Final = await db.db.litellm_deletedverificationtoken.count(where={"token": old_hash})
+    old_key_call: Final = await client.get("/key/info", headers={"Authorization": f"Bearer {cleartext}"})
+    await db.db.litellm_deprecatedverificationtoken.delete_many(where={"token": old_hash})
+    await db.db.litellm_deletedverificationtoken.delete_many(where={"token": old_hash})
+    return (
+        sorted(resp.status_code for resp in responses),
+        grace_row is not None and [grace_row.active_token_id] == rotated,
+        archived,
+        old_key_call.status_code,
+    )
+
+
 async def test_concurrent_regenerates_with_grace_period_keep_the_old_key_usable(
-    gateway_client, db, resources, actors
-):
-    seeder = actors.keys[Actor.PROXY_ADMIN].cleartext
-    outcomes = []
+    gateway_client: GatewayClient, db: ManagementDatabase, resources: ScratchResources, actors: ActorSet
+) -> None:
+    admin: Final = actors.keys[Actor.PROXY_ADMIN]
     async with httpx.AsyncClient(base_url=gateway_client.gateway.client.base_url, timeout=60, trust_env=False) as client:
-        for attempt in range(5):
-            cleartext = await _seed_token(
+        outcomes: Final = [
+            await _race_two_regenerates_with_grace_period(
+                client,
                 db,
-                resources.prefix,
-                user_id=actors.keys[Actor.PROXY_ADMIN].user_id,
-                suffix=f"grace-race-{attempt}",
+                admin.cleartext,
+                await _seed_token(db, resources.prefix, user_id=admin.user_id, suffix=f"grace-race-{attempt}"),
             )
-            old_hash = hash_token(cleartext)
-            responses = await asyncio.gather(
-                *(
-                    client.post(
-                        "/key/regenerate",
-                        headers={"Authorization": f"Bearer {seeder}"},
-                        json={"key": cleartext, "grace_period": "1h"},
-                    )
-                    for _ in range(2)
-                )
-            )
-            rotated = [hash_token(resp.json()["key"]) for resp in responses if resp.status_code == 200]
-            grace_row = await db.db.litellm_deprecatedverificationtoken.find_unique(where={"token": old_hash})
-            archived = await db.db.litellm_deletedverificationtoken.count(where={"token": old_hash})
-            old_key_call = await client.get("/key/info", headers={"Authorization": f"Bearer {cleartext}"})
-            await db.db.litellm_deprecatedverificationtoken.delete_many(where={"token": old_hash})
-            await db.db.litellm_deletedverificationtoken.delete_many(where={"token": old_hash})
-            outcomes.append(
-                (
-                    sorted(resp.status_code for resp in responses),
-                    [grace_row.active_token_id] == rotated if grace_row is not None else False,
-                    archived,
-                    old_key_call.status_code,
-                )
-            )
+            for attempt in range(5)
+        ]
 
     assert outcomes == [([200, 404], True, 1, 200)] * 5
 
