@@ -737,9 +737,9 @@ class AmazonConverseConfig(BaseConfig):
         if api_base is None:
             raise ValueError("api_base is required")
         base, _, action = api_base.rstrip("/").rpartition("/")
-        if action not in ("converse", "converse-stream"):
-            return api_base
-        return f"{base}/converse-stream" if stream else f"{base}/converse"
+        if stream and action == "converse":
+            return f"{base}/converse-stream"
+        return api_base
 
     async def get_async_custom_stream_wrapper(
         self,

@@ -1907,10 +1907,10 @@ def test_bedrock_converse_like_stream_calls_converse_stream_for_either_bedrock_u
     "api_base", [_CONVERSE_LIKE_CONVERSE_URL, _CONVERSE_LIKE_STREAM_URL, f"{_CONVERSE_LIKE_CONVERSE_URL}/"]
 )
 @pytest.mark.respx(assert_all_called=True)
-def test_bedrock_converse_like_non_stream_calls_converse_for_either_bedrock_url(
+def test_bedrock_converse_like_non_stream_posts_to_the_api_base_as_given(
     respx_mock: respx.Router, api_base: str
 ) -> None:
-    respx_mock.post(_CONVERSE_LIKE_CONVERSE_URL).mock(
+    respx_mock.post(api_base).mock(
         return_value=httpx.Response(
             200,
             json={
