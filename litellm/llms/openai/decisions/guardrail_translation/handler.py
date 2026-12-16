@@ -180,7 +180,7 @@ class DecisionsHandler(BaseTranslation):
             return OpenAIResponsesHandler().get_structured_messages(data, keep_tool_errors=keep_tool_errors)
         if not data.get("questions"):
             return None
-        state_texts: Final = [text for _, text in _free_form_scan(data.get("state"), ("state",)).leaves]
+        state_texts: Final = [text for _, text in json_string_leaves(data.get("state"), ("state",)) or () if text]
         if not state_texts:
             return None
         return [ChatCompletionUserMessage(role="user", content="\n".join(state_texts))]
