@@ -41,6 +41,7 @@ from litellm.proxy.common_request_processing import (
 )
 from litellm.proxy.common_utils.http_parsing_utils import (
     coerce_numeric_form_fields,
+    dispatches_url_model,
     numeric_form_fields,
     resolve_inference_model,
 )
@@ -185,6 +186,7 @@ async def batch_to_bytesio(
     response_class=MeteorJSONResponse,
     tags=["images"],
 )  # azure compatible endpoint
+@dispatches_url_model("model", "image_generation", group_alias="ignored")
 async def image_generation(
     request: Request,
     fastapi_response: Response,
@@ -398,6 +400,7 @@ async def image_generation(
     response_class=MeteorJSONResponse,
     tags=["images"],
 )  # azure compatible endpoint
+@dispatches_url_model("model", "image_edit", group_alias="applied")
 async def image_edit_api(
     request: Request,
     fastapi_response: Response,

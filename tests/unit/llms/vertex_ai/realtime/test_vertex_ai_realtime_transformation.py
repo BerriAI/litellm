@@ -993,6 +993,29 @@ def test_vertex_only_text_only_live_model_estimates_usage_for_streamed_audio(
     assert usage["input_token_details"]["audio_tokens"] > 0
 
 
+def test_vertex_labels_and_bills_streamed_audio_at_the_declared_input_rate(
+    vertex_only_transcribe_cost_map: None,
+) -> None:
+    cfg: Final = _vertex_config()
+    cfg.record_accepted_session_update({"audio": {"input": {"format": {"type": "audio/pcm", "rate": 16000}}}})
+
+    forwarded: Final = cfg.transform_realtime_request(_audio_append_message(64000), _SYNTHETIC_TRANSCRIBE_MODEL)
+    usage: Final = cfg.unbilled_usage_on_session_close(_SYNTHETIC_TRANSCRIBE_MODEL)
+
+    assert json.loads(forwarded[0])["realtimeInput"]["audio"]["mimeType"] == "audio/pcm;rate=16000"
+    assert usage is not None
+    assert usage["input_token_details"]["audio_tokens"] == 50
+
+
+def test_vertex_labels_streamed_audio_as_24khz_when_no_input_rate_is_declared() -> None:
+    cfg: Final = _vertex_config()
+    cfg.record_accepted_session_update({"type": "realtime"})
+
+    forwarded: Final = cfg.transform_realtime_request(_audio_append_message(4800), "gemini-3.8-live")
+
+    assert json.loads(forwarded[0])["realtimeInput"]["audio"]["mimeType"] == "audio/pcm;rate=24000"
+
+
 def test_vertex_session_update_sends_a_declared_reasoning_effort_as_the_thinking_level() -> None:
     litellm.register_model(
         {

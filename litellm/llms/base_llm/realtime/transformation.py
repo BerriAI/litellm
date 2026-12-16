@@ -126,6 +126,9 @@ class BaseRealtimeConfig(ABC):
     ) -> RealtimeSessionUpdateRejection | None:
         return None
 
+    def record_accepted_session_update(self, session: Mapping[str, object]) -> None:
+        """Called once per client session.update the proxy accepts, never for a rejected one."""
+
     def unbilled_usage_on_session_close(self, model: str) -> RealtimeInputAudioTranscriptionUsage | None:
         return None
 

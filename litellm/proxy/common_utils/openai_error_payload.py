@@ -7,7 +7,7 @@ import re
 import sys
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import Final
 
 from fastapi import HTTPException, status
 from pydantic import TypeAdapter
@@ -23,7 +23,7 @@ from litellm.constants import (
     UNSAFE_PROXY_RESPONSE_HEADERS,
 )
 from litellm.litellm_core_utils.core_helpers import error_status_code, http_error_status
-from litellm.llms.openai.common_utils import create_may_already_exist
+from litellm.llms.openai.common_utils import CreatedResource, create_may_already_exist
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, proxy_exception_status_code
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, exception_chain
@@ -104,9 +104,13 @@ def openai_error_type(exc: object, status_code: int) -> str:
     or a backend's own class name such as vLLM's ``BadRequestError``, falls back to the type its
     status code stands for."""
     carried: Final = _relayable_text(attribute_of(exc, "type"))
-    if _OPENAI_ERROR_TYPE_SHAPE.fullmatch(carried):
+    if is_error_kind(carried):
         return carried
     return openai_error_type_for_status(status_code)
+
+
+def is_error_kind(text: str) -> bool:
+    return _OPENAI_ERROR_TYPE_SHAPE.fullmatch(text) is not None
 
 
 def openai_error_type_for_status(status_code: int) -> str:
@@ -122,6 +126,14 @@ def openai_error_param(exc: object) -> str | None:
     """OpenAI types ``error.param`` as nullable, so an exception carrying none
     serializes as JSON ``null``."""
     return _relayable_text(attribute_of(exc, "param")) or None
+
+
+def detail_error_param(detail: object) -> str | None:
+    match detail:
+        case {"param": str() as param}:
+            return _relayable_text(param) or None
+        case _:
+            return None
 
 
 def _relayable_text(carried: object) -> str:
@@ -362,16 +374,26 @@ def with_litellm_call_id(exc: ProxyException, litellm_call_id: str | None) -> Pr
     return exc
 
 
-_CREATE_MAY_EXIST_NOTICES: Final[Mapping[Literal["file", "batch"], str]] = MappingProxyType(
+_CREATE_MAY_EXIST_NOTICES: Final[Mapping[CreatedResource, str]] = MappingProxyType(
     {
         "file": "The provider may already have created this file, so check your newest files before you send it again",
         "batch": "The provider may already have created this batch, so check your newest batches before you send it again",
+        "video": (
+            "The provider may already have created this video, so check with the provider before you send it again"
+        ),
+        "character": (
+            "The provider may already have created this character, so check with the provider before you send it again"
+        ),
+        "container": (
+            "The provider may already have created this container, "
+            "so check your newest containers before you send it again"
+        ),
     }
 )
 
 
 def with_notice_when_the_create_may_exist(
-    exc: ProxyException, error: BaseException, created: Literal["file", "batch"]
+    exc: ProxyException, error: BaseException, created: CreatedResource
 ) -> ProxyException:
     if not create_may_already_exist(error):
         return exc
