@@ -1345,6 +1345,11 @@ def sanitize_error_information_for_spend_logs(
             value = sanitized.get(field)
             if isinstance(value, str):
                 sanitized[field] = _redact_prompt_leaks_in_error_string(value)
+        provider_fields: Final[object] = _OBJECT_MAPPING.validate_python(sanitized).get("provider_specific_fields")
+        if isinstance(provider_fields, Mapping):
+            sanitized["provider_specific_fields"] = _map_nested_error_strings(
+                _OBJECT_MAPPING.validate_python(provider_fields), _redact_prompt_leaks_in_error_string
+            )
 
     sanitized = _sanitize_request_body_for_spend_logs_payload(sanitized)
     return cast(
@@ -1422,10 +1427,29 @@ def _masked_ip_text(text: str) -> str:
     )
 
 
+def _map_nested_error_strings(value: object, transform: Callable[[str], str]) -> object:
+    if isinstance(value, str):
+        return transform(value)
+    if isinstance(value, Mapping):
+        return {
+            key: _map_nested_error_strings(item, transform)
+            for key, item in _OBJECT_MAPPING.validate_python(value).items()
+        }
+    if isinstance(value, list):
+        return [_map_nested_error_strings(item, transform) for item in _OBJECT_LIST.validate_python(value)]
+    return value
+
+
 def _error_information_without_ip_addresses(error_information: Mapping[object, object]) -> Mapping[object, object]:
-    """The error information with every IP address in its error message and traceback masked."""
+    """The error information with every IP address in its error message, traceback, and provider fields masked."""
     return {
-        key: _masked_ip_text(value) if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str) else value
+        key: (
+            _masked_ip_text(value)
+            if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str)
+            else _map_nested_error_strings(_OBJECT_MAPPING.validate_python(value), _masked_ip_text)
+            if key == "provider_specific_fields" and isinstance(value, Mapping)
+            else value
+        )
         for key, value in error_information.items()
     }
 

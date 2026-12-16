@@ -204,6 +204,7 @@ from litellm.litellm_core_utils.logging_utils import (
     truncate_base64_in_messages_async,
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
+from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
     fully_redacted_response_obj_for_custom_logger,
@@ -9651,8 +9652,11 @@ class StandardLoggingPayloadSetup:
         budget_error: Final = original_exception if isinstance(original_exception, BudgetExceededError) else None
         router_error: Final = original_exception if isinstance(original_exception, RouterRateLimitError) else None
         provider_request_id: Final = _get_provider_request_id(original_exception) if original_exception else None
+        provider_specific_fields: Final = (
+            relayed_provider_specific_fields(original_exception) if original_exception else None
+        )
 
-        return StandardLoggingPayloadErrorInformation(
+        error_information: Final = StandardLoggingPayloadErrorInformation(
             error_code=error_status,
             error_class=error_class,
             llm_provider=_llm_provider_in_exception,
@@ -9668,6 +9672,9 @@ class StandardLoggingPayloadSetup:
             error_cooldown_deployments=router_error.cooldown_deployments if router_error else None,
             normalized_error=normalize_error(original_exception, error_status, error_message),
         )
+        if provider_specific_fields:
+            return {**error_information, "provider_specific_fields": provider_specific_fields}
+        return error_information
 
     @staticmethod
     def get_error_information_for_logging_payload(

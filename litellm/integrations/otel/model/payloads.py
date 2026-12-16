@@ -237,6 +237,7 @@ class SpanError:
     code: str | None = None
     stack_trace: str | None = None
     llm_provider: str | None = None
+    provider_specific_fields: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1077,12 +1078,14 @@ def _parse_error(payload: StandardLoggingPayload) -> SpanError | None:
     if payload.get("status") != "failure":
         return None
     info: Final = cast(Mapping[str, object], payload.get("error_information") or {})
+    provider_fields: Final = info.get("provider_specific_fields")
     return SpanError(
         error_type=as_str(info.get("error_class")) or as_str(info.get("error_code")),
         message=as_str(info.get("error_message")) or as_str(payload.get("error_str")),
         code=as_str(info.get("error_code")),
         stack_trace=as_str(info.get("traceback")),
         llm_provider=as_str(info.get("llm_provider")),
+        provider_specific_fields=json.dumps(provider_fields, default=str) if provider_fields else None,
     )
 
 

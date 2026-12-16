@@ -1,5 +1,6 @@
 """``CustomLogger`` adapter on the OpenTelemetry span engine."""
 
+import json
 import sys
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
@@ -132,12 +133,14 @@ def _span_error_from_exception(
         original_exception=exception,
         traceback_str=traceback_str,
     )
+    provider_fields: Final = info.get("provider_specific_fields")
     return SpanError(
         error_type=info.get("error_class") or info.get("error_code") or None,
         message=info.get("error_message") or None,
         code=str(status_code) if status_code is not None else (info.get("error_code") or None),
         stack_trace=info.get("traceback") or None,
         llm_provider=info.get("llm_provider") or None,
+        provider_specific_fields=json.dumps(provider_fields, default=str) if provider_fields else None,
     )
 
 

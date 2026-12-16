@@ -22,10 +22,12 @@ from litellm.integrations.otel import (  # noqa: E402
     LiteLLM,
     OpenTelemetryV2Config,
 )
-from litellm.integrations.otel.plumbing import context as ctx_mod  # noqa: E402
-from litellm.integrations.otel.plumbing import providers  # noqa: E402
-from litellm.integrations.otel.emitter import SpanEmitter, attribute_budget, span_attribute_limit  # noqa: E402
-from litellm.integrations.otel.emitter import stamp_error  # noqa: E402
+from litellm.integrations.otel.emitter import (  # noqa: E402
+    SpanEmitter,
+    attribute_budget,
+    span_attribute_limit,
+    stamp_error,  # noqa: E402
+)
 from litellm.integrations.otel.mappers import LangfuseMapper  # noqa: E402  # after the opentelemetry importorskip
 from litellm.integrations.otel.mappers.utils import MAX_TOOL_DEFINITION_ATTRS_PER_SPAN  # noqa: E402
 from litellm.integrations.otel.model.payloads import (  # noqa: E402
@@ -35,6 +37,8 @@ from litellm.integrations.otel.model.payloads import (  # noqa: E402
     SpanError,
 )
 from litellm.integrations.otel.model.spans import SPAN_REGISTRY, SpanRole  # noqa: E402
+from litellm.integrations.otel.plumbing import context as ctx_mod  # noqa: E402
+from litellm.integrations.otel.plumbing import providers  # noqa: E402
 
 
 def _payload(**overrides):
@@ -986,3 +990,46 @@ def test_fully_populated_span_with_every_vocabulary_stays_within_the_attribute_l
     assert a["llm.input_messages.0.message.content"] == "turn 0"
     assert a["llm.input_messages.199.message.content"] == "turn 199"
     assert a["llm.output_messages.0.message.content"] == "reply 0"
+
+
+def test_failed_span_stamps_provider_specific_fields_attribute() -> None:
+    import json
+
+    from litellm.integrations.otel.model.semconv import LiteLLMError
+
+    engine, exporter = _engine()
+    provider_fields = {
+        "innererror": {
+            "code": "ContentFiltered",
+            "content_filter_result": {"jailbreak": {"filtered": True, "detected": True}},
+        }
+    }
+    payload = _payload(
+        status="failure",
+        error_information={
+            "error_code": "400",
+            "error_class": "ContentPolicyViolationError",
+            "error_message": "Filtered by Azure content management policy.",
+            "llm_provider": "azure",
+            "provider_specific_fields": provider_fields,
+        },
+    )
+    data = LLMCallSpanData.from_standard_logging_payload(payload)
+    engine.emit(SpanRole.LLM_CALL, data)
+    (span,) = exporter.get_finished_spans()
+    assert json.loads(str(span.attributes[LiteLLMError.PROVIDER_SPECIFIC_FIELDS])) == provider_fields
+
+    plain_engine, plain_exporter = _engine()
+    plain_payload = _payload(
+        id="call-plain-error",
+        status="failure",
+        error_information={
+            "error_code": "400",
+            "error_class": "BadRequestError",
+            "error_message": "Invalid input.",
+            "llm_provider": "openai",
+        },
+    )
+    plain_engine.emit(SpanRole.LLM_CALL, LLMCallSpanData.from_standard_logging_payload(plain_payload))
+    (plain_span,) = plain_exporter.get_finished_spans()
+    assert LiteLLMError.PROVIDER_SPECIFIC_FIELDS not in plain_span.attributes
