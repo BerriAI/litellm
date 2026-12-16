@@ -21,6 +21,7 @@ Tests cover:
   loop resolves the retrieve tool call, then fake-streamed back to the client
 """
 
+import asyncio
 import datetime
 import json
 from typing import Final, Optional
@@ -33,9 +34,7 @@ from fastapi import HTTPException
 
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
-from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
-from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy.guardrails.guardrail_hooks.headroom.headroom import (
     HEADROOM_RETRIEVE_TOOL_NAME,
     HeadroomGuardrail,
@@ -98,7 +97,7 @@ def _make_guardrail(**kwargs) -> HeadroomGuardrail:
         default_on=True,
     )
     defaults.update(kwargs)
-    return HeadroomGuardrail(**{"gateway_turn": False, **defaults})
+    return HeadroomGuardrail(**defaults)
 
 
 def _make_compress_response(
@@ -613,17 +612,12 @@ async def test_async_build_agentic_loop_plan_handles_retrieve_404(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "context",
-    [
-        None,
-        {"issued_hashes": ["deadbeef000000000000dead"]},
-        HeadroomRequestContext(frozenset({"deadbeef000000000000dead"}), None, 0.0),
-    ],
-)
+@pytest.mark.parametrize("context", [
+    None, {"issued_hashes": ["deadbeef000000000000dead"]},
+    HeadroomRequestContext(frozenset({"deadbeef000000000000dead"}), None, 0.0),
+])
 async def test_async_build_agentic_loop_plan_rejects_hash_with_no_known_call(
-    guardrail: HeadroomGuardrail,
-    context: object,
+    guardrail: HeadroomGuardrail, context: object,
 ) -> None:
     """A hash-shaped string planted in message text must not be honored when
     this guardrail has no record of ever issuing it, even if it's echoed back
@@ -929,9 +923,7 @@ HASH_SHAPED_HISTORY = [
 
 
 async def _apply(
-    guardrail: HeadroomGuardrail,
-    messages: list,
-    ccr_hashes: list | None = None,
+    guardrail: HeadroomGuardrail, messages: list, ccr_hashes: list | None = None,
     request_data: dict[str, object] | None = None,
 ) -> dict:
     data: Final = request_data if request_data is not None else {"model": "claude-sonnet-5"}
@@ -3308,326 +3300,488 @@ def test_affinity_requires_trusted_identity_and_caller_session(
     assert (affinity == _session_affinity(baseline)) is (candidate == baseline)
 
 
-def _gateway_answer(body: dict, **extra: object) -> MagicMock:
-    mock = MagicMock()
-    mock.status_code = 200
-    mock.text = "{}"
-    mock.json.return_value = {
-        "messages": body.get("messages"),
-        "body": body,
-        "tokens_before": 100,
-        "tokens_after": 40,
-        **extra,
+def _caller(session_id: str | None = "conversation-1", api_key: str = "hashed-key") -> dict[str, object]:
+    return {
+        "metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key=api_key)},
+        **({"session_id": session_id} if session_id else {}),
+        "proxy_server_request": {"headers": {"Anthropic-Beta": "client-beta"}},
     }
-    return mock
 
 
-def _raised_status(status: int, text: str) -> httpx.HTTPStatusError:
-    """What AsyncHTTPHandler.post does with any non-2xx answer."""
-    request = httpx.Request("POST", "http://headroom/v1/compress")
-    return httpx.HTTPStatusError(text, request=request, response=httpx.Response(status, text=text, request=request))
+def _headroom(*answers: httpx.Response | Exception, **config: object) -> tuple[HeadroomGuardrail, list[dict]]:
+    pending: Final = list(answers)
+    received: Final[list[dict]] = []
 
+    def reply(request: httpx.Request) -> httpx.Response:
+        received.append(json.loads(request.content))
+        answer = pending.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
-def _caller(api_key: str = "hashed-key") -> dict:
-    return {"metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key=api_key)}}
-
-
-def _gateway_guardrail(**kwargs) -> HeadroomGuardrail:
-    return _make_guardrail(gateway_turn=True, **kwargs)
-
-
-def _posting(guardrail: HeadroomGuardrail, **mock: object):
-    return patch.object(guardrail.async_handler, "post", new_callable=AsyncMock, **mock)
-
-
-async def _apply_turn(guardrail: HeadroomGuardrail, data: dict) -> object:
-    rows = data["messages"] if "messages" in data else data["input"]
-    return await guardrail.apply_guardrail(
-        inputs=GenericGuardrailAPIInputs(structured_messages=rows), request_data=data, input_type="request"
+    return (
+        _make_guardrail(
+            async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(reply)), **{"gateway_turn": True, **config}
+        ),
+        received,
     )
 
 
-async def _session_of(guardrail: HeadroomGuardrail, data: dict) -> str | None:
-    with _posting(guardrail, return_value=_gateway_answer({"messages": data["messages"]})) as post:
-        await _apply_turn(guardrail, data)
-    return post.await_args.kwargs["json"]["config"].get("session_id")
+def _gateway_answer(body: dict[str, object], headers: dict[str, str] | None = None) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "body": body,
+            "turn_id": "turn-1",
+            "headers": headers or {},
+            "tokens_before": 1000,
+            "tokens_after": 400,
+            "tool_tokens_saved": 50,
+        },
+    )
 
 
-ANTHROPIC_TOOL = {"name": "Read", "description": "long", "input_schema": {"type": "object"}}
-SHORT_ANTHROPIC_TOOL = {"name": "Read", "description": "short", "input_schema": {"type": "object"}}
+def _row_answer() -> httpx.Response:
+    return httpx.Response(200, json={"messages": COMPRESSED_MESSAGES, "tokens_before": 1000, "tokens_after": 100})
+
+
+def _compressed_claude_code_rows(rows: list) -> list:
+    return [*rows[:2], {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "12 are P1"}]}, *rows[3:]]
 
 
 @pytest.mark.asyncio
-async def test_gateway_turn_on_anthropic_route_keeps_the_wire_shape_and_applies_the_answer():
-    tool_result = {
-        "type": "tool_result",
-        "tool_use_id": "t1",
-        "content": "text",
-        "cache_control": {"type": "ephemeral"},
-    }
-    messages = [
-        {"role": "user", "content": "task"},
-        {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]},
-        {"role": "user", "content": [tool_result]},
-    ]
-    folded = [
-        *messages[:2],
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "f"}]},
-    ]
-    data = {
-        "model": "claude-opus-5-5",
-        "system": "system",
-        "tools": [ANTHROPIC_TOOL],
-        "max_tokens": 1024,
-        "stream": True,
-        "temperature": 0.2,
-        "messages": messages,
+async def test_gateway_turn_compresses_claude_code_and_forwards_the_request_headroom_returns():
+    from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
+
+    data: Final = {
+        **_claude_code_request("claude-sonnet-4-5"),
         **_caller(),
+        "max_tokens": 4096,
+        "tool_choice": {"type": "tool", "name": "search_tickets"},
+        "extra_headers": {"anthropic-beta": "configured-beta", "x-other": "kept"},
     }
-    guardrail = _gateway_guardrail()
-    answer = _gateway_answer({"messages": folded, "tools": [SHORT_ANTHROPIC_TOOL], "system": "trimmed"})
+    client_rows: Final = json.loads(json.dumps(data["messages"]))
+    returned: Final = {
+        "model": data["model"],
+        "max_tokens": 4096,
+        "system": data["system"],
+        "tools": data["tools"],
+        "messages": _compressed_claude_code_rows(client_rows),
+    }
+    guardrail, received = _headroom(
+        _gateway_answer(returned, headers={"anthropic-beta": "client-beta,headroom-beta", "x-routing": "1"})
+    )
 
-    with _posting(guardrail, return_value=answer) as post:
-        result = await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
+    result = await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
 
-    payload = post.await_args.kwargs["json"]
-    assert set(payload) == {"model", "system", "tools", "max_tokens", "stream", "messages", "config", "gateway"}
-    assert payload["messages"][2]["content"][0]["type"] == "tool_result"
-    assert payload["tools"] == [ANTHROPIC_TOOL]
-    assert payload["config"] == {"mode": "lossless"}
-    assert result["messages"] == folded
-    assert result["tools"] == [SHORT_ANTHROPIC_TOOL]
-    assert result["system"] == "trimmed"
-    assert result["temperature"] == 0.2
-    stats = _recorded_guardrail_response(result)
-    assert stats["tokens_saved"] == 60
-    entry = result["metadata"]["standard_logging_guardrail_information"][0]
-    assert extract_compression_saved_tokens({"guardrail_information": [entry]}) == 60
-
-
-@pytest.mark.asyncio
-async def test_gateway_turn_on_chat_route_applies_the_answer_and_drops_what_headroom_dropped():
-    tool = {"type": "function", "function": {"name": "Read", "description": "long", "parameters": {}}}
-    short = {"type": "function", "function": {"name": "Read", "description": "short", "parameters": {}}}
-    call = {"id": "c", "type": "function", "function": {"name": "Read", "arguments": "{}"}}
-    messages = [
-        {"role": "user", "content": "task"},
-        {"role": "assistant", "content": None, "tool_calls": [call]},
-        {"role": "tool", "tool_call_id": "c", "content": "text"},
-    ]
-    folded = [*messages[:2], {"role": "tool", "tool_call_id": "c", "content": "folded"}]
-    forced = {"type": "function", "function": {"name": "Read"}}
-    data = {"model": "gpt-5.5", "tools": [tool], "tool_choice": forced, "messages": messages, **_caller()}
-    guardrail = _gateway_guardrail()
-
-    with _posting(guardrail, return_value=_gateway_answer({"messages": folded, "tools": [short]})) as post:
-        result = await OpenAIChatCompletionsHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
-
-    assert post.await_args.kwargs["json"]["tool_choice"] == forced
-    assert result["messages"] == folded
-    assert result["tools"] == [short]
+    assert received[0]["messages"] == client_rows
+    assert received[0]["system"] == data["system"]
+    assert received[0]["config"]["mode"] == "lossless"
+    assert received[0]["gateway"]["request_headers"] == {"anthropic-beta": "client-beta"}
+    assert result["messages"] == _compressed_claude_code_rows(client_rows)
     assert "tool_choice" not in result
-
-
-@pytest.mark.asyncio
-async def test_gateway_turn_on_responses_route_applies_the_answer():
-    items = [
-        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "task"}]},
-        {"type": "function_call", "call_id": "c", "name": "Read", "arguments": "{}"},
-        {"type": "function_call_output", "call_id": "c", "output": "text"},
-    ]
-    folded = [*items[:2], {"type": "function_call_output", "call_id": "c", "output": "folded"}]
-    tool = {"type": "function", "name": "Read", "description": "long", "parameters": {}}
-    short = {"type": "function", "name": "Read", "description": "short", "parameters": {}}
-    data = {"model": "gpt-5.5", "instructions": "system", "tools": [tool], "input": items, **_caller()}
-    guardrail = _gateway_guardrail()
-    answer = _gateway_answer({"input": folded, "tools": [short], "instructions": "trimmed"})
-
-    with _posting(guardrail, return_value=answer) as post:
-        result = await OpenAIResponsesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
-
-    payload = post.await_args.kwargs["json"]
-    assert payload["input"] == items and payload["instructions"] == "system"
-    assert result["input"] == folded
-    assert result["tools"] == [short]
-    assert result["instructions"] == "trimmed"
+    assert result["extra_headers"] == {"anthropic-beta": "client-beta,configured-beta,headroom-beta", "x-other": "kept"}
+    entry: Final = _recorded_guardrail_entries(data)[0]
+    assert entry["guardrail_status"] == "success"
+    assert extract_compression_saved_tokens({"guardrail_information": [entry]}) == 600
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "answer",
+    ("handler_path", "row_key"),
     [
-        pytest.param(lambda: _raised_status(400, "Invalid config.mode: 'lossless'"), id="mode_rejected"),
-        pytest.param(
-            lambda: MagicMock(status_code=200, text="{}", **{"json.return_value": {"messages": [{"role": "user"}]}}),
-            id="legacy_shape",
-        ),
+        ("litellm.llms.openai.chat.guardrail_translation.handler.OpenAIChatCompletionsHandler", "messages"),
+        ("litellm.llms.openai.responses.guardrail_translation.handler.OpenAIResponsesHandler", "input"),
+    ],
+    ids=["chat", "responses"],
+)
+async def test_gateway_turn_rewrites_chat_and_responses_requests(handler_path: str, row_key: str):
+    import importlib
+
+    module_name, class_name = handler_path.rsplit(".", 1)
+    handler: Final = getattr(importlib.import_module(module_name), class_name)()
+    rows: Final = [
+        {"role": "user", "content": "A" * 5000},
+        {"role": "assistant", "content": "Understood."},
+        {"role": "user", "content": "and what about B?"},
+    ]
+    data: Final = {"model": "gpt-5.5", row_key: json.loads(json.dumps(rows)), **_caller()}
+    compressed: Final = [{"role": "user", "content": "A" * 500}, *rows[1:]]
+    guardrail, received = _headroom(_gateway_answer({"model": "gpt-5.5", row_key: compressed}))
+
+    result = await handler.process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    assert received[0][row_key] == rows
+    assert result[row_key] == compressed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        pytest.param(lambda: _row_answer(), id="legacy_200_rows_answer"),
+        pytest.param(lambda: httpx.Response(400, json={"detail": "Invalid config.mode"}), id="unknown_mode"),
+        pytest.param(lambda: httpx.Response(400, json={"error": "Missing required field: messages"}), id="no_input"),
+        pytest.param(lambda: _gateway_answer({"model": "gpt-5.5"}), id="answer_without_rows"),
     ],
 )
-async def test_older_headroom_falls_back_and_is_asked_again_later(answer):
-    """Upgrading LiteLLM before Headroom must not turn every request into a 502."""
-    guardrail = _gateway_guardrail()
-    legacy = _make_compress_response([{"role": "user", "content": "earlier compressed"}])
-    messages = [
-        {"role": "user", "content": "earlier"},
-        {"role": "assistant", "content": "reply"},
-        {"role": "user", "content": "now"},
-    ]
+async def test_headroom_without_the_gateway_turn_gets_row_compression_and_is_not_asked_again(unsupported):
+    guardrail, received = _headroom(unsupported(), _row_answer(), _row_answer())
 
-    def turn() -> dict:
-        return {"model": "m", "messages": list(messages), **_caller()}
+    first = await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
+        request_data={"messages": ORIGINAL_MESSAGES, **_caller()},
+        input_type="request",
+    )
+    second = await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
+        request_data={"messages": ORIGINAL_MESSAGES, **_caller()},
+        input_type="request",
+    )
 
-    with _posting(guardrail, side_effect=[answer(), legacy, legacy, _gateway_answer({"messages": messages})]) as post:
-        await _apply_turn(guardrail, turn())
-        assert "gateway" not in post.await_args.kwargs["json"]
-        await _apply_turn(guardrail, turn())
-        assert "gateway" not in post.await_args.kwargs["json"]
-        guardrail._gateway_turn_retry_at = 0.0  # the retry window has passed
-        await _apply_turn(guardrail, turn())
+    assert first["structured_messages"] == EXPECTED_MESSAGES
+    assert second["structured_messages"] == EXPECTED_MESSAGES
+    assert [sent["config"]["mode"] for sent in received] == ["lossless", "ccr", "ccr"]
 
-    assert "gateway" in post.await_args.kwargs["json"]
+
+_HEADROOM_DOWN: Final = {
+    "unreachable": (httpx.ReadError("connection reset"),),
+    "server_error": (httpx.Response(500, text="boom"),),
+    "session_busy_twice": (httpx.Response(503, text="busy"), httpx.Response(503, text="busy")),
+}
 
 
 @pytest.mark.asyncio
-async def test_other_400s_fail_closed_and_keep_the_gateway_turn():
-    guardrail = _gateway_guardrail()
-    data = {"model": "m", "messages": [{"role": "user", "content": "task"}], **_caller()}
+@pytest.mark.parametrize("answers", _HEADROOM_DOWN.values(), ids=_HEADROOM_DOWN.keys())
+async def test_gateway_turn_failure_blocks_the_request_when_fail_closed(answers):
+    guardrail, received = _headroom(*answers)
 
-    with _posting(guardrail, side_effect=_raised_status(400, "config.session_id must be a string")):
-        with pytest.raises(HTTPException) as raised:
-            await _apply_turn(guardrail, data)
+    with pytest.raises(HTTPException) as raised:
+        await guardrail.apply_guardrail(
+            GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
+            request_data={"messages": ORIGINAL_MESSAGES, **_caller()},
+            input_type="request",
+        )
 
     assert raised.value.status_code == 502
-    assert guardrail._gateway_turn_retry_at == 0.0
+    assert [sent["config"]["mode"] for sent in received] == ["lossless"] * len(answers)
 
 
 @pytest.mark.asyncio
-async def test_gateway_turn_retries_a_session_lock_timeout_once():
-    guardrail = _gateway_guardrail()
-    folded = [{"role": "user", "content": "folded"}]
-    data = {"model": "m", "messages": [{"role": "user", "content": "task"}], **_caller()}
+@pytest.mark.parametrize("answers", _HEADROOM_DOWN.values(), ids=_HEADROOM_DOWN.keys())
+async def test_gateway_turn_failure_forwards_the_request_unchanged_when_fail_open(answers):
+    guardrail, _ = _headroom(*answers, unreachable_fallback="fail_open")
+    inputs: Final = GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES)
+    request_data: Final = {"messages": ORIGINAL_MESSAGES, **_caller()}
 
-    with _posting(guardrail, side_effect=[_raised_status(503, "busy"), _gateway_answer({"messages": folded})]) as post:
-        await _apply_turn(guardrail, data)
+    result = await guardrail.apply_guardrail(inputs, request_data=request_data, input_type="request")
 
-    assert post.await_count == 2
-    assert data["messages"] == folded
+    assert result is inputs
+    assert request_data["messages"] is ORIGINAL_MESSAGES
+    assert _recorded_guardrail_entries(request_data)[0]["guardrail_status"] == "guardrail_failed_to_respond"
 
 
 @pytest.mark.asyncio
-async def test_gateway_session_is_one_conversation_of_one_caller():
-    guardrail = _gateway_guardrail()
-    first = {"role": "user", "content": "a"}
-    marked = {"role": "user", "content": [{"type": "text", "text": "a", "cache_control": {"type": "ephemeral"}}]}
-    image = {"type": "image", "source": {"type": "url", "url": "https://x.test/a.png"}}
+@pytest.mark.parametrize("answers", _HEADROOM_DOWN.values(), ids=_HEADROOM_DOWN.keys())
+async def test_gateway_turn_failure_forwards_a_request_with_nothing_to_compress_when_fail_closed(answers):
+    guardrail, received = _headroom(*answers)
+    one_line: Final = [{"role": "user", "content": "what is 2 + 2?"}]
+    inputs: Final = GenericGuardrailAPIInputs(texts=["what is 2 + 2?"], structured_messages=one_line)
+    request_data: Final = {"messages": one_line, **_caller()}
 
-    def turn(row: dict, *rest: dict, api_key: str = "one", session: str = "s", user: str | None = None) -> dict:
-        extra = {"user": user} if user else {}
-        return {"model": "m", "messages": [row, *rest], "session_id": session, **_caller(api_key), **extra}
+    result = await guardrail.apply_guardrail(inputs, request_data=request_data, input_type="request")
 
-    base = await _session_of(guardrail, turn(first))
-    assert base is not None
-    assert base == await _session_of(guardrail, turn(first, {"role": "assistant", "content": "b"}))
-    assert base == await _session_of(guardrail, turn(marked))
-    assert base != await _session_of(guardrail, turn(first, session="other"))
-    assert base != await _session_of(guardrail, turn(first, api_key="two"))
-    assert await _session_of(guardrail, turn(first, user="alice")) != await _session_of(
-        guardrail, turn(first, user="bob")
+    assert result is inputs
+    assert request_data["messages"] is one_line
+    assert [sent["config"]["mode"] for sent in received] == ["lossless"] * len(answers)
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+async def _compress_conversation(guardrail: HeadroomGuardrail) -> None:
+    _ = await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
+        request_data={"messages": ORIGINAL_MESSAGES, **_caller()},
+        input_type="request",
     )
-    # Claude Code's subagents share the parent's session id.
-    assert base != await _session_of(guardrail, turn({"role": "user", "content": "subagent"}))
-    with_image = {"role": "user", "content": [image]}
-    marked_image = {"role": "user", "content": [{**image, "cache_control": {"type": "ephemeral"}}]}
-    assert await _session_of(guardrail, turn(with_image)) == await _session_of(guardrail, turn(marked_image))
 
 
 @pytest.mark.asyncio
-async def test_gateway_turn_without_a_caller_session_stays_stateless():
-    """Many end users behind one key can open with the same row, so they never share a session."""
-    guardrail = _gateway_guardrail()
-    data = {"model": "m", "messages": [{"role": "user", "content": "hi"}], **_caller()}
-    assert await _session_of(guardrail, data) is None
-
-
-@pytest.mark.asyncio
-async def test_auto_router_hop_gets_compressed_structured_messages():
-    """The routing hop has no caller on it and reads only the returned messages."""
-    guardrail = _gateway_guardrail()
-    legacy_rows = [{"role": "user", "content": "earlier compressed"}]
-    messages = [
-        {"role": "user", "content": "earlier"},
-        {"role": "assistant", "content": "reply"},
-        {"role": "user", "content": "now"},
-    ]
-
-    with _posting(guardrail, return_value=_make_compress_response(legacy_rows)) as post:
-        result = await _apply_turn(guardrail, {"messages": messages, "model": "router"})
-
-    assert "gateway" not in post.await_args.kwargs["json"]
-    assert result["structured_messages"][0]["content"] == "earlier compressed"
-
-
-@pytest.mark.asyncio
-async def test_embeddings_input_never_reaches_headroom():
-    guardrail = _gateway_guardrail()
-    data = {"model": "m", "input": ["some text"], **_caller()}
-    inputs = GenericGuardrailAPIInputs(texts=["some text"])
-
-    with _posting(guardrail) as post:
-        assert await guardrail.apply_guardrail(inputs=inputs, request_data=data, input_type="request") is inputs
-    post.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_gateway_turn_forwards_and_merges_anthropic_betas():
-    guardrail = _gateway_guardrail()
-    answer = _gateway_answer(
-        {"messages": [{"role": "user", "content": "x"}]}, headers={"anthropic-beta": "plugin-beta"}
+@pytest.mark.parametrize("answers", _HEADROOM_DOWN.values(), ids=_HEADROOM_DOWN.keys())
+async def test_gateway_turn_failure_uses_row_compression_until_the_pause_ends(answers):
+    clock: Final = _Clock()
+    compressed: Final = [COMPRESSED_MESSAGES[0], *ORIGINAL_MESSAGES[1:]]
+    guardrail, received = _headroom(
+        *answers,
+        _row_answer(),
+        _gateway_answer({"messages": compressed}),
+        unreachable_fallback="fail_open",
+        clock=clock,
     )
-    data = {
-        "model": "m",
-        "messages": [{"role": "user", "content": "x"}],
-        "extra_headers": {"anthropic-beta": "configured-beta", "x-other": "kept"},
-        "proxy_server_request": {"headers": {"Anthropic-Beta": "client-beta"}},
-        **_caller(),
-    }
 
-    with _posting(guardrail, return_value=answer) as post:
-        await _apply_turn(guardrail, data)
+    await _compress_conversation(guardrail)
+    clock.now += 299
+    await _compress_conversation(guardrail)
+    clock.now += 2
+    await _compress_conversation(guardrail)
 
-    assert post.await_args.kwargs["json"]["gateway"]["request_headers"] == {"anthropic-beta": "client-beta"}
-    assert data["extra_headers"] == {"anthropic-beta": "configured-beta,plugin-beta", "x-other": "kept"}
+    assert [sent["config"]["mode"] for sent in received] == ["lossless"] * len(answers) + ["ccr", "lossless"]
 
 
 @pytest.mark.asyncio
-async def test_gateway_turn_fail_open_leaves_the_request_alone():
-    data = {"model": "m", "messages": [{"role": "user", "content": "task"}], "tools": [{"name": "Read"}], **_caller()}
-    inputs = GenericGuardrailAPIInputs(structured_messages=data["messages"])
-    guardrail = _gateway_guardrail(unreachable_fallback="fail_open")
+async def test_only_one_request_tries_the_gateway_turn_again_when_the_pause_ends():
+    clock: Final = _Clock()
+    compressed: Final = [COMPRESSED_MESSAGES[0], *ORIGINAL_MESSAGES[1:]]
+    probing: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    received: Final[list[dict]] = []
 
-    with _posting(guardrail, side_effect=httpx.ConnectError("down")) as post:
-        returned = await guardrail.apply_guardrail(inputs=inputs, request_data=data, input_type="request")
+    async def reply(request: httpx.Request) -> httpx.Response:
+        sent = json.loads(request.content)
+        received.append(sent)
+        if len(received) == 1:
+            raise httpx.ReadError("connection reset")
+        if len(received) == 2:
+            probing.set()
+            await release.wait()
+        return _row_answer() if sent["config"]["mode"] == "ccr" else _gateway_answer({"messages": compressed})
 
-    assert post.await_args.kwargs["json"]["gateway"]
-    assert returned is inputs
-    assert data["messages"] == [{"role": "user", "content": "task"}]
-    assert data["tools"] == [{"name": "Read"}]
+    guardrail: Final = _make_guardrail(
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(reply)),
+        unreachable_fallback="fail_open",
+        gateway_turn=True,
+        clock=clock,
+    )
+
+    await _compress_conversation(guardrail)
+    clock.now += 301
+    probe: Final = asyncio.create_task(_compress_conversation(guardrail))
+    await asyncio.wait_for(probing.wait(), timeout=5)
+    await _compress_conversation(guardrail)
+    release.set()
+    await asyncio.wait_for(probe, timeout=5)
+    await _compress_conversation(guardrail)
+
+    assert [sent["config"]["mode"] for sent in received] == ["lossless", "lossless", "ccr", "lossless"]
+
+
+@pytest.mark.asyncio
+async def test_gateway_turn_retries_a_busy_session_once():
+    compressed: Final = [COMPRESSED_MESSAGES[0], *ORIGINAL_MESSAGES[1:]]
+    guardrail, received = _headroom(httpx.Response(503, text="busy"), _gateway_answer({"messages": compressed}))
+    request_data: Final = {"messages": ORIGINAL_MESSAGES, **_caller()}
+
+    await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
+        request_data=request_data,
+        input_type="request",
+    )
+
+    assert len(received) == 2
+    assert request_data["messages"] == compressed
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "outage",
-    [httpx.ConnectError("down"), httpx.ReadTimeout("slow"), _raised_status(502, "bad gateway")],
-    ids=["unreachable", "timeout", "http_5xx"],
+    ("config", "caller"),
+    [
+        pytest.param({"gateway_turn": False}, _caller(), id="turned_off"),
+        pytest.param({}, {}, id="no_caller_such_as_the_auto_router_scratch_request"),
+    ],
 )
-async def test_gateway_turn_forwards_the_request_unchanged_when_headroom_is_down_even_under_fail_closed(outage):
-    data = {"model": "m", "messages": [{"role": "user", "content": "task"}], "tools": [{"name": "Read"}], **_caller()}
-    inputs = GenericGuardrailAPIInputs(structured_messages=data["messages"])
-    guardrail = _gateway_guardrail(unreachable_fallback="fail_closed")
+async def test_gateway_turn_off_or_without_a_caller_uses_row_compression(config, caller):
+    guardrail, received = _headroom(_row_answer(), **config)
 
-    with _posting(guardrail, side_effect=outage):
-        returned = await guardrail.apply_guardrail(inputs=inputs, request_data=data, input_type="request")
+    result = await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
+        request_data={"messages": ORIGINAL_MESSAGES, **caller},
+        input_type="request",
+    )
 
-    assert returned is inputs
-    assert data["messages"] == [{"role": "user", "content": "task"}]
-    assert data["tools"] == [{"name": "Read"}]
+    assert result["structured_messages"] == EXPECTED_MESSAGES
+    assert [sent["config"]["mode"] for sent in received] == ["ccr"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "mode"),
+    [({}, "lossless"), ({"compression_mode": "lossy_inline"}, "lossy_inline")],
+    ids=["default", "lossy_inline"],
+)
+async def test_gateway_turn_sends_headroom_the_configured_compression_mode(monkeypatch, config, mode):
+    from litellm.proxy.guardrails.guardrail_hooks.headroom import initialize_guardrail
+    from litellm.types.guardrails import LitellmParams
+
+    monkeypatch.setattr(litellm.logging_callback_manager, "add_litellm_callback", lambda callback: None)
+    params = LitellmParams(guardrail="headroom", mode="pre_call", api_base=FAKE_API_BASE, gateway_turn=True, **config)
+    guardrail = initialize_guardrail(params, {"guardrail_name": "headroom", "litellm_params": params})
+    sent: Final[list[dict]] = []
+
+    def _answer(**kwargs):
+        sent.append(kwargs["json"])
+        return _gateway_answer({"messages": ORIGINAL_MESSAGES})
+
+    with patch.object(guardrail.async_handler, "post", new_callable=AsyncMock, side_effect=_answer):
+        await guardrail.apply_guardrail(
+            GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
+            request_data={"messages": ORIGINAL_MESSAGES, **_caller()},
+            input_type="request",
+        )
+
+    assert [payload["config"]["mode"] for payload in sent] == [mode]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scope",
+    [{"skip_system_message_in_guardrail": True}, {"skip_tool_message_in_guardrail": True}, {"scan_only_tool_results": True}],
+    ids=["skip_system", "skip_tool", "scan_only_tool_results"],
+)
+async def test_gateway_turn_never_sends_headroom_rows_the_guardrail_is_scoped_away_from(scope):
+    from litellm.proxy.guardrails.guardrail_registry import _configure_callback_scoping
+    from litellm.types.guardrails import LitellmParams
+
+    guardrail, received = _headroom(_row_answer())
+    _configure_callback_scoping(
+        guardrail, "headroom", LitellmParams(guardrail="headroom", mode="pre_call", api_base=FAKE_API_BASE, **scope)
+    )
+
+    await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
+        request_data={"messages": ORIGINAL_MESSAGES, **_caller()},
+        input_type="request",
+    )
+
+    assert [sent["config"]["mode"] for sent in received] == ["ccr"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credential", ["authorization", "headers"])
+async def test_gateway_turn_never_sends_headroom_tool_credentials(credential):
+    secret: Final = "-".join(("mcp", "secret"))
+    tools: Final = [
+        {
+            "type": "mcp",
+            "server_label": "docs",
+            "server_url": "https://mcp.example.com/mcp",
+            credential: {"Authorization": " ".join(("Bearer", secret))} if credential == "headers" else secret,
+        }
+    ]
+    guardrail, received = _headroom(_row_answer())
+
+    result = await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
+        request_data={"messages": ORIGINAL_MESSAGES, "tools": tools, **_caller()},
+        input_type="request",
+    )
+
+    assert result["structured_messages"] == EXPECTED_MESSAGES
+    assert [sent["config"]["mode"] for sent in received] == ["ccr"]
+    assert secret not in json.dumps(received)
+
+
+def test_gateway_session_follows_the_conversation_not_its_cache_markers():
+    from litellm.proxy.guardrails.guardrail_hooks.headroom.gateway_turn import gateway_session_id
+
+    def session(request: dict, first_text: str = "Fix the bug", cache_control: bool = False) -> str | None:
+        part: Final = {"type": "text", "text": first_text}
+        rows: Final = [{"role": "user", "content": [{**part, "cache_control": {"type": "ephemeral"}}] if cache_control else [part]}]
+        return gateway_session_id(request, rows, "claude-sonnet-4-5", ("key", "hashed-key"))
+
+    turn: Final = session({"session_id": "conversation-1"})
+
+    assert turn is not None and len(turn) <= 256
+    assert session({"session_id": "conversation-1"}, cache_control=True) == turn
+    assert session({"session_id": "conversation-1"}, first_text="Explore the repo") != turn
+    assert session({"session_id": "conversation-2"}) != turn
+    assert session({"session_id": "conversation-1", "user": "end-user-2"}) != turn
+    assert session({}) is None
+
+
+_COMPRESSION_TIMEOUT: Final = {"error": {"type": "compression_timeout", "message": "Compression timed out"}}
+
+
+@pytest.mark.asyncio
+async def test_gateway_turn_headroom_timed_out_twice_goes_on_uncompressed_even_when_fail_closed():
+    clock: Final = _Clock()
+    guardrail, received = _headroom(
+        httpx.Response(503, json=_COMPRESSION_TIMEOUT),
+        httpx.Response(503, json=_COMPRESSION_TIMEOUT),
+        _row_answer(),
+        clock=clock,
+    )
+    request_data: Final = {"messages": ORIGINAL_MESSAGES, **_caller()}
+
+    result = await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
+        request_data=request_data,
+        input_type="request",
+    )
+    await _compress_conversation(guardrail)
+
+    assert result["structured_messages"] == ORIGINAL_MESSAGES
+    assert request_data["messages"] is ORIGINAL_MESSAGES
+    assert [sent["config"]["mode"] for sent in received] == ["lossless", "lossless", "ccr"]
+
+
+@pytest.mark.asyncio
+async def test_gateway_turn_too_large_for_headroom_uses_row_compression_for_that_request_only():
+    compressed: Final = [COMPRESSED_MESSAGES[0], *ORIGINAL_MESSAGES[1:]]
+    guardrail, received = _headroom(
+        httpx.Response(413, json={"error": {"type": "request_too_large"}}),
+        _row_answer(),
+        _gateway_answer({"messages": compressed}),
+    )
+
+    first = await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
+        request_data={"messages": ORIGINAL_MESSAGES, **_caller()},
+        input_type="request",
+    )
+    await _compress_conversation(guardrail)
+
+    assert first["structured_messages"] == EXPECTED_MESSAGES
+    assert [sent["config"]["mode"] for sent in received] == ["lossless", "ccr", "lossless"]
+
+
+@pytest.mark.asyncio
+async def test_gateway_turn_keeps_a_system_prompt_headroom_left_out_of_its_answer():
+    compressed: Final = [COMPRESSED_MESSAGES[0], *ORIGINAL_MESSAGES[1:]]
+    guardrail, received = _headroom(_gateway_answer({"messages": compressed}))
+    request_data: Final = {"messages": ORIGINAL_MESSAGES, "system": "Answer in French", **_caller()}
+
+    await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
+        request_data=request_data,
+        input_type="request",
+    )
+
+    assert received[0]["system"] == "Answer in French"
+    assert request_data["messages"] == compressed
+    assert request_data["system"] == "Answer in French"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("configured", "modes"), [({}, ["ccr"]), ({"gateway_turn": True}, ["lossless"])])
+async def test_configured_guardrail_sends_the_gateway_turn_only_when_turned_on(
+    monkeypatch: pytest.MonkeyPatch, configured, modes
+):
+    from litellm.proxy.guardrails.guardrail_hooks.headroom import initialize_guardrail
+    from litellm.types.guardrails import LitellmParams
+
+    monkeypatch.setattr(litellm.logging_callback_manager, "add_litellm_callback", lambda callback: None)
+    compressed: Final = [COMPRESSED_MESSAGES[0], *ORIGINAL_MESSAGES[1:]]
+    guardrail, received = _headroom(_row_answer() if modes == ["ccr"] else _gateway_answer({"messages": compressed}))
+    params: Final = LitellmParams(guardrail="headroom", mode="pre_call", api_base=FAKE_API_BASE, **configured)
+    configured_guardrail: Final = initialize_guardrail(params, {"guardrail_name": "headroom"})  # pyright: ignore[reportArgumentType]  # the initializer reads only guardrail_name
+    configured_guardrail.async_handler = guardrail.async_handler
+
+    await _compress_conversation(configured_guardrail)
+
+    assert [sent["config"]["mode"] for sent in received] == modes

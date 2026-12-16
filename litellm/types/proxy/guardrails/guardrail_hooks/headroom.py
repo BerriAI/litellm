@@ -1,11 +1,13 @@
 from dataclasses import dataclass
-from typing import Final, Literal
+from typing import Final, Literal, TypeAlias
 
 from pydantic import BaseModel, Field
 
 from .base import GuardrailConfigModel
 
 HEADROOM_REQUEST_CONTEXT_KEY: Final = "_headroom_request_context"
+
+HeadroomCompressionMode: TypeAlias = Literal["lossless", "lossy_inline"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,31 +35,30 @@ class HeadroomGuardrailConfigModel(GuardrailConfigModel[BaseModel]):
         description=(
             "Behavior when the headroom compression service is unreachable or errors. "
             "'fail_closed' raises an error (default). 'fail_open' logs a critical error and "
-            "forwards the request uncompressed instead of blocking it. On a gateway turn, an outage "
-            "(unreachable, timed out, or HTTP 5xx) always forwards the request unchanged, since nothing "
-            "was rewritten yet. Other errors there still follow this setting."
+            "forwards the request uncompressed instead of blocking it."
         ),
     )
     ccr_retrieval: bool = Field(
         default=True,
-        description="Inject the Headroom retrieval tool for hashes declared by the compression service. Applies only when gateway_turn is false.",
+        description="Inject the Headroom retrieval tool for hashes declared by the compression service.",
     )
     gateway_turn: bool = Field(
-        default=True,
+        default=False,
         description=(
-            "Headroom only. Send Headroom the whole provider request (messages, system, tools) on its gateway "
-            "contract, so history stays byte-stable for the prompt cache and server-side plugins can rewrite tools "
-            "and skills. On by default because it degrades on its own: when Headroom doesn't answer in the gateway "
-            "shape (an older headroom-ai rejects config.mode or replies with messages only), that request falls back "
-            "to compressing a subset of rows, and Headroom is asked again every 5 minutes. With false, the guardrail "
-            "always compresses a subset of rows."
+            "Off by default. Send Headroom the whole provider request and forward the request it returns, which "
+            "keeps the provider's prompt cache warm and reaches Claude Code and Codex traffic, so it suits routes "
+            "with prompt caching. Every request then calls Headroom, so a hung Headroom delays each worker's "
+            "requests by `timeout` until the call is paused. Needs headroom-ai 0.44.0 or later; an older Headroom "
+            "is detected and served by per-message compression instead."
         ),
     )
-    compression_mode: Literal["lossless", "lossy_inline", "lossless_then_lossy"] | None = Field(
+    compression_mode: HeadroomCompressionMode = Field(
         default="lossless",
         description=(
-            "Headroom only. config.mode for a gateway turn. 'lossless' loses nothing and needs no retrieval tool; "
-            "'lossy_inline' saves more without a way back. Null uses the Headroom server's default."
+            "How Headroom compresses the gateway turn. 'lossless' keeps messages and tool output as sent and "
+            "shrinks tool definitions by removing annotations such as examples, titles and deprecation flags. "
+            "'lossy_inline' also summarizes tool output, saving far more but able to change answers, with no way "
+            "for the model to get the original back."
         ),
     )
 
