@@ -97,9 +97,22 @@ def _decisions_output_price_failure(
     )
 
 
+def _rows_the_merge_ships_from_the_pr(base: Snapshot, head_map: CostMap, merged: Snapshot | None) -> CostMap:
+    if merged is None:
+        return {}
+    merged_map: Final = _parse_object(merged.cost_map, COST_MAP_PATH)
+    if isinstance(merged_map, str):
+        return {}
+    base_map: Final = _parse_object(base.cost_map, COST_MAP_PATH)
+    base_rows: Final = {} if isinstance(base_map, str) else base_map
+    return {
+        key: entry for key, entry in merged_map.items() if head_map.get(key, _MISSING) != base_rows.get(key, _MISSING)
+    }
+
+
 def _file_failures(
     head: Snapshot,
-    head_map: CostMap,
+    pr_rows: CostMap,
     *,
     decisions_output_price_sources: Mapping[str, str] = DECISIONS_OUTPUT_PRICE_SOURCES,
 ) -> tuple[str, ...]:
@@ -112,13 +125,8 @@ def _file_failures(
         *backup_failure,
         *(
             failure
-            for key, entry in head_map.items()
-            if (
-                failure := _decisions_output_price_failure(
-                    key, entry, decisions_output_price_sources
-                )
-            )
-            is not None
+            for key, entry in pr_rows.items()
+            if (failure := _decisions_output_price_failure(key, entry, decisions_output_price_sources)) is not None
         ),
     )
 
@@ -245,7 +253,9 @@ def guard_failures(
         return (head_map,)
     return (
         *_file_failures(
-            head, head_map, decisions_output_price_sources=decisions_output_price_sources
+            head,
+            _rows_the_merge_ships_from_the_pr(base, head_map, merged),
+            decisions_output_price_sources=decisions_output_price_sources,
         ),
         *_merged_pin_failures(base, merged),
         *(_bot_failures(base, head_map, changed_files) if bot else ()),
