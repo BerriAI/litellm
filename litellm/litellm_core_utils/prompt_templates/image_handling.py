@@ -284,7 +284,9 @@ _MAX_FRAMES: Final = 1024
 _MAX_WIRE_BYTES_PER_LIMIT_BYTE: Final = 2
 _DECODE_CPU_GRACE_SECONDS: Final = 0.25
 _MIN_DECODED_BYTES_PER_CPU_SECOND: Final = 50 * 1024 * 1024
+_DECODE_CPU_SECONDS_PER_READ: Final = 50e-6
 _LAYER_SLICE_BYTES: Final = 64 * 1024
+_BROTLI_OUTPUT_SLICE_BYTES: Final = 16 * 1024
 
 
 def _bare_media_type(media_type: str) -> str:
@@ -442,9 +444,24 @@ class _Brotli(Protocol):
     def Decompressor(self) -> _BrotliDecompressor: ...
 
 
+def _brotli_slice(decompressor: _BrotliDecompressor, data: bytes, room: int) -> bytes:
+    return decompressor.process(data, output_buffer_limit=min(room, _BROTLI_OUTPUT_SLICE_BYTES))
+
+
+def _brotli_output(decompressor: _BrotliDecompressor, chunk: bytes, limit: int) -> bytes:
+    output: Final = bytearray(_brotli_slice(decompressor, chunk, limit))
+    while (
+        len(output) < limit
+        and not decompressor.is_finished()
+        and (drained := _brotli_slice(decompressor, b"", limit - len(output)))
+    ):
+        output.extend(drained)
+    return bytes(output[:limit])
+
+
 def _unbrotli(decompressor: _BrotliDecompressor, invalid: type[Exception], chunk: bytes, limit: int) -> _Decoded:
     try:
-        data: Final = decompressor.process(chunk, output_buffer_limit=limit)[:limit]
+        data: Final = _brotli_output(decompressor, chunk, limit)
     except invalid as e:
         raise _invalid_body(e) from e
     return _Decoded(data, finished=decompressor.is_finished())
@@ -592,6 +609,7 @@ def _without_lzw_body(response: Response, decoded: bytes) -> bytes:
 class _DecodeBudget:
     cpu_seconds: float = 0.0
     decoded_bytes: int = 0
+    reads: int = 0
 
     def __call__(
         self, decode: Callable[[bytes, int], _Decoded], chunk: bytes, limit: int, *, credited: bool = True
@@ -600,9 +618,17 @@ class _DecodeBudget:
         decoded: Final = decode(chunk, limit)
         self.cpu_seconds += time.thread_time() - started
         self.decoded_bytes += len(decoded.data) if credited else 0
-        if self.cpu_seconds > _DECODE_CPU_GRACE_SECONDS + self.decoded_bytes / _MIN_DECODED_BYTES_PER_CPU_SECOND:
+        self.reads += 1
+        if self.cpu_seconds > self._allowed_cpu_seconds():
             raise litellm.ImageFetchError("Error: Decoding the compressed media body took too much CPU time")
         return decoded
+
+    def _allowed_cpu_seconds(self) -> float:
+        return (
+            _DECODE_CPU_GRACE_SECONDS
+            + self.decoded_bytes / _MIN_DECODED_BYTES_PER_CPU_SECOND
+            + self.reads * _DECODE_CPU_SECONDS_PER_READ
+        )
 
 
 @dataclass(slots=True)
