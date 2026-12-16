@@ -2230,7 +2230,7 @@ _CALLER_REQUEST_FIELDS_BY_CALL_TYPE: Final[Mapping[str, tuple[str, ...]]] = Mapp
             "images",
             "assets",
         ),
-        CallTypes.asystemone.value: ("state", "questions", "images", "assets", "audio", "videos"),
+        CallTypes.asystemone.value: ("state", "input", "questions", "images", "assets", "audio", "videos"),
     }
 )
 _LOG_DB_METRICS_CALL_TYPES: Final = frozenset(("get_data", "insert_data", "update_data", "delete_data"))

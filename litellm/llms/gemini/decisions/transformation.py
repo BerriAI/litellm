@@ -43,7 +43,7 @@ class _GeminiUsage(BaseModel):
 
 class _GeminiResponse(BaseModel):
     model_config = ConfigDict(extra="allow", frozen=True)
-    answers: Mapping[str, object]
+    answers: Mapping[str, object] = Field(default_factory=dict)
     usage: _GeminiUsage | None = None
 
 
@@ -124,7 +124,8 @@ def _message_parts(message: OpenAIDecisionInputMessage) -> tuple[Mapping[str, ob
 def _input_parts(input_: DecisionsIRState | DecisionsIRMessages) -> tuple[Mapping[str, object], ...]:
     match input_:
         case DecisionsIRState():
-            return ({"type": "text", "text": decisions_text(input_.state)},) + tuple(
+            text: Final = decisions_text(input_.state)
+            return (({"type": "text", "text": text},) if text else ()) + tuple(
                 _media(image, "image") for image in input_.images
             )
         case DecisionsIRMessages():

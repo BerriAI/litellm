@@ -447,6 +447,10 @@ _SYSTEMONE_REQUEST: Final[Mapping[str, object]] = {
     "state": {"message": "PROMPT-CANARY"},
     "questions": {"billing": {"type": "noul", "instructions": "Is this a billing request?"}},
 }
+_GOOGLE_DECISIONS_REQUEST: Final[Mapping[str, object]] = {
+    "input": [{"type": "text", "text": "PROMPT-CANARY"}],
+    "questions": {"billing": {"type": "noul", "instructions": "Is this a billing request?"}},
+}
 
 
 async def _rejected_request_log(
@@ -496,8 +500,9 @@ async def _rejected_request_log(
         ("/decisions", "adecisions", {**_DECISION_REQUEST, "prompt_cache_key": "tenant-7", "audio": []}),
         ("/v1/systemone", "asystemone", _SYSTEMONE_REQUEST),
         ("/systemone", "asystemone", {**_SYSTEMONE_REQUEST, "images": [{"url": "https://example.com/a.png"}]}),
+        ("/v1beta/decisions", "asystemone", _GOOGLE_DECISIONS_REQUEST),
     ],
-    ids=["v1_decisions", "decisions_with_cache_key", "v1_systemone", "systemone_with_images"],
+    ids=["v1_decisions", "decisions_with_cache_key", "v1_systemone", "systemone_with_images", "google_decisions"],
 )
 async def test_proxy_only_error_log_keeps_the_decision_request_as_the_logged_messages(
     route: str,

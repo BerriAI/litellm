@@ -119,6 +119,23 @@ def test_inline_images_audio_and_video_become_typed_blocks() -> None:
     }
 
 
+def test_an_empty_state_sends_only_the_media_blocks_since_gemini_rejects_an_empty_text_block() -> None:
+    request: Final = systemone_request_to_ir(
+        DecisionsRequestBody.model_validate(
+            {
+                "state": "",
+                "images": ["data:image/png;base64,YQ=="],
+                "questions": {"red": {"type": "noul", "instructions": "Is the image red?"}},
+            }
+        )
+    )
+    assert GeminiDecisionsConfig().transform_decisions_request("gemini-decision-2", request, "gemini") == {
+        "model": "gemini-decision-2",
+        "input": ({"type": "image", "data": "YQ==", "mime_type": "image/png"},),
+        "questions": {"red": {"type": "noul", "instructions": "Is the image red?"}},
+    }
+
+
 def test_boolean_choice_response_returns_boolean_not_wire_label() -> None:
     request: Final = openai_request_to_ir(
         OpenAIDecisionRequestBody.model_validate(
@@ -235,6 +252,26 @@ def test_missing_usage_is_not_invented(request_ir: DecisionsIRRequest) -> None:
     response: Final = GeminiDecisionsConfig().parse_response({"answers": {}}, request_ir)
     assert response.usage is None
     assert ir_to_systemone_response(response, request_ir).answers == {}
+
+
+def test_a_blocked_prompt_returns_its_prompt_feedback_and_bills_its_input(request_ir: DecisionsIRRequest) -> None:
+    prompt_feedback: Final = {"block_reason": "SAFETY", "block_reason_message": "The input was blocked"}
+    response: Final = GeminiDecisionsConfig().transform_decisions_response(
+        "gemini-decision-2",
+        "gemini",
+        httpx.Response(
+            200,
+            json={
+                "prompt_feedback": prompt_feedback,
+                "usage": {"total_input_tokens": 40, "total_output_tokens": 0, "total_tokens": 40},
+            },
+        ),
+        request_ir,
+    )
+    systemone: Final = ir_to_systemone_response(response, request_ir).model_dump(exclude_none=True)
+    assert (systemone["answers"], systemone["prompt_feedback"]) == ({}, prompt_feedback)
+    assert response.usage is not None
+    assert (response.usage.input_tokens, response.usage.output_tokens) == (40, 0)
 
 
 @pytest.mark.parametrize(

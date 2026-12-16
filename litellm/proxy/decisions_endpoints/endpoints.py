@@ -11,7 +11,9 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from python_multipart.multipart import parse_options_header
 from starlette.datastructures import FormData, UploadFile
 
+import litellm
 from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.core_helpers import normalize_drop_params
 from litellm.litellm_core_utils.token_counter import get_image_type
 from litellm.llms.base_llm.decisions.transformation import without_raw_prompt_cache_breakpoints
 from litellm.proxy._types import ProxyException
@@ -32,6 +34,13 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     read_request_body,
 )
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
+from litellm.proxy.decisions_endpoints.google_format import (
+    GoogleDecisionsRequest,
+    GoogleDecisionsResponse,
+    InvalidGoogleDecisionsRequest,
+    google_response,
+    systemone_request,
+)
 from litellm.types.decisions import (
     DecisionsFormRequest,
     DecisionsRequest,
@@ -53,6 +62,7 @@ _OPENAI_DECISION_REQUEST_BODY_ADAPTER: Final[TypeAdapter[OpenAIDecisionRequestBo
     OpenAIDecisionRequestBody
 )
 _EXTRACTION_REQUEST_BODY_ADAPTER: Final[TypeAdapter[ExtractionRequestBody]] = TypeAdapter(ExtractionRequestBody)
+_DECISIONS_RESPONSE_ADAPTER: Final[TypeAdapter[DecisionsResponse]] = TypeAdapter(DecisionsResponse)
 _GENERAL_SETTINGS_ADAPTER: Final[TypeAdapter[dict[str, object]]] = TypeAdapter(dict[str, object])
 _OPTIONAL_STRING_ADAPTER: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
 _OPTIONAL_FLOAT_ADAPTER: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)
@@ -100,6 +110,35 @@ _DECISIONS_REQUEST_BODY: Final = inline_request_body(
                 "levels": [{"label": "calm"}, {"label": "mildly annoyed"}, {"label": "angry"}],
             },
         ],
+    },
+)
+_GOOGLE_REQUEST_BODY: Final = inline_request_body(
+    GoogleDecisionsRequest,
+    {
+        "model": "gemini-decision-2",
+        "input": [
+            {
+                "type": "text",
+                "text": "Customer wrote: I was charged twice for order #4411 and want one charge refunded.",
+            }
+        ],
+        "questions": {
+            "is_refund_request": {
+                "type": "noul",
+                "instructions": "Is the customer asking for a refund?",
+                "criteria": {"true_description": "asks for money back", "false_description": "anything else"},
+            },
+            "urgency": {
+                "type": "choice",
+                "instructions": "How urgent is this?",
+                "criteria": {"low": "can wait a week", "high": "needs action today"},
+            },
+            "frustration": {
+                "type": "score",
+                "instructions": "How frustrated is the customer?",
+                "criteria": ["calm", "mildly annoyed", "angry"],
+            },
+        },
     },
 )
 _EXTRACTION_REQUEST_BODY: Final = inline_request_body(
@@ -397,6 +436,26 @@ async def _process_decisions(
     route_type: _RouteType,
     form_body: _SystemOneFormBody,
 ) -> object:
+    return await _process_decisions_data(
+        request=request,
+        fastapi_response=fastapi_response,
+        user_api_key_dict=user_api_key_dict,
+        body_adapter=body_adapter,
+        route_type=route_type,
+        data=await _request_data(request, form_body, user_api_key_dict, route_type),
+    )
+
+
+async def _process_decisions_data(
+    request: Request,
+    fastapi_response: Response,
+    user_api_key_dict: UserAPIKeyAuth,
+    body_adapter: (
+        TypeAdapter[DecisionsRequestBody] | TypeAdapter[OpenAIDecisionRequestBody] | TypeAdapter[ExtractionRequestBody]
+    ),
+    route_type: _RouteType,
+    data: Mapping[str, JsonValue],
+) -> object:
     from litellm.proxy.proxy_server import (
         general_settings as proxy_general_settings,
     )
@@ -418,7 +477,6 @@ async def _process_decisions(
         user_temperature as proxy_user_temperature,
     )
 
-    data: Final = await _request_data(request, form_body, user_api_key_dict, route_type)
     try:
         body_adapter.validate_python(_fields_checked_before_routing(data, route_type))
     except ValidationError as error:
@@ -550,6 +608,51 @@ async def decisions(
         route_type="adecisions",
         form_body=None,
     )
+
+
+@router.post(
+    "/v1beta/decisions",
+    dependencies=[Depends(user_api_key_auth)],
+    response_class=MeteorJSONResponse,  # pyright: ignore[reportDeprecated]  # required endpoint contract
+    tags=["decisions"],
+    summary="Ask named questions about an input (Google Decisions format)",
+    responses={200: {"model": GoogleDecisionsResponse}},
+    openapi_extra={"requestBody": _GOOGLE_REQUEST_BODY},
+)
+async def google_decisions(
+    request: Request,
+    fastapi_response: Response,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+) -> Mapping[str, JsonValue]:
+    """
+    Judge an `input` against named `questions` the way Google's Decisions API does, so a google-genai client works
+    by pointing its `base_url` at the proxy.
+
+    `input` is a string or a list of `text`, `image`, `audio` and `video` blocks. Text blocks are joined in order
+    and the media go after them. Question types are `noul`, `choice` and `score`. `model` is any decision model in
+    the proxy model list, and decision models of other providers take this format too, LiteLLM translates the request
+    and the answers. A `document` block or a block field such as `resolution` is refused with a 400 unless the request
+    or the proxy sets `drop_params`, and an audio or video block needs `data`, not a `uri`. Streaming is not supported.
+
+    [Docs](https://docs.litellm.ai/docs/decisions)
+    """
+    data: Final = _without_deployment_only_fields(await _json_request_data(request, user_api_key_dict, "asystemone"))
+    translated: Final = systemone_request(
+        data, drops_params=litellm.drop_params is True or normalize_drop_params(data.get("drop_params")) is True
+    )
+    if isinstance(translated, InvalidGoogleDecisionsRequest):
+        raise await _invalid_request(
+            raw_data=data, error=translated.error, user_api_key_dict=user_api_key_dict, route_type="asystemone"
+        )
+    response: Final = await _process_decisions_data(
+        request=request,
+        fastapi_response=fastapi_response,
+        user_api_key_dict=user_api_key_dict,
+        body_adapter=_DECISIONS_REQUEST_BODY_ADAPTER,
+        route_type="asystemone",
+        data=translated,
+    )
+    return google_response(_DECISIONS_RESPONSE_ADAPTER.validate_python(response))
 
 
 @router.post(

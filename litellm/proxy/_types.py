@@ -595,6 +595,8 @@ class LiteLLMRoutes(enum.Enum):
         "/v1beta/agents",
         "/v1beta/agents/{name}",
         "/v1beta/agents/{name}/versions",
+        # Google Decisions API
+        "/v1beta/decisions",
     ]
 
     apply_guardrail_routes = [
