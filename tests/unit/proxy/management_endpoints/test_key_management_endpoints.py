@@ -6409,15 +6409,15 @@ async def test_delete_verification_tokens_leaves_unowned_cache_entries_alone_on_
 
 
 _TEAMMATE: Final = UserAPIKeyAuth(
-    user_id="teammate", api_key="sk-teammate", user_role=LitellmUserRoles.INTERNAL_USER.value
+    user_id="teammate", api_key="teammate-key", user_role=LitellmUserRoles.INTERNAL_USER.value
 )
 _OUTSIDER: Final = UserAPIKeyAuth(
-    user_id="outsider", api_key="sk-outsider", user_role=LitellmUserRoles.INTERNAL_USER.value
+    user_id="outsider", api_key="outsider-key", user_role=LitellmUserRoles.INTERNAL_USER.value
 )
 
 
 def _service_account(team_id: str) -> UserAPIKeyAuth:
-    return UserAPIKeyAuth(api_key="sk-service-account", team_id=team_id, metadata={"service_account_id": "ci"})
+    return UserAPIKeyAuth(api_key="service-account-key", team_id=team_id, metadata={"service_account_id": "ci"})
 
 
 async def _delete_one_key(
