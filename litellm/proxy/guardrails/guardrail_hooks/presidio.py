@@ -100,7 +100,13 @@ from litellm.types.proxy.guardrails.guardrail_hooks.presidio import (
     PresidioAnalyzeRequest,
     PresidioAnalyzeResponseItem,
 )
-from litellm.types.utils import ChatCompletionMessageToolCall, Choices, Delta, GuardrailStatus, Message, StreamingChoices
+from litellm.types.utils import (
+    ChatCompletionMessageToolCall,
+    Delta,
+    GuardrailStatus,
+    Message,
+    StreamingChoices,
+)
 from litellm.utils import (
     EmbeddingResponse,
     ImageResponse,
@@ -2165,7 +2171,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 ),
             )
             for choice in assembled_model_response.choices
-            if isinstance(choice, Choices) and isinstance(choice.message.content, str)
+            if isinstance(choice.message.content, str)
         }
 
         await self._process_response_for_pii(
@@ -2174,7 +2180,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             mode="unmask",
         )
         for choice in assembled_model_response.choices:
-            if isinstance(choice, Choices) and choice.index in last_text:
+            if choice.index in last_text:
                 choice.message.content = last_text[choice.index]
 
         mock_response_stream: Final = convert_model_response_to_streaming(assembled_model_response)
