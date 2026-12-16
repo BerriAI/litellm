@@ -160,6 +160,7 @@ from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, d
 from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
 from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages_key_hash_stamp
 from litellm.llms.custom_httpx.stream_close import SupportsAclose, SupportsClose, aclose_if_supported
+from litellm.llms.openai.common_utils import NON_IDEMPOTENT_CREATES, CreatedResource, create_may_already_exist
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload, with_openai_overload_status
@@ -195,6 +196,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
 )
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
+    SHOULD_RETRY_HEADER,
     OverloadedProxyException,
     ProxyHeadersHTTPException,
     attribute_of,
@@ -206,6 +208,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     relayed_provider_specific_fields,
     sendable_headers,
     under_caller_headers,
+    with_notice_when_the_create_may_exist,
 )
 from litellm.proxy.common_utils.proxy_rate_limit_error import (
     ATTEMPTED_FALLBACKS_HEADER,
@@ -1438,8 +1441,10 @@ async def resolve_per_request_model_group_alias(
     target: Final = resolve_model_group_alias(router_settings.get("model_group_alias"), requested_model)
     if target is None or target == requested_model:
         return None
+    from litellm.proxy.common_utils.http_parsing_utils import ResolvedModelTarget
+
     await can_key_call_resolved_model(
-        model=target,
+        model=ResolvedModelTarget(target),
         llm_model_list=llm_router.registry().all(),
         valid_token=user_api_key_dict,
         llm_router=llm_router,
@@ -2012,6 +2017,15 @@ def _relayed_failure_headers(failure: Exception) -> dict[str, str]:  # mutable-o
 
 def _safe_proxy_set_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutable-ok: ProxyException.headers
     return {name: str(value) for name, value in headers.items() if name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS}
+
+
+def _create_that_may_already_exist(error: Exception, route_type: str | None) -> CreatedResource | None:
+    created: Final = None if route_type is None else NON_IDEMPOTENT_CREATES.get(route_type)
+    return created if created is not None and create_may_already_exist(error) else None
+
+
+def _with_notice_when_created(exc: ProxyException, error: Exception, created: CreatedResource | None) -> ProxyException:
+    return exc if created is None else with_notice_when_the_create_may_exist(exc, error, created)
 
 
 def _openai_late_failure_frames(exc: Exception) -> tuple[str, ...]:
@@ -3467,6 +3481,7 @@ class ProxyBaseLLMRequestProcessing:
         self.dashboard_fallback_model: str | None = None
         self._tags_before_guardrails: frozenset[str] | None = None
         self.route_type: str | None = route_type
+        self.route_type_sent_to_provider: str | None = None
 
     @property
     def litellm_call_id(self) -> str | None:
@@ -4627,6 +4642,7 @@ class ProxyBaseLLMRequestProcessing:
             ### ROUTE THE REQUEST ###
             # Do not change this - it should be a constant time fetch - ALWAYS
             stamp: Final = getattr(request.state, "litellm_messages_key_hash_stamp", None)
+            self.route_type_sent_to_provider = route_type
             with messages_key_hash_stamp(stamp if isinstance(stamp, MessagesKeyHashStamp) else None):
                 llm_call: Final = await route_request(
                     data=self.data,
@@ -6017,13 +6033,15 @@ class ProxyBaseLLMRequestProcessing:
         )
 
         self._apply_router_cooldown_retry_after(safe_headers, failure)
+        created: Final = _create_that_may_already_exist(e, self.route_type_sent_to_provider)
+        response_headers: Final = safe_headers if created is None else {**safe_headers, SHOULD_RETRY_HEADER: "false"}
 
         if isinstance(failure, ProxyException):
-            failure.headers = safe_headers
+            failure.headers = response_headers
             raise failure
 
         if isinstance(failure, HTTPException):
-            raise proxy_exception_from_http_exception(failure, safe_headers)
+            raise _with_notice_when_created(proxy_exception_from_http_exception(failure, response_headers), e, created)
         elif isinstance(failure, httpx.HTTPStatusError):
             # Handle httpx.HTTPStatusError - extract actual error from response
             # This matches the original behavior before the refactor in commit 511d435f6f
@@ -6034,7 +6052,7 @@ class ProxyBaseLLMRequestProcessing:
             raise ProxyHeadersHTTPException(
                 status_code=http_status_error.response.status_code,
                 detail={"error": redact_internal_details_from_client_message(error_text)},
-                headers=safe_headers,
+                headers=response_headers,
             )
         error_msg: Final = f"{failure}"
         # Extract status_code from the exception if it carries one.
@@ -6046,14 +6064,18 @@ class ProxyBaseLLMRequestProcessing:
         own_status: Final = http_error_status(_exc_status_code) if isinstance(_exc_status_code, int) else None
         # An AttributeError anywhere in the chain (e.g. AttributeError -> OpenAIException -> APIConnectionError)
         # means a malformed request, unless the failure already carries a specific status of its own.
-        if own_status in (None, status.HTTP_500_INTERNAL_SERVER_ERROR) and _has_attribute_error_in_chain(failure):
+        if (
+            created is None
+            and own_status in (None, status.HTTP_500_INTERNAL_SERVER_ERROR)
+            and _has_attribute_error_in_chain(failure)
+        ):
             raise ProxyException(
                 message="Invalid request format: "
                 + redact_internal_details_from_client_message(strip_bug_report_notice(error_msg)),
                 type="invalid_request_error",
                 param=None,
                 code=status.HTTP_400_BAD_REQUEST,
-                headers=safe_headers,
+                headers=response_headers,
             )
         if own_status is not None:
             _code = own_status
@@ -6083,17 +6105,21 @@ class ProxyBaseLLMRequestProcessing:
         if self.route_type in _OPENAI_OVERLOAD_ROUTE_TYPES and is_provider_overload(failure):
             raise OverloadedProxyException(
                 message=redacted_client_message,
-                headers=safe_headers,
+                headers=response_headers,
                 provider_specific_fields=provider_specific_fields,
             )
-        raise ProxyException(
-            message=redacted_client_message,
-            type=openai_error_type(failure, _code),
-            param=openai_error_param(failure),
-            openai_code=getattr(failure, "code", None),
-            code=_code,
-            provider_specific_fields=provider_specific_fields,
-            headers=safe_headers,
+        raise _with_notice_when_created(
+            ProxyException(
+                message=redacted_client_message,
+                type=openai_error_type(failure, _code),
+                param=openai_error_param(failure),
+                openai_code=getattr(failure, "code", None),
+                code=_code,
+                provider_specific_fields=provider_specific_fields,
+                headers=response_headers,
+            ),
+            e,
+            created,
         )
 
     _handle_llm_api_exception = handle_llm_api_exception
