@@ -14117,8 +14117,11 @@ async def audio_speech(
             if callback_headers:
                 custom_headers.update(callback_headers)
 
-            sent_format: Final = hidden_params.get(SENT_SPEECH_RESPONSE_FORMAT)
-            requested_format: Final = sent_format if isinstance(sent_format, str) else data.get("response_format")
+            requested_format: Final = (
+                hidden_params.get(SENT_SPEECH_RESPONSE_FORMAT)
+                if SENT_SPEECH_RESPONSE_FORMAT in hidden_params
+                else data.get("response_format")
+            )
             upstream_content_type: Final = (
                 response.content_type if isinstance(response, HttpxBinaryResponseContent) else None
             )

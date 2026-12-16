@@ -9879,7 +9879,9 @@ def speech(
     logging_obj.update_environment_variables(
         model=model,
         user=user,
-        optional_params=optional_params if openai_sdk_params is None else dict(openai_sdk_params),
+        optional_params=optional_params
+        if openai_sdk_params is None
+        else {key: value for key, value in openai_sdk_params.items() if key != "extra_body"},
         litellm_params={
             "litellm_call_id": litellm_call_id,
             "proxy_server_request": proxy_server_request,

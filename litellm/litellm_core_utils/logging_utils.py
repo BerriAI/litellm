@@ -397,11 +397,11 @@ def speech_create_params(
 
 def speech_request_body(model: str, voice: str, optional_params: Mapping[str, object]) -> Mapping[str, object]:
     """Speech request body for telemetry, without the caller headers the provider SDKs
-    take as request kwargs rather than body fields."""
+    take as request kwargs or the caller's extra body."""
     return {
         "model": model,
         "voice": voice,
-        **{key: value for key, value in optional_params.items() if key != "extra_headers"},
+        **{key: value for key, value in optional_params.items() if key not in ("extra_headers", "extra_body")},
     }
 
 

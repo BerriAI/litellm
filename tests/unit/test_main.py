@@ -8207,6 +8207,7 @@ class _RecordedSpeechSuccess:
     logged_saved_cache_cost: object
     logged_cache_key: object
     logged_model_parameters: object
+    logged_request: str
 
 
 def _record_speech_success(payload: dict[str, object]) -> _RecordedSpeechSuccess:
@@ -8225,6 +8226,7 @@ def _record_speech_success(payload: dict[str, object]) -> _RecordedSpeechSuccess
         logged_saved_cache_cost=logged.get("saved_cache_cost"),
         logged_cache_key=logged.get("cache_key"),
         logged_model_parameters=logged.get("model_parameters"),
+        logged_request=repr((payload.get("optional_params"), payload.get("additional_args"))),
     )
 
 
@@ -9050,6 +9052,37 @@ async def test_aspeech_logs_the_speech_params_it_sent(respx_mock: respx.MockRout
     assert speech_event.logged_model_parameters == {
         "response_format": json.loads(route.calls.last.request.content)["response_format"]
     }
+
+
+@pytest.mark.asyncio
+async def test_aspeech_logs_the_openai_speech_fields_and_not_the_extra_body(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _SuccessEventRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    route: Final = respx_mock.post("https://vllm.internal/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/wav"})
+    )
+
+    await litellm.aspeech(
+        model="hosted_vllm/Qwen/Qwen3-TTS-12Hz-1.7B",
+        input="Salom.",
+        voice="Vivian",
+        api_base="https://vllm.internal/v1",
+        api_key="vllm-key",
+        speed=1.5,
+        ref_text="reference transcript",
+        extra_body={"ref_audio": "reference-audio-url"},
+    )
+
+    sent_body: Final = json.loads(route.calls.last.request.content)
+    speech_event: Final = await _wait_for_success_event(recorder, call_type="aspeech")
+    assert (sent_body["ref_text"], sent_body["ref_audio"]) == ("reference transcript", "reference-audio-url")
+    assert speech_event.logged_model_parameters == {"speed": 1.5}
+    assert "reference transcript" not in speech_event.logged_request
+    assert "reference-audio-url" not in speech_event.logged_request
+    assert "Vivian" in speech_event.logged_request
 
 
 def test_speech_openai_compatible_drops_an_extra_body_that_is_not_an_object_under_drop_params(
