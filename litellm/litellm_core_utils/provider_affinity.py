@@ -148,7 +148,7 @@ def add_provider_affinity_header(
     session_id: Final = get_stable_session_id(litellm_params)
     if session_id is None:
         return dict(headers)
-    if any(character in session_id for character in ("\r", "\n", "\0")):
+    if any(character != "\t" and (character < " " or character == "\x7f") for character in session_id):
         raise ValueError("session_id cannot contain HTTP header control characters")
     if not session_id.isascii():
         raise ValueError("session_id must be ASCII to be sent as a provider affinity header")
