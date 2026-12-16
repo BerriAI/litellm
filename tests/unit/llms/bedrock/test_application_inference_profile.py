@@ -9,9 +9,10 @@ import struct
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import reduce
 from typing import Final
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import quote
 
 import httpx
@@ -22,6 +23,7 @@ import litellm
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.llms.bedrock.application_inference_profile import (
     FAILED_PROFILE_LOOKUP_RETRY_SECONDS,
+    TRANSIENT_PROFILE_LOOKUP_RETRY_SECONDS,
     foundation_model_behind_profile,
     needs_application_profile_lookup,
 )
@@ -40,6 +42,10 @@ CONTROL_PLANE_HOST: Final = f"bedrock.{PROFILE_REGION}.amazonaws.com"
 RUNTIME_HOST: Final = f"bedrock-runtime.{PROFILE_REGION}.amazonaws.com"
 VPC_ENDPOINT_HOST: Final = f"vpce-0a1b2c3d4e5f67890-abcdefgh.bedrock.{PROFILE_REGION}.vpce.amazonaws.com"
 STATIC_KEYS: Final = {"aws_access_key_id": ACCESS_KEY, "aws_secret_access_key": SECRET_KEY}
+DENIED_ACCESS_KEY: Final = "AKIADENIEDEXAMPLE000"
+DENIED_KEYS: Final = {"aws_access_key_id": DENIED_ACCESS_KEY, "aws_secret_access_key": "denied-secret"}
+INVOCATION_ROLE: Final = f"arn:aws:iam::{ACCOUNT}:role/invocation"
+SIGNING_ACCESS_KEY: Final = re.compile(r"Credential=([A-Z0-9]+)/")
 SIGV4_AUTHORIZATION: Final = re.compile(
     rf"^AWS4-HMAC-SHA256 Credential={ACCESS_KEY}/\d{{8}}/{PROFILE_REGION}/bedrock/aws4_request, "
     r"SignedHeaders=([^,]+), Signature=([0-9a-f]{64})$"
@@ -135,6 +141,22 @@ def _control_plane(
     return answer
 
 
+def _signing_access_key(request: httpx.Request) -> str:
+    signed: Final = SIGNING_ACCESS_KEY.search(request.headers.get("authorization", ""))
+    return signed.group(1) if signed is not None else ""
+
+
+def _control_plane_denying(access_key: str) -> Callable[[httpx.Request], httpx.Response]:
+    permitted: Final = _control_plane()
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if _signing_access_key(request) == access_key:
+            return httpx.Response(403, json={"message": "not authorized to perform: bedrock:GetInferenceProfile"})
+        return permitted(request)
+
+    return answer
+
+
 def _client(answer: Callable[[httpx.Request], httpx.Response]) -> HTTPHandler:
     return HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer)))
 
@@ -221,6 +243,10 @@ def _respond(status: int, body: bytes) -> Callable[[httpx.Request], httpx.Respon
     return lambda request: httpx.Response(status, content=body, request=request)
 
 
+def _undecodable_body(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, headers={"Content-Encoding": "gzip"}, content=b"not gzip", request=request)
+
+
 def _raise(error: type[httpx.TransportError]) -> Callable[[httpx.Request], httpx.Response]:
     def answer(request: httpx.Request) -> httpx.Response:
         raise error("no answer", request=request)
@@ -289,20 +315,69 @@ def test_lookup_without_credentials_warns_and_sends_nothing(caplog: pytest.LogCa
     assert "(NoCredentialsError)" in warning
 
 
-def test_failed_lookup_is_retried_once_its_hour_is_up() -> None:
+@pytest.mark.parametrize(
+    ("answer", "retry_after_seconds"),
+    [
+        pytest.param(_raise(httpx.ReadTimeout), TRANSIENT_PROFILE_LOOKUP_RETRY_SECONDS, id="timeout"),
+        pytest.param(_raise(httpx.ConnectError), TRANSIENT_PROFILE_LOOKUP_RETRY_SECONDS, id="transport_error"),
+        pytest.param(_respond(429, b"{}"), TRANSIENT_PROFILE_LOOKUP_RETRY_SECONDS, id="throttled"),
+        pytest.param(_respond(503, b"{}"), TRANSIENT_PROFILE_LOOKUP_RETRY_SECONDS, id="unavailable"),
+        pytest.param(_respond(403, b"{}"), FAILED_PROFILE_LOOKUP_RETRY_SECONDS, id="access_denied"),
+        pytest.param(_respond(404, b"{}"), FAILED_PROFILE_LOOKUP_RETRY_SECONDS, id="not_found"),
+        pytest.param(_respond(200, b"<html>"), FAILED_PROFILE_LOOKUP_RETRY_SECONDS, id="not_a_profile"),
+        pytest.param(_undecodable_body, FAILED_PROFILE_LOOKUP_RETRY_SECONDS, id="undecodable_body"),
+    ],
+)
+def test_failed_lookup_is_retried_once_its_wait_is_up_and_not_before(
+    answer: Callable[[httpx.Request], httpx.Response], retry_after_seconds: int
+) -> None:
     clock: Final = _Clock()
-    control_plane: Final = Mock(side_effect=_respond(403, b"{}"))
+    control_plane: Final = Mock(side_effect=answer)
     client: Final = _client(control_plane)
     lookups: Final = InMemoryCache(clock=clock)
 
     foundation_model_behind_profile(HAIKU_PROFILE_ARN, STATIC_KEYS, client=client, lookups=lookups)
-    clock.now = FAILED_PROFILE_LOOKUP_RETRY_SECONDS - 1
+    clock.now = retry_after_seconds - 1
     foundation_model_behind_profile(HAIKU_PROFILE_ARN, STATIC_KEYS, client=client, lookups=lookups)
-    calls_within_the_hour: Final = control_plane.call_count
-    clock.now = FAILED_PROFILE_LOOKUP_RETRY_SECONDS + 1
+    calls_before_the_wait_is_up: Final = control_plane.call_count
+    clock.now = retry_after_seconds + 1
     foundation_model_behind_profile(HAIKU_PROFILE_ARN, STATIC_KEYS, client=client, lookups=lookups)
 
-    assert (calls_within_the_hour, control_plane.call_count) == (1, 2)
+    assert (calls_before_the_wait_is_up, control_plane.call_count) == (1, 2)
+
+
+class _RecordingCache:
+    def __init__(self) -> None:
+        self.entries: Final[dict[str, object]] = {}  # mutable-ok: stands in for the process cache
+
+    def get_cache(self, key: str) -> object:
+        return self.entries.get(key)
+
+    def set_cache(self, key: str, value: object, *, ttl: float) -> None:
+        self.entries[key] = value
+
+
+@pytest.mark.parametrize(
+    ("aws_params", "secrets"),
+    [
+        pytest.param(
+            {**STATIC_KEYS, "aws_session_token": "session-token-secret"},
+            (SECRET_KEY, "session-token-secret"),
+            id="sigv4",
+        ),
+        pytest.param({"api_key": BEARER_TOKEN}, (BEARER_TOKEN,), id="bedrock_api_key"),
+    ],
+)
+def test_lookup_cache_keys_never_carry_a_credential(aws_params: Mapping[str, object], secrets: tuple[str, ...]) -> None:
+    lookups: Final = _RecordingCache()
+
+    foundation_model_behind_profile(
+        HAIKU_PROFILE_ARN, aws_params, client=_client(_respond(403, b"{}")), lookups=lookups
+    )
+
+    (key,) = lookups.entries
+    assert HAIKU_PROFILE_ARN in key
+    assert not any(secret in key for secret in secrets)
 
 
 def test_resolved_model_is_kept_for_the_life_of_the_process() -> None:
@@ -589,6 +664,87 @@ def test_denied_lookup_keeps_the_budget_shape_and_warns_once_across_requests(
     assert [_thinking_type(body) for body in bedrock.converse_bodies()] == ["enabled", "enabled"]
     (warning,) = _warnings(caplog)
     assert "(HTTP 403)" in warning
+
+
+def _thinking_shape(body: Mapping[str, object]) -> tuple[object, object]:
+    fields: Final = body.get("additionalModelRequestFields")
+    output_config: Final = fields.get("output_config") if isinstance(fields, dict) else None
+    return _thinking_type(body), output_config.get("effort") if isinstance(output_config, dict) else None
+
+
+@pytest.mark.parametrize("denied_first", [True, False], ids=["denied_first", "permitted_first"])
+def test_deployments_sharing_a_profile_arn_each_get_the_lookup_their_own_credentials_get(
+    router: respx.MockRouter, denied_first: bool
+) -> None:
+    bedrock: Final = _bedrock(router, _control_plane_denying(DENIED_ACCESS_KEY))
+    deployments: Final = (DENIED_KEYS, STATIC_KEYS) if denied_first else (STATIC_KEYS, DENIED_KEYS)
+
+    for credentials in (*deployments, *deployments):
+        _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", reasoning_effort="high", **credentials)
+
+    shape_by_access_key: Final = {ACCESS_KEY: ("adaptive", "high"), DENIED_ACCESS_KEY: ("enabled", None)}
+    assert [_thinking_shape(body) for body in bedrock.converse_bodies()] == [
+        shape_by_access_key[credentials["aws_access_key_id"]] for credentials in (*deployments, *deployments)
+    ]
+    assert sorted(_signing_access_key(call.request) for call in bedrock.lookups.calls) == sorted(
+        (ACCESS_KEY, DENIED_ACCESS_KEY)
+    )
+
+
+@pytest.mark.parametrize(
+    "session_fields", [None, ["user_api_key_team_alias"]], ids=["no_session_fields", "session_fields_without_a_role"]
+)
+def test_requests_from_one_deployment_with_different_metadata_share_one_lookup(
+    router: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, session_fields: list[str] | None
+) -> None:
+    monkeypatch.setattr(litellm, "bedrock_session_tag_fields", session_fields)
+    monkeypatch.setattr(litellm, "bedrock_session_name_fields", session_fields)
+    bedrock: Final = _bedrock(router, _control_plane())
+
+    for request_id, team in (("request-one", "team-one"), ("request-two", "team-two")):
+        _complete(
+            f"bedrock/converse/{HAIKU_PROFILE_ARN}",
+            reasoning_effort="high",
+            metadata={"request_id": request_id, "tags": [team], "user_api_key_team_alias": team},
+        )
+
+    assert bedrock.lookups.call_count == 1
+    assert [_thinking_type(body) for body in bedrock.converse_bodies()] == ["adaptive", "adaptive"]
+
+
+def _assumed_role_keys_by_team(**assume_role: object) -> Mapping[str, object]:
+    denied: Final = assume_role.get("Tags") == ({"Key": "user_api_key_team_alias", "Value": "team-one"},)
+    return {
+        "Credentials": {
+            "AccessKeyId": DENIED_ACCESS_KEY if denied else ACCESS_KEY,
+            "SecretAccessKey": "denied-secret" if denied else SECRET_KEY,
+            "SessionToken": "assumed-token",
+            "Expiration": datetime(2099, 1, 1, tzinfo=timezone.utc),
+        }
+    }
+
+
+def test_role_sessions_tagged_from_the_caller_each_get_their_own_lookup(
+    router: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "bedrock_session_tag_fields", ["user_api_key_team_alias"])
+    sts: Final = MagicMock()
+    sts.assume_role.side_effect = _assumed_role_keys_by_team
+    bedrock: Final = _bedrock(router, _control_plane_denying(DENIED_ACCESS_KEY))
+
+    with patch("boto3.client", return_value=sts):
+        for request_id, team in (("one", "team-one"), ("two", "team-two"), ("three", "team-one"), ("four", "team-two")):
+            _complete(
+                f"bedrock/converse/{HAIKU_PROFILE_ARN}",
+                reasoning_effort="high",
+                aws_role_name=INVOCATION_ROLE,
+                metadata={"request_id": request_id, "user_api_key_team_alias": team},
+            )
+
+    assert [_thinking_type(body) for body in bedrock.converse_bodies()] == ["enabled", "adaptive"] * 2
+    assert sorted(_signing_access_key(call.request) for call in bedrock.lookups.calls) == sorted(
+        (ACCESS_KEY, DENIED_ACCESS_KEY)
+    )
 
 
 @pytest.mark.parametrize(

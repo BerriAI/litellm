@@ -35,7 +35,6 @@ _ANSWER: Final = (
 )
 
 
-
 @pytest.fixture(autouse=True)
 def _profile_lookup_denied() -> Iterator[None]:
     with respx.mock(assert_all_called=False) as aws:
@@ -43,6 +42,8 @@ def _profile_lookup_denied() -> Iterator[None]:
             403, json={"message": "not authorized to perform: bedrock:GetInferenceProfile"}
         )
         yield
+
+
 def _bedrock_answering(body: str, status: int = 400) -> httpx.MockTransport:
     return httpx.MockTransport(
         lambda request: httpx.Response(status, content=body, headers={"x-amzn-requestid": _REQUEST_ID}, request=request)
@@ -95,6 +96,7 @@ def test_profile_arn_without_base_model_names_base_model_when_bedrock_rejects_en
     assert error.message.endswith(f"\n\n{UNRESOLVED_ARN_THINKING_HINT}")
     assert "Set `model_info.base_model` on the deployment" in error.message
     assert "Model Info JSON in the Admin UI" in error.message
+    assert "`bedrock:GetInferenceProfile` on the profile" in error.message
     assert error.litellm_response_headers["x-amzn-requestid"] == _REQUEST_ID
 
 

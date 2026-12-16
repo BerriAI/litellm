@@ -1,4 +1,7 @@
+import hashlib
+import json
 import math
+import os
 import re
 import threading
 from collections.abc import Mapping
@@ -21,19 +24,21 @@ from litellm.llms.bedrock.common_utils import (
     is_bedrock_application_inference_profile_arn,
     strip_bedrock_routing_prefix,
 )
+from litellm.llms.bedrock.session_identity import resolve_bedrock_session_identity
 from litellm.llms.bedrock.web_identity_session_policy import (
     BEDROCK_INFERENCE_PROFILE_LOOKUP_SESSION_POLICY,
     WebIdentitySessionPolicy,
 )
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
-from litellm.types.llms.bedrock import AwsAuthParams
+from litellm.types.llms.bedrock import AwsAuthParams, AwsSessionTag
 
 PROFILE_LOOKUP_TIMEOUT: Final = 5.0
 FAILED_PROFILE_LOOKUP_RETRY_SECONDS: Final = 3600
+TRANSIENT_PROFILE_LOOKUP_RETRY_SECONDS: Final = 60
 PROFILE_LOOKUP_FAILED_WARNING: Final = (
     "Could not look up the model behind Bedrock application inference profile %s (%s), so its thinking shape "
-    "is picked from the profile ARN alone. Grant bedrock:GetInferenceProfile on the profile, or set "
-    "model_info.base_model on the deployment, to send the thinking shape that model takes."
+    "is picked from the profile ARN alone. Grant the deployment's AWS credentials bedrock:GetInferenceProfile on "
+    "the profile, or set model_info.base_model on the deployment, to send the thinking shape that model takes."
 )
 _APPLICATION_INFERENCE_PROFILE_ARN: Final = re.compile(
     r"arn:aws[a-z-]*:bedrock:(?P<region>[a-z0-9-]+):\d{12}:application-inference-profile/[A-Za-z0-9._:-]+"
@@ -63,6 +68,7 @@ class FoundationModelFound:
 @dataclass(frozen=True, slots=True)
 class ProfileLookupFailed:
     reason: str
+    retry_after_seconds: int = FAILED_PROFILE_LOOKUP_RETRY_SECONDS
 
 
 ProfileLookup: TypeAlias = FoundationModelFound | ProfileLookupFailed
@@ -94,6 +100,9 @@ class ApplicationInferenceProfileLookup(BaseAWSLLM):
             aws_region_name,
         )
         self._client: Final = client
+        self.cache_key: Final = (
+            f"{profile_arn}#{_credential_fingerprint(aws_params, self._bearer_token, self._base_url)}"
+        )
 
     def foundation_model(self) -> ProfileLookup:
         url: Final = f"{self._base_url}/inference-profiles/{quote(self._profile_arn, safe='')}"
@@ -104,10 +113,14 @@ class ApplicationInferenceProfileLookup(BaseAWSLLM):
             response: Final = self._client.get(
                 url=url, headers=headers, follow_redirects=False, timeout=PROFILE_LOOKUP_TIMEOUT
             )
+        except httpx.TransportError as error:
+            return ProfileLookupFailed(
+                reason=type(error).__name__, retry_after_seconds=TRANSIENT_PROFILE_LOOKUP_RETRY_SECONDS
+            )
         except (httpx.HTTPError, httpx.InvalidURL) as error:
             return ProfileLookupFailed(reason=type(error).__name__)
         if response.status_code != 200:
-            return ProfileLookupFailed(reason=f"HTTP {response.status_code}")
+            return _http_failure(response.status_code)
         try:
             profile: Final = _InferenceProfile.model_validate_json(response.content)
         except ValidationError:
@@ -134,6 +147,40 @@ class ApplicationInferenceProfileLookup(BaseAWSLLM):
         except (AwsAuthError, BotoCoreError, ClientError, ValueError) as error:
             return ProfileLookupFailed(reason=type(error).__name__)
         return MappingProxyType({name: str(value) for name, value in request.prepare().headers.items()})
+
+
+def _http_failure(status_code: int) -> ProfileLookupFailed:
+    reason: Final = f"HTTP {status_code}"
+    if status_code == 429 or status_code >= 500:
+        return ProfileLookupFailed(reason=reason, retry_after_seconds=TRANSIENT_PROFILE_LOOKUP_RETRY_SECONDS)
+    return ProfileLookupFailed(reason=reason)
+
+
+def _param_or_environment(aws_params: Mapping[str, object], key: str, environment_variable: str) -> object:
+    value: Final = aws_params.get(key)
+    return value if value is not None else os.getenv(environment_variable)
+
+
+def _caller_session_identity(
+    aws_params: Mapping[str, object],
+) -> tuple[tuple[AwsSessionTag, ...] | None, str | None] | None:
+    assumes_role: Final = bool(_param_or_environment(aws_params, "aws_role_name", "AWS_ROLE_NAME"))
+    web_identity_token: Final = _param_or_environment(aws_params, "aws_web_identity_token", "AWS_WEB_IDENTITY_TOKEN")
+    if not assumes_role or web_identity_token is not None:
+        return None
+    return resolve_bedrock_session_identity(aws_params, None, None)
+
+
+def _credential_fingerprint(aws_params: Mapping[str, object], bearer_token: str | None, base_url: str) -> str:
+    signing_inputs: Final = {
+        "credentials": {
+            key: value for key, value in aws_params.items() if key in AWS_CREDENTIAL_KWARGS_KEYS and value is not None
+        },
+        "bearer_token": bearer_token,
+        "control_plane": base_url,
+        "caller_session_identity": _caller_session_identity(aws_params),
+    }
+    return hashlib.sha256(json.dumps(signing_inputs, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def needs_application_profile_lookup(
@@ -182,9 +229,13 @@ def foundation_model_behind_profile(
     arn_match: Final = _APPLICATION_INFERENCE_PROFILE_ARN.fullmatch(profile_arn)
     if arn_match is None:
         return None
-    looked_up: Final = _cached_lookup(lookups, profile_arn) or _lookup_once(
-        profile_arn, arn_match.group("region"), aws_params, client, lookups
+    lookup: Final = ApplicationInferenceProfileLookup(
+        profile_arn,
+        arn_match.group("region"),
+        aws_params,
+        client if client is not None else litellm.module_level_client,
     )
+    looked_up: Final = _cached_lookup(lookups, lookup.cache_key) or _lookup_once(profile_arn, lookup, lookups)
     match looked_up:
         case FoundationModelFound(model_id=model_id):
             return model_id
@@ -192,8 +243,8 @@ def foundation_model_behind_profile(
             return None
 
 
-def _cached_lookup(lookups: ProfileLookupCache, profile_arn: str) -> ProfileLookup | None:
-    match lookups.get_cache(profile_arn):
+def _cached_lookup(lookups: ProfileLookupCache, cache_key: str) -> ProfileLookup | None:
+    match lookups.get_cache(cache_key):
         case FoundationModelFound() | ProfileLookupFailed() as cached:
             return cached
         case _:
@@ -201,23 +252,17 @@ def _cached_lookup(lookups: ProfileLookupCache, profile_arn: str) -> ProfileLook
 
 
 def _lookup_once(
-    profile_arn: str,
-    aws_region_name: str,
-    aws_params: Mapping[str, object],
-    client: HTTPHandler | None,
-    lookups: ProfileLookupCache,
+    profile_arn: str, lookup: ApplicationInferenceProfileLookup, lookups: ProfileLookupCache
 ) -> ProfileLookup:
     with _LOOKUP_LOCK:
-        cached: Final = _cached_lookup(lookups, profile_arn)
+        cached: Final = _cached_lookup(lookups, lookup.cache_key)
         if cached is not None:
             return cached
-        looked_up: Final = ApplicationInferenceProfileLookup(
-            profile_arn, aws_region_name, aws_params, client if client is not None else litellm.module_level_client
-        ).foundation_model()
+        looked_up: Final = lookup.foundation_model()
         match looked_up:
             case FoundationModelFound():
-                lookups.set_cache(profile_arn, looked_up, ttl=math.inf)
-            case ProfileLookupFailed(reason=reason):
-                lookups.set_cache(profile_arn, looked_up, ttl=FAILED_PROFILE_LOOKUP_RETRY_SECONDS)
+                lookups.set_cache(lookup.cache_key, looked_up, ttl=math.inf)
+            case ProfileLookupFailed(reason=reason, retry_after_seconds=retry_after_seconds):
+                lookups.set_cache(lookup.cache_key, looked_up, ttl=retry_after_seconds)
                 verbose_logger.warning(PROFILE_LOOKUP_FAILED_WARNING, profile_arn, reason)
         return looked_up
