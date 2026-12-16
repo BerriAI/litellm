@@ -10,6 +10,7 @@ NON_SDK_SOURCE_DIRS: Final = frozenset(
 IGNORE_FUNCTIONS = [
     "_with_original_numbers",  # DEFAULT_MAX_RECURSE_DEPTH bound, deeper values keep the guardrail's decoded JSON.
     "with_sanitized_schema_at",  # depth is len(path), a literal tuple of at most two keys at every call site.
+    "_with_setting",  # depth is len(path), a literal tuple of at most four keys in zoom_ai's _ZOOM_SETTINGS.
     "check_opaque_inference_controls",  # DEFAULT_MAX_RECURSE_DEPTH bound, rejects unchecked nesting with HTTP 403.
     "_json_cost",  # bounded at depth 32 and consumed under byte/node limits.
     "_ids_to_walk",  # cache key walker, bounded at _REPR_WALK_MAX_DEPTH (32) with a cycle guard.
@@ -128,6 +129,7 @@ IGNORE_FUNCTIONS = [
     "_schema_json_bytes",  # vertex batch json_schema filler size: walks a filler copied from a schema _nests_deeper_than already capped.
     "_holds_schema_lists",  # vertex batch json_schema union check: max depth set (DEFAULT_MAX_RECURSE_DEPTH); returns True at the cap.
     "_filler_skeleton",  # vertex batch json_schema filler: copies part of a schema _nests_deeper_than already capped at DEFAULT_MAX_RECURSE_DEPTH.
+    "_fits_schema",  # bedrock json_schema answer check: max depth set (DEFAULT_MAX_RECURSE_DEPTH calls), plus levels, a step budget and a seen-$ref cycle guard; fits at each cap.
 ]
 
 

@@ -511,7 +511,9 @@ export const getPublicAgentHubColumns = (): ColumnDef<AgentCard>[] => [
   },
 ];
 
-export const getPublicMCPHubColumns = (): ColumnDef<MCPServerData>[] => [
+export const getPublicMCPHubColumns = (
+  authLabel: (value: string) => string = (value) => value,
+): ColumnDef<MCPServerData>[] => [
   {
     id: "server_name",
     accessorKey: "server_name",
@@ -572,7 +574,10 @@ export const getPublicMCPHubColumns = (): ColumnDef<MCPServerData>[] => [
     enableSorting: true,
     sortingFn: "alphanumeric",
     cell: ({ row }) => (
-      <StatusBadge tone={row.original.auth_type === "none" ? "neutral" : "success"} label={row.original.auth_type} />
+      <StatusBadge
+        tone={row.original.auth_type === "none" ? "neutral" : "success"}
+        label={authLabel(row.original.auth_type)}
+      />
     ),
   },
 ];

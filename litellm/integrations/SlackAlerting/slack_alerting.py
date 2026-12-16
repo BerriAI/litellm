@@ -3,6 +3,7 @@
 import asyncio
 import datetime
 import hashlib
+import html
 import json
 import os
 import random
@@ -57,6 +58,7 @@ from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.table_repositories import InvitationLinkRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
+from litellm.secret_managers.main import get_secret_bool
 from litellm.types.integrations.slack_alerting import *
 from litellm.types.integrations.slack_alerting import (
     AlertType,
@@ -106,6 +108,12 @@ def _destination_digest(value: str) -> str:
 
 class _SupportsLookup(Protocol):
     def get(self, key: str, default: object, /) -> object: ...
+
+
+def _key_shown_in_email(key: str) -> str:
+    if get_secret_bool("EMAIL_INCLUDE_API_KEY", default_value=True) is False:
+        return "[Key hidden for security - retrieve from dashboard]"
+    return key
 
 
 def _proxy_llm_router() -> Router | None:
@@ -176,7 +184,7 @@ class SlackAlerting(CustomBatchLogger):
         )
         self.alert_to_webhook_url = process_slack_alerting_variables(alert_to_webhook_url=alert_to_webhook_url)
         self.is_running = False
-        self.alerting_args = SlackAlertingArgs(**alerting_args)
+        self.alerting_args = SlackAlertingArgs.model_validate(alerting_args)
         self.default_webhook_url = default_webhook_url
         self.model_deprecations_enabled: Final = model_deprecations_enabled
         self.flush_lock = asyncio.Lock()
@@ -233,7 +241,7 @@ class SlackAlerting(CustomBatchLogger):
         if alert_types is not None:
             self.alert_types = alert_types
         if alerting_args is not None:
-            self.alerting_args = SlackAlertingArgs(**alerting_args)
+            self.alerting_args = SlackAlertingArgs.model_validate(alerting_args)
             self._ensure_periodic_flush_task()
         if alert_type_config is not None:
             for key, val in alert_type_config.items():
@@ -1229,7 +1237,7 @@ Model Info:
         await self.internal_usage_cache.async_set_cache(
             key=SlackAlertingCacheKeys.deprecation_alert_sent_key.value,
             value=time.time(),
-            ttl=DEFAULT_DEPRECATION_CHECK_INTERVAL_SECONDS,
+            ttl=self.alerting_args.model_deprecation_alert_ttl,
         )
         return True
 
@@ -1240,7 +1248,7 @@ Model Info:
         return (
             await pod_lock_manager.acquire_lock(
                 cronjob_id=SLACK_MODEL_DEPRECATION_LOCK_ID,
-                ttl=DEFAULT_DEPRECATION_CHECK_INTERVAL_SECONDS,
+                ttl=self.alerting_args.model_deprecation_alert_ttl,
                 allow_reentrant=False,
             )
         ) is not False
@@ -1380,7 +1388,9 @@ Model Info:
 
         return f"{base_url.rstrip('/')}/ui/onboarding?invitation_id={invitation.id}"
 
-    async def send_key_created_or_user_invited_email(self, webhook_event: WebhookEvent) -> bool:
+    async def send_key_created_or_user_invited_email(
+        self, webhook_event: WebhookEvent, virtual_key: str | None = None
+    ) -> bool:
         try:
             from litellm.proxy.utils import send_email
 
@@ -1426,7 +1436,7 @@ Model Info:
                     email_logo_url=email_logo_url,
                     recipient_email=recipient_email,
                     key_budget=key_budget,
-                    key_token=key_token,
+                    key_token=html.escape(_key_shown_in_email(virtual_key or key_token or "")),
                     base_url=base_url,
                     email_support_contact=email_support_contact,
                 )
