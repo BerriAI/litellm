@@ -1,3 +1,4 @@
+import json
 import ntpath
 import os
 import re
@@ -280,6 +281,14 @@ def _runs_other_helper(entry: object, helper_field: str) -> bool:
     return helper_field in fields and not _is_lite_helper(fields[helper_field])
 
 
+def _writes_back_as_json(settings: Mapping[str, JsonValue]) -> bool:
+    try:
+        _ = json.dumps(settings, allow_nan=False)
+    except ValueError:
+        return False
+    return True
+
+
 def _sync(
     urls: Mapping[str, str],
     existing: Mapping[str, object],
@@ -321,6 +330,11 @@ def _plan_claude(path: Path, urls: Mapping[str, str], credential: ClaudeCredenti
         _claude_holds_key if isinstance(credential, ApiKeyHelper) else _holds_nothing,
         partial(_runs_other_helper, helper_field="headersHelper"),
     )
+    if sync.written and not _writes_back_as_json(settings):
+        raise ClaudeSettingsError(
+            f"{path} holds a number JSON cannot write back (NaN, Infinity, or one beyond the float range), which "
+            "this would corrupt. Fix that value, then retry."
+        )
     entries: Final = {name: _claude_entry(urls[name], credential, servers.get(name)) for name in sync.written}
     merged: Final = {**settings, _CLAUDE_SERVERS_KEY: {**servers, **entries}}
     return _Plan("Claude Code", path, sync, partial(write_claude_settings, path, merged))

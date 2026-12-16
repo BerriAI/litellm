@@ -453,6 +453,24 @@ def test_an_entry_of_the_same_name_pointing_elsewhere_is_the_users_and_stays_as_
     assert capsys.readouterr().out.count("is not at this URL: github") == 2
 
 
+def test_a_claude_file_holding_infinity_is_left_alone_when_the_run_writes_nothing_there(tools: _Tools) -> None:
+    claude_before: Final = '{"numStartups": 1e400, "mcpServers": {"github": {"url": "https://example.com/mcp"}}}'
+    tools.claude.write_text(claude_before)
+
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_serving("github"),
+        codex_version=_codex_with_helpers,
+        codex_login=_login_readable,
+    )
+
+    assert tools.claude.read_text() == claude_before
+    assert tools.codex_servers() == {
+        "github": {"url": f"{GATEWAY}/github/mcp", "http_headers": {HEADER: f"Bearer {VIRTUAL_KEY}"}}
+    }
+
+
 def test_a_run_with_nothing_to_add_or_refresh_does_not_touch_either_file(tools: _Tools) -> None:
     claude_before: Final = '{"mcpServers":   {"github": {"url": "https://api.githubcopilot.com/mcp/"}, "jira": 7}}\n'
     codex_before: Final = '[mcp_servers]\njira = "not a table"\n\n' + _USERS_CODEX_ENTRY
@@ -488,6 +506,7 @@ _CODEX_BEFORE: Final = (
 def test_everything_else_in_both_files_survives_including_toml_comments(tools: _Tools) -> None:
     claude_before: Final = {
         "numStartups": 12,
+        "lastCost": 0.25,
         "projects": {"/work/repo": {"allowedTools": ["Bash"], "history": [{"display": "héllo"}]}},
         "mcpServers": {"local": {"type": "stdio", "command": "npx", "args": ["-y", "some-server"]}},
     }
@@ -576,7 +595,19 @@ def test_the_first_codex_entry_goes_after_whatever_the_file_already_holds(tools:
     )
 
 
-@pytest.mark.parametrize("content", ["{not json", "[]", '{"mcpServers": ["github"]}'])
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{not json",
+        "[]",
+        '{"mcpServers": ["github"]}',
+        '{"numStartups": 1e400}',
+        '{"numStartups": NaN}',
+        '{"projects": {"/repo": {"history": [-Infinity]}}}',
+        '{"mcpServers": {"local": {"type": "stdio", "command": "npx", "timeout": NaN}}}',
+        f'{{"numStartups": 1e400, "mcpServers": {{"github": {{"type": "http", "url": "{GATEWAY}/github/mcp"}}}}}}',
+    ],
+)
 def test_a_claude_file_this_cannot_merge_into_is_refused_and_nothing_is_written(tools: _Tools, content: str) -> None:
     tools.claude.write_text(content)
 
