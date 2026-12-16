@@ -2,7 +2,7 @@ import asyncio
 import json
 import sys
 from bisect import bisect_left
-from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
 from itertools import chain, repeat
@@ -14,6 +14,7 @@ from pydantic import TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
+    DEFAULT_MAX_RECURSE_DEPTH,
     LITELLM_TRUNCATED_PAYLOAD_FIELD,
     PREVIOUS_RESPONSE_IDS_METADATA_KEY,
     REDACTED_BY_LITELLM,
@@ -625,7 +626,7 @@ _SAME_OWNER_AS_REFERENCED: Final = """
 
 _OWNER_SCOPED_QUERY: Final = """
     WITH matching_session AS (
-        SELECT session_id, api_key, "user", team_id
+        SELECT session_id, api_key, "user", team_id, "endTime"
         FROM "LiteLLM_SpendLogs"
         WHERE request_id = ANY($1::text[])
     )
@@ -635,13 +636,69 @@ _OWNER_SCOPED_QUERY: Final = """
     ORDER BY "endTime" ASC;
 """
 
+
+class _ReadSpendLogs(Protocol):
+    def __call__(self, query: str, *args: object) -> Awaitable[Sequence[Mapping[str, object]]]: ...
+
+
+_SESSION_ID_INDEX_LOOKUP: Final = "logs.session_id IN (SELECT session_id FROM matching_session) AND"
+
 _SESSION_QUERY: Final = _OWNER_SCOPED_QUERY.format(
-    same_owner=_SAME_OWNER_AS_REFERENCED.format(same_conversation="matching_session.session_id = logs.session_id")
+    same_owner=_SESSION_ID_INDEX_LOOKUP
+    + _SAME_OWNER_AS_REFERENCED.format(same_conversation="matching_session.session_id = logs.session_id")
 )
 
 _PATH_QUERY: Final = _OWNER_SCOPED_QUERY.format(
     same_owner=_SAME_OWNER_AS_REFERENCED.format(same_conversation="logs.request_id = ANY($2::text[])")
 )
+
+_SESSION_BEFORE_QUERY: Final = _OWNER_SCOPED_QUERY.format(
+    same_owner=_SESSION_ID_INDEX_LOOKUP
+    + _SAME_OWNER_AS_REFERENCED.format(
+        same_conversation='matching_session.session_id = logs.session_id AND logs."endTime" < matching_session."endTime"'
+    )
+)
+
+
+async def _spend_logs_along(
+    read_spend_logs: _ReadSpendLogs, request_ids: Sequence[str], path: tuple[str, ...]
+) -> Sequence[Mapping[str, object]]:
+    return _in_path_order(await read_spend_logs(_PATH_QUERY, list(request_ids), list(path)), path)
+
+
+async def _with_session_turns_before(
+    read_spend_logs: _ReadSpendLogs, spend_logs: Sequence[Mapping[str, object]]
+) -> Sequence[Mapping[str, object]]:
+    in_hand: Final = frozenset(spend_log.get("request_id") for spend_log in spend_logs)
+    session_turns_before: Final = await read_spend_logs(_SESSION_BEFORE_QUERY, [spend_logs[0].get("request_id")])
+    return (*(turn for turn in session_turns_before if turn.get("request_id") not in in_hand), *spend_logs)
+
+
+async def _with_turns_before_missed_lookups(
+    read_spend_logs: _ReadSpendLogs,
+    request_ids: Sequence[str],
+    path: tuple[str, ...],
+    spend_logs: Sequence[Mapping[str, object]],
+    depth: int = 0,
+) -> Sequence[Mapping[str, object]]:
+    """A turn whose lookup missed stored only the turn it continued, so the turns before that one come from its path,
+    or from its session when the walk reaches a turn logged before paths were stored."""
+    if not spend_logs:
+        return spend_logs
+    read_ids: Final = frozenset(path)
+    first_turns_path: Final = _stored_previous_response_ids(spend_logs[0])
+    unread_path: Final = tuple(request_id for request_id in first_turns_path or () if request_id not in read_ids)
+    if unread_path and depth < DEFAULT_MAX_RECURSE_DEPTH:
+        return await _with_turns_before_missed_lookups(
+            read_spend_logs,
+            request_ids,
+            (*unread_path, *path),
+            (*await _spend_logs_along(read_spend_logs, request_ids, unread_path), *spend_logs),
+            depth + 1,
+        )
+    if first_turns_path is not None:
+        return spend_logs
+    return await _with_session_turns_before(read_spend_logs, spend_logs)
 
 
 class ResponsesSessionHandler:
@@ -675,14 +732,11 @@ class ResponsesSessionHandler:
         all_spend_logs: Final = turns.spend_logs
         verbose_proxy_logger.debug("found %s spend logs for this response id", len(all_spend_logs))
 
-        litellm_session_id: object = None
-        if len(all_spend_logs) > 0:
-            litellm_session_id = all_spend_logs[0].get("session_id")
-
         proxy_server_requests: Final = turns.proxy_server_requests
         replayable_turns: Final = _turns_through_referenced_response(
             all_spend_logs, _referenced_request_ids(previous_response_id, client_response_ids)
         )
+        referenced_turn: Final = all_spend_logs[replayable_turns - 1] if all_spend_logs else None
         start: Final = _replay_start(
             all_spend_logs[:replayable_turns], proxy_server_requests[:replayable_turns], resent_reply_count
         )
@@ -724,14 +778,18 @@ class ResponsesSessionHandler:
         )
         return ChatCompletionSession(
             messages=chat_completion_message_history,
-            litellm_session_id=litellm_session_id,
+            litellm_session_id=None if referenced_turn is None else referenced_turn.get("session_id"),
             instructions=_latest_replayable_instructions(proxy_server_requests),
             replays_redacted_turns=any(map(_is_redacted_request, proxy_server_requests[start.index : replayed_turns])),
             replayed_replies=_replies_through(start, replayed_turns),
-            previous_response_ids=tuple(
-                _REQUEST_IDS_ADAPTER.validate_python(
-                    [spend_log["request_id"] for spend_log in all_spend_logs[:replayed_turns]]
+            previous_response_ids=(
+                tuple(
+                    _REQUEST_IDS_ADAPTER.validate_python(
+                        [spend_log["request_id"] for spend_log in all_spend_logs[:replayed_turns]]
+                    )
                 )
+                if all_spend_logs
+                else _referenced_request_ids(previous_response_id, client_response_ids)
             ),
         )
 
@@ -1082,7 +1140,9 @@ class ResponsesSessionHandler:
                 continue
             path = _path_through_referenced_rows(referenced_rows, request_ids)
             spend_logs = (
-                _in_path_order(await read_spend_logs(_PATH_QUERY, request_ids, list(path)), path)
+                await _with_turns_before_missed_lookups(
+                    read_spend_logs, request_ids, path, await _spend_logs_along(read_spend_logs, request_ids, path)
+                )
                 if path is not None
                 else await read_spend_logs(_SESSION_QUERY, request_ids)
             )
