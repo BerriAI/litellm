@@ -15,6 +15,7 @@ import type { ParseKeys, TFunction } from "i18next";
 import type { components } from "@/lib/http/schema";
 import i18n from "@/i18n/i18n";
 import type { DailyData, SpendMetrics } from "@/components/UsagePage/types";
+import type { UsageMetric } from "./overviewData";
 
 /** One row of `GET /tag/summary`. */
 export type TagSummaryRow = components["schemas"]["TagSummaryMetrics"];
@@ -341,7 +342,7 @@ const agentsForProduct = (product: string, rows: readonly TagSummaryRow[]): Agen
  * One row per agent from `/tag/summary`. Products are keyed case-sensitively: prod reports `python`
  * and `Python` as distinct products, and folding them let one rollup overwrite the other.
  */
-export const topAgents = (rows: readonly TagSummaryRow[]): AgentRow[] => {
+export const topAgents = (rows: readonly TagSummaryRow[], metric: UsageMetric = "tokens"): AgentRow[] => {
   const userAgentRows = rows.filter((row) => isUserAgentTag(row.tag) && userAgentProduct(row.tag));
   const products = [...new Set(userAgentRows.map((row) => userAgentProduct(row.tag)))];
   const perProduct = products.flatMap((product) =>
@@ -356,7 +357,7 @@ export const topAgents = (rows: readonly TagSummaryRow[]): AgentRow[] => {
   }, new Map());
   return [...byAgent.values()]
     .filter((agent) => agent.spend > 0 || agent.tokens > 0 || agent.requests > 0)
-    .sort((a, b) => b.tokens - a.tokens || b.spend - a.spend);
+    .sort((a, b) => b[metric] - a[metric] || b.tokens - a.tokens || b.spend - a.spend);
 };
 
 /**

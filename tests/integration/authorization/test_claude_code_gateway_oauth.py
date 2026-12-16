@@ -24,6 +24,8 @@ from integration._support.process import owned_proxy_process
 from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
+from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
+
 pytestmark: Final = pytest.mark.shares_worker_state
 
 _CLIENT_ID: Final = "scripted-cli-client"
@@ -32,6 +34,7 @@ _AUTHORIZATION_CODE: Final = "scripted-auth-code"
 _IDP_ACCESS_TOKEN: Final = "scripted-idp-access-token"
 _USER_ID: Final = "gateway-sso-user"
 _USER_EMAIL: Final = "gateway-sso-user@example.com"
+_TOKEN_SALT: Final = uuid.uuid4().hex
 _BACKEND: Final = "claude-sonnet-4-6"
 _API_KEY: Final = "synthetic-anthropic-key"
 _EXPECTED_BETA: Final = ",".join(
@@ -65,7 +68,7 @@ class _AccessToken(BaseModel):
     user_alias: str | None
 
 
-def _owned_config(path: Path) -> Path:
+def _owned_config(path: Path, default_team_id: str | None = None, *, auto_enroll: bool = False) -> Path:
     config: Final = _JSON_OBJECT.validate_python(
         yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     )
@@ -74,7 +77,20 @@ def _owned_config(path: Path) -> Path:
         yaml.safe_dump(
             {
                 **config,
-                "general_settings": {**general_settings, "enable_claude_code_gateway": True},
+                "general_settings": {
+                    **general_settings,
+                    "enable_claude_code_gateway": True,
+                    **(
+                        {
+                            "claude_code_gateway": {
+                                "default_team_id": default_team_id,
+                                **({"auto_enroll": True} if auto_enroll else {}),
+                            }
+                        }
+                        if default_team_id is not None
+                        else {}
+                    ),
+                },
             }
         )
     )
@@ -111,7 +127,11 @@ def _identity_provider(request: Request) -> Reply:
 
     if request.method == "GET" and parsed_target.path == "/userinfo":
         assert request.headers["authorization"] == f"Bearer {_IDP_ACCESS_TOKEN}", request.headers
-        return Reply(body=json.dumps({"sub": _USER_ID, "email": _USER_EMAIL}).encode())
+        return Reply(
+            body=json.dumps(
+                {"sub": _USER_ID, "email": _USER_EMAIL, "email_verified": True, "role": "internal_user"}
+            ).encode()
+        )
 
     raise AssertionError(f"unexpected scripted IdP request: {request.method} {request.target}")
 
@@ -143,12 +163,12 @@ def identity_provider() -> Iterator[Wire]:
         yield wire
 
 
-@pytest.fixture(scope="module")
-def enabled_gateway(identity_provider: Wire, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+def _enabled_gateway(
+    identity_provider: Wire, directory: Path, default_team_id: str | None = None, *, auto_enroll: bool = False
+) -> Iterator[Gateway]:
     assert os.environ.get("LITELLM_LICENSE"), "LITELLM_LICENSE is required for the generic SSO integration test"
     with gateway_from_environment() as base_gateway:
-        directory: Final = tmp_path_factory.mktemp("claude-code-gateway-oauth")
-        config: Final = _owned_config(directory / "gateway-oauth.yaml")
+        config: Final = _owned_config(directory / "gateway-oauth.yaml", default_team_id, auto_enroll=auto_enroll)
         overrides: Final = {
             "GENERIC_CLIENT_ID": _CLIENT_ID,
             "GENERIC_CLIENT_SECRET": _CLIENT_SECRET,
@@ -157,8 +177,10 @@ def enabled_gateway(identity_provider: Wire, tmp_path_factory: pytest.TempPathFa
             "GENERIC_USERINFO_ENDPOINT": f"{identity_provider.url}/userinfo",
             "GENERIC_USER_ID_ATTRIBUTE": "sub",
             "GENERIC_USER_EMAIL_ATTRIBUTE": "email",
+            "GENERIC_USER_ROLE_ATTRIBUTE": "role",
             "GENERIC_CLIENT_USE_PKCE": "true",
             "GENERIC_INCLUDE_CLIENT_ID": "false",
+            "LITELLM_SALT_KEY": _TOKEN_SALT,
         }
         with owned_proxy_process(
             base_gateway,
@@ -169,6 +191,21 @@ def enabled_gateway(identity_provider: Wire, tmp_path_factory: pytest.TempPathFa
             remove_environment=("GOOGLE_CLIENT_ID", "MICROSOFT_CLIENT_ID", "PROXY_BASE_URL"),
         ) as owned:
             yield owned.gateway
+
+
+@pytest.fixture(scope="module")
+def enabled_gateway(identity_provider: Wire, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    yield from _enabled_gateway(identity_provider, tmp_path_factory.mktemp("claude-code-gateway-oauth"))
+
+
+@pytest.fixture(scope="module")
+def default_team_gateway(
+    identity_provider: Wire, tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
+) -> Iterator[tuple[Gateway, str]]:
+    team_id: Final = f"integration-{uuid.uuid4().hex}"
+    directory: Final = tmp_path_factory.mktemp("claude-code-gateway-default-team")
+    for gateway in _enabled_gateway(identity_provider, directory, team_id, auto_enroll=request.param is True):
+        yield gateway, team_id
 
 
 @pytest.mark.timeout(300)
@@ -643,6 +680,221 @@ def test_device_flow_mints_the_session_for_the_team_the_developer_picks_in_the_b
             served_models: Final = {model.id for model in sdk.models.list()}
         assert served_models == {team_models[chosen_team]}
         assert len(identity_provider.drain()) == 3
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize(
+    ("default_team_gateway", "case"),
+    [
+        (True, "first-sign-in"),
+        (True, "five-teams"),
+        (True, "already-member"),
+        (True, "missing-team"),
+        (True, "failed-sso"),
+        (True, "removed"),
+        (True, "deleted"),
+        (False, "existing-member"),
+        (False, "member-by-sso-id"),
+        (False, "member-by-email"),
+        (False, "nonmember"),
+        (False, "unknown-user"),
+        (False, "missing-team-without-enrollment"),
+    ],
+    indirect=["default_team_gateway"],
+    scope="module",
+)
+def test_device_sign_in_enrolls_only_after_successful_sso_and_mints_for_the_configured_team(
+    default_team_gateway: tuple[Gateway, str], identity_provider: Wire, case: str
+) -> None:
+    gateway, default_team = default_team_gateway
+    message_id: Final = f"msg_oauth_{uuid.uuid4().hex}"
+    with (
+        gateway.scenario() as scenario,
+        wire_server(
+            lambda request: Reply(body=cc.message_reply(message_id, _BACKEND, _REPLY_CONTENT, _REPLY_USAGE))
+        ) as upstream,
+    ):
+        model: Final = scenario.model(model=f"anthropic/{_BACKEND}", api_base=upstream.url, api_key=_API_KEY)
+        default_alias: Final = "Claude default team"
+        if case == "deleted":
+            gateway.post("/team/new", {"team_id": default_team, "team_alias": default_alias, "models": [model]})
+
+            def delete_configured_team_if_present() -> None:
+                if gateway.rows('SELECT team_id FROM "LiteLLM_TeamTable" WHERE team_id = %s', (default_team,)):
+                    scenario.delete_team(default_team)
+
+            scenario.cleanups.callback(delete_configured_team_if_present)
+        elif case not in {"missing-team", "missing-team-without-enrollment"}:
+            assert scenario.team(team_id=default_team, team_alias=default_alias, models=[model]) == default_team
+        membership_match: Final = case in {"member-by-sso-id", "member-by-email"}
+        user_id: Final = f"{_USER_ID}-existing" if membership_match else _USER_ID
+        initial_teams: Final = (
+            [scenario.team() for _ in range(5)]
+            if case == "five-teams"
+            else [default_team]
+            if case == "already-member"
+            else [scenario.team(), default_team]
+            if case == "existing-member" or membership_match
+            else [scenario.team()]
+            if case == "nonmember"
+            else []
+        )
+        new_user: Final = case in {
+            "first-sign-in",
+            "missing-team",
+            "failed-sso",
+            "unknown-user",
+            "missing-team-without-enrollment",
+        }
+        if not new_user:
+            assert (
+                scenario.user(
+                    user_id=user_id,
+                    user_email=None if case == "member-by-sso-id" else _USER_EMAIL,
+                    sso_user_id=_USER_ID if case == "member-by-sso-id" else None,
+                    user_role="proxy_admin" if case in {"existing-member", "nonmember"} else "internal_user",
+                )
+                == user_id
+            )
+        for team in initial_teams:
+            gateway.post("/team/member_add", {"team_id": team, "member": {"role": "user", "user_id": user_id}})
+
+        def user_teams() -> list[dict[str, JsonValue]]:
+            return gateway.rows('SELECT teams FROM "LiteLLM_UserTable" WHERE user_id = %s', (user_id,))
+
+        def delete_provisioned_user() -> None:
+            if user_teams():
+                scenario.delete_user(user_id)
+
+        if new_user:
+            scenario.cleanups.callback(delete_provisioned_user)
+        before: Final = user_teams()
+        identity_query: Final = (
+            "SELECT sso_user_id, user_email, user_role, xmin::text AS row_version "
+            'FROM "LiteLLM_UserTable" WHERE user_id = %s'
+        )
+        identity_before: Final = gateway.rows(identity_query, (user_id,))
+
+        start: Final = gateway.client.post("/claude_code_gateway/oauth/device_authorization")
+        assert start.status_code == 200, start.text
+        authorization: Final = _DeviceAuthorization.model_validate_json(start.content)
+        login_id, _, poll_secret = authorization.device_code.partition(".")
+        browser: Final = gateway.client.get(authorization.verification_uri, follow_redirects=False)
+        assert browser.status_code == 303, browser.text
+        assert user_teams() == before
+        if case == "failed-sso":
+            state: Final = parse_qs(urlsplit(browser.headers["location"]).query)["state"][0]
+            refused: Final = gateway.client.get(
+                "/sso/callback", params={"error": "access_denied", "state": state}, follow_redirects=False
+            )
+            assert refused.status_code >= 400, refused.text
+            assert user_teams() == before == []
+            pending: Final = _device_code_grant(gateway, authorization.device_code)
+            assert pending.json() == {"error": "authorization_pending"}, pending.text
+            return
+        idp: Final = gateway.client.get(browser.headers["location"], follow_redirects=False)
+        assert idp.status_code == 302, idp.text
+        callback: Final = gateway.client.get(idp.headers["location"], follow_redirects=False)
+        assert len(identity_provider.drain()) == 3
+
+        if case in {"missing-team", "nonmember", "unknown-user", "missing-team-without-enrollment"}:
+            assert callback.status_code == 403, callback.text
+            if case == "missing-team":
+                assert f"Ask your administrator to configure an existing team: {default_team}" in callback.text
+                assert before == []
+            else:
+                assert f"Ask your administrator for access to team {default_team}" in callback.text
+            assert user_teams() == before
+            assert gateway.rows(identity_query, (user_id,)) == identity_before
+            assert (
+                gateway.rows(
+                    'SELECT user_id FROM "LiteLLM_TeamMembership" WHERE user_id = %s AND team_id = %s',
+                    (user_id, default_team),
+                )
+                == []
+            )
+            pending: Final = _device_code_grant(gateway, authorization.device_code)
+            assert pending.status_code == 400, pending.text
+            assert _JSON_OBJECT.validate_json(pending.content) == {"error": "authorization_pending"}
+            return
+
+        assert callback.status_code == 200, callback.text
+        if case == "member-by-email":
+            assert gateway.rows('SELECT sso_user_id FROM "LiteLLM_UserTable" WHERE user_id = %s', (user_id,)) == [
+                {"sso_user_id": _USER_ID}
+            ]
+        if case == "existing-member":
+            assert gateway.rows('SELECT user_role FROM "LiteLLM_UserTable" WHERE user_id = %s', (user_id,)) == [
+                {"user_role": "internal_user"}
+            ]
+        assert user_teams() == [{"teams": list(dict.fromkeys([*initial_teams, default_team]))}]
+        assert gateway.rows(
+            'SELECT user_id, team_id FROM "LiteLLM_TeamMembership" WHERE user_id = %s AND team_id = %s',
+            (user_id, default_team),
+        ) == [{"user_id": user_id, "team_id": default_team}]
+        assert gateway.rows(
+            "SELECT member->>'role' AS role FROM \"LiteLLM_TeamTable\" "
+            "CROSS JOIN LATERAL jsonb_array_elements(members_with_roles::jsonb) AS member "
+            "WHERE team_id = %s AND member->>'user_id' = %s",
+            (default_team, user_id),
+        ) == [{"role": "user"}]
+        assert "<select" not in callback.text
+        assert f"Requests are attributed to team <strong>{default_alias}</strong>" in callback.text
+        browser_token: Final = _BROWSER_TOKEN.search(callback.text)
+        assert browser_token is not None, callback.text
+        complete: Final = gateway.client.post(
+            f"/sso/cli/complete/{login_id}",
+            data={
+                "user_code": authorization.user_code,
+                "browser_complete_token": html.unescape(browser_token[1]),
+                "team_id": initial_teams[0] if case == "five-teams" else "different-team",
+            },
+        )
+        assert complete.status_code == 200, complete.text
+        lite_poll: Final = gateway.client.get(
+            f"/sso/cli/poll/{login_id}",
+            params={"team_id": "different-team"},
+            headers={"x-litellm-cli-poll-secret": poll_secret},
+        )
+        assert lite_poll.status_code == 400, lite_poll.text
+        if case == "removed":
+            gateway.post("/team/member_delete", {"team_id": default_team, "user_id": user_id})
+        if case == "deleted":
+            scenario.delete_team(default_team)
+        token: Final = _device_code_grant(gateway, authorization.device_code)
+        if case in {"removed", "deleted"}:
+            assert token.status_code == 400 and token.json()["error"] == "invalid_grant", token.text
+            return
+        assert token.status_code == 200, token.text
+        access: Final = _AccessToken.model_validate_json(token.content)
+        assert (access.user_id, access.team_id) == (user_id, default_team)
+        if case == "existing-member":
+            with pytest.MonkeyPatch.context() as env:
+                env.setenv("LITELLM_SALT_KEY", _TOKEN_SALT)
+                claims: Final = ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(access.access_token)
+            assert claims is not None and claims.user_role == "internal_user"
+        refresh: Final = gateway.client.post(
+            "/claude_code_gateway/oauth/token",
+            data={"grant_type": "refresh_token", "refresh_token": access.refresh_token},
+        )
+        assert refresh.status_code == 200, refresh.text
+        refreshed: Final = _AccessToken.model_validate_json(refresh.content)
+        assert (refreshed.user_id, refreshed.team_id) == (user_id, default_team)
+        assert refreshed.refresh_token != access.refresh_token
+        reply: Final = gateway.client.post(
+            "/claude_code_gateway/v1/messages",
+            json={**cc.claude_code_request("default-team-usage"), "model": model, "stream": False},
+            headers={"authorization": f"Bearer {access.access_token}"},
+        )
+        assert reply.status_code == 200, reply.text
+        assert _MESSAGE.validate_json(reply.content).id == message_id
+        assert len(upstream.drain()) == 1
+        spend: Final = eventually(
+            lambda: gateway.rows('SELECT team_id FROM "LiteLLM_SpendLogs" WHERE request_id = %s', (message_id,)),
+            lambda rows: len(rows) == 1,
+            seconds=70,
+        )
+        assert spend == [{"team_id": default_team}]
 
 
 @pytest.mark.timeout(300)

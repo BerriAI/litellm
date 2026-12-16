@@ -16,6 +16,7 @@ from litellm.anthropic_interface.exceptions import (
     AnthropicErrorType,
     AnthropicExceptionMapping,
 )
+from litellm.litellm_core_utils.core_helpers import http_response_status
 from litellm.proxy._types import ModelAccessDeniedProxyException, ProxyException
 from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.common_utils.error_body_call_id import error_body_call_id
@@ -72,10 +73,7 @@ def route_error_content(
 def anthropic_error_status_code(exc: ProxyException) -> int:
     if isinstance(exc, ModelAccessDeniedProxyException):
         return status.HTTP_404_NOT_FOUND
-    code: Final = exc.code
-    if code.isdigit():
-        return int(code)
-    return status.HTTP_500_INTERNAL_SERVER_ERROR
+    return http_response_status(exc.code) or status.HTTP_500_INTERNAL_SERVER_ERROR
 
 
 def _with_provider_specific_fields(exc: ProxyException, detail: AnthropicErrorDetail) -> AnthropicErrorDetail:

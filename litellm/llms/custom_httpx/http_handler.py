@@ -1114,7 +1114,7 @@ class AsyncHTTPHandler:
             )
 
         if max_response_bytes is not None:
-            return await self._get_with_response_limit(
+            return await self.get_with_response_limit(
                 url,
                 params=query,
                 headers=request_headers,
@@ -1160,16 +1160,17 @@ class AsyncHTTPHandler:
         else:
             return response
 
-    async def _get_with_response_limit(
+    async def get_with_response_limit(
         self,
         url: str,
         *,
-        params: httpx.QueryParams,
+        params: httpx.QueryParams | None = None,
         headers: httpx.Headers,
         timeout: httpx.Timeout,
         max_bytes: int,
         follow_redirects: bool,
     ) -> httpx.Response:
+        """Omit params to preserve the URL's query string, including order and encoding."""
         request: Final = self.client.build_request(
             "GET",
             url,

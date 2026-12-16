@@ -298,6 +298,7 @@ predibase_key: Optional[str] = None
 huggingface_key: Optional[str] = None
 vertex_project: Optional[str] = None
 vertex_location: Optional[str] = None
+check_url_model_against_key_models: bool = True
 predibase_tenant_id: Optional[str] = None
 togetherai_api_key: Optional[str] = None
 cloudflare_api_key: Optional[str] = None
@@ -488,6 +489,7 @@ custom_prometheus_tags: List[str] = []
 prometheus_metrics_config: Optional[List] = None
 prometheus_exclude_metrics: Optional[List[str]] = None
 prometheus_exclude_labels: Optional[List[str]] = None
+prometheus_guardrail_action_include_labels: Optional[Sequence[str]] = None
 prometheus_emit_stream_label: bool = False
 prometheus_emit_input_sequence_length_label: bool = False
 prometheus_deployment_and_latency_caller_identity: Literal[
@@ -513,7 +515,6 @@ disable_add_prefix_to_prompt: bool = False  # used by anthropic, to disable addi
 disable_copilot_system_to_assistant: bool = False  # If false (default), converts all 'system' role messages to 'assistant' for GitHub Copilot compatibility. Set to true to disable this behavior.
 force_redis_hash_tag_grouping: bool = False
 public_mcp_servers: Optional[List[str]] = None
-public_mcp_hub_strict_whitelist: bool = True
 public_model_groups: Optional[List[str]] = None
 public_skills_index: bool = False
 public_agent_groups: Optional[List[str]] = None
@@ -771,6 +772,13 @@ perplexity_orchestrator_models: Final[set[str]] = set()  # mutable-ok: populated
 aiand_models: Set[str] = set()
 reducto_models: Set[str] = set()
 nace_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+typesafe_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+bespoke_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+laya_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+eu_jev_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+strands_decider_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+parallel_ai_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+empiriolabs_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 bedrock_mantle_models: Set[str] = set()
 
 
@@ -954,6 +962,13 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "aiand": aiand_models,
             "reducto": reducto_models,
             "nace": nace_models,
+            "typesafe": typesafe_models,
+            "bespoke": bespoke_models,
+            "laya": laya_models,
+            "eu_jev": eu_jev_models,
+            "strands_decider": strands_decider_models,
+            "parallel_ai": parallel_ai_models,
+            "empiriolabs": empiriolabs_models,
             "bedrock_mantle": bedrock_mantle_models,
         }
     )
@@ -1003,8 +1018,8 @@ def _is_a_model_of(listing: str, key: str, value: Mapping[str, object]) -> bool:
             return "-to-" not in key
         case "together_ai":
             return not key.startswith("together-ai-")
-        case "nace":
-            return value.get("mode") == "ocr"
+        case "parallel_ai":
+            return value.get("mode") != "search"
         case _:
             return True
 
@@ -1280,6 +1295,13 @@ def _known_models() -> frozenset[str]:
         | docker_model_runner_models
         | reducto_models
         | nace_models
+        | typesafe_models
+        | bespoke_models
+        | laya_models
+        | eu_jev_models
+        | strands_decider_models
+        | parallel_ai_models
+        | empiriolabs_models
         | bedrock_mantle_models
         | coralbricks_models
         | perplexity_orchestrator_models
@@ -1434,6 +1456,13 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "aiand": aiand_models,
         "reducto": reducto_models,
         "nace": nace_models,
+        "typesafe": typesafe_models,
+        "bespoke": bespoke_models,
+        "laya": laya_models,
+        "eu_jev": eu_jev_models,
+        "strands_decider": strands_decider_models,
+        "parallel_ai": parallel_ai_models,
+        "empiriolabs": empiriolabs_models,
         "bedrock_mantle": bedrock_mantle_models,
     }
 
@@ -1602,7 +1631,8 @@ from .exceptions import (
     ModelNotMappedError as ModelNotMappedError,
 )
 from .budget_manager import BudgetManager
-from .assistants.main import *
+from .types.llms.openai import *
+from .types.router import *
 from .batches.main import *
 from .images.main import *
 from .videos.main import *
@@ -2362,9 +2392,6 @@ if TYPE_CHECKING:
     )
     from .llms.inception.completion.transformation import (
         InceptionTextCompletionConfig as InceptionTextCompletionConfig,
-    )
-    from .llms.azure.azure import (
-        AzureOpenAIAssistantsAPIConfig as AzureOpenAIAssistantsAPIConfig,
     )
     from .llms.heroku.chat.transformation import HerokuChatConfig as HerokuChatConfig
     from .llms.cometapi.chat.transformation import CometAPIConfig as CometAPIConfig
