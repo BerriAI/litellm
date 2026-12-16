@@ -476,6 +476,14 @@ _BUNDLED_PLUGIN_PATHS: Final = MappingProxyType(
 )
 
 
+def _plugin_file(path: str) -> str:
+    """The real file a detect-secrets plugin ``path`` loads, since detect-secrets drops its ``file://`` prefix."""
+    return os.path.realpath(path[len("file://") :])
+
+
+_BUNDLED_PLUGIN_FILES: Final = frozenset(_plugin_file(path) for path in _BUNDLED_PLUGIN_PATHS.values())
+
+
 def _with_bundled_path(plugin: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
     """``plugin`` with the bundled file path of the detector it names when it gives no path,
     since detect-secrets loads a file detector only from its path."""
@@ -496,11 +504,19 @@ def _plugin_entries(plugins_used: object) -> Mapping[str, Mapping[str, JsonValue
     return dict(zip(names, plugins, strict=True))
 
 
+def _loads_own_plugin_file(plugin: Mapping[str, JsonValue]) -> bool:
+    """Whether ``plugin`` gives a path that is not one of the bundled plugin files, however it is spelled."""
+    if "path" not in plugin:
+        return False
+    path: Final = plugin["path"]
+    return not isinstance(path, str) or _plugin_file(path) not in _BUNDLED_PLUGIN_FILES
+
+
 def _with_bundled_paths(plugins: Iterable[Mapping[str, JsonValue]]) -> Sequence[Mapping[str, JsonValue]]:
     """``plugins`` with each entry passed through `_with_bundled_path` when every plugin file they load
     is bundled, since a plugin file of the guardrail's own may define classes with the same names."""
     entries: Final = list(plugins)
-    if any("path" in plugin and plugin["path"] not in _BUNDLED_PLUGIN_PATHS.values() for plugin in entries):
+    if any(_loads_own_plugin_file(plugin) for plugin in entries):
         return entries
     return [_with_bundled_path(plugin) for plugin in entries]
 

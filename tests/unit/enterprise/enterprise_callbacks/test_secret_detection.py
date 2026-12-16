@@ -1129,6 +1129,28 @@ def test_guardrail_removing_its_own_plugin_file_scans_with_the_bundled_detectors
     assert token not in guardrail.redact_text(f"token {token} here")
 
 
+def test_guardrail_giving_a_bundled_plugin_file_by_another_spelling_still_gets_bundled_paths() -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    token: Final = "_".join(("ghp", "a1" * 18))
+    openai_path: Final = secret_detection._BUNDLED_PLUGIN_PATHS["OpenAIApiKeyDetector"]
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="other-spelling",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [
+                {
+                    "name": "OpenAIApiKeyDetector",
+                    "path": openai_path.replace("/secrets_plugins/", "/secrets_plugins/./"),
+                },
+                {"name": "GitHubTokenCustomDetector"},
+            ]
+        },
+    )
+
+    assert token not in guardrail.redact_text(f"token {token} here")
+
+
 def test_guardrail_whose_plugins_used_is_not_plugin_entries_loads_and_fails_every_scan() -> None:
     guardrail: Final = _ENTERPRISE_SecretDetection(
         guardrail_name="plain-names",
