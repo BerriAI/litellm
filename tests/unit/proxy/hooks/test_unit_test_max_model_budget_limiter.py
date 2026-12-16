@@ -77,6 +77,15 @@ def test_budget_model_candidates():
                 "nova-pro-v1:0",
             ),
         ),
+        (
+            "bedrock/in.openai.gpt-5.6-luna",
+            (
+                "bedrock/in.openai.gpt-5.6-luna",
+                "in.openai.gpt-5.6-luna",
+                "openai.gpt-5.6-luna",
+                "gpt-5.6-luna",
+            ),
+        ),
     ],
 )
 def test_budget_model_candidates_reach_the_bedrock_family_name(model, expected):

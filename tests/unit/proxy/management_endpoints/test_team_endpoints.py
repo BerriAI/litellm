@@ -18608,6 +18608,18 @@ def test_team_admin_cannot_lift_a_bedrock_vendor_cap_through_a_bedrock_wildcard_
     assert "'anthropic.*'" in exc.value.detail["error"]
 
 
+def test_team_admin_cannot_lift_a_region_cap_off_a_bedrock_model_priced_only_by_region() -> None:
+    region_cap: Final = {"in.*": {"max_budget": 10.0, "budget_duration": "1d"}}
+    with pytest.raises(HTTPException) as exc:
+        _check_team_admin_model_caps(
+            existing=region_cap,
+            requested={**region_cap, "openai.gpt-5.6-luna": {"max_budget": 1000.0, "budget_duration": "1d"}},
+            routed_models=RoutedModels(served_names=frozenset({"bedrock/*"}), group_members=MappingProxyType({})),
+        )
+    assert exc.value.status_code == 403
+    assert "'in.*'" in exc.value.detail["error"]
+
+
 @pytest.mark.parametrize("added_entry", _BEDROCK_ROUTE_ADDED_ENTRIES, ids=["model", "pattern"])
 def test_team_admin_can_add_entries_beside_a_bedrock_vendor_cap_no_route_serves(added_entry: str) -> None:
     assert (

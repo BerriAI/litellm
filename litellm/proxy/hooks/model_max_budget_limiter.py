@@ -503,9 +503,12 @@ def _model_cost() -> Mapping[str, object]:
 
 def _bedrock_base_models() -> tuple[str, ...]:
     return tuple(
-        model
-        for model, cost_entry in _model_cost().items()
-        if _priced_as_bedrock(cost_entry) and get_bedrock_base_model(model) == model
+        dict.fromkeys(
+            base_model
+            for model, cost_entry in _model_cost().items()
+            if _priced_as_bedrock(cost_entry)
+            and (base_model := get_bedrock_base_model(model)) in (model, model.partition(".")[2])
+        )
     )
 
 
@@ -641,7 +644,7 @@ def _aliased_model_group(model: str) -> tuple[str, ...]:
 
 
 def _bedrock_candidates(model: str) -> tuple[str, ...]:
-    """Bedrock-only candidates, empty unless litellm prices `model` as a Bedrock model.
+    """Bedrock-only candidates, empty unless litellm prices `model` or its base model as a Bedrock model.
 
     Gating on the cost map rather than on a vendor allowlist is what makes
     splitting the leading dotted segment safe: most dotted model ids are not
@@ -649,7 +652,10 @@ def _bedrock_candidates(model: str) -> tuple[str, ...]:
     of those would produce a garbage candidate.
     """
     base_model: Final = get_bedrock_base_model(model)
-    return _bedrock_names(base_model) if _priced_as_bedrock(_model_cost().get(base_model)) else ()
+    priced_as_bedrock: Final = any(
+        _priced_as_bedrock(_model_cost().get(name)) for name in (base_model, model.split("/")[-1])
+    )
+    return _bedrock_names(base_model) if priced_as_bedrock else ()
 
 
 def _bedrock_names(base_model: str) -> tuple[str, ...]:
