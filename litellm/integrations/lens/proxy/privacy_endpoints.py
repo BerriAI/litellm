@@ -5,8 +5,10 @@ from pydantic import BaseModel, ConfigDict, StrictBool
 
 from litellm.integrations.lens.proxy.pages import dashboard_session, has_key_header, page_auth, same_origin
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.mcp_server.ui_session_utils import is_ui_session_credential
 from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import lens_self_opt_out_allowed
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.user_repository import UserRepository
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
@@ -59,6 +61,12 @@ def _proxy_admin(auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]) ->
         raise HTTPException(403, "Only proxy admins can manage Lens exclusions.")
 
 
+async def _evict_lens_privacy(user_id: str) -> None:
+    from litellm.proxy.proxy_server import user_api_key_cache
+
+    await evict_and_broadcast((AuthObject.lens_user_privacy(user_id).key,), user_api_key_cache)
+
+
 async def _preference(user_id: str, opted_out: bool | None = None) -> LensPrivacyStatus:
     from litellm.proxy.proxy_server import prisma_client
 
@@ -75,6 +83,8 @@ async def _preference(user_id: str, opted_out: bool | None = None) -> LensPrivac
     )
     if saved is None:
         raise HTTPException(404, "User not found.")
+    if opted_out is not None:
+        await _evict_lens_privacy(user_id)
     return LensPrivacyStatus(opted_out=saved.opted_out, excluded=saved.excluded, allow_lens_self_opt_out=can_edit)
 
 
@@ -114,16 +124,17 @@ async def _set_exclusion(user_id: str, excluded: bool) -> LensExclusion:
     saved: Final = await UserRepository(prisma_client, use_writer=True).set_lens_privacy(user_id, excluded=excluded)
     if saved is None:
         raise HTTPException(404, "User not found.")
+    await _evict_lens_privacy(user_id)
     return LensExclusion(user_id=user_id, excluded=excluded)
 
 
-@router.put("/lens/admin/privacy/exclusions/{user_id}", dependencies=[Depends(_proxy_admin)])
+@router.put("/lens/admin/privacy/exclusions/{user_id:path}", dependencies=[Depends(_proxy_admin)])
 async def add_lens_exclusion(user_id: str) -> LensExclusion:
     """Exclude a user from future gateway Lens collection regardless of their key settings."""
     return await _set_exclusion(user_id, True)
 
 
-@router.delete("/lens/admin/privacy/exclusions/{user_id}", dependencies=[Depends(_proxy_admin)])
+@router.delete("/lens/admin/privacy/exclusions/{user_id:path}", dependencies=[Depends(_proxy_admin)])
 async def remove_lens_exclusion(user_id: str) -> LensExclusion:
     """Remove an admin exclusion without changing the user's own Lens preference."""
     return await _set_exclusion(user_id, False)

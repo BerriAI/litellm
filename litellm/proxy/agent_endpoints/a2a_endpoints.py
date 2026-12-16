@@ -50,7 +50,7 @@ from litellm.proxy.agent_endpoints.databricks_oauth import (
 from litellm.proxy.agent_endpoints.utils import merge_agent_headers
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
-from litellm.proxy.common_utils.openai_error_payload import status_typed_proxy_exception
+from litellm.proxy.common_utils.openai_error_payload import sendable_headers, status_typed_proxy_exception
 from litellm.proxy.common_utils.sse_keepalive import (
     SSE_COMMENT_PING,
     coerce_keepalive_interval,
@@ -355,7 +355,7 @@ async def _jsonrpc_refusal(request: Request, refusal: ProxyException | HTTPExcep
             },
         },
         status_code=int(error.code),
-        headers=error.headers if isinstance(refusal, ProxyException) else refusal.headers,
+        headers=sendable_headers(error.headers),
     )
 
 
@@ -1053,7 +1053,13 @@ async def invoke_agent_a2a(
             agent_extra_headers=merged_agent_headers,
             backend_auth_header=backend_auth.header,
         )
-        forwarded_litellm_params: Final = backend_auth.litellm_params
+        from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import bind_caller_token
+
+        forwarded_litellm_params: Final = bind_caller_token(
+            request,
+            backend_auth.litellm_params,
+            proxy_config.agentcore_caller_token_runtime_arns,
+        )
 
         # Merge agent-level guardrails into data so post_call_success_hook and
         # _handle_stream_message both pick them up.  A2A agents use model

@@ -8,7 +8,7 @@ Here are the core requirements for any PR submitted to LiteLLM:
 
 - [ ] **Sign the Contributor License Agreement (CLA)** - [see details](#contributor-license-agreement-cla)
 - [ ] **Keep scope isolated** - Your changes should address 1 specific problem at a time
-- [ ] **Prove it works end to end** - If your change affects what the proxy or SDK does, paste the commands you ran against a live proxy and their output in the PR - [see details](#proving-your-change-works-end-to-end)
+- [ ] **Prove it works end to end** - If your change impacts what the proxy or SDK does then paste in the commands and output from the affected entry point. For proxy endpoints use a live proxy and for SDK-only paths use the affected LiteLLM SDK entry point - [see details](#proving-your-change-works-end-to-end)
 
 #### Proxy (Backend) PRs
 
@@ -251,13 +251,15 @@ If `make test-unit` fails:
 
 ## Proving Your Change Works End to End
 
-Tests are required, but they do not prove that your change works for a user. A PR that changes what the proxy or SDK does shows a real run in its "Screenshots / Proof of Fix" section, meaning the exact commands you sent to a live proxy and the output that came back, against real provider APIs and not mocks. `pytest` output does not count as proof, because a passing test only shows that the code does what its mocks expect. A PR that changes only docs or CI shows the rendered page or the CI run instead
+Tests are required but they don't prove that your change actually works for a user. For "Screenshots / Proof of Fix" you must show the actual commands and the actual output from a real run through the affected entry point. Use a live proxy for the affected endpoints. For SDK-only paths you must call the affected LiteLLM SDK entry point and include the client code that you ran. Where applicable, use actual provider APIs without mocks. `pytest` output is not acceptable as proof. A PR that only changes docs or CI shows the rendered page or the CI run instead
 
-A good proof looks like this:
+For bug fixes, show the failure that was reported at the merge base and the fix at the commit that was actually tested. Include both commit hashes. For LLM translation changes, follow the [provider coverage and baseline instructions in AGENTS.md](../AGENTS.md) prior to making any edits and run the after leg at the latest product commit
+
+For proxy PRs, a good proof looks like this:
 
 1. Install the proxy dependencies with `make install-proxy-dev`, then start the proxy from your branch with a config that has the model you changed, `uv run litellm --config your_config.yaml --detailed_debug`
 2. Send the request a user would send with `curl`, and paste both the command and the response. When cost or routing is involved, include the response headers, since `x-litellm-response-cost` is what the user sees
-3. For a bug fix, do this twice, once at the merge base with BerriAI/litellm's main (`git merge-base origin/main HEAD`, with your remote for BerriAI/litellm in place of `origin` in a fork clone) to show the bug and once at your branch's latest commit to show the fix. Name both commit hashes
+3. For a bug fix do this twice using the before and after revisions above. Find the merge base with `git merge-base origin/main HEAD` (substitute your remote for BerriAI/litellm in a fork clone)
 4. If your change is reachable from more than one endpoint (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`), show each one
 5. If the request can stream, show a `"stream": true` run too, because streaming builds usage and cost on a different path. A stream sends its headers before its usage exists, so show the `usage.cost` on the last chunk, which `/v1/chat/completions` sends when the request has `"stream_options": {"include_usage": true}` and other endpoints send with `include_cost_in_streaming_usage: true` under `litellm_settings`, or, when the proxy has a database, the request's row on the Admin UI's Logs page or `GET /spend/logs`
 6. For UI changes, add before and after screenshots and name the page

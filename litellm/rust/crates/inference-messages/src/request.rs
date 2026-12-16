@@ -26,7 +26,9 @@ use litellm_core_utils::{
     get_provider_specific_headers::get_provider_specific_headers,
 };
 use litellm_env::Lookup;
-use litellm_host::interceptors::{Interceptors, ProviderIdentity, RequestContext, WireRequest};
+use litellm_host::interceptors::{
+    Interceptors, PromptCache, ProviderIdentity, RequestContext, WireRequest,
+};
 use litellm_http::request::without_headers;
 use litellm_inference::context::CallContext;
 use litellm_llms::anthropic::messages::transformation::is_claude_model;
@@ -37,12 +39,14 @@ use litellm_llms::base_llm::{
     },
     messages::{
         context::MessagesTransformContext,
+        final_turn::final_turn_opens_with_unsigned_thinking,
         tools::ToolCustomField,
         transformation::{BaseMessagesConfig, FederatedEnvironment},
     },
 };
+use litellm_llms::prompt_cache;
 use litellm_llms_types::{
-    formats::messages::{MessagesOptionalParams, MessagesRequest, Speed},
+    formats::messages::{MessagesOptionalParams, MessagesRequest, Speed, SystemPrompt},
     headers::ProviderSpecificHeaders,
     recognized::Recognized,
 };
@@ -178,11 +182,26 @@ pub(super) async fn provider_call(
     // environment, not the call's secrets.
     let process_env = |key: &str| std::env::var(key).ok();
 
-    let effective = effective_request(
-        provider,
-        MessagesRequest { model, ..body },
-        &shaping,
-        &transform_context,
+    let request = MessagesRequest { model, ..body };
+    let (system_paths, remaining_paths) = if shaping.settings.drops_unsupported_params {
+        split_indexed_system_paths(&shaping.settings.additional_drop_params)
+    } else {
+        (Vec::new(), shaping.settings.additional_drop_params.clone())
+    };
+    let request = without_additional_drop_params(request, &system_paths)?;
+    let original_system = request.params.system.clone();
+    let Transformed {
+        request: effective,
+        cache_breakpoints_added,
+    } = apply_request_transforms(
+        request,
+        &TransformInputs {
+            provider,
+            shaping: &shaping,
+            context: &transform_context,
+            original_system,
+            system_paths: &system_paths,
+        },
     )?;
     let logged_params = logged_params(config, &effective, &transform_context)?;
     let requested_pricing = RequestedPricing {
@@ -190,8 +209,7 @@ pub(super) async fn provider_call(
         fast: effective.params.speed == Some(Recognized::Known(Speed::Fast)),
         inject_stream_cost: false,
     };
-    let trimmed =
-        without_additional_drop_params(effective, &shaping.settings.additional_drop_params)?;
+    let trimmed = without_additional_drop_params(effective, &remaining_paths)?;
 
     let auth_services = credentials.auth;
     let AuthenticatedCall {
@@ -211,7 +229,11 @@ pub(super) async fn provider_call(
             )?,
             configured_key: configured_key(
                 api_key.as_deref(),
-                shaping.settings.module_api_key.as_ref(),
+                if config.skips_module_api_key(&connection_params) {
+                    None
+                } else {
+                    shaping.settings.module_api_key.as_ref()
+                },
             ),
             api_base: api_base.as_deref(),
             connection_params: &connection_params,
@@ -242,6 +264,12 @@ pub(super) async fn provider_call(
     let fallback = config
         .native_output_fallback(&trimmed, &transform_context)
         .map(|fallback_context| (trimmed.clone(), fallback_context));
+    let transform_context = MessagesTransformContext {
+        caller_final_turn_opens_with_unsigned_thinking: final_turn_opens_with_unsigned_thinking(
+            &trimmed.messages,
+        ),
+        ..transform_context
+    };
     let transformed = transform.transform_request(
         config,
         config.without_rejected_params(trimmed, &connection_params)?,
@@ -281,12 +309,15 @@ pub(super) async fn provider_call(
         secret_fields: Vec::new(),
         api_key: api_key.map(SecretValue::new),
         host_transport,
+        prompt_cache: PromptCache {
+            breakpoints_added: cache_breakpoints_added,
+        },
     };
     let authenticated = resolve_auth(
         auth_services,
         ValidatedEnvironment {
             headers: finalized.headers,
-            auth: validated.auth,
+            auth: validated.auth.signed_for_aws_host(&url),
         },
         &process_env,
     )
@@ -332,29 +363,104 @@ pub(super) async fn provider_call(
     })
 }
 
-/// The request as it takes effect, before auth or any provider rewrite, and what the call logs:
-/// - Shape: the config cleans up the messages, validates `metadata` and sets the thinking
-///   auto-summary
-/// - Trim: the top-level `additional_drop_params` are dropped; nested paths go after logging
-/// - Gate: effort is clamped, and params the model or provider does not support are dropped or
-///   rejected
-fn effective_request(
+struct TransformInputs<'a> {
     provider: MessagesProvider,
+    shaping: &'a MessagesShaping,
+    context: &'a MessagesTransformContext,
+    original_system: Option<Recognized<SystemPrompt>>,
+    system_paths: &'a [String],
+}
+
+/// A request the transforms are editing, and the cache breakpoints they added to it.
+struct Transformed {
     request: MessagesRequest,
-    shaping: &MessagesShaping,
-    context: &MessagesTransformContext,
-) -> Result<MessagesRequest, Error> {
-    let shaped = provider
-        .config()
-        .shape_request(request, shaping.settings.shape_options())?;
-    requested_optional_params(
-        without_additional_drop_params(
-            shaped,
-            &top_level_paths(&shaping.settings.additional_drop_params),
-        )?,
-        provider,
-        context,
+    cache_breakpoints_added: usize,
+}
+
+impl Transformed {
+    fn edited(
+        self,
+        edit: impl FnOnce(MessagesRequest) -> Result<MessagesRequest, Error>,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            request: edit(self.request)?,
+            ..self
+        })
+    }
+}
+
+type RequestTransform = fn(Transformed, &TransformInputs<'_>) -> Result<Transformed, Error>;
+
+/// The edits a request takes before it is logged, in Python's handler order.
+const REQUEST_TRANSFORMS: [RequestTransform; 4] = [
+    normalize,
+    inject_cache_policy,
+    drop_top_level_params,
+    gate_optional_params,
+];
+
+fn apply_request_transforms(
+    request: MessagesRequest,
+    inputs: &TransformInputs<'_>,
+) -> Result<Transformed, Error> {
+    REQUEST_TRANSFORMS.into_iter().try_fold(
+        Transformed {
+            request,
+            cache_breakpoints_added: 0,
+        },
+        |transformed, transform| transform(transformed, inputs),
     )
+}
+
+fn normalize(transformed: Transformed, inputs: &TransformInputs<'_>) -> Result<Transformed, Error> {
+    transformed.edited(|request| {
+        Ok(inputs
+            .provider
+            .config()
+            .shape_request(request, inputs.shaping.settings.shape_options())?)
+    })
+}
+
+fn inject_cache_policy(
+    transformed: Transformed,
+    inputs: &TransformInputs<'_>,
+) -> Result<Transformed, Error> {
+    let system_paths = reindexed_system_paths(
+        inputs.original_system.as_ref(),
+        transformed.request.params.system.as_ref(),
+        inputs.system_paths,
+    );
+    let placed = prompt_cache::place_messages(
+        transformed.request,
+        &inputs.shaping.cache_policy,
+        inputs.shaping.cache_limits,
+    );
+    Ok(Transformed {
+        request: without_additional_drop_params(placed.request, &system_paths)?,
+        cache_breakpoints_added: transformed.cache_breakpoints_added + placed.added,
+    })
+}
+
+fn drop_top_level_params(
+    transformed: Transformed,
+    inputs: &TransformInputs<'_>,
+) -> Result<Transformed, Error> {
+    transformed.edited(|request| {
+        without_dropped_keys(
+            request,
+            &top_level_paths(&inputs.shaping.settings.additional_drop_params),
+            inputs.provider,
+            inputs.context,
+        )
+    })
+}
+
+fn gate_optional_params(
+    transformed: Transformed,
+    inputs: &TransformInputs<'_>,
+) -> Result<Transformed, Error> {
+    transformed
+        .edited(|request| requested_optional_params(request, inputs.provider, inputs.context))
 }
 
 struct CallAuthInput<'a> {
@@ -441,6 +547,103 @@ fn top_level_paths(paths: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn split_indexed_system_paths(paths: &[String]) -> (Vec<String>, Vec<String>) {
+    paths.iter().cloned().partition(|path| {
+        litellm_core_utils::dot_notation_indexing::starts_with_indexed_field(path, "system")
+    })
+}
+
+fn reindexed_system_paths(
+    original: Option<&Recognized<SystemPrompt>>,
+    normalized: Option<&Recognized<SystemPrompt>>,
+    paths: &[String],
+) -> Vec<String> {
+    let indexes = system_block_indexes(original, normalized);
+    paths
+        .iter()
+        .filter_map(|path| {
+            let (index, suffix) = indexed_system_path(path)?;
+            let cache_control = suffix.trim_start_matches('.');
+            let end = cache_control
+                .find(['.', '['])
+                .unwrap_or(cache_control.len());
+            if &cache_control[..end] != "cache_control" {
+                return None;
+            }
+            Some(format!(
+                "system[{}]{suffix}",
+                indexes.get(index).copied().flatten()?
+            ))
+        })
+        .collect()
+}
+
+fn indexed_system_path(path: &str) -> Option<(usize, &str)> {
+    if !litellm_core_utils::dot_notation_indexing::starts_with_indexed_field(path, "system") {
+        return None;
+    }
+    let rest = path.trim_start_matches('.').strip_prefix("system")?;
+    let (index, suffix) = if let Some(rest) = rest.strip_prefix('[') {
+        rest.split_once(']')?
+    } else {
+        let rest = rest.strip_prefix('.')?;
+        let end = rest.find(['.', '[']).unwrap_or(rest.len());
+        (&rest[..end], &rest[end..])
+    };
+    Some((index.trim().parse().ok()?, suffix))
+}
+
+fn system_block_indexes(
+    original: Option<&Recognized<SystemPrompt>>,
+    normalized: Option<&Recognized<SystemPrompt>>,
+) -> Vec<Option<usize>> {
+    let (Some(original), Some(normalized)) = (original, normalized) else {
+        return Vec::new();
+    };
+    if matches!(
+        original,
+        Recognized::Known(SystemPrompt::Text(_)) | Recognized::Unrecognized(Value::String(_))
+    ) && matches!(
+        normalized,
+        Recognized::Known(SystemPrompt::Text(_) | SystemPrompt::Blocks(_))
+            | Recognized::Unrecognized(Value::String(_))
+    ) {
+        return vec![Some(0)];
+    }
+    let (Some(original), Some(normalized)) = (
+        system_block_values(original),
+        system_block_values(normalized),
+    ) else {
+        return Vec::new();
+    };
+    let mut normalized_index = 0;
+    original
+        .iter()
+        .map(|block| {
+            normalized
+                .get(normalized_index)
+                .filter(|normalized| *normalized == block)
+                .map(|_| {
+                    let index = normalized_index;
+                    normalized_index += 1;
+                    index
+                })
+        })
+        .collect()
+}
+
+fn system_block_values(system: &Recognized<SystemPrompt>) -> Option<Vec<Value>> {
+    match system {
+        Recognized::Known(SystemPrompt::Blocks(blocks)) => blocks
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<_, _>>()
+            .ok(),
+        Recognized::Unrecognized(Value::Array(blocks)) => Some(blocks.clone()),
+        _ => None,
+    }
+}
+
 fn without_additional_drop_params(
     request: MessagesRequest,
     paths: &[String],
@@ -458,6 +661,22 @@ fn without_additional_drop_params(
     Ok(MessagesRequest {
         params: serde_json::from_value(trimmed).map_err(invalid_request)?,
         ..request
+    })
+}
+
+fn without_dropped_keys(
+    request: MessagesRequest,
+    keys: &[String],
+    provider: MessagesProvider,
+    context: &MessagesTransformContext,
+) -> Result<MessagesRequest, Error> {
+    let drops_sent_thinking =
+        request.params.thinking.is_some() && keys.iter().any(|key| key == "thinking");
+    let trimmed = without_additional_drop_params(request, keys)?;
+    Ok(if drops_sent_thinking {
+        provider.config().without_dropped_thinking(trimmed, context)
+    } else {
+        trimmed
     })
 }
 
@@ -1421,6 +1640,19 @@ mod tests {
             "tools": [{"name": "lookup", "input_schema": {"type": "object"}}]
         }),
     )]
+    #[case::dropped_thinking_takes_clear_thinking_edit_when_effort_is_none(
+        json!({
+            "max_tokens": 4096,
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+            "reasoning_effort": "none",
+            "context_management": {"edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]}
+        }),
+        &["thinking"],
+        json!({
+            "max_tokens": 4096,
+            "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}
+        }),
+    )]
     #[case::no_paths(
         json!({"max_tokens": 16, "safeguards": [{"type": "dangerous_tool_use"}]}),
         &[],
@@ -1469,6 +1701,118 @@ mod tests {
             wire_body(with_messages(fields), shaping).await,
             Ok(with_messages(expected_fields))
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn indexed_drop_paths_keep_their_original_system_target(shaping: MessagesShaping) {
+        let shaping = MessagesShaping {
+            settings: MessagesSettings {
+                drop_params: true,
+                drops_unsupported_params: true,
+                additional_drop_params: vec!["system[1].cache_control".to_string()],
+                ..shaping.settings
+            },
+            ..shaping
+        };
+        let body = json!({
+            "model": "claude-test",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "system": [
+                {"type": "text", "text": 7},
+                {"type": "text", "text": "keep", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "other", "cache_control": {"type": "ephemeral"}}
+            ]
+        });
+        let sent = wire_body(body, shaping).await.unwrap();
+
+        assert_eq!(
+            sent["system"],
+            json!([
+                {"type": "text", "text": "keep"},
+                {"type": "text", "text": "other", "cache_control": {"type": "ephemeral"}}
+            ])
+        );
+    }
+
+    #[rstest]
+    #[case::one_block(json!([{"type": "text", "text": "keep", "cache_control": {"type": "ephemeral"}}]), "system[0].cache_control", false)]
+    #[case::repeated_dot_separator(json!([{"type": "text", "text": "keep"}]), "system[0]..cache_control", false)]
+    #[case::target_after_removed_block(json!([{"type": "text", "text": 7}, {"type": "text", "text": "keep"}]), "system[1].cache_control", false)]
+    #[case::removed_block_is_not_the_target(json!([{"type": "text", "text": 7}, {"type": "text", "text": "keep"}]), "system[0].cache_control", true)]
+    #[case::whole_block_drop_keeps_injection_on_next_block(json!([{"type": "text", "text": "drop"}, {"type": "text", "text": "keep"}]), "system[0]", true)]
+    #[tokio::test]
+    async fn indexed_system_drop_paths_keep_precedence_and_original_identity(
+        shaping: MessagesShaping,
+        #[case] system: Value,
+        #[case] drop_path: &str,
+        #[case] expect_cache_control: bool,
+    ) {
+        let injection_points: litellm_router_types::CacheControlInjectionPoints =
+            serde_json::from_value(json!([
+                {
+                    "location": "message",
+                    "role": "system",
+                    "control": {"type": "ephemeral", "ttl": "1h"}
+                }
+            ]))
+            .unwrap();
+        let shaping = MessagesShaping {
+            cache_policy: litellm_llms::prompt_cache::Policy::from(&injection_points),
+            settings: MessagesSettings {
+                drop_params: true,
+                drops_unsupported_params: true,
+                additional_drop_params: vec![drop_path.to_string()],
+                ..shaping.settings
+            },
+            ..shaping
+        };
+        let sent = wire_body(
+            json!({
+                "model": "claude-test",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "system": system
+            }),
+            shaping,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            sent["system"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|block| block.get("cache_control").is_some()),
+            expect_cache_control
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn indexed_drop_paths_do_not_hide_invalid_system_text_without_drop_unsupported_params(
+        shaping: MessagesShaping,
+    ) {
+        let shaping = MessagesShaping {
+            settings: MessagesSettings {
+                additional_drop_params: vec!["system[0]".to_string()],
+                ..shaping.settings
+            },
+            ..shaping
+        };
+        let body = json!({
+            "model": "claude-test",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "system": [{"type": "text", "text": 7}]
+        });
+
+        assert!(matches!(
+            wire_body(body, shaping).await,
+            Err(Error::Llm(litellm_llms::Error::InvalidRequest(_)))
+        ));
     }
 
     #[rstest]
@@ -1685,6 +2029,12 @@ mod tests {
         "/v1/messages",
         "aws-external-anthropic"
     )]
+    #[case::invoke(
+        "bedrock/invoke/anthropic.claude-test",
+        "https://bedrock-runtime.us-west-2.amazonaws.com",
+        "/model/anthropic.claude-test/invoke",
+        "bedrock"
+    )]
     #[tokio::test]
     async fn explicit_endpoint_region_is_used_by_the_signer(
         shaping: MessagesShaping,
@@ -1729,6 +2079,73 @@ mod tests {
         let authorization = signed.headers()["authorization"].to_str().unwrap();
         assert!(
             authorization.contains(&format!("/us-west-2/{service}/aws4_request")),
+            "{authorization}"
+        );
+    }
+
+    #[rstest]
+    #[case::a_gateway_host_keeps_the_model_path_region(
+        "https://bedrock-gateway.internal.example",
+        &[("model_id", "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123")],
+        "us-west-2"
+    )]
+    #[case::an_aws_host_beats_aws_region_name(
+        "https://bedrock-runtime.us-east-1.amazonaws.com",
+        &[("aws_region_name", "us-west-2")],
+        "us-east-1"
+    )]
+    #[case::an_api_gateway_host_keeps_aws_region_name(
+        "https://abc123.execute-api.us-east-1.amazonaws.com/bedrock",
+        &[("aws_region_name", "eu-central-1")],
+        "eu-central-1"
+    )]
+    #[tokio::test]
+    async fn the_invoke_signer_region_follows_the_aws_host_else_the_model_path(
+        shaping: MessagesShaping,
+        #[case] base: &str,
+        #[case] params: &[(&str, &str)],
+        #[case] signing_region: &str,
+    ) {
+        let model = "bedrock/invoke/us-west-2/us.anthropic.claude-test";
+        let call = provider_call_with_secrets(
+            MessagesCall {
+                body: body(json!({"model": model, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})),
+                api_key: None,
+                api_base: Some(base.into()),
+                custom_llm_provider: None,
+                litellm_params: crate::litellm_params(Map::from_iter(
+                    [
+                        ("model".to_string(), json!(model)),
+                        ("aws_access_key_id".to_string(), json!("<AWS_ACCESS_KEY_ID>")),
+                        ("aws_secret_access_key".to_string(), json!("<AWS_SECRET_ACCESS_KEY>")),
+                    ]
+                    .into_iter()
+                    .chain(params.iter().map(|(name, value)| (name.to_string(), json!(value)))),
+                ))
+                .unwrap(),
+                extra_headers: None,
+                provider_specific_header: None,
+                timeout: None,
+                shaping,
+            },
+            &|_: &str| None,
+        )
+        .await
+        .unwrap();
+        assert!(call.wire.url.starts_with(base), "{}", call.wire.url);
+        let signed = serialized_outbound_request(
+            Authenticated {
+                headers: call.wire.headers,
+                signer: call.signer,
+            },
+            &call.wire.url,
+            raw_leaf_body(&call.wire.body).unwrap(),
+            None,
+        )
+        .unwrap();
+        let authorization = signed.headers()["authorization"].to_str().unwrap();
+        assert!(
+            authorization.contains(&format!("/{signing_region}/bedrock/aws4_request")),
             "{authorization}"
         );
     }

@@ -1,6 +1,7 @@
 import copy
 import json
 import time
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
@@ -10,6 +11,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.logging_utils import track_llm_api_timing
@@ -19,6 +21,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     prompt_factory,
     render_custom_prompt_template,
 )
+from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.llms.bedrock.chat.invoke_handler import make_call, make_sync_call
@@ -185,6 +188,7 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
             provider=provider,
             optional_params=optional_params,
         )
+        unencoded_model_id: Final = urllib.parse.unquote(modelId)
         ### SET RUNTIME ENDPOINT ###
         aws_bedrock_runtime_endpoint: Final = optional_params.get(
             "aws_bedrock_runtime_endpoint", None
@@ -192,7 +196,11 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         endpoint_url, _ = self.get_runtime_endpoint(
             api_base=api_base,
             aws_bedrock_runtime_endpoint=aws_bedrock_runtime_endpoint,
-            aws_region_name=self._get_aws_region_name(optional_params=optional_params, model=model),
+            aws_region_name=self._get_aws_region_name(
+                optional_params=optional_params,
+                model=model,
+                model_id=unencoded_model_id if contains_bedrock_arn(unencoded_model_id) else None,
+            ),
         )
         invoke_route: Final = "invoke-with-response-stream" if stream is True and provider != "ai21" else "invoke"
         return join_api_base(endpoint_url, f"model/{modelId}/{invoke_route}")
@@ -230,22 +238,29 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         self,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         headers: dict[str, object],
-    ) -> dict:
+    ) -> dict[str, object]:
         ## SETUP ##
         stream: Final = optional_params.pop("stream", None)
-        custom_prompt_dict: Final[dict] = litellm_params.pop("custom_prompt_dict", None) or {}
+        custom_prompts: Final = litellm_params.pop("custom_prompt_dict", None)
+        custom_prompt_dict: Final[dict] = custom_prompts if isinstance(custom_prompts, dict) else {}
         hf_model_name: Final = litellm_params.get("hf_model_name", None)
+        prompt_model: Final = hf_model_name if isinstance(hf_model_name, str) and hf_model_name else model
 
         provider: Final = self.get_bedrock_invoke_provider(model)
 
-        prompt, chat_history = self.convert_messages_to_prompt(
-            model=hf_model_name or model,
-            messages=messages,
-            provider=provider,
-            custom_prompt_dict=custom_prompt_dict,
+        has_custom_prompt: Final = prompt_model in custom_prompt_dict
+        prompt, chat_history = (
+            ("", None)
+            if provider == "mistral" and litellm.AmazonMistralConfig.sends_messages(model, messages, has_custom_prompt)
+            else self.convert_messages_to_prompt(
+                model=prompt_model,
+                messages=messages,
+                provider=provider,
+                custom_prompt_dict=custom_prompt_dict,
+            )
         )
         inference_params: Final = {
             k: v
@@ -296,7 +311,13 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
             ## LOAD CONFIG
             config = litellm.AmazonMistralConfig.get_config()
             self._apply_config_to_params(config, inference_params)
-            request_data = {"prompt": prompt, **inference_params}
+            mistral_input: Final = litellm.AmazonMistralConfig.request_input(
+                model=model,
+                messages=messages,
+                prompt=prompt,
+                has_custom_prompt=has_custom_prompt,
+            )
+            request_data = {**mistral_input, **inference_params}
         elif provider == "amazon":  # amazon titan
             ## LOAD CONFIG
             config = litellm.AmazonTitanConfig.get_config()
@@ -457,7 +478,9 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         bedrock_input_tokens: Final = _response_header(raw_response.headers, "x-amzn-bedrock-input-token-count")
         bedrock_output_tokens: Final = _response_header(raw_response.headers, "x-amzn-bedrock-output-token-count")
 
-        prompt_tokens: Final = int(bedrock_input_tokens or litellm.token_counter(messages=messages))
+        prompt_tokens: Final = int(
+            bedrock_input_tokens or litellm.token_counter(messages=without_input_audio(messages))
+        )
 
         completion_tokens: Final = int(
             bedrock_output_tokens

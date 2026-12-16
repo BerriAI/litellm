@@ -33,6 +33,17 @@ struct Built<S> {
     names: NameIndex,
 }
 
+/// What a write did to the keys and groups the index holds
+#[derive(Debug)]
+pub enum KeyChange {
+    /// Row values only, every key and its group are as they were
+    Values,
+    /// One new key after every other key, listed under `group`
+    Appended { key: String, group: Option<String> },
+    /// Anything else, such as a key moved to another group
+    Keys,
+}
+
 impl<R: Rows> Store<R> {
     pub fn new(rows: R) -> Self {
         Self {
@@ -77,6 +88,32 @@ impl<R: Rows> Store<R> {
             .into_iter()
             .filter(|key| self.rows.contains(key))
             .collect()
+    }
+
+    /// Runs `write` on the rows of a source the store does not own. An index that was current before an append gains
+    /// the new key instead of being rebuilt, and a failed write or a `KeyChange::Keys` drops it
+    pub fn write<E>(&self, write: impl FnOnce() -> Result<KeyChange, E>) -> Result<(), E> {
+        let before = self.rows.stamp();
+        let written = write();
+        let after = self.rows.stamp();
+        let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
+        match &written {
+            Ok(KeyChange::Values) => {}
+            Ok(KeyChange::Appended { key, group }) => {
+                *index = index
+                    .take()
+                    .filter(|built| built.stamp == before)
+                    .map(|mut built| {
+                        built.names.append::<R>(key, group.as_deref());
+                        Built {
+                            stamp: after,
+                            names: built.names,
+                        }
+                    });
+            }
+            Ok(KeyChange::Keys) | Err(_) => *index = None,
+        }
+        written.map(drop)
     }
 
     /// Drops the index, for a source whose stamp cannot see every key change
@@ -427,6 +464,126 @@ mod tests {
 
         assert_eq!(store.keys_in("openai"), ["gpt-4o"]);
         assert_eq!(store.keys_in("azure"), ["o3-pro", "azure/gpt-4o"]);
+    }
+
+    #[rstest]
+    fn registering_many_new_keys_scans_the_dict_once(model_cost: ModelCost) {
+        let store = Store::new(&model_cost);
+        assert_eq!(store.find_key("GPT-4o").as_deref(), Some("gpt-4o"));
+
+        let registered = ["deployment-1", "Deployment-2", "deployment-3"].map(|key| {
+            store.write(|| {
+                model_cost.set(key, Some("openai"));
+                Ok::<_, ()>(KeyChange::Appended {
+                    key: key.to_owned(),
+                    group: Some("openai".to_owned()),
+                })
+            })
+        });
+
+        assert_eq!(registered, [Ok(()), Ok(()), Ok(())]);
+        assert_eq!(
+            store.find_key("DEPLOYMENT-2").as_deref(),
+            Some("Deployment-2")
+        );
+        assert_eq!(
+            store.keys_in("openai"),
+            [
+                "gpt-4o",
+                "o3-pro",
+                "deployment-1",
+                "Deployment-2",
+                "deployment-3"
+            ]
+        );
+        assert_eq!(model_cost.scans.get(), 1);
+    }
+
+    #[rstest]
+    fn an_appended_key_wins_over_an_earlier_key_that_folds_alike(model_cost: ModelCost) {
+        let store = Store::new(&model_cost);
+        assert_eq!(store.find_key("O3-PRO").as_deref(), Some("o3-pro"));
+
+        let registered = store.write(|| {
+            model_cost.set("O3-Pro", Some("openai"));
+            Ok::<_, ()>(KeyChange::Appended {
+                key: "O3-Pro".to_owned(),
+                group: Some("openai".to_owned()),
+            })
+        });
+
+        assert_eq!(registered, Ok(()));
+        assert_eq!(store.find_key("O3-PRO").as_deref(), Some("O3-Pro"));
+        assert_eq!(model_cost.scans.get(), 1);
+    }
+
+    #[rstest]
+    fn a_value_write_keeps_the_index(model_cost: ModelCost) {
+        let store = Store::new(&model_cost);
+        assert_eq!(store.keys_in("openai"), ["gpt-4o", "o3-pro"]);
+
+        let registered = store.write(|| {
+            model_cost.set("o3-pro", Some("openai"));
+            Ok::<_, ()>(KeyChange::Values)
+        });
+
+        assert_eq!(registered, Ok(()));
+        assert_eq!(store.keys_in("openai"), ["gpt-4o", "o3-pro"]);
+        assert_eq!(model_cost.scans.get(), 1);
+    }
+
+    #[rstest]
+    fn a_write_that_moves_a_key_to_another_group_is_seen_by_the_next_query(model_cost: ModelCost) {
+        let store = Store::new(&model_cost);
+        assert_eq!(store.keys_in("openai"), ["gpt-4o", "o3-pro"]);
+
+        let registered = store.write(|| {
+            model_cost.set("o3-pro", Some("azure"));
+            Ok::<_, ()>(KeyChange::Keys)
+        });
+
+        assert_eq!(registered, Ok(()));
+        assert_eq!(store.keys_in("openai"), ["gpt-4o"]);
+        assert_eq!(store.keys_in("azure"), ["o3-pro", "azure/gpt-4o"]);
+    }
+
+    #[rstest]
+    fn a_failed_write_drops_the_index(model_cost: ModelCost) {
+        let store = Store::new(&model_cost);
+        assert_eq!(store.find_key("O3-PRO").as_deref(), Some("o3-pro"));
+
+        let registered = store.write(|| {
+            model_cost.del("o3-pro");
+            model_cost.set("MyCorp/Custom-Model", Some("openai"));
+            Err::<KeyChange, _>("the host raised")
+        });
+
+        assert_eq!(registered, Err("the host raised"));
+        assert_eq!(
+            store.find_key("mycorp/custom-model").as_deref(),
+            Some("MyCorp/Custom-Model")
+        );
+    }
+
+    #[rstest]
+    fn an_append_over_a_stale_index_rebuilds_it(model_cost: ModelCost) {
+        let store = Store::new(&model_cost);
+        assert_eq!(store.find_key("GPT-4o").as_deref(), Some("gpt-4o"));
+        model_cost.set("unseen", Some("openai"));
+
+        let registered = store.write(|| {
+            model_cost.set("deployment-1", Some("openai"));
+            Ok::<_, ()>(KeyChange::Appended {
+                key: "deployment-1".to_owned(),
+                group: Some("openai".to_owned()),
+            })
+        });
+
+        assert_eq!(registered, Ok(()));
+        assert_eq!(
+            store.keys_in("openai"),
+            ["gpt-4o", "o3-pro", "unseen", "deployment-1"]
+        );
     }
 
     #[rstest]

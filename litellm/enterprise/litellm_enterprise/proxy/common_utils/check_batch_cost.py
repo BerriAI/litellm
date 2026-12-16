@@ -17,6 +17,8 @@ from litellm_enterprise.proxy.common_utils.managed_object_attribution import (
     ManagedObjectCreatorAttribution,
     ManagedObjectRow,
     creator_billing_started_at,
+    creator_team_auth_started_at,
+    creator_used_oauth2_introspection,
     row_metadata,
 )
 
@@ -28,9 +30,9 @@ from litellm.constants import (
     BATCH_LINE_ITEMS_MAX_PART_BYTES,
     MANAGED_OBJECT_STALENESS_CUTOFF_DAYS,
     MAX_OBJECTS_PER_POLL_CYCLE,
+    UNPOLLED_BATCH_STATUSES,
 )
 from litellm.repositories.table_repositories import ManagedObjectRepository
-from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
 from litellm.types.utils import SpecialEnums
 from litellm.utils import get_utc_datetime
@@ -75,8 +77,6 @@ TERMINAL_MANAGED_OBJECT_STATUSES: Final[Tuple[str, ...]] = (
     "stale_expired",
 )
 
-UNPOLLED_BATCH_STATUSES: Final[Tuple[str, ...]] = ("failed", "expired", "cancelled", "stale_expired")
-
 
 class _ReadableFileContent(Protocol):
     async def read(self) -> bytes: ...
@@ -101,10 +101,6 @@ def _managed_object_table(prisma_client: "PrismaClient") -> "TableActions[Manage
 
 def _token_table(prisma_client: "PrismaClient") -> "TableActions[prisma_models.LiteLLM_VerificationToken]":
     return VerificationTokenRepository(prisma_client).table
-
-
-def _team_table(prisma_client: "PrismaClient") -> "TableActions[prisma_models.LiteLLM_TeamTable]":
-    return TeamRepository(prisma_client).table
 
 
 @dataclass(frozen=True, slots=True)
@@ -1160,13 +1156,15 @@ class CheckBatchCost:
 
         api_key: Final = job.api_key if hasattr(job, "api_key") else None
         team_id: Final = job.team_id if hasattr(job, "team_id") else None
-        has_key_row: Final = api_key is not None and is_valid_sha256_hash(api_key)
+        has_key_row: Final = (
+            api_key is not None and is_valid_sha256_hash(api_key) and not creator_used_oauth2_introspection(job)
+        )
         try:
             key_row: Final = (
                 await _token_table(self.prisma_client).find_unique(where={"token": api_key}) if has_key_row else None
             )
-            team_row: Final = (
-                await _team_table(self.prisma_client).find_unique(where={"team_id": team_id}) if team_id else None
+            team_row: Final = await self._creator_attribution.live_team_row(
+                team_id, creator_team_auth_started_at(job) or (job.created_at if hasattr(job, "created_at") else None)
             )
         except Exception as error:
             verbose_proxy_logger.error(
@@ -1229,7 +1227,7 @@ class CheckBatchCost:
                         **self._polled_unified_ids(),
                         "file_purpose": "batch",
                         "batch_processed": False,
-                        "status": {"not_in": list(UNPOLLED_BATCH_STATUSES)},
+                        "status": {"not_in": list(UNPOLLED_BATCH_STATUSES)},  # bounded-ok: four fixed statuses
                     },
                 )
                 self.batch_processed_support_confirmed = True
