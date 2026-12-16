@@ -175,8 +175,9 @@ class AzureOpenAIConfig(BaseConfig):
         declared: Final = declared_requires_max_completion_tokens(model, "azure")
         if declared is not None:
             return declared
+        deployment: Final = model.split("/")[-1]
         return (
-            any(marker in model for marker in GPT_REASONING_SERIES_MARKERS)
+            any(marker in deployment for marker in GPT_REASONING_SERIES_MARKERS)
             or is_chat_latest_name(model)
             or "gpt5_series" in model
         )
