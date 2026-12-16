@@ -186,6 +186,15 @@ def test_a_client_cut_after_a_fallback_with_no_partial_bills_an_unpriced_first_d
     assert _billed_cost(billed) == 0.0
 
 
+def test_a_fallback_that_answered_without_a_stream_fills_no_missing_usage_counts():
+    wrapper: Final = FallbackResponsesStreamWrapper(
+        async_generator=Mock(), attempt=Mock(), source_iterator=_cut_stream("resp_primary", 25, 0, None)
+    )
+    wrapper.adopt_fallback_headers(_incomplete_event("resp_fallback", 30, 0, None).response)
+
+    assert wrapper.usage_with_missing_counts_filled({"input_tokens": 30, "output_tokens": None}) is None
+
+
 _PRICE_PER_INPUT_TOKEN: Final = MappingProxyType({"primary-deployment": 1e-5, "fallback-deployment": 3e-6})
 _CREATED: Final = "response.created"
 _TEXT_DELTA: Final = "response.output_text.delta"

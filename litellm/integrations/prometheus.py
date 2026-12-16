@@ -25,7 +25,6 @@ from litellm._logging import print_verbose, verbose_logger
 from litellm.caching.redis_batch import active_request_redis_batches
 from litellm.constants import (
     AUTH_OBJECTS_TARGET,
-    IMAGE_CALL_TYPES,
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
     PROMETHEUS_OVERFLOW_SERIES_LABEL_VALUE,
     PROXY_LLM_PROVIDER_FALLBACK,
@@ -125,6 +124,7 @@ if TYPE_CHECKING:
     from prometheus_client import Gauge
     from prometheus_client.metrics import MetricWrapperBase
 
+    from litellm.proxy.hooks.proxy_track_cost_callback import ChargedFailureRow
     from litellm.proxy.utils import PrismaClient
     from litellm.router import Router
 else:
@@ -3604,34 +3604,38 @@ class PrometheusLogger(CustomLogger):
                 enum_values,
                 label_context=_label_ctx,
             )
-            self._increment_billed_image_failure_metrics(request_data, enum_values)
+            self._increment_billed_failure_metrics(request_data, original_exception, user_api_key_dict, enum_values)
 
         except Exception as e:
             verbose_logger.exception("prometheus Layer Error(): Exception occured - %s", e)
 
-    def _increment_billed_image_failure_metrics(
-        self, request_data: Mapping[str, object], enum_values: UserAPIKeyLabelValues
+    def _increment_billed_failure_metrics(
+        self,
+        request_data: Mapping[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        enum_values: UserAPIKeyLabelValues,
     ) -> None:
-        usage: Final = request_data.get("combined_usage_object")
-        response_cost: Final = request_data.get("response_cost")
-        logged: Final = _logged_fields(request_data.get("standard_logging_object"))
-        if logged.get("status") == "success":
-            return
+        from litellm.proxy.hooks.proxy_track_cost_callback import charged_failure_rows
+
         if _opted_out_of_logging(request_data):
             return
-        if request_data.get("call_type") not in IMAGE_CALL_TYPES or not isinstance(usage, litellm.Usage):
-            return
-        if not isinstance(response_cost, (int, float)) or response_cost <= 0:
-            return
-        billed_model: Final = logged.get("model")
-        provider: Final = logged.get("custom_llm_provider")
-        billed_group: Final = logged.get("model_group")
+        for row in charged_failure_rows(request_data, original_exception, user_api_key_dict):
+            self._increment_billed_row_metrics(row, enum_values)
+
+    def _increment_billed_row_metrics(self, row: ChargedFailureRow, enum_values: UserAPIKeyLabelValues) -> None:
+        billed_model: Final = row.logged.get("model")
+        provider: Final = row.logged.get("custom_llm_provider")
+        billed_group: Final = row.logged.get("model_group")
         billed_values: Final = replace(
             enum_values,
             model=billed_model.removeprefix(f"{provider}/" if isinstance(provider, str) else "")
             if isinstance(billed_model, str)
             else None,
             requested_model=billed_group if isinstance(billed_group, str) else enum_values.requested_model,
+            model_id=row.served_model_id or enum_values.model_id,
+            api_provider=provider if isinstance(provider, str) and provider else enum_values.api_provider,
+            service_tier=row.service_tier or enum_values.service_tier,
         )
         label_context: Final = PrometheusLabelFactoryContext(billed_values)
 
@@ -3642,10 +3646,10 @@ class PrometheusLogger(CustomLogger):
                 self, counter, metric_name, billed_values, label_context=label_context, amount=amount
             )
 
-        count_billed(self.litellm_spend_metric, "litellm_spend_metric", float(response_cost))
-        count_billed(self.litellm_tokens_metric, "litellm_total_tokens_metric", float(usage.total_tokens))
-        count_billed(self.litellm_input_tokens_metric, "litellm_input_tokens_metric", float(usage.prompt_tokens))
-        count_billed(self.litellm_output_tokens_metric, "litellm_output_tokens_metric", float(usage.completion_tokens))
+        count_billed(self.litellm_spend_metric, "litellm_spend_metric", row.cost)
+        count_billed(self.litellm_tokens_metric, "litellm_total_tokens_metric", float(row.total_tokens))
+        count_billed(self.litellm_input_tokens_metric, "litellm_input_tokens_metric", float(row.prompt_tokens))
+        count_billed(self.litellm_output_tokens_metric, "litellm_output_tokens_metric", float(row.completion_tokens))
 
     async def async_post_call_success_hook(
         self, data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, response: object
@@ -4843,7 +4847,6 @@ class PrometheusLogger(CustomLogger):
         """
         Initialize API key budget metrics by reusing the generic pagination logic.
         """
-        from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
         from litellm.proxy.management_endpoints.key_management_endpoints import (
             list_key_helper,
         )
@@ -4867,7 +4870,6 @@ class PrometheusLogger(CustomLogger):
                 team_id=None,
                 key_alias=None,
                 key_hash=None,
-                exclude_team_id=UI_SESSION_TOKEN_TEAM_ID,
                 return_full_object=True,
                 organization_id=None,
             )
@@ -5694,7 +5696,7 @@ class PrometheusLogger(CustomLogger):
         otherwise returns None.
         """
         if isinstance(start_time, datetime) and isinstance(end_time, datetime):
-            return (end_time - start_time).total_seconds()
+            return end_time.timestamp() - start_time.timestamp()
         return None
 
     @staticmethod
@@ -5738,21 +5740,18 @@ class PrometheusLogger(CustomLogger):
         from prometheus_client import REGISTRY
 
         from litellm._logging import verbose_proxy_logger
-        from litellm.integrations.prometheus_metrics_endpoint import make_metrics_asgi_app
+        from litellm.integrations.prometheus_metrics_endpoint import make_metrics_asgi_app, mount_metrics_app
         from litellm.proxy.proxy_server import app
 
-        # Create metrics ASGI app
         if "PROMETHEUS_MULTIPROC_DIR" in os.environ:
             from prometheus_client import CollectorRegistry, multiprocess
 
             registry: Final = CollectorRegistry()
             multiprocess.MultiProcessCollector(registry)
-            metrics_app = make_metrics_asgi_app(registry)
+            mount_metrics_app(app, make_metrics_asgi_app(registry))
         else:
-            metrics_app = make_metrics_asgi_app(REGISTRY)
+            mount_metrics_app(app, make_metrics_asgi_app(REGISTRY))
 
-        # Mount the metrics app to the app
-        app.mount("/metrics", metrics_app)
         verbose_proxy_logger.debug("Starting Prometheus Metrics on /metrics (no authentication)")
 
 
