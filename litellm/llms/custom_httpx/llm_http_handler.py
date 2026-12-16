@@ -108,6 +108,7 @@ from litellm.litellm_core_utils.chat_completion_agentic_loop import (
 )
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
+    attribute_or_none,
     callable_of,
     float_of,
     iter_items,
@@ -123,7 +124,10 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     rejects_encrypted_reasoning,
     warn_resending_without_rejected_reasoning,
 )
-from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
+from litellm.litellm_core_utils.provider_affinity import (
+    ANTHROPIC_MESSAGES_PROTOCOL_HEADERS,
+    add_provider_affinity_header,
+)
 from litellm.litellm_core_utils.realtime_errors import (
     close_after_upstream_handshake_refusal,
     realtime_error_event,
@@ -3029,7 +3033,7 @@ class BaseLLMHTTPHandler:
     ) -> StandardLoggingRecoveredProviderError:
         raw_status: Final[object] = getattr(error.response, "status_code", 0)
         status_code: Final[int] = raw_status if isinstance(raw_status, int) else 0
-        raw_text_attr: Final[object] = getattr(error.response, "text", None)
+        raw_text_attr: Final = attribute_or_none(error.response, "text")
         raw_text: Final[str] = raw_text_attr if isinstance(raw_text_attr, str) else str(error)
         trigger: Final[str] = self._anthropic_messages_recovery_trigger(
             status_code,
@@ -3237,15 +3241,23 @@ class BaseLLMHTTPHandler:
         if request_params.get("safeguards") is not None and filters_beta_headers:
             await aload_beta_headers_config()
         default_affinity_header: Final = get_provider_affinity_header(api_base)
+        try:
+            affinity_headers: Final = (
+                add_provider_affinity_header(
+                    merged_headers, litellm_params, default_affinity_header, ANTHROPIC_MESSAGES_PROTOCOL_HEADERS
+                )
+                if default_affinity_header is not None or litellm_params.provider_affinity_header is not None
+                else dict(merged_headers)
+            )
+        except ValueError as affinity_error:
+            raise litellm.BadRequestError(
+                message=str(affinity_error), model=model, llm_provider=custom_llm_provider
+            ) from affinity_error
         (
             headers,
             api_base,
         ) = await anthropic_messages_provider_config.avalidate_anthropic_messages_environment(
-            headers=(
-                add_provider_affinity_header(merged_headers, litellm_params, default_affinity_header)
-                if default_affinity_header is not None
-                else dict(merged_headers)
-            ),
+            headers=affinity_headers,
             model=model,
             messages=messages,
             optional_params=request_params,

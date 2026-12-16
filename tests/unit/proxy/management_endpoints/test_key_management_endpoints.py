@@ -24412,6 +24412,66 @@ async def test_regenerate_checks_project_team_ownership(
 
 
 @pytest.mark.parametrize(
+    ("requested", "env_default"),
+    [("banana", ""), ("24", ""), ("-1h", "1h")],
+)
+@pytest.mark.asyncio
+async def test_regenerate_rejects_an_unparseable_grace_period_before_rotating_the_key(
+    requested: str,
+    env_default: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_KEY_ROTATION_GRACE_PERIOD", env_default)
+    mock_prisma_client: Final = _make_regenerate_mock_prisma()
+
+    with _patch_regenerate_side_effects(), pytest.raises(HTTPException) as error:
+        await _execute_virtual_key_regeneration(
+            prisma_client=mock_prisma_client,
+            key_in_db=_make_regenerate_existing_key(),
+            hashed_api_key="abc123",
+            key="abc123",
+            data=RegenerateKeyRequest(grace_period=requested),
+            user_api_key_dict=_make_regenerate_user_api_key_dict(),
+            litellm_changed_by=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+        )
+
+    assert error.value.status_code == 400
+    assert f"Invalid grace_period: '{requested}'" in str(error.value.detail)
+    assert mock_prisma_client.db.litellm_verificationtoken.update.await_count == 0
+
+
+@pytest.mark.parametrize("requested", [None, "banana"])
+@pytest.mark.asyncio
+async def test_regenerate_with_an_unparseable_default_grace_period_still_rotates_and_revokes_the_old_key_at_once(
+    requested: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_KEY_ROTATION_GRACE_PERIOD", "banana")
+    mock_prisma_client: Final = _make_regenerate_mock_prisma()
+    deprecated_key_table: Final = MagicMock()
+    deprecated_key_table.upsert = AsyncMock()
+    mock_prisma_client.db.litellm_deprecatedverificationtoken = deprecated_key_table
+
+    with _patch_regenerate_side_effects():
+        await _execute_virtual_key_regeneration(
+            prisma_client=mock_prisma_client,
+            key_in_db=_make_regenerate_existing_key(),
+            hashed_api_key="abc123",
+            key="abc123",
+            data=RegenerateKeyRequest(grace_period=requested),
+            user_api_key_dict=_make_regenerate_user_api_key_dict(),
+            litellm_changed_by=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+        )
+
+    assert mock_prisma_client.db.litellm_verificationtoken.update.await_count == 1
+    deprecated_key_table.upsert.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
     ("caller_role", "expected_status", "expected_updates"),
     [(None, 403, 0), ("user", None, 1), ("admin", None, 1)],
 )
