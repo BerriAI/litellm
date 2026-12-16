@@ -1115,7 +1115,7 @@ def test_guardrail_whose_last_entry_for_a_bundled_name_has_no_path_scans_with_th
 def test_guardrail_removing_its_own_plugin_file_scans_with_the_bundled_detectors_it_names(tmp_path: Path) -> None:
     get_mapping_from_secret_type_to_class.cache_clear()
     token: Final = "_".join(("ghp", "a1" * 18))
-    path: Final = _own_plugin_file(tmp_path, "OwnGitHubDetector", "Own GitHub")
+    path: Final = _own_plugin_file(tmp_path, "GitHubTokenCustomDetector", "Own GitHub")
     guardrail: Final = _ENTERPRISE_SecretDetection(
         guardrail_name="removed-own-file",
         event_hook="pre_call",
