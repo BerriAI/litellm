@@ -6,6 +6,7 @@ from the Google Interactions API, similar to the responses API streaming iterato
 """
 
 import asyncio
+import copy
 import json
 from collections.abc import Mapping
 from datetime import datetime
@@ -66,6 +67,7 @@ class BaseInteractionsAPIStreamingIterator:
         self.finished = False
         self.interactions_api_config = interactions_api_config
         self.completed_response: InteractionsAPIStreamingResponse | None = None
+        self._audio_steps: frozenset[int | None] = frozenset()
         self.start_time = logging_obj.start_time
 
         # set request kwargs
@@ -119,6 +121,7 @@ class BaseInteractionsAPIStreamingIterator:
                 # Legacy schema signals completion via status="completed".
                 # New schema (Api-Revision: 2026-05-20) uses event_type="interaction.completed".
                 # Remove the legacy check after June 8, 2026.
+                self._remember_streamed_audio(streaming_response)
                 if streaming_response and (
                     getattr(streaming_response, "status", None) == "completed"
                     or getattr(streaming_response, "event_type", None) == "interaction.completed"
@@ -133,6 +136,24 @@ class BaseInteractionsAPIStreamingIterator:
             # If we can't parse the chunk, continue
             verbose_logger.debug("Failed to parse streaming chunk: %s...", stripped_chunk[:200])
             return None
+
+    def _remember_streamed_audio(self, event: InteractionsAPIStreamingResponse) -> None:
+        delta: Final = event.delta
+        if event.event_type == "step.delta" and delta is not None and delta.get("type") == "audio":
+            self._audio_steps = self._audio_steps | {event.index}
+
+    def _completed_response_for_logging(self) -> InteractionsAPIStreamingResponse | None:
+        """
+        A stream delivers audio in ``step.delta`` and its ``interaction.completed`` carries no steps,
+        so the logged copy carries the count of steps that streamed audio for cost tracking.
+        """
+        logging_response: Final = copy.deepcopy(self.completed_response)
+        if logging_response is not None and self._audio_steps:
+            logging_response.hidden_params = {
+                **logging_response.hidden_params,
+                "generated_audio_outputs": len(self._audio_steps),
+            }
+        return logging_response
 
     def _handle_logging_completed_response(self):
         """Base implementation - should be overridden by subclasses."""
@@ -204,9 +225,7 @@ class InteractionsAPIStreamingIterator(BaseInteractionsAPIStreamingIterator):
 
     def _handle_logging_completed_response(self):
         """Handle logging for completed responses in async context."""
-        import copy
-
-        logging_response: Final = copy.deepcopy(self.completed_response)
+        logging_response: Final = self._completed_response_for_logging()
 
         spawn_logging_task(
             asyncio.get_running_loop(),
@@ -287,9 +306,7 @@ class SyncInteractionsAPIStreamingIterator(BaseInteractionsAPIStreamingIterator)
 
     def _handle_logging_completed_response(self):
         """Handle logging for completed responses in sync context."""
-        import copy
-
-        logging_response: Final = copy.deepcopy(self.completed_response)
+        logging_response: Final = self._completed_response_for_logging()
 
         run_async_function(
             async_function=self.logging_obj.async_success_handler,

@@ -3223,6 +3223,45 @@ async def test_upsert_team_member_budget_table_existing_budget():
 
 
 @pytest.mark.asyncio
+async def test_upsert_team_member_budget_table_creates_a_budget_when_the_linked_one_is_gone():
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from litellm.proxy._types import LiteLLM_TeamTable, LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.team_endpoints import (
+        TeamMemberBudgetHandler,
+    )
+
+    team_table = MagicMock(spec=LiteLLM_TeamTable)
+    team_table.metadata = {"team_member_budget_id": "deleted_budget"}
+    team_table.team_alias = None
+    team_table.budget_duration = None
+    created_budget = MagicMock()
+    created_budget.budget_id = "replacement_budget"
+
+    with (
+        patch(
+            "litellm.proxy.management_endpoints.budget_management_endpoints.update_budget",
+            new_callable=AsyncMock,
+            return_value=None,
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.budget_management_endpoints.new_budget",
+            new_callable=AsyncMock,
+            return_value=created_budget,
+        ) as mock_new_budget,
+    ):
+        result = await TeamMemberBudgetHandler.upsert_team_member_budget_table(
+            team_table=team_table,
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test_user_id"),
+            updated_kv={"team_id": "test_team_id", "team_member_budget": 20.0},
+            team_member_budget=20.0,
+        )
+
+    assert mock_new_budget.call_args.kwargs["budget_obj"].max_budget == 20.0
+    assert result == {"team_id": "test_team_id", "metadata": {"team_member_budget_id": "replacement_budget"}}
+
+
+@pytest.mark.asyncio
 async def test_upsert_team_member_budget_table_no_existing_budget():
     """
     Test that upsert_team_member_budget_table creates a new budget when team_member_budget_id does not exist.
