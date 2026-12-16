@@ -23,6 +23,8 @@ from litellm.constants import (
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
     DEFAULT_IN_MEMORY_TTL,
     PROXY_STAMPED_AGENT_METADATA_KEYS,
+    SPEND_LOG_CLIENT_CALL_ID_METADATA_KEY,
+    SPEND_LOG_REQUEST_ID_METADATA_KEY,
 )
 from litellm.cost.shared.guardrail_cost import guardrail_information_cost
 from litellm.cost.shared.response_usage import served_service_tier
@@ -87,6 +89,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (  # noqa: F401  #
     _sanitize_error_information_for_spend_logs,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     deployment_params_provider,
     get_request_model_access_groups,
+    is_server_spend_log_request_id,
     sanitize_error_information_for_spend_logs,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
     should_store_prompts_for_call,
 )
@@ -224,6 +227,11 @@ def _proxy_stamped_used_client_oauth_token(
 
 
 _PROXY_STAMPED_REQUEST_FIELDS: Final = ("requester_ip_address", "user_agent")
+_STRIPPED_FAILURE_METADATA_KEYS: Final = (
+    *PROXY_STAMPED_AGENT_METADATA_KEYS,
+    SPEND_LOG_REQUEST_ID_METADATA_KEY,
+    SPEND_LOG_CLIENT_CALL_ID_METADATA_KEY,
+)
 
 
 def _proxy_stamped_request_fields(
@@ -232,7 +240,16 @@ def _proxy_stamped_request_fields(
     if request_route is None:
         return {}
     proxy_metadata: Final = _proxy_stamped_metadata(request_data, request_route)
-    return {field: proxy_metadata[field] for field in _PROXY_STAMPED_REQUEST_FIELDS if field in proxy_metadata}
+    fields: Final[dict[str, object]] = {  # mutable-ok: builds stamped subset from proxy metadata
+        field: proxy_metadata[field] for field in _PROXY_STAMPED_REQUEST_FIELDS if field in proxy_metadata
+    }
+    server_spend_id: Final = proxy_metadata.get(SPEND_LOG_REQUEST_ID_METADATA_KEY)
+    if is_server_spend_log_request_id(server_spend_id):
+        fields[SPEND_LOG_REQUEST_ID_METADATA_KEY] = server_spend_id
+        client_call_id: Final = proxy_metadata.get(SPEND_LOG_CLIENT_CALL_ID_METADATA_KEY)
+        if isinstance(client_call_id, str) and client_call_id:
+            fields[SPEND_LOG_CLIENT_CALL_ID_METADATA_KEY] = client_call_id
+    return fields
 
 
 def _str_keyed_fields(value: object) -> Mapping[str, object]:
@@ -558,7 +575,7 @@ def _apply_failure_metadata(target: object, updates: Mapping[str, object]) -> No
     if not isinstance(target, dict):
         return
     fields: Final = cast(dict[object, object], target)  # cast-ok: isinstance(target, dict) verified immediately above
-    for key in PROXY_STAMPED_AGENT_METADATA_KEYS:
+    for key in _STRIPPED_FAILURE_METADATA_KEYS:
         fields.pop(key, None)
     fields.update(updates)
 
@@ -591,7 +608,7 @@ def _failure_spend_request(
         **{
             k: v
             for k, v in _str_keyed_fields(request_data.get("metadata")).items()
-            if k not in PROXY_STAMPED_AGENT_METADATA_KEYS
+            if k not in _STRIPPED_FAILURE_METADATA_KEYS
         },
         **_routed_metadata_fallback(request_data),
         **_proxy_stamped_request_fields(request_data, request_route),

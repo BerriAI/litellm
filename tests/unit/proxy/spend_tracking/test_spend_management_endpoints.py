@@ -4905,6 +4905,32 @@ async def test_view_spend_logs_with_date_range_summarized(client, monkeypatch):
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
 
+@pytest.mark.parametrize(("request_id", "total"), [("call-a", 3.0), ("row-a", 1.0)])
+def test_daily_summary_matches_client_call_and_individual_spend_ids(request_id, total):
+    sql, params = spend_management_endpoints._spend_logs_daily_summary_sql(
+        start_date_iso="2026-01-01", end_date_iso="2026-01-02", api_key="key-a", request_id=request_id, user_id="u1"
+    )
+    with sqlite3.connect(":memory:") as db:
+        db.create_function("date_trunc", 2, lambda unit, day: day)
+        db.create_function("to_char", 2, lambda day, fmt: day)
+        db.execute(
+            'CREATE TABLE "LiteLLM_SpendLogs" (request_id TEXT, litellm_call_id TEXT, "startTime" TEXT, '
+            'api_key TEXT, "user" TEXT, model TEXT, spend REAL)'
+        )
+        db.executemany(
+            'INSERT INTO "LiteLLM_SpendLogs" VALUES (?, ?, ?, ?, ?, ?, ?)',
+            [
+                ("row-a", "call-a", "2026-01-01", "key-a", "u1", "m", 1.0),
+                ("row-b", "call-a", "2026-01-01", "key-a", "u1", "m", 2.0),
+                ("row-c", "call-a", "2026-01-01", "key-a", "u2", "m", 4.0),
+                ("row-d", "call-a", "2026-01-01", "key-b", "u1", "m", 8.0),
+                ("row-e", "call-a", "2026-01-03", "key-a", "u1", "m", 16.0),
+            ],
+        )
+        rows = db.execute(sql.replace("::timestamptz AT TIME ZONE 'UTC'", ""), params).fetchall()
+    assert rows == [("2026-01-01", "key-a", "u1", "m", total)]
+
+
 @pytest.mark.asyncio
 async def test_view_spend_logs_summarize_groups_by_day_in_sql(client, monkeypatch):
     mock_rows = [
