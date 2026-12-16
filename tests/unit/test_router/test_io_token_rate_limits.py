@@ -2267,6 +2267,36 @@ async def test_media_in_an_embedding_counts_as_media_only_on_a_deployment_whose_
     assert media_model_metadata[ITPM_RESERVED_KEY] in range(1, 10_000)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "image_fields",
+    [
+        {"inputType": "text_image", "media_source": _png_data_uri(512, 512, 60_000).split(",", 1)[1]},
+        {"input_type": "multi_input", "media_sources": {"front": _png_data_uri(512, 512, 60_000)}},
+    ],
+    ids=["text_image", "multi_input"],
+)
+async def test_a_marengo_image_sent_beside_its_text_counts_toward_itpm(image_fields: Mapping[str, object]) -> None:
+    deployment: Final = {
+        "litellm_params": {"model": _media_embedding_model("bedrock", "marengo-embed-3"), "itpm": 100},
+        "model_info": {"id": f"marengo-itpm-{uuid4().hex}"},
+    }
+
+    def embed(fields: Mapping[str, object]) -> None:
+        set_io_token_rate_limit_request_kwargs(
+            {"input": ["a photo of scones"], **fields, "metadata": {}},
+            opens_responses_socket=False,
+            metadata_channel="metadata",
+        )
+
+    embed({})
+    with itpm_counts_input_media(True):
+        await async_io_token_pre_call_check(_memory_usage(), deployment)
+    embed(image_fields)
+    with itpm_counts_input_media(True), pytest.raises(litellm.RateLimitError, match="ITPM limit=100"):
+        await async_io_token_pre_call_check(_memory_usage(), deployment)
+
+
 def _router_serving(model: str, itpm: int) -> Router:
     return Router(
         model_list=[

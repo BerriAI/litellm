@@ -46,7 +46,10 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     OTPM_COUNTER_KEY,
     OTPM_RESERVED_KEY,
 )
-from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_instance_text
+from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
+    embedding_instance_text,
+    embedding_media_source_images,
+)
 from litellm.litellm_core_utils.token_counter import (
     EmbeddingInputType,
     count_pretokenized_input,
@@ -240,9 +243,13 @@ def _tokenizer_and_served_models(deployment: object) -> tuple[str, str]:
     return deployment_openai_model(deployment) or served, served
 
 
-def _sent_input_type(request_kwargs: Mapping[str, object], deployment: Mapping[str, object]) -> EmbeddingInputType:
+def _sent_request(request_kwargs: Mapping[str, object], deployment: Mapping[str, object]) -> Mapping[str, object]:
     params: Final = deployment.get("litellm_params")
-    return embedding_input_type({**params, **request_kwargs} if is_str_keyed_mapping(params) else request_kwargs)
+    return {**params, **request_kwargs} if is_str_keyed_mapping(params) else request_kwargs
+
+
+def _sent_input_type(request_kwargs: Mapping[str, object], deployment: Mapping[str, object]) -> EmbeddingInputType:
+    return embedding_input_type(_sent_request(request_kwargs, deployment))
 
 
 def _countable_texts(text: object) -> tuple[str, ...]:
@@ -299,11 +306,14 @@ def _request_input_tokens(
 def _text_and_media_tokens(
     value: object, request_kwargs: Mapping[str, object], deployment: Mapping[str, object], model: str
 ) -> int:
+    sent: Final = _sent_request(request_kwargs, deployment)
+    input_type: Final = embedding_input_type(sent)
     text, media_tokens = (
         split_embedding_input_tokens(
             value,
             partial(deployment_media_models, (deployment,)),
-            input_type=_sent_input_type(request_kwargs, deployment),
+            input_type=input_type,
+            source_images=embedding_media_source_images(sent, input_type.camel_case_first),
             unmapped_reads_media=True,
         )
         if _itpm_counts_input_media.get()
