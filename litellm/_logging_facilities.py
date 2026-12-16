@@ -23,11 +23,12 @@ SDK_LOGGER_NAME: Final = "LiteLLM"
 ROUTER_LOGGER_NAME: Final = "LiteLLM Router"
 PROXY_LOGGER_NAME: Final = "LiteLLM Proxy"
 ACCESS_LOGGER_NAME: Final = f"{PROXY_LOGGER_NAME}.access"
+SERVER_ACCESS_LOGGER_NAME: Final = "uvicorn.access"
 DATABASE_LOGGER_NAME: Final = f"{PROXY_LOGGER_NAME}.database"
 
 FACILITY_LOGGERS: Final[Mapping[LogFacility, tuple[str, ...]]] = MappingProxyType(
     {
-        LogFacility.ACCESS: (ACCESS_LOGGER_NAME, "uvicorn.access"),
+        LogFacility.ACCESS: (ACCESS_LOGGER_NAME, SERVER_ACCESS_LOGGER_NAME),
         LogFacility.DATABASE: (DATABASE_LOGGER_NAME, "prisma"),
         LogFacility.PROXY: (PROXY_LOGGER_NAME,),
         LogFacility.ROUTER: (ROUTER_LOGGER_NAME,),
@@ -151,8 +152,16 @@ def apply_facility_levels(
                 handler.setLevel(level)
 
 
-def configure_logging_facilities(raw_settings: object, env_level: str | None) -> LoggingSettings:
-    """Validate the ``logging_settings`` config block (None when absent) and apply its levels."""
+def configure_logging_facilities(
+    raw_settings: object, env_level: str | None, get_logger: Callable[[str], logging.Logger] = logging.getLogger
+) -> LoggingSettings:
+    """Validate the ``logging_settings`` config block (None when absent) and apply its levels.
+
+    The proxy's access facility writes the access log, so the server's own access logger is switched off.
+    uvicorn's ``access_log=False`` alone does not hold: a dictConfig applied in each worker afterwards, such as
+    the JSON log config or ``--log_config``, hands ``uvicorn.access`` a handler again.
+    """
     settings: Final = LoggingSettings.model_validate(raw_settings if raw_settings is not None else {})
-    apply_facility_levels(resolve_facility_levels(settings, env_level))
+    apply_facility_levels(resolve_facility_levels(settings, env_level), get_logger)
+    get_logger(SERVER_ACCESS_LOGGER_NAME).disabled = True
     return settings

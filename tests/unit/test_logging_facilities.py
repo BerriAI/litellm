@@ -8,6 +8,7 @@ from litellm._logging_facilities import (
     LogFacility,
     LoggingSettings,
     apply_facility_levels,
+    configure_logging_facilities,
     resolve_facility_levels,
 )
 
@@ -124,3 +125,27 @@ def test_a_facility_left_out_keeps_the_level_its_logger_already_had():
 
     assert manager.getLogger("LiteLLM Router").level == logging.DEBUG
     assert manager.getLogger("LiteLLM Proxy").level == logging.NOTSET
+
+
+def test_configuring_facilities_silences_the_server_access_line_even_with_a_handler_attached():
+    manager, _ = _isolated_loggers()
+    server_access = manager.getLogger("uvicorn.access")
+    lines = _Collect(logging.NOTSET)
+    server_access.addHandler(lines)
+
+    configure_logging_facilities(None, env_level=None, get_logger=manager.getLogger)
+    server_access.info('127.0.0.1:5000 - "GET /key/info HTTP/1.1" 200')
+
+    assert lines.messages == []
+
+
+def test_configuring_facilities_applies_the_config_block():
+    manager, handler = _isolated_loggers()
+
+    configure_logging_facilities(
+        {"level": "ERROR", "facilities": {"access": "INFO"}}, env_level="DEBUG", get_logger=manager.getLogger
+    )
+    manager.getLogger("LiteLLM Proxy").warning("proxy warning")
+    manager.getLogger("LiteLLM Proxy.access").info("access line")
+
+    assert handler.messages == ["LiteLLM Proxy.access:INFO:access line"]
