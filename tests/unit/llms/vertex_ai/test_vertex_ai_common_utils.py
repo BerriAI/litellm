@@ -1,4 +1,6 @@
 import copy
+import json
+import re
 import threading
 import time
 import tracemalloc
@@ -11,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import responses
 import respx
 from pydantic import JsonValue, TypeAdapter
 
@@ -2653,14 +2656,8 @@ async def test_vertex_claude_web_search_count_uses_the_count_region_and_probes_t
 
     project: Final = f"count-region-{uuid4().hex}"
     vertex: Final = RecordingVertex()
-    with (
-        patch.object(handler, "get_async_httpx_client", return_value=vertex),
-        patch.object(
-            handler.VertexAIPartnerModelsTokenCounter,
-            "_ensure_access_token_async",
-            new=AsyncMock(return_value=("fake-token", project)),
-        ),
-    ):
+    with patch.object(handler, "get_async_httpx_client", return_value=vertex), responses.RequestsMock() as google:
+        google.post(re.compile(r".+"), json={"access_token": "fake-token", "expires_in": 3600, "token_type": "Bearer"})
         result: Final = await VertexAITokenCounter().count_tokens(
             model_to_use="claude-opus-5-5",
             messages=[{"role": "user", "content": "Hello"}],
@@ -2670,6 +2667,14 @@ async def test_vertex_claude_web_search_count_uses_the_count_region_and_probes_t
                     "vertex_project": project,
                     "vertex_location": "global",
                     "vertex_count_tokens_location": "us-east5",
+                    "vertex_credentials": json.dumps(
+                        {
+                            "type": "authorized_user",
+                            "client_id": "count-region-client",
+                            "client_secret": "count-region-secret",
+                            "refresh_token": project,
+                        }
+                    ),
                 }
             },
             request_model="vertex_ai/claude-opus-5-5",

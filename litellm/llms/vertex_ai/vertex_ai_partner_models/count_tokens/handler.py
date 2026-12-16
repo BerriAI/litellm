@@ -7,7 +7,8 @@ their respective publisher-specific count-tokens endpoints.
 """
 
 import asyncio
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Final, Protocol
@@ -63,6 +64,8 @@ _VERTEX_ANTHROPIC_VERSION: Final = "vertex-2023-10-16"
 _OVERHEAD_PROBE_MESSAGES: Final = ({"role": "user", "content": "hi"},)
 _NO_TOOL_CHOICE: Final = MappingProxyType({"type": "none"})
 _SERVER_TOOL_OVERHEAD_TTL_SECONDS: Final = 24 * 60 * 60
+_PROBE_REFUSAL_TTL_SECONDS: Final = 5 * 60
+_RETRYABLE_CLIENT_ERROR_STATUSES: Final = frozenset({401, 408, 429})
 _COUNT_TOKENS_TIMEOUT_SECONDS: Final = 30.0
 
 
@@ -187,14 +190,28 @@ class _ServerToolCost:
         return self.overhead - self.stand_in_name_cost if forced else self.overhead
 
 
+class _VertexStatusError(ValueError):
+    def __init__(self, status_code: int, text: str) -> None:
+        super().__init__(f"Token counting request failed with status {status_code}: {text}")
+        self.lasting = 400 <= status_code < 500 and status_code not in _RETRYABLE_CLIENT_ERROR_STATUSES
+
+
 @dataclass(frozen=True, slots=True)
 class _ServerToolCostProbe:
     task: asyncio.Task[_ServerToolCost]
+    started_at: float
 
-    def reusable(self) -> bool:
+    def reusable(self, now: float) -> bool:
         if not self.task.done():
             return self.task.get_loop() is asyncio.get_running_loop()
-        return not self.task.cancelled() and self.task.exception() is None
+        if self.task.cancelled():
+            return False
+        error: Final = self.task.exception()
+        return error is None or (
+            isinstance(error, _VertexStatusError)
+            and error.lasting
+            and now - self.started_at < _PROBE_REFUSAL_TTL_SECONDS
+        )
 
 
 class _CountTokensResponse(BaseModel):
@@ -254,6 +271,18 @@ def _tool_choice_with_stand_in(tool_choice: object, server_tools: Sequence[_Serv
     )
 
 
+def _with_hoisted_defer_loading(request_data: Mapping[str, object], model: str) -> Mapping[str, object]:
+    tools: Final = request_data.get("tools")
+    if not isinstance(tools, list) or not is_claude_model_target("vertex_ai", model):
+        return request_data
+    return {
+        **request_data,
+        "tools": tools_without_custom_field(
+            OBJECT_LIST_ADAPTER.validate_python(tools), hoist_defer_loading=True, drop_custom=False
+        ),
+    }
+
+
 def _with_server_tool_stand_ins(
     request_data: Mapping[str, object],
 ) -> tuple[Mapping[str, object], tuple[_ServerTool, ...]]:
@@ -281,7 +310,7 @@ def _with_server_tool_stand_ins(
 async def _posted_json(client: JsonPoster, url: str, headers: Mapping[str, str], body: Mapping[str, object]) -> object:
     response: Final = await client.post(url, json=dict(body), headers=headers, timeout=_COUNT_TOKENS_TIMEOUT_SECONDS)
     if response.status_code != 200:
-        raise ValueError(f"Token counting request failed with status {response.status_code}: {response.text}")
+        raise _VertexStatusError(response.status_code, response.text)
     return _DECODED_JSON.validate_python(response.json())
 
 
@@ -341,14 +370,15 @@ async def _server_tool_cost(
     model: str,
     tool: _ServerTool,
     overheads: ServerToolOverheads,
+    now: float,
 ) -> _ServerToolCost:
     cache_key: Final = f"{endpoints.inference_url}|{tool.type}|{tool.name}|{tool.deferred}"
     cached: Final = overheads.get_cache(cache_key)
     probe: Final = (
         cached
-        if isinstance(cached, _ServerToolCostProbe) and cached.reusable()
+        if isinstance(cached, _ServerToolCostProbe) and cached.reusable(now)
         else _ServerToolCostProbe(
-            asyncio.create_task(_measured_server_tool_cost(client, endpoints, headers, model, tool))
+            asyncio.create_task(_measured_server_tool_cost(client, endpoints, headers, model, tool)), started_at=now
         )
     )
     if probe is not cached:
@@ -364,8 +394,9 @@ async def count_input_tokens(
     model: str,
     drop_params: object,
     server_tool_overheads: ServerToolOverheads = _SERVER_TOOL_OVERHEADS,
+    clock: Callable[[], float] = time.monotonic,
 ) -> int:
-    counted_request, server_tools = _with_server_tool_stand_ins(request_data)
+    counted_request, server_tools = _with_server_tool_stand_ins(_with_hoisted_defer_loading(request_data, model))
     counted, costs = await asyncio.gather(
         _posted_json(
             client,
@@ -375,7 +406,9 @@ async def count_input_tokens(
         ),
         asyncio.gather(
             *(
-                _server_tool_cost(client, endpoints, _authorization(access_token), model, tool, server_tool_overheads)
+                _server_tool_cost(
+                    client, endpoints, _authorization(access_token), model, tool, server_tool_overheads, clock()
+                )
                 for tool in server_tools
             )
         ),

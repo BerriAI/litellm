@@ -1,7 +1,8 @@
 import asyncio
 import itertools
 import json
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from typing import Final, Literal
 
 import httpx
@@ -103,6 +104,7 @@ _DEFERRED_WEB_SEARCH: Final = {**_WEB_SEARCH, "defer_loading": True}
 _TOOL_SEARCH: Final = {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}
 _WEATHER: Final = {"name": "get_weather", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}
 _PROMPT: Final = [{"role": "user", "content": "Say hi in one word."}]
+_FAILED_INFERENCE_STATUSES: Final = {"fail": 503, "throttle": 429, "unauthorized": 401, "refuse": 400}
 _BODY: Final = TypeAdapter(dict[str, JsonValue])
 _TOOLS: Final = TypeAdapter(list[dict[str, JsonValue]])
 _JSON_LIST: Final = TypeAdapter(list[JsonValue])
@@ -185,7 +187,9 @@ def _count_refusal(body: Mapping[str, JsonValue]) -> str | None:
 
 
 class FakeVertexClaude:
-    def __init__(self, inference_faults: tuple[Literal["hold", "fail"], ...] = ()) -> None:
+    def __init__(
+        self, inference_faults: tuple[Literal["hold", "fail", "throttle", "unauthorized", "refuse"], ...] = ()
+    ) -> None:
         self.inference_faults: Final = inference_faults
         self.held_inference_released: Final = asyncio.Event()
         self.inference_models: tuple[str, ...] = ()
@@ -203,15 +207,23 @@ class FakeVertexClaude:
         self.inference_models = (*self.inference_models, model)
         if fault == "hold":
             await self.held_inference_released.wait()
-        if fault == "fail":
-            return httpx.Response(503, json={"error": {"message": "overloaded"}}, request=request)
+        if fault in _FAILED_INFERENCE_STATUSES:
+            return httpx.Response(
+                _FAILED_INFERENCE_STATUSES[fault], json={"error": {"message": fault}}, request=request
+            )
         inference_refusal: Final = _all_deferred_refusal(body)
         if inference_refusal is not None:
             return httpx.Response(400, json={"error": {"message": inference_refusal}}, request=request)
         return httpx.Response(200, json={"usage": {"input_tokens": _input_tokens(model, body)}}, request=request)
 
 
-async def _count(vertex: FakeVertexClaude, model: str, body: Mapping[str, JsonValue], cache: InMemoryCache) -> int:
+async def _count(
+    vertex: FakeVertexClaude,
+    model: str,
+    body: Mapping[str, JsonValue],
+    cache: InMemoryCache,
+    clock: Callable[[], float] = time.monotonic,
+) -> int:
     return await count_input_tokens(
         client=vertex,
         endpoints=CountTokensEndpoints(
@@ -223,6 +235,7 @@ async def _count(vertex: FakeVertexClaude, model: str, body: Mapping[str, JsonVa
         model=model,
         drop_params=None,
         server_tool_overheads=cache,
+        clock=clock,
     )
 
 
@@ -256,6 +269,20 @@ async def test_count_with_the_web_search_server_tool_matches_what_vertex_inferen
     model: str, body: dict[str, JsonValue]
 ) -> None:
     assert await _count(FakeVertexClaude(), model, body, InMemoryCache()) == _input_tokens(model, body)
+
+
+@pytest.mark.parametrize("model", sorted(_SERVER_TOOL_TOKENS))
+@pytest.mark.parametrize(
+    "tool_choice", [{}, {"tool_choice": {"type": "tool", "name": "web_search"}}], ids=["auto", "forced"]
+)
+async def test_web_search_deferred_inside_custom_counts_what_inference_bills_after_hoisting_it(
+    model: str, tool_choice: dict[str, JsonValue]
+) -> None:
+    wrapped: Final = {"messages": _PROMPT, "tools": [_WEATHER, {**_WEB_SEARCH, "custom": {"defer_loading": True}}]}
+    hoisted: Final = {"messages": _PROMPT, "tools": [_WEATHER, _DEFERRED_WEB_SEARCH]}
+    assert await _count(FakeVertexClaude(), model, {**wrapped, **tool_choice}, InMemoryCache()) == _input_tokens(
+        model, {**hoisted, **tool_choice}
+    )
 
 
 async def test_web_search_overhead_is_probed_once_per_model() -> None:
@@ -315,14 +342,31 @@ async def test_concurrent_cold_counts_share_one_probe() -> None:
     assert vertex.inference_models == ("claude-haiku-5-5",)
 
 
-async def test_a_failed_probe_is_run_again_on_the_next_count() -> None:
-    vertex: Final = FakeVertexClaude(inference_faults=("fail",))
+@pytest.mark.parametrize("fault", ["fail", "throttle", "unauthorized"])
+async def test_a_probe_that_failed_for_a_passing_reason_is_run_again_on_the_next_count(
+    fault: Literal["fail", "throttle", "unauthorized"],
+) -> None:
+    vertex: Final = FakeVertexClaude(inference_faults=(fault,))
     cache: Final = InMemoryCache()
     body: Final = {"messages": _PROMPT, "tools": [_WEB_SEARCH]}
-    with pytest.raises(ValueError, match="status 503"):
+    with pytest.raises(ValueError, match=f"status {_FAILED_INFERENCE_STATUSES[fault]}"):
         await _count(vertex, "claude-haiku-5-5", body, cache)
     assert await _count(vertex, "claude-haiku-5-5", body, cache) == _input_tokens("claude-haiku-5-5", body)
     assert vertex.inference_models == ("claude-haiku-5-5", "claude-haiku-5-5")
+
+
+@pytest.mark.parametrize(("seconds_later", "probes"), [(299.0, 1), (300.0, 2)])
+async def test_a_refused_probe_answers_every_count_for_five_minutes_before_it_is_run_again(
+    seconds_later: float, probes: int
+) -> None:
+    vertex: Final = FakeVertexClaude(inference_faults=("refuse", "refuse"))
+    cache: Final = InMemoryCache()
+    body: Final = {"messages": _PROMPT, "tools": [_WEB_SEARCH]}
+    with pytest.raises(ValueError, match=r"status 400: .*refuse"):
+        await _count(vertex, "claude-haiku-5-5", body, cache, clock=lambda: 1000.0)
+    with pytest.raises(ValueError, match=r"status 400: .*refuse"):
+        await _count(vertex, "claude-haiku-5-5", body, cache, clock=lambda: 1000.0 + seconds_later)
+    assert len(vertex.inference_models) == probes
 
 
 async def test_a_cancelled_count_leaves_the_shared_probe_running_for_the_others() -> None:
