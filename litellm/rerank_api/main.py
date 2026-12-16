@@ -7,7 +7,7 @@ from typing import Final, Literal
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of
-from litellm.litellm_core_utils.core_helpers import require_attributes, str_param, unpackable_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_attributes, str_param, unpackable_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, mask_credentials_in_payload
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
@@ -19,6 +19,7 @@ from litellm.rerank_api.rerank_utils import get_optional_rerank_params
 from litellm.secret_managers.main import get_secret, get_secret_str
 from litellm.types.rerank import RerankResponse
 from litellm.types.router import *
+from litellm.types.utils import StandardLoggingUserAPIKeyMetadata
 from litellm.utils import ProviderConfigManager, client, exception_type
 
 _PROVIDERS_RESOLVING_THEIR_OWN_RERANK_BASE: Final = (
@@ -29,7 +30,20 @@ _PROVIDERS_RESOLVING_THEIR_OWN_RERANK_BASE: Final = (
 
 _RERANK_INPUT: Final = frozenset(("query", "documents"))
 _REQUEST_HEADERS: Final = frozenset(("headers", "extra_headers"))
-_CREDENTIAL_NAMES: Final = SensitiveDataMasker(
+_REQUEST_SNAPSHOT: Final = "proxy_server_request"
+_PROXY_IDENTITY_FIELDS: Final = {"user_api_key", *StandardLoggingUserAPIKeyMetadata.__annotations__}
+
+
+class _RerankCredentialNames(SensitiveDataMasker):
+    def is_sensitive_key(
+        self,
+        key: str,
+        excluded_keys: set[str] | None = None,  # mutable-ok: the signature it overrides
+    ) -> bool:
+        return super().is_sensitive_key(key, _PROXY_IDENTITY_FIELDS | (excluded_keys or set()))
+
+
+_CREDENTIAL_NAMES: Final = _RerankCredentialNames(
     extra_sensitive_patterns=frozenset(
         ("apikey", "passwd", "pwd", "passphrase", "jwt", "bearer", "signature", "pat", "dsn", "sas")
     ),
@@ -41,10 +55,24 @@ _CREDENTIAL_NAMES: Final = SensitiveDataMasker(
 
 def _params_safe_to_log(optional_rerank_params: Mapping[str, object]) -> Mapping[str, object]:
     return {
-        name: value if name in _RERANK_INPUT else mask_credentials_in_payload(value, _CREDENTIAL_NAMES)
+        name: _value_safe_to_log(name, value)
         for name, value in optional_rerank_params.items()
         if name not in _REQUEST_HEADERS and not _CREDENTIAL_NAMES.is_sensitive_key(name)
     }
+
+
+def _value_safe_to_log(name: str, value: object) -> object:
+    if name in _RERANK_INPUT:
+        return value
+    snapshot: Final = as_str_mapping(value) if name == _REQUEST_SNAPSHOT else None
+    if snapshot is None:
+        return mask_credentials_in_payload(value, _CREDENTIAL_NAMES)
+    return {field: _snapshot_field_safe_to_log(field, item) for field, item in snapshot.items()}
+
+
+def _snapshot_field_safe_to_log(field: str, item: object) -> object:
+    body: Final = as_str_mapping(item) if field == "body" else None
+    return mask_credentials_in_payload(item, _CREDENTIAL_NAMES) if body is None else _params_safe_to_log(body)
 
 
 ####### ENVIRONMENT VARIABLES ###################

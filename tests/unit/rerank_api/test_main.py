@@ -856,8 +856,26 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
     credential: Final = _runtime_built_credential("nvidia_nim")
     masked: Final = "*" * len(credential)
     documents: Final = [{"text": "hello", "key": "doc-1"}, {"text": "world", "key": "doc-2"}]
-    metadata: Final = {"session_id": "thread-1", "display_name": "rerank", "headers": {"authorization": credential}}
-    proxy_server_request: Final = {"method": "POST", "body": {"model": "rerank", "pwd": credential}}
+    proxy_identity: Final = {
+        "user_api_key": "hashed-virtual-key",
+        "user_api_key_hash": "hashed-virtual-key",
+        "user_api_key_alias": "search-team-key",
+        "user_api_key_team_id": "team-1",
+        "user_api_key_user_id": "user-1",
+        "user_api_key_request_route": "/v1/rerank",
+    }
+    metadata: Final = {"session_id": "thread-1", **proxy_identity, "headers": {"authorization": credential}}
+    proxy_server_request: Final = {
+        "method": "POST",
+        "headers": {"x-api-key": credential, "content-type": "application/json"},
+        "body": {
+            "model": "rerank",
+            "query": "hello",
+            "documents": documents,
+            "pwd": credential,
+            "metadata": {**proxy_identity, "upstream": {"jwt": credential}},
+        },
+    }
 
     litellm.rerank(
         model="nvidia_nim/ranking/nvidia/llama-3.2-nv-rerankqa-1b-v2",
@@ -878,8 +896,17 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
         "query": "hello",
         "documents": documents,
         "api_base": "https://nim.example",
-        "metadata": {"session_id": "thread-1", "display_name": "rerank", "headers": {"authorization": masked}},
-        "proxy_server_request": {"method": "POST", "body": {"model": "rerank", "pwd": masked}},
+        "metadata": {"session_id": "thread-1", **proxy_identity, "headers": {"authorization": masked}},
+        "proxy_server_request": {
+            "method": "POST",
+            "headers": {"x-api-key": masked, "content-type": "application/json"},
+            "body": {
+                "model": "rerank",
+                "query": "hello",
+                "documents": documents,
+                "metadata": {**proxy_identity, "upstream": {"jwt": masked}},
+            },
+        },
         "extra_body": {"priority": "high", "apiKey": masked, "upstreams": [{"name": "a", "access_token": masked}]},
         "routing_hints": {"jwt": masked, "region": "us"},
         "return_documents": True,
