@@ -8,7 +8,9 @@ every slot is taken gets a 429, which the core records as that attempt's failure
 The limit object is the one the Python router caches (``MaxParallelRequestsLimit``), kept in the
 core's routing cache under the same key, so its in-flight count is shared by every attempt. The
 cache is bounded and can evict the entry while calls are in flight, so the core also retains each
-limit in router-scoped state under the same key and the cache lookup below is only a fallback.
+limit in router-scoped state under the same key and the cache lookup below is only a fallback. An
+uncapped deployment retains a counter with a None ceiling, so enabling a cap later counts the
+calls already running instead of admitting a second batch beside them.
 """
 
 import contextlib
@@ -67,36 +69,41 @@ def max_parallel_requests_limit(
         tpm=params.get("tpm"),  # pyright: ignore[reportArgumentType]  # same
         default_max_parallel_requests=core.endpoints.default_max_parallel_requests,  # pyright: ignore[reportArgumentType]  # the setting as given, as the Python router passes it
     )
+    # An uncapped deployment still gets a retained counter with a None ceiling. Without one,
+    # calls started while uncapped (including after a flush retired the inactive limiter) are
+    # invisible when a cap is later enabled, and that cap admits a second batch beside them.
+    # A configured 0 keeps its previous meaning, since the old falsy guard treated it as
+    # uncapped, so it normalizes to None here instead of rejecting every call.
+    ceiling: Final = calculated or None
     retained: Final = core.router._max_parallel_requests_limits.get(key)  # pyright: ignore[reportPrivateUsage]  # the core's own slot-limit registry, read through its port
     if isinstance(retained, MaxParallelRequestsLimit):
-        # Reconcile on every lookup, including calculated=None: removing the cap (no explicit
+        # Reconcile on every lookup, including ceiling=None: removing the cap (no explicit
         # limit, rpm/tpm, or router default) uncaps the retained limiter instead of leaving
         # the old ceiling rejecting calls, and its in-flight count survives for a later cap.
-        if calculated != retained.max_parallel_requests:
-            retained.update_max_parallel_requests(calculated)
+        if ceiling != retained.max_parallel_requests:
+            retained.update_max_parallel_requests(ceiling)
         return retained
     cached: Final[object] = cache.get_cache(key=key, local_only=True, parent_otel_span=span)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportArgumentType]  # the cache holds untyped values
     if isinstance(cached, MaxParallelRequestsLimit):
-        if calculated != cached.max_parallel_requests:
-            cached.update_max_parallel_requests(calculated)
+        if ceiling != cached.max_parallel_requests:
+            cached.update_max_parallel_requests(ceiling)
         core.router._max_parallel_requests_limits[key] = cached  # pyright: ignore[reportPrivateUsage]  # see above
         return cached
     if cached is not None:
         return cached  # pyright: ignore[reportUnknownVariableType]  # the cache holds untyped values
-    if calculated:
-        limit: Final = MaxParallelRequestsLimit(
-            max_parallel_requests=calculated,
-            model_id=str(model_id),
-            model_group=str(deployment.get("model_name", "")),
-        )
-        core.router._max_parallel_requests_limits[key] = limit  # pyright: ignore[reportPrivateUsage]  # see above
-        cache.set_cache(  # pyright: ignore[reportUnknownMemberType]  # the routing cache
-            key=key,
-            value=limit,
-            local_only=True,
-            ttl=_LIMIT_TTL_SECONDS,
-        )
-    return cache.get_cache(key=key, local_only=True, parent_otel_span=span)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportArgumentType]  # see above
+    limit: Final = MaxParallelRequestsLimit(
+        max_parallel_requests=ceiling,
+        model_id=str(model_id),
+        model_group=str(deployment.get("model_name", "")),
+    )
+    core.router._max_parallel_requests_limits[key] = limit  # pyright: ignore[reportPrivateUsage]  # see above
+    cache.set_cache(  # pyright: ignore[reportUnknownMemberType]  # the routing cache
+        key=key,
+        value=limit,
+        local_only=True,
+        ttl=_LIMIT_TTL_SECONDS,
+    )
+    return limit
 
 
 def enter_deployment_slot(
