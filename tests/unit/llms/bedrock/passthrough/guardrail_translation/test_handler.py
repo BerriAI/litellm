@@ -4220,12 +4220,14 @@ class _ProxyMetadataGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: dict[str, object],
         input_type: Literal["request", "response"],
         logging_obj: LiteLLMLoggingObj | None = None,
     ) -> GenericGuardrailAPIInputs:
+        metadata: Final = request_data["metadata"]
+        assert isinstance(metadata, dict)
         request_data["metadata"] = {  # rebind-ok: guardrails enrich the proxy metadata in place
-            **request_data["metadata"],
+            **metadata,
             "user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key"),
         }
         return inputs
