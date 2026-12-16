@@ -735,6 +735,24 @@ def test_a_sync_chat_stream_whose_headers_are_held_past_its_first_output_deadlin
     assert attempt_log.failures == (("ttft-primary", "Timeout", True),)
 
 
+@pytest.mark.parametrize("shared_logging", (False, True), ids=("own-logging", "shared-logging"))
+def test_a_sync_text_completion_stream_silent_after_its_headers_past_its_first_output_deadline_logs_one_primary_timeout(
+    shared_logging: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt_log: Final = _SyncAttemptLog()
+    monkeypatch.setattr(litellm, "success_callback", [attempt_log])
+    monkeypatch.setattr(litellm, "failure_callback", [attempt_log])
+    logging_kwargs: Final = {"litellm_logging_obj": request_logging("primary")} if shared_logging else {}
+    with _upstream_silent(silent_requests=1) as upstream:
+        text: Final = _served(_router_over_silent_primary("openai-text", upstream), **logging_kwargs)
+        assert attempt_log.served.wait(timeout=_SILENCE)
+        _ = attempt_log.failed_attempts_within(1, within=_COLD_START)
+        _ = attempt_log.failed_attempts_within(2, within=_SETTLE)
+    assert text == "ttft-fallback"
+    assert attempt_log.successes == ("ttft-fallback",)
+    assert attempt_log.failures == (("ttft-primary", "Timeout", True),)
+
+
 class _CallbackSendingARequest(CustomLogger):
     def __init__(self, url: str) -> None:
         super().__init__()

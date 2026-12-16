@@ -279,6 +279,9 @@ class _DrainingHTTP2Connection(httpcore.HTTP2Connection):
         with contextlib.suppress(ProtocolError):
             self._h2_state.reset_stream(stream_id, ErrorCodes.CANCEL)
             self._h2_state.ping(_WAKE_THE_READER)
+        threading.Thread(target=self._send_the_cancel, args=(request,), daemon=True).start()
+
+    def _send_the_cancel(self, request: httpcore.Request) -> None:
         with contextlib.suppress(httpcore.NetworkError, httpcore.TimeoutException):
             self._write_outgoing_data(request)
 

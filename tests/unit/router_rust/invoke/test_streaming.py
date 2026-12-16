@@ -6,6 +6,7 @@ import itertools
 import json
 import queue
 import select
+import signal
 import socket
 import threading
 import time
@@ -57,6 +58,7 @@ from litellm.llms.custom_httpx.stream_close import (
     SupportsClose,
     SyncStreamThatClosesItsResponse,
     aclose_if_supported,
+    close_if_supported,
 )
 from litellm.llms.gemini.google_genai.transformation import GoogleGenAIConfig
 from litellm.llms.gemini.interactions.transformation import GoogleAIStudioInteractionsConfig
@@ -1425,6 +1427,23 @@ def test_a_sync_completion_stream_handed_back_as_a_plain_generator_in_time_keeps
     assert tuple(stream) == chunks
 
 
+@pytest.mark.parametrize("chunks_read", (0, 2), ids=("unread", "after-the-first-output"))
+def test_a_sync_completion_stream_handed_back_as_a_plain_generator_closes_it_when_the_caller_stops_early(
+    stream_attempt: StreamAttempt, chunks_read: int
+) -> None:
+    held: Final = _HeldChunks((_chat_chunk(role="assistant"), _chat_chunk(content="hi")), threading.Event())
+    stream: Final = open_attempt_stream_sync(
+        _chat_attempt(stream_attempt), _generator_over(held), _deadline_in(stream_attempt, 5)
+    )
+    assert isinstance(stream, Iterator)
+    for _ in range(chunks_read):
+        _ = next(stream)
+
+    close_if_supported(stream)
+
+    assert held.closed.is_set()
+
+
 class _ConnectionBody(httpx.SyncByteStream):
     def __init__(self, connection: socket.socket) -> None:
         self._connection: Final = connection
@@ -1507,6 +1526,31 @@ def test_a_sync_chat_stream_cut_at_its_first_output_deadline_shuts_down_its_sile
         assert readable, "the connection stays open 2s past the 0.3s deadline while its upstream is silent"
         assert upstream.recv(1) == b""
         assert time.monotonic() - started < 1.5
+        assert body.closed.wait(timeout=2)
+
+
+def test_a_sync_chat_stream_interrupted_before_its_first_output_shuts_down_its_silent_connection(
+    stream_attempt: StreamAttempt,
+) -> None:
+    upstream, connection = socket.socketpair()
+    main_thread: Final = threading.main_thread().ident
+    assert main_thread is not None
+    interrupt: Final = threading.Timer(0.3, signal.pthread_kill, (main_thread, signal.SIGINT))
+    with upstream, connection:
+        body: Final = _ConnectionBody(connection)
+        interrupt.start()
+
+        with pytest.raises(KeyboardInterrupt):
+            open_attempt_stream_sync(
+                _chat_attempt(stream_attempt),
+                _cached_chat_stream(_openai_sdk_stream(_response_over(body, connection))),
+                _deadline_in(stream_attempt, 30),
+            )
+        interrupt.join()
+        readable, _, _ = select.select([upstream], [], [], 2)
+
+        assert readable, "the connection stays open after Ctrl+C while its upstream is silent"
+        assert upstream.recv(1) == b""
         assert body.closed.wait(timeout=2)
 
 
@@ -1695,6 +1739,32 @@ def test_a_sync_call_that_asks_for_a_human_after_its_deadline_passed_is_cut_and_
     answered: Final = answered_before_sync(call, _deadline_in(stream_attempt, 0.2), stream_attempt)
 
     assert isinstance(answered, FirstOutputMissed)
+    assert isinstance(asked.get(timeout=5), httpx.TimeoutException)
+    assert login_ran_on.empty()
+
+
+def test_a_sync_call_interrupted_before_it_asks_for_a_human_never_asks(stream_attempt: StreamAttempt) -> None:
+    login_ran_on: Final = queue.SimpleQueue[threading.Thread]()
+    asked: Final = queue.SimpleQueue[BaseException | object]()
+    main_thread: Final = threading.main_thread().ident
+    assert main_thread is not None
+    interrupt: Final = threading.Timer(0.2, signal.pthread_kill, (main_thread, signal.SIGINT))
+
+    def call() -> object:
+        time.sleep(0.5)
+        try:
+            outcome: Final = _logs_in_then_reads_its_deadline(login_ran_on, 0)
+        except BaseException as error:
+            asked.put(error)
+            raise
+        asked.put(outcome)
+        return outcome
+
+    interrupt.start()
+    with pytest.raises(KeyboardInterrupt):
+        answered_before_sync(call, _deadline_in(stream_attempt, 30), stream_attempt)
+    interrupt.join()
+
     assert isinstance(asked.get(timeout=5), httpx.TimeoutException)
     assert login_ran_on.empty()
 

@@ -685,6 +685,45 @@ def test_a_cut_frees_its_http2_stream_at_once_while_other_streams_on_the_connect
         assert isinstance(cut.exception(timeout=5), httpx.RemoteProtocolError)
 
 
+def _peer_that_stops_reading(listener: socket.socket) -> "concurrent.futures.Future[socket.socket]":
+    accepted: Final = concurrent.futures.Future[socket.socket]()
+
+    def serve() -> None:
+        connection: Final = listener.accept()[0]
+        peer: Final = h2.connection.H2Connection(h2.config.H2Configuration(client_side=False))
+        peer.local_settings = h2.settings.Settings(
+            client=False, initial_values={h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 2**31 - 1}
+        )
+        peer.initiate_connection()
+        peer.increment_flow_control_window(2**31 - 1 - 65535)
+        connection.sendall(peer.data_to_send())
+        accepted.set_result(connection)
+
+    threading.Thread(target=serve, daemon=True).start()
+    return accepted
+
+
+def test_a_cut_returns_at_once_while_its_http2_connection_takes_no_more_writes(socket_dir: Path) -> None:
+    path: Final = socket_dir / "provider.sock"
+    with _listening(path) as listener, _client_at(path, http2=True) as client:
+        peer: Final = _peer_that_stops_reading(listener)
+        due: Final = _due(time.monotonic() + _FAR_OFF)
+        _ = _on_a_daemon_thread(
+            lambda: call_due_by(
+                due, lambda: client.send(client.build_request("POST", _PROVIDER_URL, content=bytes(32 * 2**20)))
+            )
+        )
+        connection: Final = peer.result(timeout=5)
+        _ = threading.Event().wait(0.5)
+        cut: Final = _on_a_daemon_thread(due.cut)
+        cut_in_time: Final = concurrent.futures.wait((cut,), timeout=2).done
+        connection.shutdown(socket.SHUT_RDWR)
+        connection.close()
+
+        assert cut_in_time == {cut}
+        assert cut.exception() is None
+
+
 @pytest.mark.parametrize(
     ("ended_by", "cancelled"),
     ((("cut",), True), (("settle",), False), (("cut", "settle"), True)),

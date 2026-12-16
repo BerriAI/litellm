@@ -766,8 +766,13 @@ def _call_before(
             wakes.put(None)
 
     threading.Thread(target=contextvars.copy_context().run, args=(read,), daemon=True).start()
-    for wake in iter(functools.partial(_next_wake_before, wakes, due), None):
-        wake()
+    try:
+        for wake in iter(functools.partial(_next_wake_before, wakes, due), None):
+            wake()
+    except BaseException:
+        abandoned.set_result(None)
+        due.cut()
+        raise
     if answer.cancel() or (answer.exception() is not None and time.monotonic() >= due.at):
         abandoned.set_result(None)
         due.cut()
@@ -854,7 +859,25 @@ def _generator_read_from_first_output_sync(
         )
     except _FirstOutputReadAbandoned:
         raise first_output_expiry_sync(attempt, FirstOutputMissed(first_output)) from None
-    return _chunks_with_first(chunks, taken)
+    return _ChunksAfterFirstOutput(chunks=chunks, replayed=_chunks_with_first(chunks, taken))
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ChunksAfterFirstOutput:
+    chunks: Generator[object, None, None]
+    replayed: Iterator[object]
+
+    def __iter__(self) -> Iterator[object]:
+        return self
+
+    def __next__(self) -> object:
+        return next(self.replayed)
+
+    def close(self) -> None:
+        try:
+            close_if_supported(self.replayed)
+        finally:
+            self.chunks.close()
 
 
 def _chunks_with_first(model_response: Iterable[object], taken: _FirstChunk[Iterator[object]]) -> Iterator[object]:
