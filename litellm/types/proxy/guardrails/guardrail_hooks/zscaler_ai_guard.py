@@ -75,7 +75,7 @@ class ZscalerAIGuardStreamingParams(BaseModel):
         except ValidationError:
             context: Final = _VALIDATED_FIELD.validate_python(info.context)
             verbose_proxy_logger.warning(
-                "Zscaler AI Guard guardrail %s: ignoring %s=%.100r, which is not a valid value; the default applies",
+                "Zscaler AI Guard guardrail %s: ignoring %s=%.100r, which is not a valid value",
                 require_attributes(context, _ValidationContext, "get").get("guardrail_name") if context else None,
                 info.field_name,
                 value,
