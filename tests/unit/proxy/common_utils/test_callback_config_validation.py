@@ -277,6 +277,44 @@ def otel_v2_on(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     is_otel_v2_enabled.cache_clear()
 
 
+def _arize_project_entry(callback_type: str) -> dict[str, object]:
+    return {"callback_name": "arize", "callback_type": callback_type, "callback_vars": {"arize_project_name": "proj-a"}}
+
+
+@pytest.mark.usefixtures("otel_v2_on")
+class TestArizeProjectName:
+    @pytest.mark.parametrize("callback_name", ["langfuse", "langfuse_otel", "datadog", "arize_phoenix", None])
+    def test_a_project_on_a_non_arize_callback_is_rejected(self, callback_name: str | None) -> None:
+        error: Final = callback_config_error(callback_name, {"arize_project_name": "proj-a"})
+        assert error is not None and "arize_project_name" in error and "arize callback only" in error
+
+    @pytest.mark.parametrize("callback_type", ["success", "success_and_failure", None])
+    def test_a_project_is_accepted_on_an_arize_entry_that_exports_successes(self, callback_type: str | None) -> None:
+        assert callback_config_error("arize", {"arize_project_name": "proj-a"}, callback_type) is None
+
+    def test_a_failure_only_key_entry_rejects_the_project(self) -> None:
+        error: Final = logging_metadata_config_error({"logging": [_arize_project_entry("failure")]})
+        assert error is not None and "arize_project_name" in error and "failure" in error
+        assert logging_metadata_config_error({"logging": [_arize_project_entry("success")]}) is None
+
+    def test_a_second_entry_cannot_move_the_project_another_entry_holds(self) -> None:
+        stored: Final = [{"arize_api_key": "k1", "arize_space_id": "s1", "arize_project_name": "proj-a"}]
+        assert cross_entry_family_error({"arize_project_name": "proj-b"}, stored) is not None
+        assert cross_entry_family_error({"arize_project_name": "proj-a"}, stored) is None
+
+
+def test_a_project_is_rejected_while_otel_v2_is_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+
+    monkeypatch.delenv("LITELLM_OTEL_V2", raising=False)
+    is_otel_v2_enabled.cache_clear()
+    try:
+        error: Final = callback_config_error("arize", {"arize_project_name": "proj-a"})
+    finally:
+        is_otel_v2_enabled.cache_clear()
+    assert error is not None and "project selection" in error and "LITELLM_OTEL_V2" in error
+
+
 @pytest.mark.usefixtures("otel_v2_on")
 @pytest.mark.parametrize("callback_name", ["langfuse_otel", "arize", "weave_otel", "newrelic"])
 @pytest.mark.parametrize("value", ["no_content", "span_only"])

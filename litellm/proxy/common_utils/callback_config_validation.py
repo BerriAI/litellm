@@ -33,6 +33,7 @@ _LANGFUSE_OTEL_CALLBACK: Final = "langfuse_otel"
 _LANGFUSE_SPAN_SCOPE_VAR: Final = "langfuse_span_scope"
 _ARIZE_CALLBACK: Final = "arize"
 _ARIZE_OTLP_PROTOCOL_VAR: Final = "arize_otlp_protocol"
+_ARIZE_PROJECT_NAME_VAR: Final = "arize_project_name"
 _ARIZE_SAMPLING_RATE_VARS: Final[frozenset[str]] = frozenset(
     {"arize_success_sampling_rate", "arize_error_sampling_rate"}
 )
@@ -46,8 +47,10 @@ def callback_config_error(
         return mixpanel_v2_error
     if not callback_vars:
         return None
-    arize_error: Final = _arize_sampling_rate_error(callback_name, callback_vars) or _arize_otlp_protocol_error(
-        callback_name, callback_vars, callback_type
+    arize_error: Final = (
+        _arize_sampling_rate_error(callback_name, callback_vars)
+        or _arize_otlp_protocol_error(callback_name, callback_vars, callback_type)
+        or _arize_project_name_error(callback_name, callback_vars, callback_type)
     )
     if arize_error is not None:
         return arize_error
@@ -447,7 +450,6 @@ def _arize_otlp_protocol_error(
         return None
     if callback_name != _ARIZE_CALLBACK:
         return f"{_ARIZE_OTLP_PROTOCOL_VAR} applies to the {_ARIZE_CALLBACK} callback only, not {callback_name!r}"
-    from litellm.integrations.otel.model.config import is_otel_v2_enabled
     from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
         validate_arize_otlp_protocol_value,
     )
@@ -456,10 +458,26 @@ def _arize_otlp_protocol_error(
         validate_arize_otlp_protocol_value(value)
     except ValueError as e:
         return str(e)
+    return _arize_destination_setting_error(_ARIZE_OTLP_PROTOCOL_VAR, "transport selection", callback_type)
+
+
+def _arize_project_name_error(
+    callback_name: str | None, callback_vars: Mapping[str, str], callback_type: str | None = None
+) -> str | None:
+    if callback_vars.get(_ARIZE_PROJECT_NAME_VAR) is None:
+        return None
+    if callback_name != _ARIZE_CALLBACK:
+        return f"{_ARIZE_PROJECT_NAME_VAR} applies to the {_ARIZE_CALLBACK} callback only, not {callback_name!r}"
+    return _arize_destination_setting_error(_ARIZE_PROJECT_NAME_VAR, "project selection", callback_type)
+
+
+def _arize_destination_setting_error(variable_name: str, setting: str, callback_type: str | None) -> str | None:
     if callback_type == "failure":
-        return f"{_ARIZE_OTLP_PROTOCOL_VAR} needs callback_type 'success' or 'success_and_failure'; failure-only Arize callbacks export over the proxy's own Arize transport"
+        return f"{variable_name} needs callback_type 'success' or 'success_and_failure'; failure-only Arize callbacks export over the proxy's own Arize transport"
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+
     if not is_otel_v2_enabled():
-        return "Per-team Arize transport selection requires the proxy to run with LITELLM_OTEL_V2=true."
+        return f"Per-team Arize {setting} requires the proxy to run with LITELLM_OTEL_V2=true."
     return None
 
 
