@@ -136847,18 +136847,5 @@
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": true
-    },
-    "wandb/deepseek-ai/DeepSeek-V4.1-Flash-1214": {
-        "cache_read_input_token_cost": 6e-09,
-        "input_cost_per_token": 3e-07,
-        "litellm_provider": "wandb",
-        "max_input_tokens": 1049000,
-        "max_output_tokens": 1048576,
-        "mode": "chat",
-        "output_cost_per_token": 1.2e-06,
-        "source": "https://docs.wandb.ai/inference/models.md",
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_vision": true
     }
 }
