@@ -1398,11 +1398,16 @@ _BYOK: Final = MCPServer(
     "listing_on_record",
     [pytest.param(True, id="tools-list-on-this-worker"), pytest.param(False, id="tools-list-on-another-worker")],
 )
+@pytest.mark.parametrize(
+    "caches_invalidated_since",
+    [pytest.param(False, id="caches-kept"), pytest.param(True, id="server-caches-invalidated-since")],
+)
 async def test_a_tool_only_mcp_apps_sessions_were_listed_is_refused_to_a_call_without_the_ui_capability(
     monkeypatch: pytest.MonkeyPatch,
     server: MCPServer,
     served_to_the_model: EllipsisType | None,
     listing_on_record: bool,
+    caches_invalidated_since: bool,
 ) -> None:
     called_tools: Final[list[str]] = []
     manager: Final = MCPServerManager(
@@ -1426,6 +1431,8 @@ async def test_a_tool_only_mcp_apps_sessions_were_listed_is_refused_to_a_call_wi
         )
     finally:
         active_mcp_request_ctx_var.reset(token)
+    if caches_invalidated_since:
+        manager.invalidate_server_definition_caches(server.server_id)
 
     async def called_outside_an_mcp_session(name: str) -> CallToolResult:
         result: Final = await manager.call_tool(
