@@ -16398,14 +16398,13 @@ def test_completion_routes_split_every_provider_and_cost_map_model_the_way_the_i
     cases: Final = _route_cases()
 
     pairings: Final = {(_if_chain_route(*case), litellm_main._completion_route(*case)) for case in cases}
-    branches: Final = [branch for branch, _ in pairings]
-    routes: Final = [route for _, route in pairings]
+    branches: Final = {branch for branch, _ in pairings}
 
     assert len(cases) > 10_000
-    assert (None, None) in pairings
-    assert (len(set(branches)), len(set(routes))) == (len(pairings), len(pairings)), sorted(
-        (str(branch), getattr(route, "__name__", None)) for branch, route in pairings
-    )
+    assert None in branches
+    assert pairings == {
+        (branch, None if branch is None else getattr(litellm_main, f"_complete_{branch}")) for branch in branches
+    }
 
 
 class _FailureRecorder(CustomLogger):
