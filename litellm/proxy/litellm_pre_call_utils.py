@@ -47,6 +47,7 @@ from litellm.constants import (
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
     OTEL_SERVICE_NAME_METADATA_KEYS,
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
+    PREVIOUS_RESPONSE_IDS_METADATA_KEY,
     PROXY_STAMPED_AGENT_METADATA_KEYS,
     REDACTED_HEADER_VALUE,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
@@ -586,6 +587,9 @@ LITELLM_METADATA_ROUTES: Final = (
     "responses",
     "files",
     "interactions",
+    "/decisions",
+    "/systemone",
+    "/extraction",
 )
 
 CURSOR_CHAT_COMPLETIONS_ROUTE: Final = "/cursor/chat/completions"
@@ -688,6 +692,7 @@ _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
     SESSION_ID_INHERITED_METADATA_KEY,
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
+    PREVIOUS_RESPONSE_IDS_METADATA_KEY,
     "standard_logging_object",
     "litellm_roi_estimator",
     "proxy_server_request",
@@ -5615,6 +5620,7 @@ async def add_guardrails_from_policy_engine(
 _ANTHROPIC_API_HEADER_PROVIDERS: Final = ",".join(
     (
         LlmProviders.ANTHROPIC.value,
+        LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value,
         LlmProviders.BEDROCK.value,
         LlmProviders.BEDROCK_MANTLE.value,
         LlmProviders.VERTEX_AI.value,

@@ -4297,6 +4297,7 @@ class ProxyException(Exception):
         headers: dict[str, str] | None = None,
         openai_code: str | None = None,  # maps to 'code'  in openai
         provider_specific_fields: dict[str, object] | None = None,
+        keep_status: bool = False,
     ):
         self.message = str(message)
         super().__init__(self.message)
@@ -4313,7 +4314,7 @@ class ProxyException(Exception):
                     headers[k] = str(v)
         self.headers = headers or {}
         self.provider_specific_fields = provider_specific_fields
-        self.code = proxy_exception_status_code(self.message, self.code)
+        self.code = self.code if keep_status else proxy_exception_status_code(self.message, self.code)
 
     def to_dict(self) -> dict:
         """Converts the ProxyException instance to a dictionary."""

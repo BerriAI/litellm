@@ -1286,18 +1286,12 @@ def _responses_api_response_with_usage() -> ResponsesAPIResponse:
             {
                 "input_cost_per_token": 0.01,
                 "output_cost_per_token": 0.02,
-                "tiered_pricing": [
-                    {"range": [0, 128000], "input_cost_per_token": 0.0, "output_cost_per_token": 0.0}
-                ],
+                "tiered_pricing": [{"range": [0, 128000], "input_cost_per_token": 0.0, "output_cost_per_token": 0.0}],
             },
             0.0,
         ),
         (
-            {
-                "tiered_pricing": [
-                    {"range": [0, 128000], "input_cost_per_token": 0.0, "output_cost_per_token": 0.0}
-                ]
-            },
+            {"tiered_pricing": [{"range": [0, 128000], "input_cost_per_token": 0.0, "output_cost_per_token": 0.0}]},
             0.0,
         ),
     ],
@@ -1360,6 +1354,40 @@ def test_a_real_round_on_the_logging_object_a_cached_round_used_is_priced_at_the
     stamp_responses_usage_cost(real_round, logging_obj)
 
     assert getattr(real_round.usage, "cost", None) == pytest.approx(20 * 1e-6 + 60 * 2e-6)
+
+
+def test_streamed_usage_cost_prices_an_unpriced_azure_deployment_from_the_served_model_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.responses.streaming_iterator import stamp_responses_usage_cost
+
+    rates: Final = {"input_cost_per_token": 3e-6, "output_cost_per_token": 5e-6}
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "azure/served-stream-cost-2026-01-01",
+        {**rates, "litellm_provider": "azure", "mode": "responses"},
+    )
+    response: Final = _responses_api_response_with_usage().model_copy(update={"model": "team-suffixed-deployment"})
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="azure/team-suffixed-deployment",
+        messages=[],
+        stream=True,
+        call_type="responses",
+        start_time=1.0,
+        litellm_call_id="azure-served-model",
+        function_id="test",
+    )
+    logging_obj.optional_params = {}
+    logging_obj.litellm_params = {}
+    logging_obj.model_call_details["custom_llm_provider"] = "azure"
+
+    stamp_responses_usage_cost(response, logging_obj, {"x-ms-served-model": "served-stream-cost-2026-01-01"})
+
+    usage: Final = response.usage
+    assert usage is not None
+    assert getattr(usage, "cost", None) == pytest.approx(
+        usage.input_tokens * rates["input_cost_per_token"] + usage.output_tokens * rates["output_cost_per_token"]
+    )
 
 
 def test_stamp_responses_usage_cost_stamps_computed_cost():

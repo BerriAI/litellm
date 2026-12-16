@@ -93,8 +93,10 @@ from litellm.proxy.common_request_processing import (
     include_guardrail_response_requested,
     is_azure_model_router_request,
     open_sse_before_first_byte,
+    proxy_exception_from_http_exception,
     resolve_litellm_call_id,
     resolve_per_request_model_group_alias,
+    serialize_http_exception_detail,
     should_return_raw_model_name,
     sse_error_payload,
     ttft_keepalive_interval,
@@ -109,6 +111,7 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
     model_budget_spend_cache_key,
     team_member_budget_entity_id,
 )
+from litellm.proxy.litellm_pre_call_utils import reject_url_valued_destination
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.mcp.parked_stream_dispatch import IN_FLIGHT_ROUND
 from litellm.router import Router
@@ -3419,6 +3422,58 @@ class TestCommonRequestProcessingHelpers:
         assert plain.code == "429"
         assert plain.provider_specific_fields is None
 
+    async def test_url_valued_model_rejection_answers_its_readable_message_and_param(self) -> None:
+        with pytest.raises(HTTPException) as rejected:
+            reject_url_valued_destination("model", "https://internal.example/v1")
+
+        answered: Final = proxy_exception_from_http_exception(rejected.value, {})
+        assert answered.message.startswith("URL-valued 'model' is not allowed")
+        assert (answered.type, answered.param, answered.code) == ("invalid_request_error", "model", "400")
+        assert answered.provider_specific_fields == rejected.value.detail
+
+        streamed_status, streamed = sse_error_payload(rejected.value)
+        assert (streamed_status, streamed["message"], streamed["param"]) == (400, answered.message, "model")
+
+    @pytest.mark.parametrize(
+        ("detail", "message"),
+        [
+            ({"error": "invalid_request", "message": "Use api_base instead"}, "Use api_base instead"),
+            ({"error": "Violated tool policy", "message": "Tool(s) x are blocked by policy."}, "Violated tool policy"),
+            ({"error": "invalid_request"}, "invalid_request"),
+            ({"error": "invalid_request", "message": " "}, "invalid_request"),
+        ],
+    )
+    async def test_serialize_http_exception_detail_answers_message_only_beside_an_error_kind(
+        self, detail: dict[str, str], message: str
+    ) -> None:
+        assert serialize_http_exception_detail(detail) == (message, detail)
+
+    @pytest.mark.parametrize(("param", "answered_param"), [(" model ", "model"), ("None", None), ("", None)])
+    async def test_http_exception_detail_param_answers_trimmed_or_null(
+        self, param: str, answered_param: str | None
+    ) -> None:
+        rejected: Final = HTTPException(
+            status_code=400, detail={"error": "invalid_request", "message": "Bad field", "param": param}
+        )
+
+        assert proxy_exception_from_http_exception(rejected, {}).param == answered_param
+        assert sse_error_payload(rejected)[1]["param"] == answered_param
+
+    @pytest.mark.parametrize(
+        ("detail", "raised_status", "answered_status"),
+        [
+            ({"error": "capacity_exhausted", "message": "No deployments available for your team"}, 503, "503"),
+            ({"error": "tag_blocked", "message": "Not allowed to access model due to tags configuration"}, 403, "403"),
+            ({"error": "No deployments available for selected model"}, 503, "429"),
+        ],
+    )
+    async def test_http_exception_keeps_its_status_when_a_kind_carries_the_message(
+        self, detail: dict[str, str], raised_status: int, answered_status: str
+    ) -> None:
+        rejected: Final = HTTPException(status_code=raised_status, detail=detail)
+
+        assert proxy_exception_from_http_exception(rejected, {}).code == answered_status
+
     async def test_proxy_exception_from_route_error_helper(self) -> None:
         """The shared route error -> ProxyException conversion keeps the status an exception
         carries, never the OpenAI SDK's ``code`` field (``None`` on most litellm exceptions)."""
@@ -5412,6 +5467,54 @@ class TestHandleLLMApiExceptionDictDetail:
         assert "10.20.30.40" not in proxy_exc.message
         assert "/etc/litellm/secrets/db.yaml" not in proxy_exc.message
         assert "REDACTED" in proxy_exc.message
+
+    async def test_attribute_error_answers_a_redacted_message_without_the_bug_report_notice(self) -> None:
+        notice: Final = bug_report_notice(build_bug_report(RuntimeError("boom"), surface="sdk"))
+        exc: Final = AttributeError(
+            f"'NoneType' object has no attribute 'get' at http://10.12.0.7:8443 in /srv/app/handler.py\n{notice}"
+        )
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "400"
+        assert proxy_exc.message.startswith("Invalid request format: ")
+        assert "10.12.0.7" not in proxy_exc.message
+        assert "/srv/app/handler.py" not in proxy_exc.message
+        assert "REDACTED" in proxy_exc.message
+        assert ISSUE_URL_BASE not in proxy_exc.message
+
+    async def test_a_connection_error_caused_by_an_attribute_error_answers_400(self) -> None:
+        exc: Final = litellm.APIConnectionError(message="boom", llm_provider="openai", model="gpt-5.6-luna")
+        exc.__context__ = AttributeError("'str' object has no attribute 'get'")
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "400"
+        assert proxy_exc.message.startswith("Invalid request format: ")
+
+    async def test_a_rate_limit_raised_while_handling_an_attribute_error_keeps_its_429(self) -> None:
+        exc: Final = litellm.RateLimitError(message="slow down", llm_provider="openai", model="gpt-image-2.6-flare")
+        exc.__context__ = AttributeError("'NoneType' object has no attribute 'data'")
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "429"
+
+    async def test_a_status_the_response_cannot_use_keeps_the_attribute_error_400(self) -> None:
+        class StringStatusError(Exception):
+            status_code: Final = "429"
+
+        exc: Final = StringStatusError("boom")
+        exc.__context__ = AttributeError("'str' object has no attribute 'get'")
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "400"
+        assert proxy_exc.message.startswith("Invalid request format: ")
+
+    async def test_a_refusal_raised_while_handling_an_attribute_error_keeps_its_provider_fields(self) -> None:
+        exc: Final = litellm.ContentPolicyViolationError(
+            message="refused",
+            model="gpt-image-2.6-flare",
+            llm_provider="openai",
+            provider_specific_fields={"moderation_categories": ["violence"]},
+        )
+        exc.__context__ = AttributeError("'NoneType' object has no attribute 'data'")
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "400"
+        assert proxy_exc.provider_specific_fields == {"moderation_categories": ["violence"]}
 
     async def test_already_normalized_proxy_exception_is_honored(self):
         """A ProxyException raised mid-request (e.g. a guardrail block) is already
@@ -13155,7 +13258,7 @@ class TestStreamingClientDisconnectBilling:
         ],
     )
     @pytest.mark.asyncio
-    async def test_router_stream_keeps_each_choice_finish_reason_held_on_its_content_frame(
+    async def test_router_stream_holds_only_the_closing_choice_finish_reason_and_bills_every_choice_its_own(
         self,
         frames: tuple[tuple[tuple[int, str, str | None], ...], ...],
         expected: Mapping[int, str],
@@ -13170,7 +13273,9 @@ class TestStreamingClientDisconnectBilling:
         stream_iter: Final = routed.__aiter__()
         delivered: Final = [await stream_iter.__anext__() for _ in frames]
         delivered_choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in delivered))
-        assert [choice.finish_reason for choice in delivered_choices] == [None] * sum(map(len, frames))
+        assert [(choice.index, choice.finish_reason) for choice in delivered_choices] == [
+            (index, None if index == 0 else finish_reason) for index, _, finish_reason in chain.from_iterable(frames)
+        ]
 
         billed: Final = await _bill_partial_streamed_spend_on_disconnect(
             {"litellm_logging_obj": routed.logging_obj}, routed
@@ -17683,6 +17788,33 @@ async def test_handle_llm_api_exception_forwards_provider_headers_on_http_status
 
     assert exc_info.value.headers is not None
     assert exc_info.value.headers["llm_provider-x-amzn-requestid"] == "req-passthrough-500"
+
+
+@pytest.mark.asyncio
+async def test_an_http_status_errors_body_reaches_the_client_without_internal_addresses():
+    import httpx
+
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    request: Final = httpx.Request("POST", "https://guardrail.example.com/v1/scan")
+    response: Final = httpx.Response(
+        status_code=503,
+        content=b'{"vendor_error": "backend 10.9.8.7 down, see /srv/guard/app.py"}',
+        request=request,
+    )
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+
+    with pytest.raises(HTTPException) as exc_info:
+        await ProxyBaseLLMRequestProcessing(data={})._handle_llm_api_exception(
+            e=httpx.HTTPStatusError("down", request=request, response=response),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+            proxy_logging_obj=proxy_logging_obj,
+        )
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == {"error": '{"vendor_error": "backend REDACTED down, see REDACTED"}'}
 
 
 @pytest.mark.asyncio

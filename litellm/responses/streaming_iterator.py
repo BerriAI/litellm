@@ -116,7 +116,7 @@ from litellm.types.responses.streaming_websocket import (
     ResponsesWsTurnHistory,
     ResponsesWsTurnTokenReserver,
 )
-from litellm.types.utils import CallTypes, ModelResponse
+from litellm.types.utils import CallTypes, LlmProviders, ModelResponse
 from litellm.utils import (
     async_post_call_success_deployment_hook,
     get_base_model_from_metadata,
@@ -726,7 +726,7 @@ class BaseResponsesAPIStreamingIterator:
             else event.model_copy(update={"response": billed_response})
         )
         self.completed_response = terminal_chunk
-        stamp_responses_usage_cost(billed_response, self.logging_obj)
+        stamp_responses_usage_cost(billed_response, self.logging_obj, self._raw_response_headers)
 
         if chunk_type == ResponsesAPIStreamEvents.RESPONSE_FAILED:
             self._handle_logging_failed_response()
@@ -1383,7 +1383,7 @@ class BaseResponsesAPIStreamingIterator:
                 "output": _partial_output_items(self._generated_content),
             }
         )
-        stamp_responses_usage_cost(partial, self.logging_obj)
+        stamp_responses_usage_cost(partial, self.logging_obj, self._raw_response_headers)
         return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
 
     @property
@@ -2393,7 +2393,9 @@ def _estimate_usage_safely(
 
 
 def stamp_responses_usage_cost(
-    response_obj: ResponsesAPIResponse | None, logging_obj: LiteLLMLoggingObj | None
+    response_obj: ResponsesAPIResponse | None,
+    logging_obj: LiteLLMLoggingObj | None,
+    provider_headers: Mapping[str, str] | None = None,
 ) -> None:
     """The terminal response's ``usage.cost`` is the bill litellm writes to the spend row. It is priced on a copy
     shaped the way the success handler shapes the spend row's result (the reported ``usage.cost`` in the
@@ -2409,10 +2411,13 @@ def stamp_responses_usage_cost(
     priced: Final = response_obj.model_copy(
         update={"usage": ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)}
     )
-    priced.hidden_params = {}
-    set_response_cost_in_hidden_params(
-        priced, provider_reported_usage_cost(usage_obj, logging_obj.model_call_details.get("custom_llm_provider"))
-    )
+    custom_llm_provider: Final = logging_obj.model_call_details.get("custom_llm_provider")
+    reported: Final = provider_reported_usage_cost(usage_obj, custom_llm_provider)
+    if custom_llm_provider == LlmProviders.EMPIRIOLABS.value and reported is not None:
+        priced.hidden_params = {UPSTREAM_USAGE_COST: reported}
+    else:
+        priced.hidden_params = {"headers": {**provider_headers}} if provider_headers else {}
+        set_response_cost_in_hidden_params(priced, reported)
     try:
         bill: Final = logging_obj.response_cost_calculator(result=priced)
     except Exception:  # noqa: BLE001  # a pricing failure leaves the client usage as the upstream sent it
@@ -2424,7 +2429,7 @@ def stamp_responses_usage_cost(
         or isinstance(usage_obj.cost, (int, float))
         or (bill == 0 and logging_obj.is_usage_explicitly_free(priced))
     ):
-        stamp_litellm_bill_on_usage(response_obj, usage_obj, float(bill))
+        stamp_litellm_bill_on_usage(response_obj, usage_obj, float(bill), custom_llm_provider)
 
 
 def opening_item_payload(payload: Mapping[str, object]) -> Mapping[str, object]:
