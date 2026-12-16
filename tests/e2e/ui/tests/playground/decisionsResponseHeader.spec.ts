@@ -65,6 +65,7 @@ const test = base.extend<{ decisionsModel: string }>({
           api_base: MOCK_LLM_BASE,
           api_key: "fake-key",
         },
+        model_info: { mode: "decisions" },
       },
     });
     expect(
