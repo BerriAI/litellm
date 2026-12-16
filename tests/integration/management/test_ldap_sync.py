@@ -3,6 +3,8 @@
 One sync run per proxy. Proxy A uses only the original `ldap_sync` keys and covers nested groups (including a
 cycle, a group reached by two paths, and a nested group outside the group base), member lists served in 1,500-value
 ranges, and a ranged group whose second range fails. Proxy B turns on provisioning for members with no LiteLLM user.
+Proxy C runs at the shortest interval, where a ranged group too slow to read within the time budget must not hold
+back the other groups.
 """
 
 import os
@@ -44,6 +46,17 @@ SELECTED: Final = (
 SYNC_SECONDS: Final = 240
 SETTLE_SECONDS: Final = 15
 GATE_SECONDS: Final = 120
+BUDGET_BIG: Final = "ldap-budget-big"
+BUDGET_SMALL: Final = "ldap-budget-small"
+BUDGET_MEMBERS: Final = tuple(f"budget-{index:02d}" for index in range(60))
+KEEPERS: Final = ("keeper-1", "keeper-2")
+# interval_minutes 5 gives the shortest read budget, (5 * 60 - 1) / 2 = 149.5 s, and a 74 s directory timeout. Eleven
+# range reads of 20 s each stay under the timeout but add up to 220 s, so the big group always outlasts the budget.
+BUDGET_RANGE_SIZE: Final = 5
+SLOW_RANGE_SECONDS: Final = 20.0
+TEAM_KEYS_SQL: Final = """
+SELECT token FROM "LiteLLM_VerificationToken" WHERE team_id = %s
+"""
 SEED_USERS_SQL: Final = """
 INSERT INTO "LiteLLM_UserTable" (user_id, user_role, models)
 SELECT user_id, 'internal_user', ARRAY[]::text[] FROM unnest(string_to_array(%s, ',')) AS user_id
@@ -123,6 +136,12 @@ PROVISIONING_DIRECTORY: Final = (
     _person("dave", ("description", "disabled")),
     _group("ldap-new-joiners", (_person_dn("carol"), _person_dn("dave"))),
 )
+BUDGET_DIRECTORY: Final = (
+    *CONTAINERS,
+    *(_person(uid) for uid in ("erin", *BUDGET_MEMBERS)),
+    _group(BUDGET_BIG, tuple(_person_dn(uid) for uid in BUDGET_MEMBERS)),
+    _group(BUDGET_SMALL, (_person_dn("erin"),)),
+)
 SHARED_SETTINGS: Final[Mapping[str, JsonValue]] = MappingProxyType(
     {
         "enabled": True,
@@ -148,6 +167,9 @@ PROVISIONING_SETTINGS: Final[Mapping[str, JsonValue]] = MappingProxyType(
         "provision_users": True,
         "provision_filter": "(!(description=disabled))",
     }
+)
+BUDGET_SETTINGS: Final[Mapping[str, JsonValue]] = MappingProxyType(
+    {**SHARED_SETTINGS, "interval_minutes": 5, "group_filter": f"(|(cn={BUDGET_BIG})(cn={BUDGET_SMALL}))"}
 )
 
 
@@ -190,6 +212,13 @@ class SyncedDirectory:
     proxy: Gateway
     peer: LDAPPeer
     broken_roster_before_sync: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetedDirectory:
+    proxy: Gateway
+    big_roster_before_sync: frozenset[str]
+    big_keys_before_sync: frozenset[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,6 +293,32 @@ def _seed_users(proxy: Gateway, user_ids: tuple[str, ...]) -> None:
     assert seeded == [{"users": len(user_ids)}], seeded
 
 
+def _seed_team(proxy: Gateway, team_id: str, user_ids: tuple[str, ...]) -> frozenset[str]:
+    proxy.post(
+        "/team/new",
+        {
+            "team_id": team_id,
+            "team_alias": team_id,
+            "members_with_roles": [{"role": "user", "user_id": user_id} for user_id in user_ids],
+        },
+    )
+    roster: Final = _members(proxy, team_id)
+    assert roster is not None and roster >= frozenset(user_ids), roster
+    return roster
+
+
+def _team_keys(proxy: Gateway, team_id: str) -> frozenset[str]:
+    return frozenset(str(row["token"]) for row in proxy.rows(TEAM_KEYS_SQL, (team_id,)))
+
+
+def _small_team_reconciled(members: frozenset[str] | None) -> bool:
+    return members is not None and "erin" in members and "frank" not in members
+
+
+def _big_team_state(budgeted: BudgetedDirectory) -> tuple[frozenset[str] | None, bool]:
+    return _members(budgeted.proxy, BUDGET_BIG), _team_keys(budgeted.proxy, BUDGET_BIG) == budgeted.big_keys_before_sync
+
+
 def _searches(requests: tuple[LDAPRequest, ...], text: str) -> tuple[LDAPRequest, ...]:
     return tuple(request for request in requests if request.operation == "search" and request.mentions(text))
 
@@ -320,6 +375,38 @@ def synced(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -
             lambda: _members(proxy, "ldap-direct"), lambda members: members == {"alice", "bob"}, seconds=SYNC_SECONDS
         )
         yield SyncedDirectory(proxy, peer, broken_roster)
+
+
+@pytest.fixture(scope="module")
+def budgeted(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[BudgetedDirectory]:
+    directory: Final = tmp_path_factory.mktemp("ldap-sync-budget")
+    with (
+        LDAPPeer(
+            directory,
+            BUDGET_DIRECTORY,
+            bind_dn=BIND_DN,
+            bind_password=BIND_PASSWORD,
+            range_size=BUDGET_RANGE_SIZE,
+            gate_base=GROUPS,
+            slow_bases=MappingProxyType({_group_dn(BUDGET_BIG): SLOW_RANGE_SECONDS}),
+        ) as peer,
+        owned_proxy(
+            session_gateway,
+            directory,
+            {},
+            config=_config(directory, peer, BUDGET_SETTINGS),
+            state=OwnedState.PRIVATE,
+        ) as proxy,
+    ):
+        _seed_users(proxy, ("erin", "frank", *KEEPERS, *BUDGET_MEMBERS))
+        _seed_team(proxy, BUDGET_SMALL, ("frank",))
+        big_roster: Final = _seed_team(proxy, BUDGET_BIG, KEEPERS)
+        proxy.post("/key/generate", {"team_id": BUDGET_BIG, "user_id": KEEPERS[0]})
+        big_keys: Final = _team_keys(proxy, BUDGET_BIG)
+        assert len(big_keys) == 1, len(big_keys)
+        peer.wait_for_gate(GATE_SECONDS)
+        peer.open_gate()
+        yield BudgetedDirectory(proxy, big_roster, big_keys)
 
 
 @pytest.fixture(scope="module")
@@ -411,3 +498,16 @@ def test_provision_filter_keeps_an_excluded_member_out(provisioning: Booted | Bo
     assert "carol" in users and "dave" not in users, sorted(users)
     difference: Final = _difference(roster, frozenset({"carol"}))
     assert difference is None, f"team ldap-new-joiners: {difference}"
+
+
+def test_group_too_slow_for_the_read_budget_fails_alone(budgeted: BudgetedDirectory) -> None:
+    small: Final = eventually(
+        lambda: _members(budgeted.proxy, BUDGET_SMALL),
+        _small_team_reconciled,
+        seconds=SYNC_SECONDS,
+        return_last_on_timeout=True,
+    )
+    assert _small_team_reconciled(small), f"{BUDGET_SMALL} lists {sorted(small or ())}, erin should replace frank"
+    unchanged: Final = (budgeted.big_roster_before_sync, True)
+    big: Final = held(lambda: _big_team_state(budgeted), lambda state: state == unchanged, holding=5)
+    assert big == unchanged, big

@@ -51,6 +51,7 @@ from tests.integration._support.tls import server_context, write_self_signed_cer
 PAGED_RESULTS: Final = "1.2.840.113556.1.4.319"
 SCOPES: Final = MappingProxyType({0: "base", 1: "one", 2: "subtree"})
 FILTER_DEPTH: Final = 8
+NO_DELAYS: Final[Mapping[str, float]] = MappingProxyType({})
 
 NormalizedDN: TypeAlias = tuple[tuple[str, str], ...]
 Key = TypeVar("Key")
@@ -282,7 +283,8 @@ async def _read_message(reader: asyncio.StreamReader) -> bytes | None:
 
 class LDAPPeer:
     """An LDAPS server over an in-memory directory that answers like Active Directory: simple paged results,
-    and incremental retrieval (`member;range=low-high`) for any attribute with more values than `range_size`."""
+    and incremental retrieval (`member;range=low-high`) for any attribute with more values than `range_size`.
+    `slow_bases` delays every answer to a search of that base by the given seconds, on top of `latency_seconds`."""
 
     def __init__(
         self,
@@ -295,6 +297,7 @@ class LDAPPeer:
         latency_seconds: float = 0.0,
         failing_range_reads: Iterable[str] = (),
         gate_base: str | None = None,
+        slow_bases: Mapping[str, float] = NO_DELAYS,
     ) -> None:
         self.ca_cert_path, key_path = write_self_signed_cert(directory, ("localhost", "127.0.0.1"))
         self.port: Final = allocate_port()
@@ -305,6 +308,7 @@ class LDAPPeer:
         self._latency_seconds: Final = latency_seconds
         self._failing_range_reads: Final = frozenset(normalized_dn(dn) for dn in failing_range_reads)
         self._gate_base: Final = None if gate_base is None else normalized_dn(gate_base)
+        self._slow_bases: Final = MappingProxyType({normalized_dn(dn): delay for dn, delay in slow_bases.items()})
         self._gate_reached: Final = threading.Event()
         self._gate_open: Final = asyncio.Event()
         self._gated = False
@@ -384,6 +388,7 @@ class LDAPPeer:
             self._gated = True
             self._gate_reached.set()
             await self._gate_open.wait()
+        await asyncio.sleep(self._slow_bases.get(base, 0.0))
         if base in self._failing_range_reads and any(";range=" in selector.lower() for selector in attributes):
             return _done(message_id, RESULT_OPERATIONS_ERROR)
         scoped: Final = _scoped(self._index, base, request["scope"])
