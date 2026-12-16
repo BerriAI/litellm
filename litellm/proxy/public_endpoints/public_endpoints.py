@@ -5,6 +5,7 @@ import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from functools import cache
 from importlib.resources import files
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
 
 from fastapi import APIRouter, HTTPException, Request
@@ -16,7 +17,6 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.get_blog_posts import (
     BlogPostsResponse,
     GetBlogPosts,
-    get_blog_posts,
 )
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.offline_mode import is_offline_mode
@@ -25,6 +25,14 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.db.health_check_latest import latest_by_model_name
 from litellm.proxy.deps.repositories import PluginUploadRepositoryDep
+from litellm.proxy.public_endpoints.model_hub_rows import (
+    HubRow,
+    ModelGroupRow,
+    NoModelsConfigured,
+    PassThroughRow,
+    published_hub_rows,
+)
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.utils import get_custom_url
 from litellm.repositories.plugin_publication import read_plugin_publisher, read_plugin_review
 from litellm.repositories.table_repositories import ClaudeCodePluginRepository
@@ -153,7 +161,6 @@ _ENDPOINT_METADATA: Final[Mapping[str, Mapping[str, str]]] = {
         "label": "Video Generations",
         "endpoint": "/videos/generations",
     },
-    "assistants": {"label": "Assistants", "endpoint": "/assistants"},
     "fine_tuning": {"label": "Fine Tuning", "endpoint": "/fine_tuning/jobs"},
     "text_completion": {"label": "Text Completion", "endpoint": "/completions"},
     "realtime": {"label": "Realtime", "endpoint": "/realtime"},
@@ -276,45 +283,52 @@ def _agent_create_fields() -> tuple[AgentCreateInfo, ...]:
     response_model=list[ModelGroupInfoProxy],
 )
 async def public_model_hub():
-    import litellm
-    from litellm.proxy.health_endpoints._health_endpoints import (
-        convert_health_check_to_dict,
-    )
-    from litellm.proxy.proxy_server import (
-        get_model_group_info,
-        llm_router,
-        prisma_client,
-    )
-
-    if llm_router is None:
+    rows: Final = published_hub_rows()
+    if isinstance(rows, NoModelsConfigured):
         raise HTTPException(status_code=400, detail=CommonProxyErrors.no_llm_router.value)
 
-    model_groups: list[ModelGroupInfoProxy] = []
-    if litellm.public_model_groups is not None:
-        model_groups = get_model_group_info(  # rebind-ok: pre-existing rebinding on a rename-only line
-            llm_router=llm_router,
-            all_models_str=litellm.public_model_groups,
-            model_group=None,
+    health_checks_map: Final = await _legacy_health_checks()
+    return [_with_legacy_health(row, health_checks_map) for row in rows]
+
+
+async def _legacy_health_checks() -> Mapping[str, Mapping[str, object]]:
+    from litellm.proxy.proxy_server import prisma_client
+
+    if prisma_client is None:
+        return MappingProxyType({})
+    try:
+        latest_checks: Final = await prisma_client.get_all_latest_health_checks()
+        return MappingProxyType(
+            {
+                model_name: MappingProxyType(
+                    {
+                        "status": check.status,
+                        "response_time_ms": check.response_time_ms,
+                        "checked_at": check.checked_at.isoformat() if check.checked_at else None,
+                    }
+                )
+                for model_name, check in latest_by_model_name(latest_checks).items()
+            }
         )
+    except Exception:
+        return MappingProxyType({})
 
-    # Fetch health check information if available
-    health_checks_map: Final = {}
-    if prisma_client is not None:
-        try:
-            latest_checks: Final = await prisma_client.get_all_latest_health_checks()
-            for model_name, check in latest_by_model_name(latest_checks).items():
-                health_checks_map[model_name] = convert_health_check_to_dict(check)
-        except Exception:
-            pass
 
-    for model_group in model_groups:
-        health_info = health_checks_map.get(model_group.model_group)
-        if health_info:
-            model_group.health_status = health_info.get("status")
-            model_group.health_response_time = health_info.get("response_time_ms")
-            model_group.health_checked_at = health_info.get("checked_at")
-
-    return model_groups
+def _with_legacy_health(row: HubRow, health_checks_map: Mapping[str, Mapping[str, object]]) -> ModelGroupInfoProxy:
+    match row:
+        case PassThroughRow():
+            return row.info
+        case ModelGroupRow():
+            health_info: Final = health_checks_map.get(row.info.model_group)
+            if not health_info:
+                return row.info
+            return row.info.model_copy(
+                update={
+                    "health_status": health_info.get("status"),
+                    "health_response_time": health_info.get("response_time_ms"),
+                    "health_checked_at": health_info.get("checked_at"),
+                }
+            )
 
 
 @router.get(
@@ -393,7 +407,7 @@ async def public_skill_hub(uploads: PluginUploadRepositoryDep):
         counts: Final[Mapping[str, int]] = (
             await uploads.download_counts(tuple(plugin.id for plugin in plugins)) if uploads else {}
         )
-        items: Final = []
+        items: Final[list[PluginListItem]] = []
         for plugin in plugins:
             raw = plugin.manifest_json or {}
             manifest = json.loads(raw) if isinstance(raw, str) else raw
@@ -467,6 +481,7 @@ async def get_supported_providers() -> list[str]:
 
 @router.get(
     "/public/providers/fields",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["public", "providers"],
     response_model=list[ProviderCreateInfo],
 )
@@ -483,6 +498,7 @@ async def get_provider_fields() -> tuple[ProviderCreateInfo, ...]:
 
 @router.get(
     "/public/complexity_router/scorer_defaults",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["public", "auto router"],
     response_model=ComplexityScorerDefaults,
 )
@@ -513,6 +529,7 @@ async def get_public_fuse_presets() -> FusePresetCatalog:
 
 @router.get(
     "/public/litellm_model_cost_map",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["public", "model management"],
 )
 async def get_litellm_model_cost_map(catalog_only: bool = False):
@@ -544,12 +561,32 @@ async def get_litellm_blog_posts() -> BlogPostsResponse:
 
     Fetches the docs RSS feed with a 1-hour in-process cache.
     Falls back to the bundled local backup on any failure.
+    Returns no posts and fetches nothing when the deployment sets ``disable_blog_posts``.
     """
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import blog_posts_disabled
+
     try:
-        return BlogPostsResponse(posts=get_blog_posts(url=litellm.blog_posts_url))
+        if await blog_posts_disabled():
+            return BlogPostsResponse(posts=())
+        return BlogPostsResponse(
+            posts=await GetBlogPosts.aget_blog_posts(
+                url=litellm.blog_posts_url, fetch=_fetch_remote_bytes, refresh_allowed=_blog_feed_allowed
+            )
+        )
     except Exception as e:
         verbose_logger.warning("LiteLLM: get_litellm_blog_posts endpoint fallback triggered: %s", str(e))
         return BlogPostsResponse(posts=GetBlogPosts.load_local_blog_posts())
+
+
+async def _blog_feed_allowed() -> bool:
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import blog_posts_disabled, forget_cached_ui_settings
+
+    if await blog_posts_disabled():
+        return False
+    if not await blog_posts_disabled(from_primary=True):
+        return True
+    forget_cached_ui_settings()
+    return False
 
 
 _AUTOROUTER_PRESETS_ADAPTER: Final = TypeAdapter(dict[str, AutoRouterPresetRecord])
@@ -622,6 +659,7 @@ async def get_autorouter_presets(
 
 @router.get(
     "/public/autorouter_presets",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["public", "auto router"],
     response_model=dict[str, AutoRouterPresetRecord],
 )
@@ -657,6 +695,7 @@ async def get_supported_endpoints() -> SupportedEndpointsResponse:
 
 @router.get(
     "/public/agents/fields",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["public", "[beta] Agents"],
     response_model=list[AgentCreateInfo],
 )
