@@ -2027,16 +2027,50 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("spoken", "expected"),
+        ("text", "spoken", "old", "new", "expected"),
         [
-            (["the", "code", "is", "safe@#$%", "now"], ["the", "code", "is", "", "now"]),
-            (["the", "code", "is", "safe", "@#$%now"], ["the", "code", "is", "safe", ""]),
+            (
+                "the code is safe @#$% now",
+                ["the", "code", "is", "safe@#$%", "now"],
+                "@#$%",
+                "[SECRET]",
+                ["the", "code", "is", "safe[SECRET]", "now"],
+            ),
+            (
+                "the code is safe @#$% now",
+                ["the", "code", "is", "safe", "@#$%now"],
+                "@#$%",
+                "[SECRET]",
+                ["the", "code", "is", "safe", "[SECRET]now"],
+            ),
+            (
+                "the code is safe now @#$%",
+                ["the", "code", "is", "safe@#$%", "now"],
+                "@#$%",
+                "[SECRET]",
+                ["the", "code", "is", "safe", "now"],
+            ),
+            (
+                "the code is safe @#$% now",
+                ["the", "code", "is", "safe@#", "$%now"],
+                "@#$%",
+                "[SECRET]",
+                ["the", "code", "is", "safe", "now"],
+            ),
+            (
+                "pick up bread ; then go",
+                ["pick", "up", "bread;", "then", "go"],
+                ";",
+                ",",
+                ["pick", "up", "bread,", "then", "go"],
+            ),
+            ("a ; b ; c", ["a;", "b;", "c"], "a ; b", "a , b", ["a,", "b;", "c"]),
         ],
     )
-    async def test_a_masked_symbol_glued_to_a_kept_word_blanks_only_that_word(
-        self, spoken: list[str], expected: list[str]
+    async def test_a_changed_symbol_glued_to_a_kept_word_carries_the_change_and_keeps_the_word(
+        self, text: str, spoken: list[str], old: str, new: str, expected: list[str]
     ):
-        class FirstTextOnlySecretMask(CustomGuardrail):
+        class FirstTextOnlyReplace(CustomGuardrail):
             async def apply_guardrail(
                 self,
                 inputs: GenericGuardrailAPIInputs,
@@ -2044,19 +2078,42 @@ class TestPIIMaskingScenario:
                 input_type: Literal["request", "response"],
                 logging_obj: LiteLLMLoggingObj | None = None,
             ) -> GenericGuardrailAPIInputs:
-                return {"texts": [inputs["texts"][0].replace("@#$%", "[SECRET]")]}
+                return {"texts": [inputs["texts"][0].replace(old, new)]}
 
         response: Final = TranscriptionResponse(
-            text="the code is safe @#$% now",
+            text=text,
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
         result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
-            response, FirstTextOnlySecretMask(guardrail_name="first_text_glued_symbol")
+            response, FirstTextOnlyReplace(guardrail_name="first_text_glued_symbol")
         )
 
-        assert result.text == "the code is safe [SECRET] now"
+        assert result.text == text.replace(old, new)
         assert [word["word"] for word in result.words] == expected
+
+    @pytest.mark.asyncio
+    async def test_a_punctuation_rewrite_keeps_the_word_glued_to_it_in_a_segment(self):
+        class FirstTextOnlyRewrite(CustomGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                return {"texts": [inputs["texts"][0].replace(";", ",")]}
+
+        response: Final = TranscriptionResponse(
+            text="pick up bread ; then go",
+            segments=[{"id": 0, "start": 0.0, "end": 2.0, "text": " pick up bread; then go"}],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlyRewrite(guardrail_name="first_text_punctuation_rewrite")
+        )
+
+        assert [segment["text"] for segment in result.segments] == [" pick up bread, then go"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

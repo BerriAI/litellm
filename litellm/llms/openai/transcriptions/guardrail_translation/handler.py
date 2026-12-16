@@ -12,7 +12,7 @@ from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from difflib import SequenceMatcher
-from itertools import accumulate, chain, groupby, islice, pairwise
+from itertools import accumulate, chain, groupby, islice, pairwise, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -520,26 +520,65 @@ def _glues_a_symbol(copy: str, original: str, symbols: frozenset[str]) -> bool:
     return any(copy.count(symbol) > original.count(symbol) for symbol in symbols)
 
 
-def _carried_equal(
-    copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...], symbols: frozenset[str]
-) -> tuple[str, ...]:
-    carried: Final = copies if originals == changes else tuple(map(_carried_token, copies, originals, changes))
+def _symbol_run(originals: tuple[str, ...], changes: tuple[str, ...], indexes: range) -> tuple[tuple[str, str], ...]:
     return tuple(
-        "" if _glues_a_symbol(copy, original, symbols) else token
-        for token, copy, original in zip(carried, copies, originals)
+        takewhile(
+            lambda pair: not _letters_and_digits((pair[0],)), ((originals[index], changes[index]) for index in indexes)
+        )
     )
 
 
+def _glue_changes(runs: Iterator[tuple[tuple[str, str], ...]]) -> Mapping[str, str]:
+    return MappingProxyType(
+        {"".join(original for original, _ in run): "".join(change for _, change in run) for run in runs}
+    )
+
+
+def _symbol_glue(glue: str, glue_changes: Mapping[str, str], symbol_characters: frozenset[str]) -> str:
+    if glue in glue_changes:
+        return glue_changes[glue]
+    return "".join(character for character in glue if character not in symbol_characters)
+
+
+def _glue_around(
+    originals: tuple[str, ...], changes: tuple[str, ...], index: int
+) -> tuple[Mapping[str, str], Mapping[str, str]]:
+    before: Final = _symbol_run(originals, changes, range(index - 1, -1, -1))
+    after: Final = _symbol_run(originals, changes, range(index + 1, len(originals)))
+    return (
+        _glue_changes(before[:width][::-1] for width in range(1, len(before) + 1)),
+        _glue_changes(after[:width] for width in range(1, len(after) + 1)),
+    )
+
+
+def _reglued(
+    copy: str, original: str, glue: tuple[Mapping[str, str], Mapping[str, str]], symbols: frozenset[str]
+) -> str | None:
+    copy_lead, copy_trail = _punctuation_around(copy)
+    original_lead, original_trail = _punctuation_around(original)
+    if not (copy_lead.endswith(original_lead) and copy_trail.startswith(original_trail)):
+        return None if _glues_a_symbol(copy, original, symbols) else copy
+    before, after = glue
+    lead_glue: Final = copy_lead.removesuffix(original_lead)
+    trail_glue: Final = copy_trail.removeprefix(original_trail)
+    symbol_characters: Final = frozenset("".join(symbols))
+    return (
+        _symbol_glue(lead_glue, before, symbol_characters)
+        + copy[len(lead_glue) : len(copy) - len(trail_glue)]
+        + _symbol_glue(trail_glue, after, symbol_characters)
+    )
+
+
+def _carried_word(
+    copy: str, originals: tuple[str, ...], changes: tuple[str, ...], index: int, symbols: frozenset[str]
+) -> str:
+    reglued: Final = _reglued(copy, originals[index], _glue_around(originals, changes, index), symbols)
+    return "" if reglued is None else _carried_token(reglued, originals[index], changes[index])
+
+
 def _carried_span(
-    tag: str,
-    copies: tuple[str, ...],
-    originals: tuple[str, ...],
-    changes: tuple[str, ...],
-    masked: frozenset[str],
-    symbols: frozenset[str],
+    copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...], masked: frozenset[str]
 ) -> tuple[str, ...]:
-    if tag == "equal":
-        return _carried_equal(copies, originals, changes, symbols)
     if _spelled_alike(copies, originals):
         return _resplit_span(copies, originals, changes, masked)
     if originals == changes:
@@ -662,7 +701,11 @@ def _carried_opcode(
     tag, i1, i2, j1, j2 = opcode
     if j1 == j2 and _exposes_a_change(copies[i1:i2], originals, changes, j1):
         return tuple("" for _ in copies[i1:i2])
-    return _carried_span(tag, copies[i1:i2], originals[j1:j2], changes[j1:j2], masked, symbols)
+    if tag != "equal":
+        return _carried_span(copies[i1:i2], originals[j1:j2], changes[j1:j2], masked)
+    return tuple(
+        _carried_word(copy, originals, changes, index, symbols) for index, copy in enumerate(copies[i1:i2], j1)
+    )
 
 
 def _carried_text(copy: str, originals: tuple[str, ...], changes: tuple[str, ...]) -> str:
