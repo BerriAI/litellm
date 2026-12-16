@@ -1217,6 +1217,28 @@ def test_guardrail_whose_mislabeled_plugin_file_defines_another_named_detector_k
     assert guardrail.redact_text(f"{token} oaix_12345678") == "[REDACTED] [REDACTED]"
 
 
+def test_guardrail_entry_giving_the_bundled_path_keeps_the_bundled_detector_its_own_file_also_defines(
+    tmp_path: Path,
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="bundled-path-and-own-copy",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [
+                {
+                    "name": "OpenAIApiKeyDetector",
+                    "path": secret_detection._BUNDLED_PLUGIN_PATHS["OpenAIApiKeyDetector"],
+                },
+                {"name": "OwnDetector", "path": _own_plugin_file(tmp_path, "OpenAIApiKeyDetector", "Own OpenAI")},
+            ]
+        },
+    )
+
+    assert guardrail.redact_text(f"api_key: {OPENAI_KEY}") == "api_key: [REDACTED]"
+
+
 def test_guardrail_imports_its_own_plugin_file_once(tmp_path: Path) -> None:
     get_mapping_from_secret_type_to_class.cache_clear()
     imports: Final = tmp_path / "imports.log"

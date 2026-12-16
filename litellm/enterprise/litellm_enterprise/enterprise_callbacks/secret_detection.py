@@ -481,10 +481,17 @@ _BUNDLED_PLUGIN_PATHS: Final = MappingProxyType(
 def _with_plugin_path(
     plugin: Mapping[str, JsonValue], own_classes: Mapping[str, frozenset[str]]
 ) -> Mapping[str, JsonValue]:
-    """``plugin`` with the path of the first of the guardrail's own plugin files (``own_classes``) that defines
-    the class it names, or else of the bundled detector it names, since detect-secrets loads a file detector
-    only from its path."""
+    """``plugin`` as given when its path loads the class it names, or else with the path of the first of the
+    guardrail's own plugin files (``own_classes``) that defines that class, or else of the bundled detector it
+    names, since detect-secrets loads a file detector only from its path."""
     name: Final = plugin.get("name")
+    given: Final = plugin.get("path")
+    if (
+        isinstance(name, str)
+        and isinstance(given, str)
+        and (given == _BUNDLED_PLUGIN_PATHS.get(name) or name in own_classes.get(given, frozenset()))
+    ):
+        return plugin
     own_path: Final = next((path for path, names in own_classes.items() if name in names), None)
     if own_path is not None:
         return {**plugin, "path": own_path}
@@ -513,8 +520,11 @@ def _plugin_entries(plugins_used: object) -> Mapping[str, Mapping[str, JsonValue
 def _plugin_class_names(path: str) -> frozenset[str]:
     """Names the file at a detect-secrets plugin ``path`` binds at top level with a class or an import, read
     without running it, so the file is still imported only by detect-secrets; none when it cannot be read."""
+    file: Final = Path(path[len("file://") :])
+    if not file.is_file():
+        return frozenset()
     try:
-        tree: Final = ast.parse(Path(path[len("file://") :]).read_bytes())
+        tree: Final = ast.parse(file.read_bytes())
     except (OSError, SyntaxError, ValueError, RecursionError):
         return frozenset()
     return frozenset(itertools.chain.from_iterable(map(_bound_names, tree.body)))
