@@ -20200,3 +20200,35 @@ def test_error_information_preserves_azure_responses_content_filter_provider_spe
         original_exception=ValueError("plain validation failure")
     )
     assert "provider_specific_fields" not in plain_info
+
+
+def test_error_information_tolerates_non_string_keys_and_non_dict_mapping_body() -> None:
+    from types import MappingProxyType
+
+    class _NonStringKeyBodyError(Exception):
+        def __init__(self) -> None:
+            super().__init__("non-string-key")
+            self.body = {1: "bad"}
+            self.provider_specific_fields = {2: "also-bad"}
+
+    class _MappingProxyBodyError(Exception):
+        def __init__(self) -> None:
+            from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE
+
+            super().__init__("proxy-body")
+            self.body = MappingProxyType({"message": "ignored"})
+            setattr(
+                self,
+                PROVIDER_ERROR_BODY_ATTRIBUTE,
+                {"message": "filtered", "innererror": {"code": "ContentFiltered"}},
+            )
+
+    non_str_info: Final = StandardLoggingPayloadSetup.get_error_information(
+        original_exception=_NonStringKeyBodyError()
+    )
+    assert "provider_specific_fields" not in non_str_info
+
+    fallback_info: Final = StandardLoggingPayloadSetup.get_error_information(
+        original_exception=_MappingProxyBodyError()
+    )
+    assert fallback_info.get("provider_specific_fields") == {"innererror": {"code": "ContentFiltered"}}

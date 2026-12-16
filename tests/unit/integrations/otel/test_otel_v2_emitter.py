@@ -1033,3 +1033,30 @@ def test_failed_span_stamps_provider_specific_fields_attribute() -> None:
     plain_engine.emit(SpanRole.LLM_CALL, LLMCallSpanData.from_standard_logging_payload(plain_payload))
     (plain_span,) = plain_exporter.get_finished_spans()
     assert LiteLLMError.PROVIDER_SPECIFIC_FIELDS not in plain_span.attributes
+
+
+def test_failed_span_redacts_prompt_bearing_provider_fields_when_content_capture_is_off() -> None:
+    import json
+
+    from litellm.integrations.otel.model.semconv import LiteLLMError
+
+    engine, exporter = _engine()
+    payload = _payload(
+        id="call-content-off",
+        status="failure",
+        error_information={
+            "error_code": "400",
+            "error_class": "ContentPolicyViolationError",
+            "error_message": "Filtered by Azure content management policy.",
+            "llm_provider": "azure",
+            "provider_specific_fields": {
+                "innererror": {"code": "ContentFiltered"},
+                "input": [{"content": "private user prompt"}],
+            },
+        },
+    )
+    engine.emit(SpanRole.LLM_CALL, LLMCallSpanData.from_standard_logging_payload(payload, capture_content=False))
+    (span,) = exporter.get_finished_spans()
+    stored = json.loads(str(span.attributes[LiteLLMError.PROVIDER_SPECIFIC_FIELDS]))
+    assert stored["innererror"] == {"code": "ContentFiltered"}
+    assert stored["input"] == "REDACTED_BY_LITELM"

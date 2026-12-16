@@ -1347,10 +1347,12 @@ def sanitize_error_information_for_spend_logs(
                 sanitized[field] = _redact_prompt_leaks_in_error_string(value)
         provider_fields: Final[object] = _OBJECT_MAPPING.validate_python(sanitized).get("provider_specific_fields")
         if isinstance(provider_fields, Mapping):
+            from litellm.litellm_core_utils.provider_error_fields import PROMPT_BEARING_PROVIDER_ERROR_KEYS
+
             sanitized["provider_specific_fields"] = _map_nested_error_strings(
                 _OBJECT_MAPPING.validate_python(provider_fields),
                 _redact_prompt_leaks_in_error_string,
-                redacted_keys=_PROMPT_BEARING_PROVIDER_ERROR_KEYS,
+                redacted_keys=PROMPT_BEARING_PROVIDER_ERROR_KEYS,
             )
 
     sanitized = _sanitize_request_body_for_spend_logs_payload(sanitized)
@@ -1366,9 +1368,6 @@ _sanitize_error_information_for_spend_logs: Final = sanitize_error_information_f
 
 
 _REQUEST_METADATA_KEYS: Final = ("metadata", "litellm_metadata")
-_PROMPT_BEARING_PROVIDER_ERROR_KEYS: Final = frozenset(
-    {"input", "messages", "prompt", "input_value", "contents", "system", "instructions", "content"}
-)
 _OBJECT_MAPPING: Final = TypeAdapter(Mapping[object, object])
 _OBJECT_LIST: Final = TypeAdapter(list[object])
 _IP_ADDRESS_CHARACTERS: Final = "0123456789abcdefABCDEF.:"

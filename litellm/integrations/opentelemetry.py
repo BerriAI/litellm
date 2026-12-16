@@ -2578,10 +2578,19 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
             provider_specific_fields: Final = error_information.get("provider_specific_fields")
             if provider_specific_fields:
+                from litellm.litellm_core_utils.provider_error_fields import (
+                    redact_prompt_fields_from_provider_error,
+                )
+
+                safe_provider_fields: Final = (
+                    provider_specific_fields
+                    if self._capture_in_span()
+                    else redact_prompt_fields_from_provider_error(provider_specific_fields)
+                )
                 self.safe_set_attribute(
                     span=span,
                     key=ErrorAttributes.ERROR_PROVIDER_SPECIFIC_FIELDS,
-                    value=json.dumps(provider_specific_fields, default=str),
+                    value=json.dumps(safe_provider_fields, default=str),
                 )
 
         except Exception as e:

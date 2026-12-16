@@ -573,7 +573,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[rstest]
     fn sanitize_error_information_redacts_nested_provider_prompts_and_ips() {
         use super::REDACTED;
         use crate::RowInput;
