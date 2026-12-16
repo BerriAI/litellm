@@ -6,6 +6,7 @@ from fastapi import Request
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.trusted_proxy_utils import require_trusted_proxy_request
+from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 
 # OAuth2-proxy header trust is for **identity assertion** from a trusted
 # upstream auth proxy (oauth2-proxy, Authelia, etc.). The allowlist below
@@ -94,7 +95,8 @@ async def handle_oauth2_proxy_request(request: Request) -> UserAPIKeyAuth:
         "Auth data before creating UserAPIKeyAuth object: keys=%s",
         list(auth_data.keys()),
     )
-    user_api_key_auth: Final = UserAPIKeyAuth.model_validate(auth_data)
+    names_a_caller: Final = any(field != "models" for field in auth_data)
+    user_api_key_auth: Final = (UserAPIKeyAuth if names_a_caller else MCPUnsignedCaller).model_validate(auth_data)
     verbose_proxy_logger.debug(
         "UserAPIKeyAuth object created with keys: %s",
         list(user_api_key_auth.__fields_set__),
