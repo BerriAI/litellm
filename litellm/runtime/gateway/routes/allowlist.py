@@ -1,7 +1,7 @@
 """Path allowlist for the gateway component.
 
 The gateway exposes the LLM data-plane surface: chat/completions, embeddings,
-audio, batches, files, fine-tuning, rerank, decisions, extraction, ocr, rag, video, search, image,
+audio, batches, files, fine-tuning, rerank, decisions, extraction, ocr, rag, video, 3d generations, search, image,
 responses, vector stores, passthrough providers, realtime websockets, MCP
 tool-call endpoints, and operational endpoints (/health, /metrics, and the
 /debug/memory/summary read of the serving worker's RSS).
@@ -66,6 +66,7 @@ GATEWAY_PATH_PREFIXES: tuple[str, ...] = (
     "/ocr",
     "/v1/rag/",
     "/rag/",
+    "/v1/3d/",
     "/v1/video",
     "/v1/videos",
     "/video/",
