@@ -192,6 +192,7 @@ _STRUCTURED_CACHE_PARAMS: Final = frozenset(
     {"messages", "input", "system", "tools", "functions", "tool_choice", "function_call", "response_format", "text"}
 )
 _OPAQUE_CONVERSATION_FIELDS: Final = frozenset({"arguments", "input", "output", "schema", "input_schema", "parameters"})
+_TOOL_RESULT_ROLES: Final = frozenset({"tool", "function"})
 _CACHE_KEY_FIELD_ORDER: Final[Mapping[str, int]] = MappingProxyType({"role": 0, "type": 0, "content": 1, "text": 1})
 
 
@@ -242,12 +243,17 @@ def _repr_entries_fragments(
         if order_objects and all(type(key) is str for key in value)
         else value.items()
     )
+    opaque_fields: Final = (
+        _OPAQUE_CONVERSATION_FIELDS | {"content"}
+        if value.get("role") in _TOOL_RESULT_ROLES
+        else _OPAQUE_CONVERSATION_FIELDS
+    )
     for index, (key, item) in enumerate(entries):
         if index:
             yield ", "
         yield repr(key)
         yield ": "
-        yield from _repr_fragments(item, walk, seen, depth, order_objects and key not in _OPAQUE_CONVERSATION_FIELDS)
+        yield from _repr_fragments(item, walk, seen, depth, order_objects and key not in opaque_fields)
 
 
 def _repr_fragments(

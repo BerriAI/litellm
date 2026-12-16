@@ -1572,6 +1572,22 @@ def test_response_cache_reuses_reordered_request_objects(field: str) -> None:
     assert cache.get_cache(**{**request, field: [{**first, "content": "different"}, second]}) is None
 
 
+@pytest.mark.parametrize("role", ["tool", "function"])
+def test_response_cache_keeps_tool_result_block_field_order(role: str) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    blocks: Final = [{"type": "text", "text": "first"}, {"type": "text", "text": "second"}]
+    reordered_blocks: Final = [{"text": "first", "type": "text"}, {"type": "text", "text": "second"}]
+    result: Final = {"role": role, "tool_call_id": "call_1", "content": blocks}
+    request: Final = {"model": "model", "messages": [result], "temperature": 0}
+    response: Final = {"id": "cached-response"}
+
+    cache.add_cache(response, **request)
+
+    reordered_message: Final = {"content": blocks, "tool_call_id": "call_1", "role": role}
+    assert cache.get_cache(**{**request, "messages": [reordered_message]}) == response
+    assert cache.get_cache(**{**request, "messages": [{**result, "content": reordered_blocks}]}) is None
+
+
 @pytest.mark.parametrize(
     "cache_type",
     (
