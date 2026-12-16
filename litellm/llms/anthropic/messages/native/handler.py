@@ -255,6 +255,16 @@ def _refuse_deferred_tools(refusal: str | None, drop_params: bool) -> None:
         raise AnthropicError(status_code=400, message=kept_refusal)
 
 
+def _require_chat_messages(messages: Sequence[object], model: str, provider: str) -> None:
+    if not messages:
+        raise litellm.MalformedRequestFieldError(
+            message="messages: at least one non-empty message is required",
+            model=model,
+            llm_provider=provider,
+            body={"type": "invalid_request_error", "param": "messages"},
+        )
+
+
 _ToolChoice = TypeVar("_ToolChoice", bound=Mapping[str, object])
 
 
@@ -1028,6 +1038,9 @@ def anthropic_messages_handler(
         chat_kwargs: Final = bridged_audio_output_request(kwargs, model, custom_llm_provider)
         if isinstance(chat_kwargs, AudioOnlyModel | AudioRequested):
             raise_audio_output_refusal(chat_kwargs, "/v1/messages")
+        # The translator also prepares retries that can lose their last message after a provider call.
+        _require_chat_messages(bridged_messages, original_model, custom_llm_provider)
+
         # The in-gateway context_management polyfill runs inside
         # ``async_anthropic_messages_handler`` so it can ``await`` the
         # summarization model for ``compact_20260112``. ``context_management``

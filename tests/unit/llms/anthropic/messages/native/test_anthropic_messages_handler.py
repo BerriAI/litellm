@@ -4669,6 +4669,31 @@ async def _bridged_messages_rejection(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "stream"])
+@pytest.mark.parametrize(
+    "payload",
+    [[], [{"role": "user", "content": [{"type": "text", "text": "  "}]}]],
+    ids=["empty_array", "only_blank_text"],
+)
+async def test_chat_bridge_rejects_empty_messages_before_dispatch(
+    monkeypatch: pytest.MonkeyPatch, payload: list[object], is_async: bool, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    rejected, provider_calls = await _bridged_messages_rejection(
+        "openai/gpt-4o-mini", payload, is_async=is_async, stream=stream
+    )
+
+    assert isinstance(rejected, litellm.MalformedRequestFieldError)
+    assert rejected.status_code == 400
+    assert "messages" in rejected.message
+    assert rejected.body == {"type": "invalid_request_error", "param": "messages"}
+    assert provider_calls == 0
+
+
+@pytest.mark.asyncio
 @_BRIDGED_MODELS
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "stream"])

@@ -6026,34 +6026,6 @@ def _chat_bridge_httpx(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_chat_bridge_httpx")
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
-@pytest.mark.parametrize(
-    "messages",
-    [[], [{"role": "user", "content": [{"type": "text", "text": "  "}]}]],
-    ids=["empty_array", "only_blank_text"],
-)
-async def test_chat_bridge_rejects_empty_messages_before_calling_the_provider(
-    respx_mock: respx.MockRouter, messages: list[dict[str, object]], stream: bool
-) -> None:
-    route: Final = _chat_bridge_route(respx_mock)
-
-    with pytest.raises(litellm.MalformedRequestFieldError, match="messages") as rejected:
-        await litellm.anthropic.messages.acreate(
-            model=_CHAT_BRIDGE_MODEL,
-            api_base=_CHAT_BRIDGE_API_BASE,
-            api_key="<API_KEY>",
-            max_tokens=64,
-            stream=stream,
-            messages=messages,
-        )
-
-    assert rejected.value.status_code == 400
-    assert rejected.value.body == {"type": "invalid_request_error", "param": "messages"}
-    assert route.call_count == 0
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("_chat_bridge_httpx")
-@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
 @pytest.mark.parametrize("text", _MALFORMED_TOOL_RESULT_TEXTS)
 async def test_chat_bridge_async_malformed_tool_result_text_answers_400_before_any_provider_call(
     respx_mock: respx.MockRouter, text: object, stream: bool
