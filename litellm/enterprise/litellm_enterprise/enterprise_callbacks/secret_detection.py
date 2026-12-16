@@ -509,10 +509,14 @@ def _resolve_detect_secrets_config(
         return resolved
     if "plugins_removed" not in config:
         return {**resolved, "plugins_used": plugins}
-    removed: Final = frozenset(
-        plugin["name"]
-        for plugin in _REMOVED_PLUGINS.validate_python(config["plugins_removed"])
-    )
+    try:
+        removed_plugins: Final = _REMOVED_PLUGINS.validate_python(config["plugins_removed"])
+    except ValidationError:
+        verbose_proxy_logger.warning(
+            "hide-secrets detect_secrets_config.plugins_removed is not a list of {name: <detector>} entries, so it is ignored"
+        )
+        return {**resolved, "plugins_used": plugins}
+    removed: Final = frozenset(plugin["name"] for plugin in removed_plugins)
     unknown: Final = removed.difference(plugin.get("name") for plugin in plugins)
     if unknown:
         verbose_proxy_logger.warning(

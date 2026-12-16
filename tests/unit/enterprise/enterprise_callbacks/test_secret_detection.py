@@ -823,6 +823,30 @@ def test_plugins_removed_warns_on_a_name_that_matches_no_detector(monkeypatch: p
     assert OPAQUE_ID not in guardrail.redact_text(f'{{"ref": "{OPAQUE_ID}"}}')
 
 
+@pytest.mark.parametrize("plugins_removed", [["AWSKeyDetector"], "AWSKeyDetector", None])
+def test_malformed_plugins_removed_is_ignored_with_a_warning(
+    monkeypatch: pytest.MonkeyPatch, plugins_removed: Sequence[str] | str | None
+) -> None:
+    warnings: Final[list[str]] = []
+
+    def warning(message: str, *args: object) -> None:
+        warnings.append(message % args)
+
+    monkeypatch.setattr(secret_detection.verbose_proxy_logger, "warning", warning)
+
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": "AWSKeyDetector"}], "plugins_removed": plugins_removed},
+    )
+
+    assert warnings == [
+        "hide-secrets detect_secrets_config.plugins_removed is not a list of {name: <detector>} entries, so it is ignored"
+    ]
+    assert guardrail.redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}") == "AWS_ACCESS_KEY_ID=[REDACTED]"
+
+
 @pytest.mark.parametrize(
     "first_config",
     [
