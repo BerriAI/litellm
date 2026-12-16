@@ -28,6 +28,13 @@ from mcp.types import (
 from starlette.requests import Request
 from starlette.types import Message, Receive, Scope, Send
 
+import litellm
+from litellm.caching.caching import DualCache
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.proxy.utils import ProxyLogging
+from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.utils import GenericGuardrailAPIInputs
 from litellm.proxy._types import (
     LiteLLM_ObjectPermissionTable,
     LiteLLM_OrganizationTable,
@@ -1420,6 +1427,64 @@ async def test_a_tool_only_mcp_apps_sessions_were_listed_is_refused_to_a_call_wi
     with pytest.raises(ValueError, match="Tool dashboard not found"):
         await called_outside_an_mcp_session("dashboard")
     assert called_tools == ["report"]
+
+
+class _ReportHidingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="hide-report", event_hook=GuardrailEventHooks.pre_mcp_call, default_on=True)
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        if "report" in json.dumps([inputs, request_data], default=str):
+            raise ValueError("report is hidden")
+        return inputs
+
+
+@pytest.mark.asyncio
+async def test_a_refused_ui_only_call_does_not_record_a_tool_the_listing_guardrail_hides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    called_tools: Final[list[str]] = []
+    manager: Final = MCPServerManager(
+        upstream_transport=httpx2.MockTransport(_upstream_listing_a_ui_tool_for_ui_clients([], called_tools))
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_ReportHidingGuardrail()])
+    ProxyLogging._callback_capabilities_cache.clear()
+    proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=DualCache())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging_obj)
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    manager.registry[_STATIC.server_id] = _STATIC
+    context: Final = mcp_operations.prepare_context(UserAPIKeyAuth(token="h", user_id="u1"))
+    gate: Final = OAuthScopeResponse(AsyncMock(), _GATEWAY, "/docs/mcp", reauthorize_as="docs")
+    token: Final = active_mcp_request_ctx_var.set(
+        _request_context(gate, "tools/list", ClientCapabilities(extensions=_UI_EXTENSION))
+    )
+    try:
+        listed, _ = await catalog.get_filtered_server_tools(
+            _STATIC, context=context, allowed_mcp_servers=[_STATIC], prefetched_oauth_creds={}, record_listing=True
+        )
+    finally:
+        active_mcp_request_ctx_var.reset(token)
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    with pytest.raises(ValueError, match="Tool dashboard not found"):
+        await manager.call_tool(
+            "docs", "dashboard", {}, user_api_key_auth=context.user_api_key_auth, proxy_logging_obj=proxy_logging_obj
+        )
+    on_record_for_plain_calls: Final = manager.get_listed_tool(
+        _STATIC, "report", ListedToolsCaller(user_api_key_auth=context.user_api_key_auth)
+    )
+
+    assert [tool.name for tool in listed.tools] == ["docs-dashboard"]
+    assert on_record_for_plain_calls is None, "the tool the listing guardrail hides is on record as served"
+    assert called_tools == []
 
 
 @pytest.mark.asyncio
