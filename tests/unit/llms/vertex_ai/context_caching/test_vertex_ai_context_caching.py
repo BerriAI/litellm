@@ -3431,31 +3431,52 @@ async def test_a_web_video_the_proxy_cannot_fetch_leaves_the_link_to_vertex_and_
     ]
 
 
-def _gemini_route_refusing_cache_creates(
-    status_code: int, refuses: Callable[[httpx.Request], bool]
+def _gemini_route_failing_cache_creates(
+    failure: Callable[[httpx.Request], httpx.Response], fails: Callable[[httpx.Request], bool]
 ) -> Callable[[list[httpx.Request]], Callable[[httpx.Request], httpx.Response]]:
     def route_for(calls: list[httpx.Request]) -> Callable[[httpx.Request], httpx.Response]:
         recording: Final = _recording_gemini_route(calls)
 
         def route(request: httpx.Request) -> httpx.Response:
-            if request.method != "POST" or not request.url.path.endswith("/cachedContents") or not refuses(request):
+            if request.method != "POST" or not request.url.path.endswith("/cachedContents") or not fails(request):
                 return recording(request)
             calls.append(request)
-            refusal: Final = {"error": {"code": status_code, "message": "The file is malformed."}}
-            return httpx.Response(status_code, json=refusal)
+            return failure(request)
 
         return route
 
     return route_for
 
 
+def _gemini_route_refusing_cache_creates(
+    status_code: int, refuses: Callable[[httpx.Request], bool]
+) -> Callable[[list[httpx.Request]], Callable[[httpx.Request], httpx.Response]]:
+    refusal: Final = {"error": {"code": status_code, "message": "The file is malformed."}}
+    return _gemini_route_failing_cache_creates(lambda _request: httpx.Response(status_code, json=refusal), refuses)
+
+
+def _vertex_times_out(request: httpx.Request) -> httpx.Response:
+    raise httpx.ReadTimeout("Vertex AI did not answer in time.", request=request)
+
+
 def _carries_inline_media(request: httpx.Request) -> bool:
     return b"inline_data" in request.content
 
 
+@pytest.mark.parametrize(
+    "vertex_route",
+    [
+        _gemini_route_refusing_cache_creates(400, _carries_inline_media),
+        _gemini_route_failing_cache_creates(_vertex_times_out, _carries_inline_media),
+    ],
+    ids=["refused", "timed-out"],
+)
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-async def test_a_web_video_vertex_refuses_in_the_cache_leaves_the_link_to_vertex_and_is_not_fetched_on_the_next_turn(
-    local_model_cost_map: None, served_images: list[str], use_async: bool
+async def test_a_web_video_vertex_refuses_or_times_out_caching_leaves_the_link_to_vertex_for_later_turns(
+    local_model_cost_map: None,
+    served_images: list[str],
+    vertex_route: Callable[[list[httpx.Request]], Callable[[httpx.Request], httpx.Response]],
+    use_async: bool,
 ) -> None:
     video_url: Final = f"https://videos.example.com/unreadable-{use_async}.mp4"
     system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
@@ -3472,7 +3493,7 @@ async def test_a_web_video_vertex_refuses_in_the_cache_leaves_the_link_to_vertex
             use_async,
             endpoints=endpoints,
             vertex_calls=vertex_calls,
-            vertex_route=_gemini_route_refusing_cache_creates(400, _carries_inline_media),
+            vertex_route=vertex_route,
         )
         return result
 
@@ -3521,6 +3542,27 @@ async def test_any_other_cache_vertex_refuses_fails_the_request_with_the_status_
         )
 
     assert refused.value.status_code == status_code
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_cache_without_web_media_that_vertex_does_not_create_in_time_fails_the_request_with_the_timeout(
+    local_model_cost_map: None, use_async: bool
+) -> None:
+    system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
+    opening: Final = ({"role": "user", "content": "Describe night mode."}, {"role": "assistant", "content": "It is dark."})
+    vertex_calls: Final[list[httpx.Request]] = []
+
+    with pytest.raises(litellm.Timeout):
+        await _vertex_cache_check(
+            [system, *_conversation_cached_through_notes(*opening)],
+            {},
+            "gemini-2.5-flash",
+            use_async,
+            vertex_calls=vertex_calls,
+            vertex_route=_gemini_route_failing_cache_creates(_vertex_times_out, lambda _request: True),
+        )
+
+    assert [call.method for call in vertex_calls].count("POST") == 1
 
 
 _ZSTD_MODULE: Final = "compression.zstd" if sys.version_info >= (3, 14) else "backports.zstd"
