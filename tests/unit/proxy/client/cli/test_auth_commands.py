@@ -2321,6 +2321,20 @@ class TestPkceLoginCommand:
         assert (f"Requested team '{team}'. The consent page preselects it only when" in before_browser) is bool(team)
         assert ("Requested team" in result.output) is bool(team)
 
+    @pytest.mark.parametrize(("args", "line"), [(["--pkce", "--team", "Team B"], True), (["--pkce"], False)])
+    def test_pkce_login_with_a_requested_team_names_the_team_the_stored_login_is_for(self, args, line):
+        with (
+            patch("litellm.proxy.client.cli.commands.auth.run_pkce_login", return_value=_pkce_credential()) as run,
+            patch("litellm.proxy.client.cli.commands.auth.save_token", return_value=SecretStored()) as save,
+            patch("litellm.proxy.client.cli.interface.show_commands"),
+        ):
+            result = self.runner.invoke(login, args, obj={"base_url": PKCE_BASE_URL})
+
+        assert result.exit_code == 0, result.output
+        assert run.call_args.kwargs["team"] == ("Team B" if line else None)
+        assert save.call_args.args[0]["team_id"] == "team-b"
+        assert ("Requested team 'Team B'. This login is for team ID 'team-b'." in result.output) is line
+
     def test_login_names_the_pkce_env_var_when_its_value_is_not_a_boolean(self, secret_vault_factory, login_edges):
         result = self.runner.invoke(
             login,

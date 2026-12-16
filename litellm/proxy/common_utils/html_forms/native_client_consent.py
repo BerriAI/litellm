@@ -100,7 +100,10 @@ def team_select_field(
             f'<input type="hidden" name="team_id" value="{escape(team_id)}">'
             f"<p>Requests are attributed to team <strong>{escape(team_label)}</strong>.</p>"
         )
-    placeholder: Final = '<option value="" disabled selected>Choose a team</option>' if require_choice else ""
+    placeholder_selected: Final = "" if selected_team_id in {team_id for team_id, _ in teams} else " selected"
+    placeholder: Final = (
+        f'<option value="" disabled{placeholder_selected}>Choose a team</option>' if require_choice else ""
+    )
     options: Final = "".join(
         f'<option value="{escape(team_id)}"{" selected" if team_id == selected_team_id else ""}>'
         f"{escape(team_label)}</option>"

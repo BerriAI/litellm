@@ -63,6 +63,14 @@ def test_team_chooser_that_requires_a_choice_keeps_its_placeholder_selected_with
     )
 
 
+def test_team_chooser_that_requires_a_choice_selects_only_the_requested_team():
+    teams = (("team-a", "Team A"), ("team-b", "Team B"))
+    field = team_select_field(teams, require_choice=True, selected_team_id="team-b")
+    assert field.count(" selected") == 1
+    assert '<option value="" disabled>Choose a team</option>' in field
+    assert '<option value="team-b" selected>Team B</option>' in field
+
+
 def test_an_admin_approved_client_only_asks_which_team_to_use():
     page = _render(teams=(("team-a", "Team A"), ("team-b", "team-b")), team_choice_only=True, user_id="<u1>")
     assert "<title>Choose a team for Moyai - LiteLLM</title>" in page
