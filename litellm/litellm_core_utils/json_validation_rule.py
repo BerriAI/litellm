@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import Mapping
 from typing import Final
 
@@ -8,6 +9,18 @@ from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 
 _DECODED_RESPONSE: Final = TypeAdapter(object)
+# Proto3-JSON encodes int64 JSON Schema constraint keywords as strings (e.g. "minLength": "1").
+_INT_SCHEMA_CONSTRAINT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "minProperties",
+        "maxProperties",
+    }
+)
+_INTEGER_STRING: Final = re.compile(r"[+-]?\d+")
 
 
 def normalize_json_schema_types(
@@ -16,12 +29,13 @@ def normalize_json_schema_types(
     max_depth: int = DEFAULT_MAX_RECURSE_DEPTH,
 ) -> object:
     """
-    Normalize JSON schema types from uppercase to lowercase format.
+    Normalize JSON schema types from uppercase to lowercase format and coerce
+    proto3-JSON string-encoded integer constraints to ``int``.
 
     Some providers (like certain Google services) use uppercase types like 'BOOLEAN', 'STRING', 'ARRAY', 'OBJECT'
-    but standard JSON Schema requires lowercase: 'boolean', 'string', 'array', 'object'
-
-    This function recursively normalizes all type fields in a schema to lowercase.
+    and encode int64 schema constraints (``minLength``, ``maxLength``, ``minItems``, ``maxItems``,
+    ``minProperties``, ``maxProperties``) as strings, whereas standard JSON Schema requires lowercase types
+    and integer constraint values.
 
     Args:
         schema: The schema to normalize (dict, list, or other)
@@ -29,7 +43,7 @@ def normalize_json_schema_types(
         max_depth: Maximum recursion depth to prevent infinite loops
 
     Returns:
-        The normalized schema with lowercase types
+        The normalized schema with lowercase types and integer constraint values
     """
     # Prevent infinite recursion
     if depth >= max_depth:
@@ -58,6 +72,8 @@ def normalize_json_schema_types(
         for key, value in schema.items():
             if key == "type" and isinstance(value, str) and value in type_mapping:
                 normalized_schema[key] = type_mapping[value]
+            elif key in _INT_SCHEMA_CONSTRAINT_KEYS and isinstance(value, str) and _INTEGER_STRING.fullmatch(value):
+                normalized_schema[key] = int(value)
             elif key == "properties" and isinstance(value, dict):
                 # Recursively normalize properties
                 normalized_schema[key] = {

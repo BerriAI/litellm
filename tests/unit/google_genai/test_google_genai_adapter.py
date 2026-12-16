@@ -1844,3 +1844,58 @@ async def test_generate_content_sends_response_schema_and_tool_parameters_to_the
     }
     assert response["candidates"][0]["content"]["parts"] == [{"text": '{"park_name": "EPCOT"}'}]
     assert "text" not in response
+
+
+def test_proto3_string_encoded_int_schema_constraints_are_coerced_in_tools_and_response_format() -> None:
+    """Proto3-JSON clients encode int64 schema constraints as strings; adapter must coerce them to int."""
+    adapter: Final = GoogleGenAIAdapter()
+    proto3_schema: Final = {
+        "type": "OBJECT",
+        "minProperties": "1",
+        "maxProperties": "5",
+        "properties": {
+            "query": {"type": "STRING", "minLength": "1", "maxLength": "100"},
+            "tags": {
+                "type": "ARRAY",
+                "minItems": "1",
+                "maxItems": "10",
+                "items": {"type": "STRING", "minLength": "2"},
+            },
+            # A property literally named `minLength` has a dict value and must remain a property schema
+            "minLength": {"type": "INTEGER"},
+            # Non-numeric strings are left untouched
+            "note": {"type": "STRING", "minLength": "not-a-number"},
+        },
+        "required": ["query"],
+    }
+
+    completion_request: Final = adapter.translate_generate_content_to_completion(
+        model="gpt-4.1",
+        contents={"role": "user", "parts": [{"text": "Search"}]},
+        tools=[{"functionDeclarations": [{"name": "search", "parameters": proto3_schema}]}],
+        config={"responseMimeType": "application/json", "responseSchema": proto3_schema},
+    )
+
+    expected_schema: Final = {
+        "type": "object",
+        "minProperties": 1,
+        "maxProperties": 5,
+        "properties": {
+            "query": {"type": "string", "minLength": 1, "maxLength": 100},
+            "tags": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 10,
+                "items": {"type": "string", "minLength": 2},
+            },
+            "minLength": {"type": "integer"},
+            "note": {"type": "string", "minLength": "not-a-number"},
+        },
+        "required": ["query"],
+    }
+
+    assert completion_request["tools"][0]["function"]["parameters"] == expected_schema
+    assert completion_request["response_format"]["json_schema"]["schema"] == expected_schema
+    # Caller input must not be mutated
+    assert proto3_schema["minProperties"] == "1"
+    assert proto3_schema["properties"]["query"]["minLength"] == "1"
