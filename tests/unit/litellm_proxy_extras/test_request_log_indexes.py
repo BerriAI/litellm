@@ -176,6 +176,7 @@ class TestFilterRequestLogIndexDiff:
             "LiteLLM_SpendLogDelivery_retry_due_idx",
             "LiteLLM_SpendLogDelivery_batch_idx",
             "LiteLLM_SpendLogDelivery_fresh_due_idx",
+            "LiteLLM_SpendLogDelivery_applied_non_batch_idx",
         ),
     )
     def test_a_drop_of_a_partial_delivery_index_is_removed(self, name: str):
