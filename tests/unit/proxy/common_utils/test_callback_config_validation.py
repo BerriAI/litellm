@@ -297,7 +297,9 @@ class TestArizeProjectName:
         assert error is not None and "arize_project_name" in error and "failure" in error
         assert logging_metadata_config_error({"logging": [_arize_project_entry("success")]}) is None
 
-    @pytest.mark.parametrize("value", [None, "", "None"], ids=["json-null", "empty", "stringified-null"])
+    @pytest.mark.parametrize(
+        "value", [None, "", "   ", "None"], ids=["json-null", "empty", "whitespace", "stringified-null"]
+    )
     def test_an_unset_project_is_accepted_where_a_set_one_is_rejected(self, value: str | None) -> None:
         entries: Final = (
             {"callback_name": "datadog", "callback_type": "success", "callback_vars": {"arize_project_name": value}},
