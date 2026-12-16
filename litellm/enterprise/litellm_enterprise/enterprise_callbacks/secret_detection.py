@@ -537,14 +537,13 @@ def _class_names(tree: ast.Module) -> Iterator[str]:
     or function, which is where detect-secrets finds a plugin by that name, walked without recursion so that a
     file nesting expressions deeper than the recursion limit still reads."""
     nodes: Final = list[ast.AST]([tree])
-    while nodes:
-        node = nodes.pop()
+    for node in nodes:
         if isinstance(node, ast.ClassDef):
             yield node.name
         elif isinstance(node, ast.ImportFrom):
             yield from (alias.name for alias in node.names)
         elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            nodes.extend(ast.iter_child_nodes(node))
+            nodes.extend(ast.iter_child_nodes(node))  # rebind-ok: the walk queues each node's children on the list it iterates, so it needs no recursion
 
 
 def _with_bundled_paths(plugins: Iterable[Mapping[str, JsonValue]]) -> Sequence[Mapping[str, JsonValue]]:
