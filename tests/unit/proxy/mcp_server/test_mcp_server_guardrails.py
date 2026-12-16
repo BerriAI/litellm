@@ -1104,16 +1104,18 @@ def test_without_a_listed_key_a_gateway_native_call_carries_nothing() -> None:
 
 
 @pytest.mark.asyncio
-async def test_without_a_listed_key_the_guardrail_pass_runs_without_a_wrapping_frame() -> None:
+async def test_without_a_listed_key_the_guardrail_pass_raises_straight_to_its_caller() -> None:
+    logging_obj: Final = _mcp_logging_obj(())
+
     async def blocks() -> Mapping[str, object]:
         raise HTTPException(status_code=400, detail="blocked")
 
     with pytest.raises(HTTPException) as raised:
-        await carrying_guardrail_spend_logs_metadata({}, _mcp_logging_obj(()), blocks)
+        await carrying_guardrail_spend_logs_metadata({}, logging_obj, blocks)
 
-    frames: Final = [frame.name for frame in traceback.extract_tb(raised.value.__traceback__)]
-    assert "blocks" in frames
-    assert not [name for name in frames if "carr" in name]
+    assert raised.value.detail == "blocked"
+    assert len(traceback.extract_tb(raised.value.__traceback__)) == 2
+    assert logging_obj.server_span_spend_logs_metadata == ()
 
 
 def test_without_a_listed_key_no_guardrail_pass_is_carried() -> None:
