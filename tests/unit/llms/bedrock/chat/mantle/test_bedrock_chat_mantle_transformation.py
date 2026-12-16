@@ -283,29 +283,31 @@ def test_mantle_claude_that_cannot_force_a_tool_keeps_json_schema_on_the_json_to
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
-def test_both_mantle_routes_take_the_output_path_of_their_own_rows() -> None:
+def test_each_mantle_route_takes_the_output_path_its_own_row_sets() -> None:
     from litellm.llms.bedrock.chat.mantle.transformation import AmazonMantleConfig
     from litellm.llms.bedrock_mantle.chat.claude_transformation import BedrockMantleClaudeChatConfig
 
-    model_ids: Final = tuple(
-        key.removeprefix("bedrock/mantle/")
+    def own_flag(key: str) -> object:
+        return litellm.model_cost[key].get("supports_bedrock_native_structured_output_by_default")
+
+    def goes_native(key: str) -> bool:
+        if key.startswith("bedrock/mantle/"):
+            return AmazonMantleConfig().chat_uses_native_structured_output(
+                f"mantle/{key.removeprefix('bedrock/mantle/')}", {}, None
+            )
+        return BedrockMantleClaudeChatConfig().chat_uses_native_structured_output(
+            key.removeprefix("bedrock_mantle/"), {}, None
+        )
+
+    flagged: Final = tuple(
+        key
         for key in litellm.model_cost
-        if key.startswith("bedrock/mantle/anthropic.claude")
-        and f"bedrock_mantle/{key.removeprefix('bedrock/mantle/')}" in litellm.model_cost
+        if key.startswith(("bedrock/mantle/anthropic.claude", "bedrock_mantle/anthropic.claude"))
+        and isinstance(own_flag(key), bool)
     )
 
-    def goes_native(config: AmazonMantleConfig, model: str) -> bool:
-        return config.chat_uses_native_structured_output(model, {}, None)
-
-    assert model_ids
-    assert [
-        model_id
-        for model_id in model_ids
-        if goes_native(AmazonMantleConfig(), f"mantle/{model_id}")
-        != goes_native(BedrockMantleClaudeChatConfig(), model_id)
-    ] == []
-    assert goes_native(AmazonMantleConfig(), "mantle/anthropic.claude-opus-5") is False
-    assert goes_native(AmazonMantleConfig(), "mantle/anthropic.claude-mythos-5") is True
+    assert flagged
+    assert [key for key in flagged if goes_native(key) is not own_flag(key)] == []
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
@@ -343,10 +345,11 @@ def test_mantle_uses_native_output_only_for_schemas_within_the_property_limit() 
         )
 
     requests: Final = tuple(transform(size) for size in (2, 120))
-    assert "output_format" in requests[0]
+    assert requests[0]["output_config"]["format"]["type"] == "json_schema"
+    assert "output_format" not in requests[0]
     assert "tools" not in requests[0]
     assert "field_000" not in json.dumps(requests[0]["messages"])
-    assert "output_format" not in requests[1]
+    assert "format" not in requests[1].get("output_config", {})
     assert requests[1]["tool_choice"] == {"type": "tool", "name": "json_tool_call"}
     assert requests[1]["tools"][0]["name"] == "json_tool_call"
 
