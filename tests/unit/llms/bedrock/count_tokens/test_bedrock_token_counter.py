@@ -383,6 +383,8 @@ MANTLE_DENIED: Final = _mantle_error(403, "permission_error", "Not authorized to
 MANTLE_THROTTLED: Final = _mantle_error(429, "rate_limit_error", "Too many requests")
 MANTLE_UNAVAILABLE: Final = _mantle_error(503, "overloaded_error", "Service unavailable")
 MANTLE_UNREACHABLE: Final = httpx.ConnectError("bedrock-mantle is not served in this region")
+MANTLE_FIREWALLED: Final = httpx.ConnectTimeout("a firewall dropped the connection to bedrock-mantle")
+MANTLE_SILENT: Final = httpx.ReadTimeout("bedrock-mantle accepted the connection and never answered")
 
 
 @pytest.mark.asyncio
@@ -404,6 +406,7 @@ MANTLE_UNREACHABLE: Final = httpx.ConnectError("bedrock-mantle is not served in 
         ((400, UNSUPPORTED), MANTLE_UNAVAILABLE, "mantle"),
         ((404, UNSUPPORTED), MANTLE_UNAVAILABLE, "mantle"),
         ((400, UNSUPPORTED), MANTLE_UNREACHABLE, "runtime"),
+        ((400, UNSUPPORTED), MANTLE_FIREWALLED, "runtime"),
         ((404, UNSUPPORTED), MANTLE_BODY_REJECTION, "mantle"),
         (RUNTIME_MODEL_RETIRED, MANTLE_DENIED, "runtime"),
     ),
@@ -460,6 +463,12 @@ async def test_failed_mantle_retry_reports_the_runtime_error_unless_mantle_answe
             MANTLE_UNREACHABLE,
             (("bedrock_mantle_api", 500, "stderr"), ("bedrock_api", 400, "stdout")),
         ),
+        (
+            (400, UNSUPPORTED),
+            MANTLE_FIREWALLED,
+            (("bedrock_mantle_api", 500, "stderr"), ("bedrock_api", 400, "stdout")),
+        ),
+        ((400, UNSUPPORTED), MANTLE_SILENT, (("bedrock_mantle_api", 500, "stderr"),)),
     ),
 )
 async def test_mantle_outage_behind_the_reported_runtime_error_is_still_warned_to_the_operator(
