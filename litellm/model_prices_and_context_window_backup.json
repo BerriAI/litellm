@@ -136712,5 +136712,13 @@
         "supports_vision": true,
         "supports_web_search": false,
         "tpm": 3000000
+    },
+    "replicate/kwaivgi/kling-v4.5-preview": {
+        "litellm_provider": "replicate",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.197,
+        "output_cost_per_second_1080p": 0.197,
+        "output_cost_per_second_480p": 0.049,
+        "source": "https://replicate.com/kwaivgi/kling-v4.5-preview"
     }
 }
