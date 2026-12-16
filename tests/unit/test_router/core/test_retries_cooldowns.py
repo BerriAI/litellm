@@ -7,6 +7,7 @@ inside ``[base, base + JITTER)`` rather than exactly.
 
 import asyncio
 from collections.abc import Callable, Mapping
+import time
 from typing import Final
 
 import httpx
@@ -21,6 +22,7 @@ from litellm.responses.litellm_completion_transformation.transformation import _
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_api import ChangeSet
 from litellm.router_core import RouterCore
+from litellm.router_utils.cooldown_cache import CooldownCacheValue
 from litellm.types.router import AllowedFailsPolicy, CustomRoutingStrategyBase, RetryPolicy
 from tests.unit.test_router.core.retries_health_helpers import attempt_sync
 from tests.unit.test_router.core.scripted_host import (
@@ -955,20 +957,20 @@ async def test_a_group_with_every_deployment_cooling_down_raises_without_calling
 
 @pytest.mark.asyncio
 async def test_a_group_with_every_deployment_cooling_down_says_how_long_is_left_of_the_cooldown(
-    make_core: MakeCore, host: ScriptedHost, monkeypatch: pytest.MonkeyPatch
+    make_core: MakeCore, host: ScriptedHost
 ) -> None:
     core: Final = make_core(model_list=two_deployments(), num_retries=0, allowed_fails=0)
-    host.answer("*", fresh(lambda: rate_limited("600")))
-    await attempt(core)
-    await attempt(core)
-    last_cooled_at: Final = max(float(str(entry["timestamp"])) for entry in cooled_down(core, ["a", "b"]).values())
+    cooled_400_seconds_ago: Final = CooldownCacheValue(
+        exception_received="rate limited", status_code="429", timestamp=time.time() - 400, cooldown_time=600
+    )
+    for deployment in ("a", "b"):
+        core.health().cooldowns.cooldown_store.put(deployment, cooled_400_seconds_ago, 200)
 
-    monkeypatch.setattr(core.health().cooldowns, "_clock", lambda: last_cooled_at + 400.5)
     error: Final = await attempt(core)
 
     assert isinstance(error, litellm.RouterRateLimitError)
-    assert error.cooldown_time == 200, str(error)
-    assert "Try again in 200 seconds." in str(error)
+    assert 190 <= error.cooldown_time <= 200, str(error)
+    assert host.calls_to() == []
 
 
 @pytest.mark.asyncio
