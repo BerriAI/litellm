@@ -12862,6 +12862,29 @@ def test_openai_compatible_transcription_keeps_deployment_credentials_out_of_the
     assert _upstream_form_field_names(route.calls.last.request) == {"file", "model", "vad_filter"}
 
 
+@respx.mock
+def test_deepgram_transcription_keeps_deployment_credentials_out_of_the_upstream_url() -> None:
+    route: Final = respx.post(url__startswith="https://api.deepgram.com/v1/listen").mock(
+        return_value=httpx.Response(
+            200,
+            json={"metadata": {"duration": 1.0}, "results": {"channels": [{"alternatives": [{"transcript": "hi"}]}]}},
+        )
+    )
+
+    litellm.transcription(
+        model="deepgram/nova-3",
+        file=("sample.wav", b"audio"),
+        api_key="dg-test",
+        aws_secret_access_key="deployment-aws-secret",
+        aws_session_token="deployment-aws-session",
+        vertex_credentials="deployment-vertex-credentials",
+        hf_model_name="deployment-hf-model",
+        punctuate=True,
+    )
+
+    assert dict(route.calls.last.request.url.params) == {"model": "nova-3", "punctuate": "true"}
+
+
 @pytest.mark.parametrize(
     ("model", "optional_params", "expected_response_format"),
     [
