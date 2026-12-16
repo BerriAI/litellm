@@ -515,6 +515,27 @@ def test_a_slow_release_serves_the_bundled_catalog_by_the_deadline_and_fills_in_
     _in_virtual_time(scenario)
 
 
+def test_a_release_that_lands_after_the_deadline_still_fetches_openais_entries_for_the_next_listing() -> None:
+    async def scenario(loop: asyncio.AbstractEventLoop) -> None:
+        openai: Final = _OpenAI({"key-a": _catalog(_entry("gpt-openai-only"))})
+        source: Final = _timed_source(
+            _release_with(_entry("gpt-release-only")),
+            openai,
+            github_delay=_HALF_PAST_THE_DEADLINE,
+            openai_delay=_HALF_PAST_THE_DEADLINE,
+        )
+
+        first: Final = await source.stock("0.170.0", _route("key-a"))
+        await _refreshed()
+        second: Final = await source.stock("0.170.0", _route("key-a"))
+
+        assert first == bundled_codex_stock()
+        assert sorted(_on_openai(second)) == ["gpt-openai-only", "gpt-release-only"]
+        assert openai.asked == [("0.170.0", "key-a")]
+
+    _in_virtual_time(scenario)
+
+
 @pytest.mark.parametrize(
     ("openai_disabled", "reader_env"),
     [(None, "true"), (None, " TRUE "), (lambda: True, None)],

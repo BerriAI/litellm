@@ -333,20 +333,38 @@ class CodexCatalogSource:
             max_failures=max_failures,
         )
         self._openai_catalogs: Mapping[str, Mapping[str, CodexStockModel]] = MappingProxyType({})
+        self._finishing: frozenset[asyncio.Future[CodexStock | None]] = frozenset()
 
     async def stock(self, client_version: str, openai_keys: Mapping[str, str] = _NO_KEYS) -> CodexStock:
         """`openai_keys` maps each listed id OpenAI serves to the key its deployments send."""
         if self._offline() or _RELEASE_VERSION.fullmatch(client_version) is None:
             return bundled_codex_stock()
-        deadline: Final = asyncio.get_running_loop().time() + self._deadline
-        release: Final = await self._releases.get(client_version, lambda: self._fetch_release(client_version), deadline)
+        now: Final = asyncio.get_running_loop().time()
+        served: Final = await self._stock_by(client_version, openai_keys, now + self._deadline)
+        if served is not None:
+            return served
+        self._finish_later(client_version, openai_keys, now + 2 * self._timeout)
+        return bundled_codex_stock()
+
+    async def _stock_by(self, version: str, openai_keys: Mapping[str, str], deadline: float) -> CodexStock | None:
+        release: Final = await self._releases.get(version, lambda: self._fetch_release(version), deadline)
         match release:
-            case _Miss.UNTAGGED | _Miss.PENDING:
+            case _Miss.PENDING:
+                return None
+            case _Miss.UNTAGGED:
                 return bundled_codex_stock()
             case _Miss.FAILED:
-                return await self._with_openai(bundled_codex_stock(), client_version, openai_keys, deadline)
+                return await self._with_openai(bundled_codex_stock(), version, openai_keys, deadline)
             case CodexStock():
-                return await self._with_openai(release, client_version, openai_keys, deadline)
+                return await self._with_openai(release, version, openai_keys, deadline)
+
+    def _finish_later(self, version: str, openai_keys: Mapping[str, str], deadline: float) -> None:
+        finishing: Final = asyncio.ensure_future(self._stock_by(version, openai_keys, deadline))
+        self._finishing = frozenset({*self._finishing, finishing})
+        finishing.add_done_callback(self._finished)
+
+    def _finished(self, finishing: asyncio.Future[CodexStock | None]) -> None:
+        self._finishing = self._finishing - {finishing}
 
     async def _with_openai(
         self, served: CodexStock, version: str, openai_keys: Mapping[str, str], deadline: float
