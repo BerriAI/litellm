@@ -17,7 +17,7 @@ from litellm.llms.vertex_ai.gemini.transformation import (
     should_inline_remote_media,
 )
 from litellm.types.images.main import UnsupportedImageParam
-from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES, PartType
+from litellm.types.llms.vertex_ai import PartType
 
 
 class _ImageReference(BaseModel):
@@ -84,24 +84,12 @@ def _urls_the_proxy_downloads(urls: tuple[str, ...], custom_llm_provider: str) -
     )
 
 
-def image_reference_parts(
-    params: Mapping[str, object],
-    model: str,
-    custom_llm_provider: str,
-    vertex_project: str | None = None,
-    vertex_credentials: VERTEX_CREDENTIALS_TYPES | None = None,
-) -> tuple[PartType, ...]:
+def image_reference_parts(params: Mapping[str, object], model: str, custom_llm_provider: str) -> tuple[PartType, ...]:
     urls: Final = _mapped_reference_urls(params)
     downloads: Final = _urls_the_proxy_downloads(urls, custom_llm_provider)
     data_urls: Final = MappingProxyType({url: convert_url_to_base64(url) for url in downloads})
     return tuple(
-        process_gemini_media(
-            data_urls.get(url, url),
-            model=model,
-            vertex_project=vertex_project,
-            vertex_credentials=vertex_credentials,
-            custom_llm_provider=custom_llm_provider,
-        )
+        process_gemini_media(data_urls.get(url, url), model=model, custom_llm_provider=custom_llm_provider)
         for url in urls
     )
 

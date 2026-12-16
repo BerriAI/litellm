@@ -66,18 +66,6 @@ def _generate_content_payload(response: _GenerateContentSource) -> GenerateConte
     return response.json()
 
 
-def _explicit_vertex_project(litellm_params: GenericLiteLLMParams) -> str | None:
-    project: Final = litellm_params.get("vertex_project") or litellm_params.get("vertex_ai_project")
-    return project if isinstance(project, str) else None
-
-
-def _explicit_vertex_credentials(litellm_params: GenericLiteLLMParams) -> str | None:
-    credentials: Final = litellm_params.get("vertex_credentials") or litellm_params.get("vertex_ai_credentials")
-    if isinstance(credentials, str):
-        return credentials
-    return json.dumps(credentials) if isinstance(credentials, dict) else None
-
-
 class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
     """
     Vertex AI Gemini Image Edit Configuration
@@ -227,11 +215,7 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
             del headers[name]  # rebind-ok: the handler posts this dict, so a caller-set labels header must go
         inline_parts: Final = self._prepare_inline_image_parts(image) if image else []
         reference_parts: Final = image_reference_parts(
-            image_edit_optional_request_params,
-            model=model,
-            custom_llm_provider="vertex_ai",
-            vertex_project=_explicit_vertex_project(litellm_params),
-            vertex_credentials=_explicit_vertex_credentials(litellm_params),
+            image_edit_optional_request_params, model=model, custom_llm_provider="vertex_ai"
         )
         if not inline_parts and not reference_parts:
             raise litellm.BadRequestError(

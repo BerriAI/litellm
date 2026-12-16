@@ -625,42 +625,27 @@ def test_vertex_gemini_edit_sends_uploaded_images_before_json_references(images:
     ("credentials_setting", "project_setting"),
     (("vertex_credentials", "vertex_project"), ("vertex_ai_credentials", "vertex_ai_project")),
 )
-@pytest.mark.parametrize(
-    "credentials",
-    (
-        {"type": "external_account", "credential_source": {"file": "/var/run/qa-token"}},
-        "/var/secrets/vertex-qa.json",
-    ),
-)
-def test_vertex_gemini_edit_types_extensionless_gcs_references_with_the_deployments_credentials(
-    monkeypatch: pytest.MonkeyPatch, credentials: object, credentials_setting: str, project_setting: str
+def test_vertex_gemini_edit_types_extensionless_gcs_references_without_the_deployments_credentials(
+    monkeypatch: pytest.MonkeyPatch, credentials_setting: str, project_setting: str
 ) -> None:
-    lookups: Final[list[tuple[str, str | None, object]]] = []  # mutable-ok: the fake metadata lookup records each call
+    lookups: Final[list[tuple[str, object, object]]] = []  # mutable-ok: the fake metadata lookup records each call
 
     def content_type(image_url: str, vertex_project: str | None = None, vertex_credentials: object = None) -> str:
-        lookups.append(
-            (
-                image_url,
-                vertex_project,
-                json.loads(vertex_credentials)
-                if isinstance(vertex_credentials, str) and isinstance(credentials, dict)
-                else vertex_credentials,
-            )
-        )
+        lookups.append((image_url, vertex_project, vertex_credentials))
         return "image/png"
 
     monkeypatch.setattr(vertex_gemini_media, "_get_gcs_object_content_type", content_type)
 
     body: Final = _sent_gemini_json_edit(
         images=[{"image_url": "gs://qa-bucket/subject"}],
-        **{credentials_setting: credentials, project_setting: "qa-project"},
+        **{credentials_setting: {"type": "external_account"}, project_setting: "qa-project"},
     )
 
     assert _sent_parts(body) == [
         {"file_data": {"mime_type": "image/png", "file_uri": "gs://qa-bucket/subject"}},
         {"text": "add a red hat"},
     ]
-    assert lookups == [("gs://qa-bucket/subject", "qa-project", credentials)]
+    assert lookups == [("gs://qa-bucket/subject", None, None)]
 
 
 def _running_on_an_event_loop() -> bool:
