@@ -25,6 +25,7 @@ from litellm.llms.anthropic.prompt_cache_prediction import (
     UnsupportedCachePlan,
     UnsupportedPredictionTarget,
     aresolve_baseline_prediction_target,
+    baseline_model_accepts_thinking,
     count_cache_plan,
     count_prompt_tokens,
     parse_cache_plan,
@@ -216,14 +217,17 @@ class AutoRouterBaselineCache(CustomLogger):
             selected_body: Final = prepare_native_baseline_body(
                 kwargs, selected_model if isinstance(selected_model, str) else logging_obj.model
             )
+            baseline_body: Final = (
+                prepare_native_baseline_body(projected, target.model)
+                if projected is not None and isinstance(target, NativePredictionTarget)
+                else None
+            )
             logging_obj.baseline_cache_context = BaselineCacheContext(
                 self,
                 capture,
                 deployment.litellm_params,
                 request.route.baseline_deployment_id,
-                prepare_native_baseline_body(projected, target.model)
-                if projected is not None and isinstance(target, NativePredictionTarget)
-                else None,
+                baseline_body if baseline_body is not None and baseline_model_accepts_thinking(baseline_body) else None,
                 _native_body_digest(selected_body)
                 if selected_body is not None and not compaction_applied(kwargs)
                 else None,
