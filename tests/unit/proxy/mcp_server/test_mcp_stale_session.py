@@ -1976,3 +1976,32 @@ async def test_session_ui_extension_follows_the_session_to_another_worker():
 
     assert await seen_by_the_other_worker(opener) == {MCP_UI_EXTENSION: settings}
     assert await seen_by_the_other_worker(UserAPIKeyAuth(api_key="another-key")) is None
+
+
+@pytest.mark.asyncio
+async def test_worker_holding_the_session_rewrites_an_expired_shared_ui_extension():
+    """The worker that holds the session restores the shared UI capability from its own memory once the shared
+    record is an idle timeout old, so a session kept alive past the record's lifetime keeps its UI tools on
+    other workers."""
+    from litellm.proxy.mcp_server import server as mcp_server
+    from litellm.proxy.proxy_server import mcp_session_cache
+
+    session_id: Final = "session-kept-alive-past-the-shared-record"
+    settings: Final = {"mimeTypes": ["text/html;profile=mcp-app"]}
+    owner: Final = mcp_server._owner_fingerprint_for(UserAPIKeyAuth(api_key="opener-key"))
+    opened_at: Final = 1_000.0
+
+    with patch.object(mcp_server, "time", MagicMock(monotonic=MagicMock(return_value=opened_at))):
+        await mcp_server._wrap_send_with_stateful_session_auth_context(
+            AsyncMock(), MagicMock(), owner, ui_extension=settings
+        )({"type": "http.response.start", "status": 200, "headers": [(b"mcp-session-id", session_id.encode())]})
+    await mcp_session_cache.async_delete_cache(mcp_server._session_ui_extension_cache_key(session_id))
+    assert await mcp_server._shared_session_ui_extension(session_id, owner) is None
+
+    later: Final = opened_at + mcp_server._STATEFUL_SESSION_IDLE_TIMEOUT_SECONDS
+    try:
+        with patch.object(mcp_server, "time", MagicMock(monotonic=MagicMock(return_value=later))):
+            await mcp_server._keep_session_ui_extension_shared(session_id, owner)
+        assert await mcp_server._shared_session_ui_extension(session_id, owner) == settings
+    finally:
+        mcp_server._remove_stateful_session_tracking(session_id)

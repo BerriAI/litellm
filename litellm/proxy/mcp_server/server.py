@@ -18,7 +18,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, M
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple, NoReturn, Protocol
 
 import httpx
 from fastapi import FastAPI, HTTPException
@@ -147,6 +147,11 @@ _MCP_ROUTING_PEEK_MAX_BYTES: Final = 4096
 class _SharedSessionUIExtension(TypedDict):
     owner: ReadOnly[str]
     settings: ReadOnly[Mapping[str, object]]
+
+
+class _SessionUIExtension(NamedTuple):
+    settings: Mapping[str, object]
+    shared_at: float
 
 
 _SHARED_SESSION_UI_EXTENSION: Final = TypeAdapter[_SharedSessionUIExtension | None](_SharedSessionUIExtension | None)
@@ -793,7 +798,7 @@ if MCP_AVAILABLE:
     _stateful_session_locks: Final[dict[str, asyncio.Lock]] = {}
     _stateful_session_active_request_counts: Final[dict[str, int]] = {}
     _stateful_session_client_info: Final[dict[str, Implementation]] = {}  # mutable-ok: cleared on session teardown
-    _stateful_session_ui_extension_shared_at: Final[dict[str, float]] = {}  # mutable-ok: cleared on session teardown
+    _stateful_session_ui_extensions: Final[dict[str, _SessionUIExtension]] = {}  # mutable-ok: cleared on teardown
     _admin_terminated_session_ids: Final[dict[str, float]] = {}  # mutable-ok: admin-closed id -> last replay
 
     class _TerminableTransport(Protocol):
@@ -814,7 +819,7 @@ if MCP_AVAILABLE:
         _stateful_session_locks.pop(session_id, None)
         _stateful_session_active_request_counts.pop(session_id, None)
         _stateful_session_client_info.pop(session_id, None)
-        _stateful_session_ui_extension_shared_at.pop(session_id, None)
+        _stateful_session_ui_extensions.pop(session_id, None)
         operations.global_mcp_server_manager.release_upstream_sessions(session_id)
 
     # Keep this alias so existing references to session_manager still work
@@ -1631,15 +1636,18 @@ if MCP_AVAILABLE:
         session_id: str, owner_fingerprint: str, ui_extension: Mapping[str, object]
     ) -> None:
         """Workers hold MCP sessions in their own memory, so the session's UI capability goes to the
-        shared MCP session cache for the worker that receives a later request of that session."""
+        shared MCP session cache for the worker that receives a later request of that session.
+
+        The record outlives two idle timeouts and is rewritten once it is one idle timeout old, so it
+        cannot expire while the worker that holds the session still does."""
         from litellm.proxy.proxy_server import mcp_session_cache  # noqa: PLC0415  # proxy imports this module
 
         await mcp_session_cache.async_set_cache(
             key=_session_ui_extension_cache_key(session_id),
             value={"owner": owner_fingerprint, "settings": dict(ui_extension)},
-            ttl=_STATEFUL_SESSION_IDLE_TIMEOUT_SECONDS,
+            ttl=2 * _STATEFUL_SESSION_IDLE_TIMEOUT_SECONDS,
         )
-        _stateful_session_ui_extension_shared_at[session_id] = time.monotonic()
+        _stateful_session_ui_extensions[session_id] = _SessionUIExtension(ui_extension, time.monotonic())
 
     async def _shared_session_ui_extension(session_id: str, owner_fingerprint: str) -> Mapping[str, object] | None:
         from litellm.proxy.proxy_server import mcp_session_cache  # noqa: PLC0415  # proxy imports this module
@@ -1650,16 +1658,13 @@ if MCP_AVAILABLE:
             )
         except ValidationError:
             return None
-        if shared is None or shared["owner"] != owner_fingerprint:
-            return None
-        await _share_session_ui_extension(session_id, owner_fingerprint, shared["settings"])
-        return shared["settings"]
+        return shared["settings"] if shared is not None and shared["owner"] == owner_fingerprint else None
 
     async def _keep_session_ui_extension_shared(session_id: str, owner_fingerprint: str) -> None:
-        shared_at: Final = _stateful_session_ui_extension_shared_at.get(session_id)
-        if shared_at is None or time.monotonic() - shared_at < _STATEFUL_SESSION_IDLE_TIMEOUT_SECONDS / 2:
+        held: Final = _stateful_session_ui_extensions.get(session_id)
+        if held is None or time.monotonic() - held.shared_at < _STATEFUL_SESSION_IDLE_TIMEOUT_SECONDS:
             return
-        await _shared_session_ui_extension(session_id, owner_fingerprint)
+        await _share_session_ui_extension(session_id, owner_fingerprint, held.settings)
 
     def _group_session_counts(
         sessions: Sequence[MCPGatewaySession],
