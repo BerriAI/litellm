@@ -9,6 +9,7 @@ from collections.abc import Iterator, Mapping
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
 
 import pytest
 import respx
@@ -365,3 +366,69 @@ def test_failed_rerank_spend_row_records_arerank(
         end_time=db_call["end_time"],
     )
     assert (payload["status"], payload["call_type"]) == ("failure", "arerank")
+
+
+def test_rerank_endpoint_routes_to_vercel_ai_gateway(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    import litellm
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.proxy.rerank_endpoints.endpoints import router as rerank_router
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.delenv("VERCEL_AI_GATEWAY_API_BASE", raising=False)
+    monkeypatch.delenv("VERCEL_AI_GATEWAY_API_KEY", raising=False)
+    oidc_token: Final = str(uuid4())
+    monkeypatch.setenv("VERCEL_OIDC_TOKEN", oidc_token)
+    result: Final = {"id": "rerank-1", "results": [{"index": 1, "relevance_score": 0.95}]}
+    upstream: Final = respx_mock.post("https://ai-gateway.vercel.sh/v1/rerank").respond(200, json=result)
+    cache: Final = UserApiKeyCache()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(proxy_server_mod, "general_settings", {})
+    monkeypatch.setattr(
+        proxy_server_mod,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "gateway-reranker",
+                    "litellm_params": {"model": "vercel_ai_gateway/cohere/rerank-v3.5"},
+                }
+            ],
+            num_retries=0,
+        ),
+    )
+    monkeypatch.setattr(proxy_server_mod, "proxy_config", ProxyConfig())
+    monkeypatch.setattr(proxy_server_mod, "proxy_logging_obj", ProxyLogging(user_api_key_cache=cache))
+    monkeypatch.setattr(proxy_server_mod, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server_mod, "user_model", None)
+    monkeypatch.setattr(proxy_server_mod, "version", "1.2.3")
+    app: Final = FastAPI()
+    app.include_router(rerank_router)
+    app.add_exception_handler(ProxyException, proxy_server_mod.openai_exception_handler)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth()
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response: Final = client.post(
+            "/v1/rerank",
+            json={
+                "model": "gateway-reranker",
+                "query": "What is the capital of France?",
+                "documents": ["Berlin", "Paris"],
+                "top_n": 1,
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    body: Final = response.json()
+    assert body["id"] == result["id"]
+    assert body["results"] == result["results"]
+    request: Final = upstream.calls.last.request
+    assert request.headers["authorization"] == f"Bearer {oidc_token}"
+    assert json.loads(request.content) == {
+        "model": "cohere/rerank-v3.5",
+        "query": "What is the capital of France?",
+        "documents": ["Berlin", "Paris"],
+        "top_n": 1,
+    }

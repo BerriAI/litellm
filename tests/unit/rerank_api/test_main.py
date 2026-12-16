@@ -7,11 +7,11 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
 import httpx
 import pytest
 import respx
-
 
 import litellm
 from litellm.caching.caching import Cache
@@ -122,6 +122,87 @@ TOGETHER_RERANK_BODY = {
     "results": [{"index": 0, "relevance_score": 0.95}],
     "usage": {"prompt_tokens": 10, "total_tokens": 10},
 }
+
+
+@pytest.mark.parametrize(
+    ("api_base", "url"),
+    [
+        (None, "https://ai-gateway.vercel.sh/v1/rerank"),
+        ("https://gateway.example/relay/v1", "https://gateway.example/relay/v1/rerank"),
+        ("https://gateway.example/v1/rerank", "https://gateway.example/v1/rerank"),
+    ],
+)
+def test_vercel_gateway_rerank_preserves_model_and_returns_ranked_documents(
+    api_base: str | None,
+    url: str,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VERCEL_AI_GATEWAY_API_BASE", raising=False)
+    gateway_key: Final = str(uuid4())
+    monkeypatch.setenv("VERCEL_AI_GATEWAY_API_KEY", gateway_key)
+    document: Final = {"text": "Paris is the capital of France."}
+    upstream: Final = respx_mock.post(url).respond(
+        200,
+        json={
+            "id": "rerank-1",
+            "results": [{"index": 1, "relevance_score": 0.95, "document": document}],
+            "meta": {"api_version": {"version": "1"}, "billed_units": {"search_units": 1}},
+        },
+    )
+
+    response: Final = litellm.rerank(
+        model="vercel_ai_gateway/cohere/rerank-v3.5",
+        api_base=api_base,
+        query="What is the capital of France?",
+        documents=[{"text": "Berlin is the capital of Germany."}, document],
+        top_n=1,
+        rank_fields=["text"],
+        return_documents=True,
+        max_tokens_per_doc=128,
+    )
+
+    request: Final = upstream.calls.last.request
+    assert request.headers["authorization"] == f"Bearer {gateway_key}"
+    assert json.loads(request.content) == {
+        "model": "cohere/rerank-v3.5",
+        "query": "What is the capital of France?",
+        "documents": [{"text": "Berlin is the capital of Germany."}, document],
+        "top_n": 1,
+        "rank_fields": ["text"],
+        "return_documents": True,
+        "max_tokens_per_doc": 128,
+    }
+    assert response.results == [{"index": 1, "relevance_score": 0.95, "document": document}]
+
+
+@pytest.mark.parametrize(
+    "billed_units",
+    [{"total_tokens": 120}, {"input_tokens": 120, "total_tokens": 140}],
+)
+def test_vercel_gateway_rerank_prices_reported_input_tokens(
+    billed_units: dict[str, int], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("VERCEL_AI_GATEWAY_API_BASE", raising=False)
+    model: Final = "vercel_ai_gateway/voyage/rerank-2.5"
+    rate: Final = 0.001
+    litellm.register_model(
+        {model: {"litellm_provider": "vercel_ai_gateway", "mode": "rerank", "input_cost_per_token": rate}}
+    )
+    respx_mock.post("https://ai-gateway.vercel.sh/v1/rerank").respond(
+        200,
+        json={
+            "id": "rerank-1",
+            "results": [{"index": 0, "relevance_score": 0.95}],
+            "meta": {"billed_units": billed_units},
+        },
+    )
+
+    response: Final = litellm.rerank(
+        model=model, api_key=str(uuid4()), query="What is the capital of France?", documents=["Paris"]
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(120 * rate)
 
 
 def test_together_rerank_defaults_to_together_ai_host(respx_mock: respx.MockRouter, monkeypatch):
