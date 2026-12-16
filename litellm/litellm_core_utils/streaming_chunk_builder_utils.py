@@ -824,7 +824,7 @@ class ChunkProcessor:
                         if hasattr(tool_call, "type") and tool_call.type:
                             tool_call_map[index] = replace(tool_call_map[index], type=tool_call.type)
 
-                    if (fragment_caller := as_str_mapping(_field_of(tool_call, "caller"))) is not None:
+                    if (fragment_caller := _code_execution_caller(_field_of(tool_call, "caller"))) is not None:
                         tool_call_map[index] = replace(tool_call_map[index], caller=fragment_caller)
 
                     # Preserve provider_specific_fields from streaming chunks
@@ -1695,6 +1695,11 @@ def _field_of(value: object, name: str) -> object:
     if isinstance(value, dict):
         return cast(Mapping[str, object], value).get(name)  # cast-ok: chunk dicts are untyped JSON
     return getattr(value, name, None)
+
+
+def _code_execution_caller(caller: object) -> Mapping[str, object] | None:
+    fields: Final = as_str_mapping(caller)
+    return fields if fields is not None and isinstance(fields.get("tool_id"), str) else None
 
 
 def _first_streamed_value(chunks: Sequence[object], field: str) -> object:

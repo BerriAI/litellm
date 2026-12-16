@@ -1826,6 +1826,96 @@ def test_tool_search_complete_response_parsing():
     assert usage.server_tool_use.tool_search_requests == 1  # Counted from server_tool_use blocks
 
 
+_CODE_RUN_CONTAINER: Final = {"id": "container_01", "expires_at": "2026-12-16T06:00:00Z"}
+_PARIS_CODE_CALL: Final = {
+    "id": "srvtoolu_01Code",
+    "type": "function",
+    "function": {"name": "code_execution", "arguments": json.dumps({"code": "print(get_weather('Paris'))"})},
+}
+_PARIS_TOOL_CALL: Final = {
+    "id": "toolu_01Paris",
+    "type": "function",
+    "function": {"name": "get_weather", "arguments": json.dumps({"city": "Paris"})},
+    "caller": {"type": "code_execution_20260120", "tool_id": "srvtoolu_01Code"},
+}
+_PARIS_CODE_RESULT: Final = {
+    "type": "code_execution_tool_result",
+    "tool_use_id": "srvtoolu_01Code",
+    "content": {"type": "code_execution_result", "stdout": "sunny\n", "stderr": "", "return_code": 0, "content": []},
+}
+
+
+def _paris_code_run_turn(server_tool_calls: list[dict]) -> dict:
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [_PARIS_TOOL_CALL],
+        "provider_specific_fields": {"server_tool_calls": server_tool_calls, "container": _CODE_RUN_CONTAINER},
+    }
+
+
+_PARIS_TOOL_ANSWER: Final = {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"}
+_WAITING_CODE_RUN: Final = (
+    {"role": "user", "content": "What is the weather in Paris?"},
+    _paris_code_run_turn([_PARIS_CODE_CALL]),
+    _PARIS_TOOL_ANSWER,
+)
+
+
+@pytest.mark.parametrize(
+    ("messages", "optional_params", "expected_container"),
+    [
+        pytest.param(_WAITING_CODE_RUN, {}, "container_01", id="code_run_waiting_on_the_tool"),
+        pytest.param(_WAITING_CODE_RUN, {"container": "container_02"}, "container_02", id="container_passed"),
+        pytest.param(
+            _WAITING_CODE_RUN,
+            {"extra_body": {"container": "container_02"}},
+            "container_02",
+            id="container_in_extra_body",
+        ),
+        pytest.param(
+            (
+                *_WAITING_CODE_RUN,
+                {
+                    "role": "assistant",
+                    "content": "Paris is sunny.",
+                    "provider_specific_fields": {
+                        "tool_results": [_PARIS_CODE_RESULT],
+                        "container": _CODE_RUN_CONTAINER,
+                    },
+                },
+                {"role": "user", "content": "Thanks. And tomorrow?"},
+            ),
+            {},
+            None,
+            id="code_run_finished",
+        ),
+        pytest.param(
+            (
+                {"role": "user", "content": "What is the weather in Paris?"},
+                _paris_code_run_turn([]),
+                _PARIS_TOOL_ANSWER,
+            ),
+            {},
+            None,
+            id="code_run_not_in_request",
+        ),
+    ],
+)
+def test_transform_request_sends_the_replayed_container_only_while_a_code_run_waits_on_a_tool(
+    messages: tuple[dict, ...], optional_params: dict, expected_container: str | None
+) -> None:
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-sonnet-5-5",
+        messages=list(messages),
+        optional_params={"tools": [{"type": "code_execution_20260120", "name": "code_execution"}], **optional_params},
+        litellm_params={},
+        headers={},
+    )
+
+    assert result.get("container") == expected_container
+
+
 def test_allowed_callers_field_preservation():
     """Test that allowed_callers field is preserved during tool transformation."""
     config = AnthropicConfig()

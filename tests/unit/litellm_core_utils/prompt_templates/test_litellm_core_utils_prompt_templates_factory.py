@@ -10921,6 +10921,43 @@ def test_anthropic_messages_pt_replays_a_code_execution_result_only_once_and_onl
     assert result[-2]["content"] == [{"type": "text", "text": "Paris is sunny."}]
 
 
+def test_anthropic_messages_pt_sends_a_code_execution_result_once_when_the_answer_content_already_holds_it() -> None:
+    answer_text: Final = {"type": "text", "text": "Paris is sunny."}
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            _paris_code_turn(),
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+            {**_answer_turn(()), "content": [_CODE_RESULT, answer_text]},
+            {"role": "user", "content": "Thanks. And tomorrow?"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert result[3]["content"] == [_CODE_RESULT, answer_text]
+
+
+def test_anthropic_messages_pt_leaves_a_server_tool_use_with_a_list_id_for_the_provider_to_reject() -> None:
+    list_id_call: Final = {"type": "server_tool_use", "id": ["srvtoolu_01Code"], "name": "code_execution", "input": {}}
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            {"role": "assistant", "content": [list_id_call]},
+            {"role": "user", "content": "Thanks."},
+            _answer_turn(()),
+            {"role": "user", "content": "And tomorrow?"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert [result[1]["content"], result[3]["content"]] == [
+        [list_id_call],
+        [{"type": "text", "text": "Paris is sunny."}],
+    ]
+
+
 def test_anthropic_messages_pt_gives_each_tool_use_split_from_concatenated_arguments_the_caller() -> None:
     result: Final = anthropic_messages_pt(
         [

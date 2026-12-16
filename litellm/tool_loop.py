@@ -55,7 +55,8 @@ def _expect_model_response(response: object) -> ModelResponse:
 
 def _assistant_tool_call(tool_call: ChatCompletionMessageToolCall) -> ChatCompletionAssistantToolCall:
     provider_fields: Final[object] = getattr(tool_call, "provider_specific_fields", None)
-    return cast(  # cast-ok: dict literal with provider_specific_fields spread in only when set
+    caller: Final[object] = getattr(tool_call, "caller", None)
+    return cast(  # cast-ok: dict literal with provider_specific_fields and caller spread in only when set
         "ChatCompletionAssistantToolCall",
         {
             "id": tool_call.id,
@@ -64,6 +65,7 @@ def _assistant_tool_call(tool_call: ChatCompletionMessageToolCall) -> ChatComple
                 name=tool_call.function.name, arguments=tool_call.function.arguments
             ),
             **({"provider_specific_fields": provider_fields} if provider_fields else {}),
+            **({"caller": caller} if caller else {}),
         },
     )
 

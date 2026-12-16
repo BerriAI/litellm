@@ -757,6 +757,81 @@ def test_tool_search_call_is_replayed_with_its_result_instead_of_executed(respx_
     assert [block["tool_use_id"] for block in second_messages[2]["content"]] == ["toolu_01Weather"]
 
 
+def _code_run_response(content: list[dict], stop_reason: str) -> dict:
+    container: Final = {"id": "container_01", "expires_at": "2026-12-16T06:00:00Z"}
+    return {**_anthropic_response(content, stop_reason), "container": container}
+
+
+def _code_run_call(tool_id: str, code: str) -> dict:
+    return {"type": "server_tool_use", "id": tool_id, "name": "code_execution", "input": {"code": code}}
+
+
+def _code_run_result(tool_id: str, stdout: str) -> dict:
+    return {
+        "type": "code_execution_tool_result",
+        "tool_use_id": tool_id,
+        "content": {"type": "code_execution_result", "stdout": stdout, "stderr": "", "return_code": 0, "content": []},
+    }
+
+
+def _tool_call_from_code(tool_id: str, city: str, code_run_id: str) -> dict:
+    return {
+        "type": "tool_use",
+        "id": tool_id,
+        "name": "get_weather",
+        "input": {"city": city},
+        "caller": {"type": "code_execution_20260120", "tool_id": code_run_id},
+    }
+
+
+def test_programmatic_tool_calls_replay_their_code_run_its_result_and_its_container(
+    respx_mock: respx.MockRouter,
+) -> None:
+    paris_turn: Final = [
+        _code_run_call("srvtoolu_01Code", "print(get_weather('Paris'))"),
+        _tool_call_from_code("toolu_01Paris", "Paris", "srvtoolu_01Code"),
+    ]
+    rome_turn: Final = [
+        _code_run_call("srvtoolu_02Code", "print(get_weather('Rome'))"),
+        _tool_call_from_code("toolu_02Rome", "Rome", "srvtoolu_02Code"),
+    ]
+    respx_mock.post(ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=_code_run_response(paris_turn, "tool_use")),
+            httpx.Response(
+                200, json=_code_run_response([_code_run_result("srvtoolu_01Code", "sunny\n"), *rome_turn], "tool_use")
+            ),
+            httpx.Response(
+                200,
+                json=_code_run_response(
+                    [_code_run_result("srvtoolu_02Code", "rainy\n"), {"type": "text", "text": "Sunny, then rainy"}],
+                    "end_turn",
+                ),
+            ),
+        ]
+    )
+    executed: Final = []
+
+    def executor(tc: ChatCompletionMessageToolCall) -> ChatCompletionToolMessage:
+        executed.append(tc.id)
+        return _tool_result(tc)
+
+    answer: Final = litellm.run_tool_loop(
+        model="anthropic/claude-sonnet-5-5",
+        messages=[{"role": "user", "content": "weather in Paris, then Rome?"}],
+        tools=[*WEATHER_TOOLS, {"type": "code_execution_20260120", "name": "code_execution"}],
+        execute_tool=executor,
+        api_key="sk-ant-test",
+    )
+
+    assert answer == "Sunny, then rainy"
+    assert executed == ["toolu_01Paris", "toolu_02Rome"]
+    bodies: Final = _request_bodies(respx_mock)
+    assert [body.get("container") for body in bodies] == [None, "container_01", "container_01"]
+    assert bodies[2]["messages"][1]["content"] == paris_turn
+    assert bodies[2]["messages"][3]["content"] == [_code_run_result("srvtoolu_01Code", "sunny\n"), *rome_turn]
+
+
 async def test_arun_tool_loop_answers_after_a_search_that_found_nothing(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:

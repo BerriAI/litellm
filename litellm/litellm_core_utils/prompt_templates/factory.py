@@ -2611,17 +2611,21 @@ def _assistant_blocks(messages: Iterable[AllAnthropicPassThroughMessageValues]) 
             yield from parts_of(message["content"])
 
 
-def _server_tool_use_ids(blocks: Iterable[object]) -> frozenset[object]:
+def _server_tool_use_ids(blocks: Iterable[object]) -> frozenset[str]:
     return frozenset(
-        message_field(block, "id") for block in blocks if message_field(block, "type") == "server_tool_use"
+        block_id
+        for block in blocks
+        if message_field(block, "type") == "server_tool_use" and isinstance(block_id := message_field(block, "id"), str)
     )
 
 
-def _server_tool_result_ids(blocks: Iterable[object]) -> frozenset[object]:
+def _server_tool_result_ids(blocks: Iterable[object]) -> frozenset[str]:
     return frozenset(
-        message_field(block, "tool_use_id")
+        tool_use_id
         for block in blocks
-        if isinstance(block_type := message_field(block, "type"), str) and block_type.endswith("_tool_result")
+        if isinstance(block_type := message_field(block, "type"), str)
+        and block_type.endswith("_tool_result")
+        and isinstance(tool_use_id := message_field(block, "tool_use_id"), str)
     )
 
 
@@ -2633,6 +2637,7 @@ def _carried_server_tool_results(
     tool_results: object,
     tool_calls: Sequence[ChatCompletionAssistantToolCall] | None,
     earlier_blocks: Iterable[object],
+    own_blocks: Iterable[object],
 ) -> tuple[AnthropicMessagesAssistantMessageValues, ...]:
     own_tool_call_ids: Final = frozenset(message_field(tool_call, "id") for tool_call in tool_calls or ())
     results: Final = tuple(
@@ -2643,8 +2648,31 @@ def _carried_server_tool_results(
     if not results:
         return ()
     blocks: Final = tuple(earlier_blocks)
-    unanswered_ids: Final = _server_tool_use_ids(blocks) - _server_tool_result_ids(blocks)
+    unanswered_ids: Final = (
+        _server_tool_use_ids(blocks) - _server_tool_result_ids(blocks) - _server_tool_result_ids(own_blocks)
+    )
     return tuple(_as_assistant_block(result) for result in results if result.get("tool_use_id") in unanswered_ids)
+
+
+def _code_execution_caller_id(block: object) -> str | None:
+    caller: Final = message_field(block, "caller") if message_field(block, "type") == "tool_use" else None
+    tool_id: Final = message_field(caller, "tool_id")
+    return tool_id if isinstance(tool_id, str) else None
+
+
+def awaits_code_execution_result(messages: Iterable[AllAnthropicPassThroughMessageValues]) -> bool:
+    blocks: Final = tuple(_assistant_blocks(messages))
+    caller_ids: Final = frozenset(tool_id for tool_id in map(_code_execution_caller_id, blocks) if tool_id is not None)
+    return bool(caller_ids - _server_tool_result_ids(blocks))
+
+
+def replayed_container_id(messages: Sequence[object]) -> str | None:
+    last_assistant_message: Final = next(
+        (message for message in reversed(messages) if message_field(message, "role") == "assistant"), None
+    )
+    container: Final = message_field(message_field(last_assistant_message, "provider_specific_fields"), "container")
+    container_id: Final = message_field(container, "id")
+    return container_id if isinstance(container_id, str) else None
 
 
 def _has_unknown_caller(block: object, server_tool_use_ids: frozenset[object]) -> bool:
@@ -3926,6 +3954,7 @@ def anthropic_messages_pt(
                     _provider_specific_fields.get("tool_results"),
                     assistant_tool_calls,
                     itertools.chain(_assistant_blocks(new_messages), assistant_content),
+                    parts_of(assistant_content_block.get("content")),
                 )
             )
 
