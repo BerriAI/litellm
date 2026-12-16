@@ -6142,8 +6142,9 @@ export interface paths {
          *     Example Curl:
          *     ```
          *     curl http://localhost:4000/v1/fine_tuning/jobs       -H "Content-Type: application/json"       -H "Authorization: Bearer $LITELLM_MASTER_KEY"       -d '{
-         *         "model": "gpt-3.5-turbo",
+         *         "model": "gpt-4.1-mini-2025-04-14",
          *         "training_file": "file-abc123",
+         *         "custom_llm_provider": "azure",
          *         "hyperparameters": {
          *           "n_epochs": 4
          *         }
@@ -22871,8 +22872,9 @@ export interface paths {
          *     Example Curl:
          *     ```
          *     curl http://localhost:4000/v1/fine_tuning/jobs       -H "Content-Type: application/json"       -H "Authorization: Bearer $LITELLM_MASTER_KEY"       -d '{
-         *         "model": "gpt-3.5-turbo",
+         *         "model": "gpt-4.1-mini-2025-04-14",
          *         "training_file": "file-abc123",
+         *         "custom_llm_provider": "azure",
          *         "hyperparameters": {
          *           "n_epochs": 4
          *         }
