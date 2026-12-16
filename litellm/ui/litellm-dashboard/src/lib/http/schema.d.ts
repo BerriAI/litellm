@@ -6508,6 +6508,7 @@ export interface paths {
         /**
          * Get Ui Settings
          * @description Get UI-specific configuration flags.
+         *     Without a configured database, answers from config.yaml and the defaults.
          */
         get: operations["get_ui_settings_get_ui_settings_get"];
         put?: never;
@@ -40691,6 +40692,8 @@ export interface components {
             vertex_project?: string | null;
             /** Watsonx Region Name */
             watsonx_region_name?: string | null;
+            /** Workspace Id */
+            workspace_id?: string | null;
         } & {
             [key: string]: unknown;
         };
@@ -58850,6 +58853,8 @@ export interface components {
             vertex_project?: string | null;
             /** Watsonx Region Name */
             watsonx_region_name?: string | null;
+            /** Workspace Id */
+            workspace_id?: string | null;
         } & {
             [key: string]: unknown;
         };
@@ -61316,6 +61321,7 @@ export interface operations {
                 response_type?: string | null;
                 scope?: string | null;
                 resource?: string | null;
+                team?: string | null;
             };
             header?: never;
             path?: never;
@@ -99754,6 +99760,7 @@ export interface operations {
                 response_type?: string | null;
                 scope?: string | null;
                 resource?: string | null;
+                team?: string | null;
             };
             header?: never;
             path: {
