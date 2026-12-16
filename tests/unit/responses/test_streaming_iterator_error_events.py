@@ -56,7 +56,6 @@ from litellm.types.llms.openai import (
     ResponseAPIUsage,
     ResponsesAPIStreamEvents,
 )
-from litellm.types.utils import StandardLoggingPayload
 
 
 def _make_iterator() -> BaseResponsesAPIStreamingIterator:

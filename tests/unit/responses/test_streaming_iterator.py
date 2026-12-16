@@ -1021,17 +1021,28 @@ def _anthropic_messages_logging_obj() -> LiteLLMLoggingObj:
 _MAX_OUTPUT_TOKENS: Final = {"incomplete_details": {"reason": "max_output_tokens"}}
 
 
+def _faked_openai_stream(
+    reply: Mapping[str, object], logging_obj: LiteLLMLoggingObj, request_data: dict[str, object] | None = None
+) -> MockResponsesAPIStreamingIterator:
+    return MockResponsesAPIStreamingIterator(
+        transformed=OpenAIResponsesAPIConfig().transform_response_api_response(
+            model="gpt-4o-mini", raw_response=httpx.Response(200, json=reply), logging_obj=logging_obj
+        ),
+        model="gpt-4o-mini",
+        logging_obj=logging_obj,
+        request_data=request_data,
+        custom_llm_provider="openai",
+    )
+
+
 def _messages_bridge_stream(
     usage: Mapping[str, object], terminal: str, response_fields: Mapping[str, object], *, faked: bool
 ) -> BaseResponsesAPIStreamingIterator:
     if faked:
-        return MockResponsesAPIStreamingIterator(
-            response=httpx.Response(200, json=_native_response(usage, terminal, response_fields)),
-            model="gpt-4o-mini",
-            responses_api_provider_config=OpenAIResponsesAPIConfig(),
-            logging_obj=_anthropic_messages_logging_obj(),
+        return _faked_openai_stream(
+            _native_response(usage, terminal, response_fields),
+            _anthropic_messages_logging_obj(),
             request_data={"input": "hi"},
-            custom_llm_provider="openai",
         )
     return _make_iterator(
         sse_events=_native_stream_ending_with_usage(usage, terminal, response_fields),
@@ -1214,13 +1225,7 @@ async def test_faked_stream_without_an_output_count_bills_what_a_real_stream_of_
         )
     ]
     await _wait_until(lambda: len(recorder.successes) == 1)
-    faked_stream: Final = MockResponsesAPIStreamingIterator(
-        response=httpx.Response(200, json=_native_response(usage, reply=reply)),
-        model="gpt-4o-mini",
-        responses_api_provider_config=OpenAIResponsesAPIConfig(),
-        logging_obj=_responses_logging_obj(),
-        custom_llm_provider="openai",
-    )
+    faked_stream: Final = _faked_openai_stream(_native_response(usage, reply=reply), _responses_logging_obj())
 
     if iterated == "sync":
         tuple(faked_stream)
