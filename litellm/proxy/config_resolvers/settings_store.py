@@ -4,6 +4,7 @@ from collections.abc import Iterator, Mapping, MutableMapping
 from types import MappingProxyType
 from typing import Final
 
+from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias
 from litellm.proxy.config_resolvers._descriptors import FieldSource
 from litellm.proxy.config_resolvers.settings_rules import (
     ABSENT,
@@ -52,9 +53,10 @@ class SettingsStore(MutableMapping[str, JsonValue]):
         self._deleted_runtime_keys: frozenset[str] = frozenset()
 
     def load_yaml(self, mapping: Mapping[str, JsonValue]) -> None:
-        self._yaml_values = MappingProxyType(
-            {key: value for key, value in mapping.items() if not is_resource_list(self._section, key)}
-        )
+        values: Final = {key: value for key, value in mapping.items() if not is_resource_list(self._section, key)}
+        if self._section == "litellm_settings":
+            apply_best_effort_alias(values)
+        self._yaml_values = MappingProxyType(values)
         self._runtime_values = MappingProxyType(
             {key: value for key, value in self._runtime_values.items() if is_resource_list(self._section, key)}
         )

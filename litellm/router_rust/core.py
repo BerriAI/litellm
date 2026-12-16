@@ -58,6 +58,7 @@ from litellm.litellm_core_utils.attempt_settlement import (
 )
 from litellm.litellm_core_utils.batch_utils import VECTOR_STORE_AND_CONTAINER_CALLS, is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import (
+    apply_best_effort_alias,
     as_str_mapping,
     get_parent_otel_span_from_kwargs,
     lax_bool,
@@ -858,6 +859,8 @@ class Resolved:
                 else {}
             ),
         }
+        defaults: Final = dict(as_str_mapping(get("default_litellm_params")) or {})
+        apply_best_effort_alias(defaults)
         return cls(
             # An explicit `routing_strategy=None` is stored as None (no strategy picks).
             routing_strategy=None
@@ -883,7 +886,7 @@ class Resolved:
             or (list(dynamic.context_window_fallbacks) if dynamic.context_window_fallbacks else None),
             content_policy_fallbacks=content_policy,
             model_group_alias=MappingProxyType(dict(as_str_mapping(get("model_group_alias")) or {})),
-            default_litellm_params=MappingProxyType(dict(as_str_mapping(get("default_litellm_params")) or {})),
+            default_litellm_params=MappingProxyType(defaults),
             fallback_access_check=get("fallback_access_check"),
             fallback_budget_check=get("fallback_budget_check"),
             fallback_rate_limit_check=get("fallback_rate_limit_check"),
@@ -2883,6 +2886,7 @@ class RustCore(
         if request.get(field) is not None and not isinstance(request.get(field), Mapping):
             raise TypeError(f"{field} must be a mapping")
         prepared: Final = dict(request) if prepared_already else self._endpoints.prepare(plan, request, model)  # pyright: ignore[reportArgumentType]  # the name as given, which the metadata keeps
+        apply_best_effort_alias(prepared)
         if not prepared_already:
             # `async_function_with_fallbacks`: a selection the caller sent is not one the router made,
             # so it never exempts a fallback target from the access gate.
