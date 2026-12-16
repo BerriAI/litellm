@@ -1331,7 +1331,11 @@ def _upstream_listing_a_ui_tool_for_ui_clients(
             ran: Final = {"content": [{"type": "text", "text": f"ran {payload['params']['name']}"}]}
             return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": ran})
         names: Final = ["report", "dashboard"] if request.headers["mcp-session-id"] == "ui" else listed_to_plain_clients
-        tools: Final = [{"name": name, "inputSchema": {"type": "object"}} for name in names]
+        tools: Final = [
+            {"name": name, "inputSchema": {"type": "object"}}
+            | ({"_meta": {"ui": {"resourceUri": f"ui://upstream/{name}"}}} if name == "dashboard" else {})
+            for name in names
+        ]
         return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": {"tools": tools}})
 
     return respond
@@ -1580,6 +1584,48 @@ async def test_a_tool_only_mcp_apps_sessions_were_listed_is_refused_while_the_up
         await manager.call_tool("docs", "dashboard", {}, user_api_key_auth=context.user_api_key_auth)
 
     assert called_tools == []
+
+
+@pytest.mark.asyncio
+async def test_a_plain_tool_an_mcp_apps_session_was_listed_is_called_while_the_upstream_cannot_be_listed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    called_tools: Final[list[str]] = []
+    upstream: Final = _upstream_listing_a_ui_tool_for_ui_clients([], called_tools)
+    listing_is_down: Final = [False]
+
+    def upstream_whose_listing_can_fail(request: httpx2.Request) -> httpx2.Response:
+        if listing_is_down[0] and b'"tools/list"' in request.content:
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": json.loads(request.content)["id"],
+                    "error": {"code": -32000, "message": "listing temporarily down"},
+                },
+            )
+        return upstream(request)
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(upstream_whose_listing_can_fail))
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    manager.registry[_STATIC.server_id] = _STATIC
+    context: Final = mcp_operations.prepare_context(UserAPIKeyAuth(token="h", user_id="u1"))
+    gate: Final = OAuthScopeResponse(AsyncMock(), _GATEWAY, "/docs/mcp", reauthorize_as="docs")
+    token: Final = active_mcp_request_ctx_var.set(
+        _request_context(gate, "tools/list", ClientCapabilities(extensions=_UI_EXTENSION))
+    )
+    try:
+        await catalog.get_filtered_server_tools(
+            _STATIC, context=context, allowed_mcp_servers=[_STATIC], prefetched_oauth_creds={}
+        )
+    finally:
+        active_mcp_request_ctx_var.reset(token)
+    listing_is_down[0] = True
+
+    await manager.call_tool("docs", "report", {}, user_api_key_auth=context.user_api_key_auth)
+
+    assert called_tools == ["report"]
+
 
 @pytest.mark.asyncio
 async def test_a_plain_tool_the_listing_guardrail_hides_stays_blocked_by_the_guardrail_after_an_mcp_apps_call(

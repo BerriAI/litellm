@@ -335,6 +335,10 @@ def _www_authenticate_header(headers: Mapping[str, str]) -> str | None:
     return headers.get("WWW-Authenticate") or headers.get("www-authenticate")
 
 
+def _is_mcp_apps_ui_tool(tool: MCPTool) -> bool:
+    return tool.meta is not None and ("ui" in tool.meta or "ui/resourceUri" in tool.meta)
+
+
 @dataclass(frozen=True, slots=True)
 class ListedToolsCaller:
     """Request inputs that select which upstream catalog a caller was shown by tools/list."""
@@ -2359,9 +2363,10 @@ class MCPServerManager:
         self._upstream_tool_names_by_server_id: dict[  # mutable-ok: refreshed per tools/list
             str, _UpstreamToolNamesByCaller
         ] = {}
-        self._tool_names_listed_to_mcp_apps_clients: dict[  # mutable-ok: refreshed per tools/list
+        self._ui_tool_names_listed_to_mcp_apps_clients: dict[  # mutable-ok: refreshed per tools/list
             str, frozenset[str]
         ] = {}
+        self._tool_names_listed_to_plain_clients: dict[str, frozenset[str]] = {}  # mutable-ok: refreshed per tools/list
         self._listed_tools_generations: dict[str, int] = {}  # mutable-ok: bumped per server save
         self._upstream_initialize_instructions_by_server_id: dict[str, str] = {}
         # Per-server monotonic timestamp of last upstream prefetch attempt (success,
@@ -3440,7 +3445,8 @@ class MCPServerManager:
 
         for key in stale_mapping_keys:
             del self.tool_name_to_mcp_server_name_mapping[key]
-        self._tool_names_listed_to_mcp_apps_clients.pop(server.server_id, None)
+        self._ui_tool_names_listed_to_mcp_apps_clients.pop(server.server_id, None)
+        self._tool_names_listed_to_plain_clients.pop(server.server_id, None)
 
     def owned_mapping_values(self, server: MCPServer) -> frozenset[str]:
         return frozenset(
@@ -5050,11 +5056,14 @@ class MCPServerManager:
                 )
                 tools = page.tools
                 self._remember_upstream_initialize_instructions(server, client)
-                if get_client_ui_extension() is not None:
-                    self._tool_names_listed_to_mcp_apps_clients[server.server_id] = (
-                        self._tool_names_listed_to_mcp_apps_clients.get(server.server_id, frozenset())
-                        | {tool.name for tool in tools}
-                    )
+                names_by_client: Final = (
+                    self._tool_names_listed_to_plain_clients
+                    if get_client_ui_extension() is None
+                    else self._ui_tool_names_listed_to_mcp_apps_clients
+                )
+                names_by_client[server.server_id] = names_by_client.get(server.server_id, frozenset()) | {
+                    tool.name for tool in tools if get_client_ui_extension() is None or _is_mcp_apps_ui_tool(tool)
+                }
 
             guarded_tools: Final = await self._guard_tool_catalog(
                 server=server,
@@ -5235,6 +5244,7 @@ class MCPServerManager:
     def _drop_listed_tools(self, server_id: str) -> None:
         self._listed_tools_by_server_id.pop(server_id, None)
         self._upstream_tool_names_by_server_id.pop(server_id, None)
+        self._tool_names_listed_to_plain_clients.pop(server_id, None)
         self._listed_tools_generations[server_id] = self._listed_tools_generations.get(server_id, 0) + 1
 
     def _listed_tools_identity(
@@ -6539,13 +6549,13 @@ class MCPServerManager:
         proxy_logging_obj: ProxyLogging | None,
     ) -> MCPTool | None:
         """A call without the MCP Apps UI capability (REST, chat, responses, a plain MCP session) reaches the
-        upstream as a plain client, so a tool only MCP Apps clients were listed is refused."""
+        upstream as a plain client, so an MCP Apps UI tool the upstream lists only to MCP Apps clients is refused.
+        A tool without MCP Apps UI metadata, or one the upstream has listed to a plain client, needs no check."""
         listed: Final = self.get_listed_tool(server, name, caller) if served is ... else served
-        if (
-            listed is not None
-            or get_client_ui_extension() is not None
-            or name not in self._tool_names_listed_to_mcp_apps_clients.get(server.server_id, frozenset())
-        ):
+        only_listed_to_mcp_apps_clients: Final = name in self._ui_tool_names_listed_to_mcp_apps_clients.get(
+            server.server_id, frozenset()
+        ) and name not in self._tool_names_listed_to_plain_clients.get(server.server_id, frozenset())
+        if listed is not None or get_client_ui_extension() is not None or not only_listed_to_mcp_apps_clients:
             return listed
         if name not in await self._upstream_tool_names_listed_for_call(server, caller, context, proxy_logging_obj):
             raise ValueError(f"Tool {name} not found")
