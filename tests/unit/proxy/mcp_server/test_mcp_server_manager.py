@@ -17566,6 +17566,76 @@ def _declaring_instructions(
 
 
 @pytest.mark.asyncio
+async def test_cached_guide_survives_an_empty_reply_while_a_sibling_is_initializing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server import server as gateway
+
+    server: Final = _server_with_tools_list_ttl(300).model_copy(
+        update={"auth_type": MCPAuth.none, "extra_headers": ["Authorization"]}
+    )
+    sibling: Final = _server_with_tools_list_ttl(300).model_copy(
+        update={"server_id": "sibling", "auth_type": MCPAuth.none, "extra_headers": []}
+    )
+    manager: Final = MCPServerManager(discovery_clock=_DiscoveryClock())
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    first: Final = {"Authorization": "first-caller"}
+    entered: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    upstream: Final = _declaring_instructions(
+        _DiscoveryUpstream(), lambda request: "guide" if request.headers.get("authorization") == "first-caller" else ""
+    )
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if "authorization" not in request.headers:
+            entered.set()
+            await release.wait()
+        return await upstream(request)
+
+    with _mcp_upstream(respond):
+        await _list_discovery_tools(manager, server=server, extra_headers=first)
+        source: Final = gateway._InstructionSource([server, sibling], manager.server_definition_version)
+        pending: Final = asyncio.create_task(source.resolve())
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            await _list_discovery_tools(manager, server=server, extra_headers={"Authorization": "second-caller"})
+            await _list_discovery_tools(manager, server=server, extra_headers=first)
+            assert operations._merge_gateway_initialize_instructions([server]) == "guide"
+        finally:
+            release.set()
+            result: Final = await pending
+    assert result == "guide"
+
+
+@pytest.mark.asyncio
+async def test_empty_reply_from_another_caller_allows_cached_guide_after_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.mcp_server import operations
+
+    server: Final = _server_with_tools_list_ttl(300).model_copy(
+        update={"auth_type": MCPAuth.none, "extra_headers": ["Authorization"]}
+    )
+    upstream: Final = _DiscoveryUpstream()
+    manager: Final = MCPServerManager(discovery_clock=_DiscoveryClock())
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    first: Final = {"Authorization": "first-caller"}
+
+    def guide(request: httpx2.Request) -> str:
+        return "guide" if request.headers["authorization"] == "first-caller" else ""
+
+    with _mcp_upstream(_declaring_instructions(upstream, guide)):
+        await _list_discovery_tools(manager, server=server, extra_headers=first)
+        await _list_discovery_tools(manager, server=server, extra_headers={"Authorization": "second-caller"})
+        manager.clear_initialize_instructions()
+        await _list_discovery_tools(manager, server=server, extra_headers=first)
+        await manager.ensure_upstream_initialize_instructions_cached(server)
+    assert operations._merge_gateway_initialize_instructions([server]) == "guide"
+    assert upstream.initializes == 2
+
+
+@pytest.mark.asyncio
 async def test_tools_list_cache_outlives_an_instructions_clear_and_a_hit_puts_the_instructions_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

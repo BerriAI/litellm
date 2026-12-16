@@ -3181,7 +3181,9 @@ async def test_bare_options_skips_litellm_auth(path: str):
 async def _gateway_initialize_instructions(granted: str | None) -> str | None:
     from litellm.proxy.mcp_server import server as mcp_server
 
-    async with mcp_server._gateway_initialize_instructions_request_scope(caller_granted(granted), None, None):
+    async with mcp_server._gateway_initialize_instructions_request_scope(
+        caller_granted(granted), None, None, is_initialize=True
+    ):
         return mcp_server.mcp_gateway_initialize_instructions.get()
 
 

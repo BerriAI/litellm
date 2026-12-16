@@ -1298,6 +1298,39 @@ if MCP_AVAILABLE:
         raise_generic_mcp_access_denial,
     )
 
+    @dataclass(frozen=True, slots=True, repr=False)
+    class _InstructionSource:
+        servers: Sequence[MCPServer]
+        version: int
+
+        def _current(self, server: MCPServer) -> bool:
+            return operations.global_mcp_server_manager.is_current_instruction_source(server, self.version)
+
+        async def resolve(self) -> str | None:
+            manager: Final = operations.global_mcp_server_manager
+            probes: Final = tuple(
+                (s, manager.begin_instruction_read(s.server_id))
+                for s in self.servers
+                if s is not None and not s.uses_auth_profile and self._current(s)
+            )
+            # return_exceptions=True: a per-server probe failure (incl. CancelledError
+            # bubbled from anyio task group teardown on connection refused) must not
+            # cancel sibling probes or 500 the gateway initialize request.
+            replies: Final = await asyncio.gather(
+                *(manager.ensure_upstream_initialize_instructions_cached(s) for s, _ in probes),
+                return_exceptions=True,
+            )
+            # A refresh can clear the first answer while a slower peer is still opening.
+            completed: Final = dict(reply for reply in replies if isinstance(reply, tuple))
+            for server, started in probes:
+                if (latest := manager.completed_instruction_probe(server.server_id, started)) is not None:
+                    completed[server.server_id] = latest[1]
+            # A replacement during upload or probing can reuse the ID. Never
+            # attach its cached instructions to the previous server's alias.
+            return operations._merge_gateway_initialize_instructions(
+                allowed_mcp_servers=[s for s in self.servers if self._current(s)], completed=completed
+            )
+
     @contextlib.asynccontextmanager
     async def _gateway_initialize_instructions_request_scope(
         user_api_key_auth: UserAPIKeyAuth | None,
@@ -1306,7 +1339,9 @@ if MCP_AVAILABLE:
         scoped_server_endpoint: bool = False,
         is_initialize: bool = False,
         allow_unusable_profiles: bool = False,
-    ) -> AsyncIterator[None]:
+        defer_instructions: bool = False,
+    ) -> AsyncIterator[_InstructionSource]:
+        version: Final = operations.global_mcp_server_manager.server_definition_version
         allowed: Final = (
             (
                 await resolve_effective_servers(
@@ -1329,19 +1364,8 @@ if MCP_AVAILABLE:
             await operations._raise_if_initialize_grants_no_mcp_servers(
                 allowed, user_api_key_auth, mcp_servers, client_ip
             )
-        if allowed:
-            # return_exceptions=True: a per-server probe failure (incl. CancelledError
-            # bubbled from anyio task group teardown on connection refused) must not
-            # cancel sibling probes or 500 the gateway initialize request.
-            await asyncio.gather(
-                *[
-                    operations.global_mcp_server_manager.ensure_upstream_initialize_instructions_cached(s)
-                    for s in allowed
-                    if s is not None and not s.uses_auth_profile
-                ],
-                return_exceptions=True,
-            )
-        merged: Final = operations._merge_gateway_initialize_instructions(allowed_mcp_servers=allowed)
+        source: Final = _InstructionSource(allowed, version)
+        merged: Final = await source.resolve() if not defer_instructions else None
         scoped_server_name = None
         if scoped_server_endpoint and len(allowed) == 1:
             scoped_server: Final = allowed[0]
@@ -1351,7 +1375,7 @@ if MCP_AVAILABLE:
         instructions_token: Final = mcp_gateway_initialize_instructions.set(merged)
         server_name_token: Final = mcp_gateway_server_name.set(scoped_server_name)
         try:
-            yield
+            yield source
         finally:
             mcp_gateway_initialize_instructions.reset(instructions_token)
             mcp_gateway_server_name.reset(server_name_token)
