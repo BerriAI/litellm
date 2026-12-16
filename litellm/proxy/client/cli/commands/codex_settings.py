@@ -145,7 +145,7 @@ def _receipt(settings_path: Path) -> _Receipt | None:
     return receipt
 
 
-def _codex_version() -> str | None:
+def installed_codex_version() -> str | None:
     try:
         result: Final = subprocess.run(("codex", "--version"), capture_output=True, text=True, timeout=5, check=False)
     except (OSError, subprocess.SubprocessError, UnicodeError):
@@ -153,13 +153,15 @@ def _codex_version() -> str | None:
     return result.stdout if result.returncode == 0 else None
 
 
-def codex_is_at_least(minimum: tuple[int, int, int], *, version: Callable[[], str | None] = _codex_version) -> bool:
+def codex_is_at_least(
+    minimum: tuple[int, int, int], *, version: Callable[[], str | None] = installed_codex_version
+) -> bool:
     output: Final = version()
     matched: Final = re.fullmatch(r"codex-cli (\d+)\.(\d+)\.(\d+)", output.strip()) if output is not None else None
     return matched is not None and tuple(int(part) for part in matched.groups()) >= minimum
 
 
-def require_safe_codex(*, version: Callable[[], str | None] = _codex_version) -> None:
+def require_safe_codex(*, version: Callable[[], str | None] = installed_codex_version) -> None:
     if codex_is_at_least(_MIN_CODEX_VERSION, version=version):
         return
     raise CodexSettingsError(

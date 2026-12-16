@@ -302,7 +302,7 @@ def test_version_probe_handles_missing_or_failed_executable(
     fake_codex_version: Callable[[str | None, int], Path], output: str | None, returncode: int
 ) -> None:
     fake_codex_version(output, returncode)
-    assert codex_settings_module._codex_version() is None
+    assert codex_settings_module.installed_codex_version() is None
 
 
 @pytest.mark.parametrize("output,returncode", [

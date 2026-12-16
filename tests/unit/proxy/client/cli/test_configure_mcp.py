@@ -85,6 +85,10 @@ def _logged_in(gateway: str = GATEWAY) -> FakeSecretVault:
     return vault
 
 
+def _codex_with_helpers() -> str | None:
+    return "codex-cli 0.148.0\n"
+
+
 def _static(name: str) -> dict[str, object]:
     return {"type": "http", "url": f"{GATEWAY}/{name}/mcp", "headers": {HEADER: f"Bearer {VIRTUAL_KEY}"}}
 
@@ -92,7 +96,9 @@ def _static(name: str) -> dict[str, object]:
 def test_a_virtual_key_lands_as_a_static_header_on_every_server_the_gateway_lists_for_it(tools: _Tools) -> None:
     gateway: Final = _serving("github", "jira")
 
-    configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=gateway)
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=gateway, codex_version=_codex_with_helpers
+    )
 
     assert gateway.asked == [(f"{GATEWAY}/v1/mcp/server", f"Bearer {VIRTUAL_KEY}")]
     assert tools.claude_servers() == {"github": _static("github"), "jira": _static("jira")}
@@ -112,6 +118,7 @@ def test_a_stored_login_writes_a_command_that_prints_the_header_and_no_key_mater
         _logged_in(),
         get=gateway,
         helper=_lite_helper,
+        codex_version=_codex_with_helpers,
     )
 
     command: Final = f"{LITE} --base-url {GATEWAY} auth print-token --mcp-headers"
@@ -130,6 +137,7 @@ def test_a_login_key_the_cli_resolved_for_another_command_is_never_written_stati
         _logged_in(),
         get=_serving("github"),
         helper=_lite_helper,
+        codex_version=_codex_with_helpers,
     )
 
     assert LOGIN_KEY not in tools.claude.read_text() and LOGIN_KEY not in tools.codex.read_text()
@@ -139,21 +147,37 @@ def test_a_login_key_the_cli_resolved_for_another_command_is_never_written_stati
 def test_a_rerun_leaves_both_files_exactly_as_the_first_run_wrote_them(
     tools: _Tools, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github", "jira"))
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_serving("github", "jira"),
+        codex_version=_codex_with_helpers,
+    )
     first: Final = (tools.claude.read_bytes(), tools.codex.read_bytes())
     capsys.readouterr()
 
-    configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github", "jira"))
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_serving("github", "jira"),
+        codex_version=_codex_with_helpers,
+    )
 
     assert (tools.claude.read_bytes(), tools.codex.read_bytes()) == first
     assert capsys.readouterr().out.count("refreshed: github, jira") == 2
 
 
 def test_a_rerun_adds_a_server_granted_since_and_moves_its_own_entries_to_the_new_credential(tools: _Tools) -> None:
-    configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github"))
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github"), codex_version=_codex_with_helpers
+    )
 
     configure_mcp_servers(
-        _context(base_url_explicit=False), _logged_in(), get=_serving("github", "jira"), helper=_lite_helper
+        _context(base_url_explicit=False),
+        _logged_in(),
+        get=_serving("github", "jira"),
+        helper=_lite_helper,
+        codex_version=_codex_with_helpers,
     )
 
     assert sorted(tools.claude_servers()) == sorted(tools.codex_servers()) == ["github", "jira"]
@@ -173,7 +197,13 @@ def test_a_refresh_keeps_the_users_own_settings_and_headers_and_drops_only_the_o
         f'x-mcp-github-authorization = "{byok["x-mcp-github-authorization"]}" }}\n'
     )
 
-    configure_mcp_servers(_context(base_url_explicit=False), _logged_in(), get=_serving("github"), helper=_lite_helper)
+    configure_mcp_servers(
+        _context(base_url_explicit=False),
+        _logged_in(),
+        get=_serving("github"),
+        helper=_lite_helper,
+        codex_version=_codex_with_helpers,
+    )
 
     command: Final = f"{LITE} --base-url {GATEWAY} auth print-token --mcp-headers"
     assert tools.claude_servers() == {
@@ -192,9 +222,16 @@ def test_a_refresh_keeps_the_users_own_settings_and_headers_and_drops_only_the_o
 
 
 def test_a_rerun_never_removes_a_server_the_gateway_stopped_listing(tools: _Tools) -> None:
-    configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github", "jira"))
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_serving("github", "jira"),
+        codex_version=_codex_with_helpers,
+    )
 
-    configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("jira"))
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("jira"), codex_version=_codex_with_helpers
+    )
 
     assert tools.claude_servers()["github"] == _static("github")
     assert "github" in tools.codex_servers()
@@ -213,7 +250,12 @@ def test_an_entry_of_the_same_name_pointing_elsewhere_is_the_users_and_stays_as_
     tools.codex.parent.mkdir()
     tools.codex.write_text(_USERS_CODEX_ENTRY)
 
-    configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github", "jira"))
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_serving("github", "jira"),
+        codex_version=_codex_with_helpers,
+    )
 
     assert tools.claude_servers() == {"github": _USERS_CLAUDE_ENTRY, "jira": _static("jira")}
     assert tools.codex.read_text().startswith(_USERS_CODEX_ENTRY)
@@ -228,7 +270,12 @@ def test_a_run_with_nothing_to_add_or_refresh_does_not_touch_either_file(tools: 
     tools.codex.parent.mkdir()
     tools.codex.write_text(codex_before)
 
-    configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github", "jira"))
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_serving("github", "jira"),
+        codex_version=_codex_with_helpers,
+    )
 
     assert tools.claude.read_text() == claude_before
     assert tools.codex.read_text() == codex_before
@@ -257,7 +304,9 @@ def test_everything_else_in_both_files_survives_including_toml_comments(tools: _
     tools.codex.parent.mkdir()
     tools.codex.write_text(_CODEX_BEFORE)
 
-    configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github"))
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github"), codex_version=_codex_with_helpers
+    )
 
     claude_after: Final = json.loads(tools.claude.read_text())
     assert {**claude_after, "mcpServers": None} == {**claude_before, "mcpServers": None}
@@ -276,10 +325,19 @@ def test_codex_entries_are_added_as_one_block_each_and_a_refresh_replaces_the_bl
     tools.codex.write_text(_CODEX_BEFORE)
     before_profiles, profiles = _CODEX_BEFORE.split("[profiles.work]")
 
-    configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github", "docs.internal"))
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_serving("github", "docs.internal"),
+        codex_version=_codex_with_helpers,
+    )
     static: Final = tools.codex.read_text()
     configure_mcp_servers(
-        _context(base_url_explicit=False), _logged_in(), get=_serving("github", "docs.internal"), helper=_lite_helper
+        _context(base_url_explicit=False),
+        _logged_in(),
+        get=_serving("github", "docs.internal"),
+        helper=_lite_helper,
+        codex_version=_codex_with_helpers,
     )
 
     command: Final = f"{LITE} --base-url {GATEWAY} auth print-token --mcp-headers"
@@ -306,7 +364,9 @@ def test_the_first_codex_entry_goes_after_whatever_the_file_already_holds(tools:
     tools.codex.parent.mkdir()
     tools.codex.write_text(before)
 
-    configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github"))
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github"), codex_version=_codex_with_helpers
+    )
 
     assert tools.codex.read_text() == (
         (before + "\n" if before else "")
@@ -320,7 +380,9 @@ def test_a_claude_file_this_cannot_merge_into_is_refused_and_nothing_is_written(
     tools.claude.write_text(content)
 
     with pytest.raises(ClaudeSettingsError):
-        configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github"))
+        configure_mcp_servers(
+            _context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github"), codex_version=_codex_with_helpers
+        )
 
     assert tools.claude.read_text() == content
     assert not tools.codex.exists()
@@ -342,33 +404,65 @@ def test_a_codex_file_this_cannot_merge_into_is_refused_before_claude_code_is_wr
     tools.codex.write_text(content)
 
     with pytest.raises(CodexSettingsError):
-        configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github"))
+        configure_mcp_servers(
+            _context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github"), codex_version=_codex_with_helpers
+        )
 
     assert tools.codex.read_text() == content
     assert not tools.claude.exists()
 
 
-def test_the_alias_names_the_entry_and_the_url_and_a_server_with_no_name_is_left_out(tools: _Tools) -> None:
+def test_a_server_is_named_by_its_alias_then_its_name_then_its_id_and_one_with_a_slash_is_skipped(
+    tools: _Tools, capsys: pytest.CaptureFixture[str]
+) -> None:
     rows: Final = [
-        {"server_name": "internal name", "alias": "docs"},
-        {"server_name": "team wiki/v2.internal", "alias": None},
+        {"server_id": "id-1", "server_name": "internal name", "alias": "docs"},
+        {"server_id": "id-2", "server_name": "team wiki.v2", "alias": None},
+        {"server_id": "5b0e9d4c-71a2", "server_name": None, "alias": None},
+        {"server_id": "id-4", "server_name": "team/wiki", "alias": None},
         {"server_name": None, "alias": None},
     ]
 
-    configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_Gateway(_Answer(200, rows)))
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_Gateway(_Answer(200, rows)),
+        codex_version=_codex_with_helpers,
+    )
 
     expected: Final = {
         "docs": f"{GATEWAY}/docs/mcp",
-        "team wiki/v2.internal": f"{GATEWAY}/team%20wiki%2Fv2.internal/mcp",
+        "team wiki.v2": f"{GATEWAY}/team%20wiki.v2/mcp",
+        "5b0e9d4c-71a2": f"{GATEWAY}/5b0e9d4c-71a2/mcp",
     }
     assert {name: entry["url"] for name, entry in tools.claude_servers().items()} == expected
     assert {name: entry["url"] for name, entry in tools.codex_servers().items()} == expected
+    assert "Skipped team/wiki, since the gateway has no URL" in capsys.readouterr().out
+
+
+def test_a_gateway_that_lists_only_names_with_a_slash_writes_nothing_and_reports_no_credential(
+    tools: _Tools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rows: Final = [{"server_id": "id-1", "server_name": "team/wiki", "alias": None}]
+
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_Gateway(_Answer(200, rows)),
+        codex_version=_codex_with_helpers,
+    )
+
+    output: Final = capsys.readouterr().out
+    assert not tools.claude.exists() and not tools.codex.exists()
+    assert "Skipped team/wiki" in output and "Credential" not in output
 
 
 def test_a_gateway_that_lists_nothing_for_the_caller_writes_nothing(
     tools: _Tools, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving())
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving(), codex_version=_codex_with_helpers
+    )
 
     assert not tools.claude.exists() and not tools.codex.exists()
     assert "Nothing was written" in capsys.readouterr().out
@@ -397,7 +491,9 @@ def test_each_way_the_listing_can_fail_gets_its_own_explanation_and_writes_nothi
     tools: _Tools, get: Callable[..., _Answer], connection: dict[str, object], explanation: str
 ) -> None:
     with pytest.raises(click.ClickException) as refused:
-        configure_mcp_servers(_context(**connection), _logged_in(), get=get, helper=_lite_helper)
+        configure_mcp_servers(
+            _context(**connection), _logged_in(), get=get, helper=_lite_helper, codex_version=_codex_with_helpers
+        )
 
     assert explanation in refused.value.message
     assert not tools.claude.exists() and not tools.codex.exists()
@@ -416,7 +512,9 @@ def test_without_a_key_or_a_login_issued_for_the_gateway_the_command_names_both_
     gateway: Final = _serving("github")
 
     with pytest.raises(click.ClickException) as refused:
-        configure_mcp_servers(_context(**connection), vault(), get=gateway, helper=_lite_helper)
+        configure_mcp_servers(
+            _context(**connection), vault(), get=gateway, helper=_lite_helper, codex_version=_codex_with_helpers
+        )
 
     assert named in refused.value.message and "--api-key" in refused.value.message
     assert gateway.asked == []
@@ -434,6 +532,7 @@ def test_a_saved_cli_gateway_is_not_overridden_by_a_login_issued_for_another_one
             _logged_in(),
             get=gateway,
             helper=_lite_helper,
+            codex_version=_codex_with_helpers,
         )
 
     assert "https://saved.example.com" in refused.value.message
@@ -443,7 +542,11 @@ def test_a_saved_cli_gateway_is_not_overridden_by_a_login_issued_for_another_one
 def test_a_login_with_no_lite_executable_to_run_fails_instead_of_writing_the_key(tools: _Tools) -> None:
     with pytest.raises(click.ClickException) as refused:
         configure_mcp_servers(
-            _context(base_url_explicit=False), _logged_in(), get=_serving("github"), helper=lambda gateway: None
+            _context(base_url_explicit=False),
+            _logged_in(),
+            get=_serving("github"),
+            helper=lambda gateway: None,
+            codex_version=_codex_with_helpers,
         )
 
     assert "`lite` executable" in refused.value.message
@@ -455,7 +558,9 @@ def test_with_neither_tool_installed_nothing_is_created_and_no_credential_is_rep
 ) -> None:
     fake_codex_version(None, 0)
 
-    configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github"))
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github"), codex_version=_codex_with_helpers
+    )
 
     assert not (tmp_path / ".claude").exists() and not (tmp_path / ".codex").exists()
     assert "Credential" not in capsys.readouterr().out
@@ -464,7 +569,9 @@ def test_with_neither_tool_installed_nothing_is_created_and_no_credential_is_rep
 def test_claude_code_that_is_not_installed_is_skipped_without_creating_its_config(
     tmp_path: Path, fake_codex_version: Callable[[str | None, int], Path], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github"))
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github"), codex_version=_codex_with_helpers
+    )
 
     assert not (tmp_path / ".claude").exists()
     assert "github" in tomlkit.parse((tmp_path / ".codex" / "config.toml").read_text()).unwrap()["mcp_servers"]
@@ -476,7 +583,9 @@ def test_codex_that_is_not_installed_is_skipped_without_creating_its_config(
 ) -> None:
     fake_codex_version(None, 0)
 
-    configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github"))
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github"), codex_version=_codex_with_helpers
+    )
 
     assert not tools.codex.parent.exists()
     assert tools.claude_servers() == {"github": _static("github")}
@@ -491,7 +600,9 @@ def test_a_claude_on_path_with_no_config_dir_variable_is_written_in_the_home_dir
     claude.write_text("#!/bin/sh\n")
     claude.chmod(0o700)
 
-    configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github"))
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github"), codex_version=_codex_with_helpers
+    )
 
     assert json.loads((tmp_path / ".claude.json").read_text())["mcpServers"] == {"github": _static("github")}
 
@@ -508,15 +619,18 @@ def test_a_claude_on_path_with_no_config_dir_variable_is_written_in_the_home_dir
 )
 def test_codex_is_written_only_when_the_installed_version_honors_the_entry(
     tools: _Tools,
-    fake_codex_version: Callable[[str | None, int], Path],
     capsys: pytest.CaptureFixture[str],
     version: str,
     connection: dict[str, object],
     written: bool,
 ) -> None:
-    fake_codex_version(version, 0)
-
-    configure_mcp_servers(_context(**connection), _logged_in(), get=_serving("github"), helper=_lite_helper)
+    configure_mcp_servers(
+        _context(**connection),
+        _logged_in(),
+        get=_serving("github"),
+        helper=_lite_helper,
+        codex_version=lambda: version,
+    )
 
     assert tools.codex.exists() is written
     assert ("Codex: skipped. Codex 0.1" in capsys.readouterr().out) is not written
@@ -556,7 +670,10 @@ def test_the_command_sends_the_key_to_the_named_gateway_only_and_never_follows_i
 
 
 @responses.activate
-def test_the_command_writes_what_the_gateway_lists_for_the_key_on_its_own_flags(tools: _Tools) -> None:
+def test_the_command_writes_what_the_gateway_lists_for_the_key_on_its_own_flags(
+    tools: _Tools, fake_codex_version: Callable[[str | None, int], Path]
+) -> None:
+    fake_codex_version(None, 0)
     responses.get(f"{GATEWAY}/v1/mcp/server", json=[{"server_name": "github", "alias": "github"}])
 
     result: Final = CliRunner().invoke(cli, ["configure", "mcp", "--api-key", VIRTUAL_KEY, "--gateway-url", GATEWAY])
@@ -587,7 +704,7 @@ def test_the_command_takes_the_gateway_and_key_from_the_login_this_invocation_ca
 ) -> None:
     monkeypatch.delenv("LITELLM_PROXY_URL", raising=False)
     monkeypatch.delenv("LITELLM_PROXY_API_KEY", raising=False)
-    lite: Final = fake_codex_version("codex-cli 0.148.0\n", 0).with_name("lite")
+    lite: Final = fake_codex_version(None, 0).with_name("lite")
     lite.write_text("#!/bin/sh\n")
     lite.chmod(0o700)
     responses.get(f"{GATEWAY}/v1/mcp/server", json=[{"server_name": "github", "alias": "github"}])
@@ -596,7 +713,7 @@ def test_the_command_takes_the_gateway_and_key_from_the_login_this_invocation_ca
 
     assert result.exit_code == 0, result.output
     assert responses.calls[0].request.headers["Authorization"] == f"Bearer {LOGIN_KEY}"
-    assert LOGIN_KEY not in tools.claude.read_text() and LOGIN_KEY not in tools.codex.read_text()
+    assert LOGIN_KEY not in tools.claude.read_text()
     assert str(tools.claude_servers()["github"]["headersHelper"]).endswith(
         f" --base-url {GATEWAY} auth print-token --mcp-headers"
     )

@@ -32,6 +32,7 @@ from .claude_settings import (
 from .codex_settings import (
     CodexSettingsError,
     codex_is_at_least,
+    installed_codex_version,
     read_codex_section,
     require_safe_codex,
     with_codex_tables,
@@ -53,6 +54,7 @@ _GET_WITHOUT_REDIRECTS: Final = partial(requests.get, allow_redirects=False)
 class _ListedServer(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
+    server_id: str | None = None
     server_name: str | None = None
     alias: str | None = None
 
@@ -104,7 +106,8 @@ def fetch_mcp_server_names(
         listed: Final = _SERVER_LIST.validate_python(response.json())
     except (ValueError, ValidationError) as error:
         return PiSyncError(f"Unexpected /v1/mcp/server response from the proxy: {error}", kind=ListingFailure.BAD_BODY)
-    return tuple(name for server in listed if (name := server.alias or server.server_name))
+    names: Final = (server.alias or server.server_name or server.server_id for server in listed)
+    return tuple(name for name in names if name)
 
 
 def _listing_error(gateway: str, error: PiSyncError, credential: ClaudeCredential) -> str:
@@ -239,10 +242,10 @@ def _plan_codex(path: Path, urls: Mapping[str, str], credential: ClaudeCredentia
     return _Plan("Codex", path, sync, partial(write_codex_settings, path, updated))
 
 
-def _codex_refusal(credential: ClaudeCredential) -> str | None:
+def _codex_refusal(credential: ClaudeCredential, codex_version: Callable[[], str | None]) -> str | None:
     match credential:
         case ApiKeyHelper():
-            if codex_is_at_least(_HELPER_MIN_CODEX):
+            if codex_is_at_least(_HELPER_MIN_CODEX, version=codex_version):
                 return None
             return (
                 "Codex 0.148.0 or newer (stable) must be installed for an MCP entry that follows your `lite login`, "
@@ -251,7 +254,7 @@ def _codex_refusal(credential: ClaudeCredential) -> str | None:
             )
         case StaticToken():
             try:
-                require_safe_codex()
+                require_safe_codex(version=codex_version)
             except CodexSettingsError as error:
                 return str(error)
             return None
@@ -261,12 +264,16 @@ def _installed(executable: str, config_dir: Path) -> bool:
     return shutil.which(executable) is not None or config_dir.is_dir()
 
 
-def _plans(urls: Mapping[str, str], credential: ClaudeCredential) -> tuple[_Plan, ...]:
+def _plans(
+    urls: Mapping[str, str], credential: ClaudeCredential, codex_version: Callable[[], str | None]
+) -> tuple[_Plan, ...]:
     claude_dir: Final = settings_path_for("claude").parent
     codex_path: Final = settings_path_for("codex")
     claude: Final = _installed("claude", claude_dir)
     codex_skipped: Final = (
-        _codex_refusal(credential) if _installed("codex", codex_path.parent) else "Codex is not installed."
+        _codex_refusal(credential, codex_version)
+        if _installed("codex", codex_path.parent)
+        else "Codex is not installed."
     )
     if not claude:
         click.echo("Claude Code: skipped. Claude Code is not installed.")
@@ -295,6 +302,7 @@ def configure_mcp_servers(
     *,
     get: Callable[..., requests.Response] = _GET_WITHOUT_REDIRECTS,
     helper: Callable[[str], ApiKeyHelper | None] = lite_api_key_helper,
+    codex_version: Callable[[], str | None] = installed_codex_version,
 ) -> None:
     settings: Final = ConnectionSettings.model_validate(ctx.find_object(object))
     explicit: Final = None if settings.api_key_from_token_file else settings.api_key
@@ -308,7 +316,11 @@ def configure_mcp_servers(
     if not listed:
         click.echo(f"{gateway} lists no MCP servers this credential can reach. Nothing was written.")
         return
-    plans: Final = _plans({name: f"{gateway}/{quote(name, safe='')}/mcp" for name in listed}, credential)
+    unroutable: Final = tuple(name for name in listed if "/" in name)
+    if unroutable:
+        click.echo(f"Skipped {', '.join(unroutable)}, since the gateway has no URL for an MCP server name with '/'.")
+    urls: Final = {name: f"{gateway}/{quote(name, safe='')}/mcp" for name in listed if "/" not in name}
+    plans: Final = _plans(urls, credential, codex_version) if urls else ()
     for plan in plans:
         if plan.sync.written:
             plan.write()
