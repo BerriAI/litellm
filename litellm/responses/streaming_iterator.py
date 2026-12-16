@@ -3863,6 +3863,14 @@ _MANAGED_WS_SKIP_KWARGS: Final[frozenset[str]] = frozenset(
 _WARMUP_RESPONSE_ID_PREFIX: Final = "resp_warmup_"
 
 
+@dataclass(frozen=True, slots=True)
+class _WarmupTurn:
+    """What a ``generate: false`` frame carried, which the turn continuing from its synthetic response inherits."""
+
+    input: tuple[Mapping[str, object], ...] = ()
+    previous_response_id: str | None = None
+
+
 class ManagedResponsesWebSocketHandler:
     """
     Handles Responses API WebSocket mode for providers that do not expose a
@@ -3942,6 +3950,7 @@ class ManagedResponsesWebSocketHandler:
         # been committed yet when the next response.create arrives.
         self._session_history: dict[str, list[dict[str, object]]] = {}
         self._cut_off_call_ids: Mapping[str, frozenset[str]] = MappingProxyType({})
+        self._warmup_turns: Mapping[str, _WarmupTurn] = MappingProxyType({})
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -4102,6 +4111,27 @@ class ManagedResponsesWebSocketHandler:
             return nested
         return {k: v for k, v in msg_obj.items() if k != "type"}
 
+    def _without_warmup_link(self, msg_obj: _MutableJsonObject) -> _MutableJsonObject:
+        """Swap a ``previous_response_id`` naming a warmup for what that warmup carried: its input, ahead of this
+        frame's own, and the response it continued from. The frame then gets the same quota, guardrail, and history
+        handling as a turn that sent all of it itself."""
+        params: Final = self._warmup_source_params(msg_obj)
+        previous_response_id: Final = _optional_str(params.get("previous_response_id"))
+        if previous_response_id is None or not self._is_warmup_response_id(previous_response_id):
+            return msg_obj
+        warmup: Final = self._warmup_turns.get(_original_response_id(previous_response_id), _WarmupTurn())
+        turn: Final[Mapping[str, object]] = {
+            **{key: value for key, value in params.items() if key != "previous_response_id"},
+            **({"previous_response_id": warmup.previous_response_id} if warmup.previous_response_id else {}),
+            **({"input": [*warmup.input, *self._input_to_messages(params.get("input"))]} if warmup.input else {}),
+        }
+        spliced: Final[dict[str, object]] = (  # mutable-ok: stands in for the parsed frame, which is a dict
+            {**dict(msg_obj.items()), "response": turn}
+            if msg_obj.get("response") is params
+            else {"type": "response.create", **turn}
+        )
+        return spliced
+
     def _build_warmup_response(self, msg_obj: _MutableJsonObject) -> dict[str, object]:
         """Build a minimal completed Responses API object for a warmup ack."""
         source: Final = self._warmup_source_params(msg_obj)
@@ -4126,9 +4156,20 @@ class ManagedResponsesWebSocketHandler:
 
         Codex blocks on the warmup turn until it receives response.created and
         response.completed over the WebSocket. Managed HTTP providers cannot
-        honor an empty-input warmup, so we synthesize the completion locally.
+        honor a warmup, so we synthesize the completion locally and keep what
+        the frame carried for the turn that continues from it.
         """
         response: Final = self._build_warmup_response(msg_obj)
+        source: Final = self._warmup_source_params(msg_obj)
+        self._warmup_turns = MappingProxyType(
+            {
+                **self._warmup_turns,
+                str(response["id"]): _WarmupTurn(
+                    input=tuple(self._input_to_messages(source.get("input"))),
+                    previous_response_id=_optional_str(source.get("previous_response_id")),
+                ),
+            }
+        )
         for event_type, status in (
             ("response.created", "in_progress"),
             ("response.completed", "completed"),
@@ -4168,12 +4209,6 @@ class ManagedResponsesWebSocketHandler:
     ) -> None:
         """Prepend in-memory turn history, or fall back to DB-based reconstruction."""
         if not previous_response_id:
-            return
-        if self._is_warmup_response_id(previous_response_id):
-            verbose_logger.debug(
-                "ManagedResponsesWS: ignoring synthetic warmup previous_response_id=%s",
-                previous_response_id,
-            )
             return
         if prior_history:
             call_kwargs["input"] = prior_history + current_messages
@@ -4380,14 +4415,15 @@ class ManagedResponsesWebSocketHandler:
         occurs when spend logs haven't been committed by the time the second
         ``response.create`` arrives over the same WebSocket connection.
         """
-        msg_obj: Final = await self._parse_message(raw_message)
-        if msg_obj is None:
+        parsed: Final = await self._parse_message(raw_message)
+        if parsed is None:
             return
+        msg_obj: Final = self._without_warmup_link(parsed)
 
         # generate=false is a prompt-cache warmup hint (sent by codex prewarm).
         # Native provider sockets handle it server-side, but there is no HTTP
-        # equivalent and the frame carries empty input. Managed providers must
-        # synthesize a completion so clients like Codex can proceed.
+        # equivalent. Managed providers must synthesize a completion so clients
+        # like Codex can proceed.
         if self._is_warmup_frame(msg_obj):
             try:
                 await self._send_warmup_ack(msg_obj)
@@ -4395,14 +4431,15 @@ class ManagedResponsesWebSocketHandler:
                 verbose_logger.debug("ManagedResponsesWS: error sending warmup ack: %s", exc)
             return
 
+        turn_message: Final = raw_message if msg_obj is parsed else json.dumps(msg_obj)
         try:
             quota_refunds: Final = await _enforce_frame_project_quota(
-                self.quota_callbacks, self.user_api_key_dict, self.model_group or self.model, raw_message
+                self.quota_callbacks, self.user_api_key_dict, self.model_group or self.model, turn_message
             )
         except RateLimitError as e:
             await self._send_frame(turn_refusal_frame(e))
             return
-        guarded: Final = await self._guard_frame(raw_message)
+        guarded: Final = await self._guard_frame(turn_message)
         if guarded is None:
             return
         call_kwargs: Final = self._build_base_call_kwargs(_load_json_object(guarded.frame))
@@ -4435,7 +4472,7 @@ class ManagedResponsesWebSocketHandler:
         self._update_proxy_request(call_kwargs, requested_model or self.model_group or model)
         call_kwargs.update(self.extra_kwargs)
         verdict: Final = await _admit_frame_turn(
-            turn_admission, self.token_limits, self._served_histories, raw_message, self.deployment_request_params
+            turn_admission, self.token_limits, self._served_histories, turn_message, self.deployment_request_params
         )
         if isinstance(verdict, _RefusedTurn):
             if self._failure is None:

@@ -63,7 +63,7 @@ if TYPE_CHECKING:
 
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.responses.streaming_iterator import ResponsesWsTurnAdmission
+    from litellm.responses.streaming_iterator import GuardedResponsesWsFrame, ResponsesWsTurnAdmission
     from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
 
 
@@ -206,6 +206,89 @@ class TestResponsesAPIWebSocketSupport:
         assert (
             config.supports_native_websocket() is False
         ), "Hosted vLLM should use managed websocket handler"
+
+
+_BASE_INSTRUCTIONS: Final[dict[str, object]] = {
+    "type": "message",
+    "role": "developer",
+    "content": [{"type": "input_text", "text": "You are a coding agent"}],
+}
+_SKILLS: Final[dict[str, object]] = {
+    "type": "message",
+    "role": "developer",
+    "content": [{"type": "input_text", "text": "Skills you can use"}],
+}
+_USER_TURN: Final[dict[str, object]] = {
+    "type": "message",
+    "role": "user",
+    "content": [{"type": "input_text", "text": "Hi"}],
+}
+
+
+async def _provider_call_after_warmups(
+    monkeypatch: pytest.MonkeyPatch,
+    warmups: list[dict[str, object]],
+    guard: "Callable[[str], Awaitable[GuardedResponsesWsFrame]]",
+) -> dict[str, object]:
+    """Send each warmup chained to the one before it, then one generating turn chained to the last, and return what
+    that turn passed to ``litellm.aresponses``."""
+    import litellm
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+    sent_to_provider: Final[dict[str, object]] = {}
+
+    async def fake_aresponses(*args: object, **kwargs: object) -> AsyncIterator[object]:
+        sent_to_provider.update(kwargs)
+
+        async def _empty() -> AsyncIterator[object]:
+            return
+            yield
+
+        return _empty()
+
+    monkeypatch.setattr(litellm, "aresponses", fake_aresponses)
+    websocket: Final = MagicMock()
+    websocket.send_text = AsyncMock()
+    handler: Final = ManagedResponsesWebSocketHandler(
+        websocket=websocket,
+        model="bedrock_mantle/openai.gpt-5.5",
+        logging_obj=Logging(
+            model="bedrock_mantle/openai.gpt-5.5",
+            messages=[],
+            stream=True,
+            call_type="aresponses",
+            start_time=0,
+            litellm_call_id="test-id",
+            function_id="test-func",
+        ),
+        litellm_metadata={"model_group": "gpt-5.5-mantle"},
+        frame_guard=guard,
+    )
+
+    def chained_to_last_ack(params: dict[str, object]) -> dict[str, object]:
+        if not websocket.send_text.call_args_list:
+            return params
+        return {
+            "previous_response_id": json.loads(websocket.send_text.call_args_list[-1].args[0])["response"]["id"],
+            **params,
+        }
+
+    def frame(params: dict[str, object]) -> str:
+        nested: Final = params.get("response")
+        chained: Final = (
+            {"response": chained_to_last_ack(nested)} if isinstance(nested, dict) else chained_to_last_ack(params)
+        )
+        return json.dumps({"type": "response.create", **chained})
+
+    for warmup in warmups:
+        nested = warmup.get("response")
+        await handler._process_response_create(
+            frame({"response": {**nested, "generate": False}} if isinstance(nested, dict) else {**warmup, "generate": False})
+        )
+    turn: Final[dict[str, object]] = {"input": [_USER_TURN]}
+    await handler._process_response_create(frame({"response": turn} if "response" in warmups[-1] else turn))
+    return sent_to_provider
 
 
 class TestManagedWebSocketHandlerIntegration:
@@ -1100,6 +1183,46 @@ class TestManagedWebSocketHandlerIntegration:
         )
 
         assert "previous_response_id" not in captured
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "warmups, expected_input, expected_previous_response_id",
+        [
+            ([{"input": [_BASE_INSTRUCTIONS]}], [_BASE_INSTRUCTIONS, _USER_TURN], None),
+            ([{"response": {"input": [_BASE_INSTRUCTIONS]}}], [_BASE_INSTRUCTIONS, _USER_TURN], None),
+            (
+                [{"input": [_BASE_INSTRUCTIONS]}, {"input": [_SKILLS]}],
+                [_BASE_INSTRUCTIONS, _SKILLS, _USER_TURN],
+                None,
+            ),
+            (
+                [{"input": [_BASE_INSTRUCTIONS], "previous_response_id": "resp_from_an_earlier_socket"}],
+                [_BASE_INSTRUCTIONS, _USER_TURN],
+                "resp_from_an_earlier_socket",
+            ),
+        ],
+        ids=["flat-warmup", "nested-warmup", "warmup-chained-to-a-warmup", "warmup-chained-to-a-served-response"],
+    )
+    async def test_turn_continuing_from_a_warmup_sends_what_the_warmup_carried(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        warmups: list[dict[str, object]],
+        expected_input: list[dict[str, object]],
+        expected_previous_response_id: str | None,
+    ) -> None:
+        from litellm.responses.streaming_iterator import GuardedResponsesWsFrame
+
+        guarded_frames: Final[list[dict[str, object]]] = []
+
+        async def guard(frame: str) -> GuardedResponsesWsFrame:
+            guarded_frames.append(json.loads(frame))
+            return GuardedResponsesWsFrame(frame=frame)
+
+        sent_to_provider: Final = await _provider_call_after_warmups(monkeypatch, warmups, guard)
+
+        assert sent_to_provider.get("input") == expected_input
+        assert sent_to_provider.get("previous_response_id") == expected_previous_response_id
+        assert [(frame.get("response") or frame)["input"] for frame in guarded_frames] == [expected_input]
 
 
 class TestChunkTransformation:
