@@ -10,6 +10,7 @@ import respx
 from openai import AsyncAzureOpenAI, AzureOpenAI, RateLimitError
 
 import litellm
+from litellm.constants import DEFAULT_MAX_RETRIES
 from litellm.cost.entry import completion_cost
 from litellm.litellm_core_utils.audio_utils.utils import calculate_request_duration
 
@@ -408,6 +409,30 @@ async def test_azure_direct_transcription_tagged_with_a_model_group_keeps_its_ma
         )
 
     assert route.call_count == 2
+
+
+@pytest.mark.parametrize("max_retries", ["abc", "3", True, 4.0], ids=["abc", "numeric-string", "bool", "float"])
+@pytest.mark.asyncio
+async def test_azure_direct_transcription_ignores_a_max_retries_that_is_not_an_int(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    max_retries: object,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    host: Final = "transcribe-unreadable-retries.openai.azure.com"
+    route: Final = respx_mock.route(host=host).mock(return_value=_rate_limited())
+
+    with pytest.raises(RateLimitError):
+        await litellm.atranscription(
+            model="azure/whisper",
+            file=_audio_file(),
+            api_key="test-key",
+            api_base=f"https://{host}",
+            api_version="2024-06-01",
+            max_retries=max_retries,
+        )
+
+    assert route.call_count == 1 + DEFAULT_MAX_RETRIES
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
