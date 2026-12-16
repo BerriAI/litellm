@@ -1204,6 +1204,18 @@ async def test_a_download_with_a_byte_limit_stops_reading_once_its_compressed_bo
     assert next(rest_of_response, None) is not None
 
 
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_download_with_a_byte_limit_stops_reading_a_compressed_body_sent_in_small_reads_once_it_passes_its_limit(
+    monkeypatch, mode
+):
+    reads: Final = _pieces(gzip.compress(PNG_BODY[:8] + os.urandom(64 * 1024), compresslevel=1), 64)
+    _serve_stream(monkeypatch, mode, {"content-type": "image/png", "content-encoding": "gzip"}, lambda: reads)
+
+    with pytest.raises(litellm.ImageFetchError, match="remaining request budget"):
+        await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=1024)
+    assert next(reads, None) is not None
+
+
 _EMPTY_DEFLATE_BLOCKS: Final = b"\x00\x00\x00\xff\xff" * 819
 
 
@@ -1255,15 +1267,18 @@ _EMPTY_FIXED_HUFFMAN_DEFLATE_BLOCKS: Final = b"\x02\x08\x20\x80\x00" * 13107
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
+@pytest.mark.parametrize("read_size", (64 * 1024, 256))
 async def test_a_download_with_a_byte_limit_refuses_a_compressed_body_that_burns_cpu_without_decoding_to_anything(
-    monkeypatch, mode
+    monkeypatch, mode, read_size
 ):
     empty_blocks: Final = repeat(_EMPTY_FIXED_HUFFMAN_DEFLATE_BLOCKS, 4096)
     _serve_stream(
         monkeypatch,
         mode,
         {"content-type": "image/png", "content-encoding": "gzip"},
-        lambda: _gzip_after_empty_blocks(PNG_BODY, empty_blocks),
+        lambda: chain.from_iterable(
+            _pieces(chunk, read_size) for chunk in _gzip_after_empty_blocks(PNG_BODY, empty_blocks)
+        ),
     )
 
     with pytest.raises(litellm.ImageFetchError, match="took too much CPU time"):
