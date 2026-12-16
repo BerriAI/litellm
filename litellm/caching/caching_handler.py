@@ -283,6 +283,22 @@ def is_response_without_output(result: object) -> bool:
     return False
 
 
+_ANTHROPIC_MESSAGES_CALL_TYPES: Final = frozenset(
+    {CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value}
+)
+_CHAT_COMPLETION_CALL_TYPES: Final = frozenset({CallTypes.completion.value, CallTypes.acompletion.value})
+
+
+def _is_entry_of_another_endpoint(call_type: str, cached_result: object) -> bool:
+    cached: Final = as_str_mapping(cached_result)
+    if cached is None or CACHED_STREAM_EVENTS_KEY in cached:
+        return False
+    is_anthropic_message: Final = cached.get("type") == "message" and "choices" not in cached
+    if call_type in _ANTHROPIC_MESSAGES_CALL_TYPES:
+        return "choices" in cached
+    return call_type in _CHAT_COMPLETION_CALL_TYPES and is_anthropic_message
+
+
 def _text_choice_carries_output(choice: TextChoices) -> bool:
     text: Final[object] = choice.text
     return text != ""
@@ -745,6 +761,9 @@ class LLMCachingHandler:
                 )
             if is_response_without_output(cached_result):
                 verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
+                return CachingHandlerResponse(cached_result=None)
+            if _is_entry_of_another_endpoint(original_function.__name__, cached_result):
+                verbose_logger.debug("LiteLLM Cache: entry was stored by another endpoint, treating it as a miss")
                 return CachingHandlerResponse(cached_result=None)
             if cached_result is not None:
                 if json_contains(cached_result, "detail"):
@@ -1274,6 +1293,9 @@ class LLMCachingHandler:
         if is_response_without_output(cached_result):
             verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
             self._forget_worker_copy()
+            return None
+        if _is_entry_of_another_endpoint(call_type, cached_result):
+            verbose_logger.debug("LiteLLM Cache: entry was stored by another endpoint, treating it as a miss")
             return None
         return cached_result
 

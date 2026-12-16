@@ -4534,3 +4534,22 @@ async def test_a_repeat_of_a_request_whose_max_tokens_was_clamped_is_served_from
     repeat: Final = await send({})
 
     assert repeat.id == first.id
+
+
+def test_chat_completion_does_not_serve_an_anthropic_messages_entry_stored_under_the_same_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    request: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
+    anthropic_entry: Final = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "gpt-4o-mini",
+        "content": [{"type": "text", "text": "from the messages endpoint"}],
+    }
+    litellm.cache.add_cache(anthropic_entry, **request)
+
+    served: Final = completion(**request, caching=True, mock_response="from the chat endpoint")
+
+    assert served.choices[0].message.content == "from the chat endpoint"

@@ -1572,6 +1572,21 @@ def test_response_cache_reuses_reordered_request_objects(field: str) -> None:
     assert cache.get_cache(**{**request, field: [{**first, "content": "different"}, second]}) is None
 
 
+def test_response_cache_reuses_reordered_legacy_function_call_in_message_history() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    question: Final = {"role": "user", "content": "weather?"}
+    call: Final = {"name": "lookup", "arguments": '{"city": "Paris"}'}
+    request: Final = {"model": "model", "messages": [question, {"role": "assistant", "function_call": call}]}
+    response: Final = {"id": "cached-response"}
+
+    cache.add_cache(response, **request)
+
+    reordered: Final = {"function_call": dict(reversed(call.items())), "role": "assistant"}
+    other_call: Final = {"role": "assistant", "function_call": {**call, "name": "search"}}
+    assert cache.get_cache(**{**request, "messages": [question, reordered]}) == response
+    assert cache.get_cache(**{**request, "messages": [question, other_call]}) is None
+
+
 def test_response_cache_reuses_requests_across_top_level_parameter_order() -> None:
     cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
     messages: Final = [{"role": "user", "content": "hello"}]

@@ -192,7 +192,7 @@ _STRUCTURED_CACHE_PARAMS: Final = frozenset(
     {"messages", "input", "system", "tools", "functions", "tool_choice", "function_call", "response_format", "text"}
 )
 _ORDERED_WRAPPER_FIELDS: Final = frozenset({"function", "json_schema", "format"})
-_ORDERED_MESSAGE_FIELDS: Final = _ORDERED_WRAPPER_FIELDS | {"content", "tool_calls"}
+_ORDERED_MESSAGE_FIELDS: Final = _ORDERED_WRAPPER_FIELDS | {"content", "tool_calls", "function_call"}
 _TOOL_RESULT_ROLES: Final = frozenset({"tool", "function"})
 _CACHE_KEY_FIELD_ORDER: Final[Mapping[str, int]] = MappingProxyType({"role": 0, "type": 0, "content": 1, "text": 1})
 
