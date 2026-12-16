@@ -847,3 +847,10 @@ def test_stream_event_dict_reads_still_miss_absent_keys():
     assert "sequence_number" not in event
     with pytest.raises(KeyError):
         event["sequence_number"]
+
+
+def test_unknown_openai_types_attribute_raises_attribute_error() -> None:
+    from litellm.types.llms import openai as openai_types
+
+    with pytest.raises(AttributeError, match="not_an_openai_type"):
+        getattr(openai_types, "not_an_openai_type")

@@ -38,6 +38,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.endpoints import router as messages_router
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import ModelResponseStream, TokenCountResponse
@@ -602,6 +603,21 @@ class TestProxyExceptionAnthropicEnvelope:
 
         assert response.status_code == status_code
         assert json.loads(response.body)["error"] == {"type": "api_error", "message": "scripted"}
+
+    @pytest.mark.parametrize("code", [0, 102, 204, 304, 600])
+    def test_a_failure_inside_the_handler_with_a_code_no_error_response_can_carry_answers_500(self, code: int) -> None:
+        import litellm.proxy.anthropic_endpoints.endpoints as ep
+        from litellm.proxy._types import ProxyException
+
+        request: Final = MagicMock(headers={})
+
+        response: Final = ep._anthropic_error_json_response(
+            ProxyException(message="guardrail rejected", type="guardrail_error", param=None, code=code), request
+        )
+
+        assert response.status_code == 500
+        assert json.loads(response.body)["error"]["type"] == "api_error"
+
     @staticmethod
     def _call_id_error_response(general_settings, provider_specific_fields=None):
         import litellm.proxy.anthropic_endpoints.endpoints as ep
@@ -1754,6 +1770,9 @@ async def cached_proxy(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Cached
         await GLOBAL_LOGGING_WORKER.flush()
 
 
+_CACHED_CALLER: Final = UserAPIKeyAuth(api_key="hashed-test-key", user_id="cache-user")
+
+
 async def _answer_messages(
     cached_proxy: _CachedProxy, body: Mapping[str, object], call_id: str
 ) -> tuple[Mapping[str, str], object]:
@@ -1763,7 +1782,7 @@ async def _answer_messages(
     response: Final = await ep.anthropic_response(
         fastapi_response=fastapi_response,
         request=_messages_request(body, call_id, cached_proxy.disconnected),
-        user_api_key_dict=UserAPIKeyAuth(),
+        user_api_key_dict=_CACHED_CALLER,
     )
     if not isinstance(response, StreamingResponse):
         await asyncio.gather(*_PENDING_CACHE_WRITES)
@@ -1798,7 +1817,10 @@ async def test_repeated_messages_request_answers_the_cache_key_it_was_served_fro
     assert len(cached_proxy.provider.calls) == 1, "repeats must be served from the response cache"
     assert len(stored_keys) == 1
     if caller_cache_key is not None:
-        assert stored_keys == (caller_cache_key,)
+        partition: Final = LiteLLMProxyRequestSetup.get_configured_exact_cache_partition(
+            _CACHED_CALLER, proxy_server.proxy_config
+        )
+        assert stored_keys == (f"{caller_cache_key}:{partition}",)
     assert [headers.get("x-litellm-cache-key") for headers, _ in replies] == [None, stored_keys[0], stored_keys[0]]
     first_body: Final = replies[0][1]
     if stream:
@@ -1832,3 +1854,15 @@ async def test_messages_request_not_served_from_cache_sends_no_cache_key(
     assert len(cached_proxy.provider.calls) == 2, "a bypassed cache must reach the provider every time"
     assert first[0].get("x-litellm-cache-key") is None
     assert repeat[0].get("x-litellm-cache-key") is None
+
+
+def test_a_request_rejected_before_setup_logs_the_messages_call_type(
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+) -> None:
+    response: Final = admin_proxy_client.post(
+        "/v1/messages", json={"model": 123, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}
+    )
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", "anthropic_messages")

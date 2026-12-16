@@ -134,7 +134,7 @@ async def test_init_response_taking_too_long_task_runs_when_alerting(proxy_loggi
     proxy_logging.slack_alerting_instance.alerting = ["slack"]
     captured: Dict[str, Any] = {}
 
-    async def fake_resp_too_long(request_data):
+    async def fake_resp_too_long(request_data, user_api_key_dict=None):
         captured["request_data"] = request_data
 
     proxy_logging.slack_alerting_instance.response_taking_too_long = fake_resp_too_long

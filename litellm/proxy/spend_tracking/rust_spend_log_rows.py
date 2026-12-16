@@ -1,4 +1,5 @@
 import json
+import os
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -36,9 +37,12 @@ from litellm.litellm_core_utils.secret_redaction import (
     _token_redactor,  # pyright: ignore[reportPrivateUsage]  # the row builder shares the process's compiled token redactor
 )
 from litellm.proxy._types import SpendLogsMetadata, SpendLogsPayload
-from litellm.proxy.common_utils.ai_tool_identity import proxy_request_ai_tool
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
-from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import (
+    spend_logs_ledger_drains,
+    spend_logs_ledger_enabled,
+    spend_logs_ledger_turned_off,
+)
 from litellm.rust_bridge import _rust
 from litellm.types.proxy.spend_log_rows import LedgerColumns, NativeSpendLogRow
 from litellm.types.utils import LiteLLMBatch, batch_chat_usage
@@ -371,7 +375,6 @@ def spend_log_row_input(
             metadata,
         ),
         "call_type": _bounded(call_type),
-        "ai_tool": proxy_request_ai_tool(kwargs),
         "cache_hit": _bounded(kwargs.get("cache_hit", False)),
         "served_from_cache": served_from_cache(response_obj),
         "stores_prompts": stores_prompts,
@@ -482,7 +485,6 @@ def _spend_logs_payload(row: NativeSpendLogRow) -> SpendLogsPayload:
         prompt_tokens=row["prompt_tokens"],
         completion_tokens=row["completion_tokens"],
         request_tags=row["request_tags"],
-        ai_tool=row.get("ai_tool"),
         end_user=row["end_user"],
         api_base=row["api_base"],
         model_group=row["model_group"],
@@ -520,6 +522,19 @@ def uses_spend_logs_ledger() -> bool:
     from litellm.proxy.proxy_server import general_settings_view
 
     return spend_logs_ledger_enabled(general_settings_view())
+
+
+def drains_spend_logs_ledger() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+    from litellm.proxy.rust_forward.mode import served_behind_rust_gateway
+
+    return spend_logs_ledger_drains(general_settings_view(), behind_rust_gateway=served_behind_rust_gateway(os.environ))
+
+
+def turns_spend_logs_ledger_off() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return spend_logs_ledger_turned_off(general_settings_view())
 
 
 @lru_cache(maxsize=8)
