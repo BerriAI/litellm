@@ -50,6 +50,7 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.proxy.mcp_server.catalog import catalog_operation, public_catalog_operation
+from litellm.proxy.route_metadata import RouteCategory, route_category
 
 try:
     from prisma.errors import RecordNotFoundError, UniqueViolationError
@@ -282,6 +283,7 @@ if MCP_AVAILABLE:
         validate_mcp_protocol_transport,
     )
     from litellm.types.mcp_server.mcp_server_manager import MCPServer, PinnedMCPTool
+    from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 
     @dataclass
     class _TemporaryMCPServerEntry:
@@ -1165,6 +1167,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/network/client-ip",
+        openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
         tags=["mcp"],
         dependencies=[Depends(user_api_key_auth)],
         description="Returns the caller's IP address as seen by the proxy.",
@@ -2239,6 +2242,7 @@ if MCP_AVAILABLE:
 
     @router.post(
         "/server/oauth/session",
+        openapi_extra=route_category(RouteCategory.AUTH),
         description="Temporarily cache an MCP server in memory without writing to the database",
         dependencies=[Depends(user_api_key_auth)],
         status_code=status.HTTP_200_OK,
@@ -2390,13 +2394,13 @@ if MCP_AVAILABLE:
                             # no key supplied).
                             pass
                         else:
-                            return UserAPIKeyAuth()
+                            return MCPUnsignedCaller()
                     else:
                         # /authorize and other PKCE-flow GETs are safe to
                         # bypass: PKCE binds the upstream issuer's ``code``
                         # to the original ``code_challenge`` so no anonymous
                         # token can be minted via the redirect alone.
-                        return UserAPIKeyAuth()
+                        return MCPUnsignedCaller()
 
         request_data = await read_request_body(  # rebind-ok: pre-existing rebinding on a rename-only line
             request=request
@@ -2455,6 +2459,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/server/oauth/{server_id}/authorize",
+        openapi_extra=route_category(RouteCategory.AUTH),
         include_in_schema=False,
         dependencies=[Depends(_mcp_oauth_user_api_key_auth)],
     )
@@ -2514,6 +2519,7 @@ if MCP_AVAILABLE:
 
     @router.post(
         "/server/oauth/{server_id}/token",
+        openapi_extra=route_category(RouteCategory.AUTH),
         include_in_schema=False,
         dependencies=[Depends(_mcp_oauth_user_api_key_auth)],
     )
@@ -2577,6 +2583,7 @@ if MCP_AVAILABLE:
 
     @router.post(
         "/server/oauth/{server_id}/register",
+        openapi_extra=route_category(RouteCategory.AUTH),
         include_in_schema=False,
         dependencies=[Depends(user_api_key_auth)],
     )
@@ -2682,6 +2689,7 @@ if MCP_AVAILABLE:
 
     @router.post(
         "/server/{server_id}/user-credential",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description="Store or update the calling user's API key for a BYOK MCP server",
         dependencies=[Depends(user_api_key_auth)],
         response_model=MCPUserCredentialResponse,
@@ -2719,6 +2727,7 @@ if MCP_AVAILABLE:
 
     @router.delete(
         "/server/{server_id}/user-credential",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description=(
             "Delete the calling user's stored API key for a BYOK MCP server. "
             "A proxy admin may pass user_id to revoke another user's stored key."
@@ -2750,6 +2759,7 @@ if MCP_AVAILABLE:
 
     @router.post(
         "/server/{server_id}/oauth-user-credential",
+        openapi_extra=route_category(RouteCategory.AUTH),
         description="Store the calling user's OAuth2 token for an OpenAPI MCP server",
         dependencies=[Depends(user_api_key_auth)],
         response_model=MCPOAuthUserCredentialStatus,
@@ -2814,6 +2824,7 @@ if MCP_AVAILABLE:
 
     @router.delete(
         "/server/{server_id}/oauth-user-credential",
+        openapi_extra=route_category(RouteCategory.AUTH),
         description=(
             "Revoke the calling user's stored OAuth2 token for an MCP server. "
             "A proxy admin may pass user_id to revoke another user's stored token."
@@ -2861,6 +2872,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/server/{server_id}/oauth-user-credential/status",
+        openapi_extra=route_category(RouteCategory.AUTH),
         description="Check whether the calling user has a stored OAuth2 credential for this MCP server",
         dependencies=[Depends(user_api_key_auth)],
         response_model=MCPOAuthUserCredentialStatus,
@@ -2901,6 +2913,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/user-credentials",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description="List all OAuth2 MCP credentials stored for the calling user",
         dependencies=[Depends(user_api_key_auth)],
         response_model=list[MCPUserCredentialListItem],
@@ -3093,6 +3106,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/server/{server_id}/user-env-vars",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description="Return the calling user's per-user MCP env var status for this server.",
         dependencies=[Depends(user_api_key_auth)],
         response_model=MCPUserEnvVarsStatus,
@@ -3115,6 +3129,7 @@ if MCP_AVAILABLE:
 
     @router.post(
         "/server/{server_id}/user-env-vars",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description=(
             "Store the calling user's per-user MCP env var values for this "
             "server. Submitted values are merged over any previously stored "
@@ -3157,6 +3172,7 @@ if MCP_AVAILABLE:
 
     @router.delete(
         "/server/{server_id}/user-env-vars",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description="Clear the calling user's per-user MCP env var values for this server.",
         dependencies=[Depends(user_api_key_auth)],
         response_model=MCPUserEnvVarsStatus,
@@ -3184,6 +3200,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/user-env-vars/status",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description="Per-user MCP env var status across every server the user can access. "
         "Used by the dashboard to highlight servers with missing per-user vars.",
         dependencies=[Depends(user_api_key_auth)],

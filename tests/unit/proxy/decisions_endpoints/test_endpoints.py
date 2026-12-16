@@ -2988,7 +2988,7 @@ def test_proxy_decisions_dispatches_vercel_ai_gateway_deployment(
             {
                 "model_name": "gateway-decider",
                 "litellm_params": {"model": "vercel_ai_gateway/openai/gpt-6-luna-decisions"},
-                "model_info": {"mode": "evaluation"},
+                "model_info": {"mode": "decisions"},
             }
         ]
     )
@@ -3047,7 +3047,7 @@ def test_proxy_decisions_report_the_billed_gateway_charge_in_the_header_and_body
             {
                 "model_name": "gateway-decider",
                 "litellm_params": {"model": "vercel_ai_gateway/example/unpriced-decider"},
-                "model_info": {"mode": "evaluation"},
+                "model_info": {"mode": "decisions"},
             }
         ]
     )
@@ -3073,3 +3073,23 @@ def test_proxy_decisions_report_the_billed_gateway_charge_in_the_header_and_body
     assert response.status_code == 200, response.text
     assert float(response.headers["x-litellm-response-cost"]) == pytest.approx(response.json()["usage"]["cost"])
     assert response.json()["usage"]["cost"] == pytest.approx(float(gateway_cost))
+
+
+@pytest.mark.parametrize(
+    ("path", "call_type"),
+    [
+        ("/v1/decisions", "adecisions"),
+        ("/v1/systemone", "asystemone"),
+        ("/v1/extraction", "aextraction"),
+    ],
+)
+def test_an_invalid_body_logs_the_route_call_type(
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    path: str,
+    call_type: str,
+) -> None:
+    response: Final = admin_proxy_client.post(path, json={"model": 123})
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", call_type)

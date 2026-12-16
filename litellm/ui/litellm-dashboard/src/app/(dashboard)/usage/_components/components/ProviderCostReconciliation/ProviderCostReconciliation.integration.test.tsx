@@ -51,6 +51,13 @@ const mockProviders = () =>
   vi.spyOn(globalThis, "fetch").mockImplementation((request) => {
     const provider = new URL((request as Request).url).searchParams.get("provider");
     if (provider === "vertex_ai") return Promise.resolve(jsonResponse({ detail: "set gcp_billing_export_table" }, 502));
+    if (provider === "anthropic")
+      return Promise.resolve(
+        jsonResponse(
+          { detail: "ANTHROPIC_ADMIN_KEY is not set on the proxy, so the anthropic bill cannot be read" },
+          503,
+        ),
+      );
     if (provider === "bedrock")
       return Promise.resolve(jsonResponse({ detail: "not authorized to perform ce:GetCostAndUsage" }, 503));
     return Promise.resolve(jsonResponse(provider === "azure" ? AZURE_REPORT : REPORT));
@@ -70,6 +77,7 @@ describe("ProviderCostReconciliation", () => {
     await screen.findByLabelText("Billed");
     const urls = requestedUrls(fetchSpy);
     expect(urls.map((url) => url.searchParams.get("provider")).sort()).toEqual([
+      "anthropic",
       "azure",
       "bedrock",
       "openai",
@@ -88,7 +96,7 @@ describe("ProviderCostReconciliation", () => {
     expect(await within(billed).findByText("$150.00")).toBeVisible();
     expect(within(billed).getByText("$100.00")).toBeVisible();
     expect(within(billed).getByText("$50.00")).toBeVisible();
-    expect(within(billed).getAllByText("not connected")).toHaveLength(2);
+    expect(within(billed).getAllByText("not connected")).toHaveLength(3);
     expect(within(screen.getByLabelText("LiteLLM tracked")).getByText("$125.00")).toBeVisible();
     const difference = screen.getByLabelText("Difference");
     expect(within(difference).getByText("+$25.00")).toBeVisible();
@@ -135,6 +143,14 @@ describe("ProviderCostReconciliation", () => {
 
     const row = await screen.findByRole("row", { name: /Amazon Bedrock.*not connected/ });
     expect(within(row).getByRole("alert")).toHaveTextContent("not authorized to perform ce:GetCostAndUsage");
+  });
+
+  it("lists Anthropic with the reason its bill cannot be read", async () => {
+    mockProviders();
+    renderPage();
+
+    const row = await screen.findByRole("row", { name: /Anthropic.*not connected/ });
+    expect(within(row).getByRole("alert")).toHaveTextContent("ANTHROPIC_ADMIN_KEY is not set on the proxy");
   });
 
   it("expands a provider into its days and flags the ones outside the bounds", async () => {

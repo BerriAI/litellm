@@ -91,6 +91,7 @@ interface AllModelsTableProps {
   userRole: string;
   userID: string;
   isViewOnly: boolean;
+  premiumUser: boolean;
   onModelIdClick: (modelId: string) => void;
   onTeamIdClick: (teamId: string) => void;
   onDeleteClick: (modelId: string) => void;
@@ -143,6 +144,7 @@ export function AllModelsTable({
   userRole,
   userID,
   isViewOnly,
+  premiumUser,
   onModelIdClick,
   onTeamIdClick,
   onDeleteClick,
@@ -159,6 +161,7 @@ export function AllModelsTable({
       userRole,
       userID,
       isViewOnly,
+      premiumUser,
       onModelIdClick,
       onTeamIdClick,
       onDeleteClick,
@@ -171,6 +174,7 @@ export function AllModelsTable({
     userRole,
     userID,
     isViewOnly,
+    premiumUser,
     onModelIdClick,
     onTeamIdClick,
     onDeleteClick,
