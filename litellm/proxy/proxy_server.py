@@ -4974,7 +4974,9 @@ def _resolve_coordination_redis_env_refs(raw_params: Mapping[str, object]) -> di
     return dict(
         litellm._redis.resolve_secret_references(
             raw_params,
-            kept_references=_kept_references(raw_params, raw_params.get("password_refresh")),
+            kept_references=_kept_references(
+                raw_params.get("password_refresh"), litellm._redis.refreshed_reference_keys(raw_params)
+            ),
         )
     )
 
@@ -4994,10 +4996,8 @@ def _str_keyed(value: object) -> Mapping[str, object] | None:
         return None
 
 
-def _kept_references(raw_block: Mapping[str, object], setting: object, *keys: str) -> frozenset[str]:
-    if not litellm._redis.password_refresh_enabled(setting):
-        return frozenset()
-    return litellm._redis.refreshed_reference_keys(raw_block, *keys)
+def _kept_references(setting: object, references: frozenset[str]) -> frozenset[str]:
+    return references if litellm._redis.password_refresh_enabled(setting) else frozenset()
 
 
 def _kept_raw_references(
@@ -5022,11 +5022,11 @@ def _router_settings_keeping_refreshed_reference(
     raw_cache_kwargs: Final = _str_keyed(raw.get("cache_kwargs")) or {}
     setting: Final = raw_cache_kwargs.get("password_refresh")
     refresh: Final = switch if setting is None else setting
-    kept: Final = _kept_references(raw, refresh, "redis_password", "redis_url")
+    kept: Final = _kept_references(refresh, litellm._redis.refreshed_reference_keys(raw, "redis_password", "redis_url"))
     kept_cache_kwargs: Final = _block_keeping_refreshed_reference(
         _str_keyed(resolved.get("cache_kwargs")) or {},
         raw_cache_kwargs,
-        _kept_references(raw_cache_kwargs, refresh),
+        _kept_references(refresh, litellm._redis.refreshed_reference_keys(raw_cache_kwargs)),
     )
     if not kept and kept_cache_kwargs is None:
         return None
@@ -5065,7 +5065,7 @@ def _section_keeping_refreshed_password(section: str, settings: object, raw_sett
     kept_block: Final = _block_keeping_refreshed_reference(
         resolved_block,
         raw_block,
-        _kept_references(raw_block, switch if setting is None else setting),
+        _kept_references(switch if setting is None else setting, litellm._redis.refreshed_reference_keys(raw_block)),
     )
     return settings if kept_block is None else {**resolved_settings, block_name: kept_block}
 
@@ -5089,7 +5089,7 @@ def _resolved_cache_params(cache_params: Mapping[str, object]) -> Mapping[str, o
     """Resolve `os.environ/VAR` references in `cache_params`. A Redis cache with password refresh on keeps its
     password as the reference the refresh re-reads."""
     kept: Final[frozenset[str]] = (
-        _kept_references(cache_params, cache_params.get("password_refresh"))
+        _kept_references(cache_params.get("password_refresh"), litellm._redis.refreshed_reference_keys(cache_params))
         if cache_params.get("type", "redis") == "redis"
         else frozenset()
     )
