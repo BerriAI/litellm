@@ -402,15 +402,37 @@ def _changed(original: str, change: str) -> bool:
     return _normalized((original,)) != _normalized((change,))
 
 
-def _repunctuated(copy: str, original: str, change: str) -> str:
-    copy_lead, copy_trail = _punctuation_around(copy)
+def _edges(original: str, change: str) -> tuple[tuple[str, str], tuple[str, str]]:
     original_lead, original_trail = _punctuation_around(original)
     change_lead, change_trail = _punctuation_around(change)
+    return (original_lead, change_lead), (original_trail, change_trail)
+
+
+def _holds_edge(copy_edge: str, original_edge: str, change_edge: str, part_of_original: bool) -> bool:
+    return copy_edge == original_edge or (bool(copy_edge) and original_edge != change_edge and part_of_original)
+
+
+def _with_edges(copy: str, lead: tuple[str, str], trail: tuple[str, str]) -> str:
+    copy_lead, copy_trail = _punctuation_around(copy)
+    original_lead, change_lead = lead
+    original_trail, change_trail = trail
     return (
-        (change_lead if copy_lead == original_lead else copy_lead)
+        (
+            change_lead
+            if _holds_edge(copy_lead, original_lead, change_lead, original_lead.endswith(copy_lead))
+            else copy_lead
+        )
         + copy[len(copy_lead) : len(copy) - len(copy_trail)]
-        + (change_trail if copy_trail == original_trail else copy_trail)
+        + (
+            change_trail
+            if _holds_edge(copy_trail, original_trail, change_trail, original_trail.startswith(copy_trail))
+            else copy_trail
+        )
     )
+
+
+def _repunctuated(copy: str, original: str, change: str) -> str:
+    return _with_edges(copy, *_edges(original, change))
 
 
 def _carried_token(copy: str, original: str, change: str) -> str:
@@ -424,7 +446,9 @@ def _carried_token(copy: str, original: str, change: str) -> str:
         return copy + change.removeprefix(original)
     copy_lead, copy_trail = _punctuation_around(copy)
     original_lead, original_trail = _punctuation_around(original)
-    return copy_lead + change.removeprefix(original_lead).removesuffix(original_trail) + copy_trail
+    lead: Final = copy_lead if change.startswith(original_lead) or not original_lead.endswith(copy_lead) else ""
+    trail: Final = copy_trail if change.endswith(original_trail) or not original_trail.startswith(copy_trail) else ""
+    return lead + change.removeprefix(original_lead).removesuffix(original_trail) + trail
 
 
 def _letters_and_digits(tokens: tuple[str, ...]) -> str:
@@ -515,6 +539,52 @@ def _claimed_pieces(
     )
 
 
+def _punctuated_only(original: str, change: str) -> bool:
+    letters: Final = "".join(filter(str.isalnum, original))
+    return original == change or (bool(letters) and letters == "".join(filter(str.isalnum, change)))
+
+
+def _adds_symbols(pieces: tuple[str, ...], changes: tuple[str, ...]) -> bool:
+    joined_pieces: Final = "".join(pieces)
+    joined_changes: Final = "".join(changes)
+    return any(
+        joined_pieces.count(character) > joined_changes.count(character)
+        for character in frozenset(joined_pieces)
+        if not (character.isalnum() or character.isspace())
+    )
+
+
+def _repunctuated_pieces(
+    copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...]
+) -> tuple[str, ...]:
+    worded: Final = tuple(
+        (span, _edges(original, change))
+        for span, original, change in zip(_letter_spans(originals), originals, changes)
+        if span[0] < span[1]
+    )
+    leads: Final = MappingProxyType({start: lead for (start, _), (lead, _) in worded})
+    trails: Final = MappingProxyType({end: trail for (_, end), (_, trail) in worded})
+    return tuple(
+        _with_edges(copy, leads.get(start, ("", "")), trails.get(end, ("", ""))) if start < end else copy
+        for copy, (start, end) in zip(copies, _letter_spans(copies))
+    )
+
+
+def _repunctuated_span(
+    copies: tuple[str, ...],
+    originals: tuple[str, ...],
+    changes: tuple[str, ...],
+    boundaries: frozenset[int],
+    masked: frozenset[str],
+) -> tuple[str, ...] | None:
+    if not all(map(_punctuated_only, originals, changes)):
+        return None
+    if None in _claimed_pieces(copies, (), boundaries, masked):
+        return None
+    pieces: Final = _repunctuated_pieces(copies, originals, changes)
+    return None if _adds_symbols(pieces, changes) else pieces
+
+
 def _resplit_span(
     copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...], masked: frozenset[str]
 ) -> tuple[str, ...]:
@@ -524,6 +594,9 @@ def _resplit_span(
     if changed and not _letters_and_digits(copies):
         return tuple("" for _ in copies)
     boundaries: Final = frozenset((0, *(end for _, end in original_spans)))
+    repunctuated: Final = _repunctuated_span(copies, originals, changes, boundaries, masked)
+    if repunctuated is not None:
+        return repunctuated
     resplit: Final = _claimed_pieces(copies, changed, boundaries, masked)
     keeps_every_word: Final = None not in resplit and _letters_and_digits(
         tuple(filter(None, resplit))
@@ -684,22 +757,25 @@ def _copy_opcodes(copies: tuple[str, ...], originals: tuple[str, ...]) -> Iterat
 
 
 def _unchanged_punctuation(originals: tuple[str, ...], changes: tuple[str, ...], index: int) -> Iterator[str]:
-    if 0 < index <= len(originals) and not _changed(originals[index - 1], changes[index - 1]):
+    if 0 < index <= len(originals) and originals[index - 1] == changes[index - 1]:
         yield _punctuation_around(originals[index - 1])[1]
-    if index < len(originals) and not _changed(originals[index], changes[index]):
+    if index < len(originals) and originals[index] == changes[index]:
         yield _punctuation_around(originals[index])[0]
+
+
+def _hides(original: str, change: str, symbols_only: bool) -> bool:
+    return original != change if symbols_only else _changed(original, change)
 
 
 def _exposes_a_change(
     copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...], index: int
 ) -> bool:
     copied: Final = "".join(copies)
-    if not _letters_and_digits(copies) and any(
-        copied in punctuation for punctuation in _unchanged_punctuation(originals, changes, index)
-    ):
+    symbols_only: Final = not _letters_and_digits(copies)
+    if symbols_only and any(copied in punctuation for punctuation in _unchanged_punctuation(originals, changes, index)):
         return False
     return any(
-        _changed(originals[i], changes[i]) and copied not in changes[i]
+        _hides(originals[i], changes[i], symbols_only) and copied not in changes[i]
         for i in (index - 1, index)
         if 0 <= i < len(originals)
     )

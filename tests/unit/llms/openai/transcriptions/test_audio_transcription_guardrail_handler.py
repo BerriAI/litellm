@@ -2194,6 +2194,7 @@ class TestPIIMaskingScenario:
                 ["รหัสผ่านคือ[SECRET]", "", "", "", "", "ขอบคุณ"],
             ),
             ("รหัสคือ @#$% ขอบคุณ", ("รหัส", "คือ@#$%", "ขอบคุณ"), "@#$%", ["รหัสคือ", "[SECRET]", "ขอบคุณ"]),
+            ("key safe@#$% now", ("key", "safe@#", "$%", "now"), "@#$%", ["key", "safe[SECRET]", "", "now"]),
         ],
     )
     async def test_symbols_split_off_a_masked_word_stay_hidden_when_the_guardrail_returns_one_text(
@@ -2255,6 +2256,65 @@ class TestPIIMaskingScenario:
             re.sub(r"\W", "", word) for word in spoken
         ]
         assert not any(secret in word["word"] for word in result.words)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("text", "spoken", "old", "new", "expected"),
+        [
+            (
+                "The license is non-commercial, the code is open-source, done",
+                ("The", "license", "is", "non", "commercial", "the", "code", "is", "open", "source", "done"),
+                ",",
+                ";",
+                ["The", "license", "is", "non", "commercial", "the", "code", "is", "open", "source", "done"],
+            ),
+            (
+                "The license is non-commercial, the code",
+                ("The", "license", "is", "non-", "commercial,", "the", "code"),
+                ",",
+                ";",
+                ["The", "license", "is", "non-", "commercial;", "the", "code"],
+            ),
+            (
+                "call (non-commercial) now",
+                ("call", "(non", "commercial)", "now"),
+                "(non-commercial)",
+                "[non-commercial]",
+                ["call", "[non", "commercial]", "now"],
+            ),
+            (
+                "it is well-known... ok",
+                ("it", "is", "well", "known", "ok"),
+                "...",
+                "…",
+                ["it", "is", "well", "known", "ok"],
+            ),
+        ],
+    )
+    async def test_a_punctuation_change_on_a_word_spoken_in_parts_keeps_every_part(
+        self, text: str, spoken: tuple[str, ...], old: str, new: str, expected: list[str]
+    ):
+        class FirstTextOnlyRepunctuation(CustomGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                return {"texts": [inputs["texts"][0].replace(old, new)]}
+
+        response: Final = TranscriptionResponse(
+            text=text,
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlyRepunctuation(guardrail_name="first_text_repunctuation")
+        )
+
+        assert result.text == text.replace(old, new)
+        assert [word["word"] for word in result.words] == expected
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
