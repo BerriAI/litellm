@@ -716,6 +716,33 @@ async def test_generate_content_adapter_honors_request_ttl(
     assert route.call_count == upstream_calls
 
 
+@pytest.mark.parametrize(("turns", "upstream_calls"), [(4, 1), (5, 2)])
+@pytest.mark.asyncio
+async def test_generate_content_adapter_counts_caller_turns_for_max_messages(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch, turns: int, upstream_calls: int
+):
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local", max_messages=4))
+    contents: Final = [
+        {"role": "user" if turn % 2 == 0 else "model", "parts": [{"text": f"Turn {turn}"}]} for turn in range(turns)
+    ]
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_CHAT_BODY)
+        )
+        for _ in range(2):
+            await litellm.google_genai.agenerate_content(
+                model="hosted_vllm/grok",
+                contents=contents,
+                systemInstruction={"parts": [{"text": "Answer briefly"}]},
+                api_base="http://upstream.test/v1",
+                api_key="k",
+            )
+            await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    assert route.call_count == upstream_calls
+
+
 @pytest.mark.parametrize(
     ("cache_responses", "deployment_cache", "upstream_calls"),
     [(True, None, 1), (False, None, 2), (True, {"no-cache": True}, 2), (True, {"no-store": True}, 2)],
