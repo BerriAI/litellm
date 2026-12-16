@@ -6198,9 +6198,11 @@ export interface paths {
          *
          *     This is the equivalent of POST https://api.openai.com/v1/fine_tuning/jobs/{fine_tuning_job_id}/cancel
          *
-         *     Supported Query Params:
-         *     - `custom_llm_provider`: Name of the LiteLLM provider
+         *     Supported Path Params:
          *     - `fine_tuning_job_id`: The ID of the fine-tuning job to cancel.
+         *
+         *     Supported Body Params:
+         *     - `custom_llm_provider`: Name of the LiteLLM provider
          */
         post: operations["cancel_fine_tuning_job_fine_tuning_jobs__fine_tuning_job_id__cancel_post"];
         delete?: never;
@@ -22928,9 +22930,11 @@ export interface paths {
          *
          *     This is the equivalent of POST https://api.openai.com/v1/fine_tuning/jobs/{fine_tuning_job_id}/cancel
          *
-         *     Supported Query Params:
-         *     - `custom_llm_provider`: Name of the LiteLLM provider
+         *     Supported Path Params:
          *     - `fine_tuning_job_id`: The ID of the fine-tuning job to cancel.
+         *
+         *     Supported Body Params:
+         *     - `custom_llm_provider`: Name of the LiteLLM provider
          */
         post: operations["cancel_fine_tuning_job_v1_fine_tuning_jobs__fine_tuning_job_id__cancel_post"];
         delete?: never;
