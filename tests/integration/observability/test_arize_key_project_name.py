@@ -31,6 +31,7 @@ from test_arize_key_credential_reference import (
 ENV_PROJECT: Final = "proxy-default"
 INLINE_SPACE_ID: Final = "inline-space-" + uuid.uuid4().hex
 INLINE_API_KEY: Final = "inline-arize-key-" + uuid.uuid4().hex
+KEYS_BY_ALIAS: Final = 'SELECT token FROM "LiteLLM_VerificationToken" WHERE key_alias = %s'
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,3 +167,58 @@ def test_a_request_cannot_move_a_key_out_of_its_arize_project(gateway: Gateway, 
     assert _resource(exports["injected"]).get("model_id") == "proj-a"
     assert len(upstream) == 1, upstream
     assert "arize_project_name" not in upstream[0], upstream[0]
+
+
+def test_a_team_entry_exports_its_project(gateway: Gateway, tmp_path: Path) -> None:
+    marker: Final = "team-" + uuid.uuid4().hex
+    with _project_rig(gateway, tmp_path) as rig, rig.proxy.scenario() as scenario:
+        team: Final = scenario.team()
+        attached: Final = rig.proxy.request("POST", f"/team/{team}/callback", _inline_entry("team-project"))
+        assert attached.status_code == 200, attached.text
+        _chat(rig.proxy, rig.model, scenario.key(team_id=team), marker)
+        exports: Final = _exports_by_label(rig.destination, {"team": marker})
+
+    assert _credentials(exports["team"]) == frozenset({INLINE_CREDENTIALS})
+    assert _resource(exports["team"]).get("model_id") == "team-project"
+
+
+def test_a_project_outside_a_routed_arize_entry_is_rejected(gateway: Gateway, tmp_path: Path) -> None:
+    failure_only: Final[dict[str, JsonValue]] = {**_inline_entry("proj-a"), "callback_type": "failure"}
+    key_entries: Final[dict[str, dict[str, JsonValue]]] = {
+        "key, langfuse entry": {
+            "callback_name": "langfuse",
+            "callback_type": "success",
+            "callback_vars": {
+                "langfuse_public_key": "pk-lf-integration",
+                "langfuse_secret_key": "sk-lf-integration",
+                "arize_project_name": "proj-a",
+            },
+        },
+        "key, failure-only arize entry": failure_only,
+    }
+    team_label: Final = "team, failure-only arize entry"
+    aliases: Final = {label: "rejected-" + uuid.uuid4().hex for label in key_entries}
+    with _project_rig(gateway, tmp_path) as rig, rig.proxy.scenario() as scenario:
+        team: Final = scenario.team()
+        team_callbacks: Final = rig.proxy.get(f"/team/{team}/callback")
+        responses: Final = {
+            **{
+                label: rig.proxy.request(
+                    "POST", "/key/generate", {"key_alias": aliases[label], "metadata": {"logging": [entry]}}
+                )
+                for label, entry in key_entries.items()
+            },
+            team_label: rig.proxy.request("POST", f"/team/{team}/callback", failure_only),
+        }
+        stored: Final = {
+            **{label: bool(rig.proxy.rows(KEYS_BY_ALIAS, (alias,))) for label, alias in aliases.items()},
+            team_label: rig.proxy.get(f"/team/{team}/callback") != team_callbacks,
+        }
+
+    outcomes: Final = {
+        label: (response.status_code, "arize_project_name" in response.text, stored[label])
+        for label, response in responses.items()
+    }
+    assert outcomes == {label: (400, True, False) for label in responses}, {
+        label: response.text for label, response in responses.items()
+    }
