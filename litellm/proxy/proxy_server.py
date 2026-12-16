@@ -618,6 +618,7 @@ from litellm.proxy.common_utils.hook_cache import HookCache
 from litellm.proxy.common_utils.html_forms.default_credentials_hint import should_hide_default_credentials_hint
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF100  # legacy module exports
     check_file_size_under_limit,
+    decode_form_fallbacks,
     dispatches_url_model,
     get_form_data,
     read_request_body,
@@ -1454,7 +1455,7 @@ async def flush_spend_counters_on_shutdown() -> None:
         return
     try:
         await proxy_logging_obj.db_spend_update_writer.db_update_spend_transaction_handler(
-            prisma_client=prisma_client, n_retry_times=3, proxy_logging_obj=proxy_logging_obj
+            prisma_client=prisma_client, n_retry_times=3, proxy_logging_obj=proxy_logging_obj, on_shutdown=True
         )
     except Exception as e:  # noqa: BLE001  # shutdown must continue even if the commit fails
         verbose_proxy_logger.exception("Error flushing spend counters on shutdown: %s", e)
@@ -4977,9 +4978,9 @@ def _resolve_coordination_redis_env_refs(raw_params: Mapping[str, object]) -> di
     return dict(
         litellm._redis.resolve_secret_references(
             raw_params,
-            kept_references=litellm._redis.refreshed_reference_keys(raw_params)
-            if litellm._redis.password_refresh_enabled(raw_params.get("password_refresh"))
-            else frozenset(),
+            kept_references=_kept_references(
+                raw_params.get("password_refresh"), litellm._redis.refreshed_reference_keys(raw_params)
+            ),
         )
     )
 
@@ -4999,12 +5000,8 @@ def _str_keyed(value: object) -> Mapping[str, object] | None:
         return None
 
 
-def _kept_references(
-    raw_block: Mapping[str, object], setting: object, password_key: str, url_key: str
-) -> frozenset[str]:
-    if not litellm._redis.password_refresh_enabled(setting):
-        return frozenset()
-    return litellm._redis.refreshed_reference_keys(raw_block, password_key, url_key)
+def _kept_references(setting: object, references: frozenset[str]) -> frozenset[str]:
+    return references if litellm._redis.password_refresh_enabled(setting) else frozenset()
 
 
 def _kept_raw_references(
@@ -5029,11 +5026,11 @@ def _router_settings_keeping_refreshed_reference(
     raw_cache_kwargs: Final = _str_keyed(raw.get("cache_kwargs")) or {}
     setting: Final = raw_cache_kwargs.get("password_refresh")
     refresh: Final = switch if setting is None else setting
-    kept: Final = _kept_references(raw, refresh, "redis_password", "redis_url")
+    kept: Final = _kept_references(refresh, litellm._redis.refreshed_reference_keys(raw, "redis_password", "redis_url"))
     kept_cache_kwargs: Final = _block_keeping_refreshed_reference(
         _str_keyed(resolved.get("cache_kwargs")) or {},
         raw_cache_kwargs,
-        _kept_references(raw_cache_kwargs, refresh, "password", "url"),
+        _kept_references(refresh, litellm._redis.refreshed_reference_keys(raw_cache_kwargs)),
     )
     if not kept and kept_cache_kwargs is None:
         return None
@@ -5072,7 +5069,7 @@ def _section_keeping_refreshed_password(section: str, settings: object, raw_sett
     kept_block: Final = _block_keeping_refreshed_reference(
         resolved_block,
         raw_block,
-        _kept_references(raw_block, switch if setting is None else setting, "password", "url"),
+        _kept_references(switch if setting is None else setting, litellm._redis.refreshed_reference_keys(raw_block)),
     )
     return settings if kept_block is None else {**resolved_settings, block_name: kept_block}
 
@@ -5095,13 +5092,12 @@ def keeping_refreshed_redis_passwords(
 def _resolved_cache_params(cache_params: Mapping[str, object]) -> Mapping[str, object]:
     """Resolve `os.environ/VAR` references in `cache_params`. A Redis cache with password refresh on keeps its
     password as the reference the refresh re-reads."""
-    refreshes: Final = cache_params.get("type", "redis") == "redis" and litellm._redis.password_refresh_enabled(
-        cache_params.get("password_refresh")
+    kept: Final[frozenset[str]] = (
+        _kept_references(cache_params.get("password_refresh"), litellm._redis.refreshed_reference_keys(cache_params))
+        if cache_params.get("type", "redis") == "redis"
+        else frozenset()
     )
-    return litellm._redis.resolve_secret_references(
-        cache_params,
-        kept_references=litellm._redis.refreshed_reference_keys(cache_params) if refreshes else frozenset(),
-    )
+    return litellm._redis.resolve_secret_references(cache_params, kept_references=kept)
 
 
 def build_redis_usage_cache(redis_params: Mapping[str, object]) -> RedisCache:
@@ -6874,7 +6870,6 @@ class ProxyConfig:
                                 }
                             )
 
-                        # Assuming cache_type, cache_host, and cache_port are strings
                         verbose_proxy_logger.debug(
                             "%sCache Type:%s %s",
                             blue_color_code,
@@ -14165,7 +14160,7 @@ async def audio_transcriptions(
         # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
         form_data: Final = await get_form_data(request)
         requested_response_format: Final = form_data.get("response_format")
-        data = {**_form_fields_without_file(form_data), **data}
+        data = {**decode_form_fallbacks(_form_fields_without_file(form_data)), **data}
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
