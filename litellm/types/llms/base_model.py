@@ -26,15 +26,23 @@ class LiteLLMBaseModel(BaseModel):
         _parent_namespace_depth: int = 2,
         _types_namespace: Mapping[str, object] | None = None,
     ) -> bool | None:
-        # Resolve names from the model's own module, never a caller frame: a deferred first-use build
-        # reads f_locals 5 frames up, and on Python < 3.13 that rewrites the dict the caller's locals() returned
         with _SCHEMA_BUILD_LOCK:
-            return super().model_rebuild(
+            # Reading a caller frame can mutate an earlier locals() snapshot on Python < 3.13.
+            # Only consult it for names the model could not resolve on its own.
+            retry_with_caller: Final = _types_namespace is None and _parent_namespace_depth > 0
+            result: Final = super().model_rebuild(
                 force=force,
-                raise_errors=raise_errors,
+                raise_errors=raise_errors and not retry_with_caller,
                 _parent_namespace_depth=0,
                 _types_namespace=_types_namespace,
             )
+            if result is False and retry_with_caller:
+                return super().model_rebuild(
+                    force=force,
+                    raise_errors=raise_errors,
+                    _parent_namespace_depth=_parent_namespace_depth + 1,
+                )
+            return result
 
     def model_post_init(self, context: object, /) -> None:
         # Instances built by a parent's validator or by model_construct skip this class's own
