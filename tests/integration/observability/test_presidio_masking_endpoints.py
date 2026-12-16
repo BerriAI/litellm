@@ -1,8 +1,9 @@
 import json
+import operator
 import re
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from itertools import accumulate, chain
 from pathlib import Path
@@ -331,10 +332,11 @@ class Rig:
     model: Wire
     guardrails: Guardrails
     logged_messages: Wire
+    logged_payloads: Wire
 
 
-@pytest.fixture(scope="module")
-def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
+@contextmanager
+def _running_rig(tmp_path_factory: pytest.TempPathFactory, *, spend_logs_ledger: bool) -> Iterator[Rig]:
     directory: Final = tmp_path_factory.mktemp("presidio-masking-endpoints")
     suffix: Final = uuid.uuid4().hex[:8]
     names: Final = Guardrails(
@@ -352,9 +354,15 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
         analyzer: Final = stack.enter_context(wire_server(_analyze))
         anonymizer: Final = stack.enter_context(wire_server(_anonymize))
         logged_messages: Final = stack.enter_context(wire_server(lambda _request: Reply()))
+        logged_payloads: Final = stack.enter_context(wire_server(lambda _request: Reply()))
         config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
         config["general_settings"]["store_prompts_in_spend_logs"] = True
-        config["litellm_settings"]["callbacks"] = ["integration._support.logged_messages_probe.probe"]
+        config["general_settings"]["use_spend_logs_ledger"] = spend_logs_ledger
+        config["litellm_settings"]["callbacks"] = [
+            "integration._support.logged_messages_probe.probe",
+            "integration._support.redaction_probe.probe",
+            "integration._support.redaction_probe.sync_probe",
+        ]
         config["guardrails"] = [
             _presidio_guardrail(names.input_scope, analyzer, anonymizer, mode="pre_call", scope="input", entities=None),
             _presidio_guardrail(
@@ -382,15 +390,44 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
         path.write_text(yaml.safe_dump(config))
         shared: Final = stack.enter_context(gateway_from_environment())
         owned: Final = stack.enter_context(
-            owned_proxy_process(shared, directory, {"LOGGED_MESSAGES_URL": logged_messages.url}, config=path)
+            owned_proxy_process(
+                shared,
+                directory,
+                {"LOGGED_MESSAGES_URL": logged_messages.url, "REDACTION_PROBE_URL": logged_payloads.url},
+                config=path,
+            )
         )
-        yield Rig(owned.gateway, model, names, logged_messages)
+        yield Rig(owned.gateway, model, names, logged_messages, logged_payloads)
+
+
+@pytest.fixture(scope="module")
+def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
+    with _running_rig(tmp_path_factory, spend_logs_ledger=False) as running:
+        yield running
+
+
+@pytest.fixture(scope="module")
+def ledger_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
+    with _running_rig(tmp_path_factory, spend_logs_ledger=True) as running:
+        yield running
+
+
+@contextmanager
+def _scenario_model(rig: Rig) -> Iterator[str]:
+    with rig.gateway.scenario() as scenario:
+        yield scenario.model(api_base=rig.model.url + "/v1")
 
 
 @pytest.fixture
 def model(rig: Rig) -> Iterator[str]:
-    with rig.gateway.scenario() as scenario:
-        yield scenario.model(api_base=rig.model.url + "/v1")
+    with _scenario_model(rig) as name:
+        yield name
+
+
+@pytest.fixture
+def ledger_model(ledger_rig: Rig) -> Iterator[str]:
+    with _scenario_model(ledger_rig) as name:
+        yield name
 
 
 def _content_strings(node: JsonValue, key: str | None = None) -> Iterator[str]:
@@ -559,6 +596,97 @@ def test_spend_log_stores_the_masked_output_the_caller_received(rig: Rig, model:
 
     assert "\n".join(_content_strings(stored)) == MASKED_CARD, stored
     assert CARD_LEAK_PATTERN.search(json.dumps(stored)) is None, stored
+
+
+class _LoggedPayload(_Frozen):
+    hook: str
+    standard: dict[str, JsonValue]
+
+
+ALL_SURFACES: Final = (CHAT, CHAT_STREAM, MESSAGES, MESSAGES_STREAM, RESPONSES)
+ALL_SURFACE_IDS: Final = ("chat", "chat_stream", "messages", "messages_stream", "responses")
+CALL_MESSAGES_MASKED_BY_PRESIDIO: Final = (CHAT, CHAT_STREAM)
+
+
+def _logged_text(node: JsonValue) -> str:
+    return "\n".join(_content_strings(node))
+
+
+def _success_hooks(surface: Surface) -> tuple[str, ...]:
+    return ("async",) if surface.stream else ("async", "sync")
+
+
+def _logged_payloads(rig: Rig, marker: str, surface: Surface) -> tuple[_LoggedPayload, ...]:
+    received: Final = accumulate(iter(rig.logged_payloads.drain, None), operator.add, initial=())
+    marked: Final = eventually(
+        lambda: tuple(
+            _LoggedPayload.model_validate_json(request.body)
+            for request in next(received)
+            if marker.encode() in request.body
+        ),
+        lambda found: tuple(sorted(payload.hook for payload in found)) == _success_hooks(surface),
+        seconds=70,
+    )
+    return tuple(sorted(marked, key=lambda payload: payload.hook))
+
+
+def _logged_view(payload: _LoggedPayload, surface: Surface) -> tuple[str, str, str]:
+    messages: Final = _logged_text(payload.standard["messages"]) if surface in CALL_MESSAGES_MASKED_BY_PRESIDIO else ""
+    return payload.hook, messages, _logged_text(payload.standard["response"])
+
+
+def _logging_only_masks_every_logged_copy_and_not_the_reply(rig: Rig, model: str, surface: Surface) -> None:
+    marker: Final = _marker()
+    email: Final = f"jane.doe.{marker}@example.com"
+    prompt: Final = _repeat_prompt(marker, email)
+    masked_sentence: Final = f"My email address is {MASKED_EMAIL} and my phone number is {MASKED_PHONE}."
+    masked_prompt: Final = (
+        f"{marker} {REPEAT_REQUEST}{masked_sentence}" if surface in CALL_MESSAGES_MASKED_BY_PRESIDIO else ""
+    )
+
+    answer: Final = _ask(rig, model, surface, rig.guardrails.logging_only, prompt)
+
+    assert answer.text == f"My email address is {email} and my phone number is {PHONE}.", answer.wire
+    stored: Final = _spend_row(rig, model)["response"]
+    assert _logged_text(stored) == masked_sentence, stored
+    logged: Final = _logged_payloads(rig, marker, surface)
+    assert tuple(_logged_view(payload, surface) for payload in logged) == tuple(
+        (hook, masked_prompt, masked_sentence) for hook in _success_hooks(surface)
+    ), logged
+
+
+@pytest.mark.parametrize("surface", ALL_SURFACES, ids=ALL_SURFACE_IDS)
+def test_logging_only_masking_reaches_every_logged_copy_and_not_the_caller(
+    rig: Rig, model: str, surface: Surface
+) -> None:
+    _logging_only_masks_every_logged_copy_and_not_the_reply(rig, model, surface)
+
+
+@pytest.mark.parametrize("surface", ALL_SURFACES, ids=ALL_SURFACE_IDS)
+def test_logging_only_masking_reaches_the_spend_logs_ledger_writer_too(
+    ledger_rig: Rig, ledger_model: str, surface: Surface
+) -> None:
+    _logging_only_masks_every_logged_copy_and_not_the_reply(ledger_rig, ledger_model, surface)
+
+
+@pytest.mark.parametrize("surface", ALL_SURFACES, ids=ALL_SURFACE_IDS)
+def test_logging_only_masking_keeps_the_card_a_post_call_guardrail_masked_for_the_caller(
+    rig: Rig, model: str, surface: Surface
+) -> None:
+    marker: Final = _marker()
+    email: Final = f"jane.doe.{marker}@example.com"
+    prompt: Final = f"{marker} {REPEAT_REQUEST}My email address is {email} and my card number is {CARD}."
+    logged_sentence: Final = f"My email address is {MASKED_EMAIL} and my card number is {MASKED_CARD}."
+
+    answer: Final = _ask(rig, model, surface, rig.guardrails.card_output_scope, prompt)
+
+    assert answer.text == f"My email address is {email} and my card number is {MASKED_CARD}.", answer.wire
+    stored: Final = _spend_row(rig, model)["response"]
+    assert _logged_text(stored) == logged_sentence, stored
+    logged: Final = _logged_payloads(rig, marker, surface)
+    assert tuple((payload.hook, _logged_text(payload.standard["response"])) for payload in logged) == tuple(
+        (hook, logged_sentence) for hook in _success_hooks(surface)
+    ), logged
 
 
 def test_masking_run_is_recorded_on_the_spend_log_with_the_detected_entities(rig: Rig, model: str) -> None:
