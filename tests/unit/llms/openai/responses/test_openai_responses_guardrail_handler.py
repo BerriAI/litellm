@@ -3680,6 +3680,19 @@ class TestGetStructuredMessages:
         result = handler.get_structured_messages(data)
         assert result is None
 
+    def test_should_show_the_tool_call_this_worker_cached_for_a_tool_output(
+        self, call_id_this_worker_served_with_ssn_arguments: str
+    ) -> None:
+        call_id: Final = call_id_this_worker_served_with_ssn_arguments
+
+        messages: Final = OpenAIResponsesHandler().get_structured_messages(_orphan_tool_output_request(call_id))
+
+        assert messages is not None
+        assert [message["role"] for message in messages] == ["assistant", "tool", "user"]
+        assert [(call["id"], call["function"]["arguments"]) for call in messages[0]["tool_calls"]] == [
+            (call_id, SSN_LOOKUP_ARGUMENTS)
+        ]
+
     def test_should_return_none_for_a_moderation_style_list_of_strings(self):
         handler = OpenAIResponsesHandler()
         data = {"model": "omni-moderation-latest", "input": ["safe text", "more safe text"]}
@@ -4263,20 +4276,60 @@ def _string_input_request() -> dict:
 
 
 LOOKUP_ARGUMENTS = '{"id": "42"}'
+SSN_LOOKUP_ARGUMENTS = json.dumps({"ssn": SSN})
+
+
+def _cache_lookup_call(call_id: str, arguments: str) -> None:
+    TOOL_CALLS_CACHE.set_cache(
+        key=call_id,
+        value=ChatCompletionMessageToolCall(
+            id=call_id, type="function", function=Function(name="lookup_customer", arguments=arguments)
+        ),
+    )
 
 
 @pytest.fixture(params=[False, True], ids=["cold-worker", "warm-worker"])
 def call_id_on_cold_and_warm_worker(request: pytest.FixtureRequest) -> Iterator[str]:
     call_id: Final = f"toolu_{uuid.uuid4().hex}"
     if request.param:
-        TOOL_CALLS_CACHE.set_cache(
-            key=call_id,
-            value=ChatCompletionMessageToolCall(
-                id=call_id, type="function", function=Function(name="lookup_customer", arguments=LOOKUP_ARGUMENTS)
-            ),
-        )
+        _cache_lookup_call(call_id, LOOKUP_ARGUMENTS)
     yield call_id
     TOOL_CALLS_CACHE.delete_cache(key=call_id)
+
+
+@pytest.fixture
+def call_id_this_worker_served_with_ssn_arguments() -> Iterator[str]:
+    call_id: Final = f"toolu_{uuid.uuid4().hex}"
+    _cache_lookup_call(call_id, SSN_LOOKUP_ARGUMENTS)
+    yield call_id
+    TOOL_CALLS_CACHE.delete_cache(key=call_id)
+
+
+def _ssn_masked(row: object) -> object:
+    serialized: Final = json.dumps(row)
+    return json.loads(serialized.replace(SSN, REDACTED_SSN)) if SSN in serialized else row
+
+
+class SsnMaskingStructuredGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "structured_messages": [_ssn_masked(row) for row in inputs.get("structured_messages") or []]}
+
+
+def _orphan_tool_output_request(call_id: str) -> dict:
+    return {
+        "model": "anthropic/claude-sonnet-5-5",
+        "previous_response_id": "resp_1",
+        "input": [
+            {"type": "function_call_output", "call_id": call_id, "output": '{"status": "active"}'},
+            {"role": "user", "content": "Is the account active?"},
+        ],
+    }
 
 
 class TestPerMessageRewriteWriteBack:
@@ -4492,35 +4545,85 @@ class TestProvenancePatching:
         assert result["input"] == [{"role": "user", "content": "Look up " + REDACTED_SSN + " for me."}, *later_items]
 
     @pytest.mark.asyncio
-    async def test_orphan_tool_output_is_shown_alone_whether_or_not_this_worker_served_its_call(
-        self, call_id_on_cold_and_warm_worker: str
+    async def test_masked_arguments_of_the_tool_call_this_worker_cached_reach_the_provider(
+        self, call_id_this_worker_served_with_ssn_arguments: str
+    ) -> None:
+        call_id: Final = call_id_this_worker_served_with_ssn_arguments
+        data: Final = _orphan_tool_output_request(call_id)
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, SsnMaskingStructuredGuardrail())
+
+        provider_messages: Final = (
+            LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+                model="claude-sonnet-5-5",
+                input=result["input"],
+                responses_api_request={"previous_response_id": result["previous_response_id"]},
+                custom_llm_provider="anthropic",
+            )["messages"]
+        )
+        assert SSN not in json.dumps(provider_messages, default=str)
+        tool_calls: Final = list(chain.from_iterable(message.get("tool_calls") or [] for message in provider_messages))
+        assert [(call["id"], call["function"]["arguments"]) for call in tool_calls] == [
+            (call_id, json.dumps({"ssn": REDACTED_SSN}))
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "tool_turn",
+        [
+            pytest.param(
+                lambda call_id: [{"type": "function_call_output", "call_id": call_id, "output": "active"}],
+                id="orphan-output",
+            ),
+            pytest.param(
+                lambda call_id: [
+                    {"id": call_id, "type": "function_call", "name": "lookup_customer", "arguments": LOOKUP_ARGUMENTS},
+                    {"type": "function_call_output", "call_id": call_id, "output": "active"},
+                ],
+                id="function-call-keyed-by-id",
+            ),
+            pytest.param(
+                lambda call_id: [
+                    {"type": "function_call_output", "call_id": call_id, "output": "pending"},
+                    {"type": "function_call_output", "call_id": call_id, "output": "active"},
+                ],
+                id="repeated-output",
+            ),
+            pytest.param(
+                lambda call_id: [
+                    {
+                        "id": "cu_1",
+                        "type": "computer_call",
+                        "call_id": call_id,
+                        "action": {"type": "screenshot"},
+                        "pending_safety_checks": [],
+                        "status": "completed",
+                    },
+                    {
+                        "type": "computer_call_output",
+                        "call_id": call_id,
+                        "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,AAAA"},
+                    },
+                ],
+                id="computer-call",
+            ),
+        ],
+    )
+    async def test_rewrite_after_a_tool_turn_patches_in_place_whether_or_not_this_worker_served_its_call(
+        self,
+        call_id_on_cold_and_warm_worker: str,
+        tool_turn: Callable[[str], list[dict[str, object]]],
     ) -> None:
         call_id: Final = call_id_on_cold_and_warm_worker
-        shown_roles: Final[list[list[str]]] = []
-        answer: Final = _per_message_guardrail_server(True)
-
-        def recording_post(url: str, json: dict, headers: dict, timeout=None) -> MagicMock:
-            shown_roles.append([row["role"] for row in json["structured_messages"]])
-            return answer(url, json, headers, timeout)
-
+        tool_items: Final = tool_turn(call_id)
         data: Final = {
             "model": "anthropic/claude-sonnet-5-5",
-            "previous_response_id": "resp_1",
-            "input": [
-                {"type": "function_call_output", "call_id": call_id, "output": "SSN " + SSN},
-                {"role": "user", "content": "Is the account active?"},
-            ],
+            "input": [*copy.deepcopy(tool_items), {"role": "user", "content": "Is " + SSN + " active?"}],
         }
-        guardrail: Final = _per_message_redactor()
 
-        with patch.object(guardrail.async_handler, "post", side_effect=recording_post):
-            result: Final = await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, SsnMaskingStructuredGuardrail())
 
-        assert shown_roles == [["tool", "user"]]
-        assert result["input"] == [
-            {"type": "function_call_output", "call_id": call_id, "output": "SSN " + REDACTED_SSN},
-            {"role": "user", "content": "Is the account active?"},
-        ]
+        assert result["input"] == [*tool_items, {"role": "user", "content": "Is " + REDACTED_SSN + " active?"}]
 
     def test_provenance_bails_on_non_mapping_item(self):
         from litellm.llms.openai.responses.guardrail_translation.handler import _input_item_provenance

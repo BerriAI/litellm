@@ -1890,10 +1890,11 @@ class LiteLLMCompletionResponsesConfig:
         ``tool_search_output`` then go back as the search Claude ran. Everyone
         else drops both items.
 
-        ``use_tool_call_cache`` off belongs to callers that must read a request
-        the same way on every worker, like guardrail scans that write rewrites
-        back by input item: a tool output then never gains the assistant tool
-        call this process cached when it served the turn that made the call.
+        ``use_tool_call_cache`` off keeps a tool output from gaining the
+        assistant tool call this process cached for it. Guardrail write-back
+        turns it off to convert one output alone when an earlier input item
+        already carries that call, so the output reads as it does in the whole
+        request.
         """
         messages: list[
             AllMessageValues

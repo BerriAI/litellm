@@ -977,6 +977,28 @@ def _last_message_role(messages: Sequence[object]) -> str | None:
     return role if isinstance(role, str) else None
 
 
+def _tool_output_call_id(item: object) -> str:
+    if stream_item_field(item, "type") not in TOOL_CALL_OUTPUT_ITEM_TYPES:
+        return ""
+    return str(stream_item_field(item, "call_id") or "")
+
+
+def _supplied_tool_call_id(item: object) -> str:
+    if _is_tool_call_item(item):
+        return str(stream_item_field(item, "call_id") or stream_item_field(item, "id") or "")
+    return _tool_output_call_id(item)
+
+
+def _tool_call_ids_supplied_before(raw_input: Sequence[object]) -> tuple[frozenset[str], ...]:
+    return tuple(
+        accumulate(
+            (frozenset({call_id}) if (call_id := _supplied_tool_call_id(item)) else frozenset() for item in raw_input),
+            lambda supplied, call_ids: supplied | call_ids,
+            initial=frozenset(),
+        )
+    )
+
+
 def _provenance_unit_bounds(
     raw_input: Sequence[object],
     solo_conversions: Sequence[Sequence[object]],
@@ -1006,15 +1028,16 @@ def _input_item_provenance(
     if not all(isinstance(item, Mapping) for item in raw_input):
         return None
     request_params: Final = {"tools": request_tools}
+    call_ids_supplied_before: Final = _tool_call_ids_supplied_before(raw_input)
     solo_conversions: Final = tuple(
         LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=cast("ResponseInputParam", [item]),  # cast-ok: items checked as Mappings above
             responses_api_request=request_params,
             replay_tool_search=True,
             member_name=qualified_member_name,
-            use_tool_call_cache=False,
+            use_tool_call_cache=_tool_output_call_id(item) not in call_ids_supplied_before[index],
         )
-        for item in raw_input
+        for index, item in enumerate(raw_input)
     )
     full_conversion: Final = tuple(
         LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
@@ -1022,7 +1045,6 @@ def _input_item_provenance(
             responses_api_request=request_params,
             replay_tool_search=True,
             member_name=qualified_member_name,
-            use_tool_call_cache=False,
         )
     )
     if full_conversion != tuple(expected_messages):
@@ -1037,7 +1059,6 @@ def _input_item_provenance(
                 responses_api_request=request_params,
                 replay_tool_search=True,
                 member_name=qualified_member_name,
-                use_tool_call_cache=False,
             )
         )
         for start, end in units
@@ -1378,7 +1399,6 @@ class OpenAIResponsesHandler(BaseTranslation):
             responses_api_request=data,
             replay_tool_search=True,
             member_name=qualified_member_name,
-            use_tool_call_cache=False,
         )
         return cast(list[AllMessageValues], messages) if messages else None
 
