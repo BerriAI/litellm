@@ -10,6 +10,7 @@ const THIRD_PARTY_NAMES: readonly string[] = [
   "Defend AI",
   "Prisma AI Runtime Security",
   "XecGuard AI",
+  "Check Point AI Guardrails",
   "Airia AI",
 ];
 
