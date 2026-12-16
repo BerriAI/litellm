@@ -1573,6 +1573,214 @@ async def test_claude_converse_count_decides_the_response_format_tool_by_the_dep
     assert counted == converse_sent
 
 
+_CITY_SCHEMA: Final = {
+    "type": "object",
+    "properties": {"city": {"type": "string"}, "summary": {"type": "string"}},
+    "required": ["city", "summary"],
+}
+_LOOKAROUND_SCHEMA: Final = {
+    "type": "object",
+    "properties": {"city": {"type": "string", "pattern": "^(?=.*a).+$"}},
+    "required": ["city"],
+}
+_DEFS_SCHEMA: Final = {
+    "type": "object",
+    "properties": {"home": {"$ref": "#/$defs/place"}, "work": {"$ref": "#/$defs/place"}},
+    "required": ["home", "work"],
+    "$defs": {"place": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}},
+}
+_OPUS_4_1: Final = "us.anthropic.claude-opus-4-1-20250805-v1:0"
+_SONNET_5_5: Final = "us.anthropic.claude-sonnet-5-5"
+_SONNET_4_5: Final = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+
+
+def _as_anthropic_tool(tool: JsonValue) -> JsonValue:
+    match tool:
+        case {"toolSpec": {"name": name, "description": description, "inputSchema": {"json": schema}}}:
+            return {"name": name, "description": description, "input_schema": schema}
+        case _:
+            return tool
+
+
+def _sent_tools(body: Mapping[str, JsonValue]) -> list[JsonValue]:
+    match body:
+        case {"toolConfig": {"tools": list(tools)}}:
+            return [_as_anthropic_tool(tool) for tool in tools]
+        case {"tools": list(tools)}:
+            return tools
+        case _:
+            return []
+
+
+def _forced_tool(body: Mapping[str, JsonValue]) -> str | None:
+    match body:
+        case {"toolConfig": {"toolChoice": {"tool": {"name": str(name)}}}} | {
+            "tool_choice": {"type": "tool", "name": str(name)}
+        }:
+            return name
+        case _:
+            return None
+
+
+def _output_schema(body: Mapping[str, JsonValue]) -> JsonValue:
+    match body:
+        case {"outputConfig": {"textFormat": {"structure": {"jsonSchema": {"schema": str(schema)}}}}}:
+            return _JSON_BODY.validate_json(schema)
+        case {"output_config": {"format": {"type": "json_schema", "schema": schema}}}:
+            return schema
+        case _:
+            return None
+
+
+def _structured_output_sent(body: Mapping[str, JsonValue]) -> tuple[list[JsonValue], str | None, JsonValue]:
+    return _sent_tools(body), _forced_tool(body), _output_schema(body)
+
+
+def _count_body(request: httpx.Request) -> Mapping[str, JsonValue]:
+    if request.url.path.endswith("/messages/count_tokens"):
+        return _JSON_BODY.validate_json(request.content)
+    return _counted_body(request)
+
+
+async def _messages_inference_and_count_bodies(
+    deployment_model: str,
+    model: str,
+    runtime: tuple[int, Mapping[str, object]],
+    output_format: dict[str, JsonValue],
+    count_options: dict[str, JsonValue],
+) -> tuple[Mapping[str, JsonValue], Mapping[str, JsonValue]]:
+    inference: Final = _Bedrock(runtime=(200, _CONVERSE_REPLY), mantle=(200, _CONVERSE_REPLY))
+    await litellm.anthropic.messages.acreate(
+        model=deployment_model,
+        messages=[{"role": "user", "content": "Weather in SF?"}],
+        max_tokens=4096,
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(inference)),
+        **({} if "output_config" in count_options else {"output_format": output_format}),
+        **copy.deepcopy(count_options),
+        **DEPLOYMENT["litellm_params"],
+    )
+    bedrock: Final = _Bedrock(runtime=runtime, mantle=(200, {"input_tokens": 27}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use=model,
+        messages=[{"role": "user", "content": "Weather in SF?"}],
+        contents=None,
+        deployment=_deployment(deployment_model),
+        request_model=model,
+        output_format=output_format,
+        count_options=count_options,
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens) == (False, 27)
+    return _JSON_BODY.validate_json(inference.requests[0].content), _count_body(bedrock.requests[-1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_model", "model", "runtime", "schema", "count_options"),
+    (
+        (f"bedrock/converse/{_OPUS_4_1}", _OPUS_4_1, (200, {"inputTokens": 27}), _CITY_SCHEMA, {}),
+        (f"bedrock/converse/{_OPUS_4_1}", _OPUS_4_1, (200, {"inputTokens": 27}), _DEFS_SCHEMA, {}),
+        (
+            f"bedrock/converse/{_OPUS_4_1}",
+            _OPUS_4_1,
+            (200, {"inputTokens": 27}),
+            _CITY_SCHEMA,
+            {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+        ),
+        (
+            f"bedrock/converse/{_SONNET_5_5}",
+            _SONNET_5_5,
+            (400, UNSUPPORTED),
+            _CITY_SCHEMA,
+            {"output_config": {"format": {"type": "json_schema", "schema": _CITY_SCHEMA}, "effort": "low"}},
+        ),
+        (f"bedrock/converse/{_SONNET_5_5}", _SONNET_5_5, (400, UNSUPPORTED), _CITY_SCHEMA, {}),
+        (f"bedrock/converse/{_SONNET_4_5}", _SONNET_4_5, (200, {"inputTokens": 27}), _CITY_SCHEMA, {}),
+        (f"bedrock/converse/{_SONNET_5_5}", _SONNET_5_5, (400, UNSUPPORTED), _LOOKAROUND_SCHEMA, {}),
+        (
+            f"bedrock/converse/{_SONNET_5_5}",
+            _SONNET_5_5,
+            (400, UNSUPPORTED),
+            _LOOKAROUND_SCHEMA,
+            {"output_config": {"format": {"type": "json_schema", "schema": _LOOKAROUND_SCHEMA}}},
+        ),
+    ),
+    ids=(
+        "converse_forced_json_tool",
+        "converse_json_tool_with_defs",
+        "converse_unforced_json_tool_while_thinking",
+        "converse_native_output_from_output_config",
+        "converse_native_output_from_output_format",
+        "converse_native_output_counted_on_runtime",
+        "converse_unforced_json_tool_for_a_schema_native_output_rejects",
+        "converse_json_tool_from_output_config",
+    ),
+)
+async def test_claude_messages_count_sends_the_structured_output_inference_sends(
+    deployment_model: str,
+    model: str,
+    runtime: tuple[int, Mapping[str, object]],
+    schema: dict[str, JsonValue],
+    count_options: dict[str, JsonValue],
+) -> None:
+    inference_body, counted_body = await _messages_inference_and_count_bodies(
+        deployment_model, model, runtime, {"type": "json_schema", "schema": schema}, count_options
+    )
+
+    sent: Final = _structured_output_sent(inference_body)
+    assert sent != ([], None, None)
+    assert _structured_output_sent(counted_body) == sent
+
+
+@pytest.mark.asyncio
+async def test_claude_invoke_messages_count_adds_no_json_tool_when_invoke_inference_sends_none() -> None:
+    inference_body, counted_body = await _messages_inference_and_count_bodies(
+        f"bedrock/{_OPUS_4_1}", _OPUS_4_1, (200, {"inputTokens": 27}), {"type": "json_schema", "schema": _CITY_SCHEMA}, {}
+    )
+
+    assert _structured_output_sent(counted_body) == _structured_output_sent(inference_body)
+
+
+@pytest.mark.asyncio
+async def test_claude_converse_messages_count_keeps_the_effort_beside_the_native_output_format() -> None:
+    output_format: Final = {"type": "json_schema", "schema": _CITY_SCHEMA}
+
+    _, counted_body = await _messages_inference_and_count_bodies(
+        f"bedrock/converse/{_SONNET_5_5}",
+        _SONNET_5_5,
+        (400, UNSUPPORTED),
+        output_format,
+        {"output_config": {"format": output_format, "effort": "low"}},
+    )
+
+    output_config: Final = counted_body["output_config"]
+    assert isinstance(output_config, dict)
+    assert output_config["effort"] == "low"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("schema", ("nope", [1]))
+async def test_claude_converse_messages_count_answers_400_for_a_malformed_output_schema_without_calling_bedrock(
+    schema: JsonValue,
+) -> None:
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 27}), mantle=(200, {"input_tokens": 27}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use=_OPUS_4_1,
+        messages=MESSAGES,
+        contents=None,
+        deployment=_deployment(f"bedrock/converse/{_OPUS_4_1}"),
+        request_model=_OPUS_4_1,
+        output_format={"type": "json_schema", "schema": schema},
+    )
+
+    assert result is not None
+    assert (result.error, result.status_code, result.rejected_before_provider_call) == (True, 400, True)
+    assert bedrock.posted_hosts() == ()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("modify_params", (False, True), ids=("modify_params_off", "modify_params"))
 @pytest.mark.parametrize(

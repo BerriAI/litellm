@@ -786,23 +786,25 @@ class AmazonConverseConfig(BaseConfig):
 
         return tuple(map(_rewrite, messages))
 
+    def response_format_as_sent(
+        self, chat_params: Mapping[str, object], model: str, model_info: Mapping[str, object] | None
+    ) -> Mapping[str, object]:
+        response_format: Final = chat_params.get("response_format")
+        if not isinstance(response_format, dict):
+            return types.MappingProxyType({})
+        return self._translate_response_format_param(
+            value=response_format,
+            model=model,
+            optional_params={},
+            non_default_params=dict(chat_params),
+            model_info=model_info,
+        )
+
     def _response_format_adds_tools(
         self, chat_params: Mapping[str, object], model: str, model_info: Mapping[str, object] | None
     ) -> bool:
-        response_format: Final = chat_params.get("response_format")
-        if not isinstance(response_format, dict):
-            return False
         try:
-            mapped: Final = cast(  # cast-ok: returns the optional params it maps
-                Mapping[str, object],
-                self._translate_response_format_param(
-                    value=response_format,
-                    model=model,
-                    optional_params={},
-                    non_default_params=dict(chat_params),
-                    model_info=model_info,
-                ),
-            )
+            mapped: Final = self.response_format_as_sent(chat_params, model, model_info)
         except (KeyError, TypeError):
             return False
         return bool(mapped.get("tools"))
