@@ -182,9 +182,31 @@ def _semconv_message(message: Mapping[str, object], default_role: str) -> Mappin
     parts: Final = (
         ({"type": "tool_call_response", "id": tool_call_id, "response": content},)
         if role == "tool" and tool_call_id is not None
-        else (*_semconv_content_parts(content), *(call.to_semconv_part() for call in message_tool_calls(message)))
+        else (
+            *_semconv_content_parts(content),
+            *_semconv_content_parts(message.get("refusal")),
+            *(call.to_semconv_part() for call in _semconv_tool_calls(message)),
+        )
     )
     return {"role": role, "parts": parts}
+
+
+def _semconv_tool_calls(message: Mapping[str, object]) -> tuple[MessageToolCall, ...]:
+    """Tool calls of ``message``, including OpenAI custom tools and the legacy ``function_call``."""
+    function_call: Final = as_str_mapping(message.get("function_call"))
+    normalized: Final = (
+        *(_custom_tool_as_function(call) for call in parts_of(message.get("tool_calls"))),
+        *(({"type": "function", "function": dict(function_call)},) if function_call else ()),
+    )
+    return message_tool_calls({**message, "tool_calls": normalized})
+
+
+def _custom_tool_as_function(call: object) -> object:
+    fields: Final = as_str_mapping(call)
+    custom: Final = as_str_mapping(fields.get("custom")) if fields is not None else None
+    if fields is None or custom is None or fields.get("function") is not None:
+        return call
+    return {**fields, "function": {"name": custom.get("name"), "arguments": custom.get("input")}}
 
 
 def _semconv_content_parts(content: object) -> tuple[object, ...]:

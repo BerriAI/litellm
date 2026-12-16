@@ -378,6 +378,58 @@ def test_genai_mapper_writes_semconv_message_parts_when_opted_in():
     ]
 
 
+def test_genai_mapper_keeps_refusal_text_in_semconv_message_parts():
+    data = replace(
+        _full_llm_call(),
+        choices_out=(
+            {"finish_reason": "stop", "message": {"role": "assistant", "content": None, "refusal": "I can't help."}},
+        ),
+    )
+    attrs = GenAIMapper(semconv_message_parts=True).map(data)
+    assert json.loads(str(attrs[GenAI.OUTPUT_MESSAGES])) == [
+        {"role": "assistant", "parts": [{"type": "text", "content": "I can't help."}], "finish_reason": "stop"}
+    ]
+
+
+def test_genai_mapper_writes_custom_and_legacy_function_calls_as_semconv_tool_call_parts():
+    data = replace(
+        _full_llm_call(),
+        choices_out=(
+            {
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "call_c1", "type": "custom", "custom": {"name": "run_sql", "input": "SELECT 1"}}
+                    ],
+                },
+            },
+            {
+                "finish_reason": "function_call",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "function_call": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                },
+            },
+        ),
+    )
+    attrs = GenAIMapper(semconv_message_parts=True).map(data)
+    assert json.loads(str(attrs[GenAI.OUTPUT_MESSAGES])) == [
+        {
+            "role": "assistant",
+            "parts": [{"type": "tool_call", "id": "call_c1", "name": "run_sql", "arguments": "SELECT 1"}],
+            "finish_reason": "tool_calls",
+        },
+        {
+            "role": "assistant",
+            "parts": [{"type": "tool_call", "id": None, "name": "get_weather", "arguments": {"city": "Paris"}}],
+            "finish_reason": "function_call",
+        },
+    ]
+
+
 @pytest.mark.parametrize("opt_in", ["", "http"])
 def test_genai_mapper_keeps_openai_message_shape_without_the_genai_opt_in(opt_in: str):
     config = OpenTelemetryV2Config(semconv_stability_opt_in=opt_in)
