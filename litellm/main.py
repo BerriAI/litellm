@@ -10425,6 +10425,8 @@ async def ahealth_check(
         mode = mode or default_health_check_mode(
             requested_model=requested_model, model=model, custom_llm_provider=custom_llm_provider
         )
+        # Health checks keep the legacy "evaluation" spelling so a pinned older cost map stays healthy.
+        health_mode: Final = "decisions" if mode == "evaluation" else mode
         litellm_logging_obj.model = requested_model
         litellm_logging_obj.call_type = {
             "completion": "atext_completion",
@@ -10442,7 +10444,7 @@ async def ahealth_check(
             "decisions": "asystemone",
             "extraction": "aextraction",
             "batch": ("alist_batches" if custom_llm_provider in LIST_BATCHES_SUPPORTED_PROVIDERS else "acompletion"),
-        }.get(mode, "acompletion")
+        }.get(health_mode, "acompletion")
         if "*" in model:
             with without_global_fallbacks():
                 return await HealthCheckHelpers.ahealth_check_wildcard_models(
@@ -10460,9 +10462,9 @@ async def ahealth_check(
             input=input,
         )
 
-        if mode in mode_handlers:
+        if health_mode in mode_handlers:
             with without_global_fallbacks():
-                _response: Final = await mode_handlers[mode]()
+                _response: Final = await mode_handlers[health_mode]()
             _response_headers: Final = cast(  # cast-ok: provider headers are stored as a string-keyed mapping
                 Mapping[str, object], (get_hidden_params(_response) or {}).get("headers", {}) or {}
             )

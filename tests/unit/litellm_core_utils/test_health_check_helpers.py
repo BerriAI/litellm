@@ -711,7 +711,9 @@ async def test_ahealth_check_probes_decisions_models_through_the_decisions_api(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ("decisions", "evaluation"), ids=("decisions", "legacy-evaluation"))
 async def test_ahealth_check_decisions_uses_configured_probe_state_and_questions(
+    mode: str,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -732,7 +734,7 @@ async def test_ahealth_check_decisions_uses_configured_probe_state_and_questions
             "state": "custom probe",
             "questions": {"ok": {"type": "noul", "instructions": "Is it ok?"}},
         },
-        mode="decisions",
+        mode=mode,
     )
 
     assert "error" not in result, result
@@ -802,7 +804,7 @@ async def test_ahealth_check_probes_hosted_vllm_with_a_choice_question(
             "model": "hosted_vllm/Qwen/Qwen3-0.6B",
             "api_base": "http://vllm.local:8000",
         },
-        mode="decisions",
+        mode="evaluation",
     )
 
     assert "error" not in result, result
@@ -849,9 +851,11 @@ async def test_ahealth_check_probes_ollama_decisions_with_one_noul_question_with
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ("evaluation", "decisions"))
 async def test_ahealth_check_keeps_the_noul_probe_for_other_decisions_providers(
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
+    mode: Literal["evaluation", "decisions"],
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
@@ -868,7 +872,7 @@ async def test_ahealth_check_keeps_the_noul_probe_for_other_decisions_providers(
             "model": "typesafe/jev-1.13",
             "api_key": "sk-test",
         },
-        mode="decisions",
+        mode=mode,
     )
 
     assert "error" not in result, result

@@ -324,7 +324,8 @@ def test_extraction_mode_health_check_resolves_the_mode_from_the_cost_map_and_se
         ]
 
 
-def test_decisions_mode_health_check_sends_the_configured_state_and_questions(gateway: Gateway) -> None:
+@pytest.mark.parametrize("mode", ("decisions", "evaluation"), ids=("decisions", "legacy-evaluation"))
+def test_decisions_mode_health_check_sends_the_configured_state_and_questions(gateway: Gateway, mode: str) -> None:
     with gateway.scenario() as scenario:
         handle: Final = register_scenario(f"health-decisions-{uuid.uuid4().hex[:12]}", _CONFIGURED_PROBE_REPLY)
         scenario.cleanups.callback(delete_scenario, handle)
@@ -332,7 +333,7 @@ def test_decisions_mode_health_check_sends_the_configured_state_and_questions(ga
             model="typesafe/jev-custom",
             api_base=handle.api_base(),
             model_info={
-                "mode": "decisions",
+                "mode": mode,
                 "health_check_params": {"state": _CONFIGURED_STATE, "questions": _CONFIGURED_QUESTIONS},
             },
         )
@@ -1285,14 +1286,14 @@ def test_health_test_connection_non_chat_modes_do_not_receive_chat_max_tokens(
                 ), response.text
 
 
-def test_decisions_mode_health_check_of_hosted_vllm_sends_a_choice_probe(gateway: Gateway) -> None:
+def test_evaluation_mode_health_check_of_hosted_vllm_sends_a_choice_probe(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         handle: Final = register_scenario(f"health-decisions-{uuid.uuid4().hex[:12]}", _VLLM_PROBE_REPLY)
         scenario.cleanups.callback(delete_scenario, handle)
         model: Final = scenario.model(
             model="hosted_vllm/Qwen/Qwen3-0.6B",
             api_base=handle.api_base(),
-            model_info={"mode": "decisions"},
+            model_info={"mode": "evaluation"},
         )
         report: Final = _health_report(gateway, model)
         assert (report["healthy_count"], report["unhealthy_count"]) == (1, 0), report
