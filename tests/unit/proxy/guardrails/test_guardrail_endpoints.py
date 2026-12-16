@@ -16,6 +16,7 @@ from pytest_mock import MockerFixture
 
 import litellm
 from litellm.caching.dual_cache import DualCache
+from litellm.exceptions import ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -2592,6 +2593,29 @@ class _InputDirectionGuardrail(_NativeFindingGuardrail):
         return {"texts": [input_type]}
 
 
+class _BlockingGuardrail(_NativeFindingGuardrail):
+    """Records structured findings, then blocks via ModifyResponseException.
+
+    Mirrors a Bedrock guardrail with disable_exception_on_block=True, which
+    logs its findings to request_data before raising.
+    """
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+        raise ModifyResponseException(
+            message="Sorry, I cannot help with that request.",
+            model="bedrock-guardrail",
+            request_data=request_data,
+            guardrail_name=self.guardrail_name,
+        )
+
+
 class _BusyGuardrail(_NativeFindingGuardrail):
     async def apply_guardrail(
         self,
@@ -2665,6 +2689,37 @@ async def test_apply_guardrail_answers_with_the_retry_after_a_busy_guardrail_rai
     assert result.headers.get("content-length") == str(len(result.content)), result.headers
     assert "access-control-allow-origin" not in result.headers, result.headers
     assert "authorization" not in result.headers, result.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response_format", "expected"),
+    [
+        ("standard", {"response_text": "Sorry, I cannot help with that request."}),
+        ("native", {"action": "GUARDRAIL_INTERVENED", "outputs": [{"text": "Sorry, I cannot help with that request."}]}),
+    ],
+)
+async def test_apply_guardrail_block_via_modify_response_returns_200(
+    mocker: MockerFixture, response_format: str, expected: dict[str, object]
+) -> None:
+    """A disable_exception_on_block block must not surface as a 500.
+
+    Regression test: ModifyResponseException was not caught by this endpoint,
+    so blocked requests fell through to the generic handler as HTTP 500 and
+    the recorded structured findings were discarded.
+    """
+    findings: Final = {
+        "action": "GUARDRAIL_INTERVENED",
+        "outputs": [{"text": "Sorry, I cannot help with that request."}],
+    }
+    result: Final = await _apply_finding_guardrail_over_http(
+        mocker,
+        (findings,),
+        {"guardrail_name": "grounding", "text": "blocked text", "response_format": response_format},
+        guardrail=_BlockingGuardrail((findings,)),
+    )
+    assert result.status_code == 200, result.text
+    assert result.json() == expected
 
 
 @pytest.mark.asyncio
