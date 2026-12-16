@@ -70525,8 +70525,9 @@
         "output_cost_per_image": 0.035,
         "output_cost_per_image_1K": 0.02,
         "output_cost_per_image_2K": 0.035,
+        "output_cost_per_image_4K": 0.079,
         "input_cost_per_image": 0.008,
-        "metadata": {"comment": "BytePlus ModelArk list price in USD (price page last updated 2026-11-24, fetched 2026-11-25): $0.008 per input image and $0.020 per output image at P <= 1536^2 x 1.05^2 (2,601,123.84) pixels, $0.035 above. Base field is the 2K tier. Layer decomposition outputs bill at the same per-image rate."}
+        "metadata": {"comment": "BytePlus ModelArk list price in USD (price page fetched 2026-12-16): $0.008 per input image and $0.020 per output image at P <= 1536^2 x 1.05^2 (2,601,123.84) pixels, $0.035 up to 2048^2 x 1.05^2 (4,624,220.16), and $0.079 above that up to 2880^2. Base field is the 2K tier. Layer decomposition outputs bill at the same per-image rate."}
     },
     "volcengine/dola-seedream-5-0-pro-260628": {
         "litellm_provider": "volcengine",

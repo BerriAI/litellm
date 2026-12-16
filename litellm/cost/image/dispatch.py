@@ -16,7 +16,7 @@ _IMAGE_REQUEST_PARAMS: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAda
 
 _FLAT_OUTPUT_IMAGE_PRICE: Final[frozenset[str]] = frozenset({"output_cost_per_image"})
 _VOLCENGINE_OUTPUT_IMAGE_PRICES: Final[frozenset[str]] = frozenset(
-    {"output_cost_per_image", "output_cost_per_image_1K", "output_cost_per_image_2K"}
+    {"output_cost_per_image", "output_cost_per_image_1K", "output_cost_per_image_2K", "output_cost_per_image_4K"}
 )
 
 
