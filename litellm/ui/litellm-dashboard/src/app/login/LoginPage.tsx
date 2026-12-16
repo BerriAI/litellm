@@ -42,13 +42,13 @@ const loginSchema = z.object({
 type LoginFormValues = z.infer<typeof loginSchema>;
 
 function LoginLogoImage({ sources, dark }: { sources: string[]; dark: boolean }) {
-  const [failedCount, setFailedCount] = useState(0);
-  const src = sources[Math.min(failedCount, sources.length - 1)];
+  const [failed, setFailed] = useState<string[]>([]);
+  const src = sources.find((source) => !failed.includes(source)) ?? sources[sources.length - 1];
   return (
     <img
       src={src}
       alt={productNames.liteLLM}
-      onError={() => setFailedCount((count) => Math.min(count + 1, sources.length - 1))}
+      onError={() => setFailed((urls) => (urls.includes(src) ? urls : [...urls, src]))}
       className={cn("h-10 w-auto max-w-full object-contain", dark ? "hidden dark:block" : "dark:hidden")}
     />
   );
@@ -99,6 +99,11 @@ function SsoEnabledNotice() {
       </AlertAction>
     </Alert>
   );
+}
+
+function ProxyLoginLogo() {
+  const { data: uiConfig } = useUIConfig();
+  return <LoginLogo proxyBaseUrl={uiConfig?.is_control_plane ? undefined : getProxyBaseUrl()} />;
 }
 
 function LoginPageContent() {
@@ -226,7 +231,7 @@ function LoginPageContent() {
         <Card className="w-full max-w-lg shadow-md">
           <CardContent>
             <div className="flex w-full flex-col gap-4">
-              <LoginLogo proxyBaseUrl={getProxyBaseUrl()} />
+              <ProxyLoginLogo />
 
               <Alert variant="warning">
                 <TriangleAlert />
@@ -251,7 +256,7 @@ function LoginPageContent() {
         <CardContent>
           <TooltipProvider>
             <div className="flex w-full flex-col gap-4">
-              <LoginLogo proxyBaseUrl={getProxyBaseUrl()} />
+              <ProxyLoginLogo />
 
               <div className="text-center">
                 <h3 className="text-2xl font-semibold text-foreground">{t("login.form.title")}</h3>

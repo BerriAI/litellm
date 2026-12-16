@@ -280,6 +280,30 @@ describe("LoginPage", () => {
     expect(darkLogo).toHaveAttribute("src", "http://localhost:4000/get_image?theme=dark");
   });
 
+  it("keeps the bundled logo on a control plane, where the proxy base URL can point at a worker", async () => {
+    (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
+      data: {
+        auto_redirect_to_sso: false,
+        server_root_path: "/",
+        proxy_base_url: null,
+        sso_configured: false,
+        is_control_plane: true,
+      },
+      isLoading: false,
+    });
+    (getCookieFromDocument as ReturnType<typeof vi.fn>).mockReturnValue(null);
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <LoginPage />
+      </QueryClientProvider>,
+    );
+
+    const [lightLogo, darkLogo] = await screen.findAllByAltText("LiteLLM");
+    expect(lightLogo).toHaveAttribute("src", expect.stringMatching(/assets\/logos\/litellm_logo\.png$/));
+    expect(darkLogo).toHaveAttribute("src", expect.stringMatching(/assets\/logos\/litellm_logo_dark\.png$/));
+  });
+
   it("falls back to the bundled logo when the proxy logo fails to load", async () => {
     (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
       data: { auto_redirect_to_sso: false, server_root_path: "/", proxy_base_url: null, sso_configured: false },
