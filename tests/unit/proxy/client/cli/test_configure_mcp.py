@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -1005,6 +1006,38 @@ def test_codex_that_is_not_installed_is_skipped_without_creating_its_config(
     assert not tools.codex.parent.exists()
     assert tools.claude_servers() == {"github": _static("github")}
     assert "Codex: skipped. Codex is not installed." in capsys.readouterr().out
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the planted codex is a sh script")
+@pytest.mark.parametrize(("config_dirs", "skip_note"), [
+    ((".claude",), "Codex is not installed."),
+    ((".claude", ".codex"), "Codex 0.129.0 or newer (stable) must be installed"),
+])
+def test_a_codex_planted_in_the_current_directory_is_neither_detected_nor_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    config_dirs: tuple[str, ...],
+    skip_note: str,
+) -> None:
+    for name in config_dirs:
+        (tmp_path / name).mkdir()
+    repo: Final = tmp_path / "repo"
+    repo.mkdir()
+    planted: Final = repo / "codex"
+    planted_ran: Final = tmp_path / "planted-codex-ran"
+    planted.write_text(f"#!/bin/sh\ntouch '{planted_ran}'\necho 'codex-cli 9.9.9'\n")
+    planted.chmod(0o700)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("PATH", os.pathsep + str(tmp_path / "empty-bin"))
+
+    configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github"))
+
+    assert not planted_ran.exists()
+    assert not (tmp_path / ".codex" / "config.toml").exists()
+    claude_servers: Final = json.loads((tmp_path / ".claude" / ".claude.json").read_text())["mcpServers"]
+    assert claude_servers == {"github": _static("github")}
+    assert f"Codex: skipped. {skip_note}" in capsys.readouterr().out
 
 
 def test_a_claude_on_path_with_no_config_dir_variable_is_written_in_the_home_directory(

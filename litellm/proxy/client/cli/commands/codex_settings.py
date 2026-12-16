@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.private_json import (
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
 from .agents import CODEX_PROXY_PROVIDER, codex_proxy_provider
+from .claude_settings import installed_executable
 
 _PROVIDER_PATH: Final = f"model_providers.{CODEX_PROXY_PROVIDER}"
 _OWNED_PATHS: Final = ("model_provider", "model", "profile", _PROVIDER_PATH)
@@ -145,9 +146,14 @@ def _receipt(settings_path: Path) -> _Receipt | None:
     return receipt
 
 
-def installed_codex_version() -> str | None:
+def installed_codex_version(resolve: Callable[[str], str | None] = installed_executable) -> str | None:
+    executable: Final = resolve("codex")
+    if executable is None:
+        return None
     try:
-        result: Final = subprocess.run(("codex", "--version"), capture_output=True, text=True, timeout=5, check=False)
+        result: Final = subprocess.run(
+            (executable, "--version"), capture_output=True, text=True, timeout=5, check=False
+        )
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
     return result.stdout if result.returncode == 0 else None

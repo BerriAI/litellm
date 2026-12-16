@@ -31,6 +31,7 @@ from .claude_settings import (
     ClaudeSettingsError,
     StaticToken,
     claude_settings_path,
+    installed_executable,
     lite_api_key_helper,
     load_json_or_empty,
     write_claude_settings,
@@ -395,8 +396,8 @@ def _codex_refusal(
             return None
 
 
-def _installed(executable: str, config_dir: Path) -> bool:
-    return shutil.which(executable) is not None or config_dir.is_dir()
+def _installed(executable: str, config_dir: Path, which: Callable[[str], str | None] = shutil.which) -> bool:
+    return which(executable) is not None or config_dir.is_dir()
 
 
 def _plans(
@@ -410,7 +411,7 @@ def _plans(
     claude: Final = _installed("claude", claude_dir)
     codex_skipped: Final = (
         _codex_refusal(credential, codex_version, codex_login)
-        if _installed("codex", codex_path.parent)
+        if _installed("codex", codex_path.parent, installed_executable)
         else "Codex is not installed."
     )
     codex_names: Final = (
