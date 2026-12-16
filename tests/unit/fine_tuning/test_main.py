@@ -303,11 +303,9 @@ _PROXY_CLI_AZURE_API_VERSION: Final = next(param.default for param in run_server
 
 @pytest.mark.parametrize("operation, method, path, answer", _AZURE_JOB_CALLS)
 @pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
-@pytest.mark.parametrize(
-    "env_version", [None, _PROXY_CLI_AZURE_API_VERSION], ids=["env-unset", "env-written-by-proxy-cli-default"]
-)
+@pytest.mark.parametrize("proxy_wrote_its_default", [False, True], ids=["env-unset", "env-written-by-proxy-cli-default"])
 async def test_azure_fine_tuning_jobs_with_no_api_version_use_one_that_can_set_the_training_type(
-    env_version: str | None,
+    proxy_wrote_its_default: bool,
     is_async: bool,
     operation: str,
     method: str,
@@ -318,8 +316,9 @@ async def test_azure_fine_tuning_jobs_with_no_api_version_use_one_that_can_set_t
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("AZURE_API_VERSION", raising=False)
-    if env_version is not None:
-        monkeypatch.setenv("AZURE_API_VERSION", env_version)
+    if proxy_wrote_its_default:
+        monkeypatch.setenv("AZURE_API_VERSION", _PROXY_CLI_AZURE_API_VERSION)
+    monkeypatch.setattr(litellm, "azure_api_version_env_is_proxy_default", proxy_wrote_its_default)
     monkeypatch.setattr(litellm, "api_version", None)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     api_base: Final = f"https://default-version-{request.node.callspec.id.lower()}.openai.azure.test"
@@ -335,19 +334,25 @@ async def test_azure_fine_tuning_jobs_with_no_api_version_use_one_that_can_set_t
     assert sent_version >= _FIRST_AZURE_API_VERSION_THAT_SETS_TRAINING_TYPE
 
 
+@pytest.mark.parametrize("version", [_AZURE_API_VERSION, _PROXY_CLI_AZURE_API_VERSION], ids=["older", "proxy-cli-default"])
 @pytest.mark.parametrize("source", ["env", "litellm.api_version"])
 async def test_azure_fine_tuning_create_keeps_an_operator_set_api_version(
-    source: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    source: str,
+    version: str,
+    request: pytest.FixtureRequest,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("AZURE_API_VERSION", raising=False)
+    monkeypatch.setattr(litellm, "azure_api_version_env_is_proxy_default", False)
     monkeypatch.setattr(litellm, "api_version", None)
     match source:
         case "env":
-            monkeypatch.setenv("AZURE_API_VERSION", _AZURE_API_VERSION)
+            monkeypatch.setenv("AZURE_API_VERSION", version)
         case _:
-            monkeypatch.setattr(litellm, "api_version", _AZURE_API_VERSION)
+            monkeypatch.setattr(litellm, "api_version", version)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    api_base: Final = f"https://operator-version-{source.replace('.', '-')}.openai.azure.test"
+    api_base: Final = f"https://operator-version-{request.node.callspec.id.lower().replace('.', '-')}.openai.azure.test"
     create_route: Final = respx_mock.post(url__startswith=f"{api_base}/openai/fine_tuning/jobs").respond(
         200, json=PROVIDER_JOB
     )
@@ -356,7 +361,7 @@ async def test_azure_fine_tuning_create_keeps_an_operator_set_api_version(
         "create", True, {"custom_llm_provider": "azure", "api_base": api_base, "api_key": "operator-version-key"}
     )
 
-    assert create_route.calls.last.request.url.params["api-version"] == _AZURE_API_VERSION
+    assert create_route.calls.last.request.url.params["api-version"] == version
 
 
 @pytest.mark.parametrize(
@@ -397,6 +402,46 @@ async def test_azure_fine_tuning_create_sends_only_the_training_type_the_caller_
 
     body: Final = json.loads(create_route.calls.last.request.content)
     assert {key: value for key, value in body.items() if key == "trainingType"} == sent
+
+
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+async def test_azure_fine_tuning_create_keeps_the_files_and_model_it_was_given_over_extra_body(
+    is_async: bool, request: pytest.FixtureRequest, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = f"https://extra-body-{request.node.callspec.id.lower()}.openai.azure.test"
+    create_route: Final = respx_mock.post(url__startswith=f"{api_base}/openai/fine_tuning/jobs").respond(
+        200, json=PROVIDER_JOB
+    )
+
+    await _call_azure_job_api(
+        "create",
+        is_async,
+        {
+            "custom_llm_provider": "azure",
+            "api_base": api_base,
+            "api_key": "extra-body-key",
+            "api_version": _FIRST_AZURE_API_VERSION_THAT_SETS_TRAINING_TYPE,
+            "validation_file": "file-val123",
+            "extra_body": {
+                "trainingType": "GlobalStandard",
+                "model": "another-base-model",
+                "training_file": "file-someone-else",
+                "validation_file": "file-someone-else-val",
+                "suffix": "from-extra-body",
+            },
+        },
+    )
+
+    body: Final = json.loads(create_route.calls.last.request.content)
+    sent: Final = ("model", "training_file", "validation_file", "suffix", "trainingType")
+    assert {key: body.get(key) for key in sent} == {
+        "model": BASE_MODEL,
+        "training_file": "file-abc123",
+        "validation_file": "file-val123",
+        "suffix": None,
+        "trainingType": "GlobalStandard",
+    }
 
 
 @pytest.mark.parametrize(

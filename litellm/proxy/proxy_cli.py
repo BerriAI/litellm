@@ -1699,6 +1699,7 @@ def run_server(
             alias=alias,
             api_base=api_base,
             api_version=api_version,
+            api_version_is_cli_default=ctx.get_parameter_source("api_version") is ParameterSource.DEFAULT,
             debug=debug,
             detailed_debug=detailed_debug,
             temperature=temperature,

@@ -1776,12 +1776,18 @@ class TestProxyInitializationHelpers:
             assert "DATABASE_DISABLE_PREPARED_STATEMENTS" in str(result.exception), result.exception
             mock_append_query_params.assert_not_called()
 
+    @pytest.mark.parametrize("pins_the_default", [False, True], ids=["default", "explicit"])
     @patch("uvicorn.run")
     @patch("atexit.register")
     @patch("litellm.proxy.db.prisma_client.PrismaManager.setup_database")
     @patch("litellm.proxy.db.prisma_client.should_update_prisma_schema", return_value=False)
     def test_proxy_default_api_version_uses_azure_default(
-        self, mock_should_update, mock_setup_db, mock_atexit_register, mock_uvicorn_run
+        self,
+        mock_should_update,
+        mock_setup_db,
+        mock_atexit_register,
+        mock_uvicorn_run,
+        pins_the_default: bool,
     ):
         """Proxy default api_version should match litellm.AZURE_DEFAULT_API_VERSION for consistency."""
         from click.testing import CliRunner
@@ -1813,11 +1819,13 @@ class TestProxyInitializationHelpers:
                 "host": "localhost",
                 "port": 8000,
             }
-            result = runner.invoke(run_server, ["--local", "--skip_server_startup"])
+            api_version_args: Final = ["--api_version", litellm.AZURE_DEFAULT_API_VERSION] if pins_the_default else []
+            result = runner.invoke(run_server, ["--local", "--skip_server_startup", *api_version_args])
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
             mock_proxy_module.save_worker_config.assert_called_once()
             call_kwargs = mock_proxy_module.save_worker_config.call_args[1]
             assert call_kwargs["api_version"] == litellm.AZURE_DEFAULT_API_VERSION
+            assert call_kwargs["api_version_is_cli_default"] is not pins_the_default
 
     @patch("uvicorn.run")
     @patch("builtins.print")

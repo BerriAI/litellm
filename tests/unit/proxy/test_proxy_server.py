@@ -4883,3 +4883,57 @@ def test_agentcore_runtime_allowlist_is_yaml_owned_and_cleared_on_reload() -> No
     assert config.agentcore_caller_token_runtime_arns == {arn}
     config._load_yaml_settings_stores({})
     assert not config.agentcore_caller_token_runtime_arns
+
+
+@pytest.mark.parametrize(
+    ("api_version_is_cli_default", "sent_api_version"),
+    [(True, "2025-04-01-preview"), (False, litellm.AZURE_DEFAULT_API_VERSION)],
+    ids=["cli-default", "operator-pinned"],
+)
+async def test_azure_fine_tuning_honors_an_api_version_the_operator_pinned_at_proxy_boot(
+    api_version_is_cli_default: bool,
+    sent_api_version: str,
+    request: pytest.FixtureRequest,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.proxy_server import initialize
+
+    monkeypatch.delenv("AZURE_API_VERSION", raising=False)
+    monkeypatch.setattr(litellm, "azure_api_version_env_is_proxy_default", False)
+    monkeypatch.setattr(litellm, "api_version", None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = f"https://proxy-boot-{request.node.callspec.id}.openai.azure.test"
+    create_route: Final = respx_mock.post(url__startswith=f"{api_base}/openai/fine_tuning/jobs").respond(
+        200,
+        json={
+            "id": "ftjob-proxy-boot",
+            "object": "fine_tuning.job",
+            "created_at": 1700000000,
+            "model": "gpt-4.1-nano-2025-04-14",
+            "organization_id": "org-test",
+            "result_files": [],
+            "seed": 42,
+            "status": "validating_files",
+            "training_file": "file-abc123",
+            "hyperparameters": {"n_epochs": 3},
+        },
+    )
+
+    with patch("litellm.proxy.proxy_server.generate_feedback_box"):
+        await initialize(
+            api_version=litellm.AZURE_DEFAULT_API_VERSION,
+            api_version_is_cli_default=api_version_is_cli_default,
+            request_timeout=None,
+            drop_params=False,
+            add_function_to_prompt=False,
+        )
+    await litellm.acreate_fine_tuning_job(
+        model="gpt-4.1-nano-2025-04-14",
+        training_file="file-abc123",
+        custom_llm_provider="azure",
+        api_base=api_base,
+        api_key="proxy-boot-key",
+    )
+
+    assert create_route.calls.last.request.url.params["api-version"] == sent_api_version

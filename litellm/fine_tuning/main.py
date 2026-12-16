@@ -48,8 +48,16 @@ class _PopsKeys(Protocol):
     def pop(self, key: str, default: None, /) -> object: ...
 
 
+_AZURE_FINE_TUNING_BODY_PARAMS: Final = ("trainingType",)
+
+
+def _azure_fine_tuning_body_params(source: Mapping[str, object]) -> Mapping[str, object]:
+    return {param: source[param] for param in _AZURE_FINE_TUNING_BODY_PARAMS if param in source}
+
+
 def _prepare_azure_extra_body(
     extra_body: Mapping[str, object] | None,
+    caller_extra_body: Mapping[str, object] | None,
     kwargs: Mapping[str, object],
     azure_specific_hyperparams: Mapping[str, object],
 ) -> Mapping[str, object]:
@@ -64,24 +72,23 @@ def _prepare_azure_extra_body(
 
     Args:
         extra_body: Optional existing extra_body dict
+        caller_extra_body: The caller's extra_body, of which only Azure-specific parameters are kept
         kwargs: Request kwargs that may contain Azure-specific parameters
         azure_specific_hyperparams: Dict of Azure-specific hyperparameters already extracted
 
     Returns:
         Dict containing all Azure-specific parameters to be passed in extra_body
     """
-    azure_specific_params: Final = ("trainingType",)
     return {
         **(extra_body or {}),
-        **{param: kwargs[param] for param in azure_specific_params if param in kwargs},
+        **_azure_fine_tuning_body_params(caller_extra_body or {}),
+        **_azure_fine_tuning_body_params(kwargs),
         **azure_specific_hyperparams,
     }
 
 
 def _operator_set_azure_api_version_env() -> str | None:
-    env_version: Final = get_secret_str("AZURE_API_VERSION")
-    # the proxy CLI writes AZURE_DEFAULT_API_VERSION here on every boot, so that value is not an operator's choice
-    return None if env_version == litellm.AZURE_DEFAULT_API_VERSION else env_version
+    return None if litellm.azure_api_version_env_is_proxy_default else get_secret_str("AZURE_API_VERSION")
 
 
 def _azure_fine_tuning_api_version(requested: str | None) -> str:
@@ -298,7 +305,7 @@ def create_fine_tuning_job(
 
             # Prepare Azure-specific parameters for extra_body
             azure_extra_body: Final = _prepare_azure_extra_body(
-                {**(as_str_mapping(stored_extra_body) or {}), **(extra_body or {})}, kwargs, azure_specific_hyperparams
+                as_str_mapping(stored_extra_body), extra_body, kwargs, azure_specific_hyperparams
             )
 
             create_fine_tuning_job_data_dict = _build_fine_tuning_job_data(
