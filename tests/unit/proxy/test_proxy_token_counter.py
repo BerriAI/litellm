@@ -10387,3 +10387,83 @@ async def test_responses_input_tokens_estimates_the_instructions_the_chat_bridge
         expected["input_tokens"],
         generated is not None,
     )
+
+
+_PERSISTENT_SETTING: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+_CHAT_ANSWER: Final = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "gpt-6.3-astra",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+_RESPONSES_ANSWER: Final = {
+    "id": "resp_1",
+    "object": "response",
+    "created_at": 0,
+    "status": "completed",
+    "model": "gpt-6.3-astra",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+}
+
+
+def _sends_clock(body: Mapping[str, object]) -> bool:
+    tools: Final = body.get("tools")
+    return isinstance(tools, list) and any(isinstance(tool, dict) and tool.get("type") == "clock" for tool in tools)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller_effort", [{}, {"reasoning_effort": None}], ids=("deployment-effort", "explicit-null-effort")
+)
+async def test_chat_count_sends_the_persistent_setup_only_when_chat_inference_sends_it(
+    monkeypatch: pytest.MonkeyPatch, caller_effort: Mapping[str, None]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "astra",
+                "litellm_params": {
+                    "model": "openai/gpt-6.3-astra",
+                    "api_key": "sk-test",
+                    "reasoning_effort": _PERSISTENT_SETTING,
+                },
+            }
+        ]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    messages: Final = [{"role": "user", "content": "hello"}]
+    with respx.mock:
+        chat: Final = respx.post("https://api.openai.com/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_CHAT_ANSWER)
+        )
+        responses: Final = respx.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=_RESPONSES_ANSWER)
+        )
+        await router.acompletion(model="astra", messages=messages, **caller_effort)
+        count: Final = respx.post("https://api.openai.com/v1/responses/input_tokens").mock(
+            return_value=httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 9})
+        )
+        await token_counter(
+            request=TokenCountRequest(model="astra", messages=messages, **caller_effort),
+            call_endpoint=True,
+            http_request=_json_request({}, "python-httpx/0.28.1"),
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+    inference_sent: Final = json.loads((responses if responses.called else chat).calls.last.request.content)
+    counted: Final = json.loads(count.calls.last.request.content)
+
+    assert counted.get("reasoning") == inference_sent.get("reasoning")
+    assert _sends_clock(counted) is _sends_clock(inference_sent)
