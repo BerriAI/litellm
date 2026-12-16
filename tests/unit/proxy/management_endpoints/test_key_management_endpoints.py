@@ -24418,6 +24418,7 @@ async def test_regenerate_checks_project_team_ownership(
         ("24", "", "grace_period"),
         ("-1h", "1h", "grace_period"),
         (None, "banana", "LITELLM_KEY_ROTATION_GRACE_PERIOD"),
+        ("banana", "banana", "LITELLM_KEY_ROTATION_GRACE_PERIOD"),
     ],
 )
 @pytest.mark.asyncio

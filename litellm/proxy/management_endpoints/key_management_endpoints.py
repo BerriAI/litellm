@@ -7262,7 +7262,9 @@ def _grace_period_seconds(requested: str | None) -> int:
     try:
         return duration_in_seconds(grace_period)
     except ValueError:
-        source: Final = "grace_period" if requested else "LITELLM_KEY_ROTATION_GRACE_PERIOD"
+        source: Final = (
+            "grace_period" if requested and requested != env_default else "LITELLM_KEY_ROTATION_GRACE_PERIOD"
+        )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={

@@ -939,9 +939,9 @@ async def test_regenerate_with_invalid_grace_period_is_rejected_and_keeps_the_ol
     )
     assert resp.status_code == 400, resp.text
     assert "Invalid grace_period" in resp.text
-    old_key_row = await db.db.litellm_verificationtoken.find_unique(where={"token": old_hash})
+    old_key_row: Final = await db.db.litellm_verificationtoken.find_unique(where={"token": old_hash})
     assert old_key_row is not None, "the old key was rotated away despite the rejected grace_period"
-    old_key_call = await gateway_client.get("/key/info", headers={"Authorization": f"Bearer {cleartext}"})
+    old_key_call: Final = await gateway_client.get("/key/info", headers={"Authorization": f"Bearer {cleartext}"})
     assert old_key_call.status_code == 200, old_key_call.text
 
 
