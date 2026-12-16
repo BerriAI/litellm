@@ -722,11 +722,13 @@ def _file_part_without_format(part: object) -> object:
             return part
 
 
-def message_without_file_formats(message: Mapping[str, object]) -> Mapping[str, object]:
+def message_without_file_formats(message: AllMessageValues) -> AllMessageValues:
     parts: Final = content_parts(message)
     if not parts:
         return message
-    return {**message, "content": [_file_part_without_format(part) for part in parts]}
+    return cast(  # cast-ok: same message, only its file parts lose the format hint
+        AllMessageValues, {**message, "content": [_file_part_without_format(part) for part in parts]}
+    )
 
 
 def message_with_file_parts_as_image_urls(message: Mapping[str, object]) -> Mapping[str, object]:
