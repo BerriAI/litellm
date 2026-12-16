@@ -369,7 +369,6 @@ class BodyParamShape:
 
 
 _OBJECT: Final = BodyParamShape(accepted=(Mapping,), description="an object")
-_STRING: Final = BodyParamShape(accepted=(str,), description="a string", null_allowed=False)
 _CONTENT_ITEM: Final = BodyParamShape(accepted=(Mapping, str), description="an object or a string", null_allowed=False)
 _CONTENT_ITEMS: Final[Mapping[str, BodyParamShape]] = MappingProxyType(
     {"content": BodyParamShape(accepted=(object,), description="any value", items=_CONTENT_ITEM)}
@@ -398,35 +397,6 @@ _ANTHROPIC_MESSAGES: Final = BodyParamShape(
 _RESPONSES_INPUT: Final = BodyParamShape(
     accepted=(str, list, Mapping), description="a string or an array", items=_MESSAGE, fields=_CONTENT_ITEMS
 )
-_TOOL_SCHEMA: Final = BodyParamShape(
-    accepted=(Mapping,), description="an object", fields=MappingProxyType({"properties": _OBJECT})
-)
-
-
-def _tools_with(fields: Mapping[str, BodyParamShape]) -> BodyParamShape:
-    return BodyParamShape(
-        accepted=(list,),
-        description="an array",
-        items=BodyParamShape(
-            accepted=(Mapping,), description="an object", null_allowed=False, fields=MappingProxyType(fields)
-        ),
-    )
-
-
-_RESPONSES_TOOLS: Final = _tools_with({"type": _STRING, "parameters": _TOOL_SCHEMA})
-_ANTHROPIC_TOOLS: Final = _tools_with({"type": _STRING, "input_schema": _TOOL_SCHEMA})
-_CHAT_TOOLS: Final = _tools_with(
-    {
-        "type": _STRING,
-        "function": BodyParamShape(
-            accepted=(Mapping,), description="an object", fields=MappingProxyType({"parameters": _TOOL_SCHEMA})
-        ),
-    }
-)
-_CHAT_TOOL_CHOICE: Final = BodyParamShape(
-    accepted=(str, Mapping), description="a string or an object", fields=MappingProxyType({"function": _OBJECT})
-)
-
 _LLM_CALL_BODY_PARAM_SHAPES: Final[Mapping[str, BodyParamShape]] = MappingProxyType(
     {"user_config": _OBJECT, "extra_body": _OBJECT, "cache": _OBJECT}
 )
@@ -439,18 +409,9 @@ _BODY_PARAM_ERROR_ROUTES: Final = MappingProxyType({**ROUTE_ENDPOINT_MAPPING, "a
 
 BODY_PARAM_SHAPES_BY_ROUTE: Final[Mapping[str, Mapping[str, BodyParamShape]]] = MappingProxyType(
     {
-        "acompletion": MappingProxyType(
-            {
-                "messages": _CHAT_MESSAGES,
-                "tools": _CHAT_TOOLS,
-                "tool_choice": _CHAT_TOOL_CHOICE,
-                "stream_options": _OBJECT,
-            }
-        ),
-        "anthropic_messages": MappingProxyType(
-            {"messages": _ANTHROPIC_MESSAGES, "system": _ANTHROPIC_CONTENT, "tools": _ANTHROPIC_TOOLS}
-        ),
-        "aresponses": MappingProxyType({"input": _RESPONSES_INPUT, "tools": _RESPONSES_TOOLS}),
+        "acompletion": MappingProxyType({"messages": _CHAT_MESSAGES, "stream_options": _OBJECT}),
+        "anthropic_messages": MappingProxyType({"messages": _ANTHROPIC_MESSAGES, "system": _ANTHROPIC_CONTENT}),
+        "aresponses": MappingProxyType({"input": _RESPONSES_INPUT}),
     }
 )
 

@@ -4766,6 +4766,44 @@ async def test_a_non_object_content_item_answers_400_on_the_async_path_too(
     assert "Invalid type for 'messages[1].content[1]': expected an object" in raised.value.message
 
 
+_GEMINI_ROUTES: Final = (
+    pytest.param("gemini/gemini-2.5-flash", {}, id="gemini"),
+    pytest.param("vertex_ai/gemini-2.5-flash", {"vertex_project": "p", "vertex_location": "us-central1"}, id="vertex"),
+)
+
+
+@pytest.mark.parametrize(
+    ("parameters", "message"),
+    [
+        pytest.param(
+            {"type": "object", "properties": {"city": "string"}},
+            "Invalid type for 'get_weather.parameters.properties.city': expected an object, got str",
+            id="non-object-property",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"city": {"$ref": "#/$defs/City"}}, "$defs": {"City": "string"}},
+            "a $ref target must be a schema object, not str",
+            id="ref-to-a-string",
+        ),
+    ],
+)
+@pytest.mark.parametrize(("model", "route_kwargs"), _GEMINI_ROUTES)
+def test_an_unusable_gemini_tool_schema_answers_400_naming_where_it_is(
+    model: str, route_kwargs: Mapping[str, str], parameters: Mapping[str, object], message: str
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as raised:
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[{"type": "function", "function": {"name": "get_weather", "parameters": parameters}}],
+            api_key="fake",
+            **route_kwargs,
+        )
+
+    assert raised.value.status_code == 400
+    assert message in raised.value.message
+
+
 def _attribute_error_reading(value: object) -> AttributeError:
     try:
         getattr(value, "get")

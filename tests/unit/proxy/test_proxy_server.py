@@ -4,6 +4,7 @@ import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final, Literal, NoReturn, cast
 from unittest import mock
 
@@ -925,30 +926,37 @@ def client_side_credentials_client(
 
 
 @pytest.mark.parametrize(
-    ("route", "body", "param"),
+    ("route", "body", "named"),
     [
-        pytest.param("/v1/chat/completions", {"messages": ["hi"]}, "messages[0]", id="chat-string-message"),
-        pytest.param("/v1/chat/completions", {"messages": [None]}, "messages[0]", id="chat-null-message"),
+        pytest.param(
+            "/v1/chat/completions", {"messages": ["hi"]}, "Invalid type for 'messages[0]'", id="chat-string-message"
+        ),
+        pytest.param(
+            "/v1/chat/completions", {"messages": [None]}, "Invalid type for 'messages[0]'", id="chat-null-message"
+        ),
         pytest.param(
             "/v1/chat/completions",
             {"messages": [{"role": "user", "content": [None]}]},
-            "messages[0].content[0]",
+            "Invalid type for 'messages[0].content[0]'",
             id="chat-null-content-part",
         ),
         pytest.param(
-            "/v1/messages", {"messages": ["hi"], "max_tokens": 16}, "messages[0]", id="anthropic-string-message"
+            "/v1/messages",
+            {"messages": ["hi"], "max_tokens": 16},
+            "Invalid type for 'messages[0]'",
+            id="anthropic-string-message",
         ),
-        pytest.param("/v1/responses", {"input": ["hi"]}, "input[0]", id="responses-string-item"),
+        pytest.param("/v1/responses", {"input": ["hi"]}, "Invalid type for 'input[0]'", id="responses-string-item"),
         pytest.param(
             "/v1/responses",
             {"input": [{"role": "user", "content": [{"type": "input_text", "text": "hi"}, 42]}]},
-            "input[0].content[1]",
+            "Invalid type for 'input[0].content[1]'",
             id="responses-number-content-part",
         ),
         pytest.param(
             "/v1/messages",
             {"messages": [{"role": "user", "content": [["hi"]]}], "max_tokens": 16},
-            "messages[0].content[0]",
+            "Invalid type for 'messages[0].content[0]'",
             id="anthropic-array-content-part",
         ),
         pytest.param(
@@ -958,31 +966,25 @@ def client_side_credentials_client(
                 "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
                 "tool_choice": {"type": "function", "function": "f"},
             },
-            "tool_choice.function",
+            "Invalid tool choice",
             id="chat-tool-choice-function",
         ),
         pytest.param(
-            "/v1/chat/completions", {"messages": list(_USER_HI), "user_config": ""}, "user_config", id="user-config"
-        ),
-        pytest.param(
-            "/v1/chat/completions", {"messages": list(_USER_HI), "extra_body": ["x"]}, "extra_body", id="extra-body"
+            "/v1/chat/completions",
+            {"messages": list(_USER_HI), "user_config": ""},
+            "Invalid type for 'user_config'",
+            id="user-config",
         ),
         pytest.param(
             "/v1/chat/completions",
-            {"messages": list(_USER_HI), "tools": [{"type": {}, "function": {"name": "f"}}]},
-            "tools[0].type",
-            id="tool-type",
-        ),
-        pytest.param(
-            "/v1/responses",
-            {"input": "hi", "tools": [{"type": None, "name": "f"}]},
-            "tools[0].type",
-            id="responses-tool-type-null",
+            {"messages": list(_USER_HI), "extra_body": ["x"]},
+            "Invalid type for 'extra_body'",
+            id="extra-body",
         ),
     ],
 )
 def test_mistyped_caller_input_is_a_400_naming_the_field_before_any_provider_call(
-    client_side_credentials_client: TestClient, route: str, body: Mapping[str, object], param: str
+    client_side_credentials_client: TestClient, route: str, body: Mapping[str, object], named: str
 ) -> None:
     with respx.mock(assert_all_called=False) as provider:
         upstream: Final = provider.post(url__regex=r".*/(chat/completions|responses|messages)$").mock(
@@ -993,7 +995,7 @@ def test_mistyped_caller_input_is_a_400_naming_the_field_before_any_provider_cal
     assert response.status_code == 400, response.text
     error: Final = response.json()["error"]
     assert error["type"] == "invalid_request_error", response.text
-    assert f"Invalid type for '{param}'" in error["message"], response.text
+    assert named in error["message"], response.text
     assert not [leaked for leaked in _LEAKED_INTERNALS if leaked in response.text], response.text
     assert not upstream.called
 
@@ -1031,6 +1033,70 @@ def test_well_shaped_caller_input_reaches_the_provider(
 
     assert response.status_code == 200, response.text
     assert upstream.called
+
+
+_GOOD_TOOLS_BY_ROUTE: Final = MappingProxyType(
+    {
+        "/v1/chat/completions": {"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}},
+        "/v1/responses": {"type": "function", "name": "f", "parameters": {"type": "object"}},
+    }
+)
+_PROMPT_BY_ROUTE: Final = MappingProxyType(
+    {"/v1/chat/completions": {"messages": list(_USER_HI)}, "/v1/responses": {"input": "hi"}}
+)
+
+
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/responses"])
+def test_mistyped_tool_is_a_400_naming_it_when_drop_params_is_off(
+    client_side_credentials_client: TestClient, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    with respx.mock(assert_all_called=False) as provider:
+        upstream: Final = provider.post(url__regex=r".*/(chat/completions|responses)$").mock(
+            return_value=httpx.Response(200, json=_OPENAI_CHAT_COMPLETION)
+        )
+        response: Final = client_side_credentials_client.post(
+            route,
+            json={
+                "model": "test_openai_models",
+                **_PROMPT_BY_ROUTE[route],
+                "tools": [_GOOD_TOOLS_BY_ROUTE[route], {"type": None, "name": "g"}],
+            },
+        )
+
+    assert response.status_code == 400, response.text
+    assert "tools.1.type: Input should be a valid string" in response.json()["error"]["message"], response.text
+    assert not [leaked for leaked in _LEAKED_INTERNALS if leaked in response.text], response.text
+    assert not upstream.called
+
+
+@pytest.mark.parametrize(
+    ("route", "upstream_json"),
+    [("/v1/chat/completions", _OPENAI_CHAT_COMPLETION), ("/v1/responses", _OPENAI_RESPONSE)],
+)
+def test_mistyped_tool_is_dropped_under_drop_params_while_the_rest_reach_the_provider(
+    client_side_credentials_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    upstream_json: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    with respx.mock(assert_all_called=False) as provider:
+        upstream: Final = provider.post(url__regex=r".*/(chat/completions|responses)$").mock(
+            return_value=httpx.Response(200, json=upstream_json)
+        )
+        response: Final = client_side_credentials_client.post(
+            route,
+            json={
+                "model": "test_openai_models",
+                **_PROMPT_BY_ROUTE[route],
+                "tools": [_GOOD_TOOLS_BY_ROUTE[route], {"type": None, "name": "g"}],
+                "drop_params": True,
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls.last.request.content)["tools"] == [_GOOD_TOOLS_BY_ROUTE[route]]
 
 
 

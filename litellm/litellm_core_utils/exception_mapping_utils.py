@@ -35,7 +35,11 @@ from litellm.litellm_core_utils.core_helpers import (
     json_contains,
     subscript,
 )
-from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    DefsRefTargetNotASchemaError,
+    SubschemaNotAnObjectError,
+    invalid_type_message,
+)
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import content_items_of, parts_of
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.secret_redaction import redact_string as redact_secret_string
@@ -3024,18 +3028,19 @@ def exception_type(
     if isinstance(original_exception, tuple(litellm.LITELLM_EXCEPTION_TYPES)):
         _attach_debug_info(original_exception, request_debug_info)
         return original_exception
-    content_item_error: Final = (
-        _non_object_content_item_error(
-            original_exception,
-            completion_kwargs,
-            model if isinstance(model, str) else None,
-            custom_llm_provider if isinstance(custom_llm_provider, str) else None,
+    caller_model: Final = model if isinstance(model, str) else None
+    caller_provider: Final = custom_llm_provider if isinstance(custom_llm_provider, str) else None
+    caller_input_error: Final = (
+        BadRequestError(message=str(original_exception), model=caller_model, llm_provider=caller_provider)
+        if isinstance(original_exception, (SubschemaNotAnObjectError, DefsRefTargetNotASchemaError))
+        else (
+            _non_object_content_item_error(original_exception, completion_kwargs, caller_model, caller_provider)
+            if isinstance(original_exception, AttributeError)
+            else None
         )
-        if isinstance(original_exception, AttributeError)
-        else None
     )
-    if content_item_error is not None:
-        return content_item_error
+    if caller_input_error is not None:
+        return caller_input_error
     if _is_guardrail_block(original_exception):
         return original_exception
     if isinstance(original_exception, ImportError) and (

@@ -9934,6 +9934,8 @@ def test_validate_tool_choice_cursor_format():
         {"name": "lookup_fruit"},
         {"type": "web_search_tool"},
         {"type": ["web_search"]},
+        {"type": "function", "function": "lookup_fruit"},
+        {"type": "function", "function": ["lookup_fruit"]},
     ],
 )
 def test_validate_tool_choice_invalid_dict_is_a_400(tool_choice):

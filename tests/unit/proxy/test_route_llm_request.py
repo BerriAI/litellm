@@ -1723,33 +1723,6 @@ def test_wrong_typed_conversation_field_is_a_400_naming_it(
             "/videos/edits: Invalid type for 'extra_body': expected an object, but got a string instead.",
         ),
         (
-            "acompletion",
-            {
-                "messages": [{"role": "user", "content": "Hello"}],
-                "tools": [{"type": {}, "function": {"name": "f", "parameters": {"type": "object"}}}],
-            },
-            "tools[0].type",
-            "/chat/completions: Invalid type for 'tools[0].type': expected a string, but got an object instead.",
-        ),
-        (
-            "aresponses",
-            {"input": "Hello", "tools": [{"type": "web_search"}, {"type": ["function"], "name": "f"}]},
-            "tools[1].type",
-            "/responses: Invalid type for 'tools[1].type': expected a string, but got an array instead.",
-        ),
-        (
-            "acompletion",
-            {"messages": [{"role": "user", "content": "Hello"}], "tools": [{"type": None, "function": {"name": "f"}}]},
-            "tools[0].type",
-            "/chat/completions: Invalid type for 'tools[0].type': expected a string, but got null instead.",
-        ),
-        (
-            "anthropic_messages",
-            {"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 16, "tools": [None]},
-            "tools[0]",
-            "/v1/messages: Invalid type for 'tools[0]': expected an object, but got null instead.",
-        ),
-        (
             "anthropic_messages",
             {"messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}, True]}], "max_tokens": 16},
             "messages[0].content[1]",
@@ -1782,30 +1755,6 @@ def test_wrong_typed_conversation_field_is_a_400_naming_it(
         ),
         (
             "acompletion",
-            {
-                "messages": [{"role": "user", "content": "Hello"}],
-                "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
-                "tool_choice": {"type": "function", "function": "f"},
-            },
-            "tool_choice.function",
-            "/chat/completions: Invalid type for 'tool_choice.function': expected an object, but got a string "
-            "instead.",
-        ),
-        (
-            "acompletion",
-            {"messages": [{"role": "user", "content": "Hello"}], "tool_choice": ["auto"]},
-            "tool_choice",
-            "/chat/completions: Invalid type for 'tool_choice': expected a string or an object, but got an array "
-            "instead.",
-        ),
-        (
-            "acompletion",
-            {"messages": [{"role": "user", "content": "Hello"}], "tools": [{"type": "function", "function": "f"}]},
-            "tools[0].function",
-            "/chat/completions: Invalid type for 'tools[0].function': expected an object, but got a string instead.",
-        ),
-        (
-            "acompletion",
             {"messages": [{"role": "user", "content": "Hello"}], "stream": True, "stream_options": "x"},
             "stream_options",
             "/chat/completions: Invalid type for 'stream_options': expected an object, but got a string instead.",
@@ -1821,40 +1770,6 @@ def test_wrong_typed_conversation_field_is_a_400_naming_it(
             {"messages": [], "max_tokens": 16, "cache": True},
             "cache",
             "/v1/messages: Invalid type for 'cache': expected an object, but got a boolean instead.",
-        ),
-        (
-            "acompletion",
-            {
-                "messages": [{"role": "user", "content": "Hello"}],
-                "tools": [{"type": "function", "function": {"name": "f", "parameters": {"properties": "x"}}}],
-            },
-            "tools[0].function.parameters.properties",
-            "/chat/completions: Invalid type for 'tools[0].function.parameters.properties': expected an object, but "
-            "got a string instead.",
-        ),
-        (
-            "acompletion",
-            {
-                "messages": [{"role": "user", "content": "Hello"}],
-                "tools": [{"type": "function", "function": {"name": "f", "parameters": "x"}}],
-            },
-            "tools[0].function.parameters",
-            "/chat/completions: Invalid type for 'tools[0].function.parameters': expected an object, but got a "
-            "string instead.",
-        ),
-        (
-            "aresponses",
-            {"input": "Hello", "tools": [{"type": "function", "name": "f", "parameters": {"properties": ["x"]}}]},
-            "tools[0].parameters.properties",
-            "/responses: Invalid type for 'tools[0].parameters.properties': expected an object, but got an array "
-            "instead.",
-        ),
-        (
-            "anthropic_messages",
-            {"messages": [], "max_tokens": 16, "tools": [{"name": "f", "input_schema": {"properties": "x"}}]},
-            "tools[0].input_schema.properties",
-            "/v1/messages: Invalid type for 'tools[0].input_schema.properties': expected an object, but got a string "
-            "instead.",
         ),
     ],
 )
@@ -1892,24 +1807,6 @@ def test_mistyped_item_or_object_param_is_a_400_naming_where_it_is(
         ("acompletion", {"extra_body": None}),
         ("acompletion", {"cache": None}),
         ("aembedding", {"cache": {"no-cache": True}}),
-        ("acompletion", {"tools": None}),
-        ("acompletion", {"tools": [{"type": "function", "function": {"name": "f"}}]}),
-        ("acompletion", {"tools": [{"function": {"name": "f"}}]}),
-        ("aresponses", {"input": "Hello", "tools": [{"type": "web_search"}, {"type": "function", "name": "f"}]}),
-        ("anthropic_messages", {"messages": [], "max_tokens": 16, "tools": [{"name": "f", "input_schema": {}}]}),
-        (
-            "anthropic_messages",
-            {
-                "messages": [],
-                "max_tokens": 16,
-                "tools": [{"name": "f", "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}}],
-            },
-        ),
-        ("acompletion", {"tools": [{"type": "function", "function": {"name": "f", "parameters": None}}]}),
-        (
-            "aresponses",
-            {"input": "Hello", "tools": [{"type": "function", "name": "f", "parameters": {"properties": {}}}]},
-        ),
         (
             "anthropic_messages",
             {"messages": [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}], "max_tokens": 16},
@@ -1919,10 +1816,6 @@ def test_mistyped_item_or_object_param_is_a_400_naming_where_it_is(
         ("aresponses", {"input": [{"role": "user", "content": ["Say hi"]}]}),
         ("anthropic_messages", {"messages": [], "max_tokens": 16, "system": "Be brief."}),
         ("anthropic_messages", {"messages": [], "max_tokens": 16, "system": [{"type": "text", "text": "Be brief."}]}),
-        ("acompletion", {"tool_choice": "auto"}),
-        ("acompletion", {"tool_choice": None}),
-        ("acompletion", {"tool_choice": {"type": "function", "function": {"name": "f"}}}),
-        ("acompletion", {"tool_choice": {"type": "auto"}}),
         ("acompletion", {"stream": True, "stream_options": {"include_usage": True}}),
         ("acompletion", {"stream_options": None}),
         ("call_mcp_tool", {"cache": "no-cache", "extra_body": "x", "user_config": "x"}),

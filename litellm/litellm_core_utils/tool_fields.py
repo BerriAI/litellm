@@ -64,7 +64,11 @@ def _schema_as_read(value: object) -> object:
         return value
 
 
-_Schema: TypeAlias = Annotated[dict[str, object] | None, BeforeValidator(_schema_as_read)]
+class _SchemaFields(TypedDict, total=False):
+    properties: ReadOnly[Mapping[str, object] | None]
+
+
+_Schema: TypeAlias = Annotated[_SchemaFields | None, BeforeValidator(_schema_as_read)]
 
 
 class _ToolFunction(TypedDict, total=False):
@@ -72,6 +76,7 @@ class _ToolFunction(TypedDict, total=False):
 
 
 class _ToolEntry(TypedDict, total=False):
+    type: ReadOnly[str]
     function: ReadOnly[_ToolFunction | None]
     parameters: ReadOnly[_Schema]
     input_schema: ReadOnly[_Schema]
