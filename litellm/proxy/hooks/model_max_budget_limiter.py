@@ -665,9 +665,7 @@ def _bedrock_candidates(model: str) -> tuple[str, ...]:
 
 def _bedrock_profile_id(model: str) -> str:
     _, bedrock_model_id = split_bedrock_region_path(model)
-    if bedrock_model_id.startswith("arn:"):
-        return extract_model_name_from_bedrock_arn(bedrock_model_id)
-    return bedrock_model_id
+    return extract_model_name_from_bedrock_arn(bedrock_model_id)
 
 
 def _bedrock_names(base_model: str) -> tuple[str, ...]:

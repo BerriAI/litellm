@@ -95,6 +95,15 @@ def test_budget_model_candidates():
                 "gpt-5.6-luna",
             ),
         ),
+        (
+            "litellm_proxy/arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-luna",
+            (
+                "litellm_proxy/arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-luna",
+                "in.openai.gpt-5.6-luna",
+                "openai.gpt-5.6-luna",
+                "gpt-5.6-luna",
+            ),
+        ),
     ],
 )
 def test_budget_model_candidates_reach_the_bedrock_family_name(model, expected):
