@@ -5,15 +5,18 @@ This module handles the transformation of requests from Anthropic Messages API f
 to AWS Bedrock's CountTokens API format and vice versa.
 """
 
+import copy
 import re
 from collections.abc import Mapping, Sequence
 from typing import Final, Literal
 
 from pydantic import JsonValue
 
+from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.common_utils import (
     anthropic_message_objects,
+    eager_input_streaming_flag,
     is_claude_model_target,
     json_message_without_provider_specific_fields,
     strip_unsigned_thinking_from_anthropic_messages,
@@ -21,8 +24,10 @@ from litellm.llms.anthropic.common_utils import (
 )
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.common_utils import (
+    ensure_bedrock_anthropic_messages_tool_names,
     get_bedrock_base_model,
     get_bedrock_cross_region_inference_regions,
+    normalize_tool_input_schema_types_for_bedrock_invoke,
     strip_bedrock_routing_prefix,
     tools_without_eager_input_streaming,
 )
@@ -80,9 +85,31 @@ def _sanitized_bedrock_tool_name(raw_name: JsonValue) -> str:
     return prefixed[:64]
 
 
+def _eager_input_streaming_problem(tool: JsonValue) -> str | None:
+    try:
+        eager_input_streaming_flag(tool)
+    except UnsupportedParamsError as error:
+        return error.message
+    return None
+
+
 def _invoke_model_tools(tools: Sequence[object]) -> Sequence[object]:
     without_custom: Final = tools_without_custom_field(tools, hoist_defer_loading=True, drop_custom=True)
     return tools_without_eager_input_streaming({"tools": without_custom}) or without_custom
+
+
+def _shaped_for_bedrock_invoke(body: Mapping[str, JsonValue], model: str) -> Mapping[str, JsonValue]:
+    from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
+        AmazonAnthropicClaudeMessagesConfig,
+    )
+
+    shaped: Final = copy.deepcopy(dict(body))
+    AmazonAnthropicClaudeMessagesConfig()._remove_ttl_from_cache_control(  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]  # the invoke transform's own in-place step, shared as the Rust bridge shares it
+        anthropic_messages_request=shaped, model=model
+    )
+    normalize_tool_input_schema_types_for_bedrock_invoke(shaped)
+    ensure_bedrock_anthropic_messages_tool_names(shaped)
+    return shaped
 
 
 def _to_bedrock_tool_spec(tool: JsonValue) -> dict[str, JsonValue]:
@@ -172,12 +199,17 @@ class BedrockCountTokensConfig(BaseAWSLLM):
             }
         }
         """
-        input_type: Final = self._detect_input_type(request_data)
+        shaped: Final = (
+            request_data
+            if self.count_tokens_model_id(model) in get_bedrock_cross_region_inference_regions()
+            else _shaped_for_bedrock_invoke(request_data, model)
+        )
+        input_type: Final = self._detect_input_type(shaped)
 
         if input_type == "converse":
-            return self._transform_to_converse_format(request_data)
+            return self._transform_to_converse_format(shaped)
         else:
-            return self._transform_to_invoke_model_format(request_data, model)
+            return self._transform_to_invoke_model_format(shaped, model)
 
     def _transform_to_converse_format(self, request_data: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
         """Transform to Converse input format, including system and tools."""
@@ -319,6 +351,11 @@ class BedrockCountTokensConfig(BaseAWSLLM):
     def count_tokens_request_problem(self, request_data: Mapping[str, JsonValue]) -> str | None:
         if not request_data.get("model"):
             return "model parameter is required"
+        eager_problem: Final = next(
+            filter(None, map(_eager_input_streaming_problem, _json_list(request_data.get("tools")))), None
+        )
+        if eager_problem is not None:
+            return eager_problem
         if self._detect_input_type(request_data) == "invokeModel":
             return "Request must contain content to count tokens" if len(request_data) <= 1 else None
         messages: Final = _json_list(request_data.get("messages"))

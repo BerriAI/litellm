@@ -4,6 +4,7 @@ from typing import Final
 
 import pytest
 
+from litellm.exceptions import UnsupportedParamsError
 from litellm.llms.bedrock.count_tokens.transformation import (
     DEFAULT_ANTHROPIC_INVOKE_MODEL_MAX_TOKENS,
     BedrockCountTokensConfig,
@@ -325,6 +326,11 @@ def test_count_tokens_endpoint_encodes_model_id(monkeypatch):
             "model": "us.anthropic.claude-opus-4-8",
             "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}, {"content": "hi"}],
         },
+        {
+            "model": "us.anthropic.claude-opus-4-8",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "t", "input_schema": {"type": "object"}, "eager_input_streaming": False}],
+        },
     ],
 )
 def test_count_tokens_request_problem_leaves_bodies_bedrock_can_judge_to_bedrock(request_data):
@@ -423,6 +429,67 @@ def test_count_tokens_counts_the_eager_streaming_tool_bedrock_invoke_sends():
     counted: Final = json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
 
     assert counted["tools"] == sent["tools"]
+
+
+def _globally_cached_request() -> dict[str, object]:
+    global_cache: Final = {"type": "ephemeral", "scope": "global"}
+    return {
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi", "cache_control": global_cache}]}],
+        "system": [{"type": "text", "text": "Be brief.", "cache_control": dict(global_cache)}],
+        "tools": [
+            {
+                "name": "get_weather",
+                "input_schema": {"type": "custom", "properties": {"city": {"type": "string"}}},
+                "cache_control": dict(global_cache),
+                "eager_input_streaming": True,
+            },
+            {"input_schema": {"type": "object"}},
+        ],
+    }
+
+
+def test_count_tokens_counts_the_cache_control_and_schema_bedrock_invoke_sends():
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    inference_request: Final = _globally_cached_request()
+    sent: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=inference_request["messages"],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 1024,
+            "system": inference_request["system"],
+            "tools": inference_request["tools"],
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    transformed: Final = BedrockCountTokensConfig().transform_anthropic_to_bedrock_count_tokens(
+        {"model": model, **_globally_cached_request()}, model
+    )
+    counted: Final = json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
+
+    assert (counted["tools"], counted["system"], counted["messages"]) == (sent["tools"], sent["system"], sent["messages"])
+
+
+@pytest.mark.parametrize("content", ["Hi", [{"type": "text", "text": "Hi"}]])
+def test_count_tokens_refuses_the_eager_streaming_value_bedrock_invoke_refuses(content):
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    messages: Final = [{"role": "user", "content": content}]
+    tools: Final = [{"name": "t", "input_schema": {"type": "object"}, "eager_input_streaming": "yes"}]
+    with pytest.raises(UnsupportedParamsError) as refused:
+        AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+            model=model,
+            messages=messages,
+            anthropic_messages_optional_request_params={"max_tokens": 1024, "tools": tools},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+    problem: Final = BedrockCountTokensConfig().count_tokens_request_problem(
+        {"model": model, "messages": messages, "tools": tools}
+    )
+
+    assert problem == refused.value.message
 
 
 def test_count_tokens_judges_the_deployment_model_and_not_the_alias_the_caller_named():
