@@ -1432,8 +1432,28 @@ def test_count_tokens_rejected_before_counting_logs_the_400_it_answers(
     )
 
 
-def test_count_tokens_on_bedrock_answers_400_for_a_message_without_content_without_calling_bedrock(
-    monkeypatch: pytest.MonkeyPatch, httpx_transport: None, respx_mock: respx.MockRouter
+@pytest.mark.parametrize(
+    ("messages", "problem"),
+    [
+        ([{"role": "user"}], "Message 0 must have a 'content' field"),
+        ([{"role": "user", "content": [None]}], "Message 0 content block 0 must be an object"),
+        (
+            [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]},
+                {"role": "user", "content": [{"type": "text", "text": "Again"}, 42]},
+            ],
+            "Message 2 content block 1 must be an object",
+        ),
+        ([{"role": "user", "content": [{"text": "Hello"}, "Again"]}], "Message 0 content block 1 must be an object"),
+    ],
+)
+def test_count_tokens_on_bedrock_answers_400_for_a_malformed_message_without_calling_bedrock(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    messages: list[dict[str, object]],
+    problem: str,
 ) -> None:
     from fastapi import FastAPI
 
@@ -1466,12 +1486,12 @@ def test_count_tokens_on_bedrock_answers_400_for_a_message_without_content_witho
     app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth()
 
     response: Final = TestClient(app).post(
-        "/v1/messages/count_tokens", json={"model": "count-bedrock-claude", "messages": [{"role": "user"}]}
+        "/v1/messages/count_tokens", json={"model": "count-bedrock-claude", "messages": messages}
     )
 
     assert response.status_code == 400, response.text
     assert response.json()["error"]["type"] == "invalid_request_error"
-    assert response.json()["error"]["message"] == "Message 0 must have a 'content' field"
+    assert response.json()["error"]["message"] == problem
     assert len(respx_mock.calls) == 0
 
 

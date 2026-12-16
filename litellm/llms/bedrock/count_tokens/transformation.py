@@ -73,6 +73,24 @@ def count_tokens_messages_problem(messages: Sequence[JsonValue]) -> str | None:
     return next((problem for problem in problems if problem is not None), None)
 
 
+def _content_block_problem(index: int, message: JsonValue) -> str | None:
+    content: Final = _json_dict(message).get("content")
+    blocks: Final = content if isinstance(content, list) else []
+    return next(
+        (
+            f"Message {index} content block {block_index} must be an object"
+            for block_index, block in enumerate(blocks)
+            if not isinstance(block, dict)
+        ),
+        None,
+    )
+
+
+def _content_blocks_problem(messages: Sequence[JsonValue]) -> str | None:
+    problems: Final = (_content_block_problem(index, message) for index, message in enumerate(messages))
+    return next((problem for problem in problems if problem is not None), None)
+
+
 def _sanitized_bedrock_tool_name(raw_name: JsonValue) -> str:
     name: Final = re.sub(r"[^a-zA-Z0-9_]", "_", raw_name if isinstance(raw_name, str) else "")
     prefixed: Final = name if not name or name[0].isalpha() else f"t_{name}"
@@ -317,9 +335,12 @@ class BedrockCountTokensConfig(BaseAWSLLM):
     def count_tokens_request_problem(self, request_data: Mapping[str, JsonValue]) -> str | None:
         if not request_data.get("model"):
             return "model parameter is required"
+        messages: Final = _json_list(request_data.get("messages"))
+        block_problem: Final = _content_blocks_problem(messages)
+        if block_problem is not None:
+            return block_problem
         if self._detect_input_type(request_data) == "invokeModel":
             return "Request must contain content to count tokens" if len(request_data) <= 1 else None
-        messages: Final = _json_list(request_data.get("messages"))
         if not messages:
             return "messages parameter is required for Converse input"
         return count_tokens_messages_problem(messages)
