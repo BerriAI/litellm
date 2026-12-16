@@ -75732,7 +75732,7 @@
         "input_cost_per_token": 5e-07,
         "output_cost_per_token": 2.15e-06,
         "cache_read_input_token_cost": 1e-07,
-        "deprecation_date": "2027-01-11",
+        "deprecation_date": "2026-12-21",
         "deprecation_source": "https://docs.wandb.ai/inference/lifecycle",
         "supports_prompt_caching": true,
         "litellm_provider": "wandb",
@@ -136712,5 +136712,18 @@
         "supports_vision": true,
         "supports_web_search": false,
         "tpm": 3000000
+    },
+    "wandb/deepseek-ai/DeepSeek-V4.1-Flash-1214": {
+        "cache_read_input_token_cost": 6e-09,
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "wandb",
+        "max_input_tokens": 1049000,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://docs.wandb.ai/inference/models.md",
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": true
     }
 }
