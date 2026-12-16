@@ -3,27 +3,35 @@ Unit tests for the CommentLLM OpenAI-like provider.
 """
 
 import json
-import os
-import sys
 from typing import Final
 
 import pytest
 import respx
 
 import litellm
-
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../..")))
-
 from litellm.llms.openai_like.dynamic_config import create_config_class
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 
 COMMENTLLM_BASE_URL: Final = "https://api.commentllm.com/v1"
 COMMENTLLM_MODELS: Final = (
-    "commentllm/deepseek-v4.1-flash-abliterated",
-    "commentllm/deepseek-v4.1-flash-abliterated-fast",
-    "commentllm/glm-5.3-abliterated",
-    "commentllm/glm-5.3-flash-abliterated",
-    "commentllm/kimi-k3.1-pro-abliterated",
+    "commentllm/comment-deepseek-v4.1-flash",
+    "commentllm/comment-deepseek-v4.1-flash-fast",
+    "commentllm/comment-ergo-1.0-cyber",
+    "commentllm/comment-glm-5.3",
+    "commentllm/comment-glm-5.3-flash",
+    "commentllm/comment-hy4",
+    "commentllm/comment-kimi-k3.1-pro",
+    "commentllm/comment-qwen3.8-27b",
+    "commentllm/comment-qwen4-35b",
+)
+# Models that can answer without reasoning (reasoning effort none), from https://commentllm.com/docs
+# (Reasoning) and https://commentllm.com/models/comment-ergo-1.0-cyber, read on 2026-12-16.
+COMMENTLLM_REASONING_OFF_MODELS: Final = frozenset(
+    {
+        "commentllm/comment-deepseek-v4.1-flash",
+        "commentllm/comment-deepseek-v4.1-flash-fast",
+        "commentllm/comment-ergo-1.0-cyber",
+    }
 )
 
 
@@ -54,7 +62,7 @@ def test_commentllm_complete_url_appends_endpoint():
     url = config.get_complete_url(
         api_base=COMMENTLLM_BASE_URL,
         api_key="test-key",
-        model="commentllm/deepseek-v4.1-flash-abliterated",
+        model="commentllm/comment-deepseek-v4.1-flash",
         optional_params={},
         litellm_params={},
         stream=False,
@@ -72,8 +80,8 @@ def test_commentllm_models_have_prices_and_limits(local_model_cost_map: None) ->
         assert row["supports_function_calling"] is True
         assert row["supports_response_schema"] is True
         assert row["supports_reasoning"] is True
-        # Only the DeepSeek models can answer without reasoning: https://commentllm.com/docs
-        assert ("none" in row["reasoning_effort_levels"]) == ("deepseek" in model)
+        assert ("none" in row["reasoning_effort_levels"]) == (model in COMMENTLLM_REASONING_OFF_MODELS)
+        assert row["supports_vision"] is ("image" in row["supported_modalities"])
 
 
 def test_commentllm_chat_sends_the_key_and_accounts_for_cache(local_model_cost_map: None) -> None:
@@ -84,7 +92,7 @@ def test_commentllm_chat_sends_the_key_and_accounts_for_cache(local_model_cost_m
                 "id": "chatcmpl-test",
                 "object": "chat.completion",
                 "created": 1,
-                "model": "deepseek-v4.1-flash-abliterated",
+                "model": "comment-deepseek-v4.1-flash",
                 "choices": [
                     {
                         "index": 0,
@@ -101,7 +109,7 @@ def test_commentllm_chat_sends_the_key_and_accounts_for_cache(local_model_cost_m
             },
         )
         response: Final = litellm.completion(
-            model="commentllm/deepseek-v4.1-flash-abliterated",
+            model="commentllm/comment-deepseek-v4.1-flash",
             api_key="fake-test-key",
             messages=[{"role": "user", "content": "Say hello"}],
             reasoning_effort="low",
@@ -110,12 +118,12 @@ def test_commentllm_chat_sends_the_key_and_accounts_for_cache(local_model_cost_m
     request: Final = route.calls.last.request
     body: Final = json.loads(request.content)
     assert request.headers["authorization"] == "Bearer fake-test-key"
-    assert body["model"] == "deepseek-v4.1-flash-abliterated"
+    assert body["model"] == "comment-deepseek-v4.1-flash"
     assert body["reasoning_effort"] == "low"
     assert body["response_format"] == {"type": "json_object"}
     assert response.choices[0].message.content == "hello"
     assert response.choices[0].message.reasoning_content == "greet"
-    rates: Final = litellm.model_cost["commentllm/deepseek-v4.1-flash-abliterated"]
+    rates: Final = litellm.model_cost["commentllm/comment-deepseek-v4.1-flash"]
     expected: Final = (
         20 * rates["input_cost_per_token"]
         + 80 * rates["cache_read_input_token_cost"]
