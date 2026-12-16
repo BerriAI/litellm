@@ -1,6 +1,6 @@
 import json
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -246,9 +246,9 @@ async def test_retry_exhausted_rows_are_requeued_and_land_on_the_next_flush():
 
 
 @pytest.mark.asyncio
-async def test_latency_rolls_up_from_timed_evaluations_and_survives_a_requeue():
-    pending = PendingRollups()
-    down = _prisma()
+async def test_latency_rolls_up_from_timed_evaluations_and_survives_a_requeue() -> None:
+    pending: Final = PendingRollups()
+    down: Final = _prisma()
     down.db.litellm_dailyguardrailmetrics.upsert.side_effect = httpx.ConnectError("db down")
     sleep, _ = _fake_sleep()
     await process_spend_logs_guardrail_usage(
@@ -258,7 +258,7 @@ async def test_latency_rolls_up_from_timed_evaluations_and_survives_a_requeue():
         pending=pending,
     )
 
-    recovered = _prisma()
+    recovered: Final = _prisma()
     await process_spend_logs_guardrail_usage(
         recovered,
         [_payload("r4", duration=0.25), _payload("r5", duration=float("nan")), _payload("r6", duration=-3600.0)],
@@ -266,7 +266,7 @@ async def test_latency_rolls_up_from_timed_evaluations_and_survives_a_requeue():
         pending=pending,
     )
 
-    data = recovered.db.litellm_dailyguardrailmetrics.upsert.call_args.kwargs["data"]
+    data: Final = recovered.db.litellm_dailyguardrailmetrics.upsert.call_args.kwargs["data"]
     assert (data["create"]["requests_evaluated"], data["create"]["latency_count"]) == (5, 2)
     assert data["create"]["total_latency_ms"] == pytest.approx(251.5)
     assert data["update"]["total_latency_ms"] == {"increment": data["create"]["total_latency_ms"]}

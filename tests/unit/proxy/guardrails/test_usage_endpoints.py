@@ -310,19 +310,19 @@ async def test_overview_yaml_metrics_matched_by_logical_name():
 
 
 @pytest.mark.asyncio
-async def test_overview_and_detail_report_latency_averaged_over_timed_evaluations():
-    timed_days = [
+async def test_overview_and_detail_report_latency_averaged_over_timed_evaluations() -> None:
+    timed_days: Final = [
         _metric("yaml-pii", date="2026-04-24", total_latency_ms=300.0, latency_count=3),
-        _metric("yaml-pii", date="2026-04-25", total_latency_ms=200.0, latency_count=1),
+        _metric("yaml-uuid", date="2026-04-25", total_latency_ms=200.0, latency_count=1),
     ]
-    others = [_metric("orphan-guard", total_latency_ms=90.0, latency_count=3), _metric("untimed-guard")]
-    handler = _config_handler(_yaml_guardrail(guardrail_id="yaml-uuid", name="yaml-pii"))
+    others: Final = [_metric("orphan-guard", total_latency_ms=90.0, latency_count=3), _metric("untimed-guard")]
+    handler: Final = _config_handler(_yaml_guardrail(guardrail_id="yaml-uuid", name="yaml-pii"))
     p1, p2 = _patches(_prisma(find_many=[], metrics=[*timed_days, *others]), handler)
     with p1, p2:
-        overview = await guardrails_usage_overview(start_date=START, end_date=END, user_api_key_dict=ADMIN)
+        overview: Final = await guardrails_usage_overview(start_date=START, end_date=END, user_api_key_dict=ADMIN)
     p1, p2 = _patches(_prisma(find_many=[], metrics=timed_days), handler)
     with p1, p2:
-        detail = await guardrails_usage_detail(
+        detail: Final = await guardrails_usage_detail(
             guardrail_id="yaml-uuid", start_date=START, end_date=END, user_api_key_dict=ADMIN
         )
     assert {r.id: r.avgLatency for r in overview.rows} == {
