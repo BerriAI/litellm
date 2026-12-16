@@ -525,10 +525,6 @@ class _HasToolCalls(Protocol):
     tool_calls: object
 
 
-class _SupportsGet(Protocol):
-    def get(self, key: str, /) -> object: ...
-
-
 class _ResponsesToolCallItem(Protocol):
     name: object
     arguments: object
@@ -1470,9 +1466,8 @@ class LiteLLMCompletionResponsesConfig:
             tool_choice_type: Final = tool_choice.get("type")
 
             # If it has a function with name, it's standard OpenAI format - pass through
-            if tool_choice.get("function") and require_attributes(
-                tool_choice.get("function", {}), _SupportsGet, "get"
-            ).get("name"):
+            function_fields: Final = as_str_mapping(tool_choice.get("function"))
+            if tool_choice.get("function") and (function_fields is None or function_fields.get("name")):
                 return tool_choice
 
             # Handle Cursor IDE dict formats without function name
