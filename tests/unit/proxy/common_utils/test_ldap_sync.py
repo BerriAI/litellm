@@ -177,34 +177,51 @@ class LeaseRedis:
         return self.values[PodLockManager.get_redis_lock_key(cronjob_id)][1]
 
 
-class RenewalAnsweredAfterTheRunEnds(LeaseRedis):
+class RenewalFailsAfterRedisAppliedIt(LeaseRedis):
     def __init__(self) -> None:
         super().__init__()
         self.renewals = 0
 
-    async def after_the_first_renewal_applies(self) -> None:
-        await asyncio.Event().wait()
-
     def async_register_script(self, script: str) -> Callable[..., Awaitable[int]]:
         owner_only: Final = super().async_register_script(script)
 
-        async def first_renewal_never_answers(keys: Sequence[str], args: Sequence[object]) -> int:
+        async def first_renewal_reply_is_lost(keys: Sequence[str], args: Sequence[object]) -> int:
             answer: Final = await owner_only(keys, args)
             if script == EXTEND_IF_OWNER:
                 self.renewals += 1
                 if self.renewals == 1:
-                    await self.after_the_first_renewal_applies()
+                    raise ConnectionError("connection reset before the reply")
             return answer
 
-        return first_renewal_never_answers
+        return first_renewal_reply_is_lost
 
 
-class RenewalFailsAfterRedisAppliedIt(RenewalAnsweredAfterTheRunEnds):
-    async def after_the_first_renewal_applies(self) -> None:
-        raise ConnectionError("connection reset before the reply")
+class FirstRenewalReachesRedisLate(LeaseRedis):
+    def __init__(self) -> None:
+        super().__init__()
+        self.renewals = 0
+        self.first_renewal_reaches_redis = asyncio.Event()
+        self.first_renewal_applied = asyncio.Event()
 
-    async def async_refresh_ttl(self, key: str, ttl: int) -> bool:
-        raise ConnectionError("connection reset before the reply")
+    def async_register_script(self, script: str) -> Callable[..., Awaitable[int]]:
+        owner_only: Final = super().async_register_script(script)
+
+        async def reaches_redis_late(keys: Sequence[str], args: Sequence[object]) -> int:
+            await self.first_renewal_reaches_redis.wait()
+            answer: Final = await owner_only(keys, args)
+            self.first_renewal_applied.set()
+            return answer
+
+        async def first_renewal_reaches_redis_late(keys: Sequence[str], args: Sequence[object]) -> int:
+            if script != EXTEND_IF_OWNER:
+                return await owner_only(keys, args)
+            self.renewals += 1
+            if self.renewals > 1:
+                return await owner_only(keys, args)
+            in_flight: Final = asyncio.ensure_future(reaches_redis_late(keys, args))
+            return await asyncio.shield(in_flight)
+
+        return first_renewal_reaches_redis_late
 
 
 class Seats:
@@ -537,8 +554,8 @@ async def sync_while_a_read_takes(clock: _SkippableLoopClock, redis: LeaseRedis,
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "redis",
-    [LeaseRedis, RenewalAnsweredAfterTheRunEnds, RenewalFailsAfterRedisAppliedIt],
-    ids=["renewed", "renewal_in_flight_when_the_run_ends", "renewal_failed_after_redis_applied_it"],
+    [LeaseRedis, RenewalFailsAfterRedisAppliedIt],
+    ids=["renewed", "renewal_failed_after_redis_applied_it"],
 )
 async def test_run_that_renewed_its_job_lock_leaves_the_next_interval_to_any_worker(
     monkeypatch: pytest.MonkeyPatch, redis: type[LeaseRedis]
@@ -553,6 +570,33 @@ async def test_run_that_renewed_its_job_lock_leaves_the_next_interval_to_any_wor
     clock.skip(first_lease_ends - asyncio.get_running_loop().time())
     await job_for(_FakePrisma(), next_interval, DRY_RUN, redis=lock_store).run()
     assert not within_interval.sessions
+    assert next_interval.sessions
+
+
+@pytest.mark.asyncio
+async def test_renewal_still_on_its_way_to_redis_when_the_run_ends_cannot_take_the_next_interval(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    clock: Final = _SkippableLoopClock(monkeypatch)
+    redis: Final = FirstRenewalReachesRedisLate()
+    release: Final = Event()
+    listed, key, slow = slowly_ranged("big", release, ERIN, FRANK)
+    connection: Final = Connection([listed], [person("erin"), person("frank")], ranges={key: slow})
+    running: Final = asyncio.create_task(job_for(_FakePrisma(), connection, DRY_RUN, redis=redis).run())
+    try:
+        await until(slow.entered.is_set, "the slow directory read never started")
+        first_lease_ends: Final = redis.expiry(LDAP_SYNC_JOB_ID)
+        await let_time_pass(clock, 700)
+        await until(lambda: redis.renewals == 1, "the run never renewed its job lock")
+    finally:
+        release.set()
+    _ = await asyncio.wait({running}, timeout=1.0)
+    redis.first_renewal_reaches_redis.set()
+    await running
+    await redis.first_renewal_applied.wait()
+    next_interval: Final = Connection([group(TEAM, member=[])])
+    clock.skip(first_lease_ends - asyncio.get_running_loop().time())
+    await job_for(_FakePrisma(), next_interval, DRY_RUN, redis=redis).run()
     assert next_interval.sessions
 
 

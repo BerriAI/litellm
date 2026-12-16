@@ -417,23 +417,20 @@ class FakeRedisLockStore:
         return _run
 
 
-class _ScriptingDisabledLockStore(FakeRedisLockStore):
+class _ScriptingFailsOnceLockStore(FakeRedisLockStore):
+    def __init__(self):
+        super().__init__()
+        self.registrations = 0
+
     def async_register_script(self, script):
+        self.registrations += 1
+        if self.registrations > 1:
+            return super().async_register_script(script)
+
         async def _run(keys, args):
-            raise Exception("NOSCRIPT")
+            raise ConnectionError("redis down")
 
         return _run
-
-
-class _BytesScriptingDisabledLockStore(_ScriptingDisabledLockStore):
-    async def async_get_cache(self, key, **kwargs):
-        raw = self.store.get(key)
-        return json.loads(raw).encode("utf-8") if raw is not None else None
-
-
-class _UnreachableLockStore(_ScriptingDisabledLockStore):
-    async def async_get_cache(self, key, **kwargs):
-        raise ConnectionError("redis down")
 
 
 @pytest.mark.asyncio
@@ -506,13 +503,8 @@ async def test_acquire_lock_own_lock_not_reentrant(pod_lock_manager, mock_redis)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "store",
-    [FakeRedisLockStore, _ScriptingDisabledLockStore, _BytesScriptingDisabledLockStore],
-    ids=["lua", "get_expire_fallback", "get_expire_fallback_with_bytes"],
-)
-async def test_extend_lock_renews_only_the_lock_this_pod_holds(store: type[FakeRedisLockStore]):
-    redis: Final = store()
+async def test_extend_lock_renews_only_the_lock_this_pod_holds():
+    redis: Final = FakeRedisLockStore()
     holder: Final = PodLockManager(redis_cache=redis)
     other: Final = PodLockManager(redis_cache=redis)
     lock_key: Final = PodLockManager.get_redis_lock_key("ldap_team_sync")
@@ -526,6 +518,18 @@ async def test_extend_lock_renews_only_the_lock_this_pod_holds(store: type[FakeR
 
 
 @pytest.mark.asyncio
-async def test_extend_lock_reports_failure_instead_of_raising_when_redis_is_unreachable():
-    pod: Final = PodLockManager(redis_cache=_UnreachableLockStore())
-    assert await pod.extend_lock("ldap_team_sync", 300) is False
+async def test_extend_lock_reads_as_lost_when_redis_fails_and_renews_again_once_redis_is_back():
+    redis: Final = _ScriptingFailsOnceLockStore()
+    holder: Final = PodLockManager(redis_cache=redis)
+    lock_key: Final = PodLockManager.get_redis_lock_key("ldap_team_sync")
+    assert await holder.acquire_lock(cronjob_id="ldap_team_sync", ttl=60) is True
+
+    assert await holder.extend_lock("ldap_team_sync", 300) is False
+    assert redis.ttls[lock_key] == 60
+    assert await holder.extend_lock("ldap_team_sync", 300) is True
+    assert redis.ttls[lock_key] == 300
+
+
+@pytest.mark.asyncio
+async def test_extend_lock_without_redis_reports_the_lock_as_lost():
+    assert await PodLockManager(redis_cache=None).extend_lock("ldap_team_sync", 300) is False

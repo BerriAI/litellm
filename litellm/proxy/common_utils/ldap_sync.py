@@ -159,6 +159,13 @@ class _Run:
     writer: asyncio.Lock
 
 
+async def _set_within(event: asyncio.Event, seconds: float) -> bool:
+    try:
+        return await asyncio.wait_for(event.wait(), timeout=seconds)
+    except asyncio.TimeoutError:
+        return False
+
+
 class LDAPSync:
     def __init__(
         self,
@@ -379,8 +386,7 @@ class LDAPSync:
     def _holds_lock_for_a_write(self) -> bool:
         return asyncio.get_running_loop().time() + _LONGEST_TEAM_WRITE_SECONDS <= self.lock_held_until
 
-    async def _renewed_after(self, seconds: float) -> bool:
-        await asyncio.sleep(seconds)
+    async def _renewed(self) -> bool:
         asked: Final = asyncio.get_running_loop().time()
         if await self.pod_lock_manager.extend_lock(LDAP_SYNC_JOB_ID, self.lease_seconds):
             self.lock_held_until = asked + self.lease_seconds
@@ -389,8 +395,8 @@ class LDAPSync:
         verbose_proxy_logger.warning("LDAP sync lost its job lock; teams not yet updated retry next interval")
         return False
 
-    async def _keep_lock(self) -> None:
-        while await self._renewed_after(self.lease_seconds / 3):
+    async def _keep_lock(self, run_ended: asyncio.Event) -> None:
+        while not await _set_within(run_ended, self.lease_seconds / 3) and await self._renewed():
             pass
 
     async def _end_lock_at_interval(self, started: float) -> None:
@@ -469,13 +475,14 @@ class LDAPSync:
             verbose_proxy_logger.info("LDAP sync skipped: a run is already in progress or finished this interval")
             return
         self.lock_held_until = started + self.lease_seconds
-        renewal: Final = asyncio.create_task(self._keep_lock())
+        run_ended: Final = asyncio.Event()
+        renewal: Final = asyncio.create_task(self._keep_lock(run_ended))
         readers: Final = ThreadPoolExecutor(max_workers=_DIRECTORY_READERS, thread_name_prefix="ldap-sync")
         filter_reader: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ldap-sync-provision")
         try:
             await self._sync(started, readers, filter_reader)
         finally:
-            _ = renewal.cancel()
+            run_ended.set()
             readers.shutdown(wait=False, cancel_futures=True)
             filter_reader.shutdown(wait=False, cancel_futures=True)
             _ = await asyncio.gather(renewal, return_exceptions=True)
