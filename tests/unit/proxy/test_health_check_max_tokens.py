@@ -11,8 +11,6 @@ import pytest
 import respx
 
 import litellm
-from litellm.litellm_core_utils.health_check_helpers import HealthCheckHelpers
-from litellm.litellm_core_utils.llm_request_utils import RankedChatModel
 from litellm.proxy import health_check as hc_module
 from litellm.proxy.health_check import (
     _is_strategy_router_deployment,
@@ -81,39 +79,32 @@ async def test_update_litellm_params_max_tokens_wildcard():
 
 
 @pytest.mark.asyncio
-async def test_ahealth_check_wildcard_models_respects_max_tokens():
-    """
-    Test that ahealth_check_wildcard_models respects max_tokens if passed,
-    otherwise defaults to 16.
-    """
-    with (
-        patch(
-            "litellm.litellm_core_utils.llm_request_utils.rank_chat_models_from_llm_provider",
-            return_value=(
-                RankedChatModel(model="gpt-4o-mini", route_rank=0, cost=0.0, is_past_deprecation_date=False),
-            ),
-        ),
-        patch("litellm.acompletion", new_callable=AsyncMock),
-    ):
-        # Test Case 1: No max_tokens passed, should default to 16
-        model_params = {}
-        await HealthCheckHelpers.ahealth_check_wildcard_models(
-            model="openai/*",
-            custom_llm_provider="openai",
-            model_params=model_params,
-            litellm_logging_obj=MagicMock(),
-        )
-        assert model_params["max_tokens"] == 16
+@pytest.mark.parametrize(("model_params", "sent_max_tokens"), (({}, 16), ({"max_tokens": 3}, 3)))
+async def test_ahealth_check_wildcard_models_respects_max_tokens(monkeypatch, model_params, sent_max_tokens):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openai/gpt-fixture-nano",
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-10, "output_cost_per_token": 1e-10},
+    )
+    monkeypatch.setitem(litellm.models_by_provider, "openai", ("openai/gpt-fixture-nano",))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
 
-        # Test Case 2: Custom health_check_max_tokens passed via model_params, should be respected
-        model_params = {"max_tokens": 3}
-        await HealthCheckHelpers.ahealth_check_wildcard_models(
-            model="openai/*",
-            custom_llm_provider="openai",
-            model_params=model_params,
-            litellm_logging_obj=MagicMock(),
+    with respx.mock(assert_all_called=False) as respx_mock:
+        chat_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+            json={
+                "id": "chatcmpl-health",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-fixture-nano",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }
         )
-        assert model_params["max_tokens"] == 3
+        result: Final = await litellm.ahealth_check({"model": "openai/*", "api_key": "test-key", **model_params})
+
+    assert "error" not in result, result
+    assert json.loads(chat_route.calls.last.request.content)["max_tokens"] == sent_max_tokens
 
 
 @pytest.mark.asyncio
@@ -725,6 +716,42 @@ async def test_a_health_probe_of_a_custom_priced_chat_pin_leaves_plain_calls_on_
 
     assert "error" not in result, result
     assert (chat_route.call_count, responses_route.call_count) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_run_model_health_check_probes_an_embedding_mode_wildcard_on_the_embeddings_api_without_max_tokens(
+    monkeypatch,
+):
+    for model, cost in (("voyage/voyage-fixture-large", 2e-9), ("voyage/voyage-fixture-lite", 1e-9)):
+        monkeypatch.setitem(
+            litellm.model_cost, model, {"litellm_provider": "voyage", "mode": "embedding", "input_cost_per_token": cost}
+        )
+    monkeypatch.setitem(
+        litellm.models_by_provider, "voyage", ("voyage/voyage-fixture-large", "voyage/voyage-fixture-lite")
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        embeddings_route: Final = respx_mock.post("https://api.voyageai.com/v1/embeddings").respond(
+            json={
+                "object": "list",
+                "data": [{"object": "embedding", "embedding": [0.1, 0.2], "index": 0}],
+                "model": "voyage-fixture-lite",
+                "usage": {"total_tokens": 2},
+            }
+        )
+        result: Final = await hc_module._run_model_health_check(
+            {
+                "litellm_params": {"model": "voyage/voyage-fixture-*", "api_key": "test-key"},
+                "model_info": {"mode": "embedding"},
+            }
+        )
+
+    assert "error" not in result, result
+    sent: Final = json.loads(embeddings_route.calls.last.request.content)
+    assert sent["model"] == "voyage-fixture-lite"
+    assert "max_tokens" not in sent
 
 
 def test_autodetected_embedding_skips_reasoning_effort():

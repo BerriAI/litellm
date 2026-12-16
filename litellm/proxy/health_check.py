@@ -100,7 +100,8 @@ def resolve_health_check_mode(model_info: Mapping[str, object], litellm_params: 
 
     Prefers operator-set `model_info.mode`; then the mode the provider requires for
     that model family (Bedrock Mantle serves Claude ids on the Messages API only);
-    otherwise resolves it from the model cost map, which understands `bedrock/` and
+    a wildcard stops there, since every deployment on its pattern writes into one shared
+    cost-map row; otherwise resolves it from the model cost map, which understands `bedrock/` and
     cross-region inference-profile prefixes (`us.`, `eu.`, `apac.`). Without this,
     non-chat Bedrock deployments (e.g. embeddings) are probed as chat, so
     `max_tokens` is injected and the request 400s on "extraneous key [max_tokens]".
@@ -114,6 +115,8 @@ def resolve_health_check_mode(model_info: Mapping[str, object], litellm_params: 
     native_mode: Final = _native_health_check_mode(model, litellm_params.get("custom_llm_provider"))
     if native_mode is not None:
         return native_mode
+    if "*" in model:
+        return None
     try:
         return litellm.get_model_info(model=model).get("mode")
     except Exception:
