@@ -6201,11 +6201,17 @@ class Logging(LiteLLMLoggingBaseClass):
         await flush_post_call_redis_batches()
 
     def _runs_raw_logging_only_scan(self, callbacks: Iterable[object]) -> bool:
-        return should_redact_message_logging(self.model_call_details) and any(
-            isinstance(callback, CustomGuardrail)
-            and _scans_with_generic_logging_hook(callback)
-            and self._runs_logging_only_guardrail(callback)
-            for callback in callbacks
+        # A call that a raw scan makes (a judge, an image description) is scanned redacted, otherwise a guardrail
+        # that calls a model on what it scans would raw-scan its own call and start another one, without end.
+        return (
+            not redacts_every_call()
+            and should_redact_message_logging(self.model_call_details)
+            and any(
+                isinstance(callback, CustomGuardrail)
+                and _scans_with_generic_logging_hook(callback)
+                and self._runs_logging_only_guardrail(callback)
+                for callback in callbacks
+            )
         )
 
     def _runs_logging_only_guardrail(self, guardrail: CustomGuardrail) -> bool:

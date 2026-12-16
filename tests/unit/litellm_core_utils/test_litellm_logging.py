@@ -5496,6 +5496,59 @@ async def test_a_call_a_raw_logging_only_scan_makes_logs_redacted_under_per_requ
     assert "unredacted later call" in json.dumps(logged[-1]["messages"])
 
 
+@pytest.mark.asyncio
+async def test_a_call_a_raw_logging_only_scan_makes_is_not_raw_scanned_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+    from litellm.types.utils import GenericGuardrailAPIInputs
+
+    described: Final[list[str]] = []
+
+    class DescribingGuardrail(CustomGuardrail):
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict[str, object],
+            input_type: Literal["request", "response"],
+            logging_obj: object = None,
+        ) -> GenericGuardrailAPIInputs:
+            text: Final = " ".join(inputs.get("texts") or ())
+            if input_type == "request" and REDACTED_BY_LITELLM not in text and len(described) < 4:
+                described.append(text)
+                _ = await litellm.acompletion(
+                    model="gpt-4o-mini", mock_response="a red square", messages=[{"role": "user", "content": text}]
+                )
+            return inputs
+
+    guardrail: Final = DescribingGuardrail(
+        guardrail_name="describe", default_on=True, event_hook=GuardrailEventHooks.logging_only
+    )
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "raw prompt"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="described-under-redaction",
+        function_id="described-under-redaction",
+        dynamic_async_success_callbacks=[guardrail],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    await logging_obj.async_success_handler(
+        result=ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": "raw reply"}, "finish_reason": "stop", "index": 0}]
+        )
+    )
+    for _ in range(4):
+        await asyncio.sleep(0)
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
+
+    assert described == ["raw prompt"]
+
+
 _VLLM_PHONE: Final = "555-123-4567"
 _VLLM_MASKED_MESSAGES: Final = ({"role": "user", "content": "My phone is [PHONE]"},)
 _VLLM_PROMPT_FIELDS: Final = MappingProxyType(
