@@ -36,13 +36,14 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     reasoning_effort_level,
     requests_persistent_reasoning,
     with_persistent_reasoning_requirements,
+    without_persistent_reasoning_items,
 )
 from litellm.litellm_core_utils.tool_fields import drop_policy, tools_without_mcp_servers
 from litellm.llms.base_llm.base_utils import optional_str
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.instructions_length import with_long_instructions_in_input
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
-from litellm.responses.utils import auto_reasoning_summary
+from litellm.responses.utils import auto_reasoning_summary, ignores_persistent_reasoning
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS
 from litellm.types.llms.anthropic import (
     AllAnthropicMessageValues,
@@ -489,15 +490,6 @@ def _reasoning_to_send(
     return persistent_reasoning_over_effort(target_reasoning, forwarded)
 
 
-def _backend_ignores_persistent_reasoning(model: str, custom_llm_provider: str | None) -> bool:
-    if custom_llm_provider is None:
-        return False
-    responses_config: Final = ProviderConfigManager.get_provider_responses_api_config(
-        custom_llm_provider, local_model_name(model, custom_llm_provider)
-    )
-    return responses_config is not None and responses_config.ignores_unsupported_reasoning_fields()
-
-
 def _falls_back_to_budget(requested_reasoning: object, thinking: object) -> bool:
     thinking_params: Final = as_str_mapping(thinking)
     return (
@@ -784,7 +776,7 @@ def _build_responses_kwargs(
     withholds_deployment_effort: Final = LiteLLMAnthropicToResponsesAPIAdapter.withholds_deployment_effort(
         anthropic_request, deployment_effort
     )
-    ignores_persistent: Final = _backend_ignores_persistent_reasoning(model, provider)
+    ignores_persistent: Final = ignores_persistent_reasoning(model, provider)
     sent_reasoning: Final = _reasoning_to_send(
         target_reasoning, forwarded_kwargs, ignores_persistent=ignores_persistent
     )
@@ -843,7 +835,9 @@ def _build_responses_kwargs(
 
     return dict(
         with_long_instructions_in_input(
-            responses_kwargs if ignores_persistent else with_persistent_reasoning_requirements(responses_kwargs)
+            without_persistent_reasoning_items(responses_kwargs)
+            if ignores_persistent
+            else with_persistent_reasoning_requirements(responses_kwargs)
         )
     )
 

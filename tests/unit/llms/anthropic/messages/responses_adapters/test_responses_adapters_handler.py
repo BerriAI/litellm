@@ -2498,7 +2498,7 @@ def test_build_responses_kwargs_adds_no_clock_or_deadline_for_a_backend_that_ign
     assert not [item for item in sent_input if item.get("type") in ("reasoning_deadline", "current_time_reminder")]
 
 
-LOOKUP_TOOL: Final ={"name": "lookup", "input_schema": {"type": "object", "properties": {}}}
+LOOKUP_TOOL: Final = {"name": "lookup", "input_schema": {"type": "object", "properties": {}}}
 
 
 @pytest.mark.asyncio
@@ -2745,6 +2745,54 @@ def test_messages_leaves_the_timing_items_out_when_the_next_turn_is_not_persiste
     assert [item for item in items if item.get("type") in PERSISTENT_REASONING_ITEM_TYPES] == []
     assert REPLAYED_REASONING in items
     assert {"type": "clock"} not in request_body.get("tools", [])
+
+
+
+@pytest.mark.parametrize("deployment_effort", [{}, {"reasoning_effort": PERSISTENT_REASONING}], ids=["plain", "persistent"])
+def test_messages_leaves_openai_timing_items_out_of_a_backend_that_ignores_persistence(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, deployment_effort: dict[str, object]
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    answer: Final = (
+        OPENAI_DEADLINE,
+        OPENAI_REMINDER,
+        OPENAI_REASONING,
+        OPENAI_CLOCK_CALL,
+        OPENAI_CLOCK_OUTPUT,
+        OPENAI_TEXT,
+    )
+    respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_persistent_response(answer))
+    )
+    first_user: Final = {"role": "user", "content": "hello"}
+    first: Final = cast(
+        Mapping[str, object],
+        LiteLLMMessagesToResponsesAPIHandler.anthropic_messages_handler(
+            max_tokens=64,
+            messages=[first_user],
+            model="openai/gpt-6.3-persistent",
+            custom_llm_provider="openai",
+            thinking={"type": "adaptive"},
+            reasoning_effort=PERSISTENT_REASONING,
+        ),
+    )
+
+    responses_kwargs: Final = _build_responses_kwargs(
+        max_tokens=64,
+        messages=[first_user, {"role": "assistant", "content": first["content"]}, {"role": "user", "content": "again"}],
+        model="perplexity/perplexity/sonar",
+        extra_kwargs={"custom_llm_provider": "perplexity", **deployment_effort},
+    )
+
+    sent_input: Final = cast(list[Mapping[str, object]], responses_kwargs["input"])
+    assert [item for item in sent_input if item.get("type") in PERSISTENT_REASONING_ITEM_TYPES] == []
+    assert "tools" not in responses_kwargs
 
 
 @pytest.mark.asyncio

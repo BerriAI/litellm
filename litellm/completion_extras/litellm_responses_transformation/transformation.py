@@ -66,7 +66,10 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     responses_reasoning_items_from_thinking_blocks,
     thinking_blocks_from_reasoning_items,
 )
-from litellm.litellm_core_utils.reasoning_effort_utils import with_persistent_reasoning_requirements
+from litellm.litellm_core_utils.reasoning_effort_utils import (
+    with_persistent_reasoning_requirements,
+    without_persistent_reasoning_items,
+)
 from litellm.litellm_core_utils.tool_fields import qualified_member_name
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.bridges.completion_transformation import (
@@ -86,6 +89,7 @@ from litellm.responses.utils import (
     FillsMissingUsageCounts,
     ResponseAPILoggingUtils,
     ResponsesAPIRequestUtils,
+    ignores_persistent_reasoning,
     normalize_responses_api_stream_options,
     opt_in_auto_reasoning_summary,
     responses_api_response_typed_where_valid,
@@ -1794,7 +1798,13 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         if headers:
             request_data["extra_headers"] = headers
 
-        return dict(with_long_instructions_in_input(with_persistent_reasoning_requirements(request_data)))
+        return dict(
+            with_long_instructions_in_input(
+                without_persistent_reasoning_items(request_data)
+                if ignores_persistent_reasoning(model, provider)
+                else with_persistent_reasoning_requirements(request_data)
+            )
+        )
 
     @staticmethod
     def _convert_response_output_to_choices(

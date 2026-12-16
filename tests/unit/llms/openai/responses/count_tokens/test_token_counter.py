@@ -1483,6 +1483,18 @@ async def test_count_sends_the_persistent_reasoning_setup_messages_generation_se
             {"model": "astra", "input": [FIRST_QUESTION]},
             id="persistent-dropped-by-additional-drop-params",
         ),
+        pytest.param(
+            {"reasoning_effort": PERSISTENT_REASONING},
+            DropPolicy(drop_params=False, additional_drop_params=frozenset({"reasoning_effort"})),
+            {"model": "astra", "input": [FIRST_QUESTION], "additional_drop_params": ["reasoning_effort"]},
+            id="persistent-dropped-by-the-requests-additional-drop-params",
+        ),
+        pytest.param(
+            {"reasoning_effort": PERSISTENT_REASONING},
+            _KEEP_ALL,
+            {"model": "astra", "input": [FIRST_QUESTION], "reasoning_effort": None},
+            id="persistent-cleared-by-a-null-reasoning-effort",
+        ),
     ],
 )
 async def test_native_count_sends_the_persistent_reasoning_setup_responses_generation_sends(

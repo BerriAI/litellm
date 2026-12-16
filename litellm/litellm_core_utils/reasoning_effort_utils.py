@@ -288,7 +288,7 @@ def reasoning_deadline_items(items: Iterable[object]) -> tuple[Mapping[str, obje
     return tuple(dict(item) for item in kept)
 
 
-def _without_persistent_reasoning_items(request: Mapping[str, object]) -> Mapping[str, object]:
+def without_persistent_reasoning_items(request: Mapping[str, object]) -> Mapping[str, object]:
     items: Final = as_object_list(request.get("input")) or ()
     kept: Final = [item for item in items if persistent_reasoning_item(item) is None]
     return request if len(kept) == len(items) else {**request, "input": kept}
@@ -299,7 +299,7 @@ def with_persistent_reasoning_requirements(
 ) -> Mapping[str, object]:
     sent: Final = _sent_reasoning(request)
     if not requests_persistent_reasoning(sent):
-        return _without_persistent_reasoning_items(request)
+        return without_persistent_reasoning_items(request)
     window: Final = _persistent_deadline_window(sent)
     with_clock: Final = with_hosted_clock(request)
     if window is None:

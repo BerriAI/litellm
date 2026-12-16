@@ -1796,6 +1796,17 @@ def auto_reasoning_summary(model: str, custom_llm_provider: object) -> Reasoning
     return "detailed" if responses_config is None else responses_config.auto_reasoning_summary()
 
 
+def ignores_persistent_reasoning(model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.utils import ProviderConfigManager
+
+    if custom_llm_provider is None:
+        return False
+    responses_config: Final = ProviderConfigManager.get_provider_responses_api_config(
+        custom_llm_provider, model.removeprefix(f"{custom_llm_provider}/")
+    )
+    return responses_config is not None and responses_config.ignores_unsupported_reasoning_fields()
+
+
 def opt_in_auto_reasoning_summary(model: str | None, custom_llm_provider: object) -> ReasoningSummaryLevel | None:
     if not (litellm.reasoning_auto_summary or os.getenv("LITELLM_REASONING_AUTO_SUMMARY", "false").lower() == "true"):
         return None
