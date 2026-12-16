@@ -1012,6 +1012,7 @@ def _input_item_provenance(
             responses_api_request=request_params,
             replay_tool_search=True,
             member_name=qualified_member_name,
+            use_tool_call_cache=False,
         )
         for item in raw_input
     )
@@ -1021,6 +1022,7 @@ def _input_item_provenance(
             responses_api_request=request_params,
             replay_tool_search=True,
             member_name=qualified_member_name,
+            use_tool_call_cache=False,
         )
     )
     if full_conversion != tuple(expected_messages):
@@ -1035,6 +1037,7 @@ def _input_item_provenance(
                 responses_api_request=request_params,
                 replay_tool_search=True,
                 member_name=qualified_member_name,
+                use_tool_call_cache=False,
             )
         )
         for start, end in units
@@ -1375,6 +1378,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             responses_api_request=data,
             replay_tool_search=True,
             member_name=qualified_member_name,
+            use_tool_call_cache=False,
         )
         return cast(list[AllMessageValues], messages) if messages else None
 

@@ -9,7 +9,7 @@ import asyncio
 import copy
 import json
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from itertools import chain
 from typing import Any, Final, List, Literal, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -78,6 +78,7 @@ from litellm.responses.litellm_completion_transformation.reasoning_items import 
 from litellm.responses.streaming_iterator import build_synthetic_response_events
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.responses.litellm_completion_transformation.transformation import (
+    TOOL_CALLS_CACHE,
     LiteLLMCompletionResponsesConfig,
 )
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -89,7 +90,7 @@ from litellm.types.responses.main import (
     OutputText,
     OutputToolSearchCall,
 )
-from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs
+from litellm.types.utils import CallTypes, ChatCompletionMessageToolCall, Function, GenericGuardrailAPIInputs
 from tests.unit.litellm_core_utils.attribute_forwarder import AttributeForwarder
 
 
@@ -4261,6 +4262,23 @@ def _string_input_request() -> dict:
     }
 
 
+LOOKUP_ARGUMENTS = '{"id": "42"}'
+
+
+@pytest.fixture(params=[False, True], ids=["cold-worker", "warm-worker"])
+def call_id_on_cold_and_warm_worker(request: pytest.FixtureRequest) -> Iterator[str]:
+    call_id: Final = f"toolu_{uuid.uuid4().hex}"
+    if request.param:
+        TOOL_CALLS_CACHE.set_cache(
+            key=call_id,
+            value=ChatCompletionMessageToolCall(
+                id=call_id, type="function", function=Function(name="lookup_customer", arguments=LOOKUP_ARGUMENTS)
+            ),
+        )
+    yield call_id
+    TOOL_CALLS_CACHE.delete_cache(key=call_id)
+
+
 class TestPerMessageRewriteWriteBack:
     """A guardrail that rewrites per chat row hands the rows back as
     structured_messages, and the handler lands them on the instructions and the
@@ -4439,6 +4457,70 @@ class TestProvenancePatching:
             input=result["input"], responses_api_request={}, only_since_compaction=True
         )
         assert [message["content"] for message in provider_messages] == ["Cat is [NAME].", "Cat name?"]
+
+    @pytest.mark.asyncio
+    async def test_rewrite_patches_in_place_whether_or_not_this_worker_served_the_tool_call(
+        self, call_id_on_cold_and_warm_worker: str
+    ) -> None:
+        call_id: Final = call_id_on_cold_and_warm_worker
+        later_items: Final = [
+            {
+                "id": "rs_1",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "I need the customer record first."}],
+                "encrypted_content": "signed-thinking-blob",
+            },
+            {
+                "id": "fc_1",
+                "type": "function_call",
+                "call_id": call_id,
+                "name": "lookup_customer",
+                "arguments": LOOKUP_ARGUMENTS,
+            },
+            {"type": "function_call_output", "call_id": call_id, "output": '{"status": "active"}'},
+            {"role": "user", "content": "Is the account active?"},
+        ]
+        data: Final = {
+            "model": "anthropic/claude-sonnet-5-5",
+            "input": [{"role": "user", "content": "Look up " + SSN + " for me."}, *copy.deepcopy(later_items)],
+        }
+        guardrail: Final = _per_message_redactor()
+
+        with patch.object(guardrail.async_handler, "post", side_effect=_per_message_guardrail_server(True)):
+            result: Final = await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+        assert result["input"] == [{"role": "user", "content": "Look up " + REDACTED_SSN + " for me."}, *later_items]
+
+    @pytest.mark.asyncio
+    async def test_orphan_tool_output_is_shown_alone_whether_or_not_this_worker_served_its_call(
+        self, call_id_on_cold_and_warm_worker: str
+    ) -> None:
+        call_id: Final = call_id_on_cold_and_warm_worker
+        shown_roles: Final[list[list[str]]] = []
+        answer: Final = _per_message_guardrail_server(True)
+
+        def recording_post(url: str, json: dict, headers: dict, timeout=None) -> MagicMock:
+            shown_roles.append([row["role"] for row in json["structured_messages"]])
+            return answer(url, json, headers, timeout)
+
+        data: Final = {
+            "model": "anthropic/claude-sonnet-5-5",
+            "previous_response_id": "resp_1",
+            "input": [
+                {"type": "function_call_output", "call_id": call_id, "output": "SSN " + SSN},
+                {"role": "user", "content": "Is the account active?"},
+            ],
+        }
+        guardrail: Final = _per_message_redactor()
+
+        with patch.object(guardrail.async_handler, "post", side_effect=recording_post):
+            result: Final = await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+        assert shown_roles == [["tool", "user"]]
+        assert result["input"] == [
+            {"type": "function_call_output", "call_id": call_id, "output": "SSN " + REDACTED_SSN},
+            {"role": "user", "content": "Is the account active?"},
+        ]
 
     def test_provenance_bails_on_non_mapping_item(self):
         from litellm.llms.openai.responses.guardrail_translation.handler import _input_item_provenance
