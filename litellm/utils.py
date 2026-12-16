@@ -6173,7 +6173,7 @@ def pre_process_non_default_params(
             custom_llm_provider=custom_llm_provider,
             openai_params=list(DEFAULT_CHAT_COMPLETION_PARAM_VALUES.keys()),
             additional_drop_params=additional_drop_params,
-            extra_body_request_fields=CHAT_EXTRA_BODY_REQUEST_FIELDS,
+            extra_body_request_fields=_extra_body_request_fields_checked(passed_params, provider_config),
         )
 
     if remove_sensitive_keys:
@@ -7072,12 +7072,7 @@ def get_optional_params(
         ):
             litellm.verbose_logger.warning(_DROP_UNREAD_OUTPUT_CONFIG_WARNING, model, custom_llm_provider)
             passed_params.pop("output_config")
-    request_fields_guarded_here: Final = (
-        frozenset[str]()
-        if _guards_its_own_extra_body(provider_config)
-        or isinstance(passed_params.get("extra_body"), DeploymentExtraBody)
-        else CHAT_EXTRA_BODY_REQUEST_FIELDS
-    )
+    request_fields_guarded_here: Final = _extra_body_request_fields_checked(passed_params, provider_config)
     extra_body_request_fields: Final = _request_fields_in_extra_body(
         passed_params.get("extra_body"), request_fields_guarded_here, additional_drop_params
     )
@@ -7158,6 +7153,14 @@ def _guards_its_own_extra_body(provider_config: BaseConfig | None) -> bool:
     return isinstance(provider_config, litellm.AnthropicConfig) and not isinstance(
         provider_config, litellm.OpenAIGPTConfig
     )
+
+
+def _extra_body_request_fields_checked(
+    passed_params: Mapping[str, object], provider_config: BaseConfig | None
+) -> frozenset[str]:
+    if _guards_its_own_extra_body(provider_config) or isinstance(passed_params.get("extra_body"), DeploymentExtraBody):
+        return frozenset()
+    return CHAT_EXTRA_BODY_REQUEST_FIELDS
 
 
 def _request_fields_in_extra_body(

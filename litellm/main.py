@@ -222,6 +222,7 @@ from litellm.types.utils import (
     RawRequestTypedDict,
     StreamingChoices,
     is_decisions_model_mode,
+    with_deployment_extra_body,
 )
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
 from litellm.utils import (
@@ -10402,7 +10403,7 @@ async def ahealth_check(
     )
     model_params["litellm_logging_obj"] = litellm_logging_obj
     model_params = HealthCheckHelpers.update_model_params_with_health_check_tracking_information(
-        model_params=model_params
+        model_params=dict(with_deployment_extra_body(model_params))
     )
     #########################################################
     try:

@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path, PurePath
 from types import MappingProxyType
-from typing import Final, SupportsIndex, cast
+from typing import Final, Literal, SupportsIndex, cast
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -30,6 +30,7 @@ import httpx
 import pytest
 import respx
 from openai import OpenAI
+from pydantic import TypeAdapter
 from jsonschema import Draft7Validator, validate
 
 import litellm
@@ -4088,9 +4089,14 @@ def test_chat_field_check_leaves_an_extra_body_that_is_not_an_object_unchanged(e
 
 
 _ROUTES_THAT_SEND_EXTRA_BODY_MODEL: Final = frozenset({"custom_openai", "mistral"})
+_CONFIGURED_EXTRA_BODY: Final = MappingProxyType({"model": "configured-model", "top_k": 5})
+_LOGGED_FIELDS: Final = TypeAdapter(Mapping[str, object])
 
 
-def _configured_router(model: str, api_base: str | None, drop_params: bool) -> litellm.Router:
+def _configured_router(
+    model: str, api_base: str | None, drop_params: bool, configured_in: Literal["deployment", "router_default"]
+) -> litellm.Router:
+    extra_body: Final = {"extra_body": dict(_CONFIGURED_EXTRA_BODY)}
     return litellm.Router(
         model_list=[
             {
@@ -4100,41 +4106,85 @@ def _configured_router(model: str, api_base: str | None, drop_params: bool) -> l
                     "api_key": "test-key",
                     "api_base": api_base,
                     "drop_params": drop_params,
-                    "extra_body": {"model": "configured-model", "top_k": 5},
+                    **(extra_body if configured_in == "deployment" else {}),
                 },
             }
-        ]
+        ],
+        default_litellm_params=extra_body if configured_in == "router_default" else None,
     )
 
 
-@pytest.mark.parametrize(("model", "url", "api_base"), _EXTRA_BODY_CHAT_ROUTES)
-@pytest.mark.parametrize("drop_params", (False, True), ids=("no_drop_params", "drop_params"))
-def test_router_sends_the_extra_body_model_a_deployment_configures(
-    model: str, url: str, api_base: str | None, drop_params: bool, respx_mock: respx.MockRouter
-) -> None:
-    upstream: Final = respx_mock.post(url).respond(200, json=dict(_CHAT_REPLY))
+def _configured_extra_body_sent(model: str) -> Mapping[str, object]:
     provider, served_model = model.split("/", 1)
-
-    response: Final = _configured_router(model, api_base, drop_params).completion(
-        model="configured", messages=[{"role": "user", "content": "scanned"}]
-    )
-
-    assert response.choices[0].message.content == "ok"
-    assert json.loads(upstream.calls.last.request.content) == {
+    return {
         "model": "configured-model" if provider in _ROUTES_THAT_SEND_EXTRA_BODY_MODEL else served_model,
-        "messages": [{"role": "user", "content": "scanned"}],
         "top_k": 5,
     }
 
 
 @pytest.mark.parametrize(("model", "url", "api_base"), _EXTRA_BODY_CHAT_ROUTES)
+@pytest.mark.parametrize("drop_params", (False, True), ids=("no_drop_params", "drop_params"))
+@pytest.mark.parametrize("configured_in", ("deployment", "router_default"))
+def test_router_sends_the_extra_body_model_the_operator_configures(
+    model: str,
+    url: str,
+    api_base: str | None,
+    drop_params: bool,
+    configured_in: Literal["deployment", "router_default"],
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post(url).respond(200, json=dict(_CHAT_REPLY))
+
+    response: Final = _configured_router(model, api_base, drop_params, configured_in).completion(
+        model="configured", messages=[{"role": "user", "content": "scanned"}]
+    )
+
+    assert response.choices[0].message.content == "ok"
+    assert json.loads(upstream.calls.last.request.content) == {
+        **_configured_extra_body_sent(model),
+        "messages": [{"role": "user", "content": "scanned"}],
+    }
+
+
+@pytest.mark.parametrize(("model", "url", "api_base"), _EXTRA_BODY_CHAT_ROUTES)
+async def test_logged_params_keep_the_extra_body_a_deployment_configures(
+    model: str, url: str, api_base: str | None, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logged: Final[asyncio.Queue[Mapping[str, object]]] = asyncio.Queue()
+
+    class ModelParametersLogger(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+        ) -> None:
+            logged.put_nowait(_LOGGED_FIELDS.validate_python(kwargs["optional_params"]))
+
+    monkeypatch.setattr(litellm, "callbacks", [ModelParametersLogger()])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post(url).respond(200, json=dict(_CHAT_REPLY))
+    sends_extra_body_model: Final = model.split("/", 1)[0] in _ROUTES_THAT_SEND_EXTRA_BODY_MODEL
+
+    await _configured_router(model, api_base, drop_params=False, configured_in="deployment").acompletion(
+        model="configured", messages=[{"role": "user", "content": "scanned"}]
+    )
+
+    assert (await asyncio.wait_for(logged.get(), timeout=10))["extra_body"] == (
+        dict(_CONFIGURED_EXTRA_BODY) if sends_extra_body_model else {"top_k": 5}
+    )
+
+
+@pytest.mark.parametrize(("model", "url", "api_base"), _EXTRA_BODY_CHAT_ROUTES)
+@pytest.mark.parametrize("configured_in", ("deployment", "router_default"))
 def test_router_answers_400_when_the_callers_extra_body_sets_a_chat_request_field(
-    model: str, url: str, api_base: str | None, respx_mock: respx.MockRouter
+    model: str,
+    url: str,
+    api_base: str | None,
+    configured_in: Literal["deployment", "router_default"],
+    respx_mock: respx.MockRouter,
 ) -> None:
     upstream: Final = respx_mock.post(url).respond(200, json=dict(_CHAT_REPLY))
 
     with pytest.raises(litellm.BadRequestError) as rejected:
-        _configured_router(model, api_base, drop_params=False).completion(
+        _configured_router(model, api_base, drop_params=False, configured_in=configured_in).completion(
             model="configured",
             messages=[{"role": "user", "content": "scanned"}],
             extra_body={"messages": [{"role": "user", "content": "unscanned"}], "model": "other-model"},

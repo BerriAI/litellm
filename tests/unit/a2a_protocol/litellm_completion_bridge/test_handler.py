@@ -107,6 +107,42 @@ async def test_databricks_agent_message_send_through_the_bridge(httpx_transport:
 
 
 @respx.mock
+async def test_agent_extra_body_reaches_the_chat_provider_through_the_bridge(httpx_transport: None) -> None:
+    route = respx.post("https://gateway.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-agent",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "configured-model",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    response = await A2ACompletionBridgeHandler.handle_non_streaming(
+        request_id="req-1",
+        params=_a2a_params(),
+        litellm_params={
+            "model": "custom_openai/served-model",
+            "api_base": "https://gateway.internal/v1",
+            "api_key": "test-key",
+            "extra_body": {"model": "configured-model", "top_k": 5},
+        },
+        api_base=None,
+    )
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "configured-model",
+        "messages": [{"role": "user", "content": "ping"}],
+        "top_k": 5,
+    }
+    assert response["result"]["parts"] == [{"kind": "text", "text": "pong"}]
+
+
+@respx.mock
 async def test_databricks_app_credential_wins_over_a_forwarded_client_authorization(httpx_transport: None) -> None:
     route = respx.post(APP_URL).mock(return_value=httpx.Response(200, json={"output": [MESSAGE_ITEM]}))
     await A2ACompletionBridgeHandler.handle_non_streaming(
