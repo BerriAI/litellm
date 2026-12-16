@@ -7,8 +7,9 @@ from typing import Final
 
 import pytest
 
-ROOT: Final = Path(__file__).resolve().parents[2]
-PROXY_START: Final = ("run", "--no-sync", "python", "litellm/proxy/proxy_cli.py")
+ROOT: Final = Path(__file__).resolve().parents[3]
+SYNC: Final = ("sync", "--inexact", "--frozen", "--extra", "proxy", "--group", "proxy-dev")
+PROXY_START: Final = ("run", "--no-sync", "litellm")
 ENV_ARGS_NOTE: Final = "run-proxy ignores ARGS from the environment"
 MAKE_STATE: Final = frozenset({"ARGS", "MAKEFLAGS", "MAKELEVEL", "MFLAGS"})
 
@@ -43,7 +44,7 @@ def test_run_proxy_installs_and_generates_then_starts_even_when_the_generate_fai
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert [call[0] for call in calls] == ["sync", "run", "run"]
-    assert "proxy" in calls[0]
+    assert calls[0] == SYNC
     assert calls[1][-1] == "litellm/scripts/prisma_generate_if_needed.py"
     assert calls[2][: len(PROXY_START)] == PROXY_START
 
