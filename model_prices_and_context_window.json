@@ -74634,7 +74634,7 @@
             },
             {
                 "name": "openai-gpt-max-completion-tokens",
-                "pattern": "^(?!.*gpt-5-chat)(?:[a-z0-9_.-]+/)*(?:openai\\.)?(?:ft:)?gpt-[5-9](?:\\.\\d+)?(?![0-9.])",
+                "pattern": "^(?!.*gpt-5-chat)(?:[a-z0-9_.-]+/)*(?:openai\\.)?(?:ft:)?gpt-[5-9](?:\\.\\d+)?(?![0-9.])[^/]*$",
                 "fill_missing_for_providers": ["azure", "azure_ai", "bedrock_mantle", "openai"],
                 "description": "GPT models from gpt-5 through gpt-9 by id shape, under any provider namespace and with an optional openai. vendor prefix or ft: prefix, including dotted minors and suffixed variants (gpt-5.5-cyber, gpt-6-astra, gpt-7). Their chat completions endpoint rejects max_tokens and takes max_completion_tokens instead, so a caller's max_tokens is sent under the new name. gpt-5-chat ids are left out because each provider decides them on its own. A row that sets requires_max_completion_tokens to true or false overrides the id shape either way. Rules lose to exact entries. Carries no mode and no pricing, so cost stays on the standard unpriced behavior.",
                 "model_info": {
