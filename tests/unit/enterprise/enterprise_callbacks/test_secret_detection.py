@@ -1370,6 +1370,75 @@ def test_guardrail_whose_plugin_file_for_a_bundled_name_raises_on_import_fails_i
         guardrail.redact_text("oaix_12345678")
 
 
+def test_guardrail_whose_plugin_file_exits_on_import_builds_and_fails_its_scan(tmp_path: Path) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "exiting_plugins.py"
+    plugin_file.write_text("import sys\n\nsys.exit('plugin settings are not set')\n")
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="exiting-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [{"name": "GitHubTokenCustomDetector", "path": f"file://{plugin_file}"}]
+        },
+    )
+
+    with pytest.raises(SystemExit, match="plugin settings are not set"):
+        guardrail.redact_text("nothing sensitive here")
+
+
+def test_guardrail_whose_plugin_path_holds_a_nul_character_builds_and_fails_its_scan(tmp_path: Path) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="nul-plugin-path",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [{"name": "GitHubTokenCustomDetector", "path": f"file://{tmp_path}/plugins\x00.py"}]
+        },
+    )
+
+    with pytest.raises(ValueError, match="null"):
+        guardrail.redact_text("nothing sensitive here")
+
+
+def test_guardrail_scans_as_in_a_fresh_worker_after_one_listing_its_plugin_files_in_reverse_order(
+    tmp_path: Path,
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "own_openai_plugins.py"
+    plugin_file.write_text(
+        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
+        "class OpenAIApiKeyDetector(RegexBasedDetector):\n"
+        "    secret_type = 'Own OpenAI'\n"
+        "    denylist = [re.compile(r'owntok_[0-9]{6}')]\n\n\n"
+        "class MyDetector(RegexBasedDetector):\n"
+        "    secret_type = 'Mine'\n"
+        "    denylist = [re.compile(r'mine_[0-9]{6}')]\n"
+    )
+    bundled: Final = {
+        "name": "OpenAIApiKeyDetector",
+        "path": secret_detection._BUNDLED_PLUGIN_PATHS["OpenAIApiKeyDetector"],
+    }
+    own: Final = {"name": "MyDetector", "path": f"file://{plugin_file}"}
+    forward: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="bundled-then-own",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [bundled, own]},
+    )
+    reverse: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="own-then-bundled",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [own, bundled]},
+    )
+
+    assert OPENAI_KEY not in forward.redact_text(OPENAI_KEY)
+    assert reverse.redact_text("owntok_123456") == "[REDACTED]"
+    assert OPENAI_KEY not in forward.redact_text(OPENAI_KEY)
+
+
 def test_guardrail_imports_its_own_plugin_file_once(tmp_path: Path) -> None:
     get_mapping_from_secret_type_to_class.cache_clear()
     imports: Final = tmp_path / "imports.log"

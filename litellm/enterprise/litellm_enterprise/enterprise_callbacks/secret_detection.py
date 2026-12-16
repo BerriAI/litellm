@@ -523,18 +523,18 @@ def _plugin_entries(plugins_used: object) -> Mapping[str, Mapping[str, JsonValue
 def _plugin_class_names(path: str) -> frozenset[str] | None:
     """``__name__`` of each plugin class the file at a detect-secrets plugin ``path`` binds, by which detect-secrets
     finds a plugin, read from the file's module imported once per worker; none when there is no file there, and
-    None when importing it raises."""
+    None when the path cannot be resolved or importing the file raises or exits, which its scans then report."""
     from detect_secrets.core.plugins.util import (
         get_plugins_from_module,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
     )
 
-    file: Final = os.path.realpath(path[len("file://") :])
-    if not os.path.isfile(file):
-        return frozenset()
     try:
-        module: Final = _plugin_module(file)
-    except Exception:  # noqa: BLE001  # importing an admin's plugin file runs their code, which can raise anything
+        file: Final = os.path.realpath(path[len("file://") :])
+        module: Final = _plugin_module(file) if os.path.isfile(file) else None
+    except (Exception, SystemExit):  # noqa: BLE001  # importing an admin's plugin file runs their code, which can raise anything or exit
         return None
+    if module is None:
+        return frozenset()
     return frozenset(plugin.__name__ for plugin in get_plugins_from_module(module))  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
 
 
@@ -652,7 +652,7 @@ def _register_plugin_classes() -> None:
     lookup: Final = get_mapping_from_secret_type_to_class()  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
     paths: Final = tuple(plugin["path"] for plugin in get_settings().plugins.values() if "path" in plugin)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
     classes: Final = _plugin_classes(paths)  # pyright: ignore[reportUnknownArgumentType]  # detect-secrets is not installed for type checking
-    if lookup != classes:
+    if list(lookup.items()) != list(classes.items()):  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
         lookup.clear()  # pyright: ignore[reportUnknownMemberType]  # detect-secrets is not installed for type checking  # rebind-ok: detect-secrets reads plugin classes only from this process-wide dict
         lookup.update(classes)  # pyright: ignore[reportUnknownMemberType]  # detect-secrets is not installed for type checking  # rebind-ok: detect-secrets reads plugin classes only from this process-wide dict
 
