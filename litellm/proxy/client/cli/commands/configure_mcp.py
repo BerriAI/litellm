@@ -77,9 +77,9 @@ class _CodexNames:
 
 
 _CODEX_NAMES: Final = _CodexNames(
-    re.compile(r"[a-zA-Z0-9_-]+"), "letters, digits, _ and - (0.152.0 and newer also load . : @ /)"
+    re.compile(r"[a-zA-Z0-9_-]+"), "letters, digits, _ and - (0.152.0 and newer also load . : and @)"
 )
-_CODEX_WIDE_NAMES: Final = _CodexNames(re.compile(r"[a-zA-Z0-9_:@/.-]+"), "letters, digits and _ - . : @ /")
+_CODEX_WIDE_NAMES: Final = _CodexNames(re.compile(r"[a-zA-Z0-9_:@.-]+"), "letters, digits and _ - . : @")
 
 _SERVER_LIST: Final = TypeAdapter(tuple[_ListedServer, ...])
 _TABLE_FIELDS: Final = TypeAdapter(dict[str, object])
@@ -355,7 +355,7 @@ def _report(plan: _Plan) -> None:
     for outcome, names in (
         ("added", plan.sync.added),
         ("refreshed", plan.sync.refreshed),
-        ("kept as it is, since an entry of that name points at another URL", plan.sync.kept),
+        ("kept as it is, since your entry of that name is not at this URL", plan.sync.kept),
     ):
         if names:
             click.echo(f"  {outcome}: {', '.join(names)}")

@@ -289,7 +289,7 @@ def test_an_entry_of_the_same_name_pointing_elsewhere_is_the_users_and_stays_as_
     assert tools.claude_servers() == {"github": _USERS_CLAUDE_ENTRY, "jira": _static("jira")}
     assert tools.codex.read_text().startswith(_USERS_CODEX_ENTRY)
     assert sorted(tools.codex_servers()) == ["github", "jira"]
-    assert capsys.readouterr().out.count("points at another URL: github") == 2
+    assert capsys.readouterr().out.count("is not at this URL: github") == 2
 
 
 def test_a_run_with_nothing_to_add_or_refresh_does_not_touch_either_file(tools: _Tools) -> None:
@@ -544,15 +544,16 @@ def test_a_name_codex_would_not_load_is_written_for_claude_code_only_and_named_i
     assert "Codex: skipped team wiki, since the installed Codex only loads server names" in capsys.readouterr().out
 
 
+# Codex fact, checked live 2026-12-16: 0.151.0 lists `docs.wiki` with 0 tools and 0.152.0 with all of them.
 @pytest.mark.parametrize(
-    ("codex_version", "codex_names", "skipped"),
+    ("codex_version", "codex_names", "skip_note"),
     [
         ("codex-cli 0.151.0\n", ["docs"], "Codex: skipped docs.wiki, team:wiki, me@wiki, since"),
-        ("codex-cli 0.152.0\n", ["docs", "docs.wiki", "team:wiki", "me@wiki"], None),
+        ("codex-cli 0.152.0\n", ["docs", "docs.wiki", "team:wiki", "me@wiki"], ""),
     ],
 )
 def test_codex_gets_names_with_dots_colons_or_ats_only_from_the_release_that_loads_them(
-    tools: _Tools, capsys: pytest.CaptureFixture[str], codex_version: str, codex_names: list[str], skipped: str | None
+    tools: _Tools, capsys: pytest.CaptureFixture[str], codex_version: str, codex_names: list[str], skip_note: str
 ) -> None:
     names: Final = ("docs", "docs.wiki", "team:wiki", "me@wiki")
 
@@ -564,10 +565,10 @@ def test_codex_gets_names_with_dots_colons_or_ats_only_from_the_release_that_loa
         codex_login=_login_readable,
     )
 
-    output: Final = capsys.readouterr().out
+    skip_lines: Final = [line for line in capsys.readouterr().out.splitlines() if line.startswith("Codex: skipped")]
     assert list(tools.claude_servers()) == list(names)
     assert list(tools.codex_servers()) == codex_names
-    assert (skipped in output) if skipped else ("Codex: skipped" not in output)
+    assert [line[: len(skip_note)] for line in skip_lines] == ([skip_note] if skip_note else [])
 
 
 def test_a_server_another_entry_already_points_at_is_not_added_again_under_its_gateway_name(
