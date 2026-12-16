@@ -118,3 +118,43 @@ The env var legs matched the config legs, and a baggage-only `session.id` still 
 
 </details>
 
+
+## Stress table at b4b952adc15 and the ec9332f412c headline steps
+
+Moved out of the PR body at eddca93c36f, unchanged.
+
+<details>
+<summary>Stress at b4b952adc15, Mac numbers</summary>
+
+| Leg, each run alone | Before | After |
+|---|---|---|
+| 600 `GET /v1/models` at concurrency 50 with a `baggage` header, flag as an env var | 600 x 200, p50 100 ms, p95 451 ms, 600 caller traces | 600 x 200, p50 99 ms, p95 478 ms, 600 new traces |
+| the same, flag only in config | 600 x 200, p50 106 ms, p95 456 ms, 600 caller traces | 600 x 200, p50 105 ms, p95 427 ms, 600 new traces |
+| the same, flag unset | 600 x 200, p50 128 ms, p95 533 ms | 600 x 200, p50 121 ms, p95 502 ms |
+| 60 concurrent real chats | 60 x 200 with the env var | 60 x 200 with the env var, the config and unset, new traces with the flag on |
+| client drops 40 streams after the first chunk | 40 dropped, no errors | the same on every leg |
+| 20 WebSocket handshakes aborted without a close frame | 20 x 101 | 20 x 101 on every leg |
+| 60 concurrent relay calls, half `/relay/forward` and half `/anthropic`, counting upstream requests with the caller's `baggage` | 60 of 60 with the env var and with the config | 0 of 60 with the config, 0 of 60 in each of two env var runs, 60 of 60 unset |
+| upstream outage, then restart | 10 x 500, then 10 x 200, flag in config | the same with the env var and with the config |
+
+The latency spread is Mac noise that moves both ways between runs. After stress and the outage, Jaeger searches of both flag-on after legs found 0 spans carrying the caller's team, key alias, `user.id` or baggage session, against 1397 spans with the caller's team on the before tree with the flag in config, and their Mixpanel sinks held 0 `user-from-caller`. Every proxy log has 0 `Failed to detach context` and 0 other context errors, and every proxy logged its shutdown. The only tracebacks also show on base, from the aborted WebSockets and the outage leg ([stress-table.txt](https://raw.githubusercontent.com/BerriAI/litellm/assets-pr58687/evidence/b4b952adc15/qa-cases/stress-table.txt), [relay-burst.jsonl](https://raw.githubusercontent.com/BerriAI/litellm/assets-pr58687/evidence/b4b952adc15/qa-cases/relay-burst.jsonl))
+
+</details>
+
+### Before (e5256ac4abb), caller identity in baggage
+
+The flag is set only in the config's `environment_variables`. On base, OTel v2 reads no such flag at all
+
+1. `curl -s -D headline.headers -o headline.body http://127.0.0.1:15840/v1/chat/completions -H "Authorization: Bearer $VKEY" -H 'Content-Type: application/json' -H 'traceparent: 00-284904ad165b461fad3d05e71ab82757-00f067aa0ba902b7-01' -H 'baggage: litellm.team.id=team-from-caller,user.id=user-from-caller,session.id=sess-95a43053-3926-4f15-99f3-75e083ab6993,litellm.metadata.user_api_key_alias=alias-from-caller,qa.tenant=acme' -d '{"model":"live-nano","user":"end-user-d772dee6-a924-4c2c-aa3a-5230207d32c8","messages":[{"role":"user","content":"Say hi in one word"}]}'`
+2. `HTTP/1.1 200 OK` with `traceresponse: 00-284904ad165b461fad3d05e71ab82757-a284f6b9cb12201b-01`, the caller's trace
+3. Jaeger has `POST /v1/chat/completions` under the caller's span `00f067aa0ba902b7`, and the `auth` span carries `litellm.team.id=team-from-caller` and `alias-from-caller`
+4. The Mixpanel sink got `user.id = user-from-caller`
+
+
+### After (ec9332f412c), caller identity in baggage
+
+1. The same request with `traceparent: 00-8e18172ef9ee45229d848e6e26d1bc06-00f067aa0ba902b7-01` and a fresh `session.id` and end user, the flag again only in the config
+2. `HTTP/1.1 200 OK` with `traceresponse: 00-75f61a5324a5b46eadaabeb0fdc8634a-0d1882481454d2da-03`, a new trace
+3. Jaeger has `POST /v1/chat/completions` as the root, no span carries the caller's team, key alias or `user.id`, and `route` and `chat` carry the key's own team, team alias and key alias
+4. The Mixpanel sink got `user.id` = the end user, and the `tenant:acme` tag is still mapped. At ec9332f412c the spend log and Langfuse still showed the caller's `session.id`, which b4b952adc15 no longer reads, as shown above
+
