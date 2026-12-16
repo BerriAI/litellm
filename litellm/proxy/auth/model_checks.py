@@ -291,6 +291,31 @@ def _resolve_router_alias(model: str, llm_router: Router | None) -> str:
     return resolved or model
 
 
+def _wildcard_patterns_overlap(first: str, second: str, third: str) -> bool:
+    @functools.lru_cache(maxsize=None)
+    def _matches(i: int, j: int, k: int) -> bool:
+        if i == len(first) and j == len(second) and k == len(third):
+            return True
+        if i < len(first) and first[i] == "*" and _matches(i + 1, j, k):
+            return True
+        if j < len(second) and second[j] == "*" and _matches(i, j + 1, k):
+            return True
+        if k < len(third) and third[k] == "*" and _matches(i, j, k + 1):
+            return True
+        if i == len(first) or j == len(second) or k == len(third):
+            return False
+        literals: Final = frozenset(ch for ch in (first[i], second[j], third[k]) if ch != "*")
+        if len(literals) != 1:
+            return False
+        return _matches(
+            i if first[i] == "*" else i + 1,
+            j if second[j] == "*" else j + 1,
+            k if third[k] == "*" else k + 1,
+        )
+
+    return _matches(0, 0, 0)
+
+
 def _expand_wildcard_models(
     models: Sequence[str],
     *,
@@ -420,32 +445,23 @@ def _intersect_key_and_team_models(
         if key_wildcard_patterns
         else ()
     )
-    proxy_candidates: Final = (
-        _expand_wildcard_models(
-            proxy_model_list,
-            return_wildcard_routes=False,
-            llm_router=llm_router,
-            team_id=team_id,
-            expand_wildcard_routes=True,
-        )
-        if (
-            keep_unexpanded_wildcards
-            and key_wildcard_patterns
-            and team_wildcard_patterns
-            and not from_key
-            and not from_team
-            and llm_router is not None
-            and any("*" in model for model in proxy_model_list)
-        )
-        else expanded_proxy_models
-    )
     from_proxy: Final = (
         tuple(
             model
-            for model in proxy_candidates
-            if "*" not in model
-            and model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=key_wildcard_patterns)
-            and model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=team_wildcard_patterns)
+            for model in expanded_proxy_models
+            if (
+                "*" not in model
+                and model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=key_wildcard_patterns)
+                and model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=team_wildcard_patterns)
+            )
+            or (
+                keep_unexpanded_wildcards
+                and "*" in model
+                and any(
+                    _wildcard_patterns_overlap(model, key_pattern, team_pattern)
+                    for key_pattern, team_pattern in itertools.product(key_wildcard_patterns, team_wildcard_patterns)
+                )
+            )
         )
         if key_wildcard_patterns and team_wildcard_patterns
         else ()

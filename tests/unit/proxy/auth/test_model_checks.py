@@ -3430,7 +3430,11 @@ def test_accessible_provider_credentials_keeps_overlapping_wildcards_without_exp
             {
                 "model_name": "openai/*",
                 "litellm_params": {"model": "openai/*", "api_key": "<API_KEY>"},
-            }
+            },
+            {
+                "model_name": "anthropic/claude-3-5-sonnet",
+                "litellm_params": {"model": "anthropic/claude-3-5-sonnet", "api_key": "<API_KEY>"},
+            },
         ]
     )
 
@@ -3438,6 +3442,7 @@ def test_accessible_provider_credentials_keeps_overlapping_wildcards_without_exp
         (["openai/*"], ["openai/gpt-*"]),
         (["openai/gpt-*"], ["openai/*"]),
         (["openai/gpt-*"], ["*/gpt-4*"]),
+        (["anthropic/claude-3-5-sonnet", "openai/gpt-*"], ["anthropic/claude-3-5-sonnet", "*/gpt-4*"]),
     ):
         auth = UserAPIKeyAuth(models=key_models, team_models=team_models, team_id="team-1")
         creds = _accessible_provider_credentials(router, auth, "openai")
