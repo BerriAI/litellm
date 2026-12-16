@@ -2622,13 +2622,15 @@ async def project_io_token_rate_limit_descriptors(
     return scoped.descriptors
 
 
-async def charge_skill_hub_publish(limiter: ParallelRequestLimiterHook, identity: str) -> RateLimitResponse:
+async def charge_skill_hub_publish(
+    limiter: ParallelRequestLimiterHook, identity: str, requests_per_minute: int
+) -> RateLimitResponse:
     """Charge one Skills Hub upload or import to the caller's per-minute publishing budget."""
     scoped: Final = await run_scoped(
         limiter,
         None,
         MappingProxyType({}),
-        {"kind": "skill_hub_publish", "value": identity},
+        {"kind": "skill_hub_publish", "value": identity, "requests_per_minute": requests_per_minute},
         {"kind": "charge", "requests": 1},
         lookups=False,
     )

@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Annotated, Final, Literal
 
 from fastapi import Depends, HTTPException
+from pydantic import PositiveInt, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 from litellm.models.plugin_upload import (
@@ -30,6 +31,9 @@ from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
 from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook, charge_skill_hub_publish
 from litellm.repositories.plugin_publication import resolve_plugin_version
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
+
+DEFAULT_ARCHIVE_REQUESTS_PER_MINUTE: Final = 10
+_REQUESTS_PER_MINUTE: Final = TypeAdapter[PositiveInt](PositiveInt)
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,11 +80,16 @@ async def draft_scanner(caller: Annotated[UserAPIKeyAuth, Depends(user_api_key_a
 
 
 async def _charge_archive_request(caller: UserAPIKeyAuth, operation: Literal["publish", "scan"]) -> UserAPIKeyAuth:
-    from litellm.proxy.proxy_server import proxy_logging_obj
+    from litellm.proxy.proxy_server import general_settings_view, proxy_logging_obj
 
     error: Final = writer_error(caller)
     if error is not None:
         raise HTTPException(error.status, error.message)
+    requests_per_minute: Final = (
+        _publish_requests_per_minute(general_settings_view().get("skill_hub_publish_rpm"))
+        if operation == "publish"
+        else DEFAULT_ARCHIVE_REQUESTS_PER_MINUTE
+    )
     limiter: Final = proxy_logging_obj.get_proxy_hook("parallel_request_limiter")
     if not isinstance(limiter, ParallelRequestLimiterHook):
         raise HTTPException(503, "Skills Hub requires the default v3 rate limiter")
@@ -89,11 +98,26 @@ async def _charge_archive_request(caller: UserAPIKeyAuth, operation: Literal["pu
         f"user:{caller.user_id}" if caller.user_id else f"key:{key_identity}" if key_identity else "local-admin"
     )
     bucket: Final = f"scan:{identity}" if operation == "scan" else identity
-    result: Final = await charge_skill_hub_publish(limiter, hashlib.sha256(bucket.encode()).hexdigest())
+    result: Final = await charge_skill_hub_publish(
+        limiter, hashlib.sha256(bucket.encode()).hexdigest(), requests_per_minute
+    )
     if result["overall_code"] == "OVER_LIMIT":
         actions: Final = "draft scans" if operation == "scan" else "uploads or imports"
-        raise HTTPException(429, f"Skills Hub allows 10 {actions} per minute per user", headers={"Retry-After": "60"})
+        raise HTTPException(
+            429,
+            f"Skills Hub allows {requests_per_minute} {actions} per minute per user",
+            headers={"Retry-After": "60"},
+        )
     return caller
+
+
+def _publish_requests_per_minute(configured: object) -> int:
+    if configured is None:
+        return DEFAULT_ARCHIVE_REQUESTS_PER_MINUTE
+    try:
+        return _REQUESTS_PER_MINUTE.validate_python(configured)
+    except ValidationError:
+        raise HTTPException(500, "general_settings.skill_hub_publish_rpm must be a positive integer") from None
 
 
 async def write_target(

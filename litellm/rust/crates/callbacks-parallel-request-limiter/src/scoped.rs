@@ -453,11 +453,11 @@ mod tests {
     }
 
     #[rstest]
-    fn the_skill_hub_budget_is_ten_a_minute() {
+    fn the_skill_hub_budget_is_the_requested_rate_per_minute() {
         assert_eq!(
-            skill_hub_publish_descriptor("h"),
+            skill_hub_publish_descriptor("h", 25),
             json!({"key": "skill_hub_publish", "value": "h", "rate_limit": {
-                "requests_per_unit": 10, "window_size": 60}})
+                "requests_per_unit": 25, "window_size": 60}})
         );
     }
 }

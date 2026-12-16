@@ -24,7 +24,6 @@ import litellm
 from litellm.caching.caching import DualCache
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
-from litellm.proxy.proxy_server import UserApiKeyCache
 from litellm.proxy.deps.repositories import get_plugin_upload_repository, get_skill_submission_repository
 from litellm.proxy.discovery_endpoints.agent_skills_archive import (
     MAX_ARCHIVE_ENTRIES,
@@ -32,6 +31,7 @@ from litellm.proxy.discovery_endpoints.agent_skills_archive import (
 )
 from litellm.proxy.discovery_endpoints.skill_hub_endpoints import import_http_client
 from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
+from litellm.proxy.proxy_server import UserApiKeyCache
 from litellm.proxy.utils import InternalUsageCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.plugin_upload_repository import DOWNLOAD_EXPORT_BATCH_SIZE, PluginUploadRepository
@@ -772,6 +772,32 @@ async def test_publication_limit_is_shared_by_user_and_route_and_resets(
     assert (await _upload(hub, b"invalid", GRANTED_KEY)).status_code == 422
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "proxy_hook_mapping", {})
     assert (await _upload(hub, b"invalid")).status_code == 503
+
+
+@pytest.mark.parametrize("configured", (25, "25"), ids=("int", "string"))
+async def test_publication_limit_follows_general_settings(
+    hub: HubClient, monkeypatch: pytest.MonkeyPatch, configured: int | str
+) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {"skill_hub_publish_rpm": configured})
+    responses: Final = await asyncio.gather(*(_upload(hub, b"invalid") for _ in range(30)))
+    assert sum(response.status_code == 422 for response in responses) == 25
+    limited: Final = [response for response in responses if response.status_code == 429]
+    assert len(limited) == 5
+    assert limited[0].json() == {"detail": "Skills Hub allows 25 uploads or imports per minute per user"}
+
+
+@pytest.mark.parametrize("configured", (0, -1, "ten"))
+async def test_invalid_publication_limit_refuses_uploads_without_charging(
+    hub: HubClient, monkeypatch: pytest.MonkeyPatch, configured: int | str
+) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {"skill_hub_publish_rpm": configured})
+    for _ in range(11):
+        refused = await _upload(hub, b"invalid")
+        assert refused.status_code == 500
+        assert refused.json() == {"detail": "general_settings.skill_hub_publish_rpm must be a positive integer"}
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    assert (await _upload(hub, b"invalid")).status_code == 422
+    hub.plugins.create.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -2181,9 +2207,7 @@ async def test_refresh_survives_second_skill_added_to_upstream_repo(
         f"skills/{NAME}/SKILL.md": (
             f"---\nname: {NAME}\ndescription: Updated in multi-skill repo.\n---\n\nVersion 2 body.\n"
         ).encode(),
-        "skills/second-skill/SKILL.md": (
-            b"---\nname: second-skill\ndescription: Added later.\n---\n\nOther skill.\n"
-        ),
+        "skills/second-skill/SKILL.md": (b"---\nname: second-skill\ndescription: Added later.\n---\n\nOther skill.\n"),
     }
     hub.upstream.return_value = httpx.Response(200, content=_zip(multi_skill_v2, "skills-main/"))
     refreshed: Final = await hub.client.post(f"{HUB}/{NAME}/refresh", headers=_headers(MASTER_KEY))

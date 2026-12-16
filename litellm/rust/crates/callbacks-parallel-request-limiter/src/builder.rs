@@ -896,7 +896,6 @@ pub const FALLBACK_TARGET_KEYS: [&str; 19] = [
 ];
 const MODEL_SCOPED_PREFIX: &str = "model_per_";
 const SKILL_HUB_PUBLISH: &str = "skill_hub_publish";
-const SKILL_HUB_PUBLISH_RPM: i64 = 10;
 const SKILL_HUB_PUBLISH_WINDOW_SECONDS: i64 = 60;
 
 /// The MCP server a tool call reaches, with the key and team limits configured for it.
@@ -948,7 +947,10 @@ pub enum Selection {
     /// The key, team and server limits of one MCP server.
     Mcp(Box<McpScope>),
     /// One caller's Skills Hub publishing budget.
-    SkillHubPublish { value: String },
+    SkillHubPublish {
+        value: String,
+        requests_per_minute: u32,
+    },
 }
 
 fn member(limits: &Value, name: &str) -> Result<Value, BuildError> {
@@ -1073,12 +1075,12 @@ pub fn batch_descriptors(descriptors: Vec<Value>, tpd_limits: &[TpdLimit]) -> Ve
         .collect()
 }
 
-pub fn skill_hub_publish_descriptor(value: &str) -> Value {
+pub fn skill_hub_publish_descriptor(value: &str, requests_per_minute: u32) -> Value {
     json!({
         "key": SKILL_HUB_PUBLISH,
         "value": value,
         "rate_limit": {
-            "requests_per_unit": SKILL_HUB_PUBLISH_RPM,
+            "requests_per_unit": requests_per_minute,
             "window_size": SKILL_HUB_PUBLISH_WINDOW_SECONDS,
         },
     })
@@ -1208,7 +1210,13 @@ impl Request<'_> {
             }
             Selection::Batch { tpd_limits } => Ok(batch_descriptors(self.base()?.0, tpd_limits)),
             Selection::Mcp(scope) => self.mcp(scope),
-            Selection::SkillHubPublish { value } => Ok(vec![skill_hub_publish_descriptor(value)]),
+            Selection::SkillHubPublish {
+                value,
+                requests_per_minute,
+            } => Ok(vec![skill_hub_publish_descriptor(
+                value,
+                *requests_per_minute,
+            )]),
         }
     }
 }

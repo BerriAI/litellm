@@ -142,6 +142,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "scheduled_job_stagger",
     "search_tool_deny_by_default",
     "self_serve_budget_policy",
+    "skill_hub_publish_rpm",
     "skill_scanner",
     "spend_capture_rate_check",
     "spend_logs_metadata_fields",
