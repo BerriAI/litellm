@@ -10,11 +10,13 @@ Covers the three defects from the ticket:
   handling live only on the native path).
 """
 
+import asyncio
 import cProfile
 import json
 import re
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Sequence
 from typing import Final
@@ -1269,6 +1271,41 @@ async def test_pre_call_hook_still_redacts_text_completion_prompt():
         call_type="completion",
     )
     assert data["prompt"] == ["key [REDACTED]", "clean"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entrypoint", ("pre_call_hook", "apply_guardrail"))
+async def test_a_slow_scan_leaves_the_event_loop_free_for_other_requests(
+    monkeypatch: pytest.MonkeyPatch, entrypoint: str
+):
+    loop_ran: Final = threading.Event()
+    loop_ran_during_scan: Final[list[bool]] = []
+
+    def slow_scan(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        loop_ran_during_scan.append(loop_ran.wait(timeout=2))
+        return frozenset({(AWS_KEY, "AWS Access Key")})
+
+    monkeypatch.setattr(secret_detection, "_scan_lines", slow_scan)
+    guardrail: Final = _guardrail()
+    data: Final = {"messages": [{"role": "user", "content": f"my key is {AWS_KEY}"}], "metadata": {}}
+    run: Final = (
+        guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type="completion"
+        )
+        if entrypoint == "pre_call_hook"
+        else guardrail.apply_guardrail(
+            inputs={"texts": [f"my key is {AWS_KEY}"]}, request_data=data, input_type="request"
+        )
+    )
+    scan: Final = asyncio.create_task(run)
+    await asyncio.sleep(0)
+    loop_ran.set()
+    result: Final = await scan
+
+    assert loop_ran_during_scan == [True]
+    redacted: Final = data["messages"][0]["content"] if entrypoint == "pre_call_hook" else result["texts"][0]
+    assert redacted == "my key is [REDACTED]"
+    assert _recorded(data)["masked_entity_count"] == {"AWS Access Key": 1}
 
 
 def test_proxied_traffic_stays_on_native_hooks():

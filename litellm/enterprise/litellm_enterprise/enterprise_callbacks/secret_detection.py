@@ -11,18 +11,21 @@ import sys
 sys.path.insert(
     0, os.path.abspath("../..")
 )  # Adds the parent directory to the system path
+import asyncio
 import configparser
 import contextlib
+import contextvars
 import hashlib
 import itertools
 import json
 import re
 import tempfile
 from collections import OrderedDict
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from functools import partial
-from typing import TYPE_CHECKING, ClassVar, Final, Literal, Optional
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, Optional, TypeVar
 
 from pydantic import JsonValue, TypeAdapter
 
@@ -55,6 +58,18 @@ GUARDRAIL_PROVIDER = "hide-secrets"
 _masked_entity_count: ContextVar[Optional[dict[str, int]]] = ContextVar(
     "hide_secrets_masked_entity_count", default=None
 )
+
+# detect-secrets keeps the active plugins in process-wide settings that every scan rewrites, so scans run one at
+# a time on this thread, off the event loop.
+_scan_executor: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hide-secrets-scan")
+
+_T = TypeVar("_T")
+
+
+async def _run_scan(scan: Callable[[], _T]) -> _T:
+    context: Final = contextvars.copy_context()
+    return await asyncio.get_running_loop().run_in_executor(_scan_executor, context.run, scan)
+
 
 _custom_plugins_path = "file://" + os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "secrets_plugins"
@@ -729,7 +744,16 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         if not texts or not any(texts):
             return inputs
         _masked_entity_count.set({})
-        return {**inputs, "texts": [self.redact_text(text) for text in texts]}
+        return {**inputs, "texts": await _run_scan(lambda: [self.redact_text(text) for text in texts])}
+
+    def _redact_request(self, data: dict[str, object], *, skip_tool_message: bool) -> int:
+        return walk_user_text(
+            data,
+            self.redact_text,
+            self.redact_tool_payload,
+            skip_tool_message=skip_tool_message,
+            visit_json=self.redact_json_input,
+        ) + self._redact_prompt(data)
 
     def _redact_prompt(self, data: dict[str, object]) -> int:
         """Redact ``data["prompt"]`` (the text-completion shape, which
@@ -767,13 +791,9 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         _masked_entity_count.set({})
 
         # Covers multimodal list content + Responses-API input.
-        inspected = walk_user_text(
-            data,
-            self.redact_text,
-            self.redact_tool_payload,
-            skip_tool_message=effective_skip_tool_message_for_guardrail(self),
-            visit_json=self.redact_json_input,
-        ) + self._redact_prompt(data)
+        inspected: Final = await _run_scan(
+            partial(self._redact_request, data, skip_tool_message=effective_skip_tool_message_for_guardrail(self))
+        )
 
         if inspected == 0:
             # Image-only, empty-text, and unsupported payloads inspected
