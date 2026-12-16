@@ -3,7 +3,6 @@ import {
   expect,
   type APIRequestContext,
   type Locator,
-  type Page as PlaywrightPage,
 } from "@playwright/test";
 import { ADMIN_STORAGE_PATH } from "../../constants";
 import { Page } from "../../fixtures/pages";
@@ -103,13 +102,6 @@ const centerY = async (locator: Locator): Promise<number> => {
 const offCenterBy = async (inner: Locator, outer: Locator): Promise<number> =>
   Math.abs((await centerY(inner)) - (await centerY(outer)));
 
-const dismissSearchHint = async (page: PlaywrightPage): Promise<void> => {
-  const dismiss = page.getByRole("button", { name: "Dismiss search hint" });
-  if (await dismiss.isVisible()) {
-    await dismiss.click();
-  }
-};
-
 test.describe("Decisions playground Response header", () => {
   test.use({
     storageState: ADMIN_STORAGE_PATH,
@@ -120,6 +112,9 @@ test.describe("Decisions playground Response header", () => {
     page,
     decisionsModel,
   }) => {
+    await page.addInitScript(() =>
+      window.localStorage.removeItem("litellmCommandPaletteHintSeen"),
+    );
     await navigateToPage(page, Page.LlmPlayground);
     await page.getByRole("tab", { name: /Decisions/ }).click();
 
@@ -143,7 +138,9 @@ test.describe("Decisions playground Response header", () => {
     await page
       .getByRole("option", { name: decisionsModel, exact: true })
       .click();
-    await dismissSearchHint(page);
+    await expect(
+      page.getByRole("button", { name: "Dismiss search hint" }),
+    ).toBeVisible();
     await page.getByRole("button", { name: "Send", exact: true }).click();
 
     const usage = header.getByText("12 in / 3 out");

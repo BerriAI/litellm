@@ -421,6 +421,18 @@ async def test_generate_content_adapter_logs_router_model_group(
     assert "grok-group" in success_payloads.model_groups
 
 
+@pytest.mark.parametrize("model", ["bytez/openai/gpt-4o", "oci/cohere.command-r-plus"])
+def test_generate_content_adapter_omits_default_usage_option_for_unsupported_providers(model: str) -> None:
+    kwargs = GenerateContentToCompletionHandler._prepare_completion_kwargs(
+        model=model,
+        contents=[{"role": "user", "parts": [{"text": "Hello"}]}],
+        stream=True,
+    )
+
+    assert kwargs["stream"] is True
+    assert "stream_options" not in kwargs
+
+
 @pytest.mark.parametrize(
     ("stream", "requested_stream_options", "expected_stream_options"),
     [

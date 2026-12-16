@@ -148,7 +148,8 @@ def test_user_api_key_auth_opens_a_datadog_span_for_accepted_and_rejected_keys(t
     report = json.loads(result.stdout.strip().splitlines()[-1])
     assert report["outcomes"] == ["accepted", "rejected"]
     auth_span = "litellm.proxy.auth.user_api_key_auth.user_api_key_auth"
-    assert [span for span in report["spans"] if span == auth_span] == [auth_span, auth_span]
+    common_checks_span = "litellm.proxy.auth.user_api_key_auth._run_centralized_common_checks"
+    assert report["spans"] == [auth_span, common_checks_span, auth_span]
 
 
 _VIDEO_ID: Final = encode_video_id_with_provider(video_id="video_raw", provider="openai", model_id="sora-2")
