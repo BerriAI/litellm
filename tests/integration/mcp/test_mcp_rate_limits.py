@@ -309,10 +309,17 @@ SAMPLED_TOKENS: Final = 100_000
 class SamplingProvider:
     held: threading.Event
     release: threading.Event
+    refused: threading.Event
 
     def __call__(self, request: Request) -> Reply:
         if request.method == "GET":
             return Reply(body=b'{"object":"list","data":[]}')
+        if b"refuse" in request.body:
+            self.refused.set()
+            return Reply(
+                status=400,
+                body=b'{"error":{"message":"refused","type":"invalid_request_error","param":null,"code":null}}',
+            )
         hold: Final = b"hold" in request.body
         if hold:
             self.held.set()
@@ -364,7 +371,7 @@ def _sampled(response: httpx.Response) -> bool:
 def sampling_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SamplingRig]:
     assert os.environ.get("DATABASE_URL"), "This integration case requires disposable-database access"
     directory: Final = tmp_path_factory.mktemp("sampling-slot")
-    provider: Final = SamplingProvider(threading.Event(), threading.Event())
+    provider: Final = SamplingProvider(threading.Event(), threading.Event(), threading.Event())
     with (
         pytest.MonkeyPatch.context() as patch,
         owned_redis(directory) as redis,
@@ -466,17 +473,21 @@ def test_sampling_tool_calls_on_one_mcp_session_each_run_on_their_own_slot(
     eventually(lambda: sampling_rig.chat(key).status_code, lambda status: status == 200, seconds=20)
 
 
-def test_sampling_tool_call_gives_its_slot_back(sampling_rig: SamplingRig, scenario: Scenario) -> None:
+@pytest.mark.parametrize("sampling_succeeds", (True, False), ids=("sampled", "provider-refused"))
+def test_sampling_tool_call_gives_its_slot_back(
+    sampling_rig: SamplingRig, scenario: Scenario, sampling_succeeds: bool
+) -> None:
     key: Final = sampling_rig.key(scenario, max_parallel_requests=2)
-    sampled: Final = sampling_rig.sample(key, "once")
-    assert _sampled(sampled), sampled.text
+    sampled: Final = sampling_rig.sample(key, "once" if sampling_succeeds else "refuse")
+    assert _sampled(sampled) == sampling_succeeds, sampled.text
+    assert sampling_succeeds or sampling_rig.provider.refused.is_set(), sampled.text
 
-    def overlapping_pair() -> tuple[int, ...]:
-        with ThreadPoolExecutor(2) as pool:
-            calls: Final = tuple(pool.submit(sampling_rig.slow, key) for _ in range(2))
-            return tuple(call.result().status_code for call in calls)
+    def overlapping_three() -> tuple[int, ...]:
+        with ThreadPoolExecutor(3) as pool:
+            calls: Final = tuple(pool.submit(sampling_rig.slow, key) for _ in range(3))
+            return tuple(sorted(call.result().status_code for call in calls))
 
-    eventually(overlapping_pair, lambda statuses: statuses == (200, 200), seconds=20)
+    eventually(overlapping_three, lambda statuses: statuses == (200, 200, 429), seconds=20)
 
 
 def test_sampling_tokens_count_against_the_keys_tpm_limit(sampling_rig: SamplingRig, scenario: Scenario) -> None:
