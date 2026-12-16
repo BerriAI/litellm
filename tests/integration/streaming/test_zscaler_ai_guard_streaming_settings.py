@@ -25,7 +25,7 @@ Source: TypeAlias = Literal["yaml", "stored"]
 Variant: TypeAlias = Literal[
     "unset", "buffered", "buffered_nested", "end_only", "dense", "dense_word", "release", "background", "invalid"
 ]
-Action: TypeAlias = Literal["pass", "block", "late", "hold"]
+Action: TypeAlias = Literal["pass", "block", "late", "hold", "down"]
 
 ENDPOINTS: Final[tuple[Endpoint, ...]] = ("chat", "messages", "responses")
 SOURCES: Final[tuple[Source, ...]] = ("yaml", "stored")
@@ -42,9 +42,11 @@ MODELS: Final[Mapping[Endpoint, str]] = {
 GUARD_PATH: Final = "/v1/detection/execute-policy"
 SECRET: Final = "jane@example.com"
 BLOCKED: Final = "Content blocked by Zscaler AI Guard"
+UNREACHABLE: Final = "Zscaler AI Guard Error"
 RATE: Final = 5
 HOLD_SECONDS: Final = 8.0
 BUFFERED_BLOCK_STATUS: Final[Mapping[Endpoint, int]] = {"chat": 400, "messages": 400, "responses": 200}
+UNREACHABLE_STATUS: Final[Mapping[Endpoint, int]] = {"chat": 500, "messages": 500, "responses": 200}
 PIECES: Final = (
     f" {SECRET}",
     " is",
@@ -179,7 +181,7 @@ STREAMS: Final[Mapping[str, Callable[[str], tuple[bytes, ...]]]] = {
 }
 
 
-MARKER: Final = re.compile(r"zscaler-(?:pass|block|late|hold)-[0-9a-f]{32}")
+MARKER: Final = re.compile(r"zscaler-(?:pass|block|late|hold|down)-[0-9a-f]{32}")
 
 
 def _marker_in(text: str) -> str | None:
@@ -230,6 +232,8 @@ class AIGuardDouble:
         assert isinstance(policy, int), body
         with self.lock:
             self.scans.append(Scan(policy, string_value(body["direction"]), text, started_at, time.monotonic()))
+        if action == "down":
+            return Reply(drop_connection=True)
         verdict: Final[dict[str, JsonValue]] = {
             "statusCode": 200,
             "action": "BLOCK" if blocked else "ALLOW",
@@ -426,6 +430,22 @@ def test_buffer_until_moderated_keeps_flagged_text_from_the_client(
     assert buffered.content == "", buffered.response.text
     assert SECRET not in buffered.response.text, buffered.response.text
     assert BLOCKED in buffered.response.text, buffered.response.text
+    assert [scan.text for scan in buffered.scans] == [_full_text(buffered.marker)], buffered.scans
+
+
+@pytest.mark.parametrize("variant", ["buffered", "buffered_nested"])
+@pytest.mark.parametrize("source", SOURCES)
+@pytest.mark.parametrize("endpoint", ENDPOINTS)
+def test_buffer_until_moderated_sends_no_text_when_ai_guard_is_unreachable(
+    rig: Rig, endpoint: Endpoint, source: Source, variant: Variant
+) -> None:
+    unbuffered: Final = _stream(rig, endpoint, source, "unset", "down")
+    assert UNREACHABLE in unbuffered.response.text, unbuffered.response.text
+
+    buffered: Final = _stream(rig, endpoint, source, variant, "down", UNREACHABLE_STATUS[endpoint])
+    assert buffered.content == "", buffered.response.text
+    assert SECRET not in buffered.response.text, buffered.response.text
+    assert UNREACHABLE in buffered.response.text, buffered.response.text
     assert [scan.text for scan in buffered.scans] == [_full_text(buffered.marker)], buffered.scans
 
 
