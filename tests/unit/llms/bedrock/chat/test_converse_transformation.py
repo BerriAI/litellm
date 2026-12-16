@@ -20,6 +20,7 @@ from litellm import ModelResponse, Router, completion
 from litellm._logging import verbose_logger
 from litellm.constants import RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION
 from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
 from litellm.litellm_core_utils.prompt_templates.factory import (
     _bedrock_converse_messages_pt,
@@ -1915,6 +1916,25 @@ def test_map_openai_params_enforces_minimum_max_tokens_for_openai_compat_models(
     )
 
     assert optional_params["maxTokens"] == expected_max_tokens
+
+
+_BEDROCK_CONVERSE_OPENAI_GPT_IDS: Final = tuple(
+    key
+    for key, row in GetModelCostMap.loaded_model_cost_map().items()
+    if row.get("litellm_provider") == "bedrock_converse" and "openai.gpt-" in key
+)
+
+
+@pytest.mark.parametrize("model", _BEDROCK_CONVERSE_OPENAI_GPT_IDS)
+def test_every_bedrock_converse_openai_gpt_row_floors_max_tokens_except_gpt_oss(model: str):
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"max_tokens": 1},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert optional_params["maxTokens"] == (1 if "gpt-oss" in model else 16)
 
 
 @pytest.mark.parametrize(
