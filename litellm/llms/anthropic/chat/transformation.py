@@ -934,6 +934,78 @@ def _own_max_output_tokens(model: str) -> int | None:
         return None
 
 
+# Anthropic's request-wide limits for strict tool use. They are counted across every
+# strict tool plus the native structured-output schema (measured against the API in #51230).
+_MAX_STRICT_TOOLS: Final = 20
+_MAX_STRICT_OPTIONAL_PARAMETERS: Final = 24
+_MAX_STRICT_UNION_PARAMETERS: Final = 16
+
+
+def _strict_schema_parameter_counts(schema: object) -> tuple[int, int]:
+    """Count (optional, union-typed) parameters in a JSON schema, including nested objects."""
+    if not isinstance(schema, Mapping):
+        return 0, 0
+    optional = 0
+    union = 0
+    properties = schema.get("properties")
+    if isinstance(properties, Mapping):
+        required = schema.get("required")
+        required_names: Final = set(required) if isinstance(required, list) else set()
+        for name, prop in properties.items():
+            if name not in required_names:
+                optional += 1
+            if isinstance(prop, Mapping) and ("anyOf" in prop or isinstance(prop.get("type"), list)):
+                union += 1
+            nested_optional, nested_union = _strict_schema_parameter_counts(prop)
+            optional += nested_optional
+            union += nested_union
+    any_of = schema.get("anyOf")
+    nested_schemas: Final = [schema.get("items"), *(any_of if isinstance(any_of, list) else [])]
+    for nested in nested_schemas:
+        nested_optional, nested_union = _strict_schema_parameter_counts(nested)
+        optional += nested_optional
+        union += nested_union
+    return optional, union
+
+
+def _tools_within_strict_request_limits(
+    tools: list[AllAnthropicToolsValues], output_format: object
+) -> list[AllAnthropicToolsValues]:
+    """Drop ``strict`` from every tool when the request as a whole is over Anthropic's strict limits."""
+    strict_schemas: Final = [
+        tool.get("input_schema") for tool in tools if isinstance(tool, Mapping) and tool.get("strict") is True
+    ]
+    if not strict_schemas:
+        return tools
+    output_schema: Final = output_format.get("schema") if isinstance(output_format, Mapping) else None
+    counts: Final = [_strict_schema_parameter_counts(schema) for schema in (*strict_schemas, output_schema)]
+    optional_total: Final = sum(optional for optional, _ in counts)
+    union_total: Final = sum(union for _, union in counts)
+    if (
+        len(strict_schemas) <= _MAX_STRICT_TOOLS
+        and optional_total <= _MAX_STRICT_OPTIONAL_PARAMETERS
+        and union_total <= _MAX_STRICT_UNION_PARAMETERS
+    ):
+        return tools
+    litellm.verbose_logger.warning(
+        "litellm dropped `strict` from all %d strict tools because the request is over Anthropic's strict limits "
+        "(%d/%d strict tools, %d/%d optional parameters, %d/%d union-typed parameters, structured output included)",
+        len(strict_schemas),
+        len(strict_schemas),
+        _MAX_STRICT_TOOLS,
+        optional_total,
+        _MAX_STRICT_OPTIONAL_PARAMETERS,
+        union_total,
+        _MAX_STRICT_UNION_PARAMETERS,
+    )
+    return [
+        cast(AllAnthropicToolsValues, {key: value for key, value in tool.items() if key != "strict"})
+        if isinstance(tool, Mapping) and tool.get("strict") is True
+        else tool
+        for tool in tools
+    ]
+
+
 class AnthropicConfig(AnthropicModelInfo, BaseConfig):
     """
     Reference: https://docs.anthropic.com/claude/reference/messages_post
@@ -2254,7 +2326,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         When using tools in this way: - https://docs.anthropic.com/en/docs/build-with-claude/tool-use#json-mode
         - You usually want to provide a single tool
         - You should set tool_choice (see Forcing tool use) to instruct the model to explicitly use that tool
-        - Remember that the model will pass the input to the tool, so the name of the tool and description should be from the model’s perspective.
+        - Remember that the model will pass the input to the tool, so the name of the tool and description should be from the modelâ€™s perspective.
         """
 
         _tool: Final = self._create_json_tool_call_for_response_format(
@@ -2497,7 +2569,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 # "summary": "concise"}). The Responses->Chat parser keeps the
                 # full dict when `summary` is set (see #25359), so a dict here
                 # is the standard shape Otto/OpenAI-Responses-Bridge callers
-                # send. Coerce to the effort string before mapping — same
+                # send. Coerce to the effort string before mapping â€” same
                 # shape-tolerance the GPT-5 path already implements in
                 # `_normalize_reasoning_effort_for_chat_completion`.
                 effort_value = _requested_effort(requested_params[param])
@@ -2578,6 +2650,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             non_default_params=request_params, optional_params=optional_params
         )
 
+        if "tools" in optional_params:
+            optional_params["tools"] = _tools_within_strict_request_limits(
+                optional_params["tools"], optional_params.get("output_format")
+            )
         return optional_params
 
     def _create_json_tool_call_for_response_format(

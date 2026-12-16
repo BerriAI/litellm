@@ -13375,3 +13375,71 @@ async def test_strict_tool_schema_anthropic_cannot_enforce_is_sent_without_stric
         "dropped `strict` from tool check_code because Anthropic cannot enforce" in record.getMessage()
         for record in caplog.records
     )
+
+
+def _limit_schema(*, optional: int = 0, union: int = 0) -> dict[str, object]:
+    properties: dict[str, object] = {"id": {"type": "string"}}
+    properties.update({f"opt_{i}": {"type": "string"} for i in range(optional)})
+    properties.update({f"union_{i}": {"type": ["string", "null"]} for i in range(union)})
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": ["id", *(f"union_{i}" for i in range(union))],
+        "additionalProperties": False,
+    }
+
+
+def _limit_tool(name: str, schema: dict[str, object], *, strict: bool = True) -> dict[str, object]:
+    tool: dict[str, object] = {"name": name, "type": "custom", "input_schema": schema}
+    if strict:
+        tool["strict"] = True
+    return tool
+
+
+def _strict_flags(tools: list) -> list[bool]:
+    return [tool.get("strict") is True for tool in tools]
+
+
+@pytest.mark.parametrize(
+    ("tools", "output_format", "keeps_strict"),
+    [
+        pytest.param([_limit_tool(f"t{i}", _limit_schema()) for i in range(20)], None, True, id="20_strict_tools"),
+        pytest.param([_limit_tool(f"t{i}", _limit_schema()) for i in range(21)], None, False, id="21_strict_tools"),
+        pytest.param([_limit_tool("t", _limit_schema(optional=30))], None, False, id="30_optional_in_one_tool"),
+        pytest.param(
+            [_limit_tool("a", _limit_schema(optional=13)), _limit_tool("b", _limit_schema(optional=13))],
+            None,
+            False,
+            id="two_strict_tools_13_optional_each",
+        ),
+        pytest.param(
+            [_limit_tool("a", _limit_schema(optional=13)), _limit_tool("b", _limit_schema(optional=13), strict=False)],
+            None,
+            True,
+            id="one_strict_one_non_strict_13_optional_each",
+        ),
+        pytest.param(
+            [_limit_tool("a", _limit_schema(union=9)), _limit_tool("b", _limit_schema(union=9))],
+            None,
+            False,
+            id="two_strict_tools_9_union_each",
+        ),
+        pytest.param(
+            [_limit_tool("a", _limit_schema(optional=13))],
+            {"type": "json_schema", "schema": _limit_schema(optional=13)},
+            False,
+            id="strict_tool_plus_response_format_13_optional_each",
+        ),
+    ],
+)
+def test_strict_dropped_when_request_exceeds_anthropic_strict_limits(
+    tools: list, output_format: object, keeps_strict: bool
+) -> None:
+    from litellm.llms.anthropic.chat.transformation import _tools_within_strict_request_limits
+
+    result = _tools_within_strict_request_limits(tools, output_format)
+    if keeps_strict:
+        assert _strict_flags(result) == _strict_flags(tools)
+    else:
+        assert not any(_strict_flags(result))
+        assert [tool["name"] for tool in result] == [tool["name"] for tool in tools]
