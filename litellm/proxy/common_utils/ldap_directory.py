@@ -58,9 +58,6 @@ class DirectoryError:
     group_dn: str | None = None
 
 
-DirectoryResult: TypeAlias = tuple[DirectoryGroup | DirectoryError, ...] | DirectoryError
-
-
 @dataclass(frozen=True, slots=True)
 class _Dn:
     key: DnKey
@@ -101,6 +98,12 @@ class _Entry(BaseModel):
 
 
 _ENTRIES: Final = TypeAdapter(tuple[_Entry, ...])
+
+
+@dataclass(frozen=True, slots=True)
+class SelectedGroup:
+    dn: str
+    entry: _Entry
 
 
 class _PagedSearch(Protocol):
@@ -712,7 +715,13 @@ def _read_group(
     )
 
 
-def _read(client: LDAPConnection, settings: LDAPSyncSettings, stop: Event) -> DirectoryResult:
+def _read_order(settings: LDAPSyncSettings, entry: _Entry) -> tuple[bool, int]:
+    return bool(_member_options(settings, entry)), len(_values(entry, settings.member_attribute))
+
+
+def _select(
+    client: LDAPConnection, settings: LDAPSyncSettings, stop: Event
+) -> tuple[SelectedGroup | DirectoryError, ...] | DirectoryError:
     selected: Final = _skipping_references(
         _search_pages(
             client,
@@ -731,13 +740,18 @@ def _read(client: LDAPConnection, settings: LDAPSyncSettings, stop: Event) -> Di
     )
     if len(group_ids) != len(frozenset(group_ids)):
         return DirectoryError("LDAP group IDs are not unique within the selected groups")
-    lists: Final = MappingProxyType(
-        {
-            entry.dn: _group_members(client, settings, entry, stop)
-            for entry in selected
-            if not isinstance(_group_header(settings, entry), DirectoryError)
-        }
+    unnamed: Final = tuple(
+        header for entry in selected if isinstance(header := _group_header(settings, entry), DirectoryError)
     )
+    named: Final = (entry for entry in selected if not isinstance(_group_header(settings, entry), DirectoryError))
+    readable: Final = tuple(sorted(named, key=lambda entry: _read_order(settings, entry)))
+    return (*unnamed, *(SelectedGroup(entry.dn, entry) for entry in readable))
+
+
+def _read_selected(
+    client: LDAPConnection, settings: LDAPSyncSettings, group: SelectedGroup, stop: Event
+) -> DirectoryGroup | DirectoryError:
+    lists: Final = MappingProxyType({group.dn: _group_members(client, settings, group.entry, stop)})
     outcomes: Final = (
         _uid_outcomes(client, settings, lists, stop)
         if settings.member_attribute.lower() == "memberuid"
@@ -745,20 +759,20 @@ def _read(client: LDAPConnection, settings: LDAPSyncSettings, stop: Event) -> Di
     )
     if isinstance(outcomes, DirectoryError):
         return outcomes
-    groups: Final = tuple(_read_group(settings, entry, outcomes) for entry in selected)
+    read: Final = _read_group(settings, group.entry, outcomes)
     _check_cancelled(stop)
-    return groups
+    return read
 
 
 def _with_connection(
     settings: LDAPSyncSettings,
-    connection: LDAPConnection | None,
+    connect: Callable[[LDAPSyncSettings], LDAPConnection],
     stop: Event,
     action: Callable[[LDAPConnection], _T],
 ) -> _T | DirectoryError:
     try:
         _check_cancelled(stop)
-        client: Final = connection if connection is not None else open_ldap_connection(settings)
+        client: Final = connect(settings)
         try:
             _ = client.open()
             _check_cancelled(stop)
@@ -775,11 +789,23 @@ def _with_connection(
         return DirectoryError(f"LDAP read failed ({type(exc).__name__})")
 
 
-def read_directory(
-    settings: LDAPSyncSettings, connection: LDAPConnection | None = None, stop: Event | None = None
-) -> DirectoryResult:
-    cancellation: Final = stop if stop is not None else Event()
-    return _with_connection(settings, connection, cancellation, lambda client: _read(client, settings, cancellation))
+def select_groups(
+    settings: LDAPSyncSettings, connect: Callable[[LDAPSyncSettings], LDAPConnection], stop: Event
+) -> tuple[SelectedGroup | DirectoryError, ...] | DirectoryError:
+    """The groups the filter selects, in read order: whole member lists from shortest to longest, then ranged ones."""
+    return _with_connection(settings, connect, stop, lambda client: _select(client, settings, stop))
+
+
+def read_group(
+    settings: LDAPSyncSettings,
+    group: SelectedGroup,
+    connect: Callable[[LDAPSyncSettings], LDAPConnection],
+    stop: Event,
+) -> DirectoryGroup | DirectoryError:
+    read: Final = _with_connection(
+        settings, connect, stop, lambda client: _read_selected(client, settings, group, stop)
+    )
+    return DirectoryError(read.reason, group.dn) if isinstance(read, DirectoryError) else read
 
 
 def _matching_dns(
@@ -801,13 +827,9 @@ def users_matching(
     settings: LDAPSyncSettings,
     required_filter: str,
     dns: Sequence[str],
-    connection: LDAPConnection | None = None,
-    stop: Event | None = None,
+    connect: Callable[[LDAPSyncSettings], LDAPConnection],
+    stop: Event,
 ) -> frozenset[str] | DirectoryError:
-    cancellation: Final = stop if stop is not None else Event()
     return _with_connection(
-        settings,
-        connection,
-        cancellation,
-        lambda client: _matching_dns(client, settings, required_filter, dns, cancellation),
+        settings, connect, stop, lambda client: _matching_dns(client, settings, required_filter, dns, stop)
     )

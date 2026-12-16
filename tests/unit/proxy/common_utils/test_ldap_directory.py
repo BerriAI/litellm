@@ -1,7 +1,8 @@
+import copy
 import re
 import ssl
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import chain
 from threading import Event
 from types import MappingProxyType
@@ -16,7 +17,8 @@ from litellm.proxy.common_utils.ldap_directory import (
     DirectoryGroup,
     DirectoryUser,
     open_ldap_connection,
-    read_directory,
+    read_group,
+    select_groups,
     users_matching,
 )
 from litellm.types.proxy.ldap_sync import LDAPSyncSettings
@@ -50,7 +52,16 @@ class Partial:
     entries: Sequence[Entry]
 
 
-Answer = int | Exception | Partial | Sequence[Entry]
+@dataclass(frozen=True)
+class Slow:
+    """An answer the server sends only once the test releases it, or after ten seconds."""
+
+    release: Event
+    answer: Sequence[Entry]
+    entered: Event = field(default_factory=Event)
+
+
+Answer = int | Exception | Partial | Slow | Sequence[Entry]
 
 
 def entry(dn: str, **attributes: object) -> Entry:
@@ -157,7 +168,8 @@ class Connection:
     """An in-process directory: the group search returns `selected`, other searches evaluate their filter over
     `directory` (whose schema holds only the object classes its entries carry) and end with a continuation reference
     for each of `references`, BASE reads of `member;range=...` answer from `ranges`, and entries carry only
-    requested attributes."""
+    requested attributes. Calling it opens a new session over the same directory, and every session records its
+    searches in one shared log."""
 
     def __init__(
         self,
@@ -180,21 +192,37 @@ class Connection:
         self.result_code = result_code
         self.result: Mapping[str, object] = {"result": result_code}
         self.response: object = ()
-        self.extend = self
-        self.standard = self
         self.searches: list[tuple[str, str, str]] = []  # mutable-ok: records every search the reader sent
-        self.closed = False
+        self.sessions: list[Connection] = []  # mutable-ok: records every session the reader opened
+        self.unbound = False
         self.tls_ok = tls_ok
         self.stop_after_search = stop_after_search
 
+    def __call__(self, settings: LDAPSyncSettings) -> "Connection":
+        session: Final = copy.copy(self)
+        self.sessions.append(session)
+        return session
+
+    @property
+    def closed(self) -> bool:
+        return bool(self.sessions) and all(session.unbound for session in self.sessions)
+
+    @property
+    def extend(self) -> "Connection":
+        return self
+
+    @property
+    def standard(self) -> "Connection":
+        return self
+
     def open(self) -> None:
-        self.closed = False
+        self.unbound = False
 
     def bind(self) -> bool:
         return True
 
     def unbind(self) -> bool:
-        self.closed = True
+        self.unbound = True
         return True
 
     def start_tls(self) -> bool:
@@ -209,6 +237,10 @@ class Connection:
         if isinstance(answer, Partial):
             self.result = {"result": answer.code}
             return answer.entries
+        if isinstance(answer, Slow):
+            answer.entered.set()
+            _ = answer.release.wait(10)
+            return self._answer(answer.answer)
         self.result = {"result": 0}
         return answer
 
@@ -265,18 +297,25 @@ def member_searches(connection: Connection, marker: str = "") -> list[str]:
     ]
 
 
+def read_directory(
+    settings: LDAPSyncSettings, connection: Connection, stop: Event | None = None
+) -> tuple[DirectoryGroup | DirectoryError, ...] | DirectoryError:
+    """Every selected group read one after another, ordered by group DN."""
+    cancellation: Final = stop if stop is not None else Event()
+    selected: Final = select_groups(settings, connection, cancellation)
+    if isinstance(selected, DirectoryError):
+        return selected
+    read: Final = (
+        group if isinstance(group, DirectoryError) else read_group(settings, group, connection, cancellation)
+        for group in selected
+    )
+    return tuple(sorted(read, key=lambda result: result.group_dn or ""))
+
+
 def test_direct_members_resolve_to_user_identities_and_connection_is_closed():
     connection: Final = Connection([group(member=[ALICE, BOB])], [person("alice"), person("bob")])
     assert read_directory(SETTINGS, connection) == (team("project-a", "alice", "bob"),)
     assert connection.closed
-
-
-def test_member_shared_by_groups_is_looked_up_once_per_snapshot():
-    connection: Final = Connection(
-        [group("project-a", member=[ALICE, BOB]), group("project-b", member=[ALICE])], [person("alice"), person("bob")]
-    )
-    assert read_directory(SETTINGS, connection) == (team("project-a", "alice", "bob"), team("project-b", "alice"))
-    assert len(member_searches(connection, "(uid=alice)")) == 1
 
 
 def test_deleted_member_entry_is_skipped_and_its_group_keeps_the_other_members():
@@ -336,13 +375,16 @@ def test_failed_member_search_fails_only_the_groups_that_needed_it(failure: Answ
     assert result[1:] == (team("project-b", "bob"), team("project-c"))
 
 
-def test_connection_failure_during_member_search_aborts_the_snapshot():
+def test_connection_failure_during_member_search_fails_only_the_group_being_read():
     connection: Final = Connection(
         [group("project-a", member=[ALICE]), group("project-b")],
         [person("alice")],
         failing={"(uid=alice)": LDAPSocketReceiveError("connection lost")},
     )
-    assert read_directory(SETTINGS, connection) == DirectoryError("LDAP read failed (LDAPSocketReceiveError)")
+    assert read_directory(SETTINGS, connection) == (
+        DirectoryError("LDAP read failed (LDAPSocketReceiveError)", group_dn("project-a")),
+        team("project-b"),
+    )
     assert connection.closed
 
 
@@ -582,14 +624,14 @@ def test_group_cycle_terminates_with_each_member_once():
 def test_group_reached_by_two_paths_is_read_once_even_when_spelled_differently():
     shared: Final = group_dn("shared")
     connection: Final = Connection(
-        [group("project-a", member=[group_dn("staff"), shared]), group("project-b", member=[shared])],
+        [group("project-a", member=[group_dn("staff"), shared])],
         [
             person("bob"),
             group("staff", member=["CN=Shared, OU=Groups,DC=Example,DC=Org"]),
             group("shared", member=[BOB]),
         ],
     )
-    assert read_directory(SETTINGS, connection) == (team("project-a", "bob"), team("project-b", "bob"))
+    assert read_directory(SETTINGS, connection) == (team("project-a", "bob"),)
     assert len(member_searches(connection, "(cn=shared)")) == 1
     assert member_searches(connection, "(CN=Shared)") == []
 
@@ -685,10 +727,8 @@ def test_failed_batch_is_not_masked_by_an_entry_a_later_batch_returned():
     )
     result: Final = read_directory(SETTINGS, connection)
     assert isinstance(result, tuple)
-    assert [item.group_dn for item in result if isinstance(item, DirectoryError)] == [
-        group_dn("project-a"),
-        group_dn("project-b"),
-    ]
+    assert [item.group_dn for item in result if isinstance(item, DirectoryError)] == [group_dn("project-a")]
+    assert result[1] == team("project-b", *later)
 
 
 DOMAIN_ROOT: Final = SETTINGS.model_copy(update={"user_search_base": "dc=example,dc=org"})
@@ -775,12 +815,12 @@ def test_users_matching_keeps_only_dns_the_server_side_filter_accepts():
     connection: Final = Connection(
         [], [person("alice", employeeType=["staff"]), person("bob", employeeType=["contractor"])]
     )
-    assert users_matching(SETTINGS, "(employeeType=staff)", (ALICE, BOB), connection) == frozenset({ALICE})
+    assert users_matching(SETTINGS, "(employeeType=staff)", (ALICE, BOB), connection, Event()) == frozenset({ALICE})
 
 
 def test_users_matching_reports_a_failed_search():
     connection: Final = Connection([], [person("alice")], failing={"(employeeType=staff)": 50})
-    assert users_matching(SETTINGS, "(employeeType=staff)", (ALICE,), connection) == DirectoryError(
+    assert users_matching(SETTINGS, "(employeeType=staff)", (ALICE,), connection, Event()) == DirectoryError(
         "LDAP member search did not complete successfully"
     )
 
@@ -875,7 +915,7 @@ def test_cancellation_after_a_member_search_stops_remaining_lookups_and_closes_c
         stop_after_search=cancellation,
     )
     result: Final = read_directory(SETTINGS, connection, cancellation)
-    assert isinstance(result, DirectoryError)
+    assert result == (DirectoryError("LDAP read failed (InterruptedError)", group_dn("project-a")),)
     assert len(member_searches(connection)) == 1
     assert connection.closed
 
