@@ -571,6 +571,33 @@ def test_codex_gets_names_with_dots_colons_or_ats_only_from_the_release_that_loa
     assert [line[: len(skip_note)] for line in skip_lines] == ([skip_note] if skip_note else [])
 
 
+@pytest.mark.parametrize(
+    ("codex_version", "codex_names"),
+    [
+        ("codex-cli 0.151.0\n", ["docs", "docs.wiki", "org/wiki", "wiki_all"]),
+        ("codex-cli 0.152.0\n", ["docs.wiki", "org/wiki"]),
+    ],
+)
+def test_a_codex_entry_whose_name_the_installed_codex_will_not_load_does_not_stand_in_for_the_gateway_server(
+    tools: _Tools, codex_version: str, codex_names: list[str]
+) -> None:
+    tools.codex.parent.mkdir()
+    tools.codex.write_text(
+        f'[mcp_servers."docs.wiki"]\nurl = "{GATEWAY}/wiki_all/mcp"\n\n'
+        f'[mcp_servers."org/wiki"]\nurl = "{GATEWAY}/docs/mcp"\n'
+    )
+
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_serving("wiki_all", "docs"),
+        codex_version=lambda: codex_version,
+        codex_login=_login_readable,
+    )
+
+    assert sorted(tools.codex_servers()) == codex_names
+
+
 def test_a_server_another_entry_already_points_at_is_not_added_again_under_its_gateway_name(
     tools: _Tools, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -79,7 +79,7 @@ class _CodexNames:
 _CODEX_NAMES: Final = _CodexNames(
     re.compile(r"[a-zA-Z0-9_-]+"), "letters, digits, _ and - (0.152.0 and newer also load . : and @)"
 )
-_CODEX_WIDE_NAMES: Final = _CodexNames(re.compile(r"[a-zA-Z0-9_:@.-]+"), "letters, digits and _ - . : @")
+_CODEX_WIDE_NAMES: Final = _CodexNames(re.compile(r"[a-zA-Z0-9_:@/.-]+"), "letters, digits and _ - . : @")
 
 _SERVER_LIST: Final = TypeAdapter(tuple[_ListedServer, ...])
 _TABLE_FIELDS: Final = TypeAdapter(dict[str, object])
@@ -234,11 +234,11 @@ def _existing_url(entry: object) -> str | None:
         return None
 
 
-def _sync(urls: Mapping[str, str], existing: Mapping[str, object]) -> McpSync:
+def _sync(urls: Mapping[str, str], existing: Mapping[str, object], owners: Mapping[str, object]) -> McpSync:
     """An entry is ours to refresh only while it points at the URL this run writes, and then only its url and
     `x-litellm-api-key` credential are. Every other entry, field and header stays the user's."""
     current: Final = {name: _existing_url(entry) for name, entry in existing.items()}
-    owner_of_url: Final = {url: name for name, url in current.items()}
+    owner_of_url: Final = {_existing_url(entry): name for name, entry in owners.items()}
     missing: Final = tuple(name for name in urls if name not in current)
     return McpSync(
         added=tuple(name for name in missing if urls[name] not in owner_of_url),
@@ -256,15 +256,16 @@ def _plan_claude(path: Path, urls: Mapping[str, str], credential: ClaudeCredenti
             f'{path} has a non-object "{_CLAUDE_SERVERS_KEY}" value, which this would discard. Fix or remove it, '
             "then retry."
         )
-    sync: Final = _sync(urls, servers)
+    sync: Final = _sync(urls, servers, servers)
     entries: Final = {name: _claude_entry(urls[name], credential, servers.get(name)) for name in sync.written}
     merged: Final = {**settings, _CLAUDE_SERVERS_KEY: {**servers, **entries}}
     return _Plan("Claude Code", path, sync, partial(write_claude_settings, path, merged))
 
 
-def _plan_codex(path: Path, urls: Mapping[str, str], credential: ClaudeCredential) -> _Plan:
+def _plan_codex(path: Path, urls: Mapping[str, str], credential: ClaudeCredential, names: _CodexNames) -> _Plan:
     document, servers = read_codex_section(path, _CODEX_SERVERS_KEY)
-    sync: Final = _sync(urls, servers)
+    loaded: Final = {name: entry for name, entry in servers.items() if names.pattern.fullmatch(name)}
+    sync: Final = _sync(urls, servers, loaded)
     tables: Final = {name: _codex_entry(urls[name], credential, servers.get(name)) for name in sync.written}
     updated: Final = with_codex_tables(document, _CODEX_SERVERS_KEY, tables)
     return _Plan("Codex", path, sync, partial(write_codex_settings, path, updated))
@@ -346,7 +347,11 @@ def _plans(
         )
     return (
         *((_plan_claude(claude_mcp_path(os.environ), urls, credential),) if claude else ()),
-        *((_plan_codex(codex_path, codex_urls, credential),) if codex_skipped is None and codex_urls else ()),
+        *(
+            (_plan_codex(codex_path, codex_urls, credential, codex_names),)
+            if codex_skipped is None and codex_urls
+            else ()
+        ),
     )
 
 
