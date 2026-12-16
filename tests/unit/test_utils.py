@@ -384,6 +384,54 @@ def test_get_model_info_falls_back_from_dated_snapshot_to_undated_entry(
 
 
 @pytest.mark.parametrize(
+    ("routed_model", "plain_model", "custom_llm_provider"),
+    [
+        ("openai/responses/gpt-4o", "openai/gpt-4o", None),
+        ("openai/chat_completions/gpt-4o", "openai/gpt-4o", None),
+        ("azure/responses/gpt-4o", "azure/gpt-4o", None),
+        ("responses/gpt-4o", "gpt-4o", "openai"),
+        ("responses/gpt-4o", "gpt-4o", "azure"),
+        ("openai/responses/gpt-4o-2024-08-06", "openai/gpt-4o-2024-08-06", None),
+    ],
+)
+def test_get_model_info_resolves_api_routing_prefixed_model_to_the_plain_model_row(
+    local_model_cost_map: None, routed_model: str, plain_model: str, custom_llm_provider: str | None
+) -> None:
+    plain_info: Final = litellm.get_model_info(model=plain_model, custom_llm_provider=custom_llm_provider)
+    routed_info: Final = litellm.get_model_info(model=routed_model, custom_llm_provider=custom_llm_provider)
+    assert plain_info["max_input_tokens"] is not None
+    assert plain_info["input_cost_per_token"] > 0
+    assert {**routed_info, "supported_openai_params": None} == {**plain_info, "supported_openai_params": None}
+
+
+def test_cost_per_token_prices_responses_routed_model_like_the_plain_model(local_model_cost_map: None) -> None:
+    plain_cost: Final = litellm.cost_per_token(model="openai/gpt-4o", prompt_tokens=1000, completion_tokens=1000)
+    routed_cost: Final = litellm.cost_per_token(
+        model="openai/responses/gpt-4o", prompt_tokens=1000, completion_tokens=1000
+    )
+    assert min(plain_cost) > 0
+    assert routed_cost == plain_cost
+
+
+def test_get_model_info_keeps_a_row_registered_under_the_responses_routed_name(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registered_name: Final = "openai/responses/my-private-model"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        registered_name,
+        {"litellm_provider": "openai", "mode": "responses", "max_input_tokens": 1234, "input_cost_per_token": 0.5},
+    )
+    info: Final = litellm.get_model_info(model=registered_name)
+    assert (info["key"], info["max_input_tokens"], info["input_cost_per_token"]) == (registered_name, 1234, 0.5)
+
+
+def test_get_model_info_still_raises_for_an_unmapped_responses_routed_model(local_model_cost_map: None) -> None:
+    with pytest.raises(litellm.utils.ModelNotMappedError):
+        litellm.get_model_info(model="openai/responses/not-a-mapped-model")
+
+
+@pytest.mark.parametrize(
     ("model", "custom_llm_provider", "expected_key"),
     [
         ("gpt-4o-2024-08-06", "openai", "gpt-4o-2024-08-06"),

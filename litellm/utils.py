@@ -7795,7 +7795,33 @@ def _strip_mantle_region_prefix(model: str) -> str:
     return split_mantle_region_prefix(model)[1]
 
 
+_API_ROUTING_PREFIXES: Final = ("responses/", "chat_completions/")
+_PROVIDERS_WITH_OWN_ROUTING_PREFIX_STRIP: Final = frozenset(("bedrock", "bedrock_converse"))
+
+
+def _strip_api_routing_prefix(model: str, custom_llm_provider: str | None) -> str:
+    if not any(prefix in model for prefix in _API_ROUTING_PREFIXES):
+        return model
+    provider: Final = custom_llm_provider or model.split("/", 1)[0]
+    if provider in _PROVIDERS_WITH_OWN_ROUTING_PREFIX_STRIP:
+        return model
+    provider_prefix: Final = f"{provider}/" if model.startswith(f"{provider}/") else ""
+    provider_local_model: Final = model[len(provider_prefix) :]
+    routing_prefix: Final = next(
+        (prefix for prefix in _API_ROUTING_PREFIXES if provider_local_model.startswith(prefix)), ""
+    )
+    return provider_prefix + provider_local_model[len(routing_prefix) :]
+
+
 def get_potential_model_names(model: str, custom_llm_provider: str | None) -> PotentialModelNamesAndCustomLLMProvider:
+    return _potential_model_names_for_plain_model(
+        _strip_api_routing_prefix(model, custom_llm_provider), custom_llm_provider
+    )
+
+
+def _potential_model_names_for_plain_model(
+    model: str, custom_llm_provider: str | None
+) -> PotentialModelNamesAndCustomLLMProvider:
     if custom_llm_provider is None:
         # Get custom_llm_provider
         try:
