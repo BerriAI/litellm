@@ -471,7 +471,7 @@ pub struct AttemptError {
     /// One of `_should_run_cooldown_logic`'s per-caller exits holds (`_is_per_user_provider_request`
     /// or a per-user Copilot deployment): the failure is counted but never cools the deployment.
     pub caller_scoped: bool,
-    pub pod: Option<FailedPod>,
+    pub pod: Option<Arc<FailedPod>>,
     /// The exception has no `status_code` (Python's status `""`): `_is_cooldown_required` holds
     /// no cooldown for it, unlike a status the host could not read, which cools down as a 500.
     pub status_absent: bool,

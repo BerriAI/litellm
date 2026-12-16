@@ -1434,9 +1434,11 @@ pub(crate) fn attempt_outcome(outcome: &Bound<'_, PyDict>) -> PyResult<Result<u6
     failure.billed_response_tokens = item::<u32>(outcome, "billed_response_tokens")?.unwrap_or(0);
     failure.caller_scoped = item::<bool>(outcome, "caller_scoped")?.unwrap_or(false);
     let siblings = item::<Vec<String>>(outcome, "pod_siblings")?.unwrap_or_default();
-    failure.pod = item::<String>(outcome, "pod")?.map(|id| FailedPod {
-        id: id.into(),
-        siblings: siblings.into(),
+    failure.pod = item::<String>(outcome, "pod")?.map(|id| {
+        Arc::new(FailedPod {
+            id: id.into(),
+            siblings: siblings.into(),
+        })
     });
     failure.classes = item::<Vec<String>>(outcome, "classes")?
         .unwrap_or_default()

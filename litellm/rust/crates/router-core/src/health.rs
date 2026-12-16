@@ -1265,10 +1265,10 @@ mod tests {
 
     fn pod_failure(kind: FailureKind, status: u16, siblings: &[&str]) -> AttemptError {
         let mut failure = failed(kind, status);
-        failure.pod = Some(FailedPod {
+        failure.pod = Some(Arc::new(FailedPod {
             id: POD.into(),
             siblings: siblings.iter().map(|id| (*id).to_owned()).collect(),
-        });
+        }));
         failure
     }
 

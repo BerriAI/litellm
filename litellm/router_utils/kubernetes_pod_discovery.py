@@ -95,13 +95,14 @@ class PodScope(TypedDict, total=False):
 
 @dataclass(frozen=True, slots=True)
 class KubernetesPod:
+    deployment_id: str
     service_host: str
     port: int | None
     ip: str
 
     @property
     def counter_id(self) -> str:
-        return f"kubernetes_pod:{self.service_host}:{self.port}:{self.ip}"
+        return f"kubernetes_pod:{self.deployment_id}:{self.service_host}:{self.port}:{self.ip}"
 
 
 def _retry_count_from_metadata(metadata: object) -> int | None:
@@ -209,7 +210,14 @@ class KubernetesPodDiscovery:
             if not picks_pod:
                 return deployment
         return self._deployment_with_cached_ip(
-            deployment, deployment_mapping, key, url, now, session_id, retry_count, self._cooled_ips_sync(key)
+            deployment,
+            deployment_mapping,
+            key,
+            url,
+            now,
+            session_id,
+            retry_count,
+            self._cooled_ips_sync(key, _deployment_id(deployment_mapping)),
         )
 
     async def async_resolve_deployment(
@@ -240,7 +248,14 @@ class KubernetesPodDiscovery:
             if not picks_pod:
                 return deployment
         return self._deployment_with_cached_ip(
-            deployment, deployment_mapping, key, url, now, session_id, retry_count, await self._async_cooled_ips(key)
+            deployment,
+            deployment_mapping,
+            key,
+            url,
+            now,
+            session_id,
+            retry_count,
+            await self._async_cooled_ips(key, _deployment_id(deployment_mapping)),
         )
 
     async def async_lookup_pods(self, deployment: object) -> KubernetesPodLookup | None:
@@ -257,21 +272,22 @@ class KubernetesPodDiscovery:
 
     def pod_for_call(self, deployment: object, call_litellm_params: object) -> KubernetesPod | None:
         eligible: Final = self._eligible(deployment)
-        if eligible is None or not isinstance(call_litellm_params, Mapping):
+        if self._cooldowns is None or eligible is None or not isinstance(call_litellm_params, Mapping):
             return None
         call_api_base: Final = _CALL_PARAMS_ADAPTER.validate_python(call_litellm_params).get("api_base")
         if not isinstance(call_api_base, str):
             return None
-        _, (host, port), _ = eligible
+        _, (host, port), mapping = eligible
+        deployment_id: Final = _deployment_id(mapping)
         try:
             pod_ip: Final = httpx.URL(call_api_base).host
         except httpx.InvalidURL:
             return None
         with self._lock:
             cached: Final = self._cache.get((host, port))
-        if cached is None or pod_ip not in cached.ips:
+        if deployment_id is None or cached is None or pod_ip not in cached.ips:
             return None
-        return KubernetesPod(service_host=host, port=port, ip=pod_ip)
+        return KubernetesPod(deployment_id=deployment_id, service_host=host, port=port, ip=pod_ip)
 
     def pod_scope(self, pod: KubernetesPod) -> PodScope:
         key: Final = (pod.service_host, pod.port)
@@ -281,20 +297,23 @@ class KubernetesPodDiscovery:
         reachable: Final = tuple(ip for ip in sibling_ips if not self._proxy_bypasses_only_service_host(key, ip))
         return {"pod": pod.counter_id, "pod_siblings": tuple(replace(pod, ip=ip).counter_id for ip in reachable)}
 
-    def _cached_pods(self, key: _CacheKey) -> Mapping[str, str]:
+    def _cached_pods(self, key: _CacheKey, deployment_id: str | None) -> Mapping[str, str]:
+        if deployment_id is None:
+            return MappingProxyType({})
         with self._lock:
             cached: Final = self._cache.get(key)
         ips: Final = () if cached is None else cached.ips
-        return MappingProxyType({KubernetesPod(service_host=key[0], port=key[1], ip=ip).counter_id: ip for ip in ips})
+        host, port = key
+        return MappingProxyType({KubernetesPod(deployment_id, host, port, ip).counter_id: ip for ip in ips})
 
-    def _cooled_ips_sync(self, key: _CacheKey) -> frozenset[str]:
-        pods: Final = self._cached_pods(key)
+    def _cooled_ips_sync(self, key: _CacheKey, deployment_id: str | None) -> frozenset[str]:
+        pods: Final = self._cached_pods(key, deployment_id)
         if self._cooldowns is None or not pods:
             return frozenset()
         return _cooled_ips(pods, self._cooldowns.active_sync(tuple(pods)))
 
-    async def _async_cooled_ips(self, key: _CacheKey) -> frozenset[str]:
-        pods: Final = self._cached_pods(key)
+    async def _async_cooled_ips(self, key: _CacheKey, deployment_id: str | None) -> frozenset[str]:
+        pods: Final = self._cached_pods(key, deployment_id)
         if self._cooldowns is None or not pods:
             return frozenset()
         return _cooled_ips(pods, await self._cooldowns.active(tuple(pods), batch=Batch.NONE))
@@ -337,7 +356,9 @@ class KubernetesPodDiscovery:
         if candidates is None:
             return resolved, None
         url, key, mapping, session, ranked, retry = candidates
-        ips: Final = ranked if session is None else _live_ips(ranked, self._cooled_ips_sync(key))
+        ips: Final = (
+            ranked if session is None else _live_ips(ranked, self._cooled_ips_sync(key, _deployment_id(mapping)))
+        )
         try:
             reservation: Final = self.pod_sessions.reserve(str(key), session, ips, retry, attempt, redis)
         except Exception as error:  # noqa: BLE001  # Redis is optional for serving a request
@@ -363,7 +384,9 @@ class KubernetesPodDiscovery:
         if candidates is None:
             return resolved, None
         url, key, mapping, session, ranked, retry = candidates
-        ips: Final = ranked if session is None else _live_ips(ranked, await self._async_cooled_ips(key))
+        ips: Final = (
+            ranked if session is None else _live_ips(ranked, await self._async_cooled_ips(key, _deployment_id(mapping)))
+        )
         pending: Final = (
             asyncio.create_task(self.pod_sessions.async_reserve(str(key), session, ips, retry, attempt, redis))
             if redis is not None
@@ -744,6 +767,12 @@ def _session_pick(ranked: tuple[str, ...], retry: int, cooled: frozenset[str]) -
     start: Final = retry % len(ranked)
     rotated: Final = ranked[start:] + ranked[:start]
     return next((ip for ip in rotated if ip not in cooled), rotated[0])
+
+
+def _deployment_id(deployment: Mapping[str, object]) -> str | None:
+    model_info: Final = as_str_mapping(deployment.get("model_info"))
+    deployment_id: Final = None if model_info is None else model_info.get("id")
+    return deployment_id if isinstance(deployment_id, str) else None
 
 
 def _live_ips(ips: tuple[str, ...], cooled: frozenset[str]) -> tuple[str, ...]:

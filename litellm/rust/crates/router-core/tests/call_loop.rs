@@ -1215,10 +1215,10 @@ fn pod_failure(status: u16) -> AttemptError {
         FailureKind::ServiceUnavailable
     };
     let mut failure = AttemptError::new(kind, Some(status));
-    failure.pod = Some(FailedPod {
+    failure.pod = Some(Arc::new(FailedPod {
         id: POD.into(),
         siblings: ["kubernetes_pod:vllm:8000:10.0.0.4".to_owned()].into(),
-    });
+    }));
     failure
 }
 

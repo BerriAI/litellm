@@ -3690,18 +3690,18 @@ async def test_logged_pod_429_takes_only_that_pod_out(monkeypatch: pytest.Monkey
     assert cooled_deployments == []
 
 
-def _pod_id(ip: str) -> str:
-    return KubernetesPod(service_host=_SERVICE_HOST, port=8000, ip=ip).counter_id
+def _pod_id(ip: str, deployment_id: str = "registered-id") -> str:
+    return KubernetesPod(deployment_id=deployment_id, service_host=_SERVICE_HOST, port=8000, ip=ip).counter_id
 
 
 def _shared_cooldowns() -> RouterCooldownStore:
     return RouterCooldownStore(connect(None).router_cooldowns())
 
 
-def _cool_pods(cooldowns: RouterCooldownStore, *ips: str, started: float) -> None:
+def _cool_pods(cooldowns: RouterCooldownStore, *ips: str, started: float, deployment_id: str = "registered-id") -> None:
     for ip in ips:
         cooldowns.put(
-            _pod_id(ip),
+            _pod_id(ip, deployment_id),
             {"exception_received": "rate limited", "status_code": "429", "timestamp": started, "cooldown_time": 5.0},
             5.0,
         )
@@ -3760,6 +3760,22 @@ async def test_async_round_robin_skips_a_pod_cooling_in_the_shared_store(monkeyp
         "10.0.0.3",
     ]
     assert {_pod_routing(deployment)["pod_count"] for deployment in resolved} == {3}
+
+
+def test_a_pod_cooling_for_one_deployment_stays_in_rotation_for_another_deployment_on_the_same_service(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_sync_dns(monkeypatch, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+    cooldowns: Final = _shared_cooldowns()
+    discovery: Final = KubernetesPodDiscovery(proxy_environment=_empty_proxy_environment, cooldowns=cooldowns)
+    _cool_pods(cooldowns, "10.0.0.3", started=time.time(), deployment_id="adapter-a")
+
+    def hosts(deployment_id: str) -> tuple[str, ...]:
+        deployment: Final = _deployment_with(_deployment(), deployment_id)
+        return tuple(httpx.URL(_api_base(discovery.resolve_deployment(deployment))).host for _ in range(3))
+
+    assert "10.0.0.3" not in hosts("adapter-a")
+    assert "10.0.0.3" in hosts("adapter-b")
 
 
 def test_every_pod_cooled_keeps_rotating_over_all_pods(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3823,7 +3839,9 @@ def test_pod_scope_names_only_the_siblings_a_request_can_reach(monkeypatch: pyte
     )
     _ = discovery.resolve_deployment(_deployment())
 
-    assert discovery.pod_scope(KubernetesPod(service_host=_SERVICE_HOST, port=8000, ip="10.0.0.3")) == {
+    pod: Final = KubernetesPod(deployment_id="registered-id", service_host=_SERVICE_HOST, port=8000, ip="10.0.0.3")
+
+    assert discovery.pod_scope(pod) == {
         "pod": _pod_id("10.0.0.3"),
         "pod_siblings": (_pod_id("10.0.0.1"),),
     }
@@ -3835,7 +3853,12 @@ def test_pod_scope_names_only_the_siblings_a_request_can_reach(monkeypatch: pyte
         (
             _deployment(),
             {"api_base": "http://10.0.0.2:8000/v1"},
-            KubernetesPod(service_host=_SERVICE_HOST, port=8000, ip="10.0.0.2"),
+            KubernetesPod(deployment_id="registered-id", service_host=_SERVICE_HOST, port=8000, ip="10.0.0.2"),
+        ),
+        (
+            {**_deployment(), "model_info": {}},
+            {"api_base": "http://10.0.0.2:8000/v1"},
+            None,
         ),
         (_deployment(), {"api_base": _SERVICE_URL}, None),
         (_deployment(), {"api_base": "http://10.0.0.9:8000/v1"}, None),
@@ -3844,7 +3867,16 @@ def test_pod_scope_names_only_the_siblings_a_request_can_reach(monkeypatch: pyte
         (_deployment(), {"api_base": "http://10.0.0.2:port/v1"}, None),
         (_deployment(), None, None),
     ],
-    ids=("discovered-pod", "service-url", "unknown-ip", "discovery-off", "no-api-base", "invalid-url", "no-params"),
+    ids=(
+        "discovered-pod",
+        "no-deployment-id",
+        "service-url",
+        "unknown-ip",
+        "discovery-off",
+        "no-api-base",
+        "invalid-url",
+        "no-params",
+    ),
 )
 def test_pod_for_call_names_only_a_discovered_pod_of_a_discovery_deployment(
     monkeypatch: pytest.MonkeyPatch,
@@ -3853,7 +3885,27 @@ def test_pod_for_call_names_only_a_discovered_pod_of_a_discovery_deployment(
     expected: KubernetesPod | None,
 ) -> None:
     _stub_sync_dns(monkeypatch, "10.0.0.1", "10.0.0.2")
-    discovery: Final = KubernetesPodDiscovery(clock=lambda: 0.0, proxy_environment=_empty_proxy_environment)
+    discovery: Final = KubernetesPodDiscovery(
+        clock=lambda: 0.0, proxy_environment=_empty_proxy_environment, cooldowns=_shared_cooldowns()
+    )
     _ = discovery.resolve_deployment(_deployment())
 
     assert discovery.pod_for_call(deployment, call_litellm_params) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_pod_429_cools_the_deployment_when_the_assigned_discovery_has_no_shared_cooldown_store(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_async_three_pod_dns(monkeypatch)
+    _clear_proxy_environment(monkeypatch)
+    with respx.mock(assert_all_called=False) as respx_mock:
+        respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(side_effect=_failing_pods(429, "10.0.0.3"))
+        respx_mock.post(f"{_PLAIN_URL}/chat/completions").mock(return_value=httpx.Response(200, json=_CHAT_RESPONSE))
+        router: Final = _pods_and_plain_router()
+        router.kubernetes_pod_discovery = KubernetesPodDiscovery(proxy_environment=_empty_proxy_environment)
+
+        await _send_chats(router, "gpu-model", 3)
+        cooled_deployments: Final = await async_get_cooldown_deployments(RoutingContext(router), parent_otel_span=None)
+
+    assert cooled_deployments == ["pods"]
