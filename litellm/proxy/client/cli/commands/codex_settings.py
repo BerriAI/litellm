@@ -97,8 +97,12 @@ def _snapshot(document: TOMLDocument, path: str) -> str | None:
     return tomlkit.dumps(MappingProxyType({"value": values[key]}))
 
 
+def _canonical(document: TOMLDocument) -> str:
+    return json.dumps(document, sort_keys=True, default=str)
+
+
 def _fingerprint(value: str | None) -> str:
-    normalized: Final = "missing" if value is None else json.dumps(tomlkit.parse(value), sort_keys=True, default=str)
+    normalized: Final = "missing" if value is None else _canonical(tomlkit.parse(value))
     return hashlib.sha256(normalized.encode()).hexdigest()
 
 
@@ -190,7 +194,6 @@ def _commit(path: Path, staged: str | None, commit: Callable[[str, str], None]) 
 
 
 def read_codex_section(settings_path: Path, section: str) -> tuple[TOMLDocument, Mapping[str, object]]:
-    """The parsed settings and the tables already under `section`, refusing a section that is not a table."""
     document: Final = _read(settings_path)
     found: Final = _mapping(document).get(section)
     parent: Final = _table(found)
@@ -199,7 +202,7 @@ def read_codex_section(settings_path: Path, section: str) -> tuple[TOMLDocument,
     return document, (_mapping(parent) if parent is not None else _EMPTY)
 
 
-def _with_tables(document: TOMLDocument, section: str, tables: Mapping[str, Mapping[str, object]]) -> TOMLDocument:
+def _set_tables(document: TOMLDocument, section: str, tables: Mapping[str, Mapping[str, object]]) -> TOMLDocument:
     existing: Final = document.as_string()
     if section not in document:
         appended: Final = tomlkit.dumps(MappingProxyType({section: dict(tables)})) + "\n"
@@ -213,17 +216,27 @@ def _with_tables(document: TOMLDocument, section: str, tables: Mapping[str, Mapp
     return updated
 
 
-def write_codex_section(
-    settings_path: Path,
-    document: TOMLDocument,
-    section: str,
-    tables: Mapping[str, Mapping[str, object]],
-    *,
-    commit: Callable[[str, str], None] = commit_staged_json,
+def with_codex_tables(document: TOMLDocument, section: str, tables: Mapping[str, Mapping[str, object]]) -> TOMLDocument:
+    """Refuses an inline or dotted-key `section`, whose text tomlkit writes reads back as something else."""
+    refusal: Final = (
+        f"Codex {section} is written in a form this cannot update in place; no settings were changed. "
+        f"Write each entry as its own [{section}.<name>] table, then retry."
+    )
+    try:
+        updated: Final = _set_tables(document, section, tables)
+        landed: Final = tomlkit.parse(updated.as_string())
+    except TOMLKitError as error:
+        raise CodexSettingsError(refusal) from error
+    if _canonical(landed) != _canonical(updated):
+        raise CodexSettingsError(refusal)
+    return updated
+
+
+def write_codex_settings(
+    settings_path: Path, document: TOMLDocument, *, commit: Callable[[str, str], None] = commit_staged_json
 ) -> None:
-    """Set each named table under `section` and land the file in one step, leaving the rest of it as written."""
     target: Final = settings_path.resolve()
-    staged: Final = _stage_settings(target, _with_tables(document, section, tables))
+    staged: Final = _stage_settings(target, document)
     try:
         commit(staged, str(target))
     except OSError as error:

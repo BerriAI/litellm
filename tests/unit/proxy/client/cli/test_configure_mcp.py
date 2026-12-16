@@ -160,6 +160,37 @@ def test_a_rerun_adds_a_server_granted_since_and_moves_its_own_entries_to_the_ne
     assert VIRTUAL_KEY not in tools.claude.read_text() and VIRTUAL_KEY not in tools.codex.read_text()
 
 
+def test_a_refresh_keeps_the_users_own_settings_and_headers_and_drops_only_the_old_credential(tools: _Tools) -> None:
+    url: Final = f"{GATEWAY}/github/mcp"
+    byok: Final = {"x-mcp-github-authorization": "Bearer user-github-token"}
+    stale: Final = {"X-LiteLLM-API-Key": f"Bearer {VIRTUAL_KEY}"}
+    claude_entry: Final = {**_static("github"), "headers": {**stale, **byok}, "timeout": 30}
+    tools.claude.write_text(json.dumps({"mcpServers": {"github": claude_entry}}))
+    tools.codex.parent.mkdir()
+    tools.codex.write_text(
+        f'[mcp_servers.github]\nurl = "{url}"\nenabled = false\ntool_timeout_sec = 99\n'
+        f'http_headers = {{ "X-LiteLLM-API-Key" = "Bearer {VIRTUAL_KEY}", '
+        f'x-mcp-github-authorization = "{byok["x-mcp-github-authorization"]}" }}\n'
+    )
+
+    configure_mcp_servers(_context(base_url_explicit=False), _logged_in(), get=_serving("github"), helper=_lite_helper)
+
+    command: Final = f"{LITE} --base-url {GATEWAY} auth print-token --mcp-headers"
+    assert tools.claude_servers() == {
+        "github": {"type": "http", "url": url, "headersHelper": command, "headers": byok, "timeout": 30}
+    }
+    assert tools.codex_servers() == {
+        "github": {
+            "url": url,
+            "http_headers_helper": command,
+            "http_headers": byok,
+            "enabled": False,
+            "tool_timeout_sec": 99,
+        }
+    }
+    assert VIRTUAL_KEY not in tools.claude.read_text() and VIRTUAL_KEY not in tools.codex.read_text()
+
+
 def test_a_rerun_never_removes_a_server_the_gateway_stopped_listing(tools: _Tools) -> None:
     configure_mcp_servers(_context(api_key=VIRTUAL_KEY), FakeSecretVault(), get=_serving("github", "jira"))
 
@@ -270,7 +301,7 @@ def test_codex_entries_are_added_as_one_block_each_and_a_refresh_replaces_the_bl
     )
 
 
-@pytest.mark.parametrize("before", ["", 'model = "gpt-codex" # keep me\n'])
+@pytest.mark.parametrize("before", ["", 'model = "gpt-codex" # keep me\n', "ratio = nan\n"])
 def test_the_first_codex_entry_goes_after_whatever_the_file_already_holds(tools: _Tools, before: str) -> None:
     tools.codex.parent.mkdir()
     tools.codex.write_text(before)
@@ -295,7 +326,15 @@ def test_a_claude_file_this_cannot_merge_into_is_refused_and_nothing_is_written(
     assert not tools.codex.exists()
 
 
-@pytest.mark.parametrize("content", ["[mcp_servers\n", 'mcp_servers = "none"\n'])
+@pytest.mark.parametrize(
+    "content",
+    [
+        "[mcp_servers\n",
+        'mcp_servers = "none"\n',
+        'mcp_servers = { local = { command = "npx" } }\n',
+        'mcp_servers.local.command = "npx"\nmodel = "gpt-codex"\n',
+    ],
+)
 def test_a_codex_file_this_cannot_merge_into_is_refused_before_claude_code_is_written(
     tools: _Tools, content: str
 ) -> None:

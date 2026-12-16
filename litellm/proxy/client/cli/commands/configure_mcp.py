@@ -1,15 +1,10 @@
-"""`lite configure mcp`: write the gateway MCP servers a caller can reach into Claude Code and Codex.
-
-An explicit virtual key lands in each entry as a static header. A stored `lite login` is never written:
-its entries run `lite auth print-token --mcp-headers`, so the key each tool sends follows the login.
-"""
-
 import os
 import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from functools import partial
+from functools import partial, reduce
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 from urllib.parse import quote
 
@@ -17,6 +12,7 @@ import click
 import requests
 import tomlkit
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
+from tomlkit.items import InlineTable
 
 from litellm.litellm_core_utils.cli_keyring import SecretVault
 from litellm.types.llms.base_model import LiteLLMBaseModel
@@ -38,17 +34,19 @@ from .codex_settings import (
     codex_is_at_least,
     read_codex_section,
     require_safe_codex,
-    write_codex_section,
+    with_codex_tables,
+    write_codex_settings,
 )
 from .config import get_config_value
 from .configure_profiles import settings_path_for
 from .configure_setup import ConnectionSettings, resolve_credential
-from .pi import ListingFailure, PiSyncError
+from .pi import ListingFailure, PiSyncError, get_listing
 
 _CLAUDE_SERVERS_KEY: Final = "mcpServers"
 _CODEX_SERVERS_KEY: Final = "mcp_servers"
+_CLAUDE_OWNED: Final = frozenset(("type", "url", "headers", "headersHelper"))
+_CODEX_OWNED: Final = frozenset(("url", "http_headers", "http_headers_helper"))
 _HELPER_MIN_CODEX: Final = (0, 148, 0)
-_REJECTED_STATUSES: Final = frozenset((401, 403))
 _GET_WITHOUT_REDIRECTS: Final = partial(requests.get, allow_redirects=False)
 
 
@@ -66,6 +64,7 @@ class _ExistingEntry(LiteLLMBaseModel):
 
 
 _SERVER_LIST: Final = TypeAdapter(tuple[_ListedServer, ...])
+_TABLE_FIELDS: Final = TypeAdapter(dict[str, object])
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,7 +87,6 @@ class _Plan:
 
 
 def claude_mcp_path(environ: Mapping[str, str]) -> Path:
-    """Where Claude Code keeps user-scope `mcpServers`: `.claude.json` in CLAUDE_CONFIG_DIR when set, else in home."""
     config_dir: Final = claude_settings_path(environ).parent if environ.get(CLAUDE_CONFIG_DIR_ENV) else Path.home()
     return config_dir / ".claude.json"
 
@@ -99,17 +97,9 @@ def fetch_mcp_server_names(
     *,
     get: Callable[..., requests.Response] = _GET_WITHOUT_REDIRECTS,
 ) -> tuple[str, ...] | PiSyncError:
-    """The names the gateway serves this caller's MCP servers under, alias first as its `/<name>/mcp` route resolves."""
-    try:
-        response: Final = get(f"{gateway}/v1/mcp/server", headers={"Authorization": f"Bearer {api_key}"}, timeout=10)
-    except requests.RequestException as error:
-        return PiSyncError(f"Could not list MCP servers from the proxy: {error}", kind=ListingFailure.UNREACHABLE)
-    if response.status_code != 200:
-        return PiSyncError(
-            f"The proxy returned HTTP {response.status_code} for /v1/mcp/server.",
-            response.status_code,
-            ListingFailure.REJECTED if response.status_code in _REJECTED_STATUSES else ListingFailure.OTHER,
-        )
+    response: Final = get_listing(gateway, "/v1/mcp/server", "MCP servers", api_key, get=get)
+    if isinstance(response, PiSyncError):
+        return response
     try:
         listed: Final = _SERVER_LIST.validate_python(response.json())
     except (ValueError, ValidationError) as error:
@@ -128,7 +118,6 @@ def _listing_error(gateway: str, error: PiSyncError, credential: ClaudeCredentia
 
 
 def _stored_login(settings: ConnectionSettings, vault: SecretVault) -> tuple[str, str]:
-    """The gateway and key of the stored `lite login`, used only for the gateway it was issued for."""
     login: Final = load_token(vault=vault)
     issued_for: Final = login.get("base_url") if login is not None else None
     pinned: Final = settings.base_url_explicit or bool(get_config_value("base_url"))
@@ -158,20 +147,56 @@ def _helper_credential(gateway: str, helper: Callable[[str], ApiKeyHelper | None
     return ApiKeyHelper(f"{found.command} {MCP_HEADERS_FLAG}")
 
 
-def _claude_entry(url: str, credential: ClaudeCredential) -> JsonValue:
+def _claude_entry(url: str, credential: ClaudeCredential, existing: JsonValue) -> JsonValue:
+    theirs: Final[Mapping[str, JsonValue]] = existing if isinstance(existing, dict) else MappingProxyType({})
+    headers: Final = theirs.get("headers")
+    other_headers: Final[Mapping[str, JsonValue]] = (
+        {name: value for name, value in headers.items() if name.lower() != MCP_API_KEY_HEADER}
+        if isinstance(headers, dict)
+        else MappingProxyType({})
+    )
+    kept: Final = {key: value for key, value in theirs.items() if key not in _CLAUDE_OWNED}
     match credential:
         case StaticToken(token=token):
-            return {"type": "http", "url": url, "headers": {MCP_API_KEY_HEADER: f"Bearer {token}"}}
+            return {
+                "type": "http",
+                "url": url,
+                "headers": {**other_headers, MCP_API_KEY_HEADER: f"Bearer {token}"},
+                **kept,
+            }
+        case ApiKeyHelper(command=command) if other_headers:
+            return {"type": "http", "url": url, "headersHelper": command, "headers": {**other_headers}, **kept}
         case ApiKeyHelper(command=command):
-            return {"type": "http", "url": url, "headersHelper": command}
+            return {"type": "http", "url": url, "headersHelper": command, **kept}
 
 
-def _codex_entry(url: str, credential: ClaudeCredential) -> Mapping[str, object]:
+def _table_fields(value: object) -> Mapping[str, object]:
+    try:
+        return _TABLE_FIELDS.validate_python(value)
+    except ValidationError:
+        return MappingProxyType({})
+
+
+def _inline_table(values: Mapping[str, object]) -> InlineTable:
+    return reduce(lambda table, item: table.append(*item), values.items(), tomlkit.inline_table())
+
+
+def _codex_entry(url: str, credential: ClaudeCredential, existing: object) -> Mapping[str, object]:
+    theirs: Final = _table_fields(existing)
+    other_headers: Final = {
+        name: value
+        for name, value in _table_fields(theirs.get("http_headers")).items()
+        if name.lower() != MCP_API_KEY_HEADER
+    }
+    kept: Final = {key: value for key, value in theirs.items() if key not in _CODEX_OWNED}
     match credential:
         case StaticToken(token=token):
-            return {"url": url, "http_headers": tomlkit.inline_table().append(MCP_API_KEY_HEADER, f"Bearer {token}")}
+            headers: Final = _inline_table({**other_headers, MCP_API_KEY_HEADER: f"Bearer {token}"})
+            return {"url": url, "http_headers": headers, **kept}
+        case ApiKeyHelper(command=command) if other_headers:
+            return {"url": url, "http_headers_helper": command, "http_headers": _inline_table(other_headers), **kept}
         case ApiKeyHelper(command=command):
-            return {"url": url, "http_headers_helper": command}
+            return {"url": url, "http_headers_helper": command, **kept}
 
 
 def _existing_url(entry: object) -> str | None:
@@ -182,7 +207,8 @@ def _existing_url(entry: object) -> str | None:
 
 
 def _sync(urls: Mapping[str, str], existing: Mapping[str, object]) -> McpSync:
-    """An entry is ours to refresh only while it still points at the URL this run writes; any other is the user's."""
+    """An entry is ours to refresh only while it points at the URL this run writes, and then only its url and
+    `x-litellm-api-key` credential are. Every other entry, field and header stays the user's."""
     current: Final = {name: _existing_url(entry) for name, entry in existing.items()}
     return McpSync(
         added=tuple(name for name in urls if name not in current),
@@ -200,7 +226,7 @@ def _plan_claude(path: Path, urls: Mapping[str, str], credential: ClaudeCredenti
             "then retry."
         )
     sync: Final = _sync(urls, servers)
-    entries: Final = {name: _claude_entry(urls[name], credential) for name in sync.written}
+    entries: Final = {name: _claude_entry(urls[name], credential, servers.get(name)) for name in sync.written}
     merged: Final = {**settings, _CLAUDE_SERVERS_KEY: {**servers, **entries}}
     return _Plan("Claude Code", path, sync, partial(write_claude_settings, path, merged))
 
@@ -208,8 +234,9 @@ def _plan_claude(path: Path, urls: Mapping[str, str], credential: ClaudeCredenti
 def _plan_codex(path: Path, urls: Mapping[str, str], credential: ClaudeCredential) -> _Plan:
     document, servers = read_codex_section(path, _CODEX_SERVERS_KEY)
     sync: Final = _sync(urls, servers)
-    tables: Final = {name: _codex_entry(urls[name], credential) for name in sync.written}
-    return _Plan("Codex", path, sync, partial(write_codex_section, path, document, _CODEX_SERVERS_KEY, tables))
+    tables: Final = {name: _codex_entry(urls[name], credential, servers.get(name)) for name in sync.written}
+    updated: Final = with_codex_tables(document, _CODEX_SERVERS_KEY, tables)
+    return _Plan("Codex", path, sync, partial(write_codex_settings, path, updated))
 
 
 def _codex_refusal(credential: ClaudeCredential) -> str | None:
