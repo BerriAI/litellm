@@ -376,28 +376,51 @@ def _fail_unexpectedly(request: httpx.Request) -> httpx.Response:
     raise RuntimeError("a bug in the lookup")
 
 
+def _aws_error(status: int, error_type: str) -> Callable[[httpx.Request], httpx.Response]:
+    return lambda request: httpx.Response(
+        status, headers={"x-amzn-ErrorType": error_type}, json={"message": "answered by AWS"}, request=request
+    )
+
+
+def _aws_error_body(status: int, error_type: str) -> Callable[[httpx.Request], httpx.Response]:
+    return _respond(status, json.dumps({"__type": error_type, "message": "answered by AWS"}).encode())
+
+
+ACCESS_DENIED_HEADER: Final = "AccessDeniedException:http://internal.amazon.com/coral/com.amazon.bedrock/"
+TEN_YEARS: Final = 10 * 365 * 24 * 60 * 60
+
+
 @pytest.mark.parametrize(
-    ("answer", "wait_seconds"),
+    "answer",
     [
-        pytest.param(_raise(httpx.ReadTimeout), 60, id="timeout"),
-        pytest.param(_raise(httpx.ConnectError), 60, id="transport_error"),
-        pytest.param(_respond(429, b"{}"), 60, id="throttled"),
-        pytest.param(_respond(503, b"{}"), 60, id="unavailable"),
-        pytest.param(_respond(403, b"{}"), 5 * 60, id="access_denied"),
-        pytest.param(_respond(404, b"{}"), 5 * 60, id="not_found"),
-        pytest.param(_respond(200, b"<html>"), 5 * 60, id="not_a_profile"),
-        pytest.param(_undecodable_body, 5 * 60, id="undecodable_body"),
+        pytest.param(_raise(httpx.ReadTimeout), id="timeout"),
+        pytest.param(_raise(httpx.ConnectError), id="transport_error"),
+        pytest.param(_undecodable_body, id="undecodable_body"),
+        pytest.param(_respond(408, b"{}"), id="request_timeout"),
+        pytest.param(_respond(429, b"{}"), id="throttled"),
+        pytest.param(_respond(500, b"{}"), id="server_error"),
+        pytest.param(_respond(503, b"{}"), id="unavailable"),
+        pytest.param(
+            _aws_error(403, "ExpiredTokenException:http://internal.amazon.com/coral/com.amazon.coral.service/"),
+            id="expired_token_header",
+        ),
+        pytest.param(
+            _aws_error_body(403, "com.amazon.coral.service#UnrecognizedClientException"),
+            id="unrecognized_client_body",
+        ),
+        pytest.param(_aws_error(403, "InvalidSignatureException"), id="invalid_signature_header"),
     ],
 )
 def test_failed_lookup_is_refreshed_in_the_background_once_its_wait_is_up_and_not_before(
-    answer: Callable[[httpx.Request], httpx.Response], wait_seconds: int
+    answer: Callable[[httpx.Request], httpx.Response], caplog: pytest.LogCaptureFixture
 ) -> None:
     worker: Final = _worker(answer, _control_plane())
 
-    worker.resolve()
-    inside_the_wait: Final = worker.resolve_at(wait_seconds - 1)
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        worker.resolve()
+    inside_the_wait: Final = worker.resolve_at(59)
     submitted_inside_the_wait: Final = len(worker.refreshes.pending)
-    once_due: Final = worker.resolve_at(wait_seconds + 1)
+    once_due: Final = worker.resolve_at(61)
     submitted_once_due: Final = len(worker.refreshes.pending)
     gets_on_request_threads: Final = worker.control_plane.call_count
     worker.refreshes.run_pending()
@@ -406,6 +429,75 @@ def test_failed_lookup_is_refreshed_in_the_background_once_its_wait_is_up_and_no
     assert (once_due, submitted_once_due, gets_on_request_threads) == (None, 1, 1)
     assert worker.resolve() == HAIKU_5_5
     assert worker.control_plane.call_count == 2
+    (warning,) = _warnings(caplog)
+    assert "again in 60 seconds" in warning
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        pytest.param(
+            _aws_error(403, ACCESS_DENIED_HEADER), "HTTP 403 AccessDeniedException", id="access_denied_header"
+        ),
+        pytest.param(
+            _aws_error_body(403, "com.amazon.coral.service#AccessDeniedException"),
+            "HTTP 403 AccessDeniedException",
+            id="access_denied_body",
+        ),
+        pytest.param(_respond(403, b'{"message":"not authorized"}'), "HTTP 403", id="untyped_403"),
+        pytest.param(_respond(403, b"<html>Forbidden</html>"), "HTTP 403", id="403_without_a_json_body"),
+        pytest.param(
+            _aws_error(404, "ResourceNotFoundException"), "HTTP 404 ResourceNotFoundException", id="not_found"
+        ),
+        pytest.param(_aws_error(400, "ValidationException"), "HTTP 400 ValidationException", id="malformed_arn"),
+        pytest.param(_respond(200, b"<html>"), "the response body is not an inference profile", id="not_a_profile"),
+        pytest.param(_respond(200, b'{"models": []}'), "the profile lists no foundation model", id="no_models"),
+    ],
+)
+def test_lookup_whose_answer_a_retry_cannot_change_is_made_once_and_never_again(
+    answer: Callable[[httpx.Request], httpx.Response], reason: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    worker: Final = _worker(answer, _control_plane())
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        answers: Final = tuple(worker.resolve_at(now) for now in (0, 61, 301, TEN_YEARS))
+
+    assert answers == (None, None, None, None)
+    assert (worker.control_plane.call_count, worker.refreshes.pending) == (1, [])
+    (warning,) = _warnings(caplog)
+    assert f"({reason})" in warning
+    assert "until the proxy restarts" in warning
+
+
+def test_lookup_that_could_not_resolve_credentials_is_retried_once_the_transient_wait_is_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker: Final = _worker(_control_plane())
+
+    def resolve_at(now: float) -> str | None:
+        worker.clock.now = now
+        return foundation_model_behind_profile(
+            HAIKU_PROFILE_ARN,
+            {},
+            client=worker.client,
+            lookups=worker.lookups,
+            refreshes=worker.refreshes,
+            clock=worker.clock,
+        )
+
+    without_credentials: Final = resolve_at(0)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", ACCESS_KEY)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", SECRET_KEY)
+    inside_the_wait: Final = resolve_at(59)
+    submitted_inside_the_wait: Final = len(worker.refreshes.pending)
+    once_due: Final = resolve_at(61)
+    submitted_once_due: Final = len(worker.refreshes.pending)
+    worker.refreshes.run_pending()
+
+    assert (without_credentials, inside_the_wait, submitted_inside_the_wait) == (None, None, 0)
+    assert (once_due, submitted_once_due) == (None, 1)
+    assert resolve_at(62) == HAIKU_5_5
+    assert worker.control_plane.call_count == 1
 
 
 class _ReadTogether:
@@ -498,14 +590,16 @@ def test_refresh_warns_again_only_when_the_failure_changes(caplog: pytest.LogCap
 
     with caplog.at_level(logging.WARNING, logger="LiteLLM"):
         worker.resolve()
-        for due_at in (61, 122):
+        for due_at in (61, 122, TEN_YEARS):
             worker.resolve_at(due_at)
             worker.refreshes.run_pending()
 
     assert worker.control_plane.call_count == 3
     first, second = _warnings(caplog)
     assert "(HTTP 503)" in first
+    assert "again in 60 seconds" in first
     assert "(HTTP 403)" in second
+    assert "until the proxy restarts" in second
 
 
 def test_due_request_still_answers_once_the_refresh_pool_has_shut_down() -> None:
@@ -796,7 +890,10 @@ def test_each_credential_keeps_its_own_retry_schedule_until_one_of_them_finds_th
     profile: Final = _respond(200, json.dumps(PROFILES[HAIKU_PROFILE_ARN]).encode())
     control_plane: Final = Mock(
         side_effect=_answers_by_access_key(
-            {DENIED_ACCESS_KEY: (_respond(403, b"{}"), profile), ACCESS_KEY: (_respond(503, b"{}"),) * 2}
+            {
+                DENIED_ACCESS_KEY: (_aws_error(403, ACCESS_DENIED_HEADER),),
+                ACCESS_KEY: (_respond(503, b"{}"), _respond(503, b"{}"), profile),
+            }
         )
     )
     client: Final = _client(control_plane)
@@ -818,21 +915,11 @@ def test_each_credential_keeps_its_own_retry_schedule_until_one_of_them_finds_th
         return started
 
     first_answers: Final = (resolve_at(0, DENIED_KEYS), resolve_at(0, STATIC_KEYS))
-    started_inside_both_waits: Final = refreshes_started_at(59)
-    started_once_the_throttled_wait_is_up: Final = refreshes_started_at(61)
-    started_inside_both_waits_again: Final = refreshes_started_at(119)
-    denied_refresh_once_its_wait_is_up: Final = resolve_at(301, DENIED_KEYS)
-    started_once_the_denied_wait_is_up: Final = len(refreshes.pending)
-    refreshes.run_pending()
+    started_by_due_time: Final = tuple(refreshes_started_at(now) for now in (59, 61, 119, TEN_YEARS))
 
     assert first_answers == (None, None)
-    assert (started_inside_both_waits, started_once_the_throttled_wait_is_up, started_inside_both_waits_again) == (
-        0,
-        1,
-        0,
-    )
-    assert (denied_refresh_once_its_wait_is_up, started_once_the_denied_wait_is_up) == (None, 1)
-    assert (resolve_at(301, STATIC_KEYS), resolve_at(301, DENIED_KEYS), refreshes.pending) == (
+    assert started_by_due_time == (0, 1, 0, 1)
+    assert (resolve_at(TEN_YEARS, STATIC_KEYS), resolve_at(TEN_YEARS, DENIED_KEYS), refreshes.pending) == (
         HAIKU_5_5,
         HAIKU_5_5,
         [],
@@ -841,8 +928,38 @@ def test_each_credential_keeps_its_own_retry_schedule_until_one_of_them_finds_th
         DENIED_ACCESS_KEY,
         ACCESS_KEY,
         ACCESS_KEY,
-        DENIED_ACCESS_KEY,
+        ACCESS_KEY,
     ]
+
+
+def test_denied_credentials_past_the_old_cache_cap_are_each_looked_up_once_and_never_again() -> None:
+    control_plane: Final = Mock(side_effect=_aws_error(403, ACCESS_DENIED_HEADER))
+    client: Final = _client(control_plane)
+    clock: Final = _Clock()
+    refreshes: Final = _Refreshes()
+    per_user_credentials: Final = tuple(
+        {"aws_access_key_id": f"AKIAUSER{user:012d}", "aws_secret_access_key": SECRET_KEY} for user in range(250)
+    )
+
+    def pass_at(now: float) -> tuple[str | None, ...]:
+        clock.now = now
+        return tuple(
+            foundation_model_behind_profile(
+                HAIKU_PROFILE_ARN, credentials, client=client, refreshes=refreshes, clock=clock
+            )
+            for credentials in per_user_credentials
+        )
+
+    first_pass: Final = pass_at(0)
+    lookups_in_the_first_pass: Final = control_plane.call_count
+    second_pass: Final = pass_at(TEN_YEARS)
+
+    assert first_pass == second_pass == (None,) * len(per_user_credentials)
+    assert (lookups_in_the_first_pass, control_plane.call_count, refreshes.pending) == (
+        len(per_user_credentials),
+        len(per_user_credentials),
+        [],
+    )
 
 
 @pytest.mark.parametrize("filler", ["failed", "pending"])
@@ -1120,7 +1237,7 @@ def test_anything_but_an_application_profile_arn_resolves_nothing_without_a_requ
 
 
 @pytest.mark.parametrize(
-    ("model", "custom_llm_provider", "base_model", "asks_for_thinking", "looks_up"),
+    ("model", "custom_llm_provider", "base_model", "asks_for_thinking_or_effort", "looks_up"),
     [
         (f"converse/{HAIKU_PROFILE_ARN}", "bedrock", None, True, True),
         (HAIKU_PROFILE_ARN, "bedrock", None, True, True),
@@ -1144,15 +1261,15 @@ def test_anything_but_an_application_profile_arn_resolves_nothing_without_a_requ
         "other_provider",
     ],
 )
-def test_only_a_converse_profile_arn_without_base_model_that_asks_for_thinking_is_looked_up(
-    model: str, custom_llm_provider: str, base_model: str | None, asks_for_thinking: bool, looks_up: bool
+def test_only_a_converse_profile_arn_without_base_model_that_asks_for_thinking_or_effort_is_looked_up(
+    model: str, custom_llm_provider: str, base_model: str | None, asks_for_thinking_or_effort: bool, looks_up: bool
 ) -> None:
     assert (
         needs_application_profile_lookup(
             model,
             custom_llm_provider=custom_llm_provider,
             base_model=base_model,
-            asks_for_thinking=asks_for_thinking,
+            asks_for_thinking_or_effort=asks_for_thinking_or_effort,
         )
         is looks_up
     )
@@ -1296,8 +1413,16 @@ def test_profile_arn_thinking_shape_holds_sync_async_and_streamed(
     assert bedrock.lookups.call_count == 1
 
 
-def test_async_completion_looks_up_a_profile_off_the_request_threads_and_sends_the_adaptive_shape(
-    router: respx.MockRouter,
+@pytest.mark.parametrize(
+    "thinking_params",
+    [
+        pytest.param({"reasoning_effort": "high"}, id="reasoning_effort"),
+        pytest.param({"output_config": {"effort": "high"}}, id="output_config_effort"),
+        pytest.param({"extra_body": {"output_config": {"effort": "high"}}}, id="extra_body_output_config_effort"),
+    ],
+)
+def test_async_completion_looks_up_a_profile_off_the_request_threads_and_sends_the_fields_of_the_model_it_fronts(
+    router: respx.MockRouter, thinking_params: Mapping[str, object]
 ) -> None:
     release: Final = threading.Event()
 
@@ -1314,7 +1439,7 @@ def test_async_completion_looks_up_a_profile_off_the_request_threads_and_sends_t
                 messages=[{"role": "user", "content": "hi"}],
                 max_tokens=4096,
                 aws_region_name=PROFILE_REGION,
-                reasoning_effort="high",
+                **thinking_params,
                 **STATIC_KEYS,
             )
         )
@@ -1327,10 +1452,34 @@ def test_async_completion_looks_up_a_profile_off_the_request_threads_and_sends_t
         return bedrock
 
     bedrock: Final = asyncio.run(complete_beside_an_unrelated_job())
+    _complete(f"bedrock/converse/{HAIKU_5_5}", asynchronous=True, **thinking_params)
 
-    (body,) = bedrock.converse_bodies()
-    assert _thinking_type(body) == "adaptive"
+    through_profile, through_model = bedrock.converse_bodies()
+    assert through_profile["additionalModelRequestFields"] == through_model["additionalModelRequestFields"]
+    assert _thinking_type(through_profile) != REJECTED_THINKING_TYPE[HAIKU_5_5]
     assert bedrock.lookups.call_count == 1
+
+
+@pytest.mark.parametrize("mock_response", ["hi", ""], ids=["text", "empty_text"])
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_mocked_request_on_a_profile_arn_returns_the_mock_without_calling_aws(
+    router: respx.MockRouter, asynchronous: bool, mock_response: str
+) -> None:
+    bedrock: Final = _bedrock(router, _control_plane())
+    request: Final = {
+        "model": f"bedrock/converse/{HAIKU_PROFILE_ARN}",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 4096,
+        "aws_region_name": PROFILE_REGION,
+        "reasoning_effort": "high",
+        "mock_response": mock_response,
+        **STATIC_KEYS,
+    }
+
+    response: Final = asyncio.run(litellm.acompletion(**request)) if asynchronous else litellm.completion(**request)
+
+    assert response.choices[0].message.content == mock_response
+    assert (bedrock.lookups.call_count, bedrock.converse.call_count) == (0, 0)
 
 
 def test_async_request_with_an_invalid_provider_param_gets_the_sync_error_and_makes_no_lookup(
@@ -1489,10 +1638,17 @@ def test_role_sessions_tagged_from_the_caller_share_the_model_the_first_permitte
     assert [_signing_access_key(call.request) for call in bedrock.lookups.calls] == [DENIED_ACCESS_KEY, ACCESS_KEY]
 
 
+_JSON_OUTPUT_FORMAT: Final = {
+    "type": "json_schema",
+    "schema": {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]},
+}
+
+
 @pytest.mark.parametrize(
     "params",
     [
         pytest.param({}, id="no_thinking_asked"),
+        pytest.param({"output_config": {"format": _JSON_OUTPUT_FORMAT}}, id="output_config_without_effort"),
         pytest.param({"base_model": HAIKU_5_5, "reasoning_effort": "high"}, id="configured_base_model"),
         pytest.param(
             {"model_info": {"base_model": HAIKU_5_5}, "reasoning_effort": "high"}, id="model_info_base_model"
@@ -1506,7 +1662,7 @@ def test_request_that_needs_no_lookup_makes_none(router: respx.MockRouter, param
 
     assert bedrock.lookups.call_count == 0
     (body,) = bedrock.converse_bodies()
-    assert _thinking_type(body) == ("adaptive" if params else None)
+    assert _thinking_type(body) == ("adaptive" if "reasoning_effort" in params else None)
 
 
 @pytest.mark.parametrize("route", ["converse/", ""], ids=["converse_route", "bare_arn"])

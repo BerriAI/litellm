@@ -8114,8 +8114,22 @@ _SONNET_4_6_BEHIND_A_PROFILE: Final = (
 )
 
 
-def _sonnet_4_6_xhigh_request(respx_mock: respx.Router, model: str, **params: object) -> Mapping[str, object]:
-    respx_mock.get(host="bedrock.us-east-1.amazonaws.com").respond(
+_XHIGH_EFFORT: Final = (
+    pytest.param({"reasoning_effort": "xhigh"}, id="reasoning_effort"),
+    pytest.param({"output_config": {"effort": "xhigh"}}, id="output_config_effort"),
+    pytest.param({"extra_body": {"output_config": {"effort": "xhigh"}}}, id="extra_body_output_config_effort"),
+)
+_CONTROL_PLANE_HOST: Final = "bedrock.us-east-1.amazonaws.com"
+
+
+def _profile_lookups(respx_mock: respx.Router) -> int:
+    return sum(1 for call in respx_mock.calls if call.request.url.host == _CONTROL_PLANE_HOST)
+
+
+def _sonnet_4_6_xhigh_request(
+    respx_mock: respx.Router, model: str, effort: Mapping[str, object], **params: object
+) -> Mapping[str, object]:
+    respx_mock.get(host=_CONTROL_PLANE_HOST).respond(
         200,
         json={
             "inferenceProfileArn": _APPLICATION_INFERENCE_PROFILE_ARN,
@@ -8129,39 +8143,51 @@ def _sonnet_4_6_xhigh_request(respx_mock: respx.Router, model: str, **params: ob
         model=model,
         messages=[{"role": "user", "content": "hi"}],
         max_tokens=16000,
-        reasoning_effort="xhigh",
         aws_access_key_id="AKIAPROFILEKEY",
         aws_secret_access_key="profile-secret",
         aws_region_name="us-east-1",
         client=HTTPHandler(),
+        **effort,
         **params,
     )
     return json.loads(converse.calls.last.request.content)
 
 
+@pytest.mark.parametrize("effort", _XHIGH_EFFORT)
 @pytest.mark.parametrize(("model", "params"), _SONNET_4_6_BEHIND_A_PROFILE)
 @pytest.mark.respx(assert_all_called=False)
 def test_profile_arn_with_a_model_drops_an_effort_that_model_cannot_take_like_the_named_model(
-    respx_mock: respx.Router, local_model_cost_map: None, model: str, params: Mapping[str, object]
+    respx_mock: respx.Router,
+    local_model_cost_map: None,
+    model: str,
+    params: Mapping[str, object],
+    effort: Mapping[str, object],
 ) -> None:
     through_named_model: Final = _sonnet_4_6_xhigh_request(
-        respx_mock, f"bedrock/converse/{_SONNET_4_6}", drop_params=True
+        respx_mock, f"bedrock/converse/{_SONNET_4_6}", effort, drop_params=True
     )
-    through_profile: Final = _sonnet_4_6_xhigh_request(respx_mock, model, drop_params=True, **params)
+    on_a_fresh_worker: Final = _sonnet_4_6_xhigh_request(respx_mock, model, effort, drop_params=True, **params)
+    on_a_warm_worker: Final = _sonnet_4_6_xhigh_request(respx_mock, model, effort, drop_params=True, **params)
 
-    assert "effort" not in through_named_model["additionalModelRequestFields"].get("output_config", {})
-    assert through_profile == through_named_model
+    assert "effort" not in through_named_model.get("additionalModelRequestFields", {}).get("output_config", {})
+    assert on_a_fresh_worker == on_a_warm_worker == through_named_model
+    assert _profile_lookups(respx_mock) == (0 if params else 1)
 
 
+@pytest.mark.parametrize("effort", _XHIGH_EFFORT)
 @pytest.mark.parametrize(("model", "params"), _SONNET_4_6_BEHIND_A_PROFILE)
 @pytest.mark.respx(assert_all_called=False)
 def test_profile_arn_with_a_model_refuses_an_effort_that_model_cannot_take_like_the_named_model(
-    respx_mock: respx.Router, local_model_cost_map: None, model: str, params: Mapping[str, object]
+    respx_mock: respx.Router,
+    local_model_cost_map: None,
+    model: str,
+    params: Mapping[str, object],
+    effort: Mapping[str, object],
 ) -> None:
     with pytest.raises(litellm.BadRequestError) as through_named_model:
-        _sonnet_4_6_xhigh_request(respx_mock, f"bedrock/converse/{_SONNET_4_6}")
+        _sonnet_4_6_xhigh_request(respx_mock, f"bedrock/converse/{_SONNET_4_6}", effort)
     with pytest.raises(litellm.BadRequestError) as through_profile:
-        _sonnet_4_6_xhigh_request(respx_mock, model, **params)
+        _sonnet_4_6_xhigh_request(respx_mock, model, effort, **params)
 
     named_model_error: Final = str(through_named_model.value).partition(" Got model: ")[0]
     profile_error, _, checked_model = str(through_profile.value).partition(" Got model: ")

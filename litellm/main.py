@@ -573,8 +573,21 @@ def _requested_base_model(request_kwargs: Mapping[str, object]) -> object:
     return request_kwargs.get("base_model") or (model_info.get("base_model") if model_info is not None else None)
 
 
-def _asks_for_thinking(reasoning_effort: object, thinking: object) -> bool:
-    return reasoning_effort is not None or thinking is not None
+def _sets_effort(output_config: object) -> bool:
+    fields: Final = as_str_mapping(output_config)
+    return fields is not None and "effort" in fields
+
+
+def _asks_for_thinking_or_effort(
+    reasoning_effort: object, thinking: object, request_kwargs: Mapping[str, object]
+) -> bool:
+    extra_body: Final = as_str_mapping(request_kwargs.get("extra_body")) or {}
+    return (
+        reasoning_effort is not None
+        or thinking is not None
+        or _sets_effort(request_kwargs.get("output_config"))
+        or _sets_effort(extra_body.get("output_config"))
+    )
 
 
 def _thinking_profile_lookup(
@@ -586,12 +599,18 @@ def _thinking_profile_lookup(
     thinking: object,
     request_kwargs: Mapping[str, object],
 ) -> ThinkingProfileLookup | None:
+    if (
+        request_kwargs.get("mock_response") is not None
+        or request_kwargs.get("mock_tool_calls")
+        or request_kwargs.get("mock_timeout")
+    ):
+        return None
     base_model: Final = _requested_base_model(request_kwargs)
     return thinking_profile_lookup(
         model,
         custom_llm_provider=route.custom_llm_provider,
         base_model=base_model if isinstance(base_model, str) else None,
-        asks_for_thinking=_asks_for_thinking(reasoning_effort, thinking),
+        asks_for_thinking_or_effort=_asks_for_thinking_or_effort(reasoning_effort, thinking, request_kwargs),
         request_kwargs=request_kwargs,
         api_key=route.api_key(api_key),
     )
@@ -608,7 +627,7 @@ def _first_thinking_profile_lookup(completion_call: Mapping[str, object]) -> Thi
     thinking: Final = completion_call.get("thinking")
     if (
         not isinstance(model, str)
-        or not _asks_for_thinking(reasoning_effort, thinking)
+        or not _asks_for_thinking_or_effort(reasoning_effort, thinking, completion_call)
         or not is_bedrock_application_inference_profile_arn(_requested_chat_model(model, deployment_id))
     ):
         return None
