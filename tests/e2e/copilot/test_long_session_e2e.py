@@ -4,6 +4,7 @@ from typing import Final
 
 import pytest
 from copilot.harness import CopilotHarness
+from copilot.run import CopilotRun
 from copilot.setups import SETUPS
 from e2e_config import unique_marker
 
@@ -30,5 +31,10 @@ class TestCopilotLongSession:
             cwd=workspace,
         )
         assert run.exit_code == 0, run
-        assert len(run.commands) >= FILES_IN_CHAIN, run
+        assert _values_read_per_command(run, values) == tuple((value,) for value in values), run
         assert all(value in run.answer for value in values), run
+
+
+def _values_read_per_command(run: CopilotRun, values: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
+    read: Final = tuple(tuple(value for value in values if value in command.output) for command in run.commands)
+    return tuple(found for found in read if found)
