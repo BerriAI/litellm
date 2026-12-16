@@ -16,10 +16,13 @@ Tests cover:
 - response input_type passthrough and initialize_guardrail wiring
 """
 
+import time
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
 import pytest
 from fastapi import HTTPException
+from pydantic import TypeAdapter
 
 from litellm.proxy.guardrails.guardrail_hooks.typesafe import (
     TypeSafeGuardrail,
@@ -38,6 +41,9 @@ SYSTEM_TEXT = "You are a research assistant."
 USER_TEXT = "Which 2026 EV has the longest range?"
 TOOL_OUTPUT_LONG = "Result: EV range comparison. " * 40
 TOOL_OUTPUT_SHORT = "short"
+
+_METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
+_GUARDRAIL_INFORMATION_ADAPTER: Final = TypeAdapter(list[dict[str, object]])
 
 
 def _exchange(call_id: str, tool_text: str, name: str = "web_search") -> list[dict[str, object]]:
@@ -135,6 +141,43 @@ async def test_low_noul_exchange_blanked_high_kept_and_input_not_mutated():
     assert out[4] == messages[4]
     assert out[6]["content"] == "still thinking"
     assert messages == snapshot
+
+
+@pytest.mark.asyncio
+async def test_logged_guardrail_timestamps_use_unix_clock() -> None:
+    handler: Final = _make_handler({"e0": 0.1})
+    guardrail: Final = _make_guardrail(handler)
+    messages: Final = _messages(
+        tail=[
+            *_exchange("call_1", TOOL_OUTPUT_LONG),
+            *_exchange("call_2", TOOL_OUTPUT_LONG),
+        ]
+    )
+    request_data: Final[dict[str, object]] = {}
+    before: Final = time.time()
+
+    await guardrail.apply_guardrail(
+        inputs=_inputs(messages),
+        request_data=request_data,
+        input_type="request",
+        logging_obj=None,
+    )
+
+    after: Final = time.time()
+    metadata: Final = _METADATA_ADAPTER.validate_python(request_data.get("metadata"))
+    entries: Final = _GUARDRAIL_INFORMATION_ADAPTER.validate_python(
+        metadata.get("standard_logging_guardrail_information")
+    )
+    assert len(entries) == 1
+    entry: Final = entries[0]
+    start_time: Final = entry.get("start_time")
+    end_time: Final = entry.get("end_time")
+    duration: Final = entry.get("duration")
+    assert isinstance(start_time, float)
+    assert isinstance(end_time, float)
+    assert isinstance(duration, float)
+    assert before <= start_time <= end_time <= after
+    assert end_time - start_time == pytest.approx(duration, abs=1e-6)
 
 
 @pytest.mark.asyncio

@@ -344,9 +344,11 @@ class TypeSafeGuardrail(CustomGuardrail):
         question_ids: Final = tuple(f"e{ordinal}" for ordinal in range(len(candidates)))
         state: Final = self._build_state(messages, candidates)
 
-        start_time: Final = time.monotonic()
+        start_time: Final = time.time()
+        monotonic_start_time: Final = time.monotonic()
         response: Final = await self._call_systemone(state, question_ids)
-        end_time: Final = time.monotonic()
+        duration: Final = time.monotonic() - monotonic_start_time
+        end_time: Final = start_time + duration
         if response is None:
             self.add_standard_logging_guardrail_information_to_request_data(  # pyright: ignore[reportUnknownMemberType]  # untyped base helper
                 guardrail_json_response={
@@ -358,7 +360,7 @@ class TypeSafeGuardrail(CustomGuardrail):
                 guardrail_provider="typesafe",
                 start_time=start_time,
                 end_time=end_time,
-                duration=end_time - start_time,
+                duration=duration,
             )
             return inputs
 
@@ -404,7 +406,7 @@ class TypeSafeGuardrail(CustomGuardrail):
             guardrail_provider="typesafe",
             start_time=start_time,
             end_time=end_time,
-            duration=end_time - start_time,
+            duration=duration,
         )
         return {**inputs, "structured_messages": compacted_messages}  # pyright: ignore[reportReturnType]  # plain dicts satisfy AllMessageValues at runtime
 
