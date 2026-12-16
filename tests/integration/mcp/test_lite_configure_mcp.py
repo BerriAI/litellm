@@ -79,7 +79,7 @@ class Workstation:
 
     def log_in(self, gateway_url: str, token: str, user_id: str) -> None:
         directory: Final = self.home / ".litellm"
-        directory.mkdir(mode=0o700)
+        directory.mkdir(mode=0o700, exist_ok=True)
         record: Final = directory / "token.json"
         record.write_text(
             json.dumps({"base_url": gateway_url, "key": token, "user_id": user_id, "timestamp": time.time()})
