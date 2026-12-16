@@ -23,6 +23,7 @@ from litellm.caching.caching import DualCache
 from litellm.cost.realtime.calculator import RealtimeAPITokenUsageProcessor
 from litellm.constants import (
     BEDROCK_REALTIME_PENDING_OPENING_MESSAGE_SCOPE_KEY,
+    REALTIME_GUARDRAIL_EVENT_ID_PREFIX,
     REALTIME_LAZY_SETUP_DEADLINE_SECONDS,
     REALTIME_METERED_USAGE_KEY,
     REALTIME_SESSION_ENDED_ABNORMALLY_KEY,
@@ -1134,6 +1135,85 @@ async def test_a_non_string_transcript_fails_the_session_when_a_transcript_guard
     assert sent_types == ["conversation.item.input_audio_transcription.completed", "error"]
     assert client_ws.close.await_args.kwargs["code"] == 1011
     backend_ws.send.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_provider_that_cannot_serve_the_session_as_asked_ends_it_with_its_reason_and_close_1008() -> None:
+    client_ws: Final = MagicMock()
+    client_ws.send_text = AsyncMock()
+    client_ws.close = AsyncMock()
+    client_ws.receive_text = AsyncMock(side_effect=asyncio.Event().wait)
+    backend_ws: Final = MagicMock()
+    backend_ws.recv = AsyncMock(side_effect=RealtimeTranscriptionProtocolError("The provider kept answering on its own"))
+    backend_ws.send = AsyncMock()
+    backend_ws.close = AsyncMock()
+    logging_obj: Final = _mock_logging()
+    logging_obj.model_call_details = {}
+
+    await asyncio.wait_for(RealTimeStreaming(client_ws, backend_ws, logging_obj).bidirectional_forward(), timeout=5)
+
+    sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    assert sent == [
+        {"type": "error", "error": {"type": "invalid_request_error", "message": "The provider kept answering on its own"}}
+    ]
+    assert client_ws.close.await_args.kwargs["code"] == 1008
+
+
+def _blocking_transcription_guardrail() -> CustomGuardrail:
+    class _BlockingTranscriptionGuardrail(CustomGuardrail):
+        async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+            if any("zebrafruit" in text for text in inputs.get("texts", [])):
+                raise ValueError("Content blocked")
+            return inputs
+
+    return _BlockingTranscriptionGuardrail(
+        guardrail_name="test_blocking_transcription_guard",
+        event_hook=GuardrailEventHooks.realtime_input_transcription,
+        default_on=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_spoken_turn_still_reaches_the_client_and_the_log_when_the_provider_refuses_its_cancel(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_blocking_transcription_guardrail()])
+    client_ws: Final = MagicMock()
+    client_ws.send_text = AsyncMock()
+    client_ws.close = AsyncMock()
+    client_ws.receive_text = AsyncMock(side_effect=asyncio.Event().wait)
+    events: Final = (
+        {"type": "session.created", "session": {"id": "sess_1"}},
+        {"type": "conversation.item.input_audio_transcription.completed", "transcript": "zebrafruit", "item_id": "i"},
+    )
+
+    async def refuse_the_cancel(message: str) -> None:
+        if json.loads(message)["type"] == "response.cancel":
+            raise RealtimeTranscriptionProtocolError("The provider is not taking more input")
+
+    backend_ws: Final = MagicMock()
+    backend_ws.recv = AsyncMock(side_effect=[json.dumps(event).encode() for event in events])
+    backend_ws.send = AsyncMock(side_effect=refuse_the_cancel)
+    backend_ws.close = AsyncMock()
+    logging_obj: Final = _mock_logging()
+    logging_obj.model_call_details = {}
+    logging_obj.dispatch_success_handlers = AsyncMock()
+
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        await asyncio.wait_for(
+            RealTimeStreaming(client_ws, backend_ws, logging_obj).bidirectional_forward(), timeout=5
+        )
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
+
+    sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    assert [event["error"]["type"] for event in sent if event["type"] == "error"] == [
+        "guardrail_violation",
+        "invalid_request_error",
+    ]
+    assert client_ws.close.await_args.kwargs["code"] == 1008
+    assert "[realtime guardrail] BLOCKED transcript (violation 1): 'zebrafruit'" in caplog.messages
 
 
 @pytest.mark.asyncio
@@ -4064,6 +4144,34 @@ def _ga_client_ws():
     return ws
 
 
+@pytest.mark.asyncio
+async def test_guardrail_events_from_a_litellm_proxy_in_front_reach_the_provider_unchanged():
+    outer_gate: Final = {
+        "type": "session.update",
+        "event_id": f"{REALTIME_GUARDRAIL_EVENT_ID_PREFIX}outer",
+        "session": {
+            "type": "realtime",
+            "audio": {"input": {"turn_detection": {"type": "server_vad", "create_response": False}}},
+        },
+    }
+    client_ws: Final = MagicMock()
+    client_ws.receive_text = AsyncMock(
+        side_effect=[json.dumps(outer_gate), _RESPONSE_CREATE, ConnectionClosed(None, None)]
+    )
+    client_ws.send_text = AsyncMock()
+    backend_ws: Final = MagicMock()
+    backend_ws.send = AsyncMock()
+    streaming: Final = RealTimeStreaming(client_ws, backend_ws, _mock_logging())
+
+    await streaming.client_ack_messages()
+
+    assert _events_sent_to_client(streaming) == []
+    assert [json.loads(call.args[0]) for call in backend_ws.send.await_args_list] == [
+        outer_gate,
+        {"type": "response.create"},
+    ]
+
+
 def _streaming_with(client_ws):
     backend_ws = MagicMock()
     logging_obj: Final = _mock_logging()
@@ -6401,11 +6509,8 @@ async def test_xai_session_created_gate_leaves_out_the_vad_type(monkeypatch: pyt
     await streaming.backend_to_client_send_messages()
 
     sent: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
-    assert sent == [
-        {
-            "type": "session.update",
-            "session": {"type": "realtime", "audio": {"input": {"turn_detection": {"create_response": False}}}},
-        }
+    assert [(frame["type"], frame["session"]) for frame in sent] == [
+        ("session.update", {"type": "realtime", "audio": {"input": {"turn_detection": {"create_response": False}}}})
     ]
 
 

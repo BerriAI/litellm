@@ -1197,6 +1197,7 @@ export interface UserInfoV2Response {
   effective_max_budget?: number | null;
   tpm_limit?: number | null;
   rpm_limit?: number | null;
+  max_parallel_requests?: number | null;
   models: string[];
   budget_duration: string | null;
   budget_reset_at: string | null;
@@ -1704,7 +1705,7 @@ export const modelInfoCall = async (
   accessGroup?: string,
   wildcardOnly?: boolean,
   blocked?: boolean,
-  options: { useStoredParams?: boolean } = {},
+  options: { useStoredParams?: boolean; includeTeamModels?: boolean; suppressToast?: boolean } = {},
 ) => {
   /**
    * Get all models on proxy
@@ -1712,7 +1713,7 @@ export const modelInfoCall = async (
   try {
     let url = proxyBaseUrl ? `${proxyBaseUrl}/v2/model/info` : `/v2/model/info`;
     const params = new URLSearchParams();
-    params.append("include_team_models", "true");
+    params.append("include_team_models", options.includeTeamModels === false ? "false" : "true");
     params.append("page", page.toString());
     params.append("size", size.toString());
     if (search && search.trim()) {
@@ -1763,7 +1764,7 @@ export const modelInfoCall = async (
     if (!response.ok) {
       let errorData = await response.text();
       errorData += `error shown=${ModelListerrorShown}`;
-      if (!ModelListerrorShown) {
+      if (!options.suppressToast && !ModelListerrorShown) {
         if (errorData.includes("No model list passed")) {
           errorData = i18n.t("networking.noModelsExist");
         }
