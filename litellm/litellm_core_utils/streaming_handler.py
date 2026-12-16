@@ -345,10 +345,9 @@ def _carries_payload(choice: StreamingChoices) -> bool:
     return choice.logprobs is not None or any(choice.delta.model_dump(exclude_none=True, exclude={"role"}).values())
 
 
-def _later_upstream_choice_carries_payload_its_finish_does_not_relay(upstream_chunk: object) -> bool:
+def _later_upstream_choice_carries_payload(upstream_chunk: object) -> bool:
     return any(
-        (not attribute_or_none(choice, "finish_reason") or attribute_or_none(choice, "index") == _CLOSING_CHOICE_INDEX)
-        and isinstance(delta := attribute_or_none(choice, "delta"), BaseModel)
+        isinstance(delta := attribute_or_none(choice, "delta"), BaseModel)
         and any(delta.model_dump(exclude_none=True, exclude={"role"}).values())
         for choice in object_items(attribute_or_none(upstream_chunk, "choices"))[1:]
     )
@@ -1505,7 +1504,7 @@ class CustomStreamWrapper:
             or getattr(model_response.choices[0].delta, "thinking_blocks", None)
             or getattr(model_response.choices[0].delta, "reasoning_details", None)
             or getattr(model_response.choices[0].delta, "refusal", None)
-            or _later_upstream_choice_carries_payload_its_finish_does_not_relay(response_obj.get("original_chunk"))
+            or _later_upstream_choice_carries_payload(response_obj.get("original_chunk"))
         ):
             return True
         else:
@@ -1749,6 +1748,12 @@ class CustomStreamWrapper:
                     self._finish_sibling_choice(model_response.choices[0], sibling_finish_reason)
                 elif response_obj.get("is_finished"):
                     self._apply_finish_choice_fields(model_response.choices[0], VLLM_FINISH_CHOICE_FIELDS)
+                    closing_finish_reason: Final = self._closing_finish_reason_to_relay_beside_a_later_choice(
+                        model_response, response_obj
+                    )
+                    if closing_finish_reason is not None:
+                        self._finish_sibling_choice(model_response.choices[0], closing_finish_reason)
+                        self.sent_last_chunk = True
                 self._finish_batched_sibling_choices(model_response, response_obj)
                 self._optional_combine_thinking_block_in_choices(model_response=model_response)
 
@@ -2649,6 +2654,18 @@ class CustomStreamWrapper:
         for choice in model_response.choices:
             if choice.index in sibling_finish_reasons:
                 self._finish_sibling_choice(choice, sibling_finish_reasons[choice.index])
+
+    def _closing_finish_reason_to_relay_beside_a_later_choice(
+        self, model_response: ModelResponseStream, response_obj: Mapping[str, object]
+    ) -> str | None:
+        closing_choice: Final = model_response.choices[0]
+        if (
+            self.sent_last_chunk
+            or _carries_payload(closing_choice)
+            or not _later_upstream_choice_carries_payload(response_obj.get("original_chunk"))
+        ):
+            return None
+        return self.received_finish_reasons.get(closing_choice.index, self.received_finish_reason)
 
     def _batched_sibling_finish_choices(self, response_obj: Mapping[str, object]) -> Sequence[StreamingChoices]:
         sibling_finish_reasons: Final = {
