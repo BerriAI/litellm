@@ -14,10 +14,7 @@ vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
 }));
 
 const { POST } = vi.hoisted(() => ({ POST: vi.fn() }));
-vi.mock("@/lib/http/api", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/http/api")>()),
-  fetchClient: { POST },
-}));
+vi.mock("@/lib/http/api", () => ({ fetchClient: { POST } }));
 
 vi.mock("@/utils/roles", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/utils/roles")>()),

@@ -20,7 +20,7 @@ import { toast } from "@/lib/toast";
 import { uiHref } from "@/utils/uiHref";
 import { isProxyAdminRole } from "@/utils/roles";
 import { productNames } from "@/i18n/untranslated/productNames";
-import { useLensService } from "./LensProductLink";
+import { useLensService } from "./useLensService";
 import { GatewayFlow } from "./GatewayFlow";
 import { LensExclusions } from "./LensExclusions";
 import { LensPrivacyPreference } from "./LensPrivacyPreference";

@@ -18,7 +18,7 @@ use super::{
 
 /// The end user `end_user_id` as the Rust app serves it: one with no row, or a row that only
 /// describes it. With no database no end user has a row, so the request is served under the id
-/// alone. A row the database could not give sends the request to Python.
+/// alone.
 pub(crate) async fn find_end_user(
     store: Option<&AuthStore>,
     end_user_id: &str,
@@ -39,7 +39,7 @@ pub(crate) async fn find_end_user(
             );
             Error::NeedsPython
         }),
-        EndUserRead::Unread => Err(Error::HostFailed),
+        EndUserRead::Unread(error) => Err(error),
     }
 }
 
@@ -131,7 +131,7 @@ mod tests {
 
         assert_eq!(
             find_end_user(Some(&store), "eu-1").await,
-            Err(Error::HostFailed)
+            Err(Error::DatabaseUnavailable)
         );
     }
 

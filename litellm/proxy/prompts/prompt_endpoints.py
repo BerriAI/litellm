@@ -35,6 +35,7 @@ from litellm.proxy.prompts.prompt_registry import (
     get_version_number,
     prompt_environment_or_default,
 )
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories.table_repositories import PromptRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.prompts.init_prompts import (
@@ -1010,6 +1011,7 @@ async def patch_prompt(
 
 @router.post(
     "/prompts/test",
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     tags=["Prompt Management"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -1152,6 +1154,7 @@ async def test_prompt(
 
 @router.post(
     "/utils/dotprompt_json_converter",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["prompts", "utils"],
     dependencies=[Depends(user_api_key_auth)],
 )

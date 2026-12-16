@@ -2588,6 +2588,65 @@ def test_translate_system_message_skips_empty_list_content():
     assert result[0]["text"] == "Valid content"
 
 
+@pytest.mark.parametrize(
+    "system_content",
+    [
+        "   ",
+        "\n\t",
+        [{"type": "text", "text": "   "}],
+        [{"type": "text", "text": " \n"}, {"type": "text", "text": "\t"}],
+    ],
+)
+def test_transform_request_drops_whitespace_only_system_message(system_content: str | list[dict[str, str]]) -> None:
+    request: Final = AnthropicConfig().transform_request(
+        model="claude-haiku-4-5",
+        messages=[{"role": "system", "content": system_content}, {"role": "user", "content": "Hello"}],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert "system" not in request
+    assert request["messages"] == [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}]
+
+
+def test_transform_request_keeps_only_non_whitespace_system_blocks() -> None:
+    request: Final = AnthropicConfig().transform_request(
+        model="claude-haiku-4-5",
+        messages=[
+            {"role": "system", "content": "  "},
+            {
+                "role": "system",
+                "content": [
+                    {"type": "text", "text": " \n "},
+                    {"type": "text", "text": "  Reply in French.  "},
+                ],
+            },
+            {"role": "user", "content": "Hello"},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["system"] == [{"type": "text", "text": "  Reply in French.  "}]
+
+
+def test_transform_request_keeps_non_string_system_text_for_provider_validation() -> None:
+    request: Final = AnthropicConfig().transform_request(
+        model="claude-haiku-4-5",
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": 123}]},
+            {"role": "user", "content": "Hello"},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["system"] == [{"type": "text", "text": 123}]
+
+
 def test_translate_system_message_preserves_valid_content():
     """
     Test that translate_system_message preserves valid system message content.
@@ -6351,6 +6410,26 @@ def test_transform_parsed_response_no_reverse_map_is_noop():
         model_response=model_response,
     )
     assert out.choices[0].message.tool_calls[0].function.name == "plain_tool"
+
+
+@pytest.mark.parametrize("usage_fields", [{}, {"usage": None}], ids=["usage_missing", "usage_null"])
+def test_transform_parsed_response_without_reported_usage_returns_the_message_with_no_usage(
+    usage_fields: dict[str, object],
+) -> None:
+    out = AnthropicConfig().transform_parsed_response(
+        completion_response={
+            "id": "msg_x",
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "hello"}],
+            **usage_fields,
+        },
+        raw_response=httpx.Response(status_code=200),
+        model_response=ModelResponse(),
+    )
+
+    assert out.choices[0].message.content == "hello"
+    assert "usage" not in out.model_dump(), "a response the provider sent without usage must not report token counts"
 
 
 def test_streaming_iterator_reverse_maps_tool_use_name():
@@ -11189,6 +11268,98 @@ def test_json_mode_keeps_the_thinking_that_preceded_the_json_tool_call():
     assert json.loads(message.content) == {"answer": "Hello"}
     assert message.reasoning_content == thinking_block["thinking"]
     assert [block["signature"] for block in message.thinking_blocks] == [thinking_block["signature"]]
+
+
+def test_json_mode_preserves_nonblank_text_before_json_tool_call():
+    preamble: Final = "Let me calculate the usable items. "
+    body: Final = _json_mode_message_body("tool_use", None)
+    result: Final = _transform_json_mode_body(
+        {**body, "content": [{"type": "text", "text": preamble}, *body["content"]]}
+    )
+
+    message: Final = result.choices[0].message
+    assert message.content == '{"answer": "Hello"}'
+    assert message.provider_specific_fields["json_mode_preamble_text"] == preamble
+
+
+def test_json_mode_does_not_store_prefix_prompt_as_preamble():
+    body: Final = _json_mode_message_body("tool_use", None)
+    result_without_model_text: Final = AnthropicConfig().transform_parsed_response(
+        completion_response=body,
+        raw_response=httpx.Response(200, headers={}),
+        model_response=litellm.ModelResponse(),
+        json_mode=True,
+        prefix_prompt="Prefill from caller: ",
+    )
+
+    message_without_model_text: Final = result_without_model_text.choices[0].message
+    assert message_without_model_text.content == '{"answer": "Hello"}'
+    assert "json_mode_preamble_text" not in (message_without_model_text.provider_specific_fields or {})
+
+    model_preamble: Final = "Let me calculate the usable items. "
+    result_with_model_text: Final = AnthropicConfig().transform_parsed_response(
+        completion_response={**body, "content": [{"type": "text", "text": model_preamble}, *body["content"]]},
+        raw_response=httpx.Response(200, headers={}),
+        model_response=litellm.ModelResponse(),
+        json_mode=True,
+        prefix_prompt="Prefill from caller: ",
+    )
+
+    message_with_model_text: Final = result_with_model_text.choices[0].message
+    assert message_with_model_text.content == '{"answer": "Hello"}'
+    assert message_with_model_text.provider_specific_fields["json_mode_preamble_text"] == model_preamble
+
+
+def test_json_mode_preamble_preserves_refusal_provider_fields():
+    preamble: Final = "Let me explain the result. "
+    stop_details: Final = ANTHROPIC_DOCS_REFUSAL_MESSAGE["stop_details"]
+    body: Final = _json_mode_message_body("refusal", stop_details)
+    result: Final = _transform_json_mode_body(
+        {**body, "content": [{"type": "text", "text": preamble}, *body["content"]]}
+    )
+
+    message: Final = result.choices[0].message
+    assert message.content == '{"answer": "Hello"}'
+    assert message.provider_specific_fields == {
+        "stop_reason": "refusal",
+        "stop_details": stop_details,
+        "json_mode_preamble_text": preamble,
+    }
+    assert message.refusal == stop_details["explanation"]
+
+
+def test_json_mode_text_without_tool_call_is_unchanged():
+    body: Final = _json_mode_message_body("tool_use", None)
+    result: Final = _transform_json_mode_body(
+        {**body, "content": [{"type": "text", "text": "A plain response."}]}
+    )
+
+    message: Final = result.choices[0].message
+    assert message.content == "A plain response."
+    assert message.tool_calls is None
+    assert "json_mode_preamble_text" not in (message.provider_specific_fields or {})
+
+
+def test_json_mode_with_a_real_tool_keeps_mixed_response_behavior():
+    preamble: Final = "I will look up the details. "
+    body: Final = _json_mode_message_body("tool_use", None)
+    user_tool_call: Final = {
+        "type": "tool_use",
+        "id": "toolu_user",
+        "name": "get_weather",
+        "input": {"location": "San Francisco"},
+    }
+    result: Final = _transform_json_mode_body(
+        {**body, "content": [{"type": "text", "text": preamble}, *body["content"], user_tool_call]}
+    )
+
+    message: Final = result.choices[0].message
+    assert message.content == f'{preamble}{{"answer": "Hello"}}'
+    assert message.tool_calls is not None
+    assert len(message.tool_calls) == 1
+    assert message.tool_calls[0].function.name == "get_weather"
+    assert message.tool_calls[0].function.arguments == '{"location": "San Francisco"}'
+    assert "json_mode_preamble_text" not in (message.provider_specific_fields or {})
 
 
 def test_non_dict_upstream_body_still_transforms_without_refusal_fields() -> None:
