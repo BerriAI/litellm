@@ -28,6 +28,7 @@ from typing import (
     Annotated,
     Final,
     Literal,
+    NamedTuple,
     Optional,
     Protocol,
     TypeVar,
@@ -3485,21 +3486,47 @@ async def _update_key_row_with_soft_budget(
     return result
 
 
+class _SoftBudgetChange(NamedTuple):
+    soft_budget: float | None
+    changed_by: str
+
+
+async def _key_row_after_soft_budget_write(
+    db: _KeyUpdateTx,
+    data: Mapping[str, object],
+    existing_key_row: LiteLLM_VerificationToken,
+    change: _SoftBudgetChange,
+) -> Mapping[str, object]:
+    budget_id: Final = await _update_key_soft_budget(
+        db=db, existing_key_row=existing_key_row, soft_budget=change.soft_budget, changed_by=change.changed_by
+    )
+    return {
+        **{field: value for field, value in data.items() if field != "soft_budget"},
+        **({"budget_id": budget_id} if budget_id is not None and existing_key_row.budget_id is None else {}),
+    }
+
+
 async def _write_key_update(
     prisma_client: PrismaClient,
     hashed_token: str,
     data: Mapping[str, object],
     existing_key_row: LiteLLM_VerificationToken,
     include: Mapping[str, object] | None = None,
+    soft_budget_change: _SoftBudgetChange | None = None,
 ) -> "prisma_models.LiteLLM_VerificationToken | None":
-    if "budget_limits" not in data and "budget_duration" not in data:
+    if soft_budget_change is None and "budget_limits" not in data and "budget_duration" not in data:
         return await VerificationTokenRepository(prisma_client).table.update(
             where={"token": hashed_token}, data=data, include=include
         )
     async with prisma_client.tx() as tx_ctx:
         tx: Final = cast("_KeyUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
+        key_row: Final = (
+            data
+            if soft_budget_change is None
+            else await _key_row_after_soft_budget_write(tx, data, existing_key_row, soft_budget_change)
+        )
         rebased: Final = await rebase_budget_limits_update(
-            tx, "LiteLLM_VerificationToken", hashed_token, existing_key_row.budget_limits, data
+            tx, "LiteLLM_VerificationToken", hashed_token, existing_key_row.budget_limits, key_row
         )
         return await tx.litellm_verificationtoken.update(where={"token": hashed_token}, data=rebased, include=include)
 
@@ -3674,6 +3701,7 @@ async def prepare_key_update_data(
     data_json.pop("new_key", None)
     data_json.pop("grace_period", None)  # Request-only param, not a DB column
     data_json.pop("send_invite_email", None)
+    data_json.pop("new_master_key", None)
     if _resends_stored_routes(data, existing_key_row):
         data_json.pop("allowed_routes", None)
     if _resends_stored_permissions(data, existing_key_row):
@@ -7355,6 +7383,7 @@ async def _execute_virtual_key_regeneration(
                 prisma_client=prisma_client,
                 user_api_key_cache=user_api_key_cache,
             )
+        _validate_soft_budget_value(data.soft_budget)
         # Enforce upperbound key params on regenerate (don't fill defaults)
         _enforce_upperbound_key_params(data, fill_defaults=False, existing_key_row=key_in_db)
         non_default_values = await prepare_key_update_data(
@@ -7449,6 +7478,11 @@ async def _execute_virtual_key_regeneration(
         hashed_token=hashed_api_key,
         data=with_settings_updated_at(jsonified_update_data),
         existing_key_row=key_in_db,
+        soft_budget_change=(
+            _SoftBudgetChange(data.soft_budget, user_api_key_dict.user_id or proxy_server.litellm_proxy_admin_name)
+            if data is not None and "soft_budget" in data.model_fields_set
+            else None
+        ),
     )
     updated_token_dict: Final[dict[str, object]] = dict(updated_token) if updated_token is not None else {}
     updated_token_dict["key"] = new_token

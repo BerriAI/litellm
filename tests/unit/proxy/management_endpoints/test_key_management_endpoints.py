@@ -21149,6 +21149,93 @@ async def test_regenerate_key_update_leaves_send_invite_email_out_of_the_key_row
 
 
 @pytest.mark.asyncio
+async def test_regenerate_key_update_leaves_new_master_key_out_of_the_key_row() -> None:
+    updated: Final = await prepare_key_update_data(
+        data=RegenerateKeyRequest(max_budget=42.0, new_master_key="next-master"),
+        existing_key_row=LiteLLM_VerificationToken(token="hashed"),
+    )
+
+    assert updated == {"max_budget": 42.0, "metadata": {}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "existing_budget_id,soft_budget,budget_write,key_row_budget_id",
+    [
+        (None, 3.0, ("create", {"soft_budget": 3.0, "created_by": "admin-user", "updated_by": "admin-user"}), "new-budget"),
+        ("tier", 3.0, ("update", {"soft_budget": 3.0, "updated_by": "admin-user"}), None),
+        ("tier", None, ("update", {"soft_budget": None, "updated_by": "admin-user"}), None),
+        (None, None, None, None),
+    ],
+    ids=["new_budget_row", "existing_budget_row", "clear_existing", "clear_without_budget_row"],
+)
+async def test_regenerate_key_writes_soft_budget_to_the_budget_row_not_the_key_row(
+    existing_budget_id: str | None,
+    soft_budget: float | None,
+    budget_write: tuple[str, dict[str, object]] | None,
+    key_row_budget_id: str | None,
+) -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import _execute_virtual_key_regeneration
+
+    database: Final = _make_regenerate_mock_prisma()
+    database.tx = MagicMock()
+    tx: Final = database.tx.return_value.__aenter__.return_value
+    database.tx.return_value.__aexit__ = AsyncMock(return_value=None)
+    tx.litellm_verificationtoken.update = AsyncMock(return_value={"token": "new-hashed-token"})
+    tx.litellm_budgettable.create = AsyncMock(return_value=SimpleNamespace(budget_id="new-budget"))
+    tx.litellm_budgettable.update = AsyncMock()
+
+    with _patch_regenerate_side_effects():
+        response: Final = await _execute_virtual_key_regeneration(
+            prisma_client=database,
+            key_in_db=_make_regenerate_existing_key().model_copy(update={"budget_id": existing_budget_id}),
+            hashed_api_key="abc123",
+            key="abc123",
+            data=RegenerateKeyRequest(soft_budget=soft_budget),
+            user_api_key_dict=_make_regenerate_user_api_key_dict(),
+            litellm_changed_by=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+        )
+
+    key_row: Final = tx.litellm_verificationtoken.update.await_args.kwargs["data"]
+    budget_calls: Final = [
+        (name, call.kwargs["data"])
+        for name in ("create", "update")
+        for call in getattr(tx.litellm_budgettable, name).await_args_list
+    ]
+    assert response.key == "sk-newtoken1234ab12"
+    assert "soft_budget" not in key_row
+    assert key_row.get("budget_id") == key_row_budget_id
+    assert budget_calls == ([budget_write] if budget_write is not None else [])
+    assert database.db.litellm_verificationtoken.update.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_regenerate_key_rejects_a_negative_soft_budget_before_writing() -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import _execute_virtual_key_regeneration
+
+    database: Final = _make_regenerate_mock_prisma()
+
+    with _patch_regenerate_side_effects(), pytest.raises(HTTPException) as exc:
+        await _execute_virtual_key_regeneration(
+            prisma_client=database,
+            key_in_db=_make_regenerate_existing_key(),
+            hashed_api_key="abc123",
+            key="abc123",
+            data=RegenerateKeyRequest(soft_budget=-1.0),
+            user_api_key_dict=_make_regenerate_user_api_key_dict(),
+            litellm_changed_by=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+        )
+
+    assert exc.value.status_code == 400
+    assert database.db.litellm_deletedverificationtoken.create.await_count == 0
+    assert database.db.litellm_deletedverificationtoken.create_many.await_count == 0
+
+
+@pytest.mark.asyncio
 async def test_block_key_stamps_settings_updated_at(monkeypatch):
     """Blocking a key is a config change, not spend activity."""
     from datetime import datetime, timezone
