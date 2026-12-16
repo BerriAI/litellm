@@ -151,6 +151,7 @@ class ServerToolOverheads(Protocol):
 
 
 _SERVER_TOOL_OVERHEADS: Final[ServerToolOverheads] = InMemoryCache(default_ttl=_SERVER_TOOL_OVERHEAD_TTL_SECONDS)
+_SERVER_TOOL_PROBES: Final[ServerToolOverheads] = InMemoryCache(default_ttl=_PROBE_REFUSAL_TTL_SECONDS)
 
 
 class JsonPoster(Protocol):
@@ -315,7 +316,7 @@ def _count_probe(model: str, tool: Mapping[str, object]) -> Mapping[str, object]
     return {
         "model": model,
         "messages": list(_OVERHEAD_PROBE_MESSAGES),
-        "tools": [_client_tool(_PROBE_ANCHOR_NAME, deferred=False), tool],
+        "tools": [tool, _client_tool(_PROBE_ANCHOR_NAME, deferred=False)],
         "tool_choice": dict(_NO_TOOL_CHOICE),
     }
 
@@ -333,19 +334,19 @@ async def _measured_server_tool_cost(
     model: str,
     tool: _ServerTool,
 ) -> _ServerToolCost:
-    billed, stand_in_count, loaded_stand_in_count, loaded_same_name_count = await asyncio.gather(
-        _posted_json(
-            client,
-            endpoints.inference_url,
-            headers,
-            {
-                "anthropic_version": _VERTEX_ANTHROPIC_VERSION,
-                "messages": list(_OVERHEAD_PROBE_MESSAGES),
-                "tools": [_client_tool(_PROBE_ANCHOR_NAME, deferred=False), tool.probed],
-                "tool_choice": dict(_NO_TOOL_CHOICE),
-                "max_tokens": 1,
-            },
-        ),
+    billed: Final = await _posted_json(
+        client,
+        endpoints.inference_url,
+        headers,
+        {
+            "anthropic_version": _VERTEX_ANTHROPIC_VERSION,
+            "messages": list(_OVERHEAD_PROBE_MESSAGES),
+            "tools": [tool.probed, _client_tool(_PROBE_ANCHOR_NAME, deferred=False)],
+            "tool_choice": dict(_NO_TOOL_CHOICE),
+            "max_tokens": 1,
+        },
+    )
+    stand_in_count, loaded_stand_in_count, loaded_same_name_count = await asyncio.gather(
         _probed_input_tokens(client, endpoints.count_url, headers, _count_probe(model, tool.stand_in)),
         _probed_input_tokens(
             client, endpoints.count_url, headers, _count_probe(model, _client_tool(tool.stand_in_name, deferred=False))
@@ -368,6 +369,7 @@ async def _server_tool_cost(
     model: str,
     tool: _ServerTool,
     overheads: ServerToolOverheads,
+    probes: ServerToolOverheads,
     now: float,
 ) -> _ServerToolCost:
     measured_key: Final = f"{endpoints.count_url}|{endpoints.inference_url}|{tool.type}|{tool.name}|{tool.deferred}"
@@ -376,7 +378,7 @@ async def _server_tool_cost(
         return measured
     credential: Final = hashlib.sha256((credential_cache_identity(credentials) or "").encode()).hexdigest()
     probe_key: Final = f"{measured_key}|{credential}"
-    cached: Final = overheads.get_cache(probe_key)
+    cached: Final = probes.get_cache(probe_key)
     probe: Final = (
         cached
         if isinstance(cached, _ServerToolCostProbe) and cached.reusable(now)
@@ -388,7 +390,7 @@ async def _server_tool_cost(
         )
     )
     if probe is not cached:
-        overheads.set_cache(probe_key, probe)
+        probes.set_cache(probe_key, probe)
     cost: Final = await asyncio.shield(probe.task)
     overheads.set_cache(measured_key, cost)
     return cost
@@ -403,24 +405,31 @@ async def count_input_tokens(
     model: str,
     drop_params: object,
     server_tool_overheads: ServerToolOverheads = _SERVER_TOOL_OVERHEADS,
+    server_tool_probes: ServerToolOverheads = _SERVER_TOOL_PROBES,
     clock: Callable[[], float] = time.monotonic,
 ) -> int:
     counted_request, server_tools = _with_server_tool_stand_ins(_with_hoisted_defer_loading(request_data, model))
-    counted, costs = await asyncio.gather(
-        _posted_json(
-            client,
-            endpoints.count_url,
-            count_tokens_headers(access_token, request_data),
-            count_tokens_request_body(counted_request, model, drop_params),
-        ),
-        asyncio.gather(
-            *(
-                _server_tool_cost(
-                    client, endpoints, access_token, credentials, model, tool, server_tool_overheads, clock()
-                )
-                for tool in server_tools
+    counted: Final = await _posted_json(
+        client,
+        endpoints.count_url,
+        count_tokens_headers(access_token, request_data),
+        count_tokens_request_body(counted_request, model, drop_params),
+    )
+    costs: Final = await asyncio.gather(
+        *(
+            _server_tool_cost(
+                client,
+                endpoints,
+                access_token,
+                credentials,
+                model,
+                tool,
+                server_tool_overheads,
+                server_tool_probes,
+                clock(),
             )
-        ),
+            for tool in server_tools
+        )
     )
     forced_name: Final = _forced_tool_name(request_data.get("tool_choice"))
     return _INPUT_TOKENS.validate_python(decoded_json_object(counted).get("input_tokens", 0)) + sum(
