@@ -136733,6 +136733,14 @@
         "supports_response_schema": true,
         "supports_vision": true
     },
+    "replicate/kwaivgi/kling-v4.5-preview": {
+        "litellm_provider": "replicate",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.197,
+        "output_cost_per_second_1080p": 0.197,
+        "output_cost_per_second_480p": 0.049,
+        "source": "https://replicate.com/kwaivgi/kling-v4.5-preview"
+    },
     "databricks/databricks-deepseek-v4-1-flash-1214": {
         "cache_creation_input_token_cost": 3e-07,
         "cache_read_input_token_cost": 6e-09,
