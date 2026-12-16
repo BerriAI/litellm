@@ -28801,15 +28801,15 @@
     "sail/moonshotai/Kimi-K3": {
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
-        "input_cost_per_token": 2.5e-06,
-        "output_cost_per_token": 1.25e-05,
-        "cache_read_input_token_cost": 2.5e-07,
-        "input_cost_per_token_balanced": 2e-06,
-        "output_cost_per_token_balanced": 1e-05,
-        "cache_read_input_token_cost_balanced": 2e-07,
-        "input_cost_per_token_flex": 1.25e-06,
-        "output_cost_per_token_flex": 6.25e-06,
-        "cache_read_input_token_cost_flex": 1.5e-07,
+        "input_cost_per_token": 1.5e-06,
+        "output_cost_per_token": 1e-05,
+        "cache_read_input_token_cost": 2e-07,
+        "input_cost_per_token_balanced": 1.2e-06,
+        "output_cost_per_token_balanced": 8e-06,
+        "cache_read_input_token_cost_balanced": 1.5e-07,
+        "input_cost_per_token_flex": 7e-07,
+        "output_cost_per_token_flex": 6e-06,
+        "cache_read_input_token_cost_flex": 1e-07,
         "litellm_provider": "sail",
         "mode": "chat",
         "supports_function_calling": true,
@@ -28817,11 +28817,11 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_reasoning": true,
-        "source": "https://docs.sailresearch.com/models"
+        "source": "https://docs.sailresearch.com/pricing"
     },
     "sail/zai-org/GLM-5.3": {
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
+        "max_output_tokens": 131072,
         "input_cost_per_token": 9.8e-07,
         "output_cost_per_token": 3.08e-06,
         "cache_read_input_token_cost": 1.8e-07,
@@ -28842,15 +28842,15 @@
     },
     "sail/zai-org/GLM-5.3-Flash": {
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
+        "max_output_tokens": 131072,
         "input_cost_per_token": 1.1e-07,
-        "output_cost_per_token": 3.5e-07,
+        "output_cost_per_token": 5e-07,
         "cache_read_input_token_cost": 2e-08,
         "input_cost_per_token_balanced": 8e-08,
-        "output_cost_per_token_balanced": 2.8e-07,
+        "output_cost_per_token_balanced": 5e-07,
         "cache_read_input_token_cost_balanced": 2e-08,
-        "input_cost_per_token_flex": 5e-08,
-        "output_cost_per_token_flex": 1.8e-07,
+        "input_cost_per_token_flex": 7e-08,
+        "output_cost_per_token_flex": 5e-07,
         "cache_read_input_token_cost_flex": 1e-08,
         "litellm_provider": "sail",
         "mode": "chat",
@@ -28859,7 +28859,7 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_reasoning": true,
-        "source": "https://docs.sailresearch.com/models"
+        "source": "https://docs.sailresearch.com/pricing"
     },
     "sail/deepseek-ai/DeepSeek-V4-Pro-0813": {
         "max_input_tokens": 1048576,
@@ -28905,7 +28905,7 @@
     },
     "sail/deepseek-ai/DeepSeek-V4.1-Flash": {
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
+        "max_output_tokens": 384000,
         "input_cost_per_token": 9e-08,
         "output_cost_per_token": 3e-07,
         "cache_read_input_token_cost": 6e-09,
@@ -28914,7 +28914,7 @@
         "cache_read_input_token_cost_balanced": 5e-09,
         "input_cost_per_token_flex": 5e-08,
         "output_cost_per_token_flex": 1.5e-07,
-        "cache_read_input_token_cost_flex": 4e-09,
+        "cache_read_input_token_cost_flex": 0,
         "litellm_provider": "sail",
         "mode": "chat",
         "supports_function_calling": true,
@@ -28922,7 +28922,49 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_reasoning": true,
-        "source": "https://docs.sailresearch.com/models"
+        "source": "https://docs.sailresearch.com/pricing"
+    },
+    "sail/deepseek-ai/DeepSeek-V4.1-Flash-1017": {
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 384000,
+        "input_cost_per_token": 9e-08,
+        "output_cost_per_token": 3e-07,
+        "cache_read_input_token_cost": 6e-09,
+        "input_cost_per_token_balanced": 7e-08,
+        "output_cost_per_token_balanced": 2.2e-07,
+        "cache_read_input_token_cost_balanced": 5e-09,
+        "input_cost_per_token_flex": 5e-08,
+        "output_cost_per_token_flex": 1.5e-07,
+        "cache_read_input_token_cost_flex": 0,
+        "litellm_provider": "sail",
+        "mode": "chat",
+        "supports_function_calling": true,
+        "supports_tool_choice": true,
+        "supports_prompt_caching": true,
+        "supports_response_schema": true,
+        "supports_reasoning": true,
+        "source": "https://docs.sailresearch.com/pricing"
+    },
+    "sail/deepseek-ai/DeepSeek-V4.1-Flash-1214": {
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 384000,
+        "input_cost_per_token": 9e-08,
+        "output_cost_per_token": 3e-07,
+        "cache_read_input_token_cost": 6e-09,
+        "input_cost_per_token_balanced": 7e-08,
+        "output_cost_per_token_balanced": 2.2e-07,
+        "cache_read_input_token_cost_balanced": 5e-09,
+        "input_cost_per_token_flex": 5e-08,
+        "output_cost_per_token_flex": 1.5e-07,
+        "cache_read_input_token_cost_flex": 0,
+        "litellm_provider": "sail",
+        "mode": "chat",
+        "supports_function_calling": true,
+        "supports_tool_choice": true,
+        "supports_prompt_caching": true,
+        "supports_response_schema": true,
+        "supports_reasoning": true,
+        "source": "https://docs.sailresearch.com/pricing"
     },
     "sail/moonshotai/Kimi-K2.6": {
         "max_input_tokens": 262144,
@@ -34551,7 +34593,7 @@
         "supports_image_size": false
     },
     "gemini-live-2.5-flash-native-audio": {
-        "deprecation_date": "2026-12-13",
+        "deprecation_date": "2027-03-31",
         "deprecation_source": "https://cloud.google.com/vertex-ai/generative-ai/docs/learn/model-versions",
         "successor_model": "gemini-3.8-live",
         "input_cost_per_audio_token": 3e-06,
@@ -40559,6 +40601,9 @@
         "supports_tool_choice": true
     },
     "gpt-4o-mini-search-preview": {
+        "deprecation_date": "2026-07-23",
+        "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
+        "successor_model": "gpt-5.6-terra",
         "cache_read_input_token_cost": 7.5e-08,
         "input_cost_per_token": 1.5e-07,
         "input_cost_per_token_batches": 7.5e-08,
@@ -40676,6 +40721,9 @@
         ]
     },
     "gpt-4o-search-preview": {
+        "deprecation_date": "2026-07-23",
+        "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
+        "successor_model": "gpt-5.6-terra",
         "cache_read_input_token_cost": 1.25e-06,
         "input_cost_per_token": 2.5e-06,
         "input_cost_per_token_batches": 1.25e-06,
@@ -61137,6 +61185,39 @@
         "supports_native_structured_output": true,
         "supports_none_reasoning_effort": false,
         "supports_pdf_input": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": true,
+        "supports_xhigh_reasoning_effort": true
+    },
+    "vertex_ai/meta/muse-ember-1.1": {
+        "cache_read_input_token_cost": 2e-09,
+        "input_cost_per_token": 7e-08,
+        "litellm_provider": "vertex_ai",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 524288,
+        "mode": "responses",
+        "output_cost_per_token": 3.5e-07,
+        "source": "https://cloud.google.com/model-garden/partner-models/pricing",
+        "supported_endpoints": [
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supported_regions": [
+            "global"
+        ],
+        "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_minimal_reasoning_effort": true,
+        "supports_native_structured_output": true,
+        "supports_none_reasoning_effort": false,
+        "supports_pdf_input": false,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_vision": true,
