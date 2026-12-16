@@ -201,6 +201,12 @@ def _transcription_diarize_flag(value: object, drop_params: bool) -> bool | None
     )
 
 
+_DIARIZE_NEEDS_WORD_TIMESTAMPS: Final = (
+    "`diarize=true` adds speaker labels to word timestamps, so it needs `timestamp_granularities` to include "
+    "`word`. To drop it from the call, set `litellm.drop_params = True`."
+)
+
+
 def requests_word_timestamps(timestamp_granularities: object) -> bool:
     return isinstance(timestamp_granularities, list) and "word" in timestamp_granularities
 
@@ -211,11 +217,12 @@ def requested_transcription_diarization(
     llm_provider: str,
     word_timestamps: bool,
 ) -> bool:
-    flag: Final = _transcription_diarize_flag(
-        optional_params.get("diarize"), drop_params=drops_unsupported_params(litellm_params.get("drop_params"))
-    )
+    drop_params: Final = drops_unsupported_params(litellm_params.get("drop_params"))
+    flag: Final = _transcription_diarize_flag(optional_params.get("diarize"), drop_params=drop_params)
     if isinstance(flag, _MalformedTranscriptionDiarize):
         raise UnsupportedParamsError(message=flag.message, llm_provider=llm_provider)
+    if flag is True and not word_timestamps and not drop_params:
+        raise UnsupportedParamsError(message=_DIARIZE_NEEDS_WORD_TIMESTAMPS, llm_provider=llm_provider)
     return word_timestamps and flag is not False
 
 

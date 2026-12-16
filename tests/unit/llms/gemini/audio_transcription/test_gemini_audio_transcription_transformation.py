@@ -1,6 +1,7 @@
 import base64
 import json
 import traceback
+from typing import Final
 
 import httpx
 import pytest
@@ -208,6 +209,16 @@ class TestTransformRequest:
         assert "generation_config" not in request_data.data
 
 
+NO_WORD_TIMESTAMP_PARAMS: Final = (
+    {},
+    {"response_format": "json"},
+    {"response_format": "verbose_json"},
+    {"response_format": "diarized_json"},
+    {"timestamp_granularities": ["segment"]},
+    {"language": "fr"},
+)
+
+
 class TestDiarize:
     def _request_body(self, config, optional_params, litellm_params=None):
         return json.loads(
@@ -260,23 +271,36 @@ class TestDiarize:
         assert body["generation_config"]["transcription_config"]["mode"] == DIARIZED_WORD_TIMESTAMP_MODE
         assert body == self._request_body(config, optional_params)
 
-    @pytest.mark.parametrize("diarize", [True, False, "1", "off"])
-    @pytest.mark.parametrize(
-        "optional_params",
-        [
-            {},
-            {"response_format": "json"},
-            {"response_format": "verbose_json"},
-            {"response_format": "diarized_json"},
-            {"timestamp_granularities": ["segment"]},
-            {"language": "fr"},
-        ],
-    )
-    def test_diarize_without_word_timestamps_sends_the_same_request_as_no_diarize(
+    @pytest.mark.parametrize("diarize", [False, "off"])
+    @pytest.mark.parametrize("optional_params", NO_WORD_TIMESTAMP_PARAMS)
+    def test_diarize_off_without_word_timestamps_sends_the_same_request_as_no_diarize(
         self, config, diarize, optional_params
     ):
         assert self._request_body(config, {**optional_params, "diarize": diarize}) == self._request_body(
             config, optional_params
+        )
+
+    @pytest.mark.parametrize("diarize", [True, "1", "yes"])
+    @pytest.mark.parametrize("optional_params", NO_WORD_TIMESTAMP_PARAMS)
+    def test_diarize_on_without_word_timestamps_answers_400_asking_for_word_timestamps(
+        self, config, diarize, optional_params
+    ):
+        with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+            self._request_body(config, {**optional_params, "diarize": diarize})
+        assert excinfo.value.status_code == 400
+        assert "`diarize=true`" in str(excinfo.value)
+        assert "`word`" in str(excinfo.value)
+
+    @pytest.mark.parametrize("optional_params", NO_WORD_TIMESTAMP_PARAMS)
+    def test_diarize_on_without_word_timestamps_is_dropped_with_request_drop_params(self, config, optional_params):
+        assert self._request_body(
+            config, {**optional_params, "diarize": True}, litellm_params={"drop_params": True}
+        ) == self._request_body(config, optional_params)
+
+    def test_diarize_on_without_word_timestamps_is_dropped_with_global_drop_params(self, config, monkeypatch):
+        monkeypatch.setattr(litellm, "drop_params", True)
+        assert self._request_body(config, {"response_format": "json", "diarize": True}) == self._request_body(
+            config, {"response_format": "json"}
         )
 
     @pytest.mark.parametrize("diarize", MALFORMED_DIARIZE_VALUES)
@@ -324,8 +348,23 @@ class TestDiarizeThroughTranscription:
         body = self._sent_body(timestamp_granularities=["word"])
         assert body["generation_config"] == {"transcription_config": {"mode": DIARIZED_WORD_TIMESTAMP_MODE}}
 
-    def test_diarize_on_a_json_reply_reaches_gemini_as_plain_transcription(self):
-        body = self._sent_body(diarize=True, response_format="json")
+    def test_diarize_on_a_json_reply_answers_400_before_calling_gemini(self):
+        with respx.mock:
+            route = respx.post(INTERACTIONS_URL).mock(return_value=httpx.Response(200, json=COMPLETED_RESPONSE))
+            with pytest.raises(litellm.BadRequestError) as excinfo:
+                litellm.transcription(
+                    model="gemini/gemini-3.5-transcribe",
+                    file=("call.wav", AUDIO_BYTES, "audio/wav"),
+                    api_key="test-gemini-key",
+                    diarize=True,
+                    response_format="json",
+                )
+        assert excinfo.value.status_code == 400
+        assert "`diarize=true`" in str(excinfo.value)
+        assert route.call_count == 0
+
+    def test_diarize_on_a_json_reply_reaches_gemini_as_plain_transcription_with_request_drop_params(self):
+        body = self._sent_body(diarize=True, response_format="json", drop_params=True)
         assert set(body) == {"model", "input"}
 
     def test_malformed_diarize_answers_400_before_calling_gemini(self):

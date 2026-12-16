@@ -240,11 +240,8 @@ class TestTransformRequest:
                 {"timestamp_granularities": ["word", "segment"], "language": "en", "diarize": "no"},
                 {"languageCodes": ("en-US",), "wordTimestamp": True},
             ),
-            ({"diarize": "TRUE"}, {}),
             ({"diarize": "false"}, {}),
             ({"timestamp_granularities": ["segment"], "language": "en", "diarize": "false"}, {"languageCodes": ("en-US",)}),
-            ({"response_format": "json", "diarize": True}, {}),
-            ({"response_format": "verbose_json", "diarize": True}, {}),
         ],
     )
     def test_word_timestamps_request_diarization_unless_diarize_is_off(
@@ -257,6 +254,36 @@ class TestTransformRequest:
             litellm_params={},
         )
         assert request_data.data["generationConfig"]["audioTranscriptionConfig"] == expected_audio_config
+
+    @pytest.mark.parametrize(
+        "optional_params",
+        [
+            {"diarize": "TRUE"},
+            {"response_format": "json", "diarize": True},
+            {"response_format": "verbose_json", "diarize": True},
+            {"timestamp_granularities": ["segment"], "diarize": "yes"},
+        ],
+    )
+    def test_diarize_on_without_word_timestamps_answers_400_asking_for_word_timestamps(self, config, optional_params):
+        with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+            config.transform_audio_transcription_request(
+                model="gemini-3.5-transcribe-preview",
+                audio_file=AUDIO_BYTES,
+                optional_params=optional_params,
+                litellm_params={},
+            )
+        assert excinfo.value.status_code == 400
+        assert "`diarize=true`" in str(excinfo.value)
+        assert "`word`" in str(excinfo.value)
+
+    def test_diarize_on_without_word_timestamps_is_dropped_with_request_drop_params(self, config):
+        request_data = config.transform_audio_transcription_request(
+            model="gemini-3.5-transcribe-preview",
+            audio_file=AUDIO_BYTES,
+            optional_params={"response_format": "json", "language": "en", "diarize": True},
+            litellm_params={"drop_params": True},
+        )
+        assert request_data.data["generationConfig"] == {"audioTranscriptionConfig": {"languageCodes": ("en-US",)}}
 
     @pytest.mark.parametrize("diarize", MALFORMED_DIARIZE_VALUES)
     def test_malformed_diarize_answers_400_naming_diarize(self, config, diarize):
@@ -535,6 +562,12 @@ class TestDiarizeThroughHandler:
         monkeypatch.delenv("VERTEX_LOCATION", raising=False)
 
     def _sent_body(self, **transcription_params):
+        with respx.mock:
+            route = respx.post(self.URL).mock(return_value=httpx.Response(200, json=GENERATE_CONTENT_RESPONSE))
+            self._transcribe(**transcription_params)
+        return json.loads(route.calls.last.request.content)
+
+    def _transcribe(self, **transcription_params):
         logging_obj = Logging(
             model="gemini-3.5-transcribe-preview",
             messages=[],
@@ -547,28 +580,23 @@ class TestDiarizeThroughHandler:
         logging_obj.update_environment_variables(
             model="gemini-3.5-transcribe-preview", user="", optional_params={}, litellm_params={}
         )
-        with respx.mock:
-            route = respx.post(self.URL).mock(
-                return_value=httpx.Response(200, json=GENERATE_CONTENT_RESPONSE)
-            )
-            BaseLLMHTTPHandler().audio_transcriptions(
-                model="gemini-3.5-transcribe-preview",
-                audio_file=AUDIO_BYTES,
-                optional_params=get_optional_params_transcription(
-                    model="gemini-3.5-transcribe-preview", custom_llm_provider="vertex_ai", **transcription_params
-                ),
-                litellm_params={"vertex_project": "resolved-project"},
-                model_response=TranscriptionResponse(),
-                timeout=10,
-                max_retries=0,
-                logging_obj=logging_obj,
-                api_key=None,
-                api_base=None,
-                custom_llm_provider="vertex_ai",
-                client=HTTPHandler(),
-                provider_config=_TokenStubbedConfig(),
-            )
-        return json.loads(route.calls.last.request.content)
+        BaseLLMHTTPHandler().audio_transcriptions(
+            model="gemini-3.5-transcribe-preview",
+            audio_file=AUDIO_BYTES,
+            optional_params=get_optional_params_transcription(
+                model="gemini-3.5-transcribe-preview", custom_llm_provider="vertex_ai", **transcription_params
+            ),
+            litellm_params={"vertex_project": "resolved-project"},
+            model_response=TranscriptionResponse(),
+            timeout=10,
+            max_retries=0,
+            logging_obj=logging_obj,
+            api_key=None,
+            api_base=None,
+            custom_llm_provider="vertex_ai",
+            client=HTTPHandler(),
+            provider_config=_TokenStubbedConfig(),
+        )
 
     @pytest.mark.parametrize("diarize", [False, "false"])
     def test_diarize_off_reaches_vertex_as_word_timestamps_without_diarization(self, diarize):
@@ -580,9 +608,13 @@ class TestDiarizeThroughHandler:
         body = self._sent_body(timestamp_granularities=["word"])
         assert body["generationConfig"] == {"audioTranscriptionConfig": {"wordTimestamp": True, "diarization": True}}
 
-    def test_diarize_on_a_json_reply_reaches_vertex_as_plain_transcription(self):
-        body = self._sent_body(diarize=True, response_format="json")
-        assert body["generationConfig"] == {"audioTranscriptionConfig": {}}
+    def test_diarize_on_a_json_reply_answers_400_before_calling_vertex(self):
+        with respx.mock:
+            route = respx.post(self.URL).mock(return_value=httpx.Response(200, json=GENERATE_CONTENT_RESPONSE))
+            with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+                self._transcribe(diarize=True, response_format="json")
+        assert excinfo.value.status_code == 400
+        assert route.call_count == 0
 
 
 class TestModelCostEntry:
