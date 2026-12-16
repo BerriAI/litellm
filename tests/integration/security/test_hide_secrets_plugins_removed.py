@@ -651,6 +651,32 @@ def test_builtin_detector_name_shared_with_a_bundled_file_keeps_the_builtin_dete
             assert _masked_types(runs, slack.guardrail) == {DETECTED_AS["aws"], "Slack Token"}, (call, runs)
 
 
+PLAIN_NAME_PLUGINS: Final = {
+    "plugins-used": Variant("hs-plain-names", {"plugins_used": ["AWSKeyDetector"]}, frozenset()),
+    "plugins-used-and-removed": Variant(
+        "hs-plain-names",
+        {"plugins_used": ["AWSKeyDetector"], "plugins_removed": [{"name": "AWSKeyDetector"}]},
+        frozenset(),
+    ),
+}
+
+
+@pytest.mark.parametrize("config", tuple(PLAIN_NAME_PLUGINS))
+def test_plugins_used_of_plain_names_fails_every_request_closed(tmp_path: Path, config: str) -> None:
+    plain: Final = PLAIN_NAME_PLUGINS[config]
+    calls: Final = _default_on_calls(len(SHAPES) * 2)
+    with tool_rig(tmp_path, _peer, configure=_configure((_guardrail(plain, default_on=True),))) as rig:
+        rig.wire.drain()
+        responses: Final = _burst(rig.proxy, calls)
+        captured: Final = rig.wire.drain()
+        skipped: Final = _log_lines(rig, f"Skipping guardrail '{plain.guardrail}'")
+        assert not skipped, skipped
+        for call, response in zip(calls, responses):
+            assert response.status_code == 500, (call, response.status_code, response.text)
+            assert not _attempts(captured, call.marker), call
+        assert not any(SECRET.encode() in request.body for request in captured), len(captured)
+
+
 def test_upstream_outage_while_scanning_keeps_values_redacted_and_recovers(tmp_path: Path) -> None:
     outage: Final = threading.Event()
 
