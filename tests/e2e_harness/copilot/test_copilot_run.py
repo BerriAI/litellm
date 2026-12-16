@@ -133,6 +133,19 @@ class TestCopilotRun:
         assert run.commands == ()
         assert run.answer == "Done."
 
+    def test_a_resumed_session_takes_its_id_from_the_result_line_since_it_prints_no_session_start(self) -> None:
+        stdout: Final = "\n".join(
+            (
+                _line("session.resume", {"eventCount": 22, "selectedModel": "e2e"}),
+                _message("marker-7f3a91"),
+                json.dumps({"type": "result", "sessionId": SESSION_ID, "exitCode": 0}),
+            )
+        )
+
+        run: Final = copilot_run(exit_code=0, stdout=stdout, stderr="", usage_json=None)
+
+        assert run.session_id == SESSION_ID
+
     def test_a_failed_turn_keeps_the_gateway_status_and_leaves_no_answer(self) -> None:
         stdout: Final = "\n".join(
             (

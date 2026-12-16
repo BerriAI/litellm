@@ -12,6 +12,7 @@ from e2e_config import unique_marker
 pytestmark = pytest.mark.e2e
 
 MCP_SERVER: Final = Path(__file__).parents[1] / "cli_harness" / "mcp_server.py"
+TOOL_NAME: Final = "read_value"
 
 
 @pytest.mark.parametrize("deployment", SETUPS)
@@ -19,14 +20,19 @@ class TestCopilotMCPTool:
     def test_calls_a_local_mcp_tool_again_on_a_resumed_turn(self, copilot: CopilotHarness) -> None:
         value_file: Final = copilot.home / "value.txt"
         copilot.add_mcp_server(
-            "vault", McpServer(command=sys.executable, args=(str(MCP_SERVER),), env={"SECRET_FILE": str(value_file)})
+            "notes",
+            McpServer(
+                command=sys.executable,
+                args=(str(MCP_SERVER),),
+                env={"SECRET_FILE": str(value_file), "TOOL_NAME": TOOL_NAME},
+            ),
         )
         workspace: Final = copilot.new_workspace(files={})
 
         first_marker: Final = unique_marker()
         _ = value_file.write_text(first_marker)
         first: Final = copilot.exec(
-            "Call the read_secret tool of the vault MCP server, then reply with exactly what it returned.",
+            f"Call the {TOOL_NAME} tool of the notes MCP server, then reply with exactly what it returned.",
             cwd=workspace,
         )
         assert first.exit_code == 0, first
@@ -38,7 +44,7 @@ class TestCopilotMCPTool:
         _ = value_file.write_text(second_marker)
         second: Final = copilot.resume(
             first.session_id,
-            "The value has changed. Call the read_secret tool again, then reply with exactly what it returned.",
+            f"The value has changed. Call the {TOOL_NAME} tool again, then reply with exactly what it returned.",
             cwd=workspace,
         )
         assert second.exit_code == 0, second

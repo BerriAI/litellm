@@ -22,15 +22,6 @@ class _Frozen(BaseModel):
     model_config = ConfigDict(frozen=True)
 
 
-class _SessionStartData(_Frozen):
-    sessionId: str
-
-
-class _SessionStart(_Frozen):
-    type: Literal["session.start"]
-    data: _SessionStartData
-
-
 class _AssistantMessageData(_Frozen):
     content: str
 
@@ -38,6 +29,11 @@ class _AssistantMessageData(_Frozen):
 class _AssistantMessage(_Frozen):
     type: Literal["assistant.message"]
     data: _AssistantMessageData
+
+
+class _Result(_Frozen):
+    type: Literal["result"]
+    sessionId: str
 
 
 class _ToolStartData(_Frozen):
@@ -96,21 +92,21 @@ def _known_or_unmodelled(known: frozenset[str]) -> Callable[[object], str]:
 
 
 _Event = Annotated[
-    Annotated[_SessionStart, Tag("session.start")]
-    | Annotated[_AssistantMessage, Tag("assistant.message")]
+    Annotated[_AssistantMessage, Tag("assistant.message")]
     | Annotated[_ToolStart, Tag("tool.execution_start")]
     | Annotated[_ToolComplete, Tag("tool.execution_complete")]
     | Annotated[_SessionError, Tag("session.error")]
+    | Annotated[_Result, Tag("result")]
     | Annotated[_Unmodelled, Tag("unmodelled")],
     Discriminator(
         _known_or_unmodelled(
             frozenset(
                 {
-                    "session.start",
                     "assistant.message",
                     "tool.execution_start",
                     "tool.execution_complete",
                     "session.error",
+                    "result",
                 }
             )
         )
@@ -188,7 +184,7 @@ def copilot_run(*, exit_code: int, stdout: str, stderr: str, usage_json: str | N
     )
     return CopilotRun(
         exit_code=exit_code,
-        session_id=next((event.data.sessionId for event in events if isinstance(event, _SessionStart)), None),
+        session_id=next((event.sessionId for event in events if isinstance(event, _Result)), None),
         tool_calls=tuple(_tool_calls(events)),
         answer=answers[-1] if answers else "",
         model_calls=sum(1 for event in events if isinstance(event, _AssistantMessage)),

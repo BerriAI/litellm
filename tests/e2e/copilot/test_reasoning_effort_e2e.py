@@ -4,7 +4,7 @@ from typing import Final
 
 import pytest
 from copilot.harness import CopilotHarness
-from copilot.setups import SETUPS, ModelSetup, Wire
+from copilot.setups import ModelSetup, Wire, require_feature, with_expected_failures
 from e2e_config import unique_marker
 from models import SpendLogRow
 from proxy_client import ProxyClient
@@ -13,6 +13,22 @@ from pydantic import BaseModel, ConfigDict
 pytestmark = pytest.mark.e2e
 
 EFFORT: Final = "high"
+DROPS_REASONING_TOKENS: Final = (
+    "On /v1/messages the gateway answers a non-Claude model in Anthropic's format without"
+    " usage.output_tokens_details.thinking_tokens, so Copilot sees no reasoning tokens (#36376)."
+)
+SETUPS_WITH_REASONING_USAGE: Final = with_expected_failures(
+    {
+        setup_id: DROPS_REASONING_TOKENS
+        for setup_id in (
+            "openai-messages",
+            "azure_openai-messages",
+            "bedrock_mantle-messages",
+            "bedrock_runtime-messages",
+            "vertex_ai-messages",
+        )
+    }
+)
 
 
 class _OutputConfig(BaseModel):
@@ -43,7 +59,7 @@ def _requested_efforts(rows: list[SpendLogRow], wire: Wire) -> tuple[str | None,
     return tuple(_RequestedEffort.model_validate(row.proxy_server_request).effort(wire) for row in rows)
 
 
-@pytest.mark.parametrize("deployment", SETUPS)
+@pytest.mark.parametrize("deployment", SETUPS_WITH_REASONING_USAGE)
 class TestCopilotReasoningEffort:
     def test_reasons_at_high_effort_over_numbers_it_read_through_the_gateway(
         self, copilot: CopilotHarness, setup: ModelSetup, proxy: ProxyClient
@@ -58,7 +74,7 @@ class TestCopilotReasoningEffort:
         )
         assert run.exit_code == 0, run
         assert str(sum(number * number for number in numbers)) in run.answer, run
-        assert any(usage.reasoning_tokens > 0 for usage in run.usage.values()), run
         rows: Final = proxy.poll_logs_for_key(setup.api_key, min_rows=run.model_calls)
         requested: Final = _requested_efforts(rows, setup.wire)
         assert requested and all(effort == EFFORT for effort in requested), requested
+        require_feature(any(usage.reasoning_tokens > 0 for usage in run.usage.values()), run)
