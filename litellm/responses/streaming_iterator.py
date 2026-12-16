@@ -726,7 +726,7 @@ class BaseResponsesAPIStreamingIterator:
             else event.model_copy(update={"response": billed_response})
         )
         self.completed_response = terminal_chunk
-        stamp_responses_usage_cost(billed_response, self.logging_obj)
+        stamp_responses_usage_cost(billed_response, self.logging_obj, self._raw_response_headers)
 
         if chunk_type == ResponsesAPIStreamEvents.RESPONSE_FAILED:
             self._handle_logging_failed_response()
@@ -1378,7 +1378,7 @@ class BaseResponsesAPIStreamingIterator:
                 "output": _partial_output_items(self._generated_content),
             }
         )
-        stamp_responses_usage_cost(partial, self.logging_obj)
+        stamp_responses_usage_cost(partial, self.logging_obj, self._raw_response_headers)
         return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
 
     @property
@@ -2388,7 +2388,9 @@ def _estimate_usage_safely(
 
 
 def stamp_responses_usage_cost(
-    response_obj: ResponsesAPIResponse | None, logging_obj: LiteLLMLoggingObj | None
+    response_obj: ResponsesAPIResponse | None,
+    logging_obj: LiteLLMLoggingObj | None,
+    provider_headers: Mapping[str, str] | None = None,
 ) -> None:
     """The terminal response's ``usage.cost`` is the bill litellm writes to the spend row. It is priced on a copy
     shaped the way the success handler shapes the spend row's result (the reported ``usage.cost`` in the
@@ -2409,7 +2411,7 @@ def stamp_responses_usage_cost(
     if custom_llm_provider == LlmProviders.EMPIRIOLABS.value and reported is not None:
         priced.hidden_params = {UPSTREAM_USAGE_COST: reported}
     else:
-        priced.hidden_params = {}
+        priced.hidden_params = {"headers": {**provider_headers}} if provider_headers else {}
         set_response_cost_in_hidden_params(priced, reported)
     try:
         bill: Final = logging_obj.response_cost_calculator(result=priced)
