@@ -615,10 +615,14 @@ def _write_back_history_tool_calls(
             if strict:
                 raise unappliable_request_rewrite(guardrail_name)
             continue
-        if item.get("type") == _TOOL_SEARCH_CALL_TYPE:
-            item.update(_tool_search_rewrite(returned_arguments))
-        else:
+        if item.get("type") != _TOOL_SEARCH_CALL_TYPE:
             item[_TOOL_CALL_PAYLOAD_FIELDS[str(item.get("type"))]] = returned_arguments
+            continue
+        try:
+            item["arguments"] = json.loads(returned_arguments)
+        except json.JSONDecodeError:
+            if strict:
+                raise unappliable_request_rewrite(guardrail_name) from None
 
 
 def _scanned_tool_call(item: Mapping[str, object], index: int) -> ChatCompletionToolCallChunk:

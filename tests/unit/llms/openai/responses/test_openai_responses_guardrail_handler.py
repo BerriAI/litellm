@@ -289,6 +289,29 @@ async def test_history_tool_call_answer_that_cannot_be_written_back_is_rejected_
     assert data["input"] == original["input"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [False, True], ids=["ignored", "rejected-with-tool-call-text-flag"])
+async def test_tool_search_call_answer_that_is_not_json_is_not_written_back(strict: bool) -> None:
+    guardrail: Final = ArgumentsRedactingGuardrail(guardrail_name="redact")
+    guardrail.scan_tool_calls_as_text = strict
+    data: Final = {
+        "model": "gpt-4o",
+        "input": [
+            {"type": "message", "role": "user", "content": "find the invoice tool"},
+            {"type": "tool_search_call", "id": "ts_1", "call_id": "ts_1", "arguments": {"query": "invoices"}},
+        ],
+    }
+    original: Final = copy.deepcopy(data)
+
+    if strict:
+        with pytest.raises(UnappliableRequestRewrite):
+            await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+    else:
+        await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+    assert data["input"] == original["input"]
+
+
 def _only_scanning_tool_results(guardrail: CustomGuardrail) -> CustomGuardrail:
     guardrail.scan_only_tool_results = True
     return guardrail
@@ -320,6 +343,7 @@ async def test_history_tool_call_arguments_reach_a_text_guardrail_without_the_to
             {"type": "function_call", "call_id": "call_1", "name": "pay", "arguments": '{"note": "plain"}'},
             {"type": "function_call", "call_id": "call_2", "name": "pay", "arguments": '{"note": "persimmon"}'},
             {"type": "tool_search_call", "id": "ts_1", "call_id": "ts_1", "arguments": {"query": "persimmon"}},
+            {"type": "tool_search_call", "id": "ts_2", "call_id": "ts_2", "arguments": "find persimmon"},
         ],
     }
 
@@ -330,6 +354,7 @@ async def test_history_tool_call_arguments_reach_a_text_guardrail_without_the_to
         '{"note": "plain"}',
         f'{{"note": "{masked}"}}',
         {"query": masked},
+        f"find {masked}",
     ]
 
 
