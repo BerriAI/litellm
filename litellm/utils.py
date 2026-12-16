@@ -274,6 +274,7 @@ from litellm.types.llms.openai import (
     OpenAITextCompletionUserMessage,
     OpenAIWebSearchOptions,
 )
+from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
     ABOVE_THRESHOLD_COST_KEY_PATTERN,
     API_KEY_UPSTREAM_PARAMS,
@@ -12963,16 +12964,29 @@ def get_non_default_transcription_params(kwargs: Mapping[str, object]) -> dict[s
 
 
 SPEECH_FIELDS_KEPT_FROM_PROVIDER: Final = ("stream_format",)
-OPENAI_SPEECH_FIELDS: Final = frozenset(("response_format", "speed", "instructions"))
+SPEECH_REQUEST_FIELDS: Final = ("input", "voice", "instructions")
+OPENAI_SPEECH_FIELDS: Final = frozenset(("response_format", "speed"))
 SPEECH_KWARGS_KEPT_FROM_PROVIDER: Final = frozenset(
     ("user", "extra_headers", "drop_params", "additional_drop_params", *SPEECH_FIELDS_KEPT_FROM_PROVIDER)
 )
+DEPLOYMENT_PARAMS: Final = frozenset(GenericLiteLLMParams.model_fields)
 _SPEECH_PARAMS: Final = TypeAdapter(Mapping[str, object])
 
 
+def speech_extra_body_error(extra_body: object) -> str | None:
+    if not extra_body:
+        return None
+    if not isinstance(extra_body, Mapping):
+        return "'extra_body' must be a JSON object"
+    nested: Final = tuple(f"'{field}'" for field in SPEECH_REQUEST_FIELDS if field in extra_body)
+    return f"{' and '.join(nested)} must be sent top-level, not inside 'extra_body'" if nested else None
+
+
 def _is_sent_in_speech_body(key: str, value: object, custom_llm_provider: str) -> bool:
-    return not is_kept_out_of_request_body(key, custom_llm_provider) and (
-        key != "extra_body" or isinstance(value, Mapping)
+    return (
+        key not in DEPLOYMENT_PARAMS
+        and not is_kept_out_of_request_body(key, custom_llm_provider)
+        and (key != "extra_body" or isinstance(value, Mapping))
     )
 
 
@@ -12980,6 +12994,11 @@ def speech_params_for_openai_sdk(
     optional_params: Mapping[str, object], kwargs: Mapping[str, object], custom_llm_provider: str
 ) -> Mapping[str, object]:
     additional_drop_params: Final = kwargs.get("additional_drop_params")
+    dropped_by_caller: Final = (
+        tuple(_OBJECT_SEQUENCE.validate_python(additional_drop_params))
+        if isinstance(additional_drop_params, list | tuple)
+        else ()
+    )
     merged: Final = _SPEECH_PARAMS.validate_python(
         add_provider_specific_params_to_optional_params(
             optional_params=dict(optional_params),
@@ -12990,21 +13009,17 @@ def speech_params_for_openai_sdk(
             },
             custom_llm_provider=custom_llm_provider,
             openai_params=[],
-            additional_drop_params=(
-                *(
-                    _OBJECT_SEQUENCE.validate_python(additional_drop_params)
-                    if isinstance(additional_drop_params, list | tuple)
-                    else ()
-                ),
-                *SPEECH_FIELDS_KEPT_FROM_PROVIDER,
-            ),
+            additional_drop_params=(*dropped_by_caller, *SPEECH_FIELDS_KEPT_FROM_PROVIDER, *SPEECH_REQUEST_FIELDS),
         )
     )
     extra_body: Final = _SPEECH_PARAMS.validate_python(merged.get("extra_body") or {})
     provider_fields: Final = {key: value for key, value in extra_body.items() if key not in OPENAI_SPEECH_FIELDS}
-    return {
+    openai_fields: Final = {
         **{key: value for key, value in merged.items() if key != "extra_body"},
         **{key: value for key, value in extra_body.items() if key in OPENAI_SPEECH_FIELDS},
+    }
+    return {
+        **{key: value for key, value in openai_fields.items() if key not in dropped_by_caller},
         **({"extra_body": provider_fields} if provider_fields else {}),
     }
 

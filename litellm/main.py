@@ -255,6 +255,7 @@ from litellm.utils import (
     pre_process_non_default_params,
     read_config_args,
     should_run_mock_completion,
+    speech_extra_body_error,
     speech_params_for_openai_sdk,
     supports_httpx_timeout,
     supports_pdf_input,
@@ -9858,11 +9859,27 @@ def speech(
             kwargs=kwargs,
         )
 
+    handler_speech_config: Final = (
+        text_to_speech_provider_config if custom_llm_provider in ("edenai", "dashscope", "replicate") else None
+    )
+    sent_by_openai_sdk: Final = handler_speech_config is None and (
+        custom_llm_provider == "openai"
+        or (
+            custom_llm_provider in litellm.openai_compatible_providers
+            and custom_llm_provider not in AZURE_OPENAI_AUDIO_PROVIDERS
+        )
+    )
+    speech_request_kwargs: Final = _REQUEST_KWARGS_ADAPTER.validate_python(kwargs)
+    openai_sdk_params: Final = (
+        speech_params_for_openai_sdk(optional_params, speech_request_kwargs, custom_llm_provider)
+        if sent_by_openai_sdk
+        else None
+    )
     logging_obj: Final[LiteLLMLoggingObj] = cast(LiteLLMLoggingObj, kwargs.get("litellm_logging_obj"))
     logging_obj.update_environment_variables(
         model=model,
         user=user,
-        optional_params=optional_params,
+        optional_params=optional_params if openai_sdk_params is None else dict(openai_sdk_params),
         litellm_params={
             "litellm_call_id": litellm_call_id,
             "proxy_server_request": proxy_server_request,
@@ -9875,13 +9892,13 @@ def speech(
         custom_llm_provider=custom_llm_provider,
     )
     response: HttpxBinaryResponseContent | Coroutine[object, object, HttpxBinaryResponseContent] | None = None
-    if custom_llm_provider in ("edenai", "dashscope", "replicate") and text_to_speech_provider_config is not None:
+    if handler_speech_config is not None:
         litellm_params_dict["api_base"] = caller_api_base if custom_llm_provider == "dashscope" else api_base
         response = base_llm_http_handler.text_to_speech_handler(
             model=model,
             input=input,
             voice=voice if isinstance(voice, str) else None,
-            text_to_speech_provider_config=text_to_speech_provider_config,
+            text_to_speech_provider_config=handler_speech_config,
             text_to_speech_optional_params=optional_params,
             custom_llm_provider=custom_llm_provider,
             litellm_params=litellm_params_dict,
@@ -9891,22 +9908,18 @@ def speech(
             client=client,
             _is_async=aspeech or False,
         )
-    elif custom_llm_provider == "openai" or (
-        custom_llm_provider in litellm.openai_compatible_providers
-        and custom_llm_provider not in AZURE_OPENAI_AUDIO_PROVIDERS
-    ):
+    elif openai_sdk_params is not None:
         if voice is None or not (isinstance(voice, str)):
             raise litellm.BadRequestError(
                 message="'voice' is required to be passed as a string for OpenAI TTS",
                 model=model,
                 llm_provider=custom_llm_provider,
             )
-        speech_request_kwargs: Final = _REQUEST_KWARGS_ADAPTER.validate_python(kwargs)
-        if not isinstance(speech_request_kwargs.get("extra_body") or {}, Mapping) and not (
+        if (extra_body_error := speech_extra_body_error(speech_request_kwargs.get("extra_body"))) is not None and not (
             speech_request_kwargs.get("drop_params") or litellm.drop_params
         ):
             raise litellm.BadRequestError(
-                message="'extra_body' must be a JSON object",
+                message=extra_body_error,
                 model=model,
                 llm_provider=custom_llm_provider,
             )
@@ -9958,7 +9971,7 @@ def speech(
             model=model,
             input=input,
             voice=voice,
-            optional_params=speech_params_for_openai_sdk(optional_params, speech_request_kwargs, custom_llm_provider),
+            optional_params=openai_sdk_params,
             api_key=api_key,
             api_base=api_base,
             organization=organization,
