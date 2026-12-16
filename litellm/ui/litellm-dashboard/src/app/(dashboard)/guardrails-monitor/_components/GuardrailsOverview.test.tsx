@@ -121,7 +121,7 @@ describe("GuardrailsOverview", () => {
     expect(await screen.findByText("Low Failure Guardrail")).toBeInTheDocument();
     expect(screen.getByText("1,200")).toBeInTheDocument();
     expect(screen.getByText("18%")).toBeInTheDocument();
-    expect(screen.getByText("45ms")).toBeInTheDocument();
+    expect(within(rowNamed("Low Failure Guardrail")).getByText("45ms")).toBeInTheDocument();
 
     const rows = screen.getAllByRole("row");
     expect(rows[1]).toHaveTextContent("High Failure Guardrail");
@@ -200,7 +200,7 @@ describe("GuardrailsOverview", () => {
     expect(screen.getByText("84")).toBeInTheDocument();
     expect(screen.getByText("Pass Rate")).toBeInTheDocument();
     expect(screen.getByText("94.4%")).toBeInTheDocument();
-    expect(screen.getByText("15ms")).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Avg. latency added" })).toHaveTextContent("45ms");
     expect(screen.getByText("Active Guardrails")).toBeInTheDocument();
     expect(screen.getByText("3")).toBeInTheDocument();
   });
@@ -251,6 +251,19 @@ describe("GuardrailsOverview", () => {
     const card = await screen.findByRole("group", { name: "Guardrail Cost" });
     expect(card).toHaveTextContent("—");
     expect(card).not.toHaveTextContent("unpriced");
+  });
+
+  it("shows a dash for average latency when no guardrail recorded any", async () => {
+    useGuardrailsUsageOverviewMock.mockReturnValue({
+      data: { ...overview, rows: overview.rows.map((row) => ({ ...row, avgLatency: null })) },
+      isLoading: false,
+      error: null,
+    });
+    renderOverview();
+
+    const card = await screen.findByRole("group", { name: "Avg. latency added" });
+    expect(card).toHaveTextContent("—");
+    expect(card).not.toHaveTextContent("ms");
   });
 
   it("renders the table toolbar heading and its description", async () => {
