@@ -94,7 +94,7 @@ from litellm.cost.shared.model_resolution import (
     select_model_name_for_cost_calc,
 )
 from litellm.cost.shared.response_costs import billed_flat_cost
-from litellm.cost.shared.response_usage import get_usage_object, served_service_tier
+from litellm.cost.shared.response_usage import decisions_usage, get_usage_object, served_service_tier
 from litellm.cost.shared.tool_call_cost_tracking import (
     StandardBuiltInToolCostTracking,
 )
@@ -206,15 +206,16 @@ from litellm.litellm_core_utils.logging_utils import (
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
+    fully_redacted_response_obj_for_custom_logger,
     logged_content_fingerprint,
     logs_without_prompt_fields_once_masked,
+    opted_out_of_message_logging,
     recovered_provider_errors_for_logging,
-    redact_message_input_output_from_custom_logger,
     redact_message_input_output_from_logging,
     redacted_model_call_details_for_custom_logger,
-    redacted_response_obj_for_custom_logger,
     redacted_standard_logging_payload,
     should_redact_message_logging,
+    with_own_containers,
 )
 from litellm.litellm_core_utils.served_output_texts import (
     SERVED_OUTPUT_TEXTS_KEY,
@@ -842,6 +843,7 @@ class BilledRoundsDispatch:
 
     dispatch: Coroutine[object, object, None]
     spend: BilledRoundsSpend
+    earlier_rounds_only: bool = False
 
 
 def _fixed_margin(cost_breakdown: CostBreakdown | None) -> float:
@@ -1035,10 +1037,17 @@ def _copy_value_for_retry(value: object) -> object:
     return value
 
 
-def _log_prepare_callbacks(callbacks: Iterable[object], call_type: str) -> tuple[object, ...]:
-    return tuple(
-        sorted(dict.fromkeys(callbacks), key=lambda callback: not _reads_messages_before_masking(callback, call_type))
+def _runs_own_logging_hook(callback: object) -> bool:
+    return (
+        isinstance(callback, CustomLogger)
+        and not isinstance(callback, (CustomGuardrail, CustomLoggerV2))
+        and opted_out_of_message_logging(callback)
     )
+
+
+def _log_prepare_callbacks(callbacks: Iterable[object], call_type: str) -> tuple[object, ...]:
+    shared: Final = (callback for callback in dict.fromkeys(callbacks) if not _runs_own_logging_hook(callback))
+    return tuple(sorted(shared, key=lambda callback: not _reads_messages_before_masking(callback, call_type)))
 
 
 # include_v2=False runs only the legacy callbacks in the list. Sync handlers pass it when they also run for an async
@@ -1132,10 +1141,54 @@ async def _deliver_attempt_ended(
     )
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class _OwnHookOutcome:
+    details: dict[str, object]  # mutable-ok: legacy loggers take the call details as a dict
+    result: object
+
+
 @dataclass(slots=True, eq=False)
 class _LogHookRun:
     details: dict[str, object]  # mutable-ok: legacy logging hooks take and return the live call details
     result: object
+
+
+_SYNC_STREAMED_REPLY_KEYS: Final = ("complete_streaming_response", "complete_response")
+_ASYNC_STREAMED_REPLY_KEYS: Final = ("async_complete_streaming_response",)
+
+
+def _own_hook_outcome_from(
+    details: Mapping[str, object], result: object, streamed_reply_keys: tuple[str, ...]
+) -> _OwnHookOutcome:
+    return _OwnHookOutcome({**details, **dict.fromkeys(streamed_reply_keys, result)}, result)
+
+
+def _own_hook_kwargs(
+    callback: CustomLogger, redacted: Mapping[str, object], hook_name: Literal["logging_hook", "async_logging_hook"]
+) -> Mapping[str, object]:
+    """Only a logger with its own hook can write into the call details' dicts and lists, so only it pays to copy
+    them."""
+    defines_hook: Final = next(klass for klass in type(callback).__mro__ if hook_name in vars(klass))
+    return redacted if defines_hook is CustomLogger else with_own_containers(redacted)
+
+
+def _own_hook_input(
+    callback: CustomLogger,
+    details: dict[str, object],  # mutable-ok: legacy loggers take the call details as a dict
+    result: object,
+    streamed_reply_keys: tuple[str, ...],
+    hook_name: Literal["logging_hook", "async_logging_hook"],
+) -> _OwnHookOutcome:
+    hook_kwargs: Final = _own_hook_kwargs(
+        callback, redacted_model_call_details_for_custom_logger(details, callback), hook_name
+    )
+    return _own_hook_outcome_from(
+        hook_kwargs,
+        fully_redacted_response_obj_for_custom_logger(
+            hook_kwargs.get(streamed_reply_keys[0]) if streamed_reply_keys else result, callback
+        ),
+        streamed_reply_keys,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1599,9 +1652,11 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stream_failure_claimed: bool = False
         self._stream_success_refused: bool = False
         self._stream_success_claimed: bool = False
+        self._stream_success_bills_the_failure: bool = False
         self._stream_success_log: asyncio.Task[object] | None = None
         self._holding_stream_failure: bool = False
         self._held_stream_failure: Exception | None = None
+        self._stream_refused_in_band: Exception | None = None
         self._stash_owed_on_success: bool = False
         self._stash_failure_logged: bool = False
         self._stash_billed_by_continuation: bool = False
@@ -3869,7 +3924,7 @@ class Logging(LiteLLMLoggingBaseClass):
             if isinstance(recorded_usage, Usage)
             else response_usage
             if isinstance(response_usage, Usage)
-            else None
+            else _systemone_usage(prepared[2])
         )
         usage: Final = StandardLoggingPayloadSetup.get_usage_from_response_obj(
             _extract_response_obj_and_hidden_params(prepared[2], None)[0],
@@ -4202,6 +4257,15 @@ class Logging(LiteLLMLoggingBaseClass):
     def stream_success_refused(self) -> bool:
         return self._stream_success_refused
 
+    def refuse_stream_in_band(self, refusal: Exception) -> None:
+        """A guardrail ended this stream with an error frame the client reads in the stream itself, so no error
+        reaches the proxy, which logs the refusal once the stream ends."""
+        self._stream_refused_in_band = refusal
+
+    @property
+    def stream_refused_in_band(self) -> Exception | None:
+        return self._stream_refused_in_band
+
     async def mask_refused_stream_failure_log(self) -> None:
         if should_redact_message_logging(self.model_call_details):
             return
@@ -4221,6 +4285,15 @@ class Logging(LiteLLMLoggingBaseClass):
     @property
     def stream_success_claimed(self) -> bool:
         return self._stream_success_claimed
+
+    def bill_failure_on_stream_success(self) -> None:
+        """An error raised after the stream parked its success log still delivers that log, whose spend row bills
+        the request, so the failure writes no spend row of its own."""
+        self._stream_success_bills_the_failure = True
+
+    @property
+    def stream_success_bills_the_failure(self) -> bool:
+        return self._stream_success_bills_the_failure
 
     def track_stream_success_log(self, success_log: asyncio.Task[object]) -> None:
         self._stream_success_log = success_log
@@ -5396,32 +5469,60 @@ class Logging(LiteLLMLoggingBaseClass):
         self, prepared: _LogHookRun, for_async_request: bool, callback: object, _kwargs: object
     ) -> Patch | None:
         before: Final = prepared.details
+        hooked: Final = self._sync_logging_hook_run(prepared, callback)
+        if hooked is None:
+            return None
+        prepared.details, prepared.result = hooked.details, hooked.result
+        if not for_async_request:
+            self.model_call_details = prepared.details
+        return kwargs_patch(before, prepared.details)
+
+    def _sync_logging_hook_run(self, prepared: _LogHookRun, callback: object) -> _LogHookRun | None:
         if isinstance(callback, CustomGuardrail):
             from litellm.types.guardrails import GuardrailEventHooks
 
             if (
                 callback.should_run_guardrail(
-                    data=before,
+                    data=prepared.details,
                     event_type=GuardrailEventHooks.logging_only,
                 )
                 is not True
             ):
                 return None
 
-            with self._logging_guardrail_run(callback, before, prepared.result, "logging_hook") as run:
+            with self._logging_guardrail_run(callback, prepared.details, prepared.result, "logging_hook") as run:
                 run.details, run.result = callback.logging_hook(
-                    kwargs=before, result=prepared.result, call_type=self.call_type
+                    kwargs=prepared.details, result=prepared.result, call_type=self.call_type
                 )
-            prepared.details, prepared.result = run.details, run.result
-        elif isinstance(callback, CustomLogger):
-            prepared.details, prepared.result = callback.logging_hook(  # pyright: ignore[reportUnknownMemberType]  # logging_hook is typed with a bare dict
-                kwargs=before,
-                result=prepared.result,
-                call_type=self.call_type,
+            return _LogHookRun(details=run.details, result=run.result)
+        if not isinstance(callback, CustomLogger):
+            return prepared
+        details, result = callback.logging_hook(
+            kwargs=prepared.details, result=prepared.result, call_type=self.call_type
+        )
+        return _LogHookRun(details=details, result=result)
+
+    def _own_sync_logging_hook_outcome(
+        self,
+        callback: CustomLogger,
+        details: dict[str, object],  # mutable-ok: legacy loggers take the call details as a dict
+        result: object,
+        streamed_reply_keys: tuple[str, ...],
+    ) -> _OwnHookOutcome | None:
+        if not _runs_own_logging_hook(callback):
+            return None
+        hook_input: Final = _own_hook_input(callback, details, result, streamed_reply_keys, "logging_hook")
+        try:
+            own_details, own_result = callback.logging_hook(
+                kwargs=hook_input.details, result=hook_input.result, call_type=self.call_type
             )
-        if not for_async_request:
-            self.model_call_details = prepared.details
-        return kwargs_patch(before, prepared.details)
+        except Exception:  # noqa: BLE001  # a failing hook falls back to the logger's plain redacted event
+            verbose_logger.error(
+                "LiteLLM.LoggingError: [Non-Blocking] Exception occurred in logging_hook %s", traceback.format_exc()
+            )
+            self._handle_callback_failure(callback=callback)
+            return None
+        return _own_hook_outcome_from(own_details, own_result, streamed_reply_keys)
 
     def _deliver_sync_success(self, run: _SyncSuccessRun, callback: object, _kwargs: object) -> None:
         call_details: Final = run.call_details
@@ -5719,28 +5820,42 @@ class Logging(LiteLLMLoggingBaseClass):
                 and self.call_type
                 != CallTypes.pass_through.value  # pass-through endpoints call async_log_success_event
             ):  # custom logger class
+                own_outcome: Final = self._own_sync_logging_hook_outcome(
+                    callback,
+                    call_details,
+                    result,
+                    _SYNC_STREAMED_REPLY_KEYS if self.stream and complete_streaming_response is not None else (),
+                )
                 if self.stream and complete_streaming_response is None:
                     callback.log_stream_event(
                         kwargs=redacted_model_call_details_for_custom_logger(
                             model_call_details=call_details, custom_logger=callback
-                        ),
-                        response_obj=redacted_response_obj_for_custom_logger(result, callback),
+                        )
+                        if own_outcome is None
+                        else own_outcome.details,
+                        response_obj=fully_redacted_response_obj_for_custom_logger(result, callback)
+                        if own_outcome is None
+                        else own_outcome.result,
                         start_time=start_time,
                         end_time=end_time,
                     )
                 else:
-                    if self.stream and complete_streaming_response:
+                    if own_outcome is None and self.stream and complete_streaming_response:
                         call_details["complete_response"] = call_details.get("complete_streaming_response", {})
                         result = call_details_view["complete_response"]  # rebind-ok: seen by later callbacks
 
+                    success_details: Final = callback.redact_standard_logging_payload_from_model_call_details(
+                        call_details if own_outcome is None else own_outcome.details
+                    )
                     callback.log_success_event(
                         kwargs=redacted_model_call_details_for_custom_logger(
-                            model_call_details=callback.redact_standard_logging_payload_from_model_call_details(
-                                call_details
-                            ),
-                            custom_logger=callback,
-                        ),
-                        response_obj=redacted_response_obj_for_custom_logger(result, callback),
+                            model_call_details=success_details, custom_logger=callback
+                        )
+                        if own_outcome is None
+                        else success_details,
+                        response_obj=fully_redacted_response_obj_for_custom_logger(result, callback)
+                        if own_outcome is None
+                        else own_outcome.result,
                         start_time=start_time,
                         end_time=end_time,
                     )
@@ -6069,36 +6184,10 @@ class Logging(LiteLLMLoggingBaseClass):
     async def _async_logging_hook(self, prepared: _LogHookRun, callback: CustomLogger) -> Patch | None:
         before: Final = self.model_call_details
         try:
-            if isinstance(callback, CustomGuardrail):
-                from litellm.types.guardrails import GuardrailEventHooks
-
-                if (
-                    callback.should_run_guardrail(
-                        data=self.model_call_details,
-                        event_type=GuardrailEventHooks.logging_only,
-                    )
-                    is not True
-                ):
-                    return None
-
-                with self._logging_guardrail_run(callback, before, prepared.result, "async_logging_hook") as run:
-                    run.details, run.result = await callback.async_logging_hook(  # pyright: ignore[reportUnknownMemberType]  # async_logging_hook accepts legacy kwargs
-                        kwargs=before, result=prepared.result, call_type=self.call_type
-                    )
-                self.model_call_details, prepared.result = run.details, run.result
-            else:
-                prepared.result = redact_message_input_output_from_custom_logger(
-                    result=prepared.result, litellm_logging_obj=self, custom_logger=callback
-                )
-                hook_kwargs: Final = redacted_model_call_details_for_custom_logger(self.model_call_details, callback)
-                hook_outcome: Final = await callback.async_logging_hook(
-                    kwargs=hook_kwargs,
-                    result=prepared.result,
-                    call_type=self.call_type,
-                )
-                prepared.result = hook_outcome[1]
-                if hook_kwargs is self.model_call_details:
-                    self.model_call_details = hook_outcome[0]
+            hooked: Final = await self._async_logging_hook_run(prepared, callback)
+            if hooked is None:
+                return None
+            self.model_call_details, prepared.result = hooked.details, hooked.result
         except Exception:  # noqa: BLE001  # one failing hook must not skip later callbacks (slot release)
             verbose_logger.error(
                 "LiteLLM.LoggingError: [Non-Blocking] Exception occurred in async_logging_hook %s",
@@ -6107,6 +6196,58 @@ class Logging(LiteLLMLoggingBaseClass):
             self._handle_callback_failure(callback=callback)
         prepared.details = self.model_call_details
         return kwargs_patch(before, self.model_call_details)
+
+    async def _async_logging_hook_run(self, prepared: _LogHookRun, callback: CustomLogger) -> _LogHookRun | None:
+        if not isinstance(callback, CustomGuardrail):
+            details, result = await callback.async_logging_hook(
+                kwargs=self.model_call_details, result=prepared.result, call_type=self.call_type
+            )
+            return _LogHookRun(details=details, result=result)
+        from litellm.types.guardrails import GuardrailEventHooks
+
+        if (
+            callback.should_run_guardrail(
+                data=self.model_call_details,
+                event_type=GuardrailEventHooks.logging_only,
+            )
+            is not True
+        ):
+            return None
+
+        before: Final = self.model_call_details
+        with self._logging_guardrail_run(callback, before, prepared.result, "async_logging_hook") as run:
+            run.details, run.result = await callback.async_logging_hook(  # pyright: ignore[reportUnknownMemberType]  # async_logging_hook accepts legacy kwargs
+                kwargs=before, result=prepared.result, call_type=self.call_type
+            )
+        return _LogHookRun(details=run.details, result=run.result)
+
+    async def _own_async_logging_hook_outcome(self, callback: CustomLogger, result: object) -> _OwnHookOutcome | None:
+        """A logger that opted out of message logging runs its hook at its own delivery, after every shared hook and
+        every earlier delivery, on a redacted copy of the call details as they are then, with an ended stream's
+        complete reply in place of its last event. What it returns reaches only its own event, so the other
+        callbacks still get the request and the reply unredacted."""
+        if not _runs_own_logging_hook(callback):
+            return None
+        streamed_reply_keys: Final = (
+            _ASYNC_STREAMED_REPLY_KEYS
+            if self.stream is True and "async_complete_streaming_response" in self.model_call_details
+            else ()
+        )
+        hook_input: Final = _own_hook_input(
+            callback, self.model_call_details, result, streamed_reply_keys, "async_logging_hook"
+        )
+        try:
+            own_details, own_result = await callback.async_logging_hook(
+                kwargs=hook_input.details, result=hook_input.result, call_type=self.call_type
+            )
+        except Exception:  # noqa: BLE001  # a failing hook falls back to the logger's plain redacted event
+            verbose_logger.error(
+                "LiteLLM.LoggingError: [Non-Blocking] Exception occurred in async_logging_hook %s",
+                traceback.format_exc(),
+            )
+            self._handle_callback_failure(callback=callback)
+            return None
+        return _own_hook_outcome_from(own_details, own_result, streamed_reply_keys)
 
     def _deliver_async_success(
         self,
@@ -6165,22 +6306,28 @@ class Logging(LiteLLMLoggingBaseClass):
             if isinstance(callback, CustomLogger):  # custom logger class
                 from litellm.integrations.shadow_eval_logger import ShadowEvalLogger
 
-                model_call_details: Final[dict] = redacted_model_call_details_for_custom_logger(
-                    model_call_details=callback.redact_standard_logging_payload_from_model_call_details(
-                        model_call_details=(
-                            self._model_call_details_with_request_messages()
-                            if callback.exempt_from_message_redaction()
-                            else self.model_call_details
-                        )
-                    ),
-                    custom_logger=callback,
+                own_outcome: Final = await self._own_async_logging_hook_outcome(callback, result)
+                payload_redacted: Final = callback.redact_standard_logging_payload_from_model_call_details(
+                    model_call_details=self._custom_logger_success_details(callback, own_outcome)
+                )
+                model_call_details: Final[dict] = (
+                    redacted_model_call_details_for_custom_logger(
+                        model_call_details=payload_redacted, custom_logger=callback
+                    )
+                    if own_outcome is None
+                    else payload_redacted
+                )
+                delivered_result: Final = (
+                    fully_redacted_response_obj_for_custom_logger(result, callback)
+                    if own_outcome is None
+                    else own_outcome.result
                 )
                 if isinstance(callback, ShadowEvalLogger) and (not self.stream or delivers_final_stream_log):
                     await callback.async_log_success_event(
                         kwargs=model_call_details,
                         response_obj=model_call_details["async_complete_streaming_response"]
                         if self.stream
-                        else redacted_response_obj_for_custom_logger(result, callback),
+                        else delivered_result,
                         start_time=start_time,
                         end_time=end_time,
                         guardrail_snapshot=self.shadow_eval_request_snapshot,
@@ -6196,14 +6343,14 @@ class Logging(LiteLLMLoggingBaseClass):
                     else:
                         await callback.async_log_stream_event(  # [TODO]: move this to being an async log stream event function
                             kwargs=model_call_details,
-                            response_obj=redacted_response_obj_for_custom_logger(result, callback),
+                            response_obj=delivered_result,
                             start_time=start_time,
                             end_time=end_time,
                         )
                 else:
                     await callback.async_log_success_event(
                         kwargs=model_call_details,
-                        response_obj=redacted_response_obj_for_custom_logger(result, callback),
+                        response_obj=delivered_result,
                         start_time=start_time,
                         end_time=end_time,
                     )
@@ -6944,6 +7091,15 @@ class Logging(LiteLLMLoggingBaseClass):
             return
         executor.submit(self.success_handler, result, start_time, end_time, cache_hit)
 
+    def _custom_logger_success_details(
+        self, callback: CustomLogger, own_outcome: _OwnHookOutcome | None
+    ) -> dict[str, object]:  # mutable-ok: loggers take a dict
+        if own_outcome is not None:
+            return own_outcome.details
+        if callback.exempt_from_message_redaction():
+            return self._model_call_details_with_request_messages()
+        return self.model_call_details
+
     def _model_call_details_with_request_messages(self) -> dict[str, object]:  # mutable-ok: loggers take a dict
         """The success-event payload with the request messages put back where `turn_off_message_logging`
         redacted them in place, for a callback that routes on the request and never logs it."""
@@ -7187,12 +7343,12 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
             return result.response
         elif isinstance(result, InteractionsAPIStreamingResponse):
-            return self._assemble_completed_interaction_response(result)
+            return self.assemble_completed_interaction_response(result)
         else:
             return None
 
     @staticmethod
-    def _assemble_completed_interaction_response(
+    def assemble_completed_interaction_response(
         result: InteractionsAPIStreamingResponse,
     ) -> InteractionsAPIResponse | None:
         """
@@ -8889,10 +9045,10 @@ def use_custom_pricing_for_model(litellm_params: object) -> bool:
     ``off_peak_pricing``) is present in the metadata ``model_info``
     """
     params: Final = as_str_mapping(litellm_params) or {}
-    if any(params.get(key) is not None for key in _CUSTOM_PRICING_KEYS):
+    if any(params[key] is not None for key in _CUSTOM_PRICING_KEYS.intersection(params)):
         return True
     return any(
-        any(model_info.get(key) is not None for key in _MODEL_INFO_CUSTOM_PRICING_KEYS)
+        any(model_info[key] is not None for key in _MODEL_INFO_CUSTOM_PRICING_KEYS.intersection(model_info))
         for model_info in _router_model_infos(params)
     )
 
@@ -9154,10 +9310,12 @@ class StandardLoggingPayloadSetup:
 
         # Generate cold storage object key if cold storage is configured
         if start_time is not None and response_id is not None:
+            aliases: Final = as_str_mapping(clean_metadata) or {}
             cold_storage_object_key: Final = StandardLoggingPayloadSetup._generate_cold_storage_object_key(
                 start_time=start_time,
                 response_id=response_id,
-                team_alias=clean_metadata.get("user_api_key_team_alias"),
+                team_alias=aliases.get("user_api_key_team_alias"),
+                key_alias=aliases.get("user_api_key_alias"),
             )
             if cold_storage_object_key:
                 clean_metadata["cold_storage_object_key"] = cold_storage_object_key
@@ -9375,7 +9533,8 @@ class StandardLoggingPayloadSetup:
     def _generate_cold_storage_object_key(
         start_time: dt_object,
         response_id: str,
-        team_alias: str | None = None,
+        team_alias: object = None,
+        key_alias: object = None,
     ) -> str | None:
         """
         Generate cold storage object key in the same format as S3Logger.
@@ -9383,7 +9542,8 @@ class StandardLoggingPayloadSetup:
         Args:
             start_time: The start time of the request
             response_id: The response ID
-            team_alias: Optional team alias for team-based prefixing
+            team_alias: The key's team alias, a folder in the key when the Azure Data Lake logger has team folders on
+            key_alias: The key's alias, a folder in the key when the Azure Data Lake logger has key folders on
 
         Returns:
             Optional[str]: The generated object key or None if cold storage not configured
@@ -9403,6 +9563,7 @@ class StandardLoggingPayloadSetup:
             # Get the actual s3_path from the configured cold storage logger instance
             s3_path = ""  # default value
             partition_granularity: S3PartitionGranularity = "day"
+            folder_prefix = ""  # rebind-ok: set from the Azure Data Lake logger when it is the cold storage logger
 
             # Try to get the actual logger instance from the logger name
             try:
@@ -9419,13 +9580,17 @@ class StandardLoggingPayloadSetup:
 
                 if isinstance(custom_logger, S3V2Logger):
                     partition_granularity = custom_logger.resolve_partition_granularity()
+                if isinstance(custom_logger, AzureBlobStorageLogger):
+                    folder_prefix = custom_logger.log_folder_prefix(  # rebind-ok: the file the logger writes
+                        team_alias=team_alias, key_alias=key_alias
+                    )
             except Exception:
                 # If any error occurs in getting the logger instance, use default empty s3_path
                 pass
 
             s3_object_key: Final = get_s3_object_key(
                 s3_path=s3_path,  # Use actual s3_path from logger configuration
-                prefix="",  # Don't split by team alias for cold storage
+                prefix=folder_prefix,
                 start_time=start_time,
                 s3_file_name=s3_file_name,
                 partition_granularity=partition_granularity,
@@ -9880,6 +10045,12 @@ def _image_usage(usage: object) -> Usage | None:
     return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(fields)
 
 
+def _systemone_usage(result: object) -> Usage | None:
+    if not isinstance(result, DecisionsResponse) or result.usage is None:
+        return None
+    return decisions_usage(result.usage).model_copy(update=result.usage.model_extra)
+
+
 def _billed_usage(result: object) -> Usage | None:
     image_usage: Final = _image_usage(result.usage) if isinstance(result, ImageResponse) else None
     return image_usage or get_usage_object(completion_response=result)
@@ -9935,7 +10106,8 @@ def get_standard_logging_object_payload(
         raw_usage_dict: Final = StandardLoggingPayloadSetup.get_usage_as_dict(
             response_obj=None if is_unbilled_non_inference_call(call_type, metadata, response_obj) else response_obj,
             combined_usage_object=cast(Usage | None, kwargs.get("combined_usage_object"))
-            or (batch_chat_usage(init_response_obj) if isinstance(init_response_obj, LiteLLMBatch) else None),
+            or (batch_chat_usage(init_response_obj) if isinstance(init_response_obj, LiteLLMBatch) else None)
+            or _systemone_usage(init_response_obj),
         )
         usage_dict: Final = (
             {**raw_usage_dict, "output_image_count": len(init_response_obj.data)}

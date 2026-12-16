@@ -11,6 +11,7 @@ import httpx
 from pydantic import ConfigDict, Field, StringConstraints
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm.litellm_core_utils.url_utils import redirect_keeps_credentials
 from litellm.types.llms.base import HiddenParams, LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -385,11 +386,7 @@ def crosses_origin(configured: str, target: str) -> bool:
     b: Final = urlsplit(target)
     port_a: Final = a.port or _DEFAULT_PORTS.get(a.scheme)
     port_b: Final = b.port or _DEFAULT_PORTS.get(b.scheme)
-    if a.scheme == b.scheme and a.hostname == b.hostname and port_a == port_b:
-        return False
-    return not (
-        a.hostname == b.hostname and a.scheme == "http" and port_a == 80 and b.scheme == "https" and port_b == 443
-    )
+    return not redirect_keeps_credentials((a.scheme, a.hostname, port_a), (b.scheme, b.hostname, port_b))
 
 
 def custom_credential_slot(headers: Mapping[str, str] | None) -> str | None:
