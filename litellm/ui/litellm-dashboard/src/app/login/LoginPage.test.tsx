@@ -262,6 +262,45 @@ describe("LoginPage", () => {
     expect(mockReplace).not.toHaveBeenCalled();
   });
 
+  it("loads the logo from the proxy so a custom UI_LOGO_PATH logo is shown", async () => {
+    (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
+      data: { auto_redirect_to_sso: false, server_root_path: "/", proxy_base_url: null, sso_configured: false },
+      isLoading: false,
+    });
+    (getCookieFromDocument as ReturnType<typeof vi.fn>).mockReturnValue(null);
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <LoginPage />
+      </QueryClientProvider>,
+    );
+
+    const [lightLogo, darkLogo] = await screen.findAllByAltText("LiteLLM");
+    expect(lightLogo).toHaveAttribute("src", "http://localhost:4000/get_image");
+    expect(darkLogo).toHaveAttribute("src", "http://localhost:4000/get_image?theme=dark");
+  });
+
+  it("falls back to the bundled logo when the proxy logo fails to load", async () => {
+    (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
+      data: { auto_redirect_to_sso: false, server_root_path: "/", proxy_base_url: null, sso_configured: false },
+      isLoading: false,
+    });
+    (getCookieFromDocument as ReturnType<typeof vi.fn>).mockReturnValue(null);
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <LoginPage />
+      </QueryClientProvider>,
+    );
+
+    const [lightLogo, darkLogo] = await screen.findAllByAltText("LiteLLM");
+    fireEvent.error(lightLogo);
+    fireEvent.error(darkLogo);
+
+    expect(lightLogo).toHaveAttribute("src", expect.stringMatching(/assets\/logos\/litellm_logo\.png$/));
+    expect(darkLogo).toHaveAttribute("src", expect.stringMatching(/assets\/logos\/litellm_logo_dark\.png$/));
+  });
+
   it("should show Login with SSO button when sso_configured is true", async () => {
     (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
       data: {

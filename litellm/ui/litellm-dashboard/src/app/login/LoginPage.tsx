@@ -32,6 +32,7 @@ import { useWorker } from "@/hooks/useWorker";
 import i18n from "@/i18n/i18n";
 import { uiHref } from "@/utils/uiHref";
 import { productNames } from "@/i18n/untranslated/productNames";
+import { cn } from "@/lib/cva.config";
 
 const loginSchema = z.object({
   username: z.string().min(1, { error: () => i18n.t("login.schema.usernameRequired") }),
@@ -40,19 +41,27 @@ const loginSchema = z.object({
 
 type LoginFormValues = z.infer<typeof loginSchema>;
 
-export function LoginLogo() {
+function LoginLogoImage({ sources, dark }: { sources: string[]; dark: boolean }) {
+  const [failedCount, setFailedCount] = useState(0);
+  const src = sources[Math.min(failedCount, sources.length - 1)];
+  return (
+    <img
+      src={src}
+      alt={productNames.liteLLM}
+      onError={() => setFailedCount((count) => Math.min(count + 1, sources.length - 1))}
+      className={cn("h-10 w-auto max-w-full object-contain", dark ? "hidden dark:block" : "dark:hidden")}
+    />
+  );
+}
+
+export function LoginLogo({ proxyBaseUrl }: { proxyBaseUrl?: string }) {
+  const bundled = uiHref("assets/logos/litellm_logo.png");
+  const bundledDark = uiHref("assets/logos/litellm_logo_dark.png");
+  const served = proxyBaseUrl !== undefined;
   return (
     <div className="flex justify-center">
-      <img
-        src={uiHref("assets/logos/litellm_logo.png")}
-        alt={productNames.liteLLM}
-        className="h-10 w-auto dark:hidden"
-      />
-      <img
-        src={uiHref("assets/logos/litellm_logo_dark.png")}
-        alt={productNames.liteLLM}
-        className="hidden h-10 w-auto dark:block"
-      />
+      <LoginLogoImage sources={served ? [`${proxyBaseUrl}/get_image`, bundled] : [bundled]} dark={false} />
+      <LoginLogoImage sources={served ? [`${proxyBaseUrl}/get_image?theme=dark`, bundledDark] : [bundledDark]} dark />
     </div>
   );
 }
@@ -217,7 +226,7 @@ function LoginPageContent() {
         <Card className="w-full max-w-lg shadow-md">
           <CardContent>
             <div className="flex w-full flex-col gap-4">
-              <LoginLogo />
+              <LoginLogo proxyBaseUrl={getProxyBaseUrl()} />
 
               <Alert variant="warning">
                 <TriangleAlert />
@@ -242,7 +251,7 @@ function LoginPageContent() {
         <CardContent>
           <TooltipProvider>
             <div className="flex w-full flex-col gap-4">
-              <LoginLogo />
+              <LoginLogo proxyBaseUrl={getProxyBaseUrl()} />
 
               <div className="text-center">
                 <h3 className="text-2xl font-semibold text-foreground">{t("login.form.title")}</h3>
