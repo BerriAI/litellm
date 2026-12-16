@@ -28,6 +28,7 @@ from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KE
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter, lock_teams
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner
+from litellm.proxy._types import Litellm_EntityType, SpendUpdateQueueItem
 from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL
 from litellm.proxy.rust_forward.mode import SUPERVISED_ENV
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import (
@@ -871,19 +872,32 @@ async def test_a_flush_only_when_needed_applies_what_is_due_deletes_what_is_past
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("settings", "on_shutdown", "pending", "applied", "statements"),
+    ("startup", "live", "on_shutdown", "pending", "applied", "statements"),
     [
-        ({}, False, True, True, 2),
-        ({}, True, True, False, 0),
-        ({"use_spend_logs_ledger": True}, True, True, True, 2),
-        ({}, False, False, False, 1),
-        ({"use_spend_logs_ledger": False}, False, True, False, 0),
+        ({}, {}, False, True, True, 2),
+        ({}, {}, True, True, False, 0),
+        ({"use_spend_logs_ledger": True}, {"use_spend_logs_ledger": True}, True, True, True, 2),
+        ({}, {}, False, False, False, 1),
+        ({"use_spend_logs_ledger": False}, {"use_spend_logs_ledger": False}, False, True, False, 0),
+        ({}, {"use_spend_logs_ledger": False}, False, True, False, 0),
+        ({"use_spend_logs_ledger": "false"}, {"use_spend_logs_ledger": "false"}, False, True, False, 0),
+        ({}, {"use_spend_logs_ledger": True}, False, True, True, 2),
     ],
-    ids=["unset", "unset-shutting-down", "true-shutting-down", "unset-nothing-due", "false"],
+    ids=[
+        "unset",
+        "unset-shutting-down",
+        "true-shutting-down",
+        "unset-nothing-due",
+        "false",
+        "false-saved-after-startup",
+        "false-quoted",
+        "true-saved-after-startup",
+    ],
 )
-async def test_only_a_pod_with_the_ledger_setting_unset_applies_a_delivery_an_earlier_release_left_unless_shutting_down(
+async def test_a_pod_applies_a_delivery_an_earlier_release_left_unless_the_setting_is_false_or_it_is_shutting_down(
     monkeypatch: pytest.MonkeyPatch,
-    settings: dict[str, object],
+    startup: dict[str, object],
+    live: dict[str, object],
     on_shutdown: bool,
     pending: bool,
     applied: bool,
@@ -892,20 +906,56 @@ async def test_only_a_pod_with_the_ledger_setting_unset_applies_a_delivery_an_ea
     from litellm.proxy import proxy_server
 
     monkeypatch.delenv(SUPERVISED_ENV, raising=False)
-    monkeypatch.setattr(proxy_server, "general_settings", settings)
-    capture_spend_logs_ledger_setting({})()
+    monkeypatch.setattr(proxy_server, "general_settings", live)
     note_spend_logs_delivery_stored()()
+    forget_startup_setting: Final = capture_spend_logs_ledger_setting(startup)
     ledger: Final = _CountedLedger(pending=pending, unavailable=False)
 
-    await DBSpendUpdateWriter(accounting_clock=lambda: 0.0).db_update_spend_transaction_handler(
-        _database_over(ledger), 0, ProxyLogging(user_api_key_cache=UserApiKeyCache()), on_shutdown=on_shutdown
-    )
+    try:
+        await DBSpendUpdateWriter(accounting_clock=lambda: 0.0).db_update_spend_transaction_handler(
+            _database_over(ledger), 0, ProxyLogging(user_api_key_cache=UserApiKeyCache()), on_shutdown=on_shutdown
+        )
+    finally:
+        forget_startup_setting()
 
     assert (ledger.pending, ledger.spend, min(ledger.statements, 2)) == (
         pending and not applied,
         0.25 if applied else 0.0,
         statements,
     ), f"sent the database {ledger.statements} statements"
+
+
+@dataclass
+class _ChargeOrderLedger(_Ledger):
+    charges: tuple[float, ...] = ()
+
+    def update_key(self, *, where: object, data: object) -> None:
+        before: Final = self.spend
+        super().update_key(where=where, data=data)
+        self.charges = (*self.charges, self.spend - before)
+
+
+@pytest.mark.asyncio
+async def test_a_pod_with_the_ledger_setting_unset_saves_its_own_spend_before_it_applies_a_delivery_left_behind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.delenv(SUPERVISED_ENV, raising=False)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    note_spend_logs_delivery_stored()()
+    capture_spend_logs_ledger_setting({})()
+    ledger: Final = _ChargeOrderLedger(pending=True, unavailable=False)
+    database: Final = _database_over(ledger)
+    database.db = MagicMock(tx=MagicMock(return_value=database.tx.return_value))
+    writer: Final = DBSpendUpdateWriter(accounting_clock=lambda: 0.0)
+    await writer.spend_update_queue.add_update(
+        SpendUpdateQueueItem(entity_type=Litellm_EntityType.KEY, entity_id="creator", response_cost=0.5)
+    )
+
+    await writer.db_update_spend_transaction_handler(database, 0, ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+
+    assert ledger.charges == (0.5, 0.25), "the pod's own request is charged before the delivery another pod left"
 
 
 @pytest.mark.asyncio

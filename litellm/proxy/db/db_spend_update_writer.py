@@ -2108,17 +2108,20 @@ class DBSpendUpdateWriter:
         from litellm.accounting.worker import flush_accounting_deliveries
         from litellm.proxy.spend_tracking.rust_spend_log_rows import (
             drains_spend_logs_ledger,
-            leaves_spend_logs_ledger_unset,
+            turns_spend_logs_ledger_off,
         )
 
-        drains_ledger: Final = drains_spend_logs_ledger()
-        if drains_ledger or (not on_shutdown and leaves_spend_logs_ledger_unset()):
+        async def flush_deliveries(*, only_when_needed: bool) -> None:
             try:
                 await flush_accounting_deliveries(
-                    self, prisma_client, proxy_logging_obj, only_when_needed=not drains_ledger
+                    self, prisma_client, proxy_logging_obj, only_when_needed=only_when_needed
                 )
             except Exception:  # noqa: BLE001  # pending deliveries survive outages while legacy queues must still drain
                 verbose_proxy_logger.exception("Accounting delivery flush failed; pending work will retry")
+
+        drains_ledger: Final = drains_spend_logs_ledger()
+        if drains_ledger:
+            await flush_deliveries(only_when_needed=False)
 
         if RedisUpdateBuffer.should_commit_spend_updates_to_redis():
             await self._commit_spend_updates_to_db_with_redis(
@@ -2133,6 +2136,9 @@ class DBSpendUpdateWriter:
                 n_retry_times=n_retry_times,
                 proxy_logging_obj=proxy_logging_obj,
             )
+
+        if not (drains_ledger or on_shutdown or turns_spend_logs_ledger_off()):
+            await flush_deliveries(only_when_needed=True)
 
     async def _commit_spend_updates_to_db_with_redis(
         self,

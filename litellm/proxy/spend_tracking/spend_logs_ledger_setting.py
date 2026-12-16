@@ -1,6 +1,8 @@
 from collections.abc import Callable, Mapping
 from typing import Final
 
+from pydantic import TypeAdapter, ValidationError
+
 
 class _StartupSetting:
     __slots__ = ("captured", "is_captured")
@@ -66,11 +68,21 @@ def spend_logs_ledger_drains(live_settings: Mapping[str, object], *, behind_rust
     return spend_logs_ledger_enabled(live_settings) or behind_rust_gateway or _PROCESS.stored
 
 
-def spend_logs_ledger_unset(live_settings: Mapping[str, object]) -> bool:
-    """A process with the setting unset also applies deliveries once it finds one due, which a pod of an earlier
-    release that stored a delivery for every request can leave behind. Written as false, it leaves them stored until
-    the setting is true again."""
-    return _setting(live_settings) is None
+_LAX_BOOL: Final = TypeAdapter(bool)
+
+
+def _reads_as_false(written: object) -> bool:
+    try:
+        return _LAX_BOOL.validate_python(written) is False
+    except ValidationError:
+        return False
+
+
+def spend_logs_ledger_turned_off(live_settings: Mapping[str, object]) -> bool:
+    """Written as false, in the config file or saved through the admin API, the setting leaves stored deliveries alone
+    until it is true again. A process with any other value also applies deliveries once it finds one due, which a pod
+    of an earlier release that stored a delivery for every request can leave behind."""
+    return _STARTUP.captured is False or _reads_as_false(live_settings.get("use_spend_logs_ledger"))
 
 
 __all__ = [
@@ -78,5 +90,5 @@ __all__ = [
     "note_spend_logs_delivery_stored",
     "spend_logs_ledger_drains",
     "spend_logs_ledger_enabled",
-    "spend_logs_ledger_unset",
+    "spend_logs_ledger_turned_off",
 ]

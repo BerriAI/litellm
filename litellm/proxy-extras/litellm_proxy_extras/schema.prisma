@@ -2549,7 +2549,7 @@ model LiteLLM_SpendLogDelivery {
   created_at         DateTime                @default(now())
 
   @@index([state, next_attempt_at])
-  @@index([state, is_batch, applied_at])
+  @@index([state, applied_at])
   @@index([request_id])
 }
 

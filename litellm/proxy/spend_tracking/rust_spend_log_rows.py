@@ -41,7 +41,7 @@ from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import (
     spend_logs_ledger_drains,
     spend_logs_ledger_enabled,
-    spend_logs_ledger_unset,
+    spend_logs_ledger_turned_off,
 )
 from litellm.rust_bridge import _rust
 from litellm.types.proxy.spend_log_rows import LedgerColumns, NativeSpendLogRow
@@ -531,10 +531,10 @@ def drains_spend_logs_ledger() -> bool:
     return spend_logs_ledger_drains(general_settings_view(), behind_rust_gateway=served_behind_rust_gateway(os.environ))
 
 
-def leaves_spend_logs_ledger_unset() -> bool:
+def turns_spend_logs_ledger_off() -> bool:
     from litellm.proxy.proxy_server import general_settings_view
 
-    return spend_logs_ledger_unset(general_settings_view())
+    return spend_logs_ledger_turned_off(general_settings_view())
 
 
 @lru_cache(maxsize=8)
