@@ -1,0 +1,661 @@
+import asyncio
+import binascii
+import hashlib
+import hmac
+import json
+import logging
+import re
+import struct
+import threading
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass
+from functools import reduce
+from typing import Final
+from unittest.mock import Mock
+from urllib.parse import quote
+
+import httpx
+import pytest
+import respx
+
+import litellm
+from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.llms.bedrock.application_inference_profile import (
+    FAILED_PROFILE_LOOKUP_RETRY_SECONDS,
+    foundation_model_behind_profile,
+    needs_application_profile_lookup,
+)
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+ACCOUNT: Final = "123456789012"
+PROFILE_REGION: Final = "us-east-1"
+HAIKU_5_5: Final = "anthropic.claude-haiku-5-5"
+SONNET_4_5: Final = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+HAIKU_PROFILE_ARN: Final = f"arn:aws:bedrock:{PROFILE_REGION}:{ACCOUNT}:application-inference-profile/a5md7k8bk571"
+SONNET_PROFILE_ARN: Final = f"arn:aws:bedrock:{PROFILE_REGION}:{ACCOUNT}:application-inference-profile/jqy2h5vdsnqk"
+ACCESS_KEY: Final = "AKIAIOSFODNN7EXAMPLE"
+SECRET_KEY: Final = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+BEARER_TOKEN: Final = "bedrock-api-key-for-tests"
+CONTROL_PLANE_HOST: Final = f"bedrock.{PROFILE_REGION}.amazonaws.com"
+RUNTIME_HOST: Final = f"bedrock-runtime.{PROFILE_REGION}.amazonaws.com"
+VPC_ENDPOINT_HOST: Final = f"vpce-0a1b2c3d4e5f67890-abcdefgh.bedrock.{PROFILE_REGION}.vpce.amazonaws.com"
+STATIC_KEYS: Final = {"aws_access_key_id": ACCESS_KEY, "aws_secret_access_key": SECRET_KEY}
+SIGV4_AUTHORIZATION: Final = re.compile(
+    rf"^AWS4-HMAC-SHA256 Credential={ACCESS_KEY}/\d{{8}}/{PROFILE_REGION}/bedrock/aws4_request, "
+    r"SignedHeaders=([^,]+), Signature=([0-9a-f]{64})$"
+)
+REJECTED_THINKING_TYPE: Final = {HAIKU_5_5: "enabled", SONNET_4_5: "adaptive"}
+CONVERSE_ANSWER: Final = {
+    "output": {"message": {"role": "assistant", "content": [{"text": "hi"}]}},
+    "stopReason": "end_turn",
+    "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+    "metrics": {"latencyMs": 1},
+}
+
+
+def _get_inference_profile_answer(name: str, profile_id: str, model_id: str) -> Mapping[str, object]:
+    return {
+        "inferenceProfileName": name,
+        "inferenceProfileArn": f"arn:aws:bedrock:{PROFILE_REGION}:{ACCOUNT}:application-inference-profile/{profile_id}",
+        "models": [
+            {"modelArn": f"arn:aws:bedrock:{region}::foundation-model/{model_id}"}
+            for region in ("us-east-1", "us-east-2", "us-west-2")
+        ],
+        "inferenceProfileId": profile_id,
+        "status": "ACTIVE",
+        "type": "APPLICATION",
+    }
+
+
+PROFILES: Final = {
+    HAIKU_PROFILE_ARN: _get_inference_profile_answer("litellm-qa-arn-cost-nobase", "a5md7k8bk571", HAIKU_5_5),
+    SONNET_PROFILE_ARN: _get_inference_profile_answer("litellm-qa-54176-sonnet-4-5", "jqy2h5vdsnqk", SONNET_4_5),
+}
+
+
+def _profile_path(profile_arn: str) -> str:
+    return f"/inference-profiles/{quote(profile_arn, safe='')}"
+
+
+def _raw_path(request: httpx.Request) -> str:
+    return request.url.raw_path.decode().partition("?")[0]
+
+
+def _sigv4_signature_as_aws_computes_it(request: httpx.Request, signed_headers: tuple[str, ...]) -> str:
+    amz_date: Final = request.headers["x-amz-date"]
+    canonical_headers: Final = "".join(f"{name}:{request.headers[name].strip()}\n" for name in signed_headers)
+    canonical_request: Final = "\n".join(
+        (
+            request.method,
+            quote(_raw_path(request), safe="/~"),
+            "",
+            canonical_headers,
+            ";".join(signed_headers),
+            hashlib.sha256(request.content).hexdigest(),
+        )
+    )
+    scope: Final = f"{amz_date[:8]}/{PROFILE_REGION}/bedrock/aws4_request"
+    string_to_sign: Final = "\n".join(
+        ("AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canonical_request.encode()).hexdigest())
+    )
+    signing_key: Final = reduce(
+        lambda key, part: hmac.new(key, part.encode(), hashlib.sha256).digest(),
+        (amz_date[:8], PROFILE_REGION, "bedrock", "aws4_request"),
+        f"AWS4{SECRET_KEY}".encode(),
+    )
+    return hmac.new(signing_key, string_to_sign.encode(), hashlib.sha256).hexdigest()
+
+
+def _signed_by_static_keys(request: httpx.Request) -> bool:
+    signed: Final = SIGV4_AUTHORIZATION.match(request.headers.get("authorization", ""))
+    if signed is None or "x-amz-date" not in request.headers:
+        return False
+    signed_headers: Final = tuple(signed.group(1).split(";"))
+    return "host" in signed_headers and signed.group(2) == _sigv4_signature_as_aws_computes_it(request, signed_headers)
+
+
+def _control_plane(
+    host: str = CONTROL_PLANE_HOST, bearer_token: str | None = None
+) -> Callable[[httpx.Request], httpx.Response]:
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.host != host:
+            return httpx.Response(404, json={"message": f"no Bedrock at {request.url.host}"})
+        authorized: Final = (
+            request.headers.get("authorization") == f"Bearer {bearer_token}"
+            if bearer_token is not None
+            else _signed_by_static_keys(request)
+        )
+        if not authorized:
+            return httpx.Response(403, json={"message": "not signed for this account, region and service"})
+        profile: Final = next((p for arn, p in PROFILES.items() if _raw_path(request) == _profile_path(arn)), None)
+        if profile is None:
+            return httpx.Response(404, json={"message": f"no inference profile at {_raw_path(request)}"})
+        return httpx.Response(200, json=profile)
+
+    return answer
+
+
+def _client(answer: Callable[[httpx.Request], httpx.Response]) -> HTTPHandler:
+    return HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer)))
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
+    return tuple(
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "GetInferenceProfile" in record.getMessage()
+    )
+
+
+@pytest.mark.parametrize(
+    ("profile_arn", "model_id"), [(HAIKU_PROFILE_ARN, HAIKU_5_5), (SONNET_PROFILE_ARN, SONNET_4_5)]
+)
+def test_profile_resolves_to_its_foundation_model_with_a_sigv4_get_in_the_arns_region(
+    profile_arn: str, model_id: str
+) -> None:
+    control_plane: Final = Mock(side_effect=_control_plane())
+
+    resolved: Final = foundation_model_behind_profile(
+        f"converse/{profile_arn}",
+        {**STATIC_KEYS, "aws_region_name": "eu-west-1"},
+        client=_client(control_plane),
+        lookups=InMemoryCache(),
+    )
+
+    assert resolved == model_id
+    (request,) = (call.args[0] for call in control_plane.call_args_list)
+    assert request.method == "GET"
+    assert request.url.host == CONTROL_PLANE_HOST
+    assert _raw_path(request) == _profile_path(profile_arn)
+    assert _signed_by_static_keys(request)
+
+
+@pytest.mark.parametrize("bearer_source", ["api_key", "environment"])
+def test_bedrock_api_key_looks_up_with_a_bearer_token_on_the_regional_host_only(
+    bearer_source: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    if bearer_source == "environment":
+        monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", BEARER_TOKEN)
+    control_plane: Final = Mock(side_effect=_control_plane(bearer_token=BEARER_TOKEN))
+
+    resolved: Final = foundation_model_behind_profile(
+        HAIKU_PROFILE_ARN,
+        {
+            "api_key": BEARER_TOKEN if bearer_source == "api_key" else None,
+            "aws_bedrock_control_plane_endpoint": f"https://{VPC_ENDPOINT_HOST}",
+        },
+        client=_client(control_plane),
+        lookups=InMemoryCache(),
+    )
+
+    assert resolved == HAIKU_5_5
+    (request,) = (call.args[0] for call in control_plane.call_args_list)
+    assert request.url.host == CONTROL_PLANE_HOST
+    assert request.headers["authorization"] == f"Bearer {BEARER_TOKEN}"
+
+
+def test_sigv4_lookup_goes_through_the_configured_control_plane_endpoint() -> None:
+    control_plane: Final = Mock(side_effect=_control_plane(host=VPC_ENDPOINT_HOST))
+
+    resolved: Final = foundation_model_behind_profile(
+        HAIKU_PROFILE_ARN,
+        {**STATIC_KEYS, "aws_bedrock_control_plane_endpoint": f"https://{VPC_ENDPOINT_HOST}/"},
+        client=_client(control_plane),
+        lookups=InMemoryCache(),
+    )
+
+    assert resolved == HAIKU_5_5
+    assert control_plane.call_count == 1
+
+
+def _respond(status: int, body: bytes) -> Callable[[httpx.Request], httpx.Response]:
+    return lambda request: httpx.Response(status, content=body, request=request)
+
+
+def _raise(error: type[httpx.TransportError]) -> Callable[[httpx.Request], httpx.Response]:
+    def answer(request: httpx.Request) -> httpx.Response:
+        raise error("no answer", request=request)
+
+    return answer
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        pytest.param(_respond(403, b'{"message":"AccessDeniedException"}'), "HTTP 403", id="access_denied"),
+        pytest.param(_respond(500, b"{}"), "HTTP 500", id="server_error"),
+        pytest.param(_raise(httpx.ReadTimeout), "ReadTimeout", id="timeout"),
+        pytest.param(_raise(httpx.ConnectError), "ConnectError", id="transport_error"),
+        pytest.param(_respond(200, b"<html>"), "the response body is not an inference profile", id="not_json"),
+        pytest.param(
+            _respond(200, b'{"models": "anthropic.claude-haiku-5-5"}'),
+            "the response body is not an inference profile",
+            id="not_a_profile",
+        ),
+        pytest.param(_respond(200, b'{"models": []}'), "the profile lists no foundation model", id="no_models"),
+        pytest.param(
+            _respond(
+                200,
+                json.dumps(
+                    {"models": [{"modelArn": f"arn:aws:bedrock:us-east-1:{ACCOUNT}:custom-model/abc"}]}
+                ).encode(),
+            ),
+            "the profile lists no foundation model",
+            id="no_foundation_model",
+        ),
+    ],
+)
+def test_failed_lookup_resolves_nothing_warns_once_and_is_not_repeated(
+    answer: Callable[[httpx.Request], httpx.Response], reason: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    control_plane: Final = Mock(side_effect=answer)
+    client: Final = _client(control_plane)
+    lookups: Final = InMemoryCache()
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        first: Final = foundation_model_behind_profile(HAIKU_PROFILE_ARN, STATIC_KEYS, client=client, lookups=lookups)
+        second: Final = foundation_model_behind_profile(HAIKU_PROFILE_ARN, STATIC_KEYS, client=client, lookups=lookups)
+
+    assert (first, second) == (None, None)
+    assert control_plane.call_count == 1
+    (warning,) = _warnings(caplog)
+    assert HAIKU_PROFILE_ARN in warning
+    assert f"({reason})" in warning
+    assert "model_info.base_model" in warning
+    assert SECRET_KEY not in warning
+    assert ACCESS_KEY not in warning
+
+
+def test_lookup_without_credentials_warns_and_sends_nothing(caplog: pytest.LogCaptureFixture) -> None:
+    control_plane: Final = Mock(side_effect=_control_plane())
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        resolved: Final = foundation_model_behind_profile(
+            HAIKU_PROFILE_ARN, {}, client=_client(control_plane), lookups=InMemoryCache()
+        )
+
+    assert resolved is None
+    assert control_plane.call_count == 0
+    (warning,) = _warnings(caplog)
+    assert "(NoCredentialsError)" in warning
+
+
+def test_failed_lookup_is_retried_once_its_hour_is_up() -> None:
+    clock: Final = _Clock()
+    control_plane: Final = Mock(side_effect=_respond(403, b"{}"))
+    client: Final = _client(control_plane)
+    lookups: Final = InMemoryCache(clock=clock)
+
+    foundation_model_behind_profile(HAIKU_PROFILE_ARN, STATIC_KEYS, client=client, lookups=lookups)
+    clock.now = FAILED_PROFILE_LOOKUP_RETRY_SECONDS - 1
+    foundation_model_behind_profile(HAIKU_PROFILE_ARN, STATIC_KEYS, client=client, lookups=lookups)
+    calls_within_the_hour: Final = control_plane.call_count
+    clock.now = FAILED_PROFILE_LOOKUP_RETRY_SECONDS + 1
+    foundation_model_behind_profile(HAIKU_PROFILE_ARN, STATIC_KEYS, client=client, lookups=lookups)
+
+    assert (calls_within_the_hour, control_plane.call_count) == (1, 2)
+
+
+def test_resolved_model_is_kept_for_the_life_of_the_process() -> None:
+    clock: Final = _Clock()
+    control_plane: Final = Mock(side_effect=_control_plane())
+    client: Final = _client(control_plane)
+    lookups: Final = InMemoryCache(clock=clock)
+
+    foundation_model_behind_profile(HAIKU_PROFILE_ARN, STATIC_KEYS, client=client, lookups=lookups)
+    clock.now = 10 * 365 * 24 * 3600
+    resolved: Final = foundation_model_behind_profile(HAIKU_PROFILE_ARN, STATIC_KEYS, client=client, lookups=lookups)
+
+    assert resolved == HAIKU_5_5
+    assert control_plane.call_count == 1
+
+
+def test_concurrent_first_requests_for_a_profile_share_one_lookup() -> None:
+    in_flight: Final = threading.Event()
+    release: Final = threading.Event()
+    answer_profile: Final = _control_plane()
+
+    def slow_answer(request: httpx.Request) -> httpx.Response:
+        in_flight.set()
+        release.wait(timeout=10)
+        return answer_profile(request)
+
+    control_plane: Final = Mock(side_effect=slow_answer)
+    client: Final = _client(control_plane)
+    lookups: Final = InMemoryCache()
+    resolved: Final[list[str | None]] = []  # mutable-ok: collects each thread's answer
+
+    def resolve() -> None:
+        resolved.append(foundation_model_behind_profile(HAIKU_PROFILE_ARN, STATIC_KEYS, client=client, lookups=lookups))
+
+    first: Final = threading.Thread(target=resolve)
+    second: Final = threading.Thread(target=resolve)
+    first.start()
+    assert in_flight.wait(timeout=10)
+    second.start()
+    second.join(timeout=0.2)
+    release.set()
+    first.join(timeout=10)
+    second.join(timeout=10)
+
+    assert resolved == [HAIKU_5_5, HAIKU_5_5]
+    assert control_plane.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        HAIKU_5_5,
+        f"arn:aws:bedrock:us-east-1:{ACCOUNT}:inference-profile/us.{HAIKU_5_5}",
+        f"arn:aws:bedrock:us-east-1::foundation-model/{HAIKU_5_5}",
+        f"arn:aws:bedrock:evil.example.com#:{ACCOUNT}:application-inference-profile/a5md7k8bk571",
+        f"arn:aws:bedrock:us-east-1:{ACCOUNT}:application-inference-profile/a5md7k8bk571?x=1",
+    ],
+    ids=["model_id", "system_profile_arn", "foundation_model_arn", "host_in_region", "query_in_id"],
+)
+def test_anything_but_an_application_profile_arn_resolves_nothing_without_a_request(model: str) -> None:
+    control_plane: Final = Mock(side_effect=_control_plane())
+
+    resolved: Final = foundation_model_behind_profile(
+        model, STATIC_KEYS, client=_client(control_plane), lookups=InMemoryCache()
+    )
+
+    assert resolved is None
+    assert control_plane.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "base_model", "asks_for_thinking", "looks_up"),
+    [
+        (f"converse/{HAIKU_PROFILE_ARN}", "bedrock", None, True, True),
+        (HAIKU_PROFILE_ARN, "bedrock", None, True, True),
+        (HAIKU_PROFILE_ARN, "bedrock", "", True, True),
+        (f"converse_like/{HAIKU_PROFILE_ARN}", "bedrock", None, True, False),
+        (f"invoke/{HAIKU_PROFILE_ARN}", "bedrock", None, True, False),
+        (f"converse/{HAIKU_5_5}", "bedrock", None, True, False),
+        (f"converse/{HAIKU_PROFILE_ARN}", "bedrock", HAIKU_5_5, True, False),
+        (f"converse/{HAIKU_PROFILE_ARN}", "bedrock", None, False, False),
+        (HAIKU_PROFILE_ARN, "bedrock_mantle", None, True, False),
+    ],
+    ids=[
+        "converse_route",
+        "bare_arn_defaults_to_converse",
+        "empty_base_model",
+        "converse_like_route",
+        "invoke_route",
+        "named_model",
+        "configured_base_model",
+        "no_thinking_asked",
+        "other_provider",
+    ],
+)
+def test_only_a_converse_profile_arn_without_base_model_that_asks_for_thinking_is_looked_up(
+    model: str, custom_llm_provider: str, base_model: str | None, asks_for_thinking: bool, looks_up: bool
+) -> None:
+    assert (
+        needs_application_profile_lookup(
+            model,
+            custom_llm_provider=custom_llm_provider,
+            base_model=base_model,
+            asks_for_thinking=asks_for_thinking,
+        )
+        is looks_up
+    )
+
+
+def _event_stream_frame(event_type: str, payload: Mapping[str, object]) -> bytes:
+    def header(name: str, value: str) -> bytes:
+        return bytes([len(name)]) + name.encode() + bytes([7]) + struct.pack(">H", len(value)) + value.encode()
+
+    frame_headers: Final = {":event-type": event_type, ":content-type": "application/json", ":message-type": "event"}
+    headers: Final = b"".join(header(name, value) for name, value in frame_headers.items())
+    body_bytes: Final = json.dumps(payload).encode()
+    prelude: Final = struct.pack(">II", 12 + len(headers) + len(body_bytes) + 4, len(headers))
+    frame: Final = prelude + struct.pack(">I", binascii.crc32(prelude)) + headers + body_bytes
+    return frame + struct.pack(">I", binascii.crc32(frame))
+
+
+CONVERSE_STREAM_ANSWER: Final = b"".join(
+    (
+        _event_stream_frame("messageStart", {"role": "assistant"}),
+        _event_stream_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "hi"}}),
+        _event_stream_frame("contentBlockStop", {"contentBlockIndex": 0}),
+        _event_stream_frame("messageStop", {"stopReason": "end_turn"}),
+        _event_stream_frame(
+            "metadata", {"usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}, "metrics": {"latencyMs": 1}}
+        ),
+    )
+)
+
+
+def _converse(request: httpx.Request) -> httpx.Response:
+    if request.url.path.endswith("/converse-stream"):
+        return httpx.Response(
+            200, content=CONVERSE_STREAM_ANSWER, headers={"content-type": "application/vnd.amazon.eventstream"}
+        )
+    return httpx.Response(200, json=CONVERSE_ANSWER)
+
+
+@dataclass(frozen=True, slots=True)
+class _Bedrock:
+    lookups: respx.Route
+    converse: respx.Route
+
+    def converse_bodies(self) -> tuple[Mapping[str, object], ...]:
+        return tuple(json.loads(call.request.content) for call in self.converse.calls)
+
+
+def _bedrock(router: respx.MockRouter, lookup_answer: Callable[[httpx.Request], httpx.Response]) -> _Bedrock:
+    return _Bedrock(
+        lookups=router.get(host__regex=r"^bedrock\.").mock(side_effect=lookup_answer),
+        converse=router.post(host=RUNTIME_HOST).mock(side_effect=_converse),
+    )
+
+
+@pytest.fixture
+def router(monkeypatch: pytest.MonkeyPatch) -> Iterator[respx.MockRouter]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    with respx.mock(assert_all_called=False) as mocked:
+        yield mocked
+
+
+def _complete(model: str, *, asynchronous: bool = False, stream: bool = False, **params: object) -> None:
+    request: Final = {
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 4096,
+        "stream": stream,
+        "aws_region_name": PROFILE_REGION,
+        **STATIC_KEYS,
+        **params,
+    }
+    if not asynchronous:
+        response: Final = litellm.completion(**request)
+        if stream:
+            assert "".join(chunk.choices[0].delta.content or "" for chunk in response) == "hi"
+        return
+
+    async def complete() -> None:
+        async_response: Final = await litellm.acompletion(**request)
+        if stream:
+            assert "".join([chunk.choices[0].delta.content or "" async for chunk in async_response]) == "hi"
+
+    asyncio.run(complete())
+
+
+def _thinking_type(body: Mapping[str, object]) -> object:
+    fields: Final = body.get("additionalModelRequestFields")
+    thinking: Final = fields.get("thinking") if isinstance(fields, dict) else None
+    return thinking.get("type") if isinstance(thinking, dict) else None
+
+
+TARGETS: Final = [
+    pytest.param(HAIKU_PROFILE_ARN, HAIKU_5_5, id="haiku_5_5"),
+    pytest.param(SONNET_PROFILE_ARN, SONNET_4_5, id="sonnet_4_5"),
+]
+
+
+@pytest.mark.parametrize(("profile_arn", "model_id"), TARGETS)
+@pytest.mark.parametrize(
+    "thinking_params",
+    [
+        *(pytest.param({"reasoning_effort": effort}, id=effort) for effort in ("none", "low", "medium", "high")),
+        *(pytest.param({"reasoning_effort": effort}, id=effort) for effort in ("xhigh", "max")),
+        pytest.param({"thinking": {"type": "adaptive"}}, id="adaptive"),
+        pytest.param({"thinking": {"type": "enabled", "budget_tokens": 2048}}, id="enabled_2048"),
+        pytest.param({"thinking": {"type": "disabled"}}, id="disabled"),
+    ],
+)
+def test_profile_arn_gets_the_converse_body_of_the_model_it_fronts(
+    router: respx.MockRouter, profile_arn: str, model_id: str, thinking_params: Mapping[str, object]
+) -> None:
+    bedrock: Final = _bedrock(router, _control_plane())
+
+    _complete(f"bedrock/converse/{profile_arn}", **thinking_params)
+    _complete(f"bedrock/converse/{model_id}", **thinking_params)
+
+    through_profile, through_model = bedrock.converse_bodies()
+    assert through_profile == through_model
+    assert _thinking_type(through_profile) != REJECTED_THINKING_TYPE[model_id]
+    (lookup,) = bedrock.lookups.calls
+    assert lookup.request.url.host == CONTROL_PLANE_HOST
+    assert _raw_path(lookup.request) == _profile_path(profile_arn)
+    assert SIGV4_AUTHORIZATION.match(lookup.request.headers["authorization"])
+
+
+@pytest.mark.parametrize(("profile_arn", "model_id"), TARGETS)
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_profile_arn_thinking_shape_holds_sync_async_and_streamed(
+    router: respx.MockRouter, profile_arn: str, model_id: str, asynchronous: bool, stream: bool
+) -> None:
+    bedrock: Final = _bedrock(router, _control_plane())
+
+    _complete(f"bedrock/{profile_arn}", asynchronous=asynchronous, stream=stream, reasoning_effort="high")
+    _complete(f"bedrock/converse/{model_id}", asynchronous=asynchronous, stream=stream, reasoning_effort="high")
+
+    through_profile, through_model = bedrock.converse_bodies()
+    assert through_profile == through_model
+    assert _thinking_type(through_profile) != REJECTED_THINKING_TYPE[model_id]
+    assert bedrock.lookups.call_count == 1
+
+
+def test_second_request_on_a_profile_reuses_the_first_lookup(router: respx.MockRouter) -> None:
+    bedrock: Final = _bedrock(router, _control_plane())
+
+    _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", reasoning_effort="high")
+    _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", thinking={"type": "adaptive"})
+
+    assert bedrock.lookups.call_count == 1
+    assert [_thinking_type(body) for body in bedrock.converse_bodies()] == ["adaptive", "adaptive"]
+
+
+def test_bedrock_api_key_deployment_looks_up_with_its_bearer_token(router: respx.MockRouter) -> None:
+    bedrock: Final = _bedrock(router, _control_plane(bearer_token=BEARER_TOKEN))
+
+    _complete(
+        f"bedrock/converse/{HAIKU_PROFILE_ARN}",
+        api_key=BEARER_TOKEN,
+        aws_access_key_id=None,
+        aws_secret_access_key=None,
+        reasoning_effort="high",
+    )
+
+    (lookup,) = bedrock.lookups.calls
+    assert lookup.request.headers["authorization"] == f"Bearer {BEARER_TOKEN}"
+    assert [_thinking_type(body) for body in bedrock.converse_bodies()] == ["adaptive"]
+
+
+def test_denied_lookup_keeps_the_budget_shape_and_warns_once_across_requests(
+    router: respx.MockRouter, caplog: pytest.LogCaptureFixture
+) -> None:
+    bedrock: Final = _bedrock(router, _respond(403, b'{"message":"AccessDeniedException"}'))
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", reasoning_effort="high")
+        _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", reasoning_effort="high")
+
+    assert bedrock.lookups.call_count == 1
+    assert [_thinking_type(body) for body in bedrock.converse_bodies()] == ["enabled", "enabled"]
+    (warning,) = _warnings(caplog)
+    assert "(HTTP 403)" in warning
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        pytest.param({}, id="no_thinking_asked"),
+        pytest.param({"base_model": HAIKU_5_5, "reasoning_effort": "high"}, id="configured_base_model"),
+        pytest.param(
+            {"model_info": {"base_model": HAIKU_5_5}, "reasoning_effort": "high"}, id="model_info_base_model"
+        ),
+    ],
+)
+def test_request_that_needs_no_lookup_makes_none(router: respx.MockRouter, params: Mapping[str, object]) -> None:
+    bedrock: Final = _bedrock(router, _control_plane())
+
+    _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", **params)
+
+    assert bedrock.lookups.call_count == 0
+    (body,) = bedrock.converse_bodies()
+    assert _thinking_type(body) == ("adaptive" if params else None)
+
+
+@pytest.mark.parametrize("route", ["converse/", ""], ids=["converse_route", "bare_arn"])
+@pytest.mark.parametrize(
+    "thinking",
+    [{"type": "adaptive"}, {"type": "enabled", "budget_tokens": 2048}],
+    ids=["adaptive", "enabled_2048"],
+)
+def test_anthropic_messages_on_a_profile_arn_sends_the_body_of_the_model_it_fronts(
+    router: respx.MockRouter, route: str, thinking: Mapping[str, object]
+) -> None:
+    bedrock: Final = _bedrock(router, _control_plane())
+
+    async def send(model: str) -> None:
+        await litellm.anthropic_messages(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=4096,
+            thinking=thinking,
+            aws_region_name=PROFILE_REGION,
+            litellm_router=litellm.Router(),
+            **STATIC_KEYS,
+        )
+
+    asyncio.run(send(f"bedrock/{route}{HAIKU_PROFILE_ARN}"))
+    asyncio.run(send(f"bedrock/converse/{HAIKU_5_5}"))
+
+    through_profile, through_model = bedrock.converse_bodies()
+    assert through_profile == through_model
+    assert _thinking_type(through_profile) == "adaptive"
+    assert bedrock.lookups.call_count == 1
+
+
+def test_responses_api_on_a_profile_arn_sends_the_body_of_the_model_it_fronts(router: respx.MockRouter) -> None:
+    bedrock: Final = _bedrock(router, _control_plane())
+
+    for model in (f"bedrock/converse/{HAIKU_PROFILE_ARN}", f"bedrock/converse/{HAIKU_5_5}"):
+        litellm.responses(
+            model=model,
+            input="hi",
+            reasoning={"effort": "high"},
+            max_output_tokens=4096,
+            aws_region_name=PROFILE_REGION,
+            **STATIC_KEYS,
+        )
+
+    through_profile, through_model = bedrock.converse_bodies()
+    assert through_profile == through_model
+    assert _thinking_type(through_profile) == "adaptive"
+    assert bedrock.lookups.call_count == 1

@@ -1,9 +1,11 @@
 import asyncio
 import json
+from collections.abc import Iterator
 from typing import Final
 
 import httpx
 import pytest
+import respx
 
 import litellm
 from litellm.llms.bedrock.chat.converse_transformation import UNRESOLVED_ARN_BASE_MODEL_EXAMPLE
@@ -33,6 +35,14 @@ _ANSWER: Final = (
 )
 
 
+
+@pytest.fixture(autouse=True)
+def _profile_lookup_denied() -> Iterator[None]:
+    with respx.mock(assert_all_called=False) as aws:
+        aws.get(host="bedrock.us-east-1.amazonaws.com").respond(
+            403, json={"message": "not authorized to perform: bedrock:GetInferenceProfile"}
+        )
+        yield
 def _bedrock_answering(body: str, status: int = 400) -> httpx.MockTransport:
     return httpx.MockTransport(
         lambda request: httpx.Response(status, content=body, headers={"x-amzn-requestid": _REQUEST_ID}, request=request)

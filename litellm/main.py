@@ -167,6 +167,7 @@ from litellm.llms.base_llm.base_model_iterator import (
     convert_model_response_to_streaming,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, with_attribution_headers
+from litellm.llms.bedrock.application_inference_profile import foundation_model_for_thinking_request
 from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unresolved_arn_thinking_hint
 from litellm.llms.bedrock.common_utils import (
     BedrockError,
@@ -6471,7 +6472,6 @@ def completion(
         AnthropicCacheControlHook,
         routed_model_info,
     )
-    from litellm.types.llms.openai import AllMessageValues
 
     AnthropicCacheControlHook.maybe_seed_default_injection_points(
         non_default_params=non_default_params,
@@ -6793,7 +6793,21 @@ def completion(
             and provider_config.accepts_reasoning_summary_in_reasoning_effort,
         )
 
-        mapping_args: Final = MappingProxyType({**optional_param_args, "reasoning_effort": provider_reasoning_effort})
+        mapping_args: Final = MappingProxyType(
+            {
+                **optional_param_args,
+                "reasoning_effort": provider_reasoning_effort,
+                "base_model": foundation_model_for_thinking_request(
+                    model,
+                    custom_llm_provider=custom_llm_provider,
+                    base_model=deployment_base_model,
+                    asks_for_thinking=reasoning_effort is not None or thinking is not None,
+                    request_kwargs=kwargs,
+                    api_key=dynamic_api_key if dynamic_api_key is not None else api_key,
+                )
+                or base_model,
+            }
+        )
         mapping_special_params: Final = MappingProxyType(dict(provider_params))
 
         def optional_params_for_model_info(

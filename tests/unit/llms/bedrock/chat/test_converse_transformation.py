@@ -1614,9 +1614,13 @@ def test_application_profile_arn_drops_disabled_thinking_when_base_model_always_
 
 
 @pytest.mark.respx(assert_all_called=True)
-def test_application_profile_arn_without_base_model_warns_when_adaptive_thinking_becomes_a_budget(
+def test_application_profile_arn_without_base_model_or_profile_access_warns_when_adaptive_becomes_a_budget(
     respx_mock: respx.Router, local_model_cost_map: None, caplog: pytest.LogCaptureFixture
 ) -> None:
+    respx_mock.get(host="bedrock.us-east-1.amazonaws.com").respond(
+        403, json={"message": "not authorized to perform: bedrock:GetInferenceProfile"}
+    )
+
     with caplog.at_level("WARNING"):
         fields: Final = _routed_profile_request_fields(respx_mock, {}, {}, {"type": "adaptive"})
 
