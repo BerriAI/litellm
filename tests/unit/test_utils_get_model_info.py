@@ -1,6 +1,7 @@
 import json
 import os
 import re
+from collections import ChainMap
 from collections.abc import Collection, Iterator, Mapping
 from pathlib import Path
 from typing import Final, Literal, cast
@@ -69,6 +70,22 @@ def test_native_structured_output_support_prefers_the_bedrock_default_flag() -> 
     )
     assert native_structured_output_support({"supports_native_structured_output": True}) is True
     assert native_structured_output_support({"supports_bedrock_native_structured_output": True}) is None
+
+
+def test_gpt_62_sol_reports_its_minimum_reasoning_effort(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    local_cost_map: Final = litellm.get_model_cost_map(url="")
+    monkeypatch.setattr(litellm, "model_cost", local_cost_map)
+    publish(local_cost_map)
+
+    model_info: Final = litellm.get_model_info("gpt-6.2-sol", custom_llm_provider="openai")
+
+    # OpenAI migration guide, verified 2026-11-27: https://developers.openai.com/api/docs/guides/latest-model#migration-quickstart
+    assert (
+        model_info["supports_none_reasoning_effort"],
+        model_info["supports_minimal_reasoning_effort"],
+        model_info["supports_low_reasoning_effort"],
+    ) == (False, False, True)
 
 
 def test_get_model_info_custom_llm_with_model_name():
@@ -445,6 +462,31 @@ def test_bedrock_native_output_default_reaches_get_model_info(local_model_cost_m
     assert [key for key in flagged if not get_model_info(key)["supports_native_structured_output"]] == []
 
 
+@pytest.mark.parametrize(
+    ("registered", "native"),
+    [({"supports_bedrock_native_structured_output": False}, False), ({"max_output_tokens": 1024}, True)],
+    ids=["bedrock-opt-out", "unrelated-override"],
+)
+def test_a_registered_bedrock_opt_out_beats_the_native_output_default(local_model_cost_map, registered, native):
+    model: Final = "us.anthropic.claude-sonnet-5"
+    litellm.register_model({model: registered}, persist_across_reloads=False)
+
+    assert get_model_info(f"bedrock/{model}")["supports_native_structured_output"] is native
+    assert supports_native_structured_output(f"bedrock/{model}") is native
+
+
+def test_a_registered_supported_openai_params_entry_does_not_break_get_model_info(local_model_cost_map):
+    model: Final = "registered-openai-params-model"
+    litellm.register_model(
+        {model: {"litellm_provider": "openai", "mode": "chat", "supported_openai_params": ["temperature"]}},
+        persist_across_reloads=False,
+    )
+
+    assert get_model_info(model)["supported_openai_params"] == litellm.get_supported_openai_params(
+        model=model, custom_llm_provider="openai"
+    )
+
+
 def _is_positive_cost(value: object) -> bool:
     return isinstance(value, (int, float)) and value > 0
 
@@ -636,3 +678,37 @@ def test_get_model_info_huggingface_models(monkeypatch):
         providers=["huggingface"],
         **info,
     )
+
+
+_UNCHECKED_CAPABILITY_KEYS: Final = frozenset({"supports_native_structured_output", "supports_sampling_params"})
+
+
+def _capability_cells(model: str, entry: Mapping[str, object]) -> dict[str, tuple[str, object]]:
+    return {
+        field: (model, value)
+        for field, value in entry.items()
+        if field.startswith(("supports_", "supported_")) and field not in _UNCHECKED_CAPABILITY_KEYS
+    }
+
+
+def test_get_model_info_returns_every_capability_key_the_cost_map_sets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    local_cost_map: Final = litellm.get_model_cost_map(url="")
+    monkeypatch.setattr(litellm, "model_cost", local_cost_map)
+    publish(local_cost_map)
+    first_row_per_capability: Final = dict(
+        ChainMap(*(_capability_cells(model, entry) for model, entry in local_cost_map.items() if model != "sample_spec"))
+    )
+    returned_per_capability: Final = {
+        field: (
+            model,
+            expected,
+            get_model_info(model, custom_llm_provider=local_cost_map[model]["litellm_provider"]).get(
+                field, "<missing>"
+            ),
+        )
+        for field, (model, expected) in first_row_per_capability.items()
+    }
+    dropped: Final = {field: row for field, row in returned_per_capability.items() if row[1] != row[2]}
+
+    assert dropped == {}, f"get_model_info drops or changes these cost-map keys (model, cost map, returned): {dropped}"

@@ -2,6 +2,7 @@
 //! the body, model in the URL, Vertex's betas and labels), sent with a Google access token to the
 //! project and region the call resolves.
 
+use crate::anthropic::messages::handler::shape_anthropic_messages_request;
 use crate::vertex_ai::common_utils::vertex_region;
 use litellm_auth::VertexParams;
 use litellm_auth_gcp::{
@@ -24,7 +25,10 @@ use crate::{
         beta_gated_fields::strip_beta_gated_request,
         beta_headers::BetaPolicy,
         common_utils::{existing_betas, merge_beta_headers, supports_effort_param},
-        messages::transformation::{ANTHROPIC_MESSAGES_CONFIG, provider_feature_betas},
+        messages::transformation::{
+            ANTHROPIC_MESSAGES_CONFIG, drop_sampling_params_removed_by_version,
+            provider_feature_betas,
+        },
     },
     base_llm::{
         auth::{AuthScheme, Headers, LoggedIn, ValidatedEnvironment},
@@ -125,12 +129,20 @@ impl MessagesAuth for VertexAiMessagesConfig {
 }
 
 impl MessagesDialect for VertexAiMessagesConfig {
+    fn without_dropped_thinking(
+        &self,
+        request: MessagesRequest,
+        context: &MessagesTransformContext,
+    ) -> MessagesRequest {
+        ANTHROPIC_MESSAGES_CONFIG.without_dropped_thinking(request, context)
+    }
+
     fn shape_request(
         &self,
         request: MessagesRequest,
         options: MessagesShapeOptions,
     ) -> Result<MessagesRequest, Error> {
-        ANTHROPIC_MESSAGES_CONFIG.shape_request(request, options)
+        shape_anthropic_messages_request(request, options)
     }
 
     fn tool_custom_field(&self, model: &str) -> ToolCustomField {
@@ -156,6 +168,7 @@ impl MessagesDialect for VertexAiMessagesConfig {
         &self,
         request: MessagesRequest,
         headers: &Headers,
+        _url: &str,
         drop_params: bool,
     ) -> Result<MessagesRequest, Error> {
         let request = with_vertex_anthropic_version(request, headers, drop_params)?;
@@ -183,6 +196,7 @@ impl MessagesDialect for VertexAiMessagesConfig {
             request,
             &existing_betas(&headers),
             context.drops_unsupported_params,
+            context.thinking.capabilities.supports_per_turn_effort,
             BetaProvider::VertexAi,
         );
         let request = normalize_system_role_messages(
@@ -197,9 +211,10 @@ impl MessagesDialect for VertexAiMessagesConfig {
         Ok((strip_cache_control_scope(request), headers))
     }
 
-    /// Vertex addresses the model in the URL and rejects it in the body.
+    /// Vertex addresses the model in the URL and rejects it in the body. Its prompt cache misses
+    /// when the growing `messages` precede the stable `system` and `tools`, so `messages` go last.
     fn wire_body(&self, body: Value) -> Value {
-        without_model(body)
+        with_messages_last(without_model(body))
     }
 }
 
@@ -248,7 +263,7 @@ pub fn vertex_connection_params(
 /// `get_vertex_region`'s warning when it overrides a configured location the model does not
 /// support.
 fn warn_unsupported_region(model: &str, configured: &str, supported: &[String], routed: &str) {
-    litellm_tracing::warn!(
+    tracing::warn!(
         "Vertex AI model {model} is not served in {configured}, so the call goes to {routed} (served in {}).",
         supported.join(", ")
     );
@@ -424,6 +439,7 @@ fn with_vertex_anthropic_version(
         header_value(headers, VERSION_HEADER),
         drop_params,
     )?;
+    let request = drop_sampling_params_removed_by_version(request, version, drop_params)?;
     Ok(MessagesRequest {
         params: MessagesOptionalParams {
             extra: request
@@ -441,6 +457,15 @@ fn with_vertex_anthropic_version(
 fn without_model(mut body: Value) -> Value {
     if let Value::Object(fields) = &mut body {
         fields.remove("model");
+    }
+    body
+}
+
+fn with_messages_last(mut body: Value) -> Value {
+    if let Value::Object(fields) = &mut body
+        && let Some(messages) = fields.shift_remove("messages")
+    {
+        fields.insert("messages".to_string(), messages);
     }
     body
 }
@@ -503,6 +528,7 @@ mod tests {
 
     const PATH: &str =
         "/projects/proj/locations/us-east5/publishers/anthropic/models/claude-sonnet-4-5@20250929";
+    const VERTEX_URL: &str = "https://us-east5-aiplatform.googleapis.com/v1/projects/proj/locations/us-east5/publishers/anthropic/models/claude-sonnet-4-5@20250929:rawPredict";
 
     #[rstest]
     #[case::regional(
@@ -892,7 +918,7 @@ mod tests {
             .collect();
         let body = serde_json::to_value(
             VERTEX_AI_MESSAGES_CONFIG
-                .request_body(request, &headers, drop_params)
+                .request_body(request, &headers, VERTEX_URL, drop_params)
                 .unwrap(),
         )
         .unwrap();
@@ -911,7 +937,7 @@ mod tests {
         .unwrap();
         let headers: Headers = vec![("anthropic-version".to_string(), requested.to_string())];
         let Error::InvalidRequest(detail) = VERTEX_AI_MESSAGES_CONFIG
-            .request_body(request, &headers, false)
+            .request_body(request, &headers, VERTEX_URL, false)
             .unwrap_err()
         else {
             panic!("expected an invalid request");
@@ -920,8 +946,76 @@ mod tests {
             detail.to_string(),
             format!(
                 "claude-sonnet-4-5 does not support anthropic-version={requested}. \
-                 To drop unsupported params, set `litellm.drop_params = True`."
+                 To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` \
+                 under `litellm_settings` in the proxy config."
             )
+        );
+    }
+
+    fn sampling_request() -> MessagesRequest {
+        serde_json::from_value(json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 16,
+            "temperature": 1.0,
+            "top_p": 0.9,
+            "top_k": 40,
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .unwrap()
+    }
+
+    fn sampling_params(body: &MessagesRequest) -> (Option<f64>, Option<f64>, Option<i64>) {
+        (
+            body.params
+                .temperature
+                .as_ref()
+                .and_then(Recognized::as_known)
+                .copied(),
+            body.params
+                .top_p
+                .as_ref()
+                .and_then(Recognized::as_known)
+                .copied(),
+            body.params
+                .top_k
+                .as_ref()
+                .and_then(Recognized::as_known)
+                .copied(),
+        )
+    }
+
+    #[rstest]
+    #[case::sdk_2_under_drop_params("2026-10-21", true, (None, None, None))]
+    #[case::sdk_1("2023-06-01", false, (Some(1.0), Some(0.9), Some(40)))]
+    #[case::sdk_1_under_drop_params("2023-06-01", true, (Some(1.0), Some(0.9), Some(40)))]
+    #[case::unknown_version_served_as_the_vertex_default("2027-01-01", true, (Some(1.0), Some(0.9), Some(40)))]
+    fn sampling_params_follow_the_version_vertex_applies(
+        #[case] requested: &str,
+        #[case] drop_params: bool,
+        #[case] expected: (Option<f64>, Option<f64>, Option<i64>),
+    ) {
+        let headers: Headers = vec![("anthropic-version".to_string(), requested.to_string())];
+        let body = VERTEX_AI_MESSAGES_CONFIG
+            .request_body(sampling_request(), &headers, VERTEX_URL, drop_params)
+            .unwrap();
+        assert_eq!(sampling_params(&body), expected);
+    }
+
+    #[rstest]
+    fn sampling_params_are_refused_under_2026_10_21_without_drop_params() {
+        let headers: Headers = vec![("anthropic-version".to_string(), "2026-10-21".to_string())];
+        let Error::InvalidRequest(detail) = VERTEX_AI_MESSAGES_CONFIG
+            .request_body(sampling_request(), &headers, VERTEX_URL, false)
+            .unwrap_err()
+        else {
+            panic!("expected an invalid request");
+        };
+        assert_eq!(
+            detail.to_string(),
+            "claude-sonnet-4-5 does not support temperature=1.0. anthropic-version 2026-10-21 \
+             removed temperature, top_p and top_k. To drop unsupported params, set \
+             `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the \
+             proxy config."
         );
     }
 
@@ -940,7 +1034,12 @@ mod tests {
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect();
         VERTEX_AI_MESSAGES_CONFIG
-            .request_body(serde_json::from_value(request).unwrap(), &headers, false)
+            .request_body(
+                serde_json::from_value(request).unwrap(),
+                &headers,
+                VERTEX_URL,
+                false,
+            )
             .map(|body| serde_json::to_value(body).unwrap())
     }
 
@@ -1023,6 +1122,7 @@ mod tests {
                         )
                         .unwrap(),
                     &Vec::new(),
+                    VERTEX_URL,
                     false,
                 )
                 .unwrap(),
@@ -1032,6 +1132,32 @@ mod tests {
         let wire = VERTEX_AI_MESSAGES_CONFIG.wire_body(body);
         assert_eq!(wire.get("model"), None);
         assert_eq!(wire["anthropic_version"], json!("vertex-2023-10-16"));
+    }
+
+    #[rstest]
+    fn the_wire_body_puts_messages_after_every_other_field() {
+        let request: MessagesRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-5@20250929",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "system": [{"type": "text", "text": "stable", "cache_control": {"type": "ephemeral"}}],
+            "tools": [{"name": "lookup", "input_schema": {"type": "object"}}]
+        }))
+        .unwrap();
+        let body = serde_json::to_value(
+            VERTEX_AI_MESSAGES_CONFIG
+                .request_body(request, &Vec::new(), VERTEX_URL, false)
+                .unwrap(),
+        )
+        .unwrap();
+        let wire = VERTEX_AI_MESSAGES_CONFIG.wire_body(body.clone());
+        let fields = wire.as_object().unwrap();
+        assert_eq!(
+            fields.keys().next_back().map(String::as_str),
+            Some("messages")
+        );
+        assert_eq!(fields["messages"], body["messages"]);
+        assert_eq!(fields.len(), body.as_object().unwrap().len() - 1);
     }
 
     #[rstest]
@@ -1436,7 +1562,7 @@ mod tests {
     struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
     impl litellm_tracing::Sink for Warnings {
-        fn enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+        fn is_enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
             *metadata.level() == litellm_tracing::Level::WARN
         }
 

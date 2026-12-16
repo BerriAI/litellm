@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Final
 
@@ -12,7 +13,8 @@ from litellm.proxy._types import LiteLLM_ProjectTableCachedObj
 from litellm.proxy.auth.host import identity as auth_identity
 from litellm.proxy.auth.host.facts import EndUserRow
 from litellm.proxy.auth.host.python import PythonAuthHost
-from litellm.rust_bridge._native import RustDenial, RustIdentity, RustKeyContext, RustTeamGrant
+from litellm.redis.stores.auth_cache import AuthObject
+from litellm.rust_bridge._rust import RustDenial, RustIdentity, RustKeyContext, RustTeamGrant
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 
@@ -169,7 +171,7 @@ async def test_cached_admin_takes_the_end_users_limits_without_touching_the_cach
         token.end_user_rpm_limit,
         token.end_user_max_budget,
         token.end_user_object_permission,
-    ) == (LitellmUserRoles.PROXY_ADMIN, "eu", 7, 3, None, permission)
+    ) == (LitellmUserRoles.PROXY_ADMIN, "eu", 7, 3, 1.5, permission)
     assert (cached.end_user_id, cached.end_user_tpm_limit, cached.end_user_object_permission) == (None, None, None)
 
 
@@ -221,6 +223,41 @@ async def test_master_key_is_named_by_its_alias_never_the_key(
 
 
 @pytest.mark.asyncio
+async def test_master_key_cached_by_one_end_user_carries_none_of_their_limits_to_the_next(
+    auth_host: Callable[..., PythonAuthHost],
+) -> None:
+    host: Final = auth_host("jwt")
+    small: Final = EndUserRow(
+        end_user_id="small",
+        end_user=LiteLLM_EndUserTable(user_id="small", blocked=False),
+        params={"end_user_id": "small", "end_user_rpm_limit": 3, "end_user_max_budget": 2.0},
+    )
+    large: Final = EndUserRow(
+        end_user_id="large",
+        end_user=LiteLLM_EndUserTable(user_id="large", blocked=False),
+        params={"end_user_id": "large"},
+    )
+
+    already_running: Final = asyncio.all_tasks()
+    first: Final = await auth_identity.project(
+        _Outcome(identity=RustIdentity.MasterKey(hash="master-hash", end_user=small)),  # pyright: ignore[reportArgumentType]  # outcome double
+        host,
+    )
+    _ = await asyncio.gather(*(asyncio.all_tasks() - already_running))
+    cached: Final = await host.user_api_key_cache.async_get_cache(
+        key=AuthObject.virtual_key("master-hash"), model_type=UserAPIKeyAuth
+    )
+    assert cached is not None, "the master key was never cached"
+    second: Final = await auth_identity.project(
+        _Outcome(identity=RustIdentity.CachedAdmin(key=cached, end_user=large)),  # pyright: ignore[reportArgumentType]  # outcome double
+        host,
+    )
+
+    assert (second.end_user_id, second.end_user_rpm_limit, second.end_user_max_budget) == ("large", None, None)
+    assert (first.end_user_id, first.end_user_rpm_limit, first.end_user_max_budget) == ("small", 3, 2.0)
+
+
+@pytest.mark.asyncio
 async def test_jwt_proxy_admin_is_projected_as_an_admin_with_its_claims(
     project_outcome: Callable[[RustIdentity], Awaitable[UserAPIKeyAuth]],
     jwt_identity: Callable[..., RustIdentity.Jwt],
@@ -238,12 +275,32 @@ async def test_jwt_proxy_admin_is_projected_as_an_admin_with_its_claims(
 
 
 @pytest.mark.asyncio
-async def test_a_finished_jwt_is_projected_as_the_token_the_host_finished(
+async def test_a_key_auto_registered_without_the_key_checks_carries_the_jwt_and_the_keys_project(
     project_outcome: Callable[[RustIdentity], Awaitable[UserAPIKeyAuth]],
 ) -> None:
-    finished: Final = UserAPIKeyAuth(user_id="u", project_alias="p")
+    token: Final = await project_outcome(
+        RustIdentity.AutoRegisteredJwt(
+            claims={"sub": "u"},
+            end_user_id="eu",
+            user_email="u@example.com",
+            org_id="jwt-org",
+            user=LiteLLM_UserTable(user_id="u", model_max_budget={"gpt-a": 2.0}),
+            key=UserAPIKeyAuth(token="hashed", user_id="owner", project_id="p"),
+            project=LiteLLM_ProjectTableCachedObj(project_id="p", project_alias="alias", metadata={"tier": "gold"}),
+        )
+    )
 
-    assert await project_outcome(RustIdentity.FinishedJwt(token=finished)) is finished
+    assert (
+        token.api_key,
+        token.user_id,
+        token.jwt_claims,
+        token.end_user_id,
+        token.user_email,
+        token.org_id,
+        token.user_model_max_budget,
+        token.project_alias,
+        token.project_metadata,
+    ) == ("hashed", "owner", {"sub": "u"}, "eu", "u@example.com", "jwt-org", {"gpt-a": 2.0}, "alias", {"tier": "gold"})
 
 
 @pytest.mark.asyncio
