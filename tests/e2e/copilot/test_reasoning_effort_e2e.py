@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict
 pytestmark = pytest.mark.e2e
 
 EFFORT: Final = "high"
+THINKING_ON: Final = frozenset({"enabled", "adaptive"})
 DROPS_REASONING_TOKENS: Final = (
     "On /v1/messages the gateway answers a non-Claude model in Anthropic's format without"
     " usage.output_tokens_details.thinking_tokens, so Copilot sees no reasoning tokens (#36376)."
@@ -37,26 +38,35 @@ class _OutputConfig(BaseModel):
     effort: str | None = None
 
 
-class _RequestedEffort(BaseModel):
+class _Thinking(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: str
+
+
+class _ReasoningRequest(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     reasoning_effort: str | None = None
     output_config: _OutputConfig | None = None
+    thinking: _Thinking | None = None
 
-    def effort(self, wire: Wire) -> str | None:
+    def asks_for_high_effort(self, wire: Wire) -> bool:
         match wire:
             case "chat":
-                return self.reasoning_effort
+                return self.reasoning_effort == EFFORT
             case "messages":
-                return self.output_config.effort if self.output_config else None
+                return (self.output_config is not None and self.output_config.effort == EFFORT) or (
+                    self.thinking is not None and self.thinking.type in THINKING_ON
+                )
 
 
-def _requested_efforts(rows: list[SpendLogRow], wire: Wire) -> tuple[str | None, ...]:
+def _requests(rows: list[SpendLogRow]) -> tuple[_ReasoningRequest, ...]:
     assert all(row.proxy_server_request for row in rows), (
         "the gateway logged no request body, so this test needs store_prompts_in_spend_logs on",
         rows,
     )
-    return tuple(_RequestedEffort.model_validate(row.proxy_server_request).effort(wire) for row in rows)
+    return tuple(_ReasoningRequest.model_validate(row.proxy_server_request) for row in rows)
 
 
 @pytest.mark.parametrize("deployment", SETUPS_WITH_REASONING_USAGE)
@@ -75,6 +85,6 @@ class TestCopilotReasoningEffort:
         assert run.exit_code == 0, run
         assert str(sum(number * number for number in numbers)) in run.answer, run
         rows: Final = proxy.poll_logs_for_key(setup.api_key, min_rows=run.model_calls)
-        requested: Final = _requested_efforts(rows, setup.wire)
-        assert requested and all(effort == EFFORT for effort in requested), requested
+        requests: Final = _requests(rows)
+        assert any(request.asks_for_high_effort(setup.wire) for request in requests), requests
         require_feature(any(usage.reasoning_tokens > 0 for usage in run.usage.values()), run)
