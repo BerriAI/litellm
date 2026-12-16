@@ -558,8 +558,8 @@ def _register_plugin_classes() -> None:
     paths: Final = tuple(plugin["path"] for plugin in get_settings().plugins.values() if "path" in plugin)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
     classes: Final = _plugin_classes(paths)  # pyright: ignore[reportUnknownArgumentType]  # detect-secrets is not installed for type checking
     if lookup != classes:
-        lookup.clear()  # pyright: ignore[reportUnknownMemberType]  # detect-secrets is not installed for type checking
-        lookup.update(classes)  # pyright: ignore[reportUnknownMemberType]  # detect-secrets is not installed for type checking
+        lookup.clear()  # pyright: ignore[reportUnknownMemberType]  # detect-secrets is not installed for type checking  # rebind-ok: detect-secrets reads plugin classes only from this process-wide dict
+        lookup.update(classes)  # pyright: ignore[reportUnknownMemberType]  # detect-secrets is not installed for type checking  # rebind-ok: detect-secrets reads plugin classes only from this process-wide dict
 
 
 @cache
