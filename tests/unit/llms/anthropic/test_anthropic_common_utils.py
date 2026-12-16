@@ -4942,69 +4942,6 @@ def test_a_history_with_no_replayed_search_gets_no_search_tool() -> None:
     assert tool_search_tools_to_replay(messages, [{"name": "get_weather"}]) == ()
 
 
-@pytest.mark.parametrize("later_turns", [False, True], ids=["latest_turn", "earlier_turn"])
-@pytest.mark.parametrize(
-    "second_thinking",
-    [
-        {"type": "thinking", "thinking": "Found get_weather, calling it.", "signature": "sig2"},
-        {"type": "redacted_thinking", "data": "opaque"},
-    ],
-    ids=["thinking", "redacted_thinking"],
-)
-def test_a_replayed_tool_search_between_thinking_blocks_drops_only_the_tools_the_follow_up_no_longer_sends(
-    second_thinking: dict[str, str], later_turns: bool
-) -> None:
-    first_thinking: Final = {"type": "thinking", "thinking": "I should search for a weather tool.", "signature": "sig1"}
-    messages: Final = _searched_turn(
-        first_thinking,
-        _REPLAYED_SEARCH_USE,
-        _replayed_search_result("get_weather"),
-        second_thinking,
-        _REPLAYED_WEATHER_CALL,
-        later_turns=later_turns,
-    )
-
-    kept: Final = without_stale_tool_search_results(messages, [{"name": "get_local_time"}])
-
-    assert kept == (
-        messages[0],
-        {
-            "role": "assistant",
-            "content": [
-                first_thinking,
-                _REPLAYED_SEARCH_USE,
-                _replayed_search_result(),
-                second_thinking,
-                _REPLAYED_WEATHER_CALL,
-            ],
-        },
-        *messages[2:],
-    )
-
-
-def test_a_replayed_tool_search_whose_tools_are_gone_is_left_out_when_text_keeps_the_thinking_blocks_apart() -> None:
-    first_thinking: Final = {"type": "thinking", "thinking": "I should search.", "signature": "sig1"}
-    text: Final = {"type": "text", "text": "Let me find a weather tool."}
-    second_thinking: Final = {"type": "thinking", "thinking": "Found it.", "signature": "sig2"}
-    messages: Final = _searched_turn(
-        first_thinking,
-        text,
-        _REPLAYED_SEARCH_USE,
-        _replayed_search_result("get_weather"),
-        second_thinking,
-        _REPLAYED_WEATHER_CALL,
-        later_turns=False,
-    )
-
-    kept: Final = without_stale_tool_search_results(messages, [{"name": "get_local_time"}])
-
-    assert kept == (
-        messages[0],
-        {"role": "assistant", "content": [first_thinking, text, second_thinking, _REPLAYED_WEATHER_CALL]},
-        messages[2],
-    )
-
-
 @pytest.mark.parametrize(
     "tools",
     [

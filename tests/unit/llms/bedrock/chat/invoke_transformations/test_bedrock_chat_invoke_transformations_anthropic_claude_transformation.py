@@ -1232,6 +1232,42 @@ def test_bedrock_chat_invoke_sends_the_tool_search_tool_with_deferred_tools(
     assert [tool.get("name") for tool in result["tools"][1:]] == ["get_time", "lookup_package_tracking"]
 
 
+def test_bedrock_chat_invoke_tool_config_cache_point_marks_a_search_tool_the_client_lists_last(
+    local_model_cost_map, local_beta_headers_config
+):
+    config: Final = AmazonAnthropicClaudeConfig()
+    model: Final = "us.anthropic.claude-opus-5"
+    result: Final = config.transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+        optional_params={
+            **config.map_openai_params(
+                non_default_params={
+                    "max_tokens": 64,
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+                        },
+                        {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"},
+                    ],
+                },
+                optional_params={},
+                model=model,
+                drop_params=False,
+            ),
+            "cache_control_injection_points": [{"location": "tool_config"}],
+        },
+        litellm_params={},
+        headers={},
+    )
+
+    assert [(tool.get("type"), tool["name"], tool.get("cache_control")) for tool in result["tools"]] == [
+        ("custom", "get_weather", None),
+        ("tool_search_tool_regex", "tool_search_tool_regex", {"type": "ephemeral"}),
+    ]
+
+
 _REPLAYED_WEATHER_SEARCH: Final = {
     "role": "assistant",
     "content": None,

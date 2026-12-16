@@ -9,7 +9,7 @@ import re
 from collections.abc import Callable, Container, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from itertools import chain, filterfalse, pairwise, takewhile
+from itertools import chain, filterfalse, takewhile
 from types import MappingProxyType
 from typing import Annotated, Any, ClassVar, Final, Literal, TypeVar
 from urllib.parse import quote, urlparse
@@ -2185,11 +2185,6 @@ def _is_stale_tool_search_block(block: object, stale_ids: frozenset[str]) -> boo
             return False
 
 
-def _has_adjacent_thinking_blocks(blocks: Sequence[object]) -> bool:
-    is_thinking: Final = (message_field(block, "type") in ("thinking", "redacted_thinking") for block in blocks)
-    return any(previous and current for previous, current in pairwise(is_thinking))
-
-
 def _with_loaded_tool_references_only(block: object, tool_names: frozenset[str]) -> object:
     result: Final = anthropic_tool_search_result(block)
     fields: Final = as_str_mapping(block)
@@ -2210,9 +2205,11 @@ def _with_loaded_tool_searches_only(
     if isinstance(content, str):
         return message
     blocks: Final = list(content)
-    without_stale: Final = [block for block in blocks if not _is_stale_tool_search_block(block, stale_ids)]
-    sent: Final = blocks if _has_adjacent_thinking_blocks(without_stale) else without_stale
-    kept: Final = [_with_loaded_tool_references_only(block, tool_names) for block in sent]
+    kept: Final = [
+        _with_loaded_tool_references_only(block, tool_names)
+        for block in blocks
+        if not _is_stale_tool_search_block(block, stale_ids)
+    ]
     if kept == blocks:
         return message
     return {**message, "content": kept} if kept else None
@@ -2255,8 +2252,7 @@ def without_stale_tool_search_results(
     and the whole search, its ``server_tool_use`` and its ``tool_search_tool_result``,
     when none of them are left. Anthropic rejects such a history with "Tool reference
     '<name>' not found in available tools", for example after a follow-up turn removes
-    a tool or sends none. A search between two thinking blocks stays, with only its
-    found tools trimmed, since Anthropic rejects the joined thinking blocks as modified.
+    a tool or sends none.
     """
     tool_names: Final = frozenset(name for tool in tools if isinstance(name := message_field(tool, "name"), str))
     unloaded: Final = _results_with_unloaded_tools(messages, tool_names)

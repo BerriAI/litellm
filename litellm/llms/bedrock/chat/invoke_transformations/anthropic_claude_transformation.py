@@ -381,13 +381,14 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
                 model=model,
                 output_config=filtered_params["output_config"],
             )
+        normalized_params: Final = self._normalize_bedrock_tool_search_tools(filtered_params)
         default_max_tokens: Final = (
             None
-            if "max_tokens" in filtered_params
+            if "max_tokens" in normalized_params
             else self._default_max_tokens(model, _LITELLM_PARAMS.validate_python(litellm_params))
         )
         request_params: Final = (
-            filtered_params if default_max_tokens is None else {**filtered_params, "max_tokens": default_max_tokens}
+            normalized_params if default_max_tokens is None else {**normalized_params, "max_tokens": default_max_tokens}
         )
 
         anthropic_request: Final = AnthropicConfig.transform_request(
@@ -512,6 +513,16 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
                     "media_type": image_chunk["media_type"],
                     "data": image_chunk["data"],
                 }
+
+    def _normalize_bedrock_tool_search_tools(self, optional_params: dict[str, object]) -> dict[str, object]:
+        """
+        Convert tool search entries to the format supported by the Bedrock Invoke API.
+        """
+        tools: Final = optional_params.get("tools")
+        if not tools or not isinstance(tools, list):
+            return optional_params
+
+        return {**optional_params, "tools": [_bedrock_tool_search_tool(tool) for tool in tools]}
 
     def transform_response(
         self,
