@@ -7642,6 +7642,7 @@ async def _search_through(transport: httpx.MockTransport, is_async: bool) -> obj
         ("https://opencode.ai/inference/go/anthropic", None, "caller-override", "x-opencode-session", "caller-override"),
         ("https://other.example", None, None, "x-opencode-session", None),
         ("https://other.example", "x-session-affinity", None, "x-session-affinity", "conversation-123"),
+        ("https://other.example", "anthropic-beta", None, "anthropic-beta", None),
         (
             "https://opencode.ai/inference/go/anthropic",
             "x-session-affinity",

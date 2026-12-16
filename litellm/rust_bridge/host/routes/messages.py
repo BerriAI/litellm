@@ -63,7 +63,10 @@ from litellm.litellm_core_utils.litellm_logging import (
     use_custom_pricing_for_model,
 )
 from litellm.litellm_core_utils.model_latest_aliases import is_model_latest_alias
-from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
+from litellm.litellm_core_utils.provider_affinity import (
+    ANTHROPIC_MESSAGES_PROTOCOL_HEADERS,
+    add_provider_affinity_header,
+)
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
 from litellm.litellm_core_utils.request_timeout_resolver import get_configured_request_timeout
 from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
@@ -1696,7 +1699,9 @@ def _affinity_extra_headers(
         ),
     )
     try:
-        added: Final = add_provider_affinity_header(merged, _handler_params(request), default_header)
+        added: Final = add_provider_affinity_header(
+            merged, _handler_params(request), default_header, ANTHROPIC_MESSAGES_PROTOCOL_HEADERS
+        )
     except ValueError as affinity_error:
         raise litellm.BadRequestError(
             message=str(affinity_error), model=model, llm_provider=provider or ""

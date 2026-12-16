@@ -138,11 +138,21 @@ def get_caller_session_id(litellm_params: object | None) -> str | None:
     return next((value for value in candidates if isinstance(value, str) and value and value != trace_header), None)
 
 
+ANTHROPIC_MESSAGES_PROTOCOL_HEADERS: Final = frozenset({"anthropic-beta", "anthropic-version"})
+
+
 def add_provider_affinity_header(
-    headers: Mapping[str, object], litellm_params: object | None, default_header: str | None = None
+    headers: Mapping[str, object],
+    litellm_params: object | None,
+    default_header: str | None = None,
+    provider_owned_headers: frozenset[str] = frozenset(),
 ) -> dict[str, object]:  # mutable-ok: downstream handlers add auth and signing headers
     header_name: Final = _get_provider_affinity_header_name(litellm_params, default_header)
-    if header_name is None or any(key.lower() == header_name.lower() for key in headers):
+    if (
+        header_name is None
+        or header_name.lower() in provider_owned_headers
+        or any(key.lower() == header_name.lower() for key in headers)
+    ):
         return dict(headers)
 
     session_id: Final = get_stable_session_id(litellm_params)

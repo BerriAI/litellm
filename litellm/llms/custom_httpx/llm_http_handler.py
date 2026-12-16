@@ -123,7 +123,10 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     rejects_encrypted_reasoning,
     warn_resending_without_rejected_reasoning,
 )
-from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
+from litellm.litellm_core_utils.provider_affinity import (
+    ANTHROPIC_MESSAGES_PROTOCOL_HEADERS,
+    add_provider_affinity_header,
+)
 from litellm.litellm_core_utils.realtime_errors import (
     close_after_upstream_handshake_refusal,
     realtime_error_event,
@@ -3239,7 +3242,9 @@ class BaseLLMHTTPHandler:
         default_affinity_header: Final = get_provider_affinity_header(api_base)
         try:
             affinity_headers: Final = (
-                add_provider_affinity_header(merged_headers, litellm_params, default_affinity_header)
+                add_provider_affinity_header(
+                    merged_headers, litellm_params, default_affinity_header, ANTHROPIC_MESSAGES_PROTOCOL_HEADERS
+                )
                 if default_affinity_header is not None or litellm_params.provider_affinity_header is not None
                 else dict(merged_headers)
             )

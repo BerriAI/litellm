@@ -1212,6 +1212,15 @@ def test_settings_reject_a_session_id_the_affinity_header_cannot_carry(target: d
         messages_host.settings({}, {**_CALL, "model": "anthropic/claude-sonnet-4-5", "session_id": f"s{control}", **target})
 
 
+@pytest.mark.parametrize("header", ["anthropic-version", "Anthropic-Beta"])
+def test_settings_never_send_the_session_id_as_an_anthropic_protocol_header(header: str) -> None:
+    settings: Final = messages_host.settings(
+        {}, {**_CALL, "model": "anthropic/claude-sonnet-4-5", "session_id": "s-1", "provider_affinity_header": header}
+    )
+
+    assert settings["extra_headers"] is None
+
+
 @pytest.mark.parametrize("variable", ["ANTHROPIC_API_BASE", "ANTHROPIC_BASE_URL"])
 def test_settings_add_the_affinity_header_for_an_anthropic_base_from_the_environment(
     monkeypatch: pytest.MonkeyPatch, variable: str
