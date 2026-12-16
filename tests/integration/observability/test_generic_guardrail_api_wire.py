@@ -3,15 +3,16 @@ import threading
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Protocol
 
 import pytest
 import yaml
 from integration._support.anthropic_sse import message_json
 from integration._support.client import Gateway, eventually
-from integration._support.openai_wire import chat_reply
+from integration._support.openai_wire import chat_reply, responses_reply
 from integration._support.ports import allocate_port
 from integration._support.process import OwnedProxy, owned_proxy_process
 from integration._support.wire import Reply, Request, Wire, wire_server
@@ -30,6 +31,9 @@ FAIL_OPEN_CONNECT_ERROR: Final = "fail-open-connect-error"
 FAIL_OPEN_TIMEOUT: Final = "fail-open-timeout"
 FAIL_OPEN_HTTP_STATUS: Final = "fail-open-http-status"
 FAIL_OPEN_LINE: Final = "Generic Guardrail API error (fail-open)"
+BUFFERED_REDACTION: Final = "buffered-redaction"
+ORIGINAL_TEXT: Final = "An internal tracking marker"
+REDACTED_TEXT: Final = "A public summary"
 PNG: Final = (
     "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR4nGO4IydHEmIY1TCqYfhqAACaMxgQdGu1YAAAAABJRU5ErkJggg=="
 )
@@ -45,6 +49,10 @@ def _verdict_echo(request: Request) -> Reply:
     body: Final = _JSON.validate_json(request.body)
     echoed: Final = {key: body[key] for key in ("structured_messages", "tools") if body.get(key)}
     return Reply(body=json.dumps({"action": "NONE", **echoed}).encode())
+
+
+def _verdict_redact(_request: Request) -> Reply:
+    return Reply(body=json.dumps({"action": "GUARDRAIL_INTERVENED", "texts": [REDACTED_TEXT]}).encode())
 
 
 def _unavailable(_request: Request) -> Reply:
@@ -78,7 +86,7 @@ def _guardrail(name: str, api_base: str, **params: JsonValue) -> dict[str, JsonV
             "mode": "pre_call",
             "default_on": False,
             "api_base": api_base,
-            "api_key": "synthetic-guardrail-key",
+            "api_key": "<API_KEY>",
             **params,
         },
     }
@@ -107,6 +115,7 @@ def rig(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> I
                 NONE_CHAT_ROWS_DEFAULT: stack.enter_context(wire_server(_verdict_none)),
                 NONE_ANTHROPIC_IMAGE: stack.enter_context(wire_server(_verdict_none)),
                 ECHO_ANTHROPIC_MESSAGES: stack.enter_context(wire_server(_verdict_echo)),
+                BUFFERED_REDACTION: stack.enter_context(wire_server(_verdict_redact)),
             }
         )
         stalled: Final = stack.enter_context(wire_server(held_until_teardown))
@@ -122,6 +131,13 @@ def rig(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> I
                         *(
                             _guardrail(name, wire.url, forward_messages_as_sent=name in FORWARDS_MESSAGES_AS_SENT)
                             for name, wire in policies.items()
+                            if name != BUFFERED_REDACTION
+                        ),
+                        _guardrail(
+                            BUFFERED_REDACTION,
+                            policies[BUFFERED_REDACTION].url,
+                            mode="post_call",
+                            streaming_buffer_until_moderated=True,
                         ),
                         _guardrail(FAIL_OPEN_CONNECT_ERROR, f"http://127.0.0.1:{allocate_port()}", fail_on_error=False),
                         _guardrail(FAIL_OPEN_TIMEOUT, stalled.url, fail_on_error=False, timeout=1),
@@ -136,6 +152,43 @@ def rig(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> I
 
 def _bodies(wire: Wire) -> list[dict[str, JsonValue]]:
     return [_JSON.validate_json(request.body) for request in wire.drain()]
+
+
+class _StreamReply(Protocol):
+    def __call__(self, identity: str, model: str, text: str, *, stream: bool) -> Reply: ...
+
+
+@pytest.mark.parametrize(
+    ("path", "prompt", "reply"),
+    (
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "Summarize"}]}, chat_reply),
+        ("/v1/responses", {"input": "Summarize"}, responses_reply),
+    ),
+)
+def test_buffered_stream_relays_the_moderated_text(
+    rig: GuardrailRig, path: str, prompt: Mapping[str, JsonValue], reply: _StreamReply
+) -> None:
+    with wire_server(lambda _: reply("guardrail-rewrite", "gpt-5.6", ORIGINAL_TEXT, stream=True)) as upstream:
+        with rig.owned.gateway.scenario() as scenario:
+            model: Final = scenario.model(model=OPENAI_MODEL, api_base=f"{upstream.url}/v1")
+            response: Final = rig.owned.gateway.request(
+                "POST",
+                path,
+                {**prompt, "model": model, "stream": True, "guardrails": [BUFFERED_REDACTION]},
+            )
+    assert response.status_code == 200, response.text
+    assert [body["texts"] for body in _bodies(rig.policies[BUFFERED_REDACTION])] == [[ORIGINAL_TEXT]]
+    assert ORIGINAL_TEXT not in response.text, response.text
+    events: Final = tuple(
+        json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ") and line != "data: [DONE]"
+    )
+    choice_groups: Final = (event.get("choices", ()) for event in events)
+    deltas: Final = (
+        (event["delta"] for event in events if event.get("type") == "response.output_text.delta")
+        if path == "/v1/responses"
+        else (choice.get("delta", {}).get("content") or "" for choice in chain.from_iterable(choice_groups))
+    )
+    assert "".join(deltas) == REDACTED_TEXT, response.text
 
 
 def _fail_open_lines(log: Path, guardrail: str) -> list[str]:
