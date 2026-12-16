@@ -739,3 +739,131 @@ async def test_arerank_resolves_provider_without_api_base_that_is_not_a_string(
         await litellm.arerank(model="cohere/rerank-v4.0-pro", query="hello", documents=["hello"], api_base=123)
 
     assert resolved_api_bases[0] is None, resolved_api_bases
+
+
+class _RerankCallbackParamsRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.optional_params: dict[str, dict[str, object]] = {}
+
+    def log_pre_api_call(self, model: str, messages: object, kwargs: dict[str, object]) -> None:
+        self.optional_params["pre_call"] = dict(kwargs["optional_params"])
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.optional_params["success"] = dict(kwargs["optional_params"])
+
+    def log_failure_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.optional_params["failure"] = dict(kwargs["optional_params"])
+
+
+def _runtime_built_credential(provider: str) -> str:
+    return "-".join(("rerank", provider, "credential", "that", "must", "stay", "out", "of", "callbacks"))
+
+
+@pytest.mark.parametrize(
+    ("model", "url", "expected_params"),
+    [
+        (
+            "nvidia_nim/nvidia/rerank-qa-mistral-4b",
+            "https://nim.example/v1/retrieval/nvidia/rerank-qa-mistral-4b/reranking",
+            {
+                "query": "hello",
+                "documents": ["hello", "world"],
+                "return_documents": True,
+                "top_k": 1,
+                "top_n": 1,
+                "truncate": "END",
+            },
+        ),
+        (
+            "nvidia_nim/ranking/nvidia/llama-3.2-nv-rerankqa-1b-v2",
+            "https://nim.example/v1/ranking",
+            {
+                "query": "hello",
+                "documents": ["hello", "world"],
+                "return_documents": True,
+                "top_n": 1,
+                "truncate": "END",
+            },
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("status_code", "event"), [(500, "failure"), (200, "success")], ids=["provider_error", "provider_success"]
+)
+def test_nvidia_nim_rerank_callbacks_receive_request_params_without_the_provider_key(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    url: str,
+    expected_params: dict[str, object],
+    status_code: int,
+    event: str,
+) -> None:
+    recorder: Final = _RerankCallbackParamsRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    respx_mock.post(url).return_value = httpx.Response(
+        status_code, json={"rankings": [{"index": 0, "logit": 1.0}], "error": {"message": "provider failed"}}
+    )
+
+    def call_rerank() -> None:
+        litellm.rerank(
+            model=model,
+            query="hello",
+            documents=["hello", "world"],
+            top_n=1,
+            truncate="END",
+            api_key=_runtime_built_credential("nvidia_nim"),
+            api_base="https://nim.example",
+        )
+
+    if status_code == 200:
+        call_rerank()
+    else:
+        with pytest.raises(litellm.InternalServerError):
+            call_rerank()
+
+    deadline: Final = datetime.now().timestamp() + 10
+    while event not in recorder.optional_params and datetime.now().timestamp() < deadline:
+        threading.Event().wait(0.01)
+    assert recorder.optional_params == {"pre_call": expected_params, event: expected_params}, recorder.optional_params
+
+
+def test_vertex_ai_rerank_callbacks_receive_request_params_without_vertex_credentials(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.llms.vertex_ai.rerank.transformation import VertexAIRerankConfig
+
+    recorder: Final = _RerankCallbackParamsRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    credentials_seen_by_google_auth: Final[list[object]] = []
+
+    def google_auth(self: object, credentials: object, project_id: object, custom_llm_provider: str) -> tuple[str, str]:
+        credentials_seen_by_google_auth.append(credentials)
+        return "access-token", str(project_id)
+
+    monkeypatch.setattr(VertexAIRerankConfig, "_ensure_access_token", google_auth)
+    respx_mock.post(
+        "https://discoveryengine.googleapis.com/v1/projects/rerank-project/locations/global/rankingConfigs/default_ranking_config:rank"
+    ).return_value = httpx.Response(500, json={"error": {"message": "provider failed"}})
+    vertex_credentials: Final = _runtime_built_credential("vertex_ai")
+
+    with pytest.raises(litellm.InternalServerError):
+        litellm.rerank(
+            model="vertex_ai/semantic-ranker-default@latest",
+            query="hello",
+            documents=["hello", "world"],
+            top_n=1,
+            vertex_credentials=vertex_credentials,
+            vertex_project="rerank-project",
+        )
+
+    expected_params: Final = {"query": "hello", "documents": ["hello", "world"], "top_n": 1, "return_documents": True}
+    assert set(credentials_seen_by_google_auth) == {vertex_credentials}, "the provider call must still authenticate"
+    assert recorder.optional_params == {"pre_call": expected_params, "failure": expected_params}, (
+        recorder.optional_params
+    )

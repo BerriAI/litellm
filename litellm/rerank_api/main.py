@@ -18,6 +18,7 @@ from litellm.rerank_api.rerank_utils import get_optional_rerank_params
 from litellm.secret_managers.main import get_secret, get_secret_str
 from litellm.types.rerank import RerankResponse
 from litellm.types.router import *
+from litellm.types.utils import all_litellm_params
 from litellm.utils import ProviderConfigManager, client, exception_type
 
 _PROVIDERS_RESOLVING_THEIR_OWN_RERANK_BASE: Final = (
@@ -25,6 +26,8 @@ _PROVIDERS_RESOLVING_THEIR_OWN_RERANK_BASE: Final = (
     litellm.LlmProviders.QWENCLOUD,
     litellm.LlmProviders.QWEN_AI_PLATFORM,
 )
+
+_PARAMS_KEPT_OUT_OF_LOGGING: Final = frozenset((*all_litellm_params, *GenericLiteLLMParams.model_fields))
 
 ####### ENVIRONMENT VARIABLES ###################
 # Initialize any necessary instances or variables here
@@ -199,7 +202,10 @@ def rerank(
             instruction=instruction,
             non_default_params=kwargs,
         )
-        verbose_logger.debug("optional_rerank_params: %s", optional_rerank_params)
+        logged_rerank_params: Final = {
+            name: value for name, value in optional_rerank_params.items() if name not in _PARAMS_KEPT_OUT_OF_LOGGING
+        }
+        verbose_logger.debug("optional_rerank_params: %s", logged_rerank_params)
         if isinstance(optional_params.timeout, str):
             optional_params.timeout = float(optional_params.timeout)
 
@@ -221,7 +227,7 @@ def rerank(
             kwargs=kwargs,
             model=model,
             user=user,
-            optional_params=dict(optional_rerank_params),
+            optional_params=logged_rerank_params,
             litellm_params=dict(rerank_litellm_params),
             custom_llm_provider=_custom_llm_provider,
         )
