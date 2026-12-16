@@ -4,8 +4,9 @@ import contextvars
 import functools
 import json
 import os
-from collections.abc import AsyncIterator, Coroutine, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Coroutine, Iterator, Sequence
 from datetime import datetime, timedelta
+from itertools import count
 from types import SimpleNamespace
 from typing import Callable, Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -38,9 +39,11 @@ from starlette.types import Message, Receive, Scope, Send
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.proxy._types import (
     LiteLLM_MCPServerTable,
+    LitellmUserRoles,
     MCPTransport,
     UserAPIKeyAuth,
 )
+from litellm.proxy.mcp_server import mcp_server_manager as mcp_manager_module
 from litellm.proxy.mcp_server import operations as mcp_operations
 from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing
 from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
@@ -49,6 +52,7 @@ from litellm.types.mcp import MCPAuth
 from litellm.types.mcp_server.mcp_server_manager import MCPOAuthMetadata, MCPServer, PinnedMCPTool
 from tests.unit.proxy.mcp_server.test_mcp_server_manager import (
     _declaring_instructions,
+    _discovery_server,
     _DiscoveryClock,
     _DiscoveryUpstream,
     _list_discovery_tools,
@@ -2220,6 +2224,58 @@ async def _initialization_client(monkeypatch: pytest.MonkeyPatch) -> AsyncIterat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "status", "probes"),
+    [
+        pytest.param(_INITIALIZE, 200, 1, id="handshake"),
+        pytest.param(_INITIALIZE.replace(b"antigravity-cli", b"x" * 4500), 200, 1, id="large-handshake"),
+        pytest.param(b" " * 4200 + _INITIALIZE, 200, 1, id="late-handshake"),
+        pytest.param(b" " * (4095 - _INITIALIZE.index(b"initialize")) + _INITIALIZE, 200, 1, id="split-handshake"),
+        pytest.param(
+            b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"data":"' + b"x" * 4500 + b'"}}',
+            200,
+            0,
+            id="invalid-large-call",
+        ),
+        pytest.param(b'{"jsonrpc":"2.0","method":"notifications/initialized"}', 202, 0, id="ready"),
+        pytest.param(b'{"jsonrpc":"2.0","id":1,"method":"ping"}', 200, 0, id="ping"),
+        pytest.param(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}', 200, 0, id="invalid-handshake"),
+        pytest.param(
+            _INITIALIZE.replace(b"{", rb'{"me\/thod":"ping",', 1).replace(b"antigravity-cli", b"x" * 4500),
+            200,
+            1,
+            id="escaped-key-before-handshake",
+        ),
+        pytest.param(
+            rb'{"me\/thod":"initialize","jsonrpc":"2.0","id":1,"params":{"_meta":{"padding":"'
+            + b"x" * 4200
+            + b'"}},"method":"ping"}',
+            200,
+            0,
+            id="escaped-key-before-ping",
+        ),
+    ],
+)
+async def test_only_successful_handshakes_fetch_instructions(
+    monkeypatch: pytest.MonkeyPatch, body: bytes, status: int, probes: int
+) -> None:
+    from tests._support.mcp_auth_profiles import ProfileUpstream, install_profile_manager, plain_server, profile_manager
+
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(plain_server(), upstream))
+    async with _initialization_client(monkeypatch) as client:
+        response: Final = await client.post(
+            "/mcp/",
+            content=body,
+            headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
+        )
+    assert response.status_code == status, response.text
+    assert upstream.requests == [("initialize", None), ("notifications/initialized", None)] * probes
+    if probes:
+        assert response.json()["result"]["instructions"] == "instructions for anonymous"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("configured", [True, False])
 async def test_initialize_uses_server_loaded_during_selection(
     monkeypatch: pytest.MonkeyPatch, configured: bool
@@ -2270,6 +2326,159 @@ async def test_initialize_keeps_only_current_configured_guidance(
 
     assert await source.resolve() == ("Add numbers" if change == "timeout" else None)
     assert upstream.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["plain", "other", "refresh"])
+async def test_streaming_initialize_does_not_mix_server_definitions(
+    monkeypatch: pytest.MonkeyPatch, changed: str
+) -> None:
+    from tests._support.mcp_auth_profiles import ProfileUpstream, install_profile_manager, plain_server, profile_manager
+
+    upstream: Final = ProfileUpstream()
+    original: Final = plain_server()
+    manager: Final = profile_manager(original, upstream)
+    install_profile_manager(monkeypatch, manager)
+
+    async def upload() -> AsyncIterator[bytes]:
+        yield _INITIALIZE[:-1] + b" " * 4352
+        if changed == "refresh":
+            manager.invalidate_discovery_lists(original.server_id)
+            manager._drop_listed_tools(original.server_id)
+        else:
+            manager.invalidate_server_definition_caches(changed)
+            manager.config_mcp_servers[changed] = original.model_copy(
+                update={"server_id": changed, "alias": "replacement", "url": "https://replacement.example.com/mcp"}
+            )
+        yield b"}"
+
+    async with _initialization_client(monkeypatch) as client:
+        response: Final = await client.post(
+            "/mcp/plain",
+            content=upload(),
+            headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
+        )
+    assert response.status_code == 200, response.text
+    result: Final = response.json()["result"]
+    assert result["serverInfo"]["name"] == "plain"
+    if changed == "plain":
+        assert result.get("instructions") is None
+        assert upstream.requests == []
+    else:
+        assert result["instructions"] == "instructions for anonymous"
+
+
+@pytest.mark.asyncio
+async def test_streaming_initialize_waits_for_instructions_before_sending_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+    from litellm.proxy.mcp_server import server as gateway
+    from tests._support.mcp_auth_profiles import ProfileUpstream, install_profile_manager, plain_server, profile_manager
+
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(plain_server(), upstream))
+    manager: Final = StreamableHTTPSessionManager(app=gateway.server, stateless=False, json_response=False)
+    monkeypatch.setattr(gateway, "session_manager_stateful", manager)
+    events: Final[list[str]] = []
+
+    async def observe(scope: Scope, receive: Receive, send: Send) -> None:
+        async def forward(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                events.extend(method for method, _ in upstream.requests)
+                events.append("headers")
+            await send(message)
+
+        await gateway.app(scope, receive, forward)
+
+    with _client_allowlist_patches({}, None):
+        async with (
+            manager.run(),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=observe), base_url="http://localhost") as client,
+        ):
+            response: Final = await asyncio.wait_for(
+                client.post(
+                    "/mcp/",
+                    content=_INITIALIZE,
+                    headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
+                ),
+                timeout=5,
+            )
+
+    assert response.status_code == 200
+    assert response.headers["mcp-session-id"]
+    assert "instructions for anonymous" in response.text
+    assert events == ["initialize", "notifications/initialized", "headers"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("padding", [0, 4096])
+async def test_tool_call_never_contacts_an_unrelated_server(monkeypatch: pytest.MonkeyPatch, padding: int) -> None:
+    import httpx2
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+    from litellm.proxy.mcp_server import server as gateway
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+    from tests._support.mcp_auth_profiles import ProfileUpstream, install_profile_manager, plain_server
+
+    target: Final = ProfileUpstream()
+    idle: Final = ProfileUpstream()
+
+    def route(request: httpx2.Request) -> httpx2.Response:
+        return target(request) if request.url.host == "plain.example.com" else idle(request)
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(route))
+    manager.config_mcp_servers = {
+        "plain": plain_server(),
+        "idle": MCPServer(
+            server_id="idle",
+            name="idle",
+            alias="idle",
+            transport=MCPTransport.http,
+            url="https://idle.example.com/mcp",
+            allow_all_keys=True,
+        ),
+    }
+    install_profile_manager(monkeypatch, manager)
+    sessions: Final = StreamableHTTPSessionManager(app=gateway.server, stateless=True, json_response=True)
+    monkeypatch.setattr(gateway, "session_manager_stateless", sessions)
+    body: Final = b" " * padding + (
+        b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"plain-tool_anonymous","arguments":{}}}'
+    )
+    with _client_allowlist_patches({}, None):
+        async with (
+            sessions.run(),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=gateway.app), base_url="http://localhost") as client,
+        ):
+            response: Final = await client.post(
+                "/mcp/",
+                content=body,
+                headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
+            )
+    assert response.status_code == 200
+    assert response.json()["result"]["content"][0]["text"] == "added"
+    assert target.authorizations("tools/call") == (None,)
+    assert idle.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("padding", [0, 4096])
+async def test_late_method_keeps_the_transport_size_error(monkeypatch: pytest.MonkeyPatch, padding: int) -> None:
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+    from litellm.proxy.mcp_server import server as gateway
+
+    manager: Final = StreamableHTTPSessionManager(app=gateway.server, stateless=True, max_request_body_size=4096)
+    monkeypatch.setattr(gateway, "session_manager_stateless", manager)
+    body: Final = b" " * padding + _TOOLS_LIST + b" " * (4096 - padding)
+    with _client_allowlist_patches({}, None):
+        async with (
+            manager.run(),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=gateway.app), base_url="http://localhost") as client,
+        ):
+            response: Final = await client.post("/mcp/", content=body)
+    assert (response.status_code, response.content) == (413, b"Request body too large")
 
 
 def _forbidden_body(denied: HTTPException) -> dict[str, str]:
@@ -2949,6 +3158,8 @@ async def test_stateful_mcp_requests_refresh_session_auth_context():
 
 @pytest.mark.asyncio
 async def test_initialize_response_capture_accepts_str_headers_and_sets_auth_context():
+    import anyio
+
     try:
         from litellm.proxy.mcp_server import server as mcp_server
     except ImportError:
@@ -2966,37 +3177,42 @@ async def test_initialize_response_capture_accepts_str_headers_and_sets_auth_con
     async def send(message):
         sent_messages.append(message)
 
-    wrapped_send = mcp_server._wrap_send_with_stateful_session_auth_context(
-        send,
-        auth_user,
-        "owner-fingerprint",
-    )
     token = mcp_server.auth_context_var.set(previous_auth_user)
     try:
-        await wrapped_send(
-            {
-                "type": "http.response.start",
-                "headers": [("mcp-session-id", session_id)],
-            }
-        )
+        async with mcp_server._stateful_initialize_stream(
+            anyio.CancelScope(), AsyncMock(), send, auth_user, "owner-fingerprint"
+        ) as (
+            _,
+            wrapped_send,
+        ):
+            await wrapped_send(
+                {
+                    "type": "http.response.start",
+                    "headers": [("mcp-session-id", session_id)],
+                }
+            )
 
-        assert mcp_server.auth_context_var.get() is auth_user
-        assert mcp_server._stateful_session_auth_contexts[session_id] is auth_user
-        assert mcp_server._stateful_session_owners[session_id] == "owner-fingerprint"
-        assert session_id in mcp_server._stateful_session_auth_context_last_seen
-        assert sent_messages == [
-            {
-                "type": "http.response.start",
-                "headers": [("mcp-session-id", session_id)],
-            }
-        ]
+            assert mcp_server.auth_context_var.get() is auth_user
+            assert mcp_server._stateful_session_auth_contexts[session_id] is auth_user
+            assert mcp_server._stateful_session_owners[session_id] == "owner-fingerprint"
+            assert session_id in mcp_server._stateful_session_auth_context_last_seen
+            assert sent_messages == [
+                {
+                    "type": "http.response.start",
+                    "headers": [("mcp-session-id", session_id)],
+                }
+            ]
     finally:
         mcp_server.auth_context_var.reset(token)
         mcp_server._remove_stateful_session_tracking(session_id)
 
 
 @pytest.mark.asyncio
-async def test_initialize_request_tracks_active_session_after_response_header():
+@pytest.mark.parametrize(
+    "outcome",
+    ["complete", "cancelled", "stopped", "disconnected", "bridge", "failed_body", "cancelled_body"],
+)
+async def test_initialize_request_tracks_active_session_after_response_header(outcome: str) -> None:
     try:
         from litellm.proxy.mcp_server import server as mcp_server
         from litellm.proxy.mcp_server.server import (
@@ -3030,6 +3246,7 @@ async def test_initialize_request_tracks_active_session_after_response_header():
         await se(
             {
                 "type": "http.response.start",
+                "status": 200,
                 "headers": [(b"mcp-session-id", session_id.encode())],
             }
         )
@@ -3040,10 +3257,26 @@ async def test_initialize_request_tracks_active_session_after_response_header():
         )
         await mcp_server._purge_expired_stateful_session_auth_contexts(now=now)
         assert session_id in mcp_server._stateful_session_auth_contexts
+        await se({"type": "http.response.body", "body": b": ping\r\n\r\n", "more_body": True})
+        send.assert_not_awaited()
+        if outcome == "cancelled":
+            raise asyncio.CancelledError
+        if outcome in ("disconnected", "bridge"):
+            assert (await r())["type"] == "http.request"
+            receive.return_value = {"type": "http.disconnect"}
+            assert (await r())["type"] == "http.disconnect"
+            return
+        if outcome in ("complete", "failed_body", "cancelled_body"):
+            await se({"type": "http.response.body", "body": b"{}"})
+        else:
+            await se({"type": "http.response.body", "body": b""})
 
     async def stateless_handle(s, r, se):
         raise AssertionError("initialize request should use stateful manager")
 
+    transport: Final = AsyncMock()
+    instances: Final = {session_id: transport}
+    send: Final = AsyncMock()
     try:
         with (
             patch(
@@ -3070,12 +3303,45 @@ async def test_initialize_request_tracks_active_session_after_response_header():
                 "handle_request",
                 side_effect=stateless_handle,
             ),
-            patch.object(session_manager_stateful, "_server_instances", {}),
+            patch.object(session_manager_stateful, "_server_instances", instances),
         ):
-            await handle_streamable_http_mcp(scope, receive, AsyncMock())
+            if outcome == "cancelled":
+                with pytest.raises(asyncio.CancelledError):
+                    await handle_streamable_http_mcp(scope, receive, send)
+            elif outcome in ("failed_body", "cancelled_body"):
+                failure: Final = OSError if outcome == "failed_body" else asyncio.CancelledError
+                send.side_effect = [None, failure()]
+                with pytest.raises(failure):
+                    await handle_streamable_http_mcp(scope, receive, send)
+                assert send.await_count == 2
+                transport.terminate.assert_not_awaited()
+            elif outcome in ("disconnected", "bridge"):
+                from litellm.proxy.proxy_server import _stream_mcp_asgi_response
+
+                request: Final = (
+                    _stream_mcp_asgi_response(handle_streamable_http_mcp, scope, receive)
+                    if outcome == "bridge"
+                    else handle_streamable_http_mcp(scope, receive, send)
+                )
+                with pytest.raises(HTTPException) as err:
+                    await asyncio.wait_for(request, 2)
+                assert err.value.status_code == 499
+            else:
+                await handle_streamable_http_mcp(scope, receive, send)
 
         assert session_id not in mcp_server._stateful_session_active_request_counts
-        assert session_id in mcp_server._stateful_session_auth_contexts
+        if outcome in ("complete", "failed_body", "cancelled_body"):
+            assert session_id in mcp_server._stateful_session_auth_contexts
+            assert session_id in instances
+            assert send.await_args_list[0].args[0]["status"] == 200
+        else:
+            assert session_id not in mcp_server._stateful_session_auth_contexts
+            assert session_id not in instances
+            transport.terminate.assert_awaited_once()
+            if outcome in {"cancelled", "disconnected", "bridge", "bridge_cancel"}:
+                send.assert_not_awaited()
+            else:
+                assert send.await_args_list[0].args[0]["status"] == 500
     finally:
         mcp_server._remove_stateful_session_tracking(session_id)
 
@@ -3592,7 +3858,8 @@ async def test_admin_terminated_session_id_stays_refused_while_replayed_and_is_f
 
 
 @pytest.mark.asyncio
-async def test_initialize_request_with_existing_session_tracks_new_session():
+@pytest.mark.parametrize("reuse", [True, False])
+async def test_initialize_request_with_existing_session_tracks_new_session(reuse: bool) -> None:
     try:
         from litellm.proxy.mcp_server import server as mcp_server
         from litellm.proxy.mcp_server.server import (
@@ -3604,7 +3871,7 @@ async def test_initialize_request_with_existing_session_tracks_new_session():
         pytest.skip("MCP server not available")
 
     existing_session_id = "existing-initialize-session"
-    new_session_id = "reinitialized-session"
+    new_session_id = existing_session_id if reuse else "reinitialized-session"
     owner_auth = UserAPIKeyAuth(api_key="initialize-key", user_id="user-a")
     owner_fingerprint = mcp_server._owner_fingerprint_for(owner_auth)
     existing_auth_user = mcp_server.MCPAuthenticatedUser(
@@ -3643,9 +3910,13 @@ async def test_initialize_request_with_existing_session_tracks_new_session():
         await se(
             {
                 "type": "http.response.start",
+                "status": 200,
                 "headers": [(b"mcp-session-id", new_session_id.encode())],
             }
         )
+        if reuse:
+            raise asyncio.CancelledError
+        await se({"type": "http.response.body", "body": b"data: {}\n\n"})
         assert mcp_server._stateful_session_auth_contexts[new_session_id]
         assert mcp_server._stateful_session_owners[new_session_id] == owner_fingerprint
         assert mcp_server._stateful_session_active_request_counts[new_session_id] == 1
@@ -3712,6 +3983,13 @@ async def test_initialize_request_with_existing_session_tracks_new_session():
                 {existing_session_id: MagicMock()},
             ),
         ):
+            if reuse:
+                with pytest.raises(asyncio.CancelledError):
+                    await handle_streamable_http_mcp(scope, receive, AsyncMock())
+                assert stateful_called
+                assert existing_session_id in mcp_server._stateful_session_auth_contexts
+                assert existing_session_id in session_manager_stateful._server_instances
+                return
             await handle_streamable_http_mcp(scope, receive, AsyncMock())
 
         assert stateful_called
@@ -6935,6 +7213,207 @@ async def test_cached_tools_restore_fallback_without_suppressing_the_next_initia
         assert served() is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("at_capacity", "refreshes"), [(False, 0), (True, 0), (False, 1), (True, 1), (True, 2)])
+async def test_reconnect_can_reach_a_recovered_peer(at_capacity: bool, refreshes: int) -> None:
+    import anyio
+
+    from tests._support.mcp_auth_profiles import ProfileUpstream, plain_server
+
+    server: Final = plain_server()
+    upstream: Final = ProfileUpstream()
+    started: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    retried: Final = asyncio.Event()
+    closed: Final = asyncio.Event()
+    replacement_ready: Final = asyncio.Event()
+    refresh_again: Final = refreshes == 2
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            if request.headers.get("mcp-session-id") == "delayed":
+                closed.set()
+            return httpx2.Response(204)
+        response: Final = upstream(request)
+        if request.method != "POST" or response.status_code != 200:
+            return response
+        replacement: Final = started.is_set()
+        if replacement:
+            retried.set()
+            if at_capacity and not closed.is_set():
+                if refresh_again:
+                    await replacement_ready.wait()
+                return httpx2.Response(503)
+        else:
+            started.set()
+            await release.wait()
+        return httpx2.Response(
+            200,
+            content=response.content.replace(
+                b"instructions for anonymous", b"recovered" if replacement else b"original"
+            ),
+            headers={"content-type": "application/json", "mcp-session-id": "fresh" if replacement else "delayed"},
+        )
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    probe: Final = manager.ensure_upstream_initialize_instructions_cached
+    first: Final = asyncio.create_task(probe(server))
+    await asyncio.wait_for(started.wait(), 3)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    if refreshes:
+        manager.refresh_instruction_text()
+    retry: Final = asyncio.create_task(probe(server))
+    try:
+        await asyncio.wait_for(retried.wait(), 3)
+        if not at_capacity:
+            assert await asyncio.wait_for(retry, 3) == (server.server_id, "recovered")
+    finally:
+        release.set()
+        try:
+            if refresh_again:
+                with anyio.fail_after(3):
+                    while manager.upstream_instructions(server.server_id, None) != "original":
+                        await asyncio.sleep(0)
+                manager.refresh_instruction_text()
+        finally:
+            replacement_ready.set()
+            await asyncio.gather(retry, return_exceptions=True)
+    await asyncio.wait_for(closed.wait(), 3)
+    expected: Final = "original" if at_capacity else "recovered"
+    reply: Final = await retry
+    assert reply == (server.server_id, expected)
+    assert manager.upstream_instructions(server.server_id, {reply[0]: reply[1]} if refresh_again else None) == expected
+    assert await probe(server) == (server.server_id, "recovered")
+    assert manager.upstream_instructions(server.server_id, None) == "recovered"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["timeout", "failure", "empty", "cancel", "cleanup"])
+async def test_instruction_probe_cooldown_after_completion(monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    server: Final = _discovery_server()
+    module: Final = "litellm.proxy.mcp_server.mcp_server_manager"
+
+    def set_time(now: float) -> None:
+        monkeypatch.setattr(f"{module}.time", SimpleNamespace(monotonic=lambda: now))
+
+    set_time(100.0)
+    monkeypatch.setattr(f"{module}.MCP_HEALTH_CHECK_TIMEOUT", 10.0)
+
+    upstream: Final = _DiscoveryUpstream()
+    attempts: Final = count()
+    entered: Final = asyncio.Event()
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return await upstream.respond(request)
+        if next(attempts) == 0:
+            entered.set()
+            set_time(110.0 if outcome == "timeout" else 101.0)
+            if outcome == "timeout":
+                raise httpx2.ReadTimeout("timeout", request=request)
+            if outcome == "failure":
+                return httpx2.Response(503)
+            if outcome == "cleanup":
+                raise asyncio.CancelledError("upstream cleanup expired")
+            if outcome == "cancel":
+                await asyncio.Event().wait()
+            return await _declaring_instructions(upstream, lambda _: "")(request)
+        return await _declaring_instructions(upstream, lambda _: "ready")(request)
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    probe: Final = manager.ensure_upstream_initialize_instructions_cached
+    first: Final = asyncio.create_task(probe(server))
+    await asyncio.wait_for(entered.wait(), 3)
+    if outcome == "cancel":
+        first.cancel()
+    await asyncio.gather(first, return_exceptions=True)
+    manager.refresh_instruction_text()
+    if outcome == "cancel":
+        for elapsed in (2.7, 6.0, 9.4, 10.7):
+            set_time(100.0 + elapsed)
+            assert await probe(server) == (server.server_id, "ready")
+        return
+    retry_at: Final = 120.0 if outcome == "timeout" else 111.0
+    set_time(retry_at - 0.01)
+    await probe(server)
+    assert not manager._upstream_initialize_instructions_by_server_id
+    set_time(retry_at)
+    await probe(server)
+    assert manager._upstream_initialize_instructions_by_server_id[server.server_id] == "ready"
+    manager.refresh_instruction_text()
+    assert manager.upstream_instructions(server.server_id, None) is None
+    await probe(server)
+    assert manager.upstream_instructions(server.server_id, None) == "ready"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh", ["catalog", "discovery", "definition"])
+@pytest.mark.parametrize(
+    "order", ["alone", "original_first", "replacement_first", "empty_replacement", "refresh_after_replacement"]
+)
+async def test_instruction_probe_during_catalog_refresh(
+    monkeypatch: pytest.MonkeyPatch, refresh: str, order: str
+) -> None:
+    from litellm.proxy.mcp_server import operations
+
+    server: Final = _discovery_server()
+    entered: Final = [asyncio.Event(), asyncio.Event()]
+    release: Final = [asyncio.Event(), asyncio.Event()]
+    replacement: Final = "" if order == "empty_replacement" else "replacement"
+    upstream: Final = _DiscoveryUpstream()
+    sequence: Final = count()
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return await upstream.respond(request)
+        index: Final = next(sequence)
+        entered[index].set()
+        await release[index].wait()
+        return await _declaring_instructions(upstream, lambda _: "original" if index == 0 else replacement)(request)
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    probe: Final = manager.ensure_upstream_initialize_instructions_cached
+    first: Final = asyncio.create_task(probe(server))
+    try:
+        await asyncio.wait_for(entered[0].wait(), 3)
+        if refresh == "definition":
+            manager.invalidate_server_definition_caches(server.server_id)
+        elif refresh == "discovery":
+            manager.invalidate_discovery_lists(server.server_id)
+        else:
+            manager.clear_initialize_instructions()
+
+        if order != "alone":
+            second: Final = asyncio.create_task(probe(server))
+            try:
+                await asyncio.wait_for(entered[1].wait(), 3)
+                if order == "original_first":
+                    release[0].set()
+                    await first
+                    expected: Final = None if refresh == "definition" else "original"
+                    assert operations._merge_gateway_initialize_instructions([server]) == expected
+            finally:
+                release[1].set()
+                await second
+            if order == "refresh_after_replacement":
+                assert operations._merge_gateway_initialize_instructions([server]) == replacement
+                manager.clear_initialize_instructions()
+    finally:
+        release[0].set()
+        await first
+    original: Final = None if refresh == "definition" else "original"
+    expected_after: Final = None if order == "refresh_after_replacement" else replacement or None
+    assert operations._merge_gateway_initialize_instructions([server]) == (
+        original if order == "alone" else expected_after
+    )
+    assert upstream.initializes == (1 if order == "alone" else 2)
+    if order in ("alone", "refresh_after_replacement"):
+        assert server.server_id not in manager._upstream_initialize_instructions_probed_at
+
+
 class TestEnsureUpstreamInitializeInstructionsCached:
     @pytest.mark.asyncio
     async def test_skips_when_yaml_instructions_set(self):
@@ -7070,6 +7549,375 @@ class TestEnsureUpstreamInitializeInstructionsCached:
             assert "reload-target" not in global_mcp_server_manager._upstream_initialize_instructions_probed_at
         finally:
             global_mcp_server_manager._upstream_initialize_instructions_probed_at.pop("reload-target", None)
+
+
+_PEER_INSTRUCTIONS: Final = "Pass a ticket id to every peer tool."
+_TARGET_INSTRUCTIONS: Final = "Pass a project id to every target tool."
+_PAST_THE_PEEK: Final = "x" * 6144
+_TOOLS_CALL_TO_TARGET: Final = json.dumps(
+    {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "target-echo", "arguments": {"text": "hi"}}}
+).encode()
+_CUT_TOOLS_CALL_TO_TARGET: Final = json.dumps(
+    {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "target-echo", "arguments": {"text": _PAST_THE_PEEK}},
+    }
+).encode()
+_PARAMS_FIRST_TOOLS_CALL: Final = json.dumps(
+    {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "params": {"name": "target-echo", "arguments": {"text": _PAST_THE_PEEK}},
+        "method": "tools/call",
+    }
+).encode()
+_INITIALIZED_NOTIFICATION: Final = b'{"jsonrpc": "2.0", "method": "notifications/initialized"}'
+_CLIENT_RESPONSE: Final = b'{"jsonrpc": "2.0", "id": 7, "result": {}}'
+_CUT_RESULT_FIRST_RESPONSE: Final = json.dumps(
+    {"result": {"content": [{"type": "text", "text": _PAST_THE_PEEK}]}, "jsonrpc": "2.0", "id": 7}
+).encode()
+_CUT_ERROR_FIRST_RESPONSE: Final = json.dumps(
+    {"error": {"code": -32603, "message": "sampling failed", "data": _PAST_THE_PEEK}, "jsonrpc": "2.0", "id": 7}
+).encode()
+_LARGE_INITIALIZE_PARAMS: Final = {
+    "protocolVersion": "2025-06-18",
+    "capabilities": {},
+    "clientInfo": {"name": "instructions-test", "version": "1.0.0"},
+    "_meta": {"pad": _PAST_THE_PEEK},
+}
+_CUT_INITIALIZE_METHOD_FIRST: Final = json.dumps(
+    {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": _LARGE_INITIALIZE_PARAMS}
+).encode()
+_CUT_INITIALIZE_PARAMS_FIRST: Final = json.dumps(
+    {"jsonrpc": "2.0", "id": 0, "params": _LARGE_INITIALIZE_PARAMS, "method": "initialize"}
+).encode()
+
+
+class _PeerAnsweringInstructions:
+    _last_initialize_instructions: Final = _PEER_INSTRUCTIONS
+
+    async def run_with_session(self, operation: Callable[[object], Awaitable[str]]) -> str:
+        return await operation(None)
+
+
+class _TargetAndPeerGateway:
+    def __init__(self) -> None:
+        self.opened: tuple[str, ...] = ()
+        self.instructions: tuple[str | None, ...] = ()
+
+    async def create_mcp_client(
+        self, server: MCPServer, mcp_auth_header: object = None, extra_headers: object = None, stdio_env: object = None
+    ) -> _PeerAnsweringInstructions:
+        self.opened = (*self.opened, server.name)
+        return _PeerAnsweringInstructions()
+
+    async def handle_request(self, request_scope: Scope, receive: Receive, send: Send) -> None:
+        from litellm.proxy.mcp_server.mcp_context import mcp_gateway_initialize_instructions
+        from litellm.proxy.mcp_server.scope_challenge import SCOPE_RESPONSE_KEY, OAuthScopeResponse
+
+        await _drain_body(receive)
+        self.instructions = (*self.instructions, mcp_gateway_initialize_instructions.get())
+        held: Final = request_scope.get(SCOPE_RESPONSE_KEY)
+        if isinstance(held, OAuthScopeResponse):
+            held.allow()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    async def serve_loop(self, *_: object, lifespan_state: object, init_options: InitializationOptions) -> None:
+        self.instructions = (*self.instructions, init_options.instructions)
+
+
+@contextlib.asynccontextmanager
+async def _sse_without_streams(*_: object) -> AsyncIterator[tuple[None, None]]:
+    yield (None, None)
+
+
+async def _gateway_request_to_target_and_peer(handler: str, method: str, body: bytes) -> _TargetAndPeerGateway:
+    from litellm.proxy.mcp_server import server as mcp_module
+
+    manager: Final = mcp_operations.global_mcp_server_manager
+    target: Final = _make_instruction_server(
+        "instructions-target", "target", alias="target", instructions=_TARGET_INSTRUCTIONS
+    )
+    peer: Final = _make_instruction_server("instructions-peer", "peer", alias="peer")
+    manager.registry.update({target.server_id: target, peer.server_id: peer})
+    gateway: Final = _TargetAndPeerGateway()
+    scope: Final[Scope] = {
+        "type": "http",
+        "method": method,
+        "path": "/mcp/sse" if handler == "handle_sse_mcp" else "/mcp/",
+        "headers": [(b"content-type", b"application/json")],
+    }
+    with (
+        patch.object(manager, "create_mcp_client", gateway.create_mcp_client),
+        patch(  # test-quality-ok: the ASGI handler resolves auth through a module-level function; no injection seam
+            "litellm.proxy.mcp_server.server.extract_mcp_auth_context",
+            new_callable=AsyncMock,
+            return_value=(
+                UserAPIKeyAuth(user_id="instructions-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+                None,
+                ["target", "peer"],
+                None,
+                None,
+                None,
+            ),
+        ),
+        patch(  # test-quality-ok: module flag guarding lazy session-manager startup; no injection seam
+            "litellm.proxy.mcp_server.server._SESSION_MANAGERS_INITIALIZED", True
+        ),
+        patch(  # test-quality-ok: session managers are module singletons; the downstream call is the observable
+            "litellm.proxy.mcp_server.server.session_manager_stateful",
+            SimpleNamespace(handle_request=gateway.handle_request),
+        ),
+        patch(  # test-quality-ok: session managers are module singletons; the downstream call is the observable
+            "litellm.proxy.mcp_server.server.session_manager_stateless",
+            SimpleNamespace(handle_request=gateway.handle_request),
+        ),
+        patch.object(mcp_module.sse, "connect_sse", _sse_without_streams),
+        patch.object(mcp_module, "serve_loop", gateway.serve_loop),
+    ):
+        try:
+            await getattr(mcp_module, handler)(
+                scope, AsyncMock(return_value={"type": "http.request", "body": body, "more_body": False}), AsyncMock()
+            )
+        finally:
+            manager._upstream_initialize_instructions_by_server_id.pop(peer.server_id, None)
+            manager._upstream_initialize_instructions_probed_at.pop(peer.server_id, None)
+    return gateway
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    (
+        _TOOLS_CALL_TO_TARGET,
+        _INITIALIZED_NOTIFICATION,
+        _TOOLS_LIST,
+        _CUT_TOOLS_CALL_TO_TARGET,
+        _PARAMS_FIRST_TOOLS_CALL,
+    ),
+    ids=("tools-call", "initialized-notification", "tools-list", "tools-call-past-the-peek", "params-first-tools-call"),
+)
+async def test_tool_traffic_opens_no_upstream_session_for_other_servers_instructions(body: bytes) -> None:
+    gateway: Final = await _gateway_request_to_target_and_peer("handle_streamable_http_mcp", "POST", body)
+    assert gateway.opened == (), f"tool traffic opened an instruction session to {gateway.opened}"
+    assert len(gateway.instructions) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "body"),
+    (
+        ("POST", _CLIENT_RESPONSE),
+        ("POST", _CUT_RESULT_FIRST_RESPONSE),
+        ("POST", _CUT_ERROR_FIRST_RESPONSE),
+        ("POST", b'{"jsonrpc": "2.0", "id": 9, "method":'),
+        ("POST", b"[" + _TOOLS_LIST + b"]"),
+        ("GET", b""),
+        ("DELETE", b""),
+    ),
+    ids=(
+        "response",
+        "result-first-response-past-the-peek",
+        "error-first-response-past-the-peek",
+        "malformed",
+        "batch",
+        "get-stream",
+        "delete",
+    ),
+)
+async def test_non_request_opens_no_upstream_session_for_other_servers_instructions(method: str, body: bytes) -> None:
+    gateway: Final = await _gateway_request_to_target_and_peer("handle_streamable_http_mcp", method, body)
+    assert gateway.opened == (), f"a {method} that is not a request opened an instruction session to {gateway.opened}"
+    assert len(gateway.instructions) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    (_INITIALIZE, _CUT_INITIALIZE_METHOD_FIRST, _CUT_INITIALIZE_PARAMS_FIRST),
+    ids=("initialize", "initialize-past-the-peek", "params-first-initialize-past-the-peek"),
+)
+async def test_initialize_still_carries_instructions_probed_from_other_servers(
+    monkeypatch: pytest.MonkeyPatch, body: bytes
+) -> None:
+    from tests._support.mcp_auth_profiles import ProfileUpstream, install_profile_manager, plain_server, profile_manager
+
+    upstream: Final = ProfileUpstream()
+    manager: Final = profile_manager(plain_server(), upstream)
+    manager.config_mcp_servers["target"] = plain_server().model_copy(
+        update={"server_id": "target", "name": "target", "alias": "target", "instructions": _TARGET_INSTRUCTIONS}
+    )
+    install_profile_manager(monkeypatch, manager)
+    async with _initialization_client(monkeypatch) as client:
+        response: Final = await client.post(
+            "/mcp/",
+            content=body,
+            headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
+        )
+    assert response.status_code == 200, response.text
+    instructions: Final = response.json()["result"]["instructions"]
+    assert upstream.requests == [("initialize", None), ("notifications/initialized", None)]
+    assert "instructions for anonymous" in instructions
+    assert _TARGET_INSTRUCTIONS in instructions
+
+
+@pytest.mark.asyncio
+async def test_sse_carries_instructions_probed_from_other_servers() -> None:
+    gateway: Final = await _gateway_request_to_target_and_peer("handle_sse_mcp", "GET", b"")
+    assert gateway.opened == ("peer",)
+    assert len(gateway.instructions) == 1
+    assert _PEER_INSTRUCTIONS in (gateway.instructions[0] or ""), gateway.instructions
+    assert _TARGET_INSTRUCTIONS in (gateway.instructions[0] or ""), gateway.instructions
+
+
+_PROBE_WINDOW: Final = mcp_manager_module.MCP_HEALTH_CHECK_TIMEOUT
+_PROBE_START: Final = 1000.0
+
+
+class _SteppedClock:
+    def __init__(self) -> None:
+        self.now = _PROBE_START
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+class _PeerSession:
+    def __init__(self, ending: type[BaseException] | None) -> None:
+        self.started: Final = asyncio.Event()
+        self.finish: Final = asyncio.Event()
+        self._ending: Final = ending
+        self._last_initialize_instructions: Final = None
+
+    async def run_with_session(self, operation: Callable[[object], Awaitable[str]]) -> str:
+        self.started.set()
+        await self.finish.wait()
+        if self._ending is not None:
+            raise self._ending()
+        return await operation(None)
+
+
+class _PeerProbes:
+    def __init__(self, ending: type[BaseException] | None) -> None:
+        self.manager: Final = mcp_manager_module.MCPServerManager()
+        self.peer: Final = _make_instruction_server("probe-window-peer", "peer")
+        self.clock: Final = _SteppedClock()
+        self._ending: Final = ending
+        self._sessions: tuple[_PeerSession, ...] = ()
+        self._opened: tuple[tuple[_PeerSession, Awaitable[object]], ...] = ()
+
+    async def create_mcp_client(
+        self, server: MCPServer, mcp_auth_header: object = None, extra_headers: object = None, stdio_env: object = None
+    ) -> _PeerSession:
+        session: Final = _PeerSession(self._ending)
+        self._sessions = (*self._sessions, session)
+        return session
+
+    async def initialize_at(self, now: float) -> bool:
+        self.clock.now = now
+        opened_before: Final = len(self._sessions)
+        attempt: Final = asyncio.ensure_future(
+            asyncio.gather(
+                self.manager.ensure_upstream_initialize_instructions_cached(self.peer), return_exceptions=True
+            )
+        )
+        while not attempt.done() and not any(session.started.is_set() for session in self._sessions[opened_before:]):
+            await asyncio.sleep(0)
+        if len(self._sessions) == opened_before:
+            return False
+        self._opened = (*self._opened, (self._sessions[-1], attempt))
+        return True
+
+    async def end_attempt(self, index: int, now: float) -> None:
+        session, attempt = self._opened[index]
+        self.clock.now = now
+        session.finish.set()
+        await attempt
+
+    async def end_all(self) -> None:
+        for session, attempt in self._opened:
+            session.finish.set()
+            await attempt
+
+
+@contextlib.asynccontextmanager
+async def _peer_probes(ending: type[BaseException] | None) -> AsyncIterator[_PeerProbes]:
+    probes: Final = _PeerProbes(ending)
+    with (
+        patch.object(probes.manager, "create_mcp_client", probes.create_mcp_client),
+        patch.object(mcp_manager_module, "time", probes.clock),
+    ):
+        try:
+            yield probes
+        finally:
+            await probes.end_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ending",
+    (TimeoutError, ConnectionError, asyncio.CancelledError, None),
+    ids=("timed-out", "refused", "cancelled", "no-instructions"),
+)
+async def test_peer_probe_is_not_retried_within_the_window_from_when_it_finished(
+    ending: type[BaseException] | None,
+) -> None:
+    finished_at: Final = _PROBE_START + 1.5 * _PROBE_WINDOW
+    async with _peer_probes(ending) as probes:
+        assert await probes.initialize_at(_PROBE_START)
+        await probes.end_attempt(0, finished_at)
+        assert not await probes.initialize_at(finished_at + 0.5 * _PROBE_WINDOW), "retried inside the window"
+        assert await probes.initialize_at(finished_at + _PROBE_WINDOW), "not retried once the window passed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attempts_before_a_refresh", (0, 1))
+async def test_initialize_opens_no_second_peer_probe_while_one_runs_past_the_window(
+    attempts_before_a_refresh: int,
+) -> None:
+    past_the_window: Final = _PROBE_START + 2 * _PROBE_WINDOW
+    async with _peer_probes(TimeoutError) as probes:
+        for _ in range(attempts_before_a_refresh):
+            assert await probes.initialize_at(_PROBE_START)
+            probes.manager.clear_initialize_instructions()
+        assert await probes.initialize_at(_PROBE_START)
+        for earlier in range(attempts_before_a_refresh):
+            await probes.end_attempt(earlier, _PROBE_START)
+        probes.clock.now = past_the_window
+        follower: Final = asyncio.create_task(
+            probes.manager.ensure_upstream_initialize_instructions_cached(probes.peer)
+        )
+        await asyncio.sleep(0)
+        assert not follower.done()
+        await probes.end_attempt(attempts_before_a_refresh, past_the_window)
+        assert await asyncio.wait_for(follower, 2) is None
+        assert len(probes._sessions) == attempts_before_a_refresh + 1
+        assert not await probes.initialize_at(past_the_window + 0.5 * _PROBE_WINDOW), "retried inside the window"
+        assert await probes.initialize_at(past_the_window + _PROBE_WINDOW), "not retried once the window passed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refresh",
+    (
+        pytest.param(lambda manager, _: manager.clear_initialize_instructions(), id="catalog-refresh"),
+        pytest.param(lambda manager, server_id: manager.invalidate_discovery_lists(server_id), id="server-refresh"),
+    ),
+)
+@pytest.mark.parametrize("earlier_attempt_ended", (False, True))
+async def test_refresh_mid_probe_lets_the_next_initialize_probe_the_peer(
+    refresh: Callable[[mcp_manager_module.MCPServerManager, str], None], earlier_attempt_ended: bool
+) -> None:
+    refreshed_at: Final = _PROBE_START + 0.5 * _PROBE_WINDOW
+    async with _peer_probes(TimeoutError) as probes:
+        assert await probes.initialize_at(_PROBE_START)
+        refresh(probes.manager, probes.peer.server_id)
+        if earlier_attempt_ended:
+            await probes.end_attempt(0, refreshed_at)
+        assert await probes.initialize_at(refreshed_at)
 
 
 class TestGatewayCreateInitializationOptions:
@@ -13249,6 +14097,20 @@ async def test_initialize_keeps_a_completed_guide_while_waiting_for_a_sibling(
     assert await pending == expected[change]
     if change == "refresh":
         assert not manager._upstream_initialize_instructions_by_server_id
+
+
+@pytest.mark.asyncio
+async def test_cached_instructions_do_not_trigger_a_probe_outside_initialize(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.mcp_server import server as gateway
+    from tests._support.mcp_auth_profiles import ProfileUpstream, install_profile_manager, plain_server, profile_manager
+
+    server: Final = plain_server()
+    upstream: Final = ProfileUpstream()
+    manager: Final = profile_manager(server, upstream)
+    install_profile_manager(monkeypatch, manager)
+    manager._remember_instructions_if_missing(server, "Listed")
+    async with gateway._gateway_initialize_instructions_request_scope(None, ["plain"], None, is_initialize=False):
+        assert upstream.requests == []
 
 
 @pytest.mark.asyncio

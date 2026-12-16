@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol
 
+import anyio
 import httpx
 from fastapi import FastAPI, HTTPException
 from pydantic import ConfigDict, TypeAdapter, ValidationError
@@ -139,6 +140,8 @@ _MCP_ROUTING_PEEK_MAX_BYTES: Final = 4096
 # ASGI scope keys carrying OTel request state into a stateful MCP message handler.
 _MCP_TRANSPORT_SPAN_SCOPE_KEY: Final = "litellm_otel_transport_span"
 _MCP_DESTINATIONS_SCOPE_KEY: Final = "litellm_otel_request_destinations"
+_MCP_INSTRUCTION_SOURCE: Final = "litellm_mcp_instruction_source"
+_MCP_INITIALIZE_CANCEL: Final = "litellm_mcp_initialize_cancel"
 _MCP_REQUEST_AUTH_SNAPSHOT: Final = "litellm_mcp_request_auth_snapshot"
 _MCP_SSE_MESSAGE_TEAM_ID: Final = "litellm_mcp_sse_message_team_id"
 _USE_SSE_CONNECTION_TEAM: Final = object()
@@ -613,6 +616,7 @@ if MCP_AVAILABLE:
         GetPromptRequestParams,
         Implementation,
         InitializeRequest,
+        InitializeResult,
         InputRequiredResult,
         JSONRPCError,
         ListPromptsResult,
@@ -739,7 +743,24 @@ if MCP_AVAILABLE:
                 verbose_logger.warning("Failed to log MCP SDK rejection")
             raise
 
-    server.middleware.extend((finish_scope_response, GatewayVersionPolicy(), _log_sdk_rejection))
+    async def _add_instructions(
+        ctx: ServerRequestContext[object, StarletteRequest], call_next: CallNext
+    ) -> HandlerResult:
+        result: Final = await call_next(ctx)
+        if ctx.method != "initialize" or not isinstance(result, InitializeResult):
+            return result
+        if not isinstance(ctx.request, StarletteRequest):
+            return result
+        source: Final = ctx.request.scope.get(_MCP_INSTRUCTION_SOURCE)
+        if not isinstance(source, _InstructionSource):
+            return result
+        cancel: Final = ctx.request.scope.get(_MCP_INITIALIZE_CANCEL)
+        with cancel if isinstance(cancel, anyio.CancelScope) else contextlib.nullcontext():
+            instructions: Final = await source.resolve()
+            return result.model_copy(update={"instructions": instructions}) if instructions else result
+        return result
+
+    server.middleware.extend((finish_scope_response, _add_instructions, GatewayVersionPolicy(), _log_sdk_rejection))
     server.create_initialization_options = types.MethodType(_gateway_create_initialization_options, server)
     sse: Final[SseServerTransport] = SseServerTransport("/sse/messages")
 
@@ -1365,7 +1386,7 @@ if MCP_AVAILABLE:
                 allowed, user_api_key_auth, mcp_servers, client_ip
             )
         source: Final = _InstructionSource(allowed, version)
-        merged: Final = await source.resolve() if not defer_instructions else None
+        merged: Final = await source.resolve() if is_initialize and not defer_instructions else None
         scoped_server_name = None
         if scoped_server_endpoint and len(allowed) == 1:
             scoped_server: Final = allowed[0]
@@ -1515,13 +1536,8 @@ if MCP_AVAILABLE:
             raw_headers,
         )
 
-    def _get_session_id_from_scope(scope: Scope) -> str | None:
-        """
-        Extract mcp-session-id from ASGI scope headers.
-        Returns None if not present.
-        """
-        scope_headers: Final = _raw_header_pairs(scope)
-        for header_name, header_value in scope_headers:
+    def _session_id_from_headers(source: _RawHeaderPairsSource) -> str | None:
+        for header_name, header_value in _raw_header_pairs(source):
             name = header_name if isinstance(header_name, bytes) else header_name.encode()
             if name.lower() == b"mcp-session-id":
                 return header_value.decode() if isinstance(header_value, bytes) else str(header_value)
@@ -2665,6 +2681,7 @@ if MCP_AVAILABLE:
 
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through StreamableHTTP."""
+        started: bool = False  # rebind-ok: once headers leave we cannot send another status
         try:
             reject_disallowed_mcp_origin(StarletteRequest(scope))
             bad_version: Final = unsupported_protocol_version(scope)
@@ -2788,7 +2805,7 @@ if MCP_AVAILABLE:
             # - Has session ID → stateful (Claude Code, Cursor, VSCode)
             # - No session ID + initialize → stateful (so client gets mcp-session-id)
             # - No session ID + other → stateless (curl, Inspector, Notion)
-            session_id = _get_session_id_from_scope(scope)
+            session_id = _session_id_from_headers(scope)
 
             # Owner-binding: a live stateful session may only be driven by the
             # caller that created it. Reject mismatches with 403 so a leaked
@@ -2823,7 +2840,7 @@ if MCP_AVAILABLE:
                 if handled:
                     # Request was fully handled (e.g., DELETE on non-existent session)
                     return
-                session_id = _get_session_id_from_scope(scope)
+                session_id = _session_id_from_headers(scope)
 
             rejection: Final = await _preflight_streamable_http_modern_interaction(
                 peek=peek,
@@ -2977,16 +2994,6 @@ if MCP_AVAILABLE:
                 request_auth: Final = auth_user.user_api_key_auth
                 if use_stateful or (request_auth is not None and request_auth.mcp_passthrough_team_id is not None):
                     scope[_MCP_REQUEST_AUTH_SNAPSHOT] = copy(auth_user)
-                local_send = scope_response or send
-                if use_stateful and is_initialize:
-                    local_send = _wrap_send_with_stateful_session_auth_context(
-                        local_send,
-                        auth_user,
-                        _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip),
-                        _track_initialized_stateful_session,
-                        client_info=_extract_initialize_client_info(body),
-                    )
-
                 async with (
                     contextlib.nullcontext()
                     if defer_upstream_probes
@@ -2996,10 +3003,11 @@ if MCP_AVAILABLE:
                         _client_ip,
                         scoped_server_endpoint=scoped_server_endpoint,
                         is_initialize=is_initialize,
+                        defer_instructions=True,
                         allow_unusable_profiles=_jsonrpc_text_method(body.decode("utf-8", errors="replace"))
                         in {"tools/call", "tools/list"},
                     )
-                ):
+                ) as source:
                     if (
                         initialize_envelope is not None
                         and initialize_envelope.get("jsonrpc") == "2.0"
@@ -3016,7 +3024,31 @@ if MCP_AVAILABLE:
                             media_type="application/json",
                         )(scope, receive, send)
                         return
-                    await target_manager.handle_request(scope, receive, local_send)
+                    if source is not None:
+                        scope[_MCP_INSTRUCTION_SOURCE] = source
+                    local_send: Final = scope_response or send
+                    if use_stateful and is_initialize:
+
+                        async def send_initialization(message: Message) -> None:
+                            nonlocal started
+                            await local_send(message)
+                            if message["type"] == "http.response.start":
+                                started = True
+
+                        disconnected: Final = anyio.CancelScope()
+                        scope[_MCP_INITIALIZE_CANCEL] = disconnected
+                        async with _stateful_initialize_stream(
+                            disconnected,
+                            receive,
+                            send_initialization,
+                            auth_user,
+                            _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip),
+                            _track_initialized_stateful_session,
+                            client_info=_extract_initialize_client_info(body),
+                        ) as (initialize_receive, initialize_send):
+                            await target_manager.handle_request(scope, initialize_receive, initialize_send)
+                    else:
+                        await target_manager.handle_request(scope, receive, local_send)
                     if use_stateful and session_id and scope.get("method") == "DELETE":
                         _remove_stateful_session_tracking(session_id)
 
@@ -3058,6 +3090,8 @@ if MCP_AVAILABLE:
             # 500 that surfaces as a cancelled tool call.
             raise _proxy_exception_to_http_exception(e)
         except Exception as e:
+            if started:
+                raise
             verbose_logger.exception("Error handling MCP request: %s", e)
             # Try to send a graceful error response for non-HTTP exceptions
             try:
@@ -3403,33 +3437,69 @@ if MCP_AVAILABLE:
             client_ip=client_ip,
         )
 
-    def _wrap_send_with_stateful_session_auth_context(
+    async def _discard_unpublished_session(session_id: str) -> None:
+        transport: Final = _stateful_server_instances().pop(session_id, None)
+        _remove_stateful_session_tracking(session_id)
+        if transport is not None:
+            await asyncio.shield(transport.terminate())
+
+    @contextlib.asynccontextmanager
+    async def _stateful_initialize_stream(
+        disconnected: anyio.CancelScope,
+        receive: Receive,
         send: Send,
         auth_user: MCPAuthenticatedUser,
         owner_fingerprint: str,
         on_session_registered: Callable[[str], None] | None = None,
         client_info: Implementation | None = None,
-    ) -> Send:
+    ) -> AsyncGenerator[tuple[Receive, Send], None]:
+        pending_start: tuple[Message, str] | None = None  # rebind-ok: the SDK starts before it resolves instructions
+
+        async def wrapped_receive() -> Message:
+            message: Final = await receive()
+            if message["type"] == "http.disconnect":
+                disconnected.cancel()
+            return message
+
         async def wrapped_send(message: Message) -> None:
-            if message.get("type") == "http.response.start":
-                response_headers: Final = _raw_header_pairs(message)
-                for key, value in response_headers:
-                    header_name = key if isinstance(key, bytes) else str(key).encode()
-                    if header_name.lower() == b"mcp-session-id":
-                        session_id = value.decode() if isinstance(value, bytes) else str(value)
-                        if on_session_registered is not None:
-                            on_session_registered(session_id)
-                        auth_context_var.set(auth_user)
-                        _stateful_session_auth_contexts[session_id] = auth_user
-                        _stateful_session_auth_context_last_seen[session_id] = time.monotonic()
-                        _stateful_session_owners[session_id] = owner_fingerprint
-                        operations.global_mcp_server_manager.track_gateway_session(session_id)
-                        if client_info is not None:
-                            _stateful_session_client_info[session_id] = client_info
-                        break
+            nonlocal pending_start
+            if message.get("type") == "http.response.start" and (session_id := _session_id_from_headers(message)):
+                if message.get("status") == 200 and session_id not in _stateful_session_auth_contexts:
+                    pending_start = (message, session_id)
+                if on_session_registered is not None:
+                    on_session_registered(session_id)
+                auth_context_var.set(auth_user)
+                _stateful_session_auth_contexts[session_id] = auth_user
+                _stateful_session_auth_context_last_seen[session_id] = time.monotonic()
+                _stateful_session_owners[session_id] = owner_fingerprint
+                operations.global_mcp_server_manager.track_gateway_session(session_id)
+                if client_info is not None:
+                    _stateful_session_client_info[session_id] = client_info
+                if pending_start is not None:
+                    return
+            if pending_start is not None:
+                body: Final = message.get("body")
+                heartbeat: Final = (
+                    isinstance(body, bytes)
+                    and body.startswith(b":")
+                    and all(not line or line.startswith(b":") for line in body.splitlines())
+                )
+                if body == b"" or heartbeat:
+                    return
+                await send(pending_start[0])
+                pending_start = None  # rebind-ok: the client now owns the session ID
             await send(message)
 
-        return wrapped_send
+        try:
+            yield wrapped_receive, wrapped_send
+        finally:
+            if pending_start is not None:
+                await _discard_unpublished_session(pending_start[1])
+        if pending_start is not None:
+            if disconnected.cancel_called:
+                # The ASGI bridge also needs a terminal result before headers.
+                raise HTTPException(status_code=499, detail="Client disconnected during MCP initialization")
+            raise RuntimeError("MCP initialization ended without a response body")
 
     def get_auth_context() -> tuple[
         UserAPIKeyAuth | None,
