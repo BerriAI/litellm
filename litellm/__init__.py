@@ -298,6 +298,7 @@ predibase_key: Optional[str] = None
 huggingface_key: Optional[str] = None
 vertex_project: Optional[str] = None
 vertex_location: Optional[str] = None
+check_url_model_against_key_models: bool = True
 predibase_tenant_id: Optional[str] = None
 togetherai_api_key: Optional[str] = None
 cloudflare_api_key: Optional[str] = None
@@ -488,6 +489,7 @@ custom_prometheus_tags: List[str] = []
 prometheus_metrics_config: Optional[List] = None
 prometheus_exclude_metrics: Optional[List[str]] = None
 prometheus_exclude_labels: Optional[List[str]] = None
+prometheus_guardrail_action_include_labels: Optional[Sequence[str]] = None
 prometheus_emit_stream_label: bool = False
 prometheus_emit_input_sequence_length_label: bool = False
 prometheus_deployment_and_latency_caller_identity: Literal[
@@ -513,7 +515,6 @@ disable_add_prefix_to_prompt: bool = False  # used by anthropic, to disable addi
 disable_copilot_system_to_assistant: bool = False  # If false (default), converts all 'system' role messages to 'assistant' for GitHub Copilot compatibility. Set to true to disable this behavior.
 force_redis_hash_tag_grouping: bool = False
 public_mcp_servers: Optional[List[str]] = None
-public_mcp_hub_strict_whitelist: bool = True
 public_model_groups: Optional[List[str]] = None
 public_skills_index: bool = False
 public_agent_groups: Optional[List[str]] = None
@@ -1602,7 +1603,8 @@ from .exceptions import (
     ModelNotMappedError as ModelNotMappedError,
 )
 from .budget_manager import BudgetManager
-from .assistants.main import *
+from .types.llms.openai import *
+from .types.router import *
 from .batches.main import *
 from .images.main import *
 from .videos.main import *
@@ -2362,9 +2364,6 @@ if TYPE_CHECKING:
     )
     from .llms.inception.completion.transformation import (
         InceptionTextCompletionConfig as InceptionTextCompletionConfig,
-    )
-    from .llms.azure.azure import (
-        AzureOpenAIAssistantsAPIConfig as AzureOpenAIAssistantsAPIConfig,
     )
     from .llms.heroku.chat.transformation import HerokuChatConfig as HerokuChatConfig
     from .llms.cometapi.chat.transformation import CometAPIConfig as CometAPIConfig

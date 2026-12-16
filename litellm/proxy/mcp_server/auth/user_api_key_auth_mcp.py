@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Generic, Literal, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Final, Generic, Literal, ParamSpec, TypeAlias, TypeVar
 
 import jwt
 from fastapi import HTTPException
@@ -102,6 +102,7 @@ from litellm.repositories.table_repositories import (
 from litellm.rust_bridge._rust import RustAuth, RustAuthSettings
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
+from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -608,7 +609,7 @@ def _admission_failure_fallback(
         )
     ):
         verbose_logger.debug("MCP pass-through cold start: deferring admission to route 401 emitter")
-        return UserAPIKeyAuth()
+        return MCPUnsignedCaller()
     if _is_gateway_dcr_challenge_scope(
         route=request_route,
         mcp_servers=mcp_servers,
@@ -715,19 +716,27 @@ class CatalogEntitlements:
             self.user_permission_ids.cancel_pending()
             _catalog_entitlements.reset(token)
 
-    @staticmethod
-    @contextmanager
-    def without_snapshot() -> Generator[None]:
-        token: Final = _catalog_entitlements.set(None)
-        try:
-            yield
-        finally:
-            _catalog_entitlements.reset(token)
-
 
 _catalog_entitlements: Final[ContextVar[CatalogEntitlements | None]] = ContextVar(
     "mcp_catalog_entitlements", default=None
 )
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+# interface-ok: listing-only snapshot, shared by the MCP listing and /mcp/proxy lookup entry points
+def shares_entitlement_reads(function: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
+    """Read each entitlement row once for the whole call and share it, so a grant changed mid-call is not
+    seen. Wrap only listings and lookups whose results tools/call authorizes again, never a call path.
+    A failed read is not shared, and reads still pending are cancelled on exit."""
+
+    @functools.wraps(function)
+    async def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:  # kwargs-ok: preserves ParamSpec
+        with CatalogEntitlements().bind():
+            return await function(*args, **kwargs)
+
+    return wrapped
 
 
 class MCPRequestHandler:
@@ -847,7 +856,7 @@ class MCPRequestHandler:
             request_route: Final = get_request_route(request)
             # Only OAuth metadata routes registered under /.well-known/ are public.
             if request_route.startswith("/.well-known/"):
-                validated_user_api_key_auth = UserAPIKeyAuth()
+                validated_user_api_key_auth = MCPUnsignedCaller()  # rebind-ok: pre-existing rebinding
             elif (
                 has_explicit_litellm_key
                 and oauth2_headers
@@ -896,7 +905,7 @@ class MCPRequestHandler:
                 and not mcp_server_auth_headers
                 and not mcp_auth_header
             ):
-                validated_user_api_key_auth = UserAPIKeyAuth()
+                validated_user_api_key_auth = MCPUnsignedCaller()  # rebind-ok: pre-existing rebinding
             elif (
                 bridge_delegate_target := MCPRequestHandler._single_dcr_bridge_delegate_target(
                     path=request_route,
@@ -1152,6 +1161,7 @@ class MCPRequestHandler:
         """
         from litellm.proxy.mcp_server.mcp_server_manager import (
             global_mcp_server_manager,
+            has_upstream_auth_boundary,
         )
         from litellm.types.mcp import MCPAuth
 
@@ -1161,7 +1171,7 @@ class MCPRequestHandler:
 
         for name in target_names:
             server = global_mcp_server_manager.get_mcp_server_by_name(name, client_ip=client_ip)
-            if server is None or server.auth_type != MCPAuth.true_passthrough:
+            if server is None or server.auth_type != MCPAuth.true_passthrough or not has_upstream_auth_boundary(server):
                 return False
         return True
 
@@ -1291,7 +1301,7 @@ class MCPRequestHandler:
             allowed: Final = frozenset(await global_mcp_server_manager.get_allowed_mcp_servers(identity))
             if all(server.server_id in allowed for server in targets):
                 return identity.model_copy(update={"mcp_forwards_caller_authorization": True})
-        return UserAPIKeyAuth().model_copy(update={"mcp_forwards_caller_authorization": True})
+        return MCPUnsignedCaller().model_copy(update={"mcp_forwards_caller_authorization": True})
 
     @staticmethod
     def _single_dcr_bridge_delegate_target(
@@ -3756,6 +3766,10 @@ class MCPRequestHandler:
             return []
 
     @staticmethod
+    async def get_key_access_group_mcp_server_extras(user_api_key_auth: UserAPIKeyAuth) -> Sequence[str]:
+        return await MCPRequestHandler._get_key_access_group_mcp_server_extras(user_api_key_auth)
+
+    @staticmethod
     def _server_grants_with_group_scope(
         servers: AbstractSet[str],
         permission: LiteLLM_ObjectPermissionTable,
@@ -4134,13 +4148,12 @@ class MCPRequestHandler:
 
         # The org NAMES a permission; failing to read it is a KNOWN ceiling with unknown contents and
         # must not collapse into the None that means "no ceiling". Raising denies at every caller shape.
-        with CatalogEntitlements.without_snapshot() if user_api_key_auth.requires_fresh_policy else nullcontext():
-            return await MCPRequestHandler._load_named_object_permission(
-                principal=f"org {user_api_key_auth.org_id!r}",
-                object_permission_id=org_obj.object_permission_id,
-                prisma_client=prisma_client,
-                user_api_key_auth=user_api_key_auth,
-            )
+        return await MCPRequestHandler._load_named_object_permission(
+            principal=f"org {user_api_key_auth.org_id!r}",
+            object_permission_id=org_obj.object_permission_id,
+            prisma_client=prisma_client,
+            user_api_key_auth=user_api_key_auth,
+        )
 
     @staticmethod
     async def _get_allowed_mcp_servers_for_org(
