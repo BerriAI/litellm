@@ -516,9 +516,24 @@ class _ClientEventRoute(Enum):
     END_SESSION = auto()
 
 
+async def _refused_session_update(
+    client_ws: RealtimeClientWebSocket,
+    transformation_config: BedrockRealtimeConfig,
+    parsed_client_message: Mapping[str, JsonValue],
+) -> _ClientEventRoute | None:
+    """DROP for a session.update Bedrock Nova Sonic cannot take, END_SESSION once the client is gone, else None."""
+    rejection: Final = transformation_config.session_update_rejection(parsed_client_message)
+    if rejection is None:
+        return None
+    if await _reject_session_update(client_ws, parsed_client_message, rejection):
+        return _ClientEventRoute.DROP
+    return _ClientEventRoute.END_SESSION
+
+
 @dataclass(frozen=True, slots=True)
 class _ForwardClientEvent:
     message: str
+    event: Mapping[str, JsonValue]
 
 
 def _screened_role(guarded_item: RealtimeGuardedItem) -> str:
@@ -529,6 +544,22 @@ def _screened_role(guarded_item: RealtimeGuardedItem) -> str:
             return "system"
         case RealtimeMessageText():
             return "user"
+
+
+async def _apply_session_update(
+    client_ws: RealtimeClientWebSocket,
+    transformation_config: BedrockRealtimeConfig,
+    model: str,
+    logging_obj: LiteLLMLogging | None,
+    screened: _ForwardClientEvent,
+    forward_to_bedrock: Callable[[str], Awaitable[None]],
+) -> bool:
+    """Apply a screened session.update, or refuse one the started prompt cannot take; False means the client is gone."""
+    rejection: Final = transformation_config.locked_settings_rejection(screened.event)
+    if rejection is not None:
+        return await _reject_session_update(client_ws, screened.event, rejection)
+    await forward_to_bedrock(screened.message)
+    return await _ack_session_update(client_ws, transformation_config, model, logging_obj, screened.event)
 
 
 class BedrockRealtimeGuardrails:
@@ -589,14 +620,17 @@ class BedrockRealtimeGuardrails:
             self._drop_next_response_create = False
         guarded_item: Final = realtime_guarded_item(client_event)
         if guarded_item is None:
-            return _ForwardClientEvent(message)
+            return _ForwardClientEvent(message, client_event)
         held: Final = json.dumps(client_event)
         client_ws.scope[BEDROCK_REALTIME_PENDING_OPENING_MESSAGE_SCOPE_KEY] = held  # rebind-ok: replayed on fallback
         match await self._verdict(guarded_item.texts, _screened_role(guarded_item), GuardrailEventHooks.pre_call):
             case None:
-                return _ForwardClientEvent(message)
+                return _ForwardClientEvent(message, client_event)
             case RealtimeGuardrailRewrite(texts=texts):
-                return _ForwardClientEvent(json.dumps(rewritten_event(client_event, texts)))
+                rewritten: Final = _json_dict(
+                    _CLIENT_MESSAGE_ADAPTER.validate_python(rewritten_event(client_event, texts))
+                )
+                return _ForwardClientEvent(json.dumps(rewritten), rewritten)
             case RealtimeGuardrailBlock() as block:
                 return await self._route_blocked_item(block, guarded_item, client_ws, forward_to_bedrock, turn_limits)
             case _GuardrailUnavailable():
@@ -1017,28 +1051,26 @@ class BedrockRealtime(BaseAWSLLM):
                     verbose_proxy_logger.warning("Bedrock Realtime: dropped a client message that is not valid JSON")
                     continue
                 is_session_update = _json_str(parsed_client_message.get("type")) == "session.update"
-                if is_session_update:
-                    rejection = transformation_config.session_update_rejection(parsed_client_message)
-                    if rejection is not None:
-                        if not await _reject_session_update(client_ws, parsed_client_message, rejection):
-                            break
-                        continue
-
-                match await session_guardrails.screen_client_event(
+                refusal = (
+                    await _refused_session_update(client_ws, transformation_config, parsed_client_message)
+                    if is_session_update
+                    else None
+                )
+                match refusal or await session_guardrails.screen_client_event(
                     message, parsed_client_message, client_ws, forward_to_bedrock, turn_limits
                 ):
                     case _ClientEventRoute.END_SESSION:
                         break
                     case _ClientEventRoute.DROP:
                         continue
+                    case _ForwardClientEvent() as screened if is_session_update:
+                        if not await _apply_session_update(
+                            client_ws, transformation_config, model, logging_obj, screened, forward_to_bedrock
+                        ):
+                            break
                     case _ForwardClientEvent(message=forwarded):
                         if not await _refused_response_create(turn_limits, parsed_client_message, client_ws):
                             await forward_to_bedrock(forwarded)
-
-                if is_session_update and not await _ack_session_update(
-                    client_ws, transformation_config, model, logging_obj, parsed_client_message
-                ):
-                    break
             signals.input_closing.set()
         finally:
             if signals.output_failed.is_set():

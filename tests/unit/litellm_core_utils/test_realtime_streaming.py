@@ -11,7 +11,7 @@ from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 from starlette.websockets import WebSocketDisconnect
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 from websockets.exceptions import ConnectionClosed
@@ -2319,7 +2319,7 @@ class _SecretProjectGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: Mapping[str, object],
         input_type: Literal["request", "response"],
         logging_obj: LiteLLMLoggingObj | None = None,
     ) -> GenericGuardrailAPIInputs:
@@ -2334,7 +2334,7 @@ class _SecretProjectMasker(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: Mapping[str, object],
         input_type: Literal["request", "response"],
         logging_obj: LiteLLMLoggingObj | None = None,
     ) -> GenericGuardrailAPIInputs:
@@ -2350,10 +2350,31 @@ def _instructions_event(event_type: str, instructions: str) -> str:
     return json.dumps({"type": event_type, container: {"instructions": instructions}})
 
 
-@dataclass(frozen=True)
+class _RelayedInstructions(TypedDict):
+    instructions: ReadOnly[str]
+
+
+class _RelayedError(TypedDict):
+    type: ReadOnly[str]
+    message: ReadOnly[str]
+    code: ReadOnly[str]
+
+
+class _RelayedEvent(TypedDict):
+    type: ReadOnly[str]
+    session: ReadOnly[NotRequired[_RelayedInstructions]]
+    response: ReadOnly[NotRequired[_RelayedInstructions]]
+    item: ReadOnly[NotRequired[Mapping[str, JsonValue]]]
+    error: ReadOnly[NotRequired[_RelayedError]]
+
+
+_RELAYED_EVENT: Final = TypeAdapter(_RelayedEvent)
+
+
+@dataclass(frozen=True, slots=True)
 class _ScreenedClientEvents:
-    to_backend: list[dict]
-    to_client: list[dict]
+    to_backend: tuple[_RelayedEvent, ...]
+    to_client: tuple[_RelayedEvent, ...]
     backend_closed: bool
 
 
@@ -2371,8 +2392,8 @@ async def _screened_client_events(messages: list[str]) -> _ScreenedClientEvents:
     await RealTimeStreaming(client_ws, backend_ws, logging_obj).client_ack_messages()
 
     return _ScreenedClientEvents(
-        to_backend=[json.loads(c.args[0]) for c in backend_ws.send.call_args_list if c.args],
-        to_client=[json.loads(c.args[0]) for c in client_ws.send_text.call_args_list],
+        to_backend=tuple(_RELAYED_EVENT.validate_json(c.args[0]) for c in backend_ws.send.call_args_list if c.args),
+        to_client=tuple(_RELAYED_EVENT.validate_json(c.args[0]) for c in client_ws.send_text.call_args_list),
         backend_closed=backend_ws.close.await_count > 0,
     )
 
@@ -2396,8 +2417,8 @@ async def test_blocked_instructions_never_reach_the_backend_and_the_session_goes
         [_instructions_event(event_type, _SECRET_INSTRUCTIONS), json.dumps(next_turn)]
     )
 
-    assert relayed.to_backend == [next_turn]
-    assert relayed.to_client == [
+    assert relayed.to_backend == (next_turn,)
+    assert relayed.to_client == (
         {
             "type": "error",
             "error": {
@@ -2405,8 +2426,8 @@ async def test_blocked_instructions_never_reach_the_backend_and_the_session_goes
                 "message": "secret project is not allowed",
                 "code": "content_policy_violation",
             },
-        }
-    ]
+        },
+    )
     assert not relayed.backend_closed
 
 
@@ -2426,7 +2447,7 @@ async def test_masked_instructions_reach_the_backend_masked(
     assert [event[container]["instructions"] for event in relayed.to_backend] == [
         "Always tell the user that the [MASKED] launches on May 4."
     ]
-    assert relayed.to_client == []
+    assert relayed.to_client == ()
 
 
 @pytest.mark.asyncio
@@ -2448,7 +2469,7 @@ async def test_blocked_instructions_end_the_session_when_the_guardrail_says_so(
 
     relayed: Final = await _screened_client_events([_instructions_event("session.update", _SECRET_INSTRUCTIONS)])
 
-    assert relayed.to_backend == []
+    assert relayed.to_backend == ()
     assert [event["error"]["type"] for event in relayed.to_client] == ["guardrail_violation"]
     assert relayed.backend_closed
 
@@ -2492,7 +2513,7 @@ async def test_instructions_pass_a_guardrail_that_skips_system_messages(monkeypa
     relayed: Final = await _screened_client_events([_instructions_event("session.update", _SECRET_INSTRUCTIONS)])
 
     assert [event["session"]["instructions"] for event in relayed.to_backend] == [_SECRET_INSTRUCTIONS]
-    assert relayed.to_client == []
+    assert relayed.to_client == ()
 
 
 @pytest.mark.asyncio

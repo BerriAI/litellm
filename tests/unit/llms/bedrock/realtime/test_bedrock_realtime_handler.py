@@ -265,6 +265,11 @@ class GuardrailErrorUndeliveredClientWS(DisconnectingClientWS):
         await super().send_text(message)
 
 
+class GoneOnReplyClientWS(DisconnectingClientWS):
+    async def send_text(self, message: str) -> None:
+        raise RuntimeError("client disconnected")
+
+
 class ClosableClientWS:
     def __init__(self):
         self.closed = False
@@ -2192,6 +2197,43 @@ class TestBedrockRealtimeGuardrails:
 
         assert self._system_prompts(stream) == ["my secret is [MASKED]"]
         assert [event["type"] for event in self._client_events(client_ws)] == ["session.updated"]
+
+    @pytest.mark.asyncio
+    async def test_a_masked_session_update_repeated_after_the_prompt_starts_is_applied(
+        self, stub_aws_models: None
+    ) -> None:
+        guardrail: Final = MaskingGuardrail(
+            "hunter2", guardrail_name="mask_secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True
+        )
+        update: Final = self._session_update(self.BLOCKED_TEXT)
+
+        stream, client_ws = await self._forward_client(
+            [update, self._user_text(self.CLEAN_TEXT), update], guardrail, logging_obj=FakeLogging()
+        )
+
+        assert [event["type"] for event in self._client_events(client_ws)] == ["session.updated", "session.updated"]
+        assert self._system_prompts(stream) == ["my secret is [MASKED]"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "update",
+        [
+            json.dumps({"type": "session.update", "session": {"instructions": 5}}),
+            json.dumps({"type": "session.update", "session": {"instructions": "Be brief"}}),
+        ],
+        ids=["refused", "applied"],
+    )
+    async def test_a_client_gone_while_its_session_update_is_answered_gets_nothing_more_forwarded(
+        self, stub_aws_models: None, update: str
+    ) -> None:
+        stream, _ = await self._forward_client(
+            [update, self._user_text(self.CLEAN_TEXT)],
+            self._guardrail(),
+            client_ws_type=GoneOnReplyClientWS,
+            logging_obj=FakeLogging(),
+        )
+
+        assert self._text_inputs(stream) == []
 
     @pytest.mark.asyncio
     async def test_instructions_pass_a_guardrail_that_skips_system_messages(self, stub_aws_models: None) -> None:
