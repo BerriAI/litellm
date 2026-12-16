@@ -1,11 +1,15 @@
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias
 
-from typing_extensions import ReadOnly, Required, TypedDict, override
+from pydantic import ConfigDict, TypeAdapter
+from typing_extensions import NotRequired, ReadOnly, Required, TypedDict, override
 
-from .openai import ChatCompletionToolCallChunk
+from litellm.types.llms.base import LiteLLMBaseModel
+
+from .openai import ChatCompletionFileObjectFile, ChatCompletionImageUrlObject, ChatCompletionToolCallChunk
 
 
 class CachePointBlock(TypedDict, total=False):
@@ -13,13 +17,38 @@ class CachePointBlock(TypedDict, total=False):
     ttl: str
 
 
+class GuardrailConverseTextBlock(TypedDict, total=False):
+    text: str
+
+
+class GuardrailConverseContentBlock(TypedDict, total=False):
+    """Content block for selective guardrail evaluation in Bedrock Converse API"""
+
+    text: GuardrailConverseTextBlock
+
+
 class SystemContentBlock(TypedDict, total=False):
     text: str
     cachePoint: CachePointBlock
+    guardContent: ReadOnly[GuardrailConverseContentBlock]
 
 
-class SourceBlock(TypedDict):
-    bytes: str | None  # base 64 encoded string
+class S3Location(TypedDict):
+    uri: ReadOnly[str]
+    bucketOwner: NotRequired[ReadOnly[str]]
+
+
+class SourceBlock(TypedDict, total=False):
+    bytes: ReadOnly[str | None]  # base 64 encoded string
+    s3Location: ReadOnly[S3Location]
+
+
+class S3MediaImageUrlObject(ChatCompletionImageUrlObject, total=False):
+    bucket_owner: ReadOnly[object]
+
+
+class S3MediaFileObjectFile(ChatCompletionFileObjectFile, total=False):
+    bucket_owner: ReadOnly[object]
 
 
 BedrockImageTypes = Literal["png", "jpeg", "gif", "webp"]
@@ -64,6 +93,7 @@ class SearchResultBlock(TypedDict, total=False):
 class ToolResultContentBlock(TypedDict, total=False):
     image: ImageBlock
     document: DocumentBlock
+    video: ReadOnly[VideoBlock]
     searchResult: SearchResultBlock
     json: dict
     text: str
@@ -101,16 +131,6 @@ class BedrockConverseGptReasoningEffortBlock(TypedDict):
     effort: ReadOnly[str]
 
 
-class GuardrailConverseTextBlock(TypedDict, total=False):
-    text: str
-
-
-class GuardrailConverseContentBlock(TypedDict, total=False):
-    """Content block for selective guardrail evaluation in Bedrock Converse API"""
-
-    text: GuardrailConverseTextBlock
-
-
 class CitationWebLocationBlock(TypedDict, total=False):
     """
     Web location block for Nova grounding citations.
@@ -125,8 +145,9 @@ class CitationWebLocationBlock(TypedDict, total=False):
 
 class CitationSearchResultLocationBlock(TypedDict, total=False):
     """
-    Character span of a Nova grounding citation within the cited content,
-    plus the index of the search result it refers to.
+    Which search result a citation points to (searchResultIndex) and the range of that
+    result's content array it cites (start inclusive, end exclusive). These are not
+    character offsets into the generated answer.
     """
 
     start: int
@@ -200,6 +221,7 @@ class ContentBlock(TypedDict, total=False):
     image: ImageBlock
     video: VideoBlock
     document: DocumentBlock
+    searchResult: ReadOnly[SearchResultBlock]
     toolResult: ToolResultBlock
     toolUse: ToolUseBlock
     cachePoint: CachePointBlock
@@ -231,7 +253,7 @@ class CacheDetailBlock(TypedDict):
 class ConverseTokenUsageBlock(TypedDict, total=False):
     inputTokens: Required[ReadOnly[int]]
     outputTokens: Required[ReadOnly[int]]
-    totalTokens: Required[ReadOnly[int]]
+    totalTokens: ReadOnly[int]
     cacheReadInputTokenCount: ReadOnly[int]
     cacheReadInputTokens: ReadOnly[int]
     cacheWriteInputTokenCount: ReadOnly[int]
@@ -240,7 +262,7 @@ class ConverseTokenUsageBlock(TypedDict, total=False):
 
 
 class ServiceTierBlock(TypedDict):
-    type: Literal["priority", "default", "flex"]
+    type: ReadOnly[Literal["priority", "default", "flex", "reserved"]]
 
 
 class ConverseResponseBlock(TypedDict, total=False):
@@ -252,11 +274,17 @@ class ConverseResponseBlock(TypedDict, total=False):
     serviceTier: ServiceTierBlock  # Optional - only present when serviceTier was sent in request
 
 
-class ToolJsonSchemaBlock(TypedDict, total=False):
-    type: Literal["object"]
-    properties: dict
-    required: list[str]
-    additionalProperties: bool
+ToolJsonSchemaBlock: Final = TypedDict(
+    "ToolJsonSchemaBlock",
+    {
+        "type": ReadOnly[Literal["object"]],
+        "properties": ReadOnly[dict],
+        "required": ReadOnly[list[str]],
+        "additionalProperties": ReadOnly[bool],
+        "$defs": ReadOnly[Mapping[str, object]],
+    },
+    total=False,
+)
 
 
 class ToolInputSchemaBlock(TypedDict):
@@ -301,14 +329,21 @@ class BedrockToolSpec(dict):
         strict: bool | None,
         supports_strict_tools: bool,
     ) -> None:
+        additional_properties: Final = parameters.get("additionalProperties")
+        defs: Final = parameters.get("$defs")
+        strict_fields: Final[ToolJsonSchemaBlock] = (
+            {"additionalProperties": additional_properties}
+            if supports_strict_tools and additional_properties is not None
+            else {}
+        )
+        defs_fields: Final[ToolJsonSchemaBlock] = {"$defs": defs} if isinstance(defs, dict) else {}
         json_schema: Final[ToolJsonSchemaBlock] = {
             "type": parameters["type"],
             "properties": parameters.get("properties", {}),
             "required": parameters.get("required", []),
+            **strict_fields,
+            **defs_fields,
         }
-        additional_properties: Final = parameters.get("additionalProperties")
-        if supports_strict_tools and additional_properties is not None:
-            json_schema["additionalProperties"] = additional_properties
 
         tool_spec: Final[ToolSpecBlock] = {
             "inputSchema": {"json": json_schema},
@@ -367,17 +402,18 @@ class ContentBlockStartEvent(TypedDict, total=False):
 class ContentBlockDeltaEvent(TypedDict, total=False):
     """
     Either 'text' or 'toolUse' will be specified for Converse API streaming response.
-    May also include 'citationsContent' when Nova grounding is enabled.
+    A cited content block streams one 'citation' delta per citation alongside the block's 'text' deltas.
     """
 
     text: str
     toolUse: ToolBlockDeltaEvent
     reasoningContent: BedrockConverseReasoningContentBlockDelta
     citationsContent: CitationsContentBlock
+    citation: ReadOnly[CitationReferenceBlock]
 
 
 class PerformanceConfigBlock(TypedDict):
-    latency: Literal["optimized", "throughput"]
+    latency: Literal["standard", "optimized"]
 
 
 class JsonSchemaDefinition(TypedDict, total=False):
@@ -450,6 +486,9 @@ class Document(TypedDict):
     snippet: str
 
 
+_DECODED_JSON: Final = TypeAdapter(object)
+
+
 class ServerSentEvent:
     def __init__(
         self,
@@ -483,8 +522,8 @@ class ServerSentEvent:
     def data(self) -> str:
         return self._data
 
-    def json(self) -> Any:
-        return json.loads(self.data)
+    def json(self) -> object:
+        return _DECODED_JSON.validate_python(json.loads(self.data))
 
     @override
     def __repr__(self) -> str:
@@ -501,6 +540,8 @@ class CohereEmbeddingRequest(TypedDict, total=False):
     truncate: Literal["NONE", "START", "END"]
     embedding_types: Literal["float", "int8", "uint8", "binary", "ubinary"]
     output_dimension: int
+    max_tokens: ReadOnly[int]
+    priority: ReadOnly[int]
 
 
 class CohereEmbeddingRequestWithModel(CohereEmbeddingRequest):
@@ -557,7 +598,6 @@ class AmazonTitanMultimodalEmbeddingResponse(TypedDict):
     message: str  # Specifies any errors that occur during generation.
 
 
-# TwelveLabs Marengo Embed types
 TWELVELABS_EMBEDDING_INPUT_TYPES = Literal["text", "image", "video", "audio"]
 TWELVELABS_EMBEDDING_OPTIONS = Literal["visual-text", "visual-image", "audio"]
 
@@ -890,105 +930,13 @@ class AmazonTitanTextToImageParams(TypedDict, total=False):
     negativeText: str
 
 
-class AmazonNovaCanvasRequestBase(TypedDict, total=False):
-    """
-    Base class for Amazon Nova Canvas API requests
-    """
-
-
-class AmazonNovaCanvasImageGenerationConfig(TypedDict, total=False):
-    """
-    Config for Amazon Nova Canvas Text to Image API
-
-    Ref: https://docs.aws.amazon.com/nova/latest/userguide/image-gen-req-resp-structure.html
-    """
-
+class AmazonTitanImageGenerationConfigBody(TypedDict, total=False):
     cfgScale: int
     seed: int
     quality: Literal["standard", "premium"]
     width: int
     height: int
     numberOfImages: int
-
-
-class AmazonNovaCanvasTextToImageParams(TypedDict, total=False):
-    """
-    Params for Amazon Nova Canvas Text to Image API
-    """
-
-    text: str
-    negativeText: str
-    controlStrength: float
-    controlMode: Literal["CANNY_EDIT", "SEGMENTATION"]
-    conditionImage: str
-
-
-class AmazonNovaCanvasTextToImageRequest(AmazonNovaCanvasRequestBase, TypedDict, total=False):
-    """
-    Request for Amazon Nova Canvas Text to Image API
-
-    Ref: https://docs.aws.amazon.com/nova/latest/userguide/image-gen-req-resp-structure.html
-    """
-
-    textToImageParams: AmazonNovaCanvasTextToImageParams
-    taskType: Literal["TEXT_IMAGE"]
-    imageGenerationConfig: AmazonNovaCanvasImageGenerationConfig
-
-
-class AmazonNovaCanvasColorGuidedGenerationParams(TypedDict, total=False):
-    """
-    Params for Amazon Nova Canvas Color Guided Generation API
-    """
-
-    colors: list[str]
-    referenceImage: str
-    text: str
-    negativeText: str
-
-
-class AmazonNovaCanvasColorGuidedRequest(AmazonNovaCanvasRequestBase, TypedDict, total=False):
-    """
-    Request for Amazon Nova Canvas Color Guided Generation API
-
-    Ref: https://docs.aws.amazon.com/nova/latest/userguide/image-gen-req-resp-structure.html
-    """
-
-    taskType: Literal["COLOR_GUIDED_GENERATION"]
-    colorGuidedGenerationParams: AmazonNovaCanvasColorGuidedGenerationParams
-    imageGenerationConfig: AmazonNovaCanvasImageGenerationConfig
-
-
-class AmazonNovaCanvasTextToImageResponse(TypedDict, total=False):
-    """
-    Response for Amazon Nova Canvas Text to Image API
-
-    Ref: https://docs.aws.amazon.com/nova/latest/userguide/image-gen-req-resp-structure.html
-    """
-
-    images: list[str]
-
-
-class AmazonNovaCanvasInpaintingParams(TypedDict, total=False):
-    """
-    Params for Amazon Nova Canvas Inpainting API
-    """
-
-    text: str
-    maskImage: str
-    inputImage: str
-    negativeText: str
-
-
-class AmazonNovaCanvasInpaintingRequest(AmazonNovaCanvasRequestBase, TypedDict, total=False):
-    """
-    Request for Amazon Nova Canvas Inpainting API
-
-    Ref: https://docs.aws.amazon.com/nova/latest/userguide/image-gen-req-resp-structure.html
-    """
-
-    taskType: Literal["INPAINTING"]
-    inpaintingParams: AmazonNovaCanvasInpaintingParams
-    imageGenerationConfig: AmazonNovaCanvasImageGenerationConfig
 
 
 class AmazonTitanImageGenerationRequestBody(TypedDict, total=False):
@@ -998,7 +946,7 @@ class AmazonTitanImageGenerationRequestBody(TypedDict, total=False):
 
     taskType: Literal["TEXT_IMAGE", "COLOR_GUIDED_GENERATION", "INPAINTING"]
     textToImageParams: AmazonTitanTextToImageParams
-    imageGenerationConfig: AmazonNovaCanvasImageGenerationConfig
+    imageGenerationConfig: AmazonTitanImageGenerationConfigBody
 
 
 if TYPE_CHECKING:
@@ -1007,13 +955,21 @@ else:
     AWSPreparedRequest = Any
 
 
+@dataclass(frozen=True)
+class BearerPreparedRequest:
+    method: str
+    url: str
+    headers: Mapping[str, str]
+    body: bytes
+
+
 class BedrockPreparedRequest(TypedDict):
     """
     Internal/Helper class for preparing the request for bedrock image generation
     """
 
     endpoint_url: str
-    prepped: AWSPreparedRequest
+    prepped: AWSPreparedRequest | BearerPreparedRequest
     body: bytes
     data: dict
 
@@ -1081,6 +1037,7 @@ class BedrockS3InputDataConfig(TypedDict):
     """S3 input data configuration for Bedrock batch jobs."""
 
     s3Uri: str
+    s3BucketOwner: NotRequired[ReadOnly[str]]
 
 
 class BedrockInputDataConfig(TypedDict):
@@ -1094,6 +1051,7 @@ class BedrockS3OutputDataConfig(TypedDict, total=False):
 
     s3Uri: str
     s3EncryptionKeyId: str | None
+    s3BucketOwner: ReadOnly[str]
 
 
 class BedrockOutputDataConfig(TypedDict):
@@ -1110,6 +1068,26 @@ class BedrockTag(TypedDict):
 class AwsSessionTag(TypedDict):
     Key: str  # writable-ok: boto3's STS stubs type assume_role Tags as writable TagTypeDef, which rejects ReadOnly
     Value: str  # writable-ok: boto3's STS stubs type assume_role Tags as writable TagTypeDef, which rejects ReadOnly
+
+
+class AwsAuthParams(LiteLLMBaseModel):
+    """Every credential-shaped aws_* param BaseAWSLLM.get_credentials accepts; region is resolved separately."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    aws_access_key_id: str | None = None
+    aws_secret_access_key: str | None = None
+    aws_session_token: str | None = None
+    aws_session_name: str | None = None
+    aws_profile_name: str | None = None
+    aws_role_name: str | None = None
+    aws_web_identity_token: str | None = None
+    aws_sts_endpoint: str | None = None
+    aws_external_id: str | None = None
+    aws_session_tags: object = None
+
+
+AWS_AUTH_PARAM_KEYS: Final[tuple[str, ...]] = tuple(AwsAuthParams.model_fields)
 
 
 class BedrockCreateBatchRequest(TypedDict, total=False):
@@ -1215,6 +1193,7 @@ class BedrockInvokeAnthropicMessagesRequest(TypedDict, total=False):
     thinking: dict
     metadata: dict
     output_config: dict
+    safeguards: list
 
     # `context_management` is allowed for Bedrock InvokeModel only when it
     # carries `compact_20260112` edits paired with the `compact-2026-01-12`
@@ -1222,6 +1201,13 @@ class BedrockInvokeAnthropicMessagesRequest(TypedDict, total=False):
     # supported subset and strips the field entirely when nothing remains, so
     # other edit types (e.g. `clear_thinking_20251015`) never reach Bedrock.
     context_management: dict
+
+    # `compaction` ({"type": "summarize", "instructions"?: str}) is the
+    # `compact-2026-09-04` beta: one summarization call that returns a single
+    # signed compaction block. Bedrock rejects it together with
+    # `context_management`. Ref:
+    # https://docs.aws.amazon.com/bedrock/latest/userguide/claude-messages-compaction.html
+    compaction: ReadOnly[Mapping[str, object]]
 
 
 class BedrockBatchRecordKind(Enum):

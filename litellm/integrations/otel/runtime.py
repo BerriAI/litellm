@@ -7,14 +7,33 @@ V2 is not the active logger — so a call site can wrap a request phase or seed
 identity unconditionally.
 """
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from functools import cache
-from typing import Any, Final
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Mapping
+from contextlib import AbstractContextManager, contextmanager
+from functools import cache, wraps
+from typing import TYPE_CHECKING, Final, ParamSpec, TypeAlias, TypeVar
+
+if TYPE_CHECKING:
+    from opentelemetry.trace import Span
+
+PhaseEventAttributes: TypeAlias = Mapping[str, str | int]
+PhaseAttributes: TypeAlias = Mapping[str, str | int | float | bool]
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
 
 
 @cache
-def _otel_runtime() -> "tuple[Callable[[str], Any], Callable[..., None]] | None":
+def _otel_runtime() -> (
+    tuple[
+        Callable[[str], AbstractContextManager[Span | None]],
+        Callable[..., None],
+        Callable[[str, PhaseEventAttributes | None], None],
+        Callable[[PhaseAttributes], None],
+        Callable[[str, float | None, Span | None, bool], AbstractContextManager[None]],
+    ]
+    | None
+):
     """Resolve the SDK-backed hooks once and cache the outcome, absence included.
 
     CPython never caches a failed import, so without this memoization every call
@@ -25,11 +44,41 @@ def _otel_runtime() -> "tuple[Callable[[str], Any], Callable[..., None]] | None"
         from litellm.integrations.otel import logger
     except Exception:
         return None
-    return (logger.phase_span, logger.seed_request_identity)
+    return (
+        logger.phase_span,
+        logger.seed_request_identity,
+        logger.phase_event,
+        logger.phase_attributes,
+        logger.background_job_span,
+    )
 
 
 @contextmanager
-def phase_span(name: str) -> "Iterator[Any]":
+def background_job_span(
+    name: str, *, start_time: float | None = None, parent: Span | None = None, detached: bool = False
+) -> Generator[None]:
+    runtime: Final = _otel_runtime()
+    if runtime is None:
+        yield
+        return
+    with runtime[4](name, start_time, parent, detached):
+        yield
+
+
+def traced_background_job(name: str, job: Callable[_P, Awaitable[_T]]) -> Callable[_P, Coroutine[object, object, _T]]:
+    @wraps(job)
+    async def run(
+        *args: _P.args,
+        **kwargs: _P.kwargs,  # kwargs-ok: ParamSpec forwards the wrapped job's signature
+    ) -> _T:
+        with background_job_span(name):
+            return await job(*args, **kwargs)
+
+    return run
+
+
+@contextmanager
+def phase_span(name: str) -> Generator[Span | None]:
     """Run a request phase inside a live active span so its DB/service calls nest.
 
     Yields ``None`` (a plain no-op) when the OTel SDK is unavailable or V2 is not
@@ -43,9 +92,24 @@ def phase_span(name: str) -> "Iterator[Any]":
         yield span
 
 
-def seed_request_identity(user_api_key_dict: Any, model: Any = None) -> None:
-    """Seed request-identity Baggage at the auth boundary (no-op without V2)."""
+def phase_event(name: str, attributes: PhaseEventAttributes | None = None) -> None:
+    """Mark a point in the request on its span (no-op without V2)."""
     runtime: Final = _otel_runtime()
     if runtime is None:
         return
-    runtime[1](user_api_key_dict, model=model)
+    runtime[2](name, attributes)
+
+
+def seed_request_identity(user_api_key_dict: object, model: object = None, request_data: object = None) -> None:
+    """Seed request-identity Baggage (no-op without V2)."""
+    runtime: Final = _otel_runtime()
+    if runtime is None:
+        return
+    runtime[1](user_api_key_dict, model=model, request_data=request_data)
+
+
+def phase_attributes(attributes: PhaseAttributes) -> None:
+    runtime: Final = _otel_runtime()
+    if runtime is None:
+        return
+    runtime[3](attributes)

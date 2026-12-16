@@ -5,7 +5,7 @@ Anthropic Skills API endpoints - /v1/skills
 from types import MappingProxyType
 from typing import Annotated, Final
 
-import orjson
+import meteorjson
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
@@ -25,6 +25,7 @@ from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessin
 from litellm.proxy.common_utils.http_parsing_utils import (
     convert_upload_files_to_file_data,
     get_form_data,
+    read_json_route_body,
 )
 from litellm.types.llms.anthropic_skills import (
     DeleteSkillResponse,
@@ -66,7 +67,7 @@ async def _search_skills(
     to_response: Final = LiteLLMSkillsTransformationHandler().db_skill_to_response
     match outcome:
         case SkillSearchHits(hits):
-            skills: Final = [  # mutable-ok: ListSkillsResponse.data requires list[Skill]; never mutated after
+            skills: Final = [
                 to_response(hit.skill).model_copy(update=MappingProxyType({"search_score": hit.score})) for hit in hits
             ]
             return ListSkillsResponse(data=skills, has_more=False, next_page=None)
@@ -170,7 +171,7 @@ async def create_skill(
             version=version,
         )
     except Exception as e:
-        raise await processor._handle_llm_api_exception(
+        raise await processor.handle_llm_api_exception(
             e=e,
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
@@ -258,8 +259,8 @@ async def list_skills(
     )
 
     # Read request body
-    body: Final = await request.body()
-    data: Final = orjson.loads(body) if body else {}
+    body: Final = await read_json_route_body(request)
+    data: Final = meteorjson.loads(body) if body else {}
 
     # Use query params if not in body
     if "limit" not in data and limit is not None:
@@ -300,7 +301,7 @@ async def list_skills(
             version=version,
         )
     except Exception as e:
-        raise await processor._handle_llm_api_exception(
+        raise await processor.handle_llm_api_exception(
             e=e,
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
@@ -360,8 +361,8 @@ async def get_skill(
     )
 
     # Read request body
-    body: Final = await request.body()
-    data: Final = orjson.loads(body) if body else {}
+    body: Final = await read_json_route_body(request)
+    data: Final = meteorjson.loads(body) if body else {}
 
     # Set skill_id from path parameter
     data["skill_id"] = skill_id
@@ -397,7 +398,7 @@ async def get_skill(
             version=version,
         )
     except Exception as e:
-        raise await processor._handle_llm_api_exception(
+        raise await processor.handle_llm_api_exception(
             e=e,
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
@@ -459,8 +460,8 @@ async def delete_skill(
     )
 
     # Read request body
-    body: Final = await request.body()
-    data: Final = orjson.loads(body) if body else {}
+    body: Final = await read_json_route_body(request)
+    data: Final = meteorjson.loads(body) if body else {}
 
     # Set skill_id from path parameter
     data["skill_id"] = skill_id
@@ -496,7 +497,7 @@ async def delete_skill(
             version=version,
         )
     except Exception as e:
-        raise await processor._handle_llm_api_exception(
+        raise await processor.handle_llm_api_exception(
             e=e,
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,

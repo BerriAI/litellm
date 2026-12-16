@@ -1,12 +1,15 @@
 import copy
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
+from functools import partial
+from itertools import chain
 from string import Formatter
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
 from fastapi import HTTPException
+from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -19,6 +22,8 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_skip_tool_message_for_guardrail,
     filter_messages_by_skip_flags,
     merge_guardrailed_scoped_messages,
+    stream_item_field,
+    stream_item_items,
 )
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
@@ -30,15 +35,25 @@ from litellm.proxy.guardrails._content_utils import (
     build_inspection_messages,
     has_non_string_content,
 )
+from litellm.responses.litellm_completion_transformation.reasoning_items import (
+    thinking_block_texts,
+    with_thinking_text,
+)
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.guardrails import GuardrailEventHooks, LitellmParams
-from litellm.types.llms.openai import AllMessageValues
+from litellm.types.llms.openai import AllMessageValues, ResponsesAPIResponse
 from litellm.types.proxy.guardrails.guardrail_hooks.lakera_ai_v2 import (
     LakeraAIBreakdownItem,
     LakeraAIRequest,
     LakeraAIResponse,
 )
 from litellm.types.utils import CallTypesLiteral, GuardrailStatus, ModelResponse
+
+if TYPE_CHECKING:
+    from litellm.types.utils import LLMResponseTypes
+
+
+_DECODED_JSON: Final = TypeAdapter(object)
 
 _DETECTOR_CATEGORY_PHRASES: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -126,12 +141,12 @@ def _apply_redacted_messages_back_preserving_fields(
     Responses-API ``input`` string, with no chat messages to merge into)."""
     original_messages: Final = data.get("messages")
     if not isinstance(original_messages, list):
-        redacted_list: Final = list(redacted_messages)  # mutable-ok: apply_redacted_messages_back requires a list
+        redacted_list: Final = list(redacted_messages)
         apply_redacted_messages_back(data, redacted_list)
         return
     scope_indices: Final = _pre_masking_scope_indices(guardrail, original_messages)
     guardrailed_scoped: Final = tuple(
-        {  # mutable-ok: fresh dict per iteration, not stored beyond this comprehension
+        {
             **original_messages[original_idx],
             "content": redacted["content"],
         }
@@ -225,14 +240,66 @@ def _build_lakera_inspection_messages(data: Mapping[str, object]) -> Sequence[Ma
     would have silently mishandled a PII/redaction hit found there."""
     instructions: Final = data.get("instructions")
     leading: Final[Sequence[Mapping[str, str]]] = (
-        [{"role": "system", "content": instructions}]  # mutable-ok: fresh list/dict, not stored
-        if isinstance(instructions, str) and instructions
-        else []  # mutable-ok: fresh empty list, not stored
+        [{"role": "system", "content": instructions}] if isinstance(instructions, str) and instructions else []
     )
-    return [  # mutable-ok: fresh list, not stored
+    return [
         *leading,
-        *build_inspection_messages(dict(data)),  # mutable-ok: fresh shallow copy for the dict[str, Any] param
+        *build_inspection_messages(dict(data)),
     ]
+
+
+_NativeText: TypeAlias = tuple[Callable[[object], None], str]
+
+
+def _write_field(block: object, field: str, text: object) -> None:
+    if isinstance(block, dict):
+        block[field] = text  # rebind-ok: masking rewrites the served response's text block in place
+        return
+    setattr(block, field, text)
+
+
+def _write_thinking_text(item: object, block_index: int, text: object) -> None:
+    encrypted_content: Final = stream_item_field(item, "encrypted_content")
+    if isinstance(encrypted_content, str) and isinstance(text, str):
+        _write_field(item, "encrypted_content", with_thinking_text(encrypted_content, block_index, text))
+
+
+def _present_texts(blocks: Sequence[object], field: str) -> tuple[_NativeText, ...]:
+    texts: Final = tuple((block, stream_item_field(block, field)) for block in blocks)
+    return tuple((partial(_write_field, block, field), text) for block, text in texts if isinstance(text, str) and text)
+
+
+def _text_blocks(container: object, text_type: str) -> tuple[_NativeText, ...]:
+    blocks: Final = stream_item_items(container, "content")
+    return _present_texts(tuple(block for block in blocks if stream_item_field(block, "type") == text_type), "text")
+
+
+def _thinking_texts(item: object) -> tuple[_NativeText, ...]:
+    texts: Final = thinking_block_texts(stream_item_field(item, "encrypted_content"))
+    return tuple((partial(_write_thinking_text, item, index), text) for index, text in texts.items())
+
+
+def _output_item_text_blocks(item: object) -> tuple[_NativeText, ...]:
+    if stream_item_field(item, "type") == "reasoning":
+        parts: Final = (*stream_item_items(item, "summary"), *stream_item_items(item, "content"))
+        return (*_present_texts(parts, "text"), *_thinking_texts(item))
+    return _text_blocks(item, "output_text")
+
+
+def _native_output_text_blocks(response: object) -> tuple[_NativeText, ...] | None:
+    if isinstance(response, ResponsesAPIResponse) or stream_item_field(response, "object") == "response":
+        output: Final = stream_item_items(response, "output")
+        item_texts: Final = tuple(chain.from_iterable(_output_item_text_blocks(item) for item in output))
+        provider_fields: Final = stream_item_field(response, "provider_specific_fields")
+        return (*item_texts, *_present_texts(stream_item_items(provider_fields, "thinking_blocks"), "thinking"))
+    if stream_item_field(response, "type") == "message":
+        return _text_blocks(response, "text")
+    return None
+
+
+def _write_choice_text(response: ModelResponse, choice_index: int, text: object) -> None:
+    if isinstance(text, str):
+        response.choices[choice_index].message.content = text  # rebind-ok: masking edits the served reply in place
 
 
 class LakeraAIGuardrail(CustomGuardrail):
@@ -253,7 +320,7 @@ class LakeraAIGuardrail(CustomGuardrail):
         breakdown: bool | None = True,
         metadata: dict | None = None,
         dev_info: bool | None = True,
-        on_flagged: Literal["block", "monitor", "inject_system_message"] | None = "block",
+        on_flagged: Literal["block", "mask", "monitor", "inject_system_message"] | None = "block",
         skip_system_message_in_guardrail: bool | None = None,
         skip_tool_message_in_guardrail: bool | None = None,
         advisory_system_message: str | None = None,
@@ -261,9 +328,6 @@ class LakeraAIGuardrail(CustomGuardrail):
     ):
         """
         Initialize the LakeraAIGuardrail class.
-
-        This guardrail only supports the chat completions endpoint (/v1/chat/completions).
-        It is not supported for the Responses API, /v1/messages, MCP, A2A, or other endpoints.
 
         This calls: https://api.lakera.ai/v2/guard
 
@@ -276,7 +340,7 @@ class LakeraAIGuardrail(CustomGuardrail):
             metadata: Optional[Dict] = None,
             dev_info: Optional[bool] = True,
             on_flagged: Optional[str] = "block", Action to take when content is flagged:
-                "block", "monitor", or "inject_system_message"
+                "block", "mask", "monitor", or "inject_system_message"
             skip_system_message_in_guardrail: Optional[bool] = None,
             skip_tool_message_in_guardrail: Optional[bool] = None,
             advisory_system_message: Optional[str] = None, custom advisory message template
@@ -359,6 +423,11 @@ class LakeraAIGuardrail(CustomGuardrail):
                 "only happen when Lakera's response carries both the violation breakdown and the "
                 "payload location data. Without them, PII would be forwarded to the model unredacted."
             )
+        if on_flagged == "mask" and not (payload and breakdown):
+            raise ValueError(
+                "on_flagged='mask' requires payload=True and breakdown=True: masking needs Lakera's violation "
+                "breakdown and payload location data. Without them, PII would be forwarded to the model unredacted."
+            )
 
     def _build_advisory_message(self, lakera_response: LakeraAIResponse | None) -> str:
         """Format the advisory message shown to the LLM when on_flagged='inject_system_message'."""
@@ -374,9 +443,9 @@ class LakeraAIGuardrail(CustomGuardrail):
     async def call_v2_guard(
         self,
         messages: Sequence[AllMessageValues],
-        request_data: dict,
+        request_data: dict[str, object],
         event_type: GuardrailEventHooks,
-    ) -> tuple[LakeraAIResponse, dict]:
+    ) -> tuple[LakeraAIResponse, dict[str, int]]:
         """
         Call the Lakera AI v2 guard API.
         """
@@ -384,8 +453,8 @@ class LakeraAIGuardrail(CustomGuardrail):
         exception_str: str = ""
         start_time: Final[datetime] = datetime.now()
         lakera_response: LakeraAIResponse | None = None
-        request: dict = {}
-        masked_entity_count: Final[dict] = {}
+        request: dict[str, object] = {}
+        masked_entity_count: Final[dict[str, int]] = {}
         try:
             request = dict(
                 LakeraAIRequest(
@@ -402,9 +471,13 @@ class LakeraAIGuardrail(CustomGuardrail):
                 url=f"{self.api_base}/v2/guard",
                 headers={"Authorization": f"Bearer {self.lakera_api_key}"},
                 json=request,
+                timeout=self.timeout,
             )
-            verbose_proxy_logger.debug("Lakera AI v2 guard response: %s", response.json())
-            lakera_response = LakeraAIResponse(**response.json())
+            verbose_proxy_logger.debug(
+                "Lakera AI v2 guard response: %s", _DECODED_JSON.validate_python(response.json())
+            )
+            decoded_response: Final[LakeraAIResponse] = response.json()
+            lakera_response = LakeraAIResponse(**decoded_response)
             return lakera_response, masked_entity_count
         except Exception as e:
             status = "guardrail_failed_to_respond"
@@ -414,7 +487,7 @@ class LakeraAIGuardrail(CustomGuardrail):
             ####################################################
             # Create Guardrail Trace for logging on Langfuse, Datadog, etc.
             ####################################################
-            guardrail_json_response: Exception | str | dict | list[dict] = {}
+            guardrail_json_response: Exception | str | dict[str, object] | list[dict[str, object]] = {}
             if status == "success":
                 copy_lakera_response_dict: Final = dict(copy.deepcopy(lakera_response)) if lakera_response else {}
                 # payload contains PII, we don't want to log it
@@ -437,7 +510,7 @@ class LakeraAIGuardrail(CustomGuardrail):
         self,
         messages: Sequence[AllMessageValues],
         lakera_response: LakeraAIResponse | None,
-        masked_entity_count: dict,
+        masked_entity_count: dict[str, int],
     ) -> Sequence[AllMessageValues]:
         """
         Return a copy of messages with any detected PII replaced by
@@ -522,9 +595,9 @@ class LakeraAIGuardrail(CustomGuardrail):
         self,
         user_api_key_dict: UserAPIKeyAuth,
         cache: litellm.DualCache,
-        data: dict,
+        data: dict[str, object],
         call_type: CallTypesLiteral,
-    ) -> Exception | str | dict | None:
+    ) -> Exception | str | dict[str, object] | None:
         from litellm.proxy.common_utils.callback_utils import (
             add_guardrail_to_applied_guardrails_header,
         )
@@ -583,11 +656,7 @@ class LakeraAIGuardrail(CustomGuardrail):
         #########################################################
         if lakera_guardrail_response.get("flagged") is True:
             is_pii_only_violation: Final = self._is_only_pii_violation(lakera_guardrail_response)
-            # PII-only violations get masked in place regardless of on_flagged: there's
-            # no reason to expose raw PII to satisfy an advisory note, and masking is
-            # strictly safer than either blocking or appending an advisory message next
-            # to unredacted PII.
-            if is_pii_only_violation and not is_multimodal_input:
+            if is_pii_only_violation and not is_multimodal_input and self.on_flagged != "block":
                 redacted_messages: Final = self._mask_pii_in_messages(
                     messages=new_messages,
                     lakera_response=lakera_guardrail_response,
@@ -630,9 +699,9 @@ class LakeraAIGuardrail(CustomGuardrail):
                     # through with no advisory ever reaching the model.
                     raise self._get_http_exception_for_blocked_guardrail(lakera_guardrail_response)
             elif self.on_flagged == "monitor":
-                # Monitor means "don't block", not "don't redact": until the mask
-                # branch above started skipping shapes it can't write back to, a
-                # PII-only violation was masked whatever on_flagged said.
+                # Monitor means "don't block", not "don't redact": a PII-only
+                # violation in a shape the mask branch above skips still gets
+                # masked here when only the Responses instructions are in the way.
                 masked_in_place: Final = is_pii_only_violation and self._mask_unwritable_instructions_pii_in_place(
                     data=data,
                     inspected_messages=new_messages,
@@ -653,10 +722,7 @@ class LakeraAIGuardrail(CustomGuardrail):
                     verbose_proxy_logger.warning(
                         "Lakera Guardrail: Monitoring mode - violation detected but allowing request"
                     )
-            elif self.on_flagged == "block":
-                # Either non-PII violations, or PII on multimodal input
-                # (which cannot be masked in place without dropping
-                # image/audio parts) — raise the standard block error.
+            else:
                 raise self._get_http_exception_for_blocked_guardrail(lakera_guardrail_response)
 
         #########################################################
@@ -668,7 +734,7 @@ class LakeraAIGuardrail(CustomGuardrail):
 
     async def async_moderation_hook(
         self,
-        data: dict,
+        data: dict[str, object],
         user_api_key_dict: UserAPIKeyAuth,
         call_type: CallTypesLiteral,
     ):
@@ -730,7 +796,7 @@ class LakeraAIGuardrail(CustomGuardrail):
                 verbose_proxy_logger.warning(
                     "Lakera Guardrail: Monitoring mode - violation detected but allowing request"
                 )
-            elif self.on_flagged == "block":
+            else:
                 raise self._get_http_exception_for_blocked_guardrail(lakera_guardrail_response)
 
         #########################################################
@@ -744,7 +810,7 @@ class LakeraAIGuardrail(CustomGuardrail):
         self,
         data: dict,
         user_api_key_dict: UserAPIKeyAuth,
-        response,
+        response: "LLMResponseTypes",
     ):
         """
         Post-call hook for Lakera guardrail.
@@ -757,8 +823,9 @@ class LakeraAIGuardrail(CustomGuardrail):
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return response
 
-        messages_or_none: Final[list[AllMessageValues] | None] = data.get("messages")
-        original_messages, _ = self._filter_skipped_messages(messages_or_none or [])
+        original_messages, _ = self._filter_skipped_messages(
+            _build_lakera_inspection_messages(data)  # pyright: ignore[reportArgumentType]  # build_inspection_messages returns plain dicts, not typed message unions
+        )
 
         # Extract assistant messages from the response, keeping only role/content.
         # Track choice indices so we write masked content back to the correct choice
@@ -775,9 +842,14 @@ class LakeraAIGuardrail(CustomGuardrail):
             if role and content:
                 response_messages.append({"role": role, "content": content})
                 choice_indices.append(i)
+        native_text_blocks: Final = _native_output_text_blocks(response)
+        response_messages.extend({"role": "assistant", "content": text} for _, text in native_text_blocks or ())
 
         # Use a copy of original_messages so _mask_pii_in_messages does not mutate data["messages"]
-        post_call_messages: Final = list(copy.deepcopy(original_messages)) + response_messages  # mutable-ok: needs list
+        post_call_messages: Final = list(copy.deepcopy(original_messages)) + response_messages
+        if not post_call_messages and (native_text_blocks is not None or isinstance(response, ModelResponse)):
+            verbose_proxy_logger.warning("Lakera AI: not running guardrail. No inspectable text in request or response")
+            return response
 
         # Call Lakera guardrail
         lakera_guardrail_response, _ = await self.call_v2_guard(
@@ -788,8 +860,7 @@ class LakeraAIGuardrail(CustomGuardrail):
 
         # Handle flagged content
         if lakera_guardrail_response.get("flagged") is True:
-            # If only PII violations exist, mask the PII in the response and allow
-            if self._is_only_pii_violation(lakera_guardrail_response):
+            if self._is_only_pii_violation(lakera_guardrail_response) and self.on_flagged != "block":
                 masked_entity_count: Final[dict[str, int]] = {}
                 masked_messages: Final = self._mask_pii_in_messages(
                     messages=post_call_messages,
@@ -797,12 +868,14 @@ class LakeraAIGuardrail(CustomGuardrail):
                     masked_entity_count=masked_entity_count,
                 )
                 assistant_messages: Final = masked_messages[len(original_messages) :]
-                for idx, msg in enumerate(assistant_messages):
-                    if idx < len(choice_indices):
-                        choice_idx = choice_indices[idx]
-                        response_dict["choices"][choice_idx]["message"]["content"] = msg.get("content", "")
+                native_masked: Final = assistant_messages[len(choice_indices) :]
+                for (write_text, _), masked in zip(native_text_blocks or (), native_masked, strict=True):
+                    write_text(stream_item_field(masked, "content"))
+                if isinstance(response, ModelResponse):
+                    for choice_idx, masked_message in zip(choice_indices, assistant_messages, strict=True):
+                        _write_choice_text(response, choice_idx, stream_item_field(masked_message, "content"))
                 add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
-                return ModelResponse(**response_dict)
+                return response
 
             # inject_system_message has nothing left to inject into once a response
             # already exists, so it is treated the same as monitor: log and allow.
@@ -811,7 +884,7 @@ class LakeraAIGuardrail(CustomGuardrail):
                     "Lakera Guardrail: Post-call violation detected (on_flagged=%s) - allowing response",
                     self.on_flagged,
                 )
-            elif self.on_flagged == "block":
+            else:
                 raise self._get_http_exception_for_blocked_guardrail(lakera_guardrail_response)
 
         # Record applied guardrail
