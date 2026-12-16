@@ -1520,6 +1520,30 @@ async def test_a_stream_failing_after_output_with_a_status_the_fallback_continue
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    (
+        ("invalid_api_key", litellm.AuthenticationError),
+        ("401", litellm.AuthenticationError),
+        ("404", litellm.NotFoundError),
+        ("408", litellm.Timeout),
+    ),
+)
+async def test_a_stream_failing_after_output_with_a_code_that_already_had_its_status_ends_without_the_fallback(
+    code: str, expected: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    with pytest.raises(expected):
+        _ = await _stream_through_router(
+            {"type": "error", "sequence_number": 2, "code": code, "message": "refused", "param": None},
+            [{"a": ["b"]}],
+            output_first=True,
+        )
+
+
+@pytest.mark.asyncio
 async def test_a_messages_stream_bridged_to_responses_and_refused_before_content_is_served_by_the_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1550,6 +1574,25 @@ async def test_a_messages_stream_bridged_to_responses_and_refused_without_a_fall
     last_frame: Final = body.strip().split(b"\n\n")[-1]
     assert last_frame.startswith(b"event: error")
     assert json.loads(last_frame.split(b"data: ", 1)[1])["error"]["type"] == "permission_error"
+
+
+@pytest.mark.asyncio
+async def test_a_messages_stream_refused_with_a_retry_left_but_no_other_deployment_reads_as_the_refusal_itself(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    refusal: Final = {**_MANTLE_ACCESS_DENIED_ERROR_EVENT, "sequence_number": 1}
+    one_deployment: Final = (("a", "deny-model"),)
+
+    body, _ = await _through_router(_drain_messages, "openai/responses/", refusal, [], one_deployment)
+    forwarded_error: Final = json.loads(body.strip().split(b"\n\n")[-1].split(b"data: ", 1)[1])["error"]
+
+    with pytest.raises(litellm.PermissionDeniedError) as exc_info:
+        _ = await _through_router(_drain_messages, "openai/responses/", refusal, [], one_deployment, num_retries=1)
+
+    assert forwarded_error["type"] == "permission_error"
+    assert str(exc_info.value) == forwarded_error["message"]
 
 
 @pytest.mark.asyncio

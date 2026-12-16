@@ -1829,22 +1829,26 @@ def _anthropic_recoverable_frame_error(
     chunk: object,
     has_generated_content: bool,
     model_group: str,
-    bridged: bool,
+    bridged_failure: Exception | None,
 ) -> Exception | None:
     """The exception a provider ``event: error`` frame before content recovers through when a retry of
     its class or a fallback can still take over; None forwards the frame as the provider sent it. A frame
-    a bridge wrote for a 401, 403, 404 or 408 recovers too, as the same call without streaming does."""
+    a bridge wrote for a 401, 403, 404 or 408 recovers too, through the provider's own error, as the same
+    call without streaming does."""
     from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
 
     if has_generated_content or error_event is None:
         return None
     error_type, message, status_code = error_event
-    recovers: Final = _is_retriable_anthropic_status(status_code) or (
-        bridged and status_code in _REFUSALS_RECOVERED_AS_A_CALL
-    )
+    bridged_refusal: Final = bridged_failure if status_code in _REFUSALS_RECOVERED_AS_A_CALL else None
+    recovers: Final = _is_retriable_anthropic_status(status_code) or bridged_refusal is not None
     if not recovers or _anthropic_stream_error_is_gateway_verdict(chunk):
         return None
-    frame_error: Final = anthropic_error_frame_exception(error_type, message, status_code, model_group)
+    frame_error: Final = (
+        bridged_refusal
+        if bridged_refusal is not None
+        else anthropic_error_frame_exception(error_type, message, status_code, model_group)
+    )
     budget, _ = attempt.retry_budget(frame_error)
     if budget > attempt.attempted_retries:
         return frame_error
@@ -1967,7 +1971,7 @@ def wrap_anthropic_stream(
                 if bridged_failure is not None:
                     attempt.report_failure(bridged_failure)
                 recoverable_frame_error = _anthropic_recoverable_frame_error(
-                    attempt, error_event, chunk, has_generated_content, model, bridged_failure is not None
+                    attempt, error_event, chunk, has_generated_content, model, bridged_failure
                 )
                 refusal_stop_details = (
                     parse_anthropic_refusal_stop_details(parse_window)
