@@ -216,10 +216,7 @@ def requested_transcription_diarization(
     )
     if isinstance(flag, _MalformedTranscriptionDiarize):
         raise UnsupportedParamsError(message=flag.message, llm_provider=llm_provider)
-    response_format: Final = optional_params.get("response_format")
-    if not word_timestamps or response_format == "text":
-        return False
-    return response_format == "diarized_json" if flag is None else flag
+    return word_timestamps and flag is not False
 
 
 class _NamedFile(Protocol):

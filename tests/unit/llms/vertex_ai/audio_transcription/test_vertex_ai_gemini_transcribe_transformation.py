@@ -219,37 +219,35 @@ class TestTransformRequest:
     @pytest.mark.parametrize(
         "optional_params,expected_audio_config",
         [
-            ({"timestamp_granularities": ["word"]}, {"wordTimestamp": True}),
+            ({"timestamp_granularities": ["word"]}, {"wordTimestamp": True, "diarization": True}),
             (
                 {"timestamp_granularities": ["word", "segment"], "language": "en"},
-                {"languageCodes": ("en-US",), "wordTimestamp": True},
+                {"languageCodes": ("en-US",), "wordTimestamp": True, "diarization": True},
             ),
             ({"timestamp_granularities": ["segment"]}, {}),
             ({"timestamp_granularities": None, "language": "en"}, {"languageCodes": ("en-US",)}),
             ({"timestamp_granularities": ["word"], "diarize": True}, {"wordTimestamp": True, "diarization": True}),
             ({"timestamp_granularities": ["word"], "diarize": "TRUE"}, {"wordTimestamp": True, "diarization": True}),
             ({"timestamp_granularities": ["word"], "diarize": 1}, {"wordTimestamp": True, "diarization": True}),
-            (
-                {"timestamp_granularities": ["word", "segment"], "language": "en", "diarize": "1"},
-                {"languageCodes": ("en-US",), "wordTimestamp": True, "diarization": True},
-            ),
-            ({"diarize": "TRUE"}, {}),
-            ({"diarize": 1}, {}),
-            ({"timestamp_granularities": ["segment"], "language": "en", "diarize": "true"}, {"languageCodes": ("en-US",)}),
+            ({"timestamp_granularities": ["word"], "diarize": ""}, {"wordTimestamp": True, "diarization": True}),
+            ({"timestamp_granularities": ["word"], "diarize": " "}, {"wordTimestamp": True, "diarization": True}),
+            ({"response_format": "text", "timestamp_granularities": ["word"], "diarize": "1"}, {"wordTimestamp": True, "diarization": True}),
             ({"timestamp_granularities": ["word"], "diarize": False}, {"wordTimestamp": True}),
             ({"timestamp_granularities": ["word"], "diarize": "False"}, {"wordTimestamp": True}),
-            ({"diarize": "false"}, {}),
             ({"timestamp_granularities": ["word"], "diarize": "0"}, {"wordTimestamp": True}),
-            ({"diarize": "no"}, {}),
-            ({"timestamp_granularities": ["word"], "diarize": ""}, {"wordTimestamp": True}),
-            ({"timestamp_granularities": ["word"], "diarize": " "}, {"wordTimestamp": True}),
-            ({"response_format": "text", "diarize": True}, {}),
-            ({"response_format": "text", "timestamp_granularities": ["word"], "diarize": "1"}, {"wordTimestamp": True}),
+            ({"response_format": "text", "timestamp_granularities": ["word"], "diarize": "off"}, {"wordTimestamp": True}),
+            (
+                {"timestamp_granularities": ["word", "segment"], "language": "en", "diarize": "no"},
+                {"languageCodes": ("en-US",), "wordTimestamp": True},
+            ),
+            ({"diarize": "TRUE"}, {}),
+            ({"diarize": "false"}, {}),
+            ({"timestamp_granularities": ["segment"], "language": "en", "diarize": "false"}, {"languageCodes": ("en-US",)}),
             ({"response_format": "json", "diarize": True}, {}),
             ({"response_format": "verbose_json", "diarize": True}, {}),
         ],
     )
-    def test_word_timestamps_request_diarization_only_when_diarize_is_on(
+    def test_word_timestamps_request_diarization_unless_diarize_is_off(
         self, config, optional_params, expected_audio_config
     ):
         request_data = config.transform_audio_transcription_request(
@@ -280,7 +278,7 @@ class TestTransformRequest:
             optional_params={"timestamp_granularities": ["word"], "diarize": diarize},
             litellm_params={"drop_params": True},
         )
-        assert request_data.data["generationConfig"] == {"audioTranscriptionConfig": {"wordTimestamp": True}}
+        assert request_data.data["generationConfig"] == {"audioTranscriptionConfig": {"wordTimestamp": True, "diarization": True}}
 
     def test_malformed_diarize_is_ignored_with_global_drop_params(self, config, monkeypatch):
         monkeypatch.setattr(litellm, "drop_params", True)
@@ -572,19 +570,19 @@ class TestDiarizeThroughHandler:
             )
         return json.loads(route.calls.last.request.content)
 
-    @pytest.mark.parametrize("diarize", [True, "true"])
-    def test_diarize_reaches_vertex_as_word_timestamps_with_diarization(self, diarize):
+    @pytest.mark.parametrize("diarize", [False, "false"])
+    def test_diarize_off_reaches_vertex_as_word_timestamps_without_diarization(self, diarize):
         body = self._sent_body(diarize=diarize, timestamp_granularities=["word"])
         assert set(body) == {"contents", "generationConfig"}
+        assert body["generationConfig"] == {"audioTranscriptionConfig": {"wordTimestamp": True}}
+
+    def test_word_timestamps_alone_reach_vertex_with_diarization(self):
+        body = self._sent_body(timestamp_granularities=["word"])
         assert body["generationConfig"] == {"audioTranscriptionConfig": {"wordTimestamp": True, "diarization": True}}
 
     def test_diarize_on_a_json_reply_reaches_vertex_as_plain_transcription(self):
         body = self._sent_body(diarize=True, response_format="json")
         assert body["generationConfig"] == {"audioTranscriptionConfig": {}}
-
-    def test_word_timestamps_alone_reach_vertex_without_diarization(self):
-        body = self._sent_body(timestamp_granularities=["word"])
-        assert body["generationConfig"] == {"audioTranscriptionConfig": {"wordTimestamp": True}}
 
 
 class TestModelCostEntry:
