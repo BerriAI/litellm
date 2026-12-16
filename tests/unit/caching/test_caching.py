@@ -825,6 +825,25 @@ def test_cache_key_tells_apart_requests_that_ask_for_token_ids() -> None:
     assert cache.get_cache_key(**request, return_token_ids=None) == plain_key
 
 
+def test_cache_key_tells_apart_transcriptions_with_and_without_speaker_labels() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    request: Final = {
+        "model": "gemini/gemini-3.5-transcribe",
+        "file": b"audio",
+        "metadata": {"file_checksum": "9f2c"},
+        "timestamp_granularities": ["word"],
+    }
+
+    default_key: Final = cache.get_cache_key(**request)
+    words_only_key: Final = cache.get_cache_key(**request, diarize=False)
+
+    assert words_only_key != default_key
+    assert cache.get_cache_key(**request, diarize="false") != default_key
+    assert cache.get_cache_key(**request, diarize=True) != words_only_key
+    assert cache.get_cache_key(**request, diarize=False) == words_only_key
+    assert cache.get_cache_key(**request, diarize=None) == default_key
+
+
 def test_cache_key_tells_apart_requests_that_ask_for_the_prompt_text() -> None:
     cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
     request: Final = {"model": "hosted_vllm/qwen3", "messages": [{"role": "user", "content": "count"}]}

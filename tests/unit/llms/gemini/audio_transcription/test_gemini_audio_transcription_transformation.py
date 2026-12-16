@@ -237,6 +237,7 @@ class TestDiarize:
         "optional_params",
         [
             {"timestamp_granularities": ["word"]},
+            {"timestamp_granularities": ("word",)},
             {"response_format": "verbose_json", "timestamp_granularities": ["word", "segment"]},
             {"response_format": "diarized_json", "timestamp_granularities": ["word"]},
             {"response_format": "text", "timestamp_granularities": ["word"]},
@@ -260,6 +261,7 @@ class TestDiarize:
         "optional_params",
         [
             {"timestamp_granularities": ["word"]},
+            {"timestamp_granularities": ("word", "segment")},
             {"response_format": "diarized_json", "timestamp_granularities": ["word"]},
             {"response_format": "text", "timestamp_granularities": ["word"]},
             {"response_format": "vtt"},

@@ -227,6 +227,8 @@ class TestTransformRequest:
             ({"timestamp_granularities": ["segment"]}, {}),
             ({"timestamp_granularities": None, "language": "en"}, {"languageCodes": ("en-US",)}),
             ({"timestamp_granularities": ["word"], "diarize": True}, {"wordTimestamp": True, "diarization": True}),
+            ({"timestamp_granularities": ("word",), "diarize": True}, {"wordTimestamp": True, "diarization": True}),
+            ({"timestamp_granularities": ("word",), "diarize": False}, {"wordTimestamp": True}),
             ({"timestamp_granularities": ["word"], "diarize": "TRUE"}, {"wordTimestamp": True, "diarization": True}),
             ({"timestamp_granularities": ["word"], "diarize": 1}, {"wordTimestamp": True, "diarization": True}),
             ({"timestamp_granularities": ["word"], "diarize": ""}, {"wordTimestamp": True, "diarization": True}),

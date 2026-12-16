@@ -208,7 +208,7 @@ _DIARIZE_NEEDS_WORD_TIMESTAMPS: Final = (
 
 
 def requests_word_timestamps(timestamp_granularities: object) -> bool:
-    return isinstance(timestamp_granularities, list) and "word" in timestamp_granularities
+    return isinstance(timestamp_granularities, (list, tuple)) and "word" in timestamp_granularities
 
 
 def requested_transcription_diarization(
