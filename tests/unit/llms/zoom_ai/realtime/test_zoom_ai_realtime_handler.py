@@ -1,22 +1,28 @@
 import asyncio
 import json
 from collections.abc import Mapping
-from typing import Final
+from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import HTTPException
 from pydantic import TypeAdapter
 from websockets.asyncio.server import Server, ServerConnection, serve
 from websockets.http11 import Request
 from websockets.typing import Subprotocol
 
 import litellm
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.openai.realtime.handler import OpenAIRealtime
 from litellm.llms.zoom_ai.common_utils import ZOOM_AI_TRACKING_ID_PREFIX
 from litellm.llms.zoom_ai.realtime.handler import ZoomAIRealtime
 from litellm.realtime_api.main import realtime_health_check
+from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.utils import GenericGuardrailAPIInputs
 
 _JSON: Final = TypeAdapter(object)
+_EVENT: Final = TypeAdapter(Mapping[str, object])
 _ADDRESS: Final = TypeAdapter(tuple[str, int])
 
 
@@ -506,3 +512,88 @@ async def test_the_health_check_refuses_a_deployment_every_session_would_refuse(
             )
 
     assert voice_agent.handshakes == []
+
+
+class _SecretProjectGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        if any("secret project" in text for text in inputs.get("texts", [])):
+            raise HTTPException(status_code=400, detail={"error": "secret project is not allowed"})
+        return inputs
+
+
+_HELLO_ITEM: Final = {
+    "type": "conversation.item.create",
+    "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("drop_params", "zoom_gets", "client_errors"),
+    (
+        (True, {"type": "response.create"}, ()),
+        (
+            False,
+            _HELLO_ITEM,
+            (
+                {
+                    "type": "guardrail_violation",
+                    "message": "secret project is not allowed",
+                    "code": "content_policy_violation",
+                },
+            ),
+        ),
+    ),
+    ids=("drop_params_on", "drop_params_off"),
+)
+async def test_a_guardrail_screens_response_instructions_only_when_zoom_would_get_them(
+    monkeypatch: pytest.MonkeyPatch,
+    drop_params: bool,
+    zoom_gets: Mapping[str, object],
+    client_errors: tuple[Mapping[str, str], ...],
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_SecretProjectGuardrail(guardrail_name="secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+    voice_agent: Final = _FakeVoiceAgent(session_update_reply={"type": "session.updated", "session": {"id": "sess_1"}})
+    client_messages: Final = asyncio.Queue[str]()
+    client_messages.put_nowait(
+        json.dumps({"type": "response.create", "response": {"instructions": "Mention the secret project launch."}})
+    )
+    client_messages.put_nowait(json.dumps(_HELLO_ITEM))
+    client_received: Final[list[str]] = []  # mutable-ok: records what the proxy relays to the client
+    client: Final = MagicMock(
+        scope={"headers": []},
+        receive_text=client_messages.get,
+        send_text=AsyncMock(side_effect=client_received.append),
+        close=AsyncMock(),
+    )
+    async with voice_agent.serve() as server:
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "zoom",
+                    "litellm_params": {
+                        "model": "zoom_ai/voice-agent",
+                        "api_base": _voice_agent_url(server),
+                        "api_key": "<ZOOM_KEY>",
+                        "drop_params": drop_params,
+                    },
+                }
+            ]
+        )
+        await asyncio.wait_for(router._arealtime(model="zoom", websocket=client), timeout=10)
+
+    assert voice_agent.received[1:] == [zoom_gets]
+    assert (
+        tuple(event["error"] for event in map(_EVENT.validate_json, client_received) if event["type"] == "error")
+        == client_errors
+    )
