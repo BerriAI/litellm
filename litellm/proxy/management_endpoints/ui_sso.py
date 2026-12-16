@@ -2163,7 +2163,11 @@ async def add_missing_team_member(
             user_info.user_id,
             skipped_teams,
         )
-    teams_to_add: Final = tuple(team_id for team_id in missing_teams if team_id not in skipped_teams)
+    teams_to_add: Final = (
+        missing_teams
+        if existing is None
+        else tuple(team_id for team_id in missing_teams if team_id in existing or team_id == team_id_to_upsert)
+    )
     for team_id in teams_to_add:
         if team_id == team_id_to_upsert and (existing is None or team_id not in existing):
             await _create_sso_team_or_warn(team_id, create_team)
