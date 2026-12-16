@@ -786,25 +786,23 @@ class AmazonConverseConfig(BaseConfig):
 
         return tuple(map(_rewrite, messages))
 
-    def response_format_as_sent(
-        self, chat_params: Mapping[str, object], model: str, model_info: Mapping[str, object] | None
-    ) -> Mapping[str, object]:
-        response_format: Final = chat_params.get("response_format")
-        if not isinstance(response_format, dict):
-            return types.MappingProxyType({})
-        return self._translate_response_format_param(
-            value=response_format,
-            model=model,
-            optional_params={},
-            non_default_params=dict(chat_params),
-            model_info=model_info,
-        )
-
     def _response_format_adds_tools(
         self, chat_params: Mapping[str, object], model: str, model_info: Mapping[str, object] | None
     ) -> bool:
+        response_format: Final = chat_params.get("response_format")
+        if not isinstance(response_format, dict):
+            return False
         try:
-            mapped: Final = self.response_format_as_sent(chat_params, model, model_info)
+            mapped: Final = cast(  # cast-ok: returns the optional params it maps
+                Mapping[str, object],
+                self._translate_response_format_param(
+                    value=response_format,
+                    model=model,
+                    optional_params={},
+                    non_default_params=dict(chat_params),
+                    model_info=model_info,
+                ),
+            )
         except (KeyError, TypeError):
             return False
         return bool(mapped.get("tools"))
@@ -843,6 +841,27 @@ class AmazonConverseConfig(BaseConfig):
             user_continue_message,
             bedrock_converse_rejects_assistant_prefill(model, self._deployment_base_model(litellm_params)),
         )
+
+    def additional_model_request_fields(
+        self,
+        optional_params: Mapping[str, object],
+        model: str,
+        deployment_model: str,
+        model_info: Mapping[str, object] | None,
+        litellm_params: Mapping[str, object],
+        drop_params: bool,
+    ) -> object:
+        request: Final = self._transform_request_helper(
+            model=model,
+            deployment_model=deployment_model,
+            model_info=model_info,
+            system_content_blocks=[],
+            optional_params=dict(optional_params),
+            headers={},
+            drop_params=drop_params,
+            litellm_params=dict(litellm_params),
+        )
+        return request.get("additionalModelRequestFields", {})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # CommonRequestObject types the field as a bare dict
 
     @staticmethod
     def _handle_orphaned_tool_blocks(
