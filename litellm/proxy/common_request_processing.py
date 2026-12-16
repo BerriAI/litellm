@@ -480,9 +480,6 @@ class _ProviderChunkTap:
     def __getattr__(self, name: str) -> object:
         return _DELEGATED_ATTRIBUTE.validate_python(getattr(self._source, name))
 
-    def partial_response_on_disconnect(self) -> ResponseIncompleteEvent | None:
-        return partial_responses_incomplete_event_on_disconnect(self._source)
-
     def __aiter__(self) -> "_ProviderChunkTap":
         return self
 
