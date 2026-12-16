@@ -90,13 +90,7 @@ def _leaf_exceptions(error: BaseException) -> Iterator[BaseException]:
 
 
 def _unwrap_startup_error(error: BaseExceptionGroup[BaseException]) -> BaseException:
-    leaves: Final = tuple(_leaf_exceptions(error))
-    if not leaves:
-        return error
-    if len(leaves) == 1:
-        return leaves[0]
-    preferred: Final = next((item for item in leaves if isinstance(item, (HTTPException, MCPError))), None)
-    return preferred if preferred is not None else error
+    return next((item for item in _leaf_exceptions(error) if isinstance(item, (HTTPException, MCPError))), error)
 
 
 class SubscriptionAuthorization:
@@ -496,6 +490,7 @@ async def _deliver_legacy(
     notifications: SubscriptionFilter,
     ready: Callable[[SubscriptionFilter], None] | None,
 ) -> NoReturn:
+    await check()
     events: Final = LegacyNotifications()
     unsubscribe: Final = bus.subscribe(events.publish)
     try:

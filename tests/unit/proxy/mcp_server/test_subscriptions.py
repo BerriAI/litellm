@@ -739,6 +739,73 @@ async def test_upstream_target_startup_failure_cancels_peers_and_releases_slots(
     assert service._slots.borrowed_tokens == initial_listener_borrowed
 
 
+@pytest.mark.asyncio
+async def test_legacy_upstream_connect_failure_keeps_the_upstream_address_out_of_the_client_error() -> None:
+    server: Final = MCPServer(server_id="internal", name="internal", url="http://10.0.0.5:8443/mcp", transport="http")
+    client: Final = Mock(spec=MCPClient)
+    client.run_with_session = AsyncMock(side_effect=OSError("connect to 10.0.0.5:8443 failed"))
+
+    async def resolve(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return (subscriptions.SubscriptionTarget(server, client, "fingerprint"),)
+
+    initial: Final = prepare_context(user_api_key_auth=UserAPIKeyAuth(user_id="alice"), mcp_servers=["internal"])
+    session: Final = Mock(spec=ServerSession)
+    session.client_params = Mock()
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=resolve)
+
+    (outcome,) = await asyncio.gather(
+        service.legacy_session(
+            context(session, "2025-11-25"),
+            subscriptions.SubscriptionAuthorization(initial, AsyncMock(return_value=initial), lambda *_: "alice"),
+        ),
+        return_exceptions=True,
+    )
+    assert isinstance(outcome, Exception)
+    assert "10.0.0.5" not in str(outcome)
+
+
+@pytest.mark.asyncio
+async def test_legacy_listener_refused_when_its_server_changes_during_relay_setup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp import ClientSession
+    from mcp.types import ServerCapabilities
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import operations
+
+    manager: Final = operations.global_mcp_server_manager
+    original: Final = MCPServer(server_id="watched", name="watched", url="http://localhost/v1", transport="http")
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(manager, "registry", {original.server_id: original})
+    upstream: Final = Mock(spec=ClientSession)
+    upstream.server_capabilities = ServerCapabilities()
+
+    async def edit_during_setup(connected, on_notification=None) -> None:
+        _ = on_notification
+        edited: Final = original.model_copy(update={"url": "http://localhost/v2"})
+        monkeypatch.setattr(manager, "registry", {original.server_id: edited})
+        await connected(upstream)
+
+    client: Final = Mock(spec=MCPClient)
+    client.run_with_session = AsyncMock(side_effect=edit_during_setup)
+
+    async def resolve(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        async with manager.catalog.operation() as snapshot:
+            return (subscriptions.SubscriptionTarget(snapshot.servers[original.server_id], client, "fingerprint"),)
+
+    initial: Final = prepare_context(user_api_key_auth=UserAPIKeyAuth(user_id="alice"), mcp_servers=["watched"])
+    session: Final = Mock(spec=ServerSession)
+    session.client_params = Mock()
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=resolve)
+
+    with pytest.raises(MCPError, match="upstream configuration changed"):
+        async with asyncio.timeout(2):
+            await service.legacy_session(
+                context(session, "2025-11-25"),
+                subscriptions.SubscriptionAuthorization(initial, AsyncMock(return_value=initial), lambda *_: "alice"),
+            )
+
 
 @pytest.mark.asyncio
 async def test_listen_rejected_by_one_server_rate_limit_leaves_later_servers_uncharged(
@@ -778,6 +845,7 @@ async def test_listen_rejected_by_one_server_rate_limit_leaves_later_servers_unc
         await operations._mcp_server_rate_limit_rejection(server, caller.user_api_key_auth) for server in servers[2:]
     ]
     assert later_rejections == [None, None]
+
 
 async def test_concurrent_relay_startup_scopes_listing_snapshots_per_server(monkeypatch: pytest.MonkeyPatch) -> None:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
