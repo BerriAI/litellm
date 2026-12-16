@@ -89,7 +89,7 @@ class ObjectPermissionUpsert:
 async def prepare_object_permission_upsert(
     new_object_permission: Mapping[str, object],
     existing_object_permission_id: str | None,
-    prisma_client: PrismaClient,
+    prisma_client: DatabaseClient,
     can_grant_apps: bool = False,
 ) -> ObjectPermissionUpsert:
     """

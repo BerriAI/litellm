@@ -268,6 +268,7 @@ model LiteLLM_ProxyModelTable {
 // Agents on proxy
 model LiteLLM_AgentsTable {
   agent_id String @id @default(uuid())
+  version Int @default(0)
   agent_name String @unique
   litellm_params Json?
   agent_card_params Json
@@ -292,6 +293,31 @@ model LiteLLM_AgentsTable {
   created_by String
   updated_at    DateTime               @default(now()) @updatedAt @map("updated_at")
   updated_by String
+}
+
+model LiteLLM_AgentRevision {
+  id              String    @id @default(uuid())
+  resource_type   String    @default("agent")
+  resource_id     String
+  team_id         String?
+  team_generation BigInt?
+  kind            String
+  made_from       Int?
+  version         Int?
+  restored_from   Int?
+  status          String
+  created_by      String
+  created_at      DateTime  @default(now()) @client.Timestamptz(3)
+  decided_by      String?
+  decided_at      DateTime? @client.Timestamptz(3)
+  note            String?   @client.VarChar(2000)
+  config          String?
+
+  @@unique([resource_type, resource_id, version])
+  @@index([created_at, id])
+  @@index([status, created_at, id])
+  @@index([created_by, created_at, id])
+  @@index([created_by, status, created_at, id])
 }
 
 model LiteLLM_AgentIdentity {
@@ -413,6 +439,7 @@ model LiteLLM_TeamTable {
     budget_limits Json? // per-model budget limits for the team
     model_id Int? @unique // id for LiteLLM_ModelTable -> stores team-level model aliases
     allow_team_guardrail_config Boolean @default(false) // if true, team admin can configure guardrails for this team
+    team_generation BigInt @default(autoincrement()) @ignore
     litellm_organization_table LiteLLM_OrganizationTable?   @relation(fields: [organization_id], references: [organization_id])
     litellm_model_table LiteLLM_ModelTable? @relation(fields: [model_id], references: [id])
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
