@@ -4,7 +4,7 @@ import logging
 import os
 import shlex
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from itertools import chain
 from copy import deepcopy
 from pathlib import Path
@@ -1823,7 +1823,7 @@ async def test_claude_converse_messages_count_leaves_the_json_tool_unforced_for_
 
 
 @pytest.mark.asyncio
-async def test_claude_converse_messages_count_drops_a_malformed_output_schema_under_drop_params() -> None:
+async def test_claude_converse_messages_count_drops_only_a_malformed_output_schema_under_drop_params() -> None:
     bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 27}), mantle=(200, {"input_tokens": 27}))
 
     result: Final = await _counter(bedrock).count_tokens(
@@ -1835,19 +1835,20 @@ async def test_claude_converse_messages_count_drops_a_malformed_output_schema_un
         },
         request_model=_OPUS_4_1,
         output_format={"type": "json_schema", "schema": "nope"},
+        count_options={"thinking": {"type": "enabled", "budget_tokens": 1024}},
     )
 
     assert result is not None
     assert (result.error, result.total_tokens) == (False, 27)
-    assert _structured_output_sent(_count_body(bedrock.requests[-1])) == ([], None, None)
+    sent: Final = _count_body(bedrock.requests[-1])
+    assert _structured_output_sent(sent) == ([], None, None)
+    assert _thinking_and_effort_sent(sent)[0] == {"type": "enabled", "budget_tokens": 1024}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("drop_params", "expected"), ((False, (True, 0, 400)), (True, (False, 27, None))), ids=("rejects", "drops")
-)
-async def test_claude_converse_messages_count_answers_a_tool_choice_inference_rejects_like_drop_params_says(
-    drop_params: bool, expected: tuple[bool, int, int | None]
+@pytest.mark.parametrize("drop_params", (False, True), ids=("default", "drop_params"))
+async def test_claude_converse_messages_count_without_a_schema_still_counts_a_tool_choice_inference_rejects(
+    drop_params: bool,
 ) -> None:
     bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 27}), mantle=(200, {"input_tokens": 27}))
 
@@ -1868,7 +1869,27 @@ async def test_claude_converse_messages_count_answers_a_tool_choice_inference_re
     )
 
     assert result is not None
-    assert (result.error, result.total_tokens, result.status_code) == expected
+    assert (result.error, result.total_tokens) == (False, 27)
+
+
+@pytest.mark.asyncio
+async def test_claude_converse_messages_count_rejects_a_schema_request_whose_tool_choice_inference_rejects() -> None:
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 27}), mantle=(200, {"input_tokens": 27}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use=_OPUS_4_1,
+        messages=MESSAGES,
+        contents=None,
+        deployment={"litellm_params": {**DEPLOYMENT["litellm_params"], "model": f"bedrock/converse/{_OPUS_4_1}"}},
+        request_model=_OPUS_4_1,
+        tools=[_MESSAGES_WEATHER_TOOL],
+        output_format={"type": "json_schema", "schema": _CITY_SCHEMA},
+        count_options={"tool_choice": {"type": "nope"}},
+    )
+
+    assert result is not None
+    assert (result.error, result.status_code) == (True, 400)
+    assert bedrock.requests == ()
 
 
 def _thinking_and_effort_sent(body: Mapping[str, JsonValue]) -> tuple[JsonValue, JsonValue, JsonValue]:
@@ -1933,14 +1954,27 @@ async def test_claude_converse_messages_count_leaves_room_above_the_thinking_bud
     assert max_tokens > 4096
 
 
+def _unexpected_error(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(500, json={"message": "The system encountered an unexpected error."}, request=request)
+
+
+def _unavailable(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(503, json={"message": "Service unavailable"}, request=request)
+
+
+def _timed_out(request: httpx.Request) -> httpx.Response:
+    raise httpx.ReadTimeout("timed out", request=request)
+
+
 class _FailsToCountStructuredOutput:
-    def __init__(self) -> None:
+    def __init__(self, failure: Callable[[httpx.Request], httpx.Response] = _unexpected_error) -> None:
+        self.failure: Final = failure
         self.requests: tuple[httpx.Request, ...] = ()
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests = (*self.requests, request)
         if _structured_output_sent(_count_body(request)) != ([], None, None):
-            return httpx.Response(500, json={"message": "The system encountered an unexpected error."}, request=request)
+            return self.failure(request)
         return httpx.Response(200, json={"inputTokens": 27}, request=request)
 
 
@@ -1968,6 +2002,29 @@ async def test_claude_converse_messages_count_answers_without_a_structured_outpu
         False,
         True,
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", (_unavailable, _timed_out), ids=("unavailable", "timed_out"))
+async def test_claude_converse_messages_count_reports_a_failure_that_is_not_bedrock_failing_to_count_the_format(
+    failure: Callable[[httpx.Request], httpx.Response],
+) -> None:
+    bedrock: Final = _FailsToCountStructuredOutput(failure)
+
+    result: Final = await BedrockTokenCounter(
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(bedrock))
+    ).count_tokens(
+        model_to_use=_SONNET_4_6,
+        messages=[{"role": "user", "content": "Weather in SF?"}],
+        contents=None,
+        deployment={"litellm_params": {**DEPLOYMENT["litellm_params"], "model": f"bedrock/converse/{_SONNET_4_6}"}},
+        request_model=_SONNET_4_6,
+        output_format={"type": "json_schema", "schema": _CITY_SCHEMA},
+    )
+
+    assert result is not None
+    assert result.error
+    assert len(bedrock.requests) == 1
 
 
 @pytest.mark.asyncio

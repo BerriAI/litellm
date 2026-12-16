@@ -95,6 +95,7 @@ class CountTokensFailure:
     tokenizer_type: str
     rejected_before_provider_call: bool = False
     invalid_request: bool = False
+    answered_by_provider: bool = False
 
 
 CountTokensOutcome = CountedTokens | CountTokensFailure
@@ -224,17 +225,17 @@ def _structured_output_converse_sends(mapped: Mapping[str, object], model: str) 
             return None
 
 
-def _converse_sends(
+def _translated_converse_sends(
     bridge: _ConverseBridge,
     capability_model: str,
     count_options: Mapping[str, JsonValue],
     output_format: JsonValue,
     model_info: Mapping[str, object] | None,
     litellm_params: Mapping[str, object],
-) -> _ConverseSends | ChatCountTranslationError | None:
+    drop_params: bool,
+) -> _ConverseSends | ChatCountTranslationError:
     from litellm.llms.anthropic.messages.adapters.handler import LiteLLMMessagesToCompletionTransformationHandler
 
-    drop_params: Final = drops_unsupported_params(litellm_params.get("drop_params"))
     try:
         chat_request: Final = LiteLLMMessagesToCompletionTransformationHandler.chat_completion_kwargs(
             {
@@ -248,7 +249,7 @@ def _converse_sends(
             output_format if isinstance(output_format, dict) else None,
         )
         if chat_request is None:
-            return None if drop_params else ChatCountTranslationError(message="Invalid request for token counting")
+            return ChatCountTranslationError(message="Invalid request for token counting")
         mapped: Final = bridge.config.map_openai_params(  # pyright: ignore[reportUnknownMemberType]  # BaseConfig types non_default_params as a bare dict
             non_default_params={name: chat_request[name] for name in _CONVERSE_COUNTED_PARAMS if name in chat_request},
             optional_params={},
@@ -268,7 +269,38 @@ def _converse_sends(
             ),
         )
     except (AttributeError, KeyError, TypeError, ValueError, litellm.BadRequestError) as e:
-        return None if drop_params else ChatCountTranslationError(message=f"Invalid request for token counting: {e}")
+        return ChatCountTranslationError(message=f"Invalid request for token counting: {e}")
+
+
+def _converse_sends(
+    bridge: _ConverseBridge,
+    capability_model: str,
+    count_options: Mapping[str, JsonValue],
+    output_format: JsonValue,
+    model_info: Mapping[str, object] | None,
+    litellm_params: Mapping[str, object],
+) -> _ConverseSends | ChatCountTranslationError | None:
+    drop_params: Final = drops_unsupported_params(litellm_params.get("drop_params"))
+    match _translated_converse_sends(
+        bridge, capability_model, count_options, output_format, model_info, litellm_params, drop_params
+    ):
+        case _ConverseSends() as sends:
+            return sends
+        case ChatCountTranslationError() as error if output_format is not None and not drop_params:
+            return error
+        case _ if output_format is not None:
+            without_format: Final = _translated_converse_sends(
+                bridge,
+                capability_model,
+                _without_output_format(count_options),
+                None,
+                model_info,
+                litellm_params,
+                drop_params,
+            )
+            return without_format if isinstance(without_format, _ConverseSends) else None
+        case _:
+            return None
 
 
 def _inference_output_format(output_format: JsonValue, options: Mapping[str, JsonValue]) -> JsonValue:
@@ -337,12 +369,8 @@ def _runtime_max_tokens(fields: Mapping[str, JsonValue], capability_model: str) 
     )
 
 
-def _failed_at_provider(outcome: CountTokensOutcome) -> bool:
-    return (
-        isinstance(outcome, CountTokensFailure)
-        and not outcome.rejected_before_provider_call
-        and outcome.status_code >= 500
-    )
+def _provider_failed_to_count(outcome: CountTokensOutcome) -> bool:
+    return isinstance(outcome, CountTokensFailure) and outcome.answered_by_provider and outcome.status_code == 500
 
 
 def _runtime_rejected_claude_model(outcome: CountTokensOutcome, resolved_model: str) -> bool:
@@ -461,7 +489,12 @@ class BedrockTokenCounter(BaseTokenCounter):
             verbose_logger.debug(
                 "%s CountTokens API error: status=%s, message=%s", tokenizer_type, e.status_code, e.message
             )
-            return CountTokensFailure(status_code=e.status_code, message=e.message, tokenizer_type=tokenizer_type)
+            return CountTokensFailure(
+                status_code=e.status_code,
+                message=e.message,
+                tokenizer_type=tokenizer_type,
+                answered_by_provider=not e.status_code_is_synthesized,
+            )
         except Exception as e:
             verbose_logger.debug("Error calling %s CountTokens API: %s", tokenizer_type, e)
             return CountTokensFailure(status_code=500, message=str(e), tokenizer_type=tokenizer_type)
@@ -618,7 +651,11 @@ class BedrockTokenCounter(BaseTokenCounter):
 
         requests: Final = count_requests(structured_output)
         counted_with_output: Final = await self._count_primary(use_mantle, requests, litellm_params, resolved_model)
-        output_failed: Final = structured_output is not None and _failed_at_provider(counted_with_output)
+        output_failed: Final = structured_output is not None and _provider_failed_to_count(counted_with_output)
+        if output_failed:
+            verbose_logger.warning(
+                "Bedrock could not count the structured output for %s, so the count leaves it out", resolved_model
+            )
         sent: Final = count_requests(None) if output_failed else requests
         primary: Final = (
             await self._count_primary(use_mantle, sent, litellm_params, resolved_model)
