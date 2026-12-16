@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Final
 from unittest.mock import patch
 
+import httpx
 import pytest
 import respx
 
@@ -2240,6 +2241,39 @@ async def test_a_failing_decision_model_leaves_the_tool_calls_unavailable(decisi
     decisions_http.post(JEV_URL).respond(status_code=500, json={"error": "down"})
     verdicts: Final = _verdicts(await _evaluator_on(_router_serving(JEV)).evaluate((LS,)))
     assert verdicts == {"call_ls": {"type": "unavailable", "reason": "error"}}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"type": "noul"},
+        {"type": "noul", "noul": None},
+        {"type": "noul", "noul": "safe"},
+        {"type": "choice", "choice": "safe", "probabilities": {"safe": 1.0}},
+    ],
+    ids=["no probability", "null probability", "text probability", "another answer type"],
+)
+@pytest.mark.asyncio
+async def test_a_malformed_decision_never_clears_a_tool_call(
+    decisions_http: respx.MockRouter, answer: Mapping[str, object]
+) -> None:
+    decisions_http.post(JEV_URL).respond(json={**_nouls(), "answers": {"call_curl": answer}})
+    verdicts: Final = _verdicts(await _evaluator_on(_router_serving(JEV)).evaluate((CURL_SH,)))
+    assert verdicts["call_curl"]["type"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_a_decision_model_that_never_answers_leaves_the_tool_calls_unavailable(
+    decisions_http: respx.MockRouter,
+) -> None:
+    async def never_answers(request: httpx.Request) -> httpx.Response:
+        await asyncio.Event().wait()
+        return httpx.Response(200)
+
+    decisions_http.post(JEV_URL).mock(side_effect=never_answers)
+    evaluator: Final = replace(_evaluator_on(_router_serving(JEV)), timeout_seconds=0.2)
+    verdicts: Final = _verdicts(await evaluator.evaluate((CURL_SH,)))
+    assert verdicts == {"call_curl": {"type": "unavailable", "reason": "timeout"}}
 
 
 @pytest.mark.parametrize(
