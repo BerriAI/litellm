@@ -2,13 +2,15 @@ import asyncio
 import binascii
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import re
 import struct
 import threading
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import reduce
 from typing import Final
@@ -22,8 +24,7 @@ import respx
 import litellm
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.llms.bedrock.application_inference_profile import (
-    FAILED_PROFILE_LOOKUP_RETRY_SECONDS,
-    TRANSIENT_PROFILE_LOOKUP_RETRY_SECONDS,
+    ProfileLookupCache,
     foundation_model_behind_profile,
     needs_application_profile_lookup,
 )
@@ -315,35 +316,204 @@ def test_lookup_without_credentials_warns_and_sends_nothing(caplog: pytest.LogCa
     assert "(NoCredentialsError)" in warning
 
 
+class _Refreshes:
+    def __init__(self) -> None:
+        self.pending: Final[list[Callable[[], None]]] = []  # mutable-ok: records each submitted refresh
+
+    def submit(self, refresh: Callable[[], None], /) -> None:
+        self.pending.append(refresh)
+
+    def run_pending(self) -> None:
+        while self.pending:
+            self.pending.pop(0)()
+
+
+@dataclass(frozen=True, slots=True)
+class _Worker:
+    control_plane: Mock
+    clock: _Clock
+    refreshes: _Refreshes
+    client: HTTPHandler
+    lookups: ProfileLookupCache
+
+    def resolve(self, profile_arn: str = HAIKU_PROFILE_ARN) -> str | None:
+        return foundation_model_behind_profile(
+            profile_arn,
+            STATIC_KEYS,
+            client=self.client,
+            lookups=self.lookups,
+            refreshes=self.refreshes,
+            clock=self.clock,
+        )
+
+    def resolve_at(self, now: float) -> str | None:
+        self.clock.now = now
+        return self.resolve()
+
+
+def _in_turn(*answers: Callable[[httpx.Request], httpx.Response]) -> Callable[[httpx.Request], httpx.Response]:
+    remaining: Final = iter(answers)
+    return lambda request: next(remaining)(request)
+
+
+def _worker(*answers: Callable[[httpx.Request], httpx.Response]) -> _Worker:
+    control_plane: Final = Mock(side_effect=_in_turn(*answers))
+    clock: Final = _Clock()
+    return _Worker(control_plane, clock, _Refreshes(), _client(control_plane), InMemoryCache(clock=clock))
+
+
+def _fail_unexpectedly(request: httpx.Request) -> httpx.Response:
+    raise RuntimeError("a bug in the lookup")
+
+
 @pytest.mark.parametrize(
-    ("answer", "retry_after_seconds"),
+    ("answer", "wait_seconds"),
     [
-        pytest.param(_raise(httpx.ReadTimeout), TRANSIENT_PROFILE_LOOKUP_RETRY_SECONDS, id="timeout"),
-        pytest.param(_raise(httpx.ConnectError), TRANSIENT_PROFILE_LOOKUP_RETRY_SECONDS, id="transport_error"),
-        pytest.param(_respond(429, b"{}"), TRANSIENT_PROFILE_LOOKUP_RETRY_SECONDS, id="throttled"),
-        pytest.param(_respond(503, b"{}"), TRANSIENT_PROFILE_LOOKUP_RETRY_SECONDS, id="unavailable"),
-        pytest.param(_respond(403, b"{}"), FAILED_PROFILE_LOOKUP_RETRY_SECONDS, id="access_denied"),
-        pytest.param(_respond(404, b"{}"), FAILED_PROFILE_LOOKUP_RETRY_SECONDS, id="not_found"),
-        pytest.param(_respond(200, b"<html>"), FAILED_PROFILE_LOOKUP_RETRY_SECONDS, id="not_a_profile"),
-        pytest.param(_undecodable_body, FAILED_PROFILE_LOOKUP_RETRY_SECONDS, id="undecodable_body"),
+        pytest.param(_raise(httpx.ReadTimeout), 60, id="timeout"),
+        pytest.param(_raise(httpx.ConnectError), 60, id="transport_error"),
+        pytest.param(_respond(429, b"{}"), 60, id="throttled"),
+        pytest.param(_respond(503, b"{}"), 60, id="unavailable"),
+        pytest.param(_respond(403, b"{}"), 5 * 60, id="access_denied"),
+        pytest.param(_respond(404, b"{}"), 5 * 60, id="not_found"),
+        pytest.param(_respond(200, b"<html>"), 5 * 60, id="not_a_profile"),
+        pytest.param(_undecodable_body, 5 * 60, id="undecodable_body"),
     ],
 )
-def test_failed_lookup_is_retried_once_its_wait_is_up_and_not_before(
-    answer: Callable[[httpx.Request], httpx.Response], retry_after_seconds: int
+def test_failed_lookup_is_refreshed_in_the_background_once_its_wait_is_up_and_not_before(
+    answer: Callable[[httpx.Request], httpx.Response], wait_seconds: int
 ) -> None:
+    worker: Final = _worker(answer, _control_plane())
+
+    worker.resolve()
+    inside_the_wait: Final = worker.resolve_at(wait_seconds - 1)
+    submitted_inside_the_wait: Final = len(worker.refreshes.pending)
+    once_due: Final = worker.resolve_at(wait_seconds + 1)
+    submitted_once_due: Final = len(worker.refreshes.pending)
+    gets_on_request_threads: Final = worker.control_plane.call_count
+    worker.refreshes.run_pending()
+
+    assert (inside_the_wait, submitted_inside_the_wait) == (None, 0)
+    assert (once_due, submitted_once_due, gets_on_request_threads) == (None, 1, 1)
+    assert worker.resolve() == HAIKU_5_5
+    assert worker.control_plane.call_count == 2
+
+
+class _ReadTogether:
+    def __init__(self, lookups: ProfileLookupCache, readers: int) -> None:
+        self._lookups: Final = lookups
+        self._first_reads: Final = threading.Barrier(readers, timeout=10)
+        self._reads: Final = itertools.count()
+
+    def get_cache(self, key: str) -> object:
+        cached: Final = self._lookups.get_cache(key)
+        if next(self._reads) < self._first_reads.parties:
+            self._first_reads.wait()
+        return cached
+
+    def set_cache(self, key: str, value: object, *, ttl: float) -> None:
+        self._lookups.set_cache(key, value, ttl=ttl)
+
+
+def test_concurrent_due_requests_answer_at_once_and_start_one_refresh_that_brings_the_model_in() -> None:
+    worker: Final = _worker(_respond(503, b"{}"), _control_plane())
+    worker.resolve()
+    worker.clock.now = 61
+    both_read_the_due_failure: Final = replace(worker, lookups=_ReadTogether(worker.lookups, readers=2))
+
+    with ThreadPoolExecutor(max_workers=2) as requests:
+        due_answers: Final = tuple(requests.submit(both_read_the_due_failure.resolve) for _ in range(2))
+        answered: Final = tuple(due_answer.result(timeout=10) for due_answer in due_answers)
+    submitted: Final = len(worker.refreshes.pending)
+    gets_on_request_threads: Final = worker.control_plane.call_count
+    worker.refreshes.run_pending()
+
+    assert (answered, submitted, gets_on_request_threads) == ((None, None), 1, 1)
+    assert worker.resolve() == HAIKU_5_5
+    assert worker.control_plane.call_count == 2
+
+
+def test_refresh_that_raises_leaves_the_profile_refreshable_after_the_next_wait() -> None:
+    worker: Final = _worker(_respond(503, b"{}"), _fail_unexpectedly, _control_plane())
+    worker.resolve()
+    worker.resolve_at(61)
+    worker.refreshes.run_pending()
+
+    inside_the_next_wait: Final = worker.resolve_at(61 + 59)
+    submitted_inside_the_next_wait: Final = len(worker.refreshes.pending)
+    worker.resolve_at(61 + 61)
+    submitted_after_the_next_wait: Final = len(worker.refreshes.pending)
+    worker.refreshes.run_pending()
+
+    assert (inside_the_next_wait, submitted_inside_the_next_wait, submitted_after_the_next_wait) == (None, 0, 1)
+    assert worker.resolve() == HAIKU_5_5
+
+
+def test_refresh_warns_again_only_when_the_failure_changes(caplog: pytest.LogCaptureFixture) -> None:
+    worker: Final = _worker(_respond(503, b"{}"), _respond(503, b"{}"), _respond(403, b"{}"))
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        worker.resolve()
+        for due_at in (61, 122):
+            worker.resolve_at(due_at)
+            worker.refreshes.run_pending()
+
+    assert worker.control_plane.call_count == 3
+    first, second = _warnings(caplog)
+    assert "(HTTP 503)" in first
+    assert "(HTTP 403)" in second
+
+
+def test_due_request_still_answers_once_the_refresh_pool_has_shut_down() -> None:
+    worker: Final = _worker(_respond(503, b"{}"))
+    worker.resolve()
+    worker.clock.now = 61
+    shut_down: Final = ThreadPoolExecutor(max_workers=1)
+    shut_down.shutdown()
+
+    resolved: Final = foundation_model_behind_profile(
+        HAIKU_PROFILE_ARN,
+        STATIC_KEYS,
+        client=worker.client,
+        lookups=worker.lookups,
+        refreshes=shut_down,
+        clock=worker.clock,
+    )
+
+    assert resolved is None
+    assert worker.control_plane.call_count == 1
+
+
+def test_default_refresh_runs_off_the_request_thread_on_its_own_pool() -> None:
+    refreshed_on: Final[Future[str]] = Future()
+    answer_profile: Final = _control_plane()
+
+    def answer_and_record_the_thread(request: httpx.Request) -> httpx.Response:
+        refreshed_on.set_result(threading.current_thread().name)
+        return answer_profile(request)
+
+    client: Final = _client(Mock(side_effect=_in_turn(_respond(503, b"{}"), answer_and_record_the_thread)))
     clock: Final = _Clock()
-    control_plane: Final = Mock(side_effect=answer)
-    client: Final = _client(control_plane)
     lookups: Final = InMemoryCache(clock=clock)
+    foundation_model_behind_profile(HAIKU_PROFILE_ARN, STATIC_KEYS, client=client, lookups=lookups, clock=clock)
+    clock.now = 61
 
-    foundation_model_behind_profile(HAIKU_PROFILE_ARN, STATIC_KEYS, client=client, lookups=lookups)
-    clock.now = retry_after_seconds - 1
-    foundation_model_behind_profile(HAIKU_PROFILE_ARN, STATIC_KEYS, client=client, lookups=lookups)
-    calls_before_the_wait_is_up: Final = control_plane.call_count
-    clock.now = retry_after_seconds + 1
-    foundation_model_behind_profile(HAIKU_PROFILE_ARN, STATIC_KEYS, client=client, lookups=lookups)
+    due_answer: Final = foundation_model_behind_profile(
+        HAIKU_PROFILE_ARN, STATIC_KEYS, client=client, lookups=lookups, clock=clock
+    )
 
-    assert (calls_before_the_wait_is_up, control_plane.call_count) == (1, 2)
+    assert due_answer is None
+    assert refreshed_on.result(timeout=10).startswith("bedrock-profile-lookup")
+
+
+def test_lookup_gives_up_connecting_after_one_second_and_waits_five_seconds_for_the_rest() -> None:
+    control_plane: Final = Mock(side_effect=_control_plane())
+
+    foundation_model_behind_profile(
+        HAIKU_PROFILE_ARN, STATIC_KEYS, client=_client(control_plane), lookups=InMemoryCache()
+    )
+
+    (request,) = (call.args[0] for call in control_plane.call_args_list)
+    assert request.extensions["timeout"] == {"connect": 1.0, "read": 5.0, "write": 5.0, "pool": 5.0}
 
 
 class _RecordingCache:
@@ -424,6 +594,34 @@ def test_concurrent_first_requests_for_a_profile_share_one_lookup() -> None:
 
     assert resolved == [HAIKU_5_5, HAIKU_5_5]
     assert control_plane.call_count == 1
+
+
+def test_slow_first_lookup_for_one_profile_does_not_hold_up_another_profile() -> None:
+    haiku_in_flight: Final = threading.Event()
+    release_haiku: Final = threading.Event()
+    answer_profile: Final = _control_plane()
+
+    def answer_haiku_slowly(request: httpx.Request) -> httpx.Response:
+        if _raw_path(request) == _profile_path(HAIKU_PROFILE_ARN):
+            haiku_in_flight.set()
+            release_haiku.wait(timeout=10)
+        return answer_profile(request)
+
+    client: Final = _client(Mock(side_effect=answer_haiku_slowly))
+    lookups: Final = InMemoryCache()
+
+    def resolve(profile_arn: str) -> str | None:
+        return foundation_model_behind_profile(profile_arn, STATIC_KEYS, client=client, lookups=lookups)
+
+    with ThreadPoolExecutor(max_workers=2) as requests:
+        haiku: Final = requests.submit(resolve, HAIKU_PROFILE_ARN)
+        try:
+            assert haiku_in_flight.wait(timeout=10)
+            sonnet_while_haiku_waits: Final = requests.submit(resolve, SONNET_PROFILE_ARN).result(timeout=5)
+        finally:
+            release_haiku.set()
+
+    assert (sonnet_while_haiku_waits, haiku.result(timeout=10)) == (SONNET_4_5, HAIKU_5_5)
 
 
 @pytest.mark.parametrize(
