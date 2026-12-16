@@ -339,6 +339,17 @@ def test_count_tokens_endpoint_encodes_model_id(monkeypatch):
                 }
             ],
         },
+        {
+            "model": "us.anthropic.claude-opus-4-8",
+            "messages": [
+                {"role": "user", "content": [{"toolResult": {"toolUseId": "t1", "content": [{"text": "ok"}]}}]},
+            ],
+        },
+        {
+            "model": "us.moonshotai.kimi-k3",
+            "system": [None],
+            "messages": [{"role": "user", "content": [None, {"type": "tool_result", "content": [None]}]}],
+        },
     ],
 )
 def test_count_tokens_request_problem_leaves_bodies_bedrock_can_judge_to_bedrock(request_data):

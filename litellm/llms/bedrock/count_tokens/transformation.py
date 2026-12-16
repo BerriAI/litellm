@@ -78,11 +78,19 @@ def _first_non_object(blocks: JsonValue) -> int | None:
     return next((position for position, block in enumerate(items) if not isinstance(block, dict)), None)
 
 
+def _tool_result_content(block: Mapping[str, JsonValue]) -> JsonValue:
+    if "type" not in block:
+        return _json_dict(block.get("toolResult")).get("content")
+    return block.get("content") if block.get("type") == "tool_result" else None
+
+
 def _tool_result_block_problem(index: int, block_index: int, block: Mapping[str, JsonValue]) -> str | None:
-    nested: Final = _first_non_object(block.get("content")) if block.get("type") == "tool_result" else None
+    nested: Final = _first_non_object(_tool_result_content(block))
     if nested is None:
         return None
-    return f"Message {index} content block {block_index} content block {nested} must be an object"
+    return (
+        f"Message {index} content block {block_index} is a tool result whose content block {nested} must be an object"
+    )
 
 
 def _block_problem(index: int, block_index: int, block: JsonValue) -> str | None:
@@ -350,10 +358,15 @@ class BedrockCountTokensConfig(BaseAWSLLM):
         return {"input_tokens": input_tokens}
 
     def count_tokens_request_problem(self, request_data: Mapping[str, JsonValue]) -> str | None:
-        if not request_data.get("model"):
+        model: Final = request_data.get("model")
+        if not model:
             return "model parameter is required"
         messages: Final = _json_list(request_data.get("messages"))
-        block_problem: Final = _system_block_problem(request_data.get("system")) or _content_blocks_problem(messages)
+        block_problem: Final = (
+            _system_block_problem(request_data.get("system")) or _content_blocks_problem(messages)
+            if isinstance(model, str) and is_claude_model_target("bedrock", model)
+            else None
+        )
         if block_problem is not None:
             return block_problem
         if self._detect_input_type(request_data) == "invokeModel":
