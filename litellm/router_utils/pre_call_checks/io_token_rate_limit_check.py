@@ -36,7 +36,7 @@ from litellm._uuid import uuid
 from litellm.constants import NO_MAX_TOKENS_TPM_RESERVATION_FRACTION
 from litellm.litellm_core_utils.attempt_settlement import current_attempt_id, release_in_background, released
 from litellm.litellm_core_utils.core_helpers import as_object_list, coerce_token_limit
-from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models
+from litellm.litellm_core_utils.deployment_pricing import deployment_media_models
 from litellm.litellm_core_utils.internal_call_metadata import (
     IO_TOKEN_ATTEMPT_KEY,
     IO_TOKEN_RESERVATION_ID_KEY,
@@ -280,7 +280,7 @@ def _estimate_input_tokens(
         text, media_tokens = (
             split_embedding_input_tokens(
                 request_input,
-                partial(deployment_backend_models, (deployment,)),
+                partial(deployment_media_models, (deployment,)),
                 input_type=_sent_input_type(request_kwargs, deployment),
                 unmapped_reads_media=True,
             )
@@ -1003,7 +1003,7 @@ async def _raise_if_turn_input_passes_itpm(
 
 def _estimate_key(deployment: Mapping[str, object]) -> tuple[str, tuple[str, ...]]:
     tokenizer_model, _ = _tokenizer_and_served_models(deployment)
-    return tokenizer_model, deployment_backend_models((deployment,))
+    return tokenizer_model, deployment_media_models((deployment,))
 
 
 def _passes_itpm_on_its_own(deployment: Mapping[str, object], estimated_input: int) -> bool:

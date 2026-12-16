@@ -3673,6 +3673,7 @@ async def prepare_key_update_data(
     data_json.pop("key", None)
     data_json.pop("new_key", None)
     data_json.pop("grace_period", None)  # Request-only param, not a DB column
+    data_json.pop("send_invite_email", None)
     if _resends_stored_routes(data, existing_key_row):
         data_json.pop("allowed_routes", None)
     if _resends_stored_permissions(data, existing_key_row):

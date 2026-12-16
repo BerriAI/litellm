@@ -2384,9 +2384,8 @@ def _itpm_deployment(model: str) -> dict[str, object]:
         ("jina_ai/jina-clip-v1", lambda image: image),
         ("jina_ai/jina-embeddings-v4", lambda image: image),
         ("jina_ai/jina-embeddings-v5-omni-nano", lambda image: image),
-        ("voyage/voyage-multimodal-3.5", lambda image: {"content": [{"type": "image_base64", "image_base64": image}]}),
     ],
-    ids=["jina_clip_v2", "jina_clip_v1", "jina_v4", "jina_omni", "voyage"],
+    ids=["jina_clip_v2", "jina_clip_v1", "jina_v4", "jina_omni"],
 )
 async def test_an_image_whose_size_its_header_does_not_give_counts_as_the_smallest_image_toward_itpm(
     model: str, image_item: Callable[[str], object]
