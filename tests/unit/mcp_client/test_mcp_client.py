@@ -7624,12 +7624,16 @@ async def test_current_page_demotes_completed_cleanup_classification() -> None:
     owner: Final = ("caller", "server")
     key: Final = ("server", "completed")
     close: Final = AsyncMock()
-    assert tracker.defer_if_absent(key, owner, 30, close, completed=True)
+    assert tracker.try_retain(key, owner, 30, close)
+    tracker.release_callback(key, page=2, completed=True)(30)
+    assert tracker.defer_completed((key,))
     tracker.pause_expiration(key, page=2)
 
     assert not tracker.superseded(key, 2)
-    tracker.mark_unfinished(key, owner)
-    assert not tracker._deferred[key].completed
+    tracker.mark_unfinished(key, owner, 1)
+    assert tracker._deferred[key].completed and tracker._releases[key].completed
+    tracker.mark_unfinished(key, owner, 2)
+    assert not tracker._deferred[key].completed and not tracker._releases[key].completed
     assert tracker.try_retain(("server", "current"), owner, 30, close)
     assert not tracker.defer_overflow(("server", "extra"), owner, 30, close, True)
 
@@ -7655,7 +7659,7 @@ async def test_cleanup_generation_survives_classification_replace() -> None:
     tracker.expire_in(key, 0)
     await asyncio.wait_for(started.wait(), 1)
     assert not tracker.superseded(key, 2)
-    tracker.mark_unfinished(key, owner)
+    tracker.mark_unfinished(key, owner, 2)
     finish.set()
     await tracker.drain_cleanups(1)
 
@@ -7673,9 +7677,9 @@ async def test_unfinished_page_does_not_demote_another_owner() -> None:
     tracker.release_callback(key, page=2, completed=True)(30)
 
     assert not tracker.superseded(key, 2)
-    tracker.mark_unfinished(key, owner_a)
+    tracker.mark_unfinished(key, owner_a, 2)
     assert tracker._deferred[key].completed
-    tracker.mark_unfinished(key, owner_b)
+    tracker.mark_unfinished(key, owner_b, 2)
     assert not tracker._deferred[key].completed
     tracker.discard(key)
 
@@ -7708,7 +7712,7 @@ async def test_older_cleanup_does_not_remove_new_generation() -> None:
     finish_first.set()
     await asyncio.sleep(0)
 
-    assert tracker._retrying[key].generation is second_generation
+    assert tracker._retrying[key].generation == second_generation
     finish_second.set()
     await tracker.drain_cleanups(1)
     assert key not in tracker._retrying
@@ -7832,6 +7836,68 @@ async def test_latest_cleanup_owner_wins_with_reverse_store_order() -> None:
     finish_old.set()
     finish_new.set()
     await tracker.drain_cleanups(1)
+
+
+@pytest.mark.asyncio
+async def test_newer_same_page_cleanup_owner_controls_retry_admission() -> None:
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(asyncio.get_running_loop())
+    key: Final = ("server", "sid")
+    owner_a, owner_b = ("A", "server"), ("B", "server")
+    close: Final = AsyncMock()
+    older: Final = mcp_client_module._RetainedListingSession(owner_a, close, None, completed=True, page=2)
+    newer: Final = mcp_client_module._RetainedListingSession(owner_b, close, None, completed=True, page=2)
+    tracker._expiring[key] = older
+    tracker._retrying[key] = newer
+
+    assert not tracker.defer_if_absent(key, owner_a, 30, close)
+    assert tracker.defer_if_absent(key, owner_b, 30, close)
+    tracker.discard(key)
+
+
+@pytest.mark.asyncio
+async def test_capacity_probe_cannot_demote_a_newer_final_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(
+        asyncio.get_running_loop(), max_per_owner=1, max_total=1
+    )
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: tracker)
+    url: Final = "https://example.com/mcp"
+    key: Final = (url, "sid")
+    owner: Final = ("caller", url)
+    filler: Final = (url, "filler")
+    close: Final = AsyncMock()
+    assert tracker.try_retain(filler, owner, 60, close)
+    tracker.pause_expiration(key, page=1)
+    session: Final = ToolListingSession("sid", page=1, owner_scope="caller")
+    session.retain_for_page(had_cursor=True, has_next_cursor=True)
+    client: Final = MCPClient(server_url=url)
+    final_generation: int | None = None
+
+    async def publish_final_page(*_args: object) -> bool:
+        nonlocal final_generation
+        tracker.discard(filler)
+        assert tracker.defer_if_absent(key, owner, 60, close, completed=True)
+        final_generation = tracker._deferred[key].generation
+        tracker.release_callback(key, page=2, completed=True)(60)
+        return True
+
+    monkeypatch.setattr(client, "_prune_closed_retained_sessions", publish_final_page)
+    async with httpx2.AsyncClient() as http_client:
+        assert await client._finalize_listing_session(http_client, session) is None
+
+    final_cleanup: Final = tracker._deferred[key]
+    assert (final_cleanup.owner_key, final_cleanup.completed, final_cleanup.generation) == (
+        owner,
+        True,
+        final_generation,
+    )
+    assert final_cleanup.timer is not None and not final_cleanup.timer.cancelled()
+    assert tracker._releases[key].completed and tracker._releases[key].page == 2
+    assert key not in tracker._entries
+    next_key: Final = (url, "next")
+    assert tracker.try_retain(next_key, ("next-owner", url), 60, close)
+    assert tracker._deferred[key] is final_cleanup
+    tracker.discard(key)
+    tracker.discard(next_key)
 
 
 @pytest.mark.asyncio
