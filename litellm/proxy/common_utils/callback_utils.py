@@ -481,8 +481,8 @@ def get_model_group_from_litellm_kwargs(kwargs: dict) -> str | None:
 
 
 def get_model_group_from_request_data(data: dict) -> str | None:
-    _metadata: Final = data.get("metadata", None) or {}
-    _model_group: Final = _metadata.get("model_group", None)
+    _metadata: Final = data.get("metadata", None)
+    _model_group: Final = _metadata.get("model_group", None) if isinstance(_metadata, dict) else None
     return _model_group if isinstance(_model_group, str) else None
 
 
@@ -494,7 +494,8 @@ def get_remaining_tokens_and_requests_from_request_data(data: dict) -> dict[str,
 
     """
     headers: Final = {}
-    _metadata: Final = data.get("metadata", None) or {}
+    _raw_metadata: Final = data.get("metadata", None)
+    _metadata: Final = _raw_metadata if isinstance(_raw_metadata, dict) else {}
     model_group: Final = get_model_group_from_request_data(data)
 
     # The h11 package considers "/" or ":" invalid and raise a LocalProtocolError
