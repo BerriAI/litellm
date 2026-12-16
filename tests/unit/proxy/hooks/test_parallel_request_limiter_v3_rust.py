@@ -4481,7 +4481,8 @@ async def test_sampling_inside_a_tool_call_runs_on_the_tool_calls_slot_and_settl
 
 
 @pytest.mark.asyncio
-async def test_sampling_outside_a_tool_call_takes_and_gives_back_a_slot_of_its_own() -> None:
+@pytest.mark.parametrize("sampling_succeeds", [True, False], ids=["succeeds", "fails"])
+async def test_sampling_outside_a_tool_call_takes_and_gives_back_a_slot_of_its_own(sampling_succeeds: bool) -> None:
     api_key: Final = hash_token("mcp-listing-sampling-key")
     local_cache: Final = DualCache()
     handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(local_cache))
@@ -4501,8 +4502,13 @@ async def test_sampling_outside_a_tool_call_takes_and_gives_back_a_slot_of_its_o
             request_state=outer_request_state,
         )
 
-    outer: Final[dict[str, object]] = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "list tools"}]}
-    await pre_call(outer)
+    await pre_call(
+        {
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "list tools"}],
+            "litellm_call_id": "listing-outer",
+        }
+    )
     with borrowing_request_slot(None):
         await pre_call(
             {
@@ -4512,16 +4518,19 @@ async def test_sampling_outside_a_tool_call_takes_and_gives_back_a_slot_of_its_o
             }
         )
         assert in_flight() == 2
-        await handler.async_log_success_event(
-            kwargs={"litellm_call_id": "listing-sampling", "call_type": CallTypes.acompletion.value},
-            response_obj=None,
-            start_time=None,
-            end_time=None,
-        )
+        sampling_kwargs: Final = {"litellm_call_id": "listing-sampling", "call_type": CallTypes.acompletion.value}
+        if sampling_succeeds:
+            await handler.async_log_success_event(
+                kwargs=sampling_kwargs, response_obj=None, start_time=None, end_time=None
+            )
+        else:
+            await handler.async_log_failure_event(
+                kwargs=sampling_kwargs, response_obj=None, start_time=None, end_time=None
+            )
     assert in_flight() == 1
 
     await handler.async_log_success_event(
-        kwargs={"litellm_call_id": outer["litellm_call_id"]}, response_obj=None, start_time=None, end_time=None
+        kwargs={"litellm_call_id": "listing-outer"}, response_obj=None, start_time=None, end_time=None
     )
     assert in_flight() == 0
 
