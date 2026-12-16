@@ -686,7 +686,7 @@ async def test_shutdown_counts_a_failure_still_waiting_on_its_streams_success_lo
     ledger: Final = _SpendLedgerDatabase()
     worker: Final = LoggingWorker()
     writer: Final = DBSpendUpdateWriter(accounting_clock=lambda: 0.0)
-    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache(), logging_worker=worker)
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
     gate: Final = _SuccessLogGate(held=True)
     monkeypatch.setattr(proxy_logging, "db_spend_update_writer", writer)
     monkeypatch.setattr(proxy_server, "prisma_client", _prisma_over(ledger))

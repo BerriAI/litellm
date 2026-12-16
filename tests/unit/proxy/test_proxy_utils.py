@@ -4948,41 +4948,51 @@ def _logging_obj_with_a_success_log_held_until(
 
 
 @pytest.mark.asyncio
-async def test_a_failure_waiting_for_a_streams_success_log_leaves_the_logging_worker_free(
+async def test_shutdown_still_logs_a_failure_whose_streams_success_log_the_logging_worker_drops(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.caching.caching import DualCache
+    from litellm.litellm_core_utils.litellm_logging import enqueue_tracked_stream_success_log
     from litellm.litellm_core_utils.logging_worker import LoggingWorker
+    from litellm.proxy import proxy_server
+    from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
     from litellm.proxy.utils import ProxyLogging
 
+    monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", "10.5")
     worker: Final = LoggingWorker(concurrency=1)
     success_log_done: Final = asyncio.Event()
     spend_row_hook: Final = _SpendRowFailureHook(success_log_done)
     monkeypatch.setattr(litellm, "callbacks", [spend_row_hook])
-    unrelated_callback_ran: Final = asyncio.Event()
+    logging_obj: Final = Logging(
+        model="claude-sonnet-4-5",
+        messages=[{"role": "user", "content": "Repeat my phone number"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="dropped-success-log",
+        function_id="dropped-success-log",
+    )
+    worker.ensure_initialized_and_enqueue(async_coroutine=asyncio.Event().wait())
+    enqueue_tracked_stream_success_log(worker, logging_obj, success_log_done.wait())
+    await ProxyLogging(user_api_key_cache=DualCache()).post_call_failure_hook(
+        request_data={"model": "claude-sonnet-4-5", "litellm_logging_obj": logging_obj},
+        original_exception=ValueError("callback crashed after the last event"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/messages"),
+    )
 
-    async def unrelated_callback() -> None:
-        unrelated_callback_ran.set()
+    async def nothing_to_flush() -> None:
+        return None
 
+    GracefulShutdownManager.start_shutdown(clock=lambda: 100.0)
     try:
-        await ProxyLogging(user_api_key_cache=DualCache(), logging_worker=worker).post_call_failure_hook(
-            request_data={
-                "model": "claude-sonnet-4-5",
-                "litellm_logging_obj": _logging_obj_with_a_success_log_held_until(success_log_done),
-            },
-            original_exception=ValueError("callback crashed after the last event"),
-            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/messages"),
+        await proxy_server._flush_spend_around_logging_drain_on_shutdown(  # pyright: ignore[reportPrivateUsage]  # the shutdown sequence under test
+            nothing_to_flush, flush_rust=nothing_to_flush, worker=worker, clock=lambda: 100.0
         )
-        worker.ensure_initialized_and_enqueue(async_coroutine=unrelated_callback())
-        await asyncio.wait_for(unrelated_callback_ran.wait(), timeout=2)
-        hooks_run_while_the_success_log_is_held: Final = list(spend_row_hook.ran_after_the_success_log)
     finally:
-        success_log_done.set()
-    await _eventually(lambda: bool(spend_row_hook.ran_after_the_success_log))
-    await worker.stop()
+        GracefulShutdownManager.reset()
 
-    assert hooks_run_while_the_success_log_is_held == []
-    assert spend_row_hook.ran_after_the_success_log == [True]
+    assert spend_row_hook.ran_after_the_success_log == [False]
+    assert worker.pending_count == 0
 
 
 @pytest.mark.asyncio
@@ -5428,54 +5438,6 @@ async def test_a_failure_while_a_streams_success_log_runs_retires_its_baseline_c
     assert logging_obj.baseline_observation is not None
     assert logging_obj.baseline_observation.observation.reason == "failed_request"
     assert spend_row_hook.ran_after_the_success_log == [True]
-
-
-@pytest.mark.asyncio
-async def test_a_failure_waiting_past_the_logging_workers_timeout_still_runs_its_spend_row_hook_without_timing_out(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import logging
-
-    from litellm._logging import verbose_logger
-    from litellm.caching.caching import DualCache
-    from litellm.litellm_core_utils.logging_worker import LoggingWorker
-    from litellm.proxy.utils import ProxyLogging
-
-    class WarningRecords(logging.Handler):
-        def __init__(self) -> None:
-            super().__init__(level=logging.WARNING)
-            self.messages: Final[list[str]] = []
-
-        def emit(self, record: logging.LogRecord) -> None:
-            self.messages.append(record.getMessage())
-
-    worker_timeout: Final = 0.3
-    worker: Final = LoggingWorker(timeout=worker_timeout, timeout_summary_window=0.0)
-    success_log_done: Final = asyncio.Event()
-    spend_row_hook: Final = _SpendRowFailureHook(success_log_done)
-    monkeypatch.setattr(litellm, "callbacks", [spend_row_hook])
-    warnings: Final = WarningRecords()
-    verbose_logger.addHandler(warnings)
-    try:
-        await ProxyLogging(user_api_key_cache=DualCache(), logging_worker=worker).post_call_failure_hook(
-            request_data={
-                "model": "claude-sonnet-4-5",
-                "litellm_logging_obj": _logging_obj_with_a_success_log_held_until(success_log_done),
-            },
-            original_exception=ValueError("callback crashed after the last event"),
-            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/messages"),
-        )
-        await asyncio.sleep(worker_timeout * 2)
-        success_log_done.set()
-        await _eventually(lambda: bool(spend_row_hook.ran_after_the_success_log))
-        await asyncio.sleep(worker_timeout * 2)
-        await worker.stop()
-    finally:
-        success_log_done.set()
-        verbose_logger.removeHandler(warnings)
-
-    assert spend_row_hook.ran_after_the_success_log == [True]
-    assert [message for message in warnings.messages if "timed out" in message] == []
 
 
 @pytest.mark.asyncio

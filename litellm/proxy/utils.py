@@ -236,7 +236,6 @@ from litellm.litellm_core_utils.litellm_logging import (
     deployment_pricing_model_info,
     registered_model_info,
 )
-from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER, LoggingWorker
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.redact_messages import (
     MESSAGE_REDACTION_ENABLE_HEADERS,
@@ -2060,10 +2059,6 @@ def _stream_success_log_to_wait_for(litellm_logging_obj: object) -> Logging | No
     return litellm_logging_obj if litellm_logging_obj.stream_success_log_in_flight else None
 
 
-async def _run_deferred_failure_log(deferred: Callable[[], Awaitable[object]]) -> None:
-    _ = await deferred()
-
-
 def _keys_replaced(before: Mapping[str, object], after: Mapping[str, object]) -> frozenset[str]:
     return frozenset(
         key
@@ -2908,10 +2903,8 @@ class ProxyLogging:
         user_api_key_cache: UserApiKeyCache,
         premium_user: bool = False,
         hook_cache: DualCache | None = None,
-        logging_worker: LoggingWorker = GLOBAL_LOGGING_WORKER,
     ):
         ## INITIALIZE  LITELLM CALLBACKS ##
-        self.logging_worker: Final = logging_worker
         self.call_details: dict = {}
         self.call_details["user_api_key_cache"] = user_api_key_cache
         self.hook_cache: Final = (
@@ -7184,20 +7177,18 @@ class ProxyLogging:
             FAILURE_ROW_END_TIME_KEY: datetime.now(timezone.utc),
         }
 
-    def _defer_until_stream_success_logged(
-        self, logging_obj: Logging, deferred: Callable[[], Awaitable[object]]
-    ) -> None:
+    @staticmethod
+    def _defer_until_stream_success_logged(logging_obj: Logging, deferred: Callable[[], Awaitable[object]]) -> None:
         _ = spawn_logging_task(
             asyncio.get_running_loop(),
-            self._enqueue_once_stream_success_logged(logging_obj, deferred),
+            ProxyLogging._run_once_stream_success_logged(logging_obj, deferred),
             task_name="Failure log waiting for a stream success log",
         )
 
-    async def _enqueue_once_stream_success_logged(
-        self, logging_obj: Logging, deferred: Callable[[], Awaitable[object]]
-    ) -> None:
+    @staticmethod
+    async def _run_once_stream_success_logged(logging_obj: Logging, deferred: Callable[[], Awaitable[object]]) -> None:
         await logging_obj.stream_success_logged()
-        self.logging_worker.ensure_initialized_and_enqueue(async_coroutine=_run_deferred_failure_log(deferred))
+        _ = await deferred()
 
     @staticmethod
     async def _settle_failed_stream(logging_obj: Logging, delivery: Callable[[], Awaitable[None]] | None) -> None:
