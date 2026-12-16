@@ -21,7 +21,7 @@ from litellm.utils import (
 
 _DEFAULT_API_BASE: Final = "https://api.aesoteric.ai/v1"
 _CHAT_COMPLETIONS_URL: Final = f"{_DEFAULT_API_BASE}/chat/completions"
-_CHAT_MODEL_ID: Final = "DeepSeek-V4.1-Flash-1017-aeso"
+_CHAT_MODEL_ID: Final = "DeepSeek-V4.1-Flash-1214-aeso"
 _CHAT_MODEL: Final = f"aesoteric/{_CHAT_MODEL_ID}"
 _CHAT_COMPLETION: Final = {
     "id": "chatcmpl_aesoteric",
@@ -152,9 +152,7 @@ def test_aesoteric_model_capabilities_match_cost_map() -> None:
     assert supports_prompt_caching(_CHAT_MODEL) is row["supports_prompt_caching"]
     assert supports_response_schema(_CHAT_MODEL) is row["supports_response_schema"]
     assert supports_vision(_CHAT_MODEL) is ("image" in row["supported_modalities"])
-    assert resolve_supported_reasoning_efforts(row, deployment_is_mapped=True) == tuple(
-        row["reasoning_effort_levels"]
-    )
+    assert resolve_supported_reasoning_efforts(row, deployment_is_mapped=True) == tuple(row["reasoning_effort_levels"])
 
 
 def test_aesoteric_uncatalogued_model_uses_provider_defaults() -> None:
@@ -207,7 +205,9 @@ def test_aesoteric_wildcard_lists_every_aesoteric_row() -> None:
 
 
 def test_aesoteric_registries_stay_in_sync() -> None:
-    backup_cost_map: Final = json.loads((_REPO_ROOT / "litellm/model_prices_and_context_window_backup.json").read_text())
+    backup_cost_map: Final = json.loads(
+        (_REPO_ROOT / "litellm/model_prices_and_context_window_backup.json").read_text()
+    )
     assert {name: _COST_MAP_ROWS[name] for name in _AESOTERIC_ROWS} == {
         name: backup_cost_map[name] for name in _AESOTERIC_ROWS
     }
@@ -215,9 +215,11 @@ def test_aesoteric_registries_stay_in_sync() -> None:
     root_endpoints: Final = json.loads((_REPO_ROOT / "provider_endpoints_support.json").read_text())["providers"][
         "aesoteric"
     ]
-    backup_endpoints: Final = json.loads(
-        (_REPO_ROOT / "litellm/provider_endpoints_support_backup.json").read_text()
-    )["providers"]["aesoteric"]
+    backup_endpoints: Final = json.loads((_REPO_ROOT / "litellm/provider_endpoints_support_backup.json").read_text())[
+        "providers"
+    ]["aesoteric"]
     assert root_endpoints == backup_endpoints
     assert root_endpoints["endpoints"]["chat_completions"] is True
-    assert root_endpoints["endpoints"]["embeddings"] is False
+    assert root_endpoints["endpoints"]["embeddings"] is any(
+        _COST_MAP_ROWS[name].get("mode") == "embedding" for name in _AESOTERIC_ROWS
+    )

@@ -4064,7 +4064,7 @@
         "default_value": null
       }
     ],
-    "default_model_placeholder": "aesoteric/DeepSeek-V4.1-Flash-1017-aeso"
+    "default_model_placeholder": "aesoteric/DeepSeek-V4.1-Flash-1214-aeso"
   },
   {
     "provider": "Sail",
