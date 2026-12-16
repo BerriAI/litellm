@@ -23,7 +23,7 @@ class TestCopilotResumedSession:
         (workspace / "code.txt").unlink()
         second: Final = copilot.resume(
             first.session_id,
-            "code.txt has been deleted. Without running any command, reply with the code it held.",
+            "code.txt has been deleted. Without running any command, reply with the value it held.",
             cwd=workspace,
         )
         assert second.exit_code == 0, second
