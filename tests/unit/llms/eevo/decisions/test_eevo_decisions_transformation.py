@@ -200,6 +200,59 @@ async def test_systemone_images_skip_names_the_caller_already_gave_an_asset(resp
 
 
 @pytest.mark.asyncio
+async def test_ten_or_more_images_get_same_width_names_so_no_name_is_a_prefix_of_another(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
+
+    await litellm.asystemone(
+        model="eevo/eevo-1",
+        state=_STATE,
+        questions=_QUESTIONS,
+        images=tuple(f"data:image/png;base64,iVBO{index}" for index in range(10)),
+        api_key="caller-key",
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    names: Final = tuple(f"litellm_image_{index:02d}" for index in range(1, 11))
+    assert body["assets"] == {
+        name: {"type": "image", "format": "png", "data_base64": f"iVBO{index}"} for index, name in enumerate(names)
+    }
+    assert body["state"] == "\n\n".join((_STATE, *names))
+    assert not any(a != b and b.startswith(a) for a in body["assets"] for b in body["assets"])
+
+
+@pytest.mark.asyncio
+async def test_an_image_after_a_repeated_one_keeps_the_name_of_its_position(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
+
+    await litellm.adecisions(
+        model="eevo/eevo-1",
+        input=(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/AA=="},
+                    {"type": "input_image", "image_url": "data:image/png;base64,iVBO"},
+                    {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/AA=="},
+                    {"type": "input_image", "image_url": "data:image/png;base64,iVBP"},
+                ],
+            },
+        ),
+        questions=({"type": "predicate", "name": "torn", "instructions": "Is the box in litellm_image_4 torn?"},),
+        api_key="caller-key",
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["assets"] == {
+        "litellm_image_1": {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="},
+        "litellm_image_2": {"type": "image", "format": "png", "data_base64": "iVBO"},
+        "litellm_image_4": {"type": "image", "format": "png", "data_base64": "iVBP"},
+    }
+    assert body["state"] == "litellm_image_1\n\nlitellm_image_2\n\nlitellm_image_1\n\nlitellm_image_4"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("state", "named_state"),
     (
@@ -253,7 +306,7 @@ async def test_decisions_message_images_reach_eevo_as_assets_a_box_question_can_
                 ],
             },
         ),
-        questions=({"type": "box", "name": "dent", "instructions": "the dent in litellm_image_3"},),
+        questions=({"type": "box", "name": "dent", "instructions": "the dent in litellm_image_2"},),
         api_key="caller-key",
     )
 
@@ -261,10 +314,9 @@ async def test_decisions_message_images_reach_eevo_as_assets_a_box_question_can_
     assert body["assets"] == {
         "litellm_image_1": {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="},
         "litellm_image_2": {"type": "image", "format": "png", "data_base64": "iVBO"},
-        "litellm_image_3": {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="},
     }
-    assert body["state"] == "Front:\n\nlitellm_image_1\n\nBack:\n\nlitellm_image_2\n\nFront again:\n\nlitellm_image_3"
-    assert body["questions"] == {"dent": {"type": "box", "instructions": "the dent in litellm_image_3"}}
+    assert body["state"] == "Front:\n\nlitellm_image_1\n\nBack:\n\nlitellm_image_2\n\nFront again:\n\nlitellm_image_1"
+    assert body["questions"] == {"dent": {"type": "box", "instructions": "the dent in litellm_image_2"}}
     assert response.model_dump(mode="json")["answers"] == [
         {"type": "box", "name": "dent", "box": dict(_LABEL_BOX), "confidence": 0.3, "found": 0.53}
     ]

@@ -69,6 +69,32 @@ function AnswerDetails({ answer }: { answer: SystemOneAnswer }) {
     );
   }
 
+  if (answer.type === "choice" && answer.multiple === true) {
+    const options = Object.entries(answer.probabilities).sort(([, first], [, second]) => second - first);
+    return (
+      <div className="grid gap-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs text-muted-foreground">
+            {t("playground.systemOne.responseView.selectedChoices")}
+          </span>
+          {answer.choices.map((choice) => (
+            <Badge key={choice}>{choice}</Badge>
+          ))}
+        </div>
+        <div className="grid gap-3">
+          {options.map(([label, probability]) => (
+            <ProbabilityMeter
+              key={label}
+              label={label}
+              probability={probability}
+              selected={answer.choices.includes(label)}
+            />
+          ))}
+        </div>
+      </div>
+    );
+  }
+
   if (answer.type === "choice") {
     const options = Object.entries(answer.probabilities).sort(([, first], [, second]) => second - first);
     return (

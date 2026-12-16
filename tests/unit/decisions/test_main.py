@@ -2224,7 +2224,7 @@ def test_openai_decisions_use_the_same_settings_as_other_openai_calls(
 
 
 @pytest.mark.asyncio
-async def test_input_images_reach_typesafe_as_assets_named_in_the_order_they_appear(
+async def test_input_images_reach_typesafe_as_assets_and_a_repeated_image_is_sent_once(
     respx_mock: respx.MockRouter,
 ) -> None:
     route: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_RESPONSE)
@@ -2242,7 +2242,7 @@ async def test_input_images_reach_typesafe_as_assets_named_in_the_order_they_app
             }
         ],
         questions=[
-            {"type": "predicate", "name": "is_defect", "instructions": "Is litellm_image_2 a defect?"},
+            {"type": "predicate", "name": "is_defect", "instructions": "Is litellm_image_1 a defect?"},
             {
                 "type": "choice",
                 "name": "sentiment",
@@ -2256,8 +2256,8 @@ async def test_input_images_reach_typesafe_as_assets_named_in_the_order_they_app
 
     sent: Final = json.loads(route.calls.last.request.content)
     png: Final = {"type": "image", "format": "png", "data_base64": "AA=="}
-    assert sent["assets"] == {"litellm_image_1": png, "litellm_image_2": png}
-    assert sent["state"] == "litellm_image_1\n\nand again\n\nlitellm_image_2"
+    assert sent["assets"] == {"litellm_image_1": png}
+    assert sent["state"] == "litellm_image_1\n\nand again\n\nlitellm_image_1"
 
 
 @pytest.mark.asyncio

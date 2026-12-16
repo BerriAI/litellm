@@ -79,8 +79,8 @@ class BoxQuestion(LiteLLMPydanticObjectBase):
         DecisionsJSON,
         Field(
             description=(
-                "What to find, and in which image, such as 'the coffee mug in `photo`'. Images sent in `images` "
-                "are named litellm_image_1, litellm_image_2 and so on, in the order they appear"
+                "What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in "
+                "`images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear"
             )
         ),
     ]
