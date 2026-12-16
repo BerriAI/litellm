@@ -716,15 +716,15 @@ async def test_generate_content_adapter_honors_request_ttl(
     assert route.call_count == upstream_calls
 
 
-@pytest.mark.parametrize(("turns", "upstream_calls"), [(4, 1), (5, 2)])
+@pytest.mark.parametrize(("container", "turns", "upstream_calls"), [(list, 4, 1), (list, 5, 2), (tuple, 5, 2)])
 @pytest.mark.asyncio
 async def test_generate_content_adapter_counts_caller_turns_for_max_messages(
-    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch, turns: int, upstream_calls: int
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch, container: type, turns: int, upstream_calls: int
 ):
     monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local", max_messages=4))
-    contents: Final = [
+    contents: Final = container(
         {"role": "user" if turn % 2 == 0 else "model", "parts": [{"text": f"Turn {turn}"}]} for turn in range(turns)
-    ]
+    )
 
     with respx.mock() as upstream:
         route: Final = upstream.post("http://upstream.test/v1/chat/completions").mock(

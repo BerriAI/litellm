@@ -5,7 +5,7 @@ from openai.types.chat import ChatCompletionStreamOptionsParam
 from typing_extensions import TypedDict
 
 import litellm
-from litellm.caching.caching import with_caller_message_count
+from litellm.caching.caching import request_cache_controls, with_caller_message_count
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.types.google_genai.adapters import GenerateContentCompletionKwargs
 from litellm.types.router import GenericLiteLLMParams
@@ -16,7 +16,6 @@ from .transformation import GoogleGenAIAdapter
 # Initialize adapter
 GOOGLE_GENAI_ADAPTER: Final = GoogleGenAIAdapter()
 CUSTOM_PRICING_PARAMS: Final = frozenset(CustomPricingLiteLLMParams.model_fields)
-REQUEST_CACHE_CONTROL_PARAMS: Final = ("caching", "cache", "cache_key", "ttl")
 
 
 class _TranslatedCompletionKwargs(TypedDict, total=False, extra_items=object):
@@ -78,11 +77,9 @@ class GenerateContentToCompletionHandler:
                 completion_kwargs["proxy_server_request"] = extra_kwargs["proxy_server_request"]
             if "litellm_metadata" in extra_kwargs:
                 completion_kwargs["litellm_metadata"] = extra_kwargs["litellm_metadata"]
-            completion_kwargs.update(
-                {key: extra_kwargs[key] for key in REQUEST_CACHE_CONTROL_PARAMS if key in extra_kwargs}
-            )
+            completion_kwargs.update(request_cache_controls(extra_kwargs))
         completion_kwargs.update(
-            with_caller_message_count(extra_kwargs or {}, len(contents) if isinstance(contents, list) else 1)
+            with_caller_message_count(extra_kwargs or {}, len(contents) if isinstance(contents, list) else None)
         )
 
         if isinstance(custom_logging_obj, LiteLLMLoggingObj):
