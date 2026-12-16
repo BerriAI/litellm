@@ -16317,6 +16317,8 @@ def _if_chain_route(model: str, custom_llm_provider: str | None, text_completion
         return "anthropic_text"
     if custom_llm_provider == "anthropic":
         return "anthropic"
+    if custom_llm_provider == "anthropic_google_cloud":
+        return "anthropic_google_cloud"
     if custom_llm_provider == "nlp_cloud":
         return "nlp_cloud"
     if custom_llm_provider == "aleph_alpha":

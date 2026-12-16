@@ -34,6 +34,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     is_form_content_type,
     numeric_form_fields,
     populate_request_with_path_params,
+    read_json_route_body,
     read_raw_json_body,
     read_request_body,
     read_request_path_params,
@@ -1978,3 +1979,20 @@ def test_read_request_path_params_returns_mappings_and_drops_non_mapping_metadat
 
 def test_read_request_path_params_without_request_is_none() -> None:
     assert read_request_path_params(None) is None
+
+
+@pytest.mark.asyncio
+async def test_a_json_route_body_read_that_fails_under_a_json_label_keeps_its_own_error() -> None:
+    request: Final = _starlette_request(b'{"model": "m"}', "application/json")
+    async for _ in request.stream():
+        pass
+
+    with pytest.raises(RuntimeError, match="Stream consumed"):
+        await read_json_route_body(request)
+
+
+@pytest.mark.asyncio
+async def test_a_form_labelled_json_route_body_auth_did_not_read_is_returned_as_sent() -> None:
+    body: Final = b'{"model": "m"}'
+
+    assert await read_json_route_body(_starlette_request(body, "application/x-www-form-urlencoded")) == body

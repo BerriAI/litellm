@@ -322,6 +322,7 @@ from .litellm_core_utils.streaming_chunk_builder_utils import (
 )
 from .llms.anthropic.chat import AnthropicChatCompletion
 from .llms.anthropic.common_utils import is_claude_tool_target
+from .llms.anthropic_google_cloud.common_utils import GOOGLE_CLOUD_DEPLOYMENT_KWARGS
 from .llms.azure.audio_transcriptions import AzureAudioTranscription
 from .llms.azure.azure import AzureChatCompletion, check_dynamic_azure_params
 from .llms.azure.chat.o_series_handler import AzureOpenAIO1ChatCompletion
@@ -3341,6 +3342,31 @@ def _complete_anthropic(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
     return response
 
 
+def _complete_anthropic_google_cloud(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:  # pyright: ignore[reportUnusedFunction]  # completion()'s dispatch chain calls it, as it does every sibling
+    return base_llm_http_handler.completion(  # pyright: ignore[reportUnknownMemberType]  # the shared handler's signature carries bare dicts
+        model=ctx.model,
+        stream=ctx.stream,
+        messages=ctx.messages,
+        acompletion=ctx.acompletion,
+        api_base=ctx.api_base,
+        model_response=ctx.model_response,
+        optional_params=ctx.optional_params,
+        litellm_params={
+            **ctx.litellm_params,
+            **{key: ctx.request_params[key] for key in GOOGLE_CLOUD_DEPLOYMENT_KWARGS if ctx.request_params.get(key)},
+        },
+        shared_session=ctx.shared_session,
+        custom_llm_provider=ctx.custom_llm_provider,
+        timeout=ctx.timeout,  # pyright: ignore[reportArgumentType]  # completion() resolves a concrete timeout before dispatch
+        headers=ctx.headers,
+        encoding=_get_encoding(),
+        api_key=ctx.api_key,
+        logging_obj=ctx.logging,
+        client=_dispatch_client_http(ctx),
+        provider_config=ctx.provider_config,
+    )
+
+
 def _complete_nlp_cloud(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     acompletion: Final = ctx.acompletion
     api_base = ctx.api_base
@@ -5939,6 +5965,7 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
         {
             "anthropic_text": _complete_anthropic_text,
             "anthropic": _complete_anthropic,
+            "anthropic_google_cloud": _complete_anthropic_google_cloud,
             "nlp_cloud": _complete_nlp_cloud,
             "aleph_alpha": _complete_aleph_alpha,
             "cohere_chat": _complete_cohere_chat,
@@ -10209,10 +10236,7 @@ def _provider_token_counter(model: str, custom_llm_provider: str) -> "BaseTokenC
     from litellm.utils import ProviderConfigManager
 
     try:
-        provider_model_info: Final = ProviderConfigManager.get_provider_model_info(
-            model=model, provider=LlmProviders(custom_llm_provider)
-        )
-        return None if provider_model_info is None else provider_model_info.get_token_counter()
+        return ProviderConfigManager.get_provider_token_counter(model=model, provider=LlmProviders(custom_llm_provider))
     except Exception as e:  # noqa: BLE001  # a provider config that cannot load counts with the local estimate
         verbose_logger.debug("No provider token counter for model=%s: %s", model, e)
         return None
