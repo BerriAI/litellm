@@ -2197,7 +2197,9 @@ def test_bedrock_get_document_format_mimetypes_success():
 
 def test_bedrock_get_document_format_unsupported_mime_is_a_bad_request():
     """A document type Bedrock cannot read is a mistake in the request, reported as a 400."""
-    with pytest.raises(litellm.BadRequestError, match="No supported extensions for MIME type: application/octet-stream") as error:
+    with pytest.raises(
+        litellm.BadRequestError, match="No supported extensions for MIME type: application/octet-stream"
+    ) as error:
         BedrockImageProcessor._get_document_format(
             mime_type="application/octet-stream", supported_doc_formats=["pdf", "docx", "xlsx"]
         )
