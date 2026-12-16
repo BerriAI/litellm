@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -397,11 +398,13 @@ def test_polled_result_that_fails_validation_stays_out_of_the_error() -> None:
         function_id="bfl-image-edit-transform",
     )
 
-    with pytest.raises(BlackForestLabsError, match="200 response could not be parsed") as raised:
+    with pytest.raises(ValidationError) as raised:
         BlackForestLabsImageEditConfig().transform_image_edit_response(
             model="flux-kontext-pro", raw_response=raw_response, logging_obj=logging_obj
         )
 
-    assert raised.value.status_code == 500
+    assert [(detail["type"], detail["loc"]) for detail in raised.value.errors()] == [
+        ("string_type", ("result", "sample"))
+    ]
     assert reply_text not in str(raised.value)
     assert reply_text not in "".join(traceback.format_exception(raised.value))

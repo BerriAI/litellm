@@ -292,5 +292,5 @@ def test_transform_response_keeps_a_reply_that_fails_validation_out_of_the_error
         )
 
     assert exc_info.value.status_code == 200
-    assert str(exc_info.value) == "Error processing response: ValidationError (string_type)"
+    assert str(exc_info.value) == "Error processing response: ValidationError (string_type at content)"
     assert _CANARY not in "".join(traceback.format_exception(exc_info.value))

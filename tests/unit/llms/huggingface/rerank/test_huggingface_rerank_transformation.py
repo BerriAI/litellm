@@ -434,3 +434,25 @@ def test_huggingface_rerank_forwards_truncate_options() -> None:
 
     assert response.results is not None
     assert response.results[0]["relevance_score"] == 0.9
+
+
+def test_response_transformation_of_a_cut_reply_keeps_the_reply_out_of_the_error() -> None:
+    from litellm.llms.huggingface.common_utils import HuggingFaceError
+    from litellm.llms.huggingface.rerank.transformation import HuggingFaceRerankConfig
+    from litellm.types.rerank import RerankResponse
+
+    reply: Final = httpx.Response(
+        200,
+        content=b'[{"index": 0, "score": 0.9, "text": "CANARY-REPLY-TEXT',
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid/rerank"),
+    )
+
+    with pytest.raises(HuggingFaceError) as raised:
+        HuggingFaceRerankConfig().transform_rerank_response(
+            model="BAAI/bge-reranker-base", raw_response=reply, model_response=RerankResponse(), logging_obj=None
+        )
+
+    assert raised.value.status_code == 200
+    assert "200 response could not be parsed" in str(raised.value)
+    assert "CANARY-REPLY-TEXT" not in str(raised.value)

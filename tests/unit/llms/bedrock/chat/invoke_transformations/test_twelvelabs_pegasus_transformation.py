@@ -252,7 +252,9 @@ def test_reply_without_message_text_keeps_the_reply_out_of_the_error() -> None:
         function_id="reply-without-message",
     )
 
-    with pytest.raises(BedrockError, match=r"^Error setting response content") as exc_info:
+    with pytest.raises(
+        BedrockError, match=r"^Error setting response content: Unable to set message content$"
+    ) as exc_info:
         AmazonTwelveLabsPegasusConfig().transform_response(
             model="twelvelabs.pegasus-1-2-v1:0",
             raw_response=reply,

@@ -447,7 +447,7 @@ class AgentCoreSearchConfig(BaseSearchConfig, BaseAWSLLM):
             return events[-1]
         raise BedrockError(
             status_code=502,
-            message=f"AgentCore gateway returned SSE without a JSON data frame: {text[:200]}",
+            message=f"AgentCore gateway returned SSE without a JSON data frame ({len(raw_response.content)} bytes)",
             headers=raw_response.headers,
         )
 

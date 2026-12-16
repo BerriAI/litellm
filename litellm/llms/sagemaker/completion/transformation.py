@@ -4,7 +4,6 @@ Translate from OpenAI's `/v1/chat/completions` to Sagemaker's `/invoke`
 In the Huggingface TGI format.
 """
 
-import json
 import time
 import types
 from collections.abc import Mapping
@@ -21,6 +20,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     render_custom_prompt_template,
 )
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse, Usage
 from litellm.utils import token_counter
@@ -241,11 +241,11 @@ class SagemakerConfig(BaseConfig):
                 completion_output = completion_output.replace(prompt, "", 1)
 
             model_response.choices[0].message.content = completion_output
-        except Exception:
+        except Exception as e:
             raise SagemakerError(
-                message=f"LiteLLM Error: Unable to parse sagemaker RAW RESPONSE {json.dumps(completion_response)}",
+                message=unparseable_response_message(raw_response, e),
                 status_code=500,
-            )
+            ) from None
 
         ## CALCULATING USAGE - baseten charges on time, not tokens - have some mapping of cost here.
         prompt_tokens: Final = token_counter(

@@ -18,7 +18,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 from litellm._logging import verbose_logger
 from litellm.caching.caching import InMemoryCache
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.base_llm.unparseable_response import parse_failure_reason
+from litellm.llms.base_llm.unparseable_response import without_reply_content
 from litellm.llms.custom_httpx.http_handler import (
     HTTPHandler,
     get_async_httpx_client,
@@ -247,10 +247,7 @@ def _parse_token_response(response: httpx.Response) -> tuple[str, int]:
     try:
         data: Final = _TOKEN_RESPONSE.validate_python(response.json())
     except ValidationError as e:
-        raise GigaChatAuthError(
-            status_code=500,
-            message=f"Invalid token response: {parse_failure_reason(e)}",
-        ) from None
+        raise without_reply_content(e) from None
 
     # GigaChat returns either 'tok'/'exp' or 'access_token'/'expires_at'
     access_token: Final = data.get("tok") or data.get("access_token")
@@ -260,7 +257,7 @@ def _parse_token_response(response: httpx.Response) -> tuple[str, int]:
         raise GigaChatAuthError(
             status_code=500,
             message="Invalid token response, it has no 'tok' or 'access_token' field",
-        ) from None
+        )
 
     # expires_at is in milliseconds
     expires_at: int

@@ -308,7 +308,7 @@ class VertexAIRAGIngestion(BaseRAGIngestion, VertexBase):
                 if corpus_name:
                     return corpus_name
                 else:
-                    raise Exception(f"No corpus name in operation response: {operation_data}")
+                    raise Exception("No corpus name in operation response")
 
             verbose_logger.debug("Operation not done yet, attempt %s/%s", attempt + 1, max_retries)
             await asyncio.sleep(retry_delay)

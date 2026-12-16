@@ -20,7 +20,7 @@ from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.llms.base_llm.base_utils import type_to_response_format_param
 from litellm.llms.base_llm.chat.transformation import BaseConfig
-from litellm.llms.base_llm.unparseable_response import parse_failure_reason, unparseable_response_message
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation import (
     AmazonInvokeConfig,
 )
@@ -247,22 +247,18 @@ class AmazonTwelveLabsPegasusConfig(AmazonInvokeConfig, BaseConfig):
         finish_reason: Final = map_finish_reason(finish_reason_raw)
 
         # Set the response content
-        try:
-            if (
-                message_content
-                and hasattr(model_response.choices[0], "message")
-                and getattr(model_response.choices[0].message, "tool_calls", None) is None
-            ):
-                model_response.choices[0].message.content = message_content
-                model_response.choices[0].finish_reason = finish_reason
-            else:
-                raise Exception("Unable to set message content")
-        except Exception as e:
+        if not (
+            message_content
+            and hasattr(model_response.choices[0], "message")
+            and getattr(model_response.choices[0].message, "tool_calls", None) is None
+        ):
             raise BedrockError(
-                message=f"Error setting response content: {parse_failure_reason(e)}",
+                message="Error setting response content: Unable to set message content",
                 status_code=raw_response.status_code,
                 headers=raw_response.headers,
-            ) from None
+            )
+        model_response.choices[0].message.content = message_content
+        model_response.choices[0].finish_reason = finish_reason
 
         # Calculate usage from headers
         bedrock_input_tokens: Final = header_value(raw_response.headers, "x-amzn-bedrock-input-token-count")

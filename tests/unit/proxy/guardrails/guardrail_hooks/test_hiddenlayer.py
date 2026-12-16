@@ -1132,6 +1132,21 @@ def hanging_auth_server():
         thread.join(timeout=5)
 
 
+@responses.activate
+def test_get_jwt_token_reply_without_an_access_token_stays_out_of_the_error() -> None:
+    responses.add(
+        responses.POST,
+        "https://auth.hiddenlayer.invalid/oauth2/token",
+        json={"token_type": "bearer", "id_token": "CANARY-REPLY-TEXT"},
+        status=200,
+    )
+
+    with pytest.raises(RuntimeError, match=r"the response has no access_token$") as raised:
+        _get_jwt(auth_url="https://auth.hiddenlayer.invalid", api_id="id", api_key="secret")
+
+    assert "CANARY-REPLY-TEXT" not in str(raised.value)
+
+
 def test_get_jwt_gives_up_at_the_timeout_instead_of_blocking_the_event_loop(hanging_auth_server):
     """
     `_get_jwt` runs synchronously inside `_call_hiddenlayer`, so an auth host that

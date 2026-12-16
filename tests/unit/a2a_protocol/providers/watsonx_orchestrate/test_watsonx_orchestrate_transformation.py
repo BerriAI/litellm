@@ -8,6 +8,7 @@ import pytest
 
 
 from litellm.a2a_protocol.providers.config_manager import A2AProviderConfigManager
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.a2a_protocol.providers.watsonx_orchestrate import handler as wxo_handler
 from litellm.a2a_protocol.providers.watsonx_orchestrate.handler import (
     WatsonxOrchestrateHandler,
@@ -574,3 +575,32 @@ def test_config_manager_returns_wxo_provider():
     )
     assert config is not None
     assert config.__class__.__name__ == "WatsonxOrchestrateA2AConfig"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("run_data", "error_type", "names"),
+    [
+        pytest.param(
+            {"status": "running", "result": "CANARY-REPLY-TEXT"}, ValueError, "No run_id in response", id="no-run-id"
+        ),
+        pytest.param(
+            {"status": "failed", "run_id": "run-1", "result": "CANARY-REPLY-TEXT"},
+            RuntimeError,
+            "non-success status 'failed'",
+            id="failed-run",
+        ),
+    ],
+)
+async def test_run_that_does_not_succeed_keeps_the_run_reply_out_of_the_error(
+    run_data: dict[str, str], error_type: type[Exception], names: str
+) -> None:
+    with pytest.raises(error_type, match=names) as raised:
+        await WatsonxOrchestrateHandler._get_successful_run_data(
+            run_data=run_data,  # pyright: ignore[reportArgumentType]  # carries a field the run type does not declare
+            base_url="https://cpd.example.com",
+            auth_headers={},
+            client=AsyncHTTPHandler(),
+        )
+
+    assert "CANARY-REPLY-TEXT" not in str(raised.value)

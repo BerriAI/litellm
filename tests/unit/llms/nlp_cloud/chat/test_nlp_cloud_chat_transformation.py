@@ -98,10 +98,14 @@ def test_transform_response_returns_the_generated_text_and_reported_token_counts
     ],
 )
 def test_transform_response_without_usable_generated_text_raises_an_nlp_cloud_error(body: dict[str, object]) -> None:
+    reply_body: Final = {**body, "detail": "CANARY-REPLY-TEXT"}
+
     with pytest.raises(NLPCloudError) as raised:
-        _transform(body)
+        _transform(reply_body)
 
     assert raised.value.status_code == 200
+    assert "200 response could not be parsed" in str(raised.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(raised.value))
 
 
 def test_transform_response_with_a_truncated_body_raises_without_echoing_the_reply() -> None:

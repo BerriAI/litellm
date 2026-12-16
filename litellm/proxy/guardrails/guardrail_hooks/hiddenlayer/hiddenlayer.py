@@ -205,7 +205,7 @@ def _get_jwt(auth_url: str, api_id: str | None, api_key: str | None, timeout: fl
 
     if "access_token" not in resp.json():
         raise RuntimeError(
-            f"Unable to get authentication credentials for the HiddenLayer API - invalid response: {resp.json()}"
+            "Unable to get authentication credentials for the HiddenLayer API - the response has no access_token"
         )
 
     return _token_payload(resp)["access_token"]

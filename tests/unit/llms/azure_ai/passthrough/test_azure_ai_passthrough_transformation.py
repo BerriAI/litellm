@@ -502,7 +502,7 @@ def test_ocr_result_that_fails_validation_keeps_the_page_text_out_of_the_warning
 
     assert logging_obj.call_type == "allm_passthrough_route"
     assert result == {"response": MISTRAL_OCR_BODY}
-    assert "is not costable: ValidationError (string_type)" in caplog.text
+    assert "is not costable: ValidationError (string_type at pages.0.markdown)" in caplog.text
     assert page_text not in caplog.text
 
 

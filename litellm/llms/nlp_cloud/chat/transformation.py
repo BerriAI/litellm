@@ -1,4 +1,3 @@
-import json
 import time
 from collections.abc import Mapping, Sequence, Sized
 from typing import TYPE_CHECKING, Any, Final
@@ -220,11 +219,11 @@ class NLPCloudConfig(BaseConfig):
             try:
                 if _json_len(_DECODED_JSON.validate_python(completion_response["generated_text"])) > 0:
                     model_response.choices[0].message.content = completion_response["generated_text"]
-            except Exception:
+            except Exception as e:
                 raise NLPCloudError(
-                    message=json.dumps(completion_response),
+                    message=unparseable_response_message(raw_response, e),
                     status_code=raw_response.status_code,
-                )
+                ) from None
 
         ## CALCULATING USAGE - baseten charges on time, not tokens - have some mapping of cost here.
         prompt_tokens: Final = _DECODED_JSON.validate_python(completion_response["nb_input_tokens"])

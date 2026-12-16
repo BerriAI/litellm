@@ -28,7 +28,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig
-from litellm.llms.base_llm.unparseable_response import unparseable_response_message
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message, without_reply_content
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllEmbeddingInputValues, AllMessageValues
 from litellm.types.utils import EmbeddingResponse, Usage
@@ -182,9 +182,7 @@ class PerplexityEmbeddingConfig(BaseEmbeddingConfig):
                 raw_response_json
             )
         except ValidationError as e:
-            raise PerplexityEmbeddingError(
-                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
-            ) from None
+            raise without_reply_content(e) from None
 
         model_response.model = response_data.get("model", model)
         model_response.object = response_data.get("object", "list")

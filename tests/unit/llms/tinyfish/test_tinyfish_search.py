@@ -785,7 +785,9 @@ class TestErrorHandling:
         # check TinyFish's schema, not their own input.
         config = TinyfishSearchConfig()
         mock_response = _make_mock_response({"query": "x"})  # no `results` key
-        with pytest.raises(Exception, match=r"SearchResponse schema: ValidationError \(missing\)") as exc_info:
+        with pytest.raises(
+            Exception, match=r"SearchResponse schema: ValidationError \(missing at results\)"
+        ) as exc_info:
             config.transform_search_response(
                 raw_response=mock_response, logging_obj=None
             )

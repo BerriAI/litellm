@@ -581,10 +581,10 @@ def _transform_reply(body: object) -> EmbeddingResponse:
 def test_reply_that_fails_validation_keeps_the_reply_text_out_of_the_error() -> None:
     body: Final = {"object": "CANARY-REPLY-TEXT", "data": []}
 
-    with pytest.raises(PerplexityEmbeddingError, match="200 response could not be parsed") as exc_info:
+    with pytest.raises(ValidationError) as exc_info:
         _transform_reply(body)
 
-    assert exc_info.value.status_code == 200
+    assert [(detail["type"], detail["loc"]) for detail in exc_info.value.errors()] == [("literal_error", ("object",))]
     assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
     assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))
 
