@@ -122,6 +122,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_query_params,
 )
 from litellm.proxy.common_utils.model_listing_utils import alias_map
+from litellm.proxy.common_utils.openai_error_payload import error_status_code
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import (
     AUTH_OBJECTS_TARGET,
@@ -3638,6 +3639,13 @@ class TeamNotFoundError(HTTPException):
         super().__init__(status_code=404, detail=detail)
 
 
+class TeamUpsertFailedError(HTTPException):
+    def __init__(self, team_id: str, reason: str, status_code: int) -> None:
+        super().__init__(
+            status_code=status_code, detail={"error": f"team_id_upsert could not create Team={team_id}. {reason}"}
+        )
+
+
 class AccessGroupNotFoundError(HTTPException):
     """The access group row is provably absent, as opposed to merely unreadable. ``get_access_object``
     reports every failure as a 404, so a group that was never created and a database that would not
@@ -3654,29 +3662,40 @@ class AccessGroupNotFoundError(HTTPException):
 async def _get_team_db_check(
     team_id: str, prisma_client: PrismaClient, team_id_upsert: bool | None = None, *, use_writer: bool = False
 ) -> LiteLLM_TeamTableCachedObj | None:
-    response: LiteLLM_TeamTableCachedObj | None = await bounded_db_lookup(
+    response: Final = await bounded_db_lookup(
         TeamRepository(prisma_client).find_with_model_aliases(team_id, use_writer=use_writer), name="team"
     )
+    if response is not None or not team_id_upsert:
+        return response
+    return await _upsert_team(team_id, prisma_client)
 
-    if response is None and team_id_upsert:
-        from litellm.proxy.management_endpoints.team_endpoints import (
-            _get_default_team_param,  # pyright: ignore[reportPrivateUsage]  # the team endpoints' own default_team_params reader
-            new_team,
-        )
 
+async def _upsert_team(team_id: str, prisma_client: PrismaClient) -> LiteLLM_TeamTableCachedObj:
+    from litellm.proxy.management_endpoints.team_endpoints import (
+        _get_default_team_param,  # pyright: ignore[reportPrivateUsage]  # the team endpoints' own default_team_params reader
+        new_team,
+    )
+
+    try:
         default_models: Final = TypeAdapter(list[str]).validate_python(_get_default_team_param("models") or [])
-        new_team_data: Final = NewTeamRequest(team_id=team_id, models=default_models)
-
-        mock_request: Final = Request(scope={"type": "http"})
-        system_admin_user: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
-
-        created_team_dict: Final = await new_team(
-            data=new_team_data,
-            http_request=mock_request,
-            user_api_key_dict=system_admin_user,
+    except ValidationError as error:
+        raise TeamUpsertFailedError(
+            team_id, "litellm_settings.default_team_params.models must be a list of model names.", 500
+        ) from error
+    try:
+        created: Final = await new_team(
+            data=NewTeamRequest(team_id=team_id, models=default_models),
+            http_request=Request(scope={"type": "http"}),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
         )
-        response = LiteLLM_TeamTableCachedObj.model_validate(created_team_dict)
-    return response
+    except ProxyException as error:
+        created_concurrently: Final = await bounded_db_lookup(
+            TeamRepository(prisma_client).find_with_model_aliases(team_id, use_writer=True), name="team"
+        )
+        if created_concurrently is None:
+            raise TeamUpsertFailedError(team_id, error.message, error_status_code(error, 500)) from error
+        return created_concurrently
+    return LiteLLM_TeamTableCachedObj.model_validate(created)
 
 
 async def _get_team_object_from_user_api_key_cache(
@@ -3818,7 +3837,7 @@ async def read_team(
             team_id_upsert=team_id_upsert,
             use_writer=bool(check_db_only),
         )
-    except TeamNotFoundError:
+    except (TeamNotFoundError, TeamUpsertFailedError):
         raise
     except Exception as error:
         return TeamReadFailed(error)

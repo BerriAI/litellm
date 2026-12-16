@@ -220,7 +220,8 @@ class DefaultTeamSSOParams(LiteLLMPydanticObjectBase):
         description=(
             "Default list of models for teams automatically created via SSO Groups, SCIM, or `team_id_upsert` "
             "(a JWT request or a UI SSO login). When `organization_id` points at an organization with a model "
-            "allowlist, that organization must allow these models or the `team_id_upsert` team is not created"
+            "allowlist, that organization must allow these models, or none of those teams is created and a "
+            "`team_id_upsert` JWT request fails with the organization's reason"
         ),
     )
     max_budget: float | None = Field(

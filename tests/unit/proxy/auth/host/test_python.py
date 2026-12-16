@@ -9,8 +9,9 @@ import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi import Request
+from fastapi import HTTPException, Request
 
+import litellm
 from litellm.caching.dual_cache import DualCache
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler
 from litellm.models.team import LiteLLM_TeamTableCachedObj
@@ -129,6 +130,18 @@ async def test_a_team_read_that_fails_for_another_reason_reads_as_unreadable(mon
     )
 
     assert read is TeamMissing.UNREADABLE
+
+
+@pytest.mark.asyncio
+async def test_a_team_upsert_that_cannot_create_the_team_raises_its_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "default_team_params", {"models": "gpt-4o"})
+    install_rust_auth_stores(monkeypatch, RustAuthStores(team=FakeTeamStore()))
+    host: Final = replace(_host(), prisma_client=SimpleNamespace())  # pyright: ignore[reportArgumentType]  # the team read goes through the repository
+
+    with pytest.raises(HTTPException) as raised:
+        await host.team("new-dept", upsert=True)
+
+    assert (raised.value.status_code, "default_team_params.models" in str(raised.value.detail)) == (500, True)
 
 
 @pytest.mark.asyncio

@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
-from fastapi import Request, status
+from fastapi import HTTPException, Request, status
 from prisma.errors import DataError
 
 import litellm
@@ -77,6 +77,7 @@ from litellm.proxy.auth.auth_checks import (
     common_checks,
     fetch_key_object_from_db_with_reconnect,
     get_key_object,
+    get_team_object,
     get_user_object,
     read_email_verified,
     invalidate_team_member_spend_state,
@@ -1923,6 +1924,64 @@ async def test_get_team_db_check_does_not_call_new_team_if_exists(mock_new_team,
     )
 
     # Verify that `new_team` was NEVER called, because the team was found.
+    mock_new_team.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch("litellm.proxy.management_endpoints.team_endpoints.new_team", new_callable=AsyncMock)
+async def test_a_team_upsert_the_organization_refuses_fails_with_the_organizations_reason(mock_new_team, monkeypatch):
+    _install_store(monkeypatch, RustTeamRepository, AsyncMock(return_value=None))
+    mock_new_team.side_effect = ProxyException(
+        message="Model 'approved-model' not in organization's allowed models.",
+        type=ProxyErrorTypes.bad_request_error,
+        param=None,
+        code=400,
+    )
+
+    with pytest.raises(HTTPException) as raised:
+        await get_team_object("new-dept", MagicMock(), UserApiKeyCache(), check_db_only=True, team_id_upsert=True)
+
+    assert (raised.value.status_code, raised.value.detail) == (
+        400,
+        {
+            "error": "team_id_upsert could not create Team=new-dept. "
+            "Model 'approved-model' not in organization's allowed models."
+        },
+    )
+
+
+@pytest.mark.asyncio
+@patch("litellm.proxy.management_endpoints.team_endpoints.new_team", new_callable=AsyncMock)
+async def test_a_team_upsert_that_loses_the_creation_race_returns_the_team_the_winner_created(
+    mock_new_team, monkeypatch
+):
+    _install_store(
+        monkeypatch,
+        RustTeamRepository,
+        AsyncMock(return_value=None),
+        writer=AsyncMock(return_value=_team_json(team_id="new-dept", models=["approved-model"])),
+    )
+    mock_new_team.side_effect = ProxyException(
+        message="Team id = new-dept already exists.", type=ProxyErrorTypes.bad_request_error, param=None, code=400
+    )
+
+    team: Final = await _get_team_db_check(team_id="new-dept", prisma_client=MagicMock(), team_id_upsert=True)
+
+    assert team is not None
+    assert (team.team_id, team.models) == ("new-dept", ["approved-model"])
+
+
+@pytest.mark.parametrize("models", ["approved-model", [1, 2]], ids=["string", "integers"])
+@pytest.mark.asyncio
+@patch("litellm.proxy.management_endpoints.team_endpoints.new_team", new_callable=AsyncMock)
+async def test_a_team_upsert_with_malformed_default_models_names_the_setting(mock_new_team, monkeypatch, models):
+    monkeypatch.setattr(litellm, "default_team_params", {"models": models})
+    _install_store(monkeypatch, RustTeamRepository, AsyncMock(return_value=None))
+
+    with pytest.raises(HTTPException) as raised:
+        await get_team_object("new-dept", MagicMock(), UserApiKeyCache(), check_db_only=True, team_id_upsert=True)
+
+    assert (raised.value.status_code, "default_team_params.models" in str(raised.value.detail)) == (500, True)
     mock_new_team.assert_not_called()
 
 

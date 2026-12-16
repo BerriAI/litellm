@@ -51,7 +51,7 @@ def _signer(private_key: rsa.RSAPrivateKey) -> Signer:
 def upserting_jwt_rig(
     gateway: Gateway,
     directory: Path,
-    team_claim: Mapping[str, str],
+    team_claim: Mapping[str, JsonValue],
     default_team_params: Mapping[str, JsonValue] | None,
     *,
     workers: int = 1,

@@ -325,13 +325,10 @@ def test_concurrent_first_requests_for_one_new_team_create_it_once_with_the_defa
     with ThreadPoolExecutor(max_workers=BURST) as pool:
         answers: Final = tuple(pool.map(lambda marker: _chat_raw(matrix, token, matrix.approved, marker), markers))
     served: Final = frozenset(marker for marker, (status, _) in zip(markers, answers, strict=True) if status == 200)
-    lost_the_creation_race: Final = tuple(
-        (status, text) for status, text in answers if status != 200 and (status != 404 or team_id not in text)
-    )
     settled: Final = _chat_raw(matrix, token, matrix.approved, _marker())
     refused: Final = _chat_raw(matrix, token, matrix.unapproved, _marker())
 
-    assert (len(served) >= 1, lost_the_creation_race) == (True, ()), answers
+    assert served == frozenset(markers), answers
     assert served <= matrix.provider_markers()
     assert (team_models(team_id), settled[0], refused[0]) == ([[matrix.approved]], 200, 403), (settled, refused)
 
@@ -427,7 +424,35 @@ def test_malformed_default_models_refuse_the_upsert_without_creating_a_team(
             refused: Final = _control_chat(rig, model, rig.sign({"sub": subject, "dept": team_id}))
             admin: Final = _control_chat(rig, model, None)
 
-            assert (refused.status_code, team_models(team_id), admin.status_code) == (404, [], 200), (
-                refused.text,
-                admin.text,
-            )
+            assert (
+                refused.status_code,
+                "default_team_params.models" in refused.text,
+                team_models(team_id),
+                admin.status_code,
+            ) == (500, True, [], 200), (refused.text, admin.text)
+
+
+def test_under_team_claim_fallback_an_organization_refusing_the_default_models_refuses_the_request(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        organization: Final = scenario.organization(models=[f"not-{model}"])
+        subject: Final = scenario.user(user_role="internal_user")
+        team_id: Final = f"integration-dept-{uuid.uuid4().hex}"
+        with upserting_jwt_rig(
+            gateway,
+            tmp_path,
+            {"team_id_jwt_field": "dept", "team_claim_fallback": True},
+            {"models": [model], "organization_id": organization},
+        ) as rig:
+            scenario.cleanups.callback(delete_team_if_present, scenario, team_id)
+
+            refused: Final = _control_chat(rig, model, rig.sign({"sub": subject, "dept": team_id}))
+
+            assert (
+                refused.status_code,
+                f"team_id_upsert could not create Team={team_id}" in refused.text,
+                "not in organization's allowed models" in refused.text,
+                team_models(team_id),
+            ) == (400, True, True, []), refused.text
