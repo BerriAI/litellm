@@ -851,6 +851,11 @@ class TestEachCallerGetsItsOwnCeiling:
         (policy,) = _policies_sent_to_sts((BedrockFilesHandler(),), session_name="file-download-only")
         assert _granted_actions(policy) == frozenset({"s3:GetObject", "kms:Decrypt"})
 
+    def test_claude_managed_agents_ceiling_grants_only_the_actions_its_sessions_call(self):
+        _signer, actions = _CALLER_ROUTE_ACTIONS["bedrock claude managed agents"]
+        (policy,) = _policies_sent_to_sts((managed_agent_signer(),), session_name="managed-agents-only")
+        assert _granted_actions(policy) == frozenset(actions)
+
     @pytest.mark.parametrize(("route", "via_service"), sorted(_KMS_VIA_SERVICE_BY_ROUTE.items()))
     def test_kms_is_only_granted_through_the_routes_storage_service(self, route: str, via_service: str):
         make_caller, _actions = _CALLER_ROUTE_ACTIONS[route]
