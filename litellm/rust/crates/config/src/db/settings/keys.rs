@@ -140,6 +140,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "return_raw_model_name",
     "return_wildcard_routes",
     "safeguards_classifier_model",
+    "safeguards_classifier_threshold",
     "scheduled_job_stagger",
     "search_tool_deny_by_default",
     "self_serve_budget_policy",

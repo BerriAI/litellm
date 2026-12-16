@@ -12184,19 +12184,24 @@ def test_get_config_list_includes_user_api_key_cache_max_size(monkeypatch):
         app.dependency_overrides.clear()
 
 
-def test_get_config_list_shows_the_safeguards_classifier_model_the_proxy_runs_with(monkeypatch):
+def test_get_config_list_shows_the_safeguards_classifier_settings_the_proxy_runs_with(monkeypatch):
     mock_prisma = MagicMock()
     mock_prisma.db.litellm_config.find_first = AsyncMock(return_value=None)
     monkeypatch.setattr(proxy_server_module, "prisma_client", mock_prisma)
-    monkeypatch.setattr(proxy_server_module, "general_settings", {"safeguards_classifier_model": "jev"})
+    monkeypatch.setattr(
+        proxy_server_module,
+        "general_settings",
+        {"safeguards_classifier_model": "jev", "safeguards_classifier_threshold": 0.3},
+    )
     app.dependency_overrides[proxy_server_module.user_api_key_auth] = lambda: UserAPIKeyAuth(
         user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN
     )
     try:
         resp = TestClient(app).get("/config/list", params={"config_type": "general_settings"})
         assert resp.status_code == 200, resp.text
-        field = next(item for item in resp.json() if item["field_name"] == "safeguards_classifier_model")
-        assert (field["field_type"], field["field_value"]) == ("String", "jev")
+        fields = {item["field_name"]: (item["field_type"], item["field_value"]) for item in resp.json()}
+        assert fields["safeguards_classifier_model"] == ("String", "jev")
+        assert fields["safeguards_classifier_threshold"] == ("Float", 0.3)
     finally:
         app.dependency_overrides.clear()
 

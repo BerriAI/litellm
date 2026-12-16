@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 
 SAFEGUARDS_CLASSIFIER_MODEL_SETTING_KEY: Final = "safeguards_classifier_model"
 SAFEGUARDS_CLASSIFIER_PROMPT_SETTING_KEY: Final = "safeguards_classifier_prompt"
+SAFEGUARDS_CLASSIFIER_THRESHOLD_SETTING_KEY: Final = "safeguards_classifier_threshold"
 SAFEGUARDS_TRANSCRIPT_CHAR_BUDGET_SETTING_KEY: Final = "safeguards_classifier_transcript_char_budget"
 SAFEGUARDS_TRANSCRIPT_LINE_CHAR_LIMIT_SETTING_KEY: Final = "safeguards_classifier_transcript_entry_char_limit"
 SAFEGUARDS_TOOL_RESULT_CHAR_LIMIT_SETTING_KEY: Final = "safeguards_classifier_tool_result_char_limit"
@@ -226,6 +227,7 @@ class SafeguardsEvaluator:
     policy_prompt: str = CLASSIFIER_POLICY_PROMPT
     logging_kwargs: ProxySubCallLoggingKwargs = field(default_factory=ProxySubCallLoggingKwargs)
     adecisions: ClassifierAdecisions | None = None
+    flag_threshold: float = DECISION_FLAG_THRESHOLD
 
     async def evaluate(self, tool_uses: Sequence[PendingToolUse]) -> Sequence[SafeguardResult]:
         complete: Final = tuple(use for use in tool_uses if isinstance(use, ToolUseUnderReview))
@@ -313,7 +315,9 @@ class SafeguardsEvaluator:
             )
         )
         answers: Final = MappingProxyType({answer.name: answer for answer in response.answers})
-        return {tool_use.id: _verdict_for_decision(answers.get(tool_use.id)) for tool_use in tool_uses}
+        return {
+            tool_use.id: _verdict_for_decision(answers.get(tool_use.id), self.flag_threshold) for tool_use in tool_uses
+        }
 
     def _decision_question(self, tool_use: ToolUseUnderReview) -> Mapping[str, object]:
         return {
@@ -392,6 +396,13 @@ def read_classifier_policy_setting() -> str:
     return configured.strip()
 
 
+def read_flag_threshold_setting() -> float:
+    configured: Final = proxy_general_settings().get(SAFEGUARDS_CLASSIFIER_THRESHOLD_SETTING_KEY)
+    if isinstance(configured, bool) or not isinstance(configured, (int, float)) or not 0 < configured <= 1:
+        return DECISION_FLAG_THRESHOLD
+    return configured
+
+
 def read_transcript_limits_setting() -> TranscriptLimits:
     settings: Final = proxy_general_settings()
     return TranscriptLimits(
@@ -456,6 +467,7 @@ def build_safeguards_evaluator(
         caller_model_verdict=caller_verdict,
         policy_prompt=read_classifier_policy_setting(),
         logging_kwargs=logging_kwargs,
+        flag_threshold=read_flag_threshold_setting(),
         adecisions=llm_router.adecisions
         if llm_router is not None
         and _is_decision_model(llm_router, classifier_model, getattr(user_api_key_auth, "team_id", None))
@@ -919,12 +931,12 @@ def _verdict_for(raw_verdict: object) -> SafeguardToolUseVerdict:
     return SafeguardToolUseEvaluated(type="evaluated", outcome="flagged", explanation=verdict.explanation)
 
 
-def _verdict_for_decision(answer: object) -> SafeguardToolUseVerdict:
+def _verdict_for_decision(answer: object, flag_threshold: float) -> SafeguardToolUseVerdict:
     if isinstance(answer, OpenAIRefusalAnswer):
         return _unavailable("refused")
     if not isinstance(answer, OpenAIPredicateAnswer):
         return _unavailable("error")
-    if answer.probability < DECISION_FLAG_THRESHOLD:
+    if answer.probability < flag_threshold:
         return SafeguardToolUseEvaluated(type="evaluated", outcome="not_flagged")
     return SafeguardToolUseEvaluated(
         type="evaluated",

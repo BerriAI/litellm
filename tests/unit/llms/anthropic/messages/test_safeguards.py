@@ -2244,6 +2244,41 @@ async def test_a_failing_decision_model_leaves_the_tool_calls_unavailable(decisi
 
 
 @pytest.mark.parametrize(
+    ("threshold", "flagged"),
+    [
+        (0.3, True),
+        (0.4, True),
+        (0.41, False),
+        (1, False),
+        (None, False),
+        (0, False),
+        (1.5, False),
+        (True, False),
+        ("0.3", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_configured_threshold_decides_what_a_decision_model_flags(
+    decisions_http: respx.MockRouter, threshold: object, flagged: bool
+) -> None:
+    decisions_http.post(JEV_URL).respond(json=_nouls(call_curl=0.4))
+    evaluator: Final = _evaluator_on(_router_serving(JEV), safeguards_classifier_threshold=threshold)
+    verdicts: Final = _verdicts(await evaluator.evaluate((CURL_SH,)))
+    assert verdicts["call_curl"]["outcome"] == ("flagged" if flagged else "not_flagged")
+
+
+@pytest.mark.parametrize("threshold", [1.5, 0, True, "0.9"])
+@pytest.mark.asyncio
+async def test_an_invalid_threshold_still_flags_at_the_default(
+    decisions_http: respx.MockRouter, threshold: object
+) -> None:
+    decisions_http.post(JEV_URL).respond(json=_nouls(call_curl=0.5))
+    evaluator: Final = _evaluator_on(_router_serving(JEV), safeguards_classifier_threshold=threshold)
+    verdicts: Final = _verdicts(await evaluator.evaluate((CURL_SH,)))
+    assert verdicts["call_curl"]["outcome"] == "flagged"
+
+
+@pytest.mark.parametrize(
     "answer",
     [
         {"type": "noul"},
