@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import fnmatch
 import itertools
+import json
 import os
 import re
 import shlex
@@ -485,6 +486,69 @@ def test_merge_base_step_hands_its_consumer_the_events_base_unless_that_branch_i
     consumer: Final = CONSUMERS[step.job_key]
     measured_ref: Final = event_base_ref if event_base_ref in upstream.tip_by_ref else live_base_ref
     assert consumer.observe(StepRun(step, runner)) == consumer.expect(upstream, measured_ref)
+
+
+COST_MAP: Final = "model_prices_and_context_window.json"
+FAKE_CARGO_LOADER: Final = r"""#!/usr/bin/env bash
+cp "${@: -1}" "$RUNNER_TEMP/loaded_cost_map.json"
+"""
+
+
+def _commit_cost_map(repo: Path, rows: Mapping[str, Mapping[str, str]], message: str) -> str:
+    (repo / COST_MAP).write_text(json.dumps(dict(rows), indent=4) + "\n")
+    _git(repo, "add", COST_MAP)
+    _git(repo, "commit", "-qm", message)
+    return _sha(repo, "HEAD")
+
+
+def test_cost_map_guard_loads_the_cost_map_the_merge_would_ship(tmp_path: Path) -> None:
+    repo: Final = tmp_path / "upstream"
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "config", "user.email", "t@t")
+    _git(repo, "config", "user.name", "t")
+    base_rows: Final = MappingProxyType(
+        {"row-main-drops": {"mode": "evaluation"}, "row-nobody-edits": {"mode": "chat"}, "row-pr-edits": {"mode": "chat"}}
+    )
+    merge_base: Final = _commit_cost_map(repo, base_rows, "cost map when the pull request branched")
+    _git(repo, "checkout", "-q", "-b", "feature")
+    head: Final = _commit_cost_map(repo, {**base_rows, "row-pr-edits": {"mode": "embedding"}}, "pull request edits a row")
+    _git(repo, "checkout", "-q", "main")
+    tip: Final = _commit_cost_map(
+        repo, {key: row for key, row in base_rows.items() if key != "row-main-drops"}, "main drops a mode"
+    )
+    upstream: Final = StaleBaseUpstream(
+        path=repo,
+        stale_base=merge_base,
+        head=head,
+        tip_by_ref=MappingProxyType({"main": tip}),
+        merge_base_by_ref=MappingProxyType({"main": merge_base}),
+    )
+    pull_request: Final = MappingProxyType(
+        {
+            "number": "1",
+            "base.ref": "main",
+            "base.sha": merge_base,
+            "head.sha": head,
+            "head.ref": "feature",
+            "user.type": "User",
+        }
+    )
+    runner: Final = _runner(tmp_path, upstream, pull_request, "main")
+    _install_tool(runner.tools / "cargo", FAKE_CARGO_LOADER)
+    job: Final = _workflow(WORKFLOWS_DIR / "cost-map-guard.yml").jobs["cost-map-guard"]
+    _check_out_like_the_job(job, runner)
+    revisions: Final = next(step for step in job.steps if step.id == "revisions")
+    _run_step(revisions, job, runner.context, runner)
+    outputs: Final = {
+        f"steps.revisions.outputs.{name}": value for name, value in _key_values(runner.github_output).items()
+    }
+    load: Final = next(step for step in job.steps if step.name == "Load the cost map through model-catalog")
+    _run_step(load, job, MappingProxyType({**runner.context, **outputs}), runner)
+
+    assert json.loads((runner.temp / "loaded_cost_map.json").read_text()) == {
+        "row-nobody-edits": {"mode": "chat"},
+        "row-pr-edits": {"mode": "embedding"},
+    }
 
 
 UI_API_TYPES_DETECT: Final[str] = next(
