@@ -4941,6 +4941,60 @@ class TestNativeWebSocketDeploymentDefaults:
         assert _timing_items_sent(later) == _timing_items_sent(first)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model", "expected_reasoning", "expected_tools"),
+        [
+            ("openai/gpt-6.2-astra", {"effort": "low"}, None),
+            ("openai/gpt-6.3-astra", {"experimental": {"persistent": {"deadline": "24h"}}}, [{"type": "clock"}]),
+        ],
+        ids=["model-without-persistent-reasoning", "model-with-persistent-reasoning"],
+    )
+    async def test_drop_params_persistent_deployment_keeps_the_client_effort_where_the_model_lacks_it(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        model: str,
+        expected_reasoning: dict[str, object],
+        expected_tools: list[dict[str, object]] | None,
+    ):
+        from unittest.mock import patch
+
+        from litellm import Router
+
+        monkeypatch.setenv("LITELLM_RUST", "false")
+        provider: Final = _ProviderResponsesSocket(partial(next, iter((_turn_completed_with(()),))))
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "astra-persistent",
+                    "litellm_params": {
+                        "model": model,
+                        "api_key": "sk-fake",
+                        "drop_params": True,
+                        "reasoning_effort": {"experimental": {"persistent": {"deadline": "24h"}}},
+                    },
+                }
+            ]
+        )
+
+        with patch("websockets.connect", provider.connect):
+            await router._aresponses_websocket(
+                model="astra-persistent",
+                websocket=_ClientChainingOnEachReply(),
+                first_message=json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "astra-persistent",
+                        "input": [_ASK_FOR_THE_DATE],
+                        "reasoning": {"effort": "low"},
+                    }
+                ),
+            )
+
+        [sent] = provider.sent
+        assert sent["reasoning"] == expected_reasoning
+        assert sent.get("tools") == expected_tools
+
+    @pytest.mark.asyncio
     async def test_extra_body_type_key_never_replaces_the_frame_type(self):
         from types import MappingProxyType
 

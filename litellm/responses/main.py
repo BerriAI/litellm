@@ -3356,14 +3356,17 @@ def _first_ws_frame_with_routed_input(first_message: str, routed_input: object) 
     return json.dumps({**frame, "input": routed_input})
 
 
-def _build_responses_websocket_request_defaults(kwargs: Mapping[str, object]) -> ResponsesWebSocketRequestDefaults:
+def _build_responses_websocket_request_defaults(
+    kwargs: Mapping[str, object], *, backend_drops_persistent: bool = False
+) -> ResponsesWebSocketRequestDefaults:
     deployment_effort: Final = kwargs.get("reasoning_effort")
+    configures_persistent: Final = requests_persistent_reasoning(deployment_effort)
     persistent: Final = (
         _JSON_OBJECT_ADAPTER.validate_python(deployment_effort)
-        if requests_persistent_reasoning(deployment_effort)
+        if configures_persistent and not backend_drops_persistent
         else None
     )
-    default_reasoning: Final = None if persistent is not None else _deployment_reasoning_default(kwargs)
+    default_reasoning: Final = None if configures_persistent else _deployment_reasoning_default(kwargs)
     candidate_params: Final[dict[str, object]] = {
         **kwargs,
         **({"reasoning": default_reasoning} if default_reasoning is not None else {}),
@@ -3485,7 +3488,19 @@ async def _aresponses_websocket(
         user_api_key_dict=_user_api_key_auth_of(kwargs.get("user_api_key_dict")),
         litellm_metadata=_build_litellm_metadata_for_ws(kwargs),
         custom_llm_provider=_custom_llm_provider,
-        request_defaults=_build_responses_websocket_request_defaults(deployment_kwargs),
+        request_defaults=_build_responses_websocket_request_defaults(
+            deployment_kwargs,
+            backend_drops_persistent=_backend_drops_persistent_effort(
+                deployment_kwargs.get("reasoning_effort"),
+                model=resolved_model,
+                custom_llm_provider=_custom_llm_provider,
+                request_kwargs=deployment_kwargs,
+                api_base=resolved_api_base,
+                responses_config=responses_api_provider_config,
+                use_chat_completions_api=False,
+                deployment_model_info=deployment_kwargs.get("model_info"),
+            ),
+        ),
         turn_admission=turn_admission,
         turn_usage_recorder=turn_usage_recorder,
         frame_guard=responses_ws_frame_guard,
