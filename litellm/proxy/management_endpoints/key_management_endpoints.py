@@ -3497,14 +3497,9 @@ async def _key_row_after_soft_budget_write(
     existing_key_row: LiteLLM_VerificationToken,
     change: _SoftBudgetChange,
 ) -> Mapping[str, object]:
-    requested_budget_id: Final = data.get("budget_id")
     budget_id: Final = await _update_key_soft_budget(
         db=db,
-        existing_key_row=(
-            existing_key_row.model_copy(update={"budget_id": requested_budget_id})
-            if isinstance(requested_budget_id, str)
-            else existing_key_row
-        ),
+        existing_key_row=existing_key_row,
         soft_budget=change.soft_budget,
         changed_by=change.changed_by,
     )
@@ -3536,7 +3531,12 @@ async def _write_key_update(
         rebased: Final = await rebase_budget_limits_update(
             tx, "LiteLLM_VerificationToken", hashed_token, existing_key_row.budget_limits, key_row
         )
-        return await tx.litellm_verificationtoken.update(where={"token": hashed_token}, data=rebased, include=include)
+        updated: Final = await tx.litellm_verificationtoken.update(
+            where={"token": hashed_token}, data=rebased, include=include
+        )
+        if updated is None and soft_budget_change is not None:
+            raise HTTPException(status_code=404, detail={"error": "Key not found. It may have just been rotated."})
+        return updated
 
 
 async def _update_key_row(
@@ -7392,6 +7392,11 @@ async def _execute_virtual_key_regeneration(
                 user_api_key_cache=user_api_key_cache,
             )
         _validate_soft_budget_value(data.soft_budget)
+        if {"soft_budget", "budget_id"} <= data.model_fields_set:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "soft_budget and budget_id cannot be changed in the same /key/regenerate request."},
+            )
         # Enforce upperbound key params on regenerate (don't fill defaults)
         _enforce_upperbound_key_params(data, fill_defaults=False, existing_key_row=key_in_db)
         non_default_values = await prepare_key_update_data(

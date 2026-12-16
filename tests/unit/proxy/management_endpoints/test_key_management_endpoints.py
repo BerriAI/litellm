@@ -21160,19 +21160,17 @@ async def test_regenerate_key_update_leaves_new_master_key_out_of_the_key_row() 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "existing_budget_id,requested_budget_id,soft_budget,budget_write,key_row_budget_id",
+    "existing_budget_id,soft_budget,budget_write,key_row_budget_id",
     [
-        (None, None, 3.0, {"soft_budget": 3.0, "created_by": "admin-user", "updated_by": "admin-user"}, "new-budget"),
-        ("tier", None, 3.0, {"where": {"budget_id": "tier"}, "soft_budget": 3.0, "updated_by": "admin-user"}, None),
-        ("tier", None, None, {"where": {"budget_id": "tier"}, "soft_budget": None, "updated_by": "admin-user"}, None),
-        (None, None, None, None, None),
-        ("tier", "other", 3.0, {"where": {"budget_id": "other"}, "soft_budget": 3.0, "updated_by": "admin-user"}, "other"),
+        (None, 3.0, {"soft_budget": 3.0, "created_by": "admin-user", "updated_by": "admin-user"}, "new-budget"),
+        ("tier", 3.0, {"where": {"budget_id": "tier"}, "soft_budget": 3.0, "updated_by": "admin-user"}, None),
+        ("tier", None, {"where": {"budget_id": "tier"}, "soft_budget": None, "updated_by": "admin-user"}, None),
+        (None, None, None, None),
     ],
-    ids=["new_budget_row", "existing_budget_row", "clear_existing", "clear_without_budget_row", "requested_budget_row"],
+    ids=["new_budget_row", "existing_budget_row", "clear_existing", "clear_without_budget_row"],
 )
 async def test_regenerate_key_writes_soft_budget_to_the_budget_row_not_the_key_row(
     existing_budget_id: str | None,
-    requested_budget_id: str | None,
     soft_budget: float | None,
     budget_write: dict[str, object] | None,
     key_row_budget_id: str | None,
@@ -21193,7 +21191,7 @@ async def test_regenerate_key_writes_soft_budget_to_the_budget_row_not_the_key_r
             key_in_db=_make_regenerate_existing_key().model_copy(update={"budget_id": existing_budget_id}),
             hashed_api_key="abc123",
             key="abc123",
-            data=RegenerateKeyRequest(soft_budget=soft_budget, budget_id=requested_budget_id),
+            data=RegenerateKeyRequest(soft_budget=soft_budget),
             user_api_key_dict=_make_regenerate_user_api_key_dict(),
             litellm_changed_by=None,
             user_api_key_cache=MagicMock(),
@@ -21212,7 +21210,12 @@ async def test_regenerate_key_writes_soft_budget_to_the_budget_row_not_the_key_r
 
 
 @pytest.mark.asyncio
-async def test_regenerate_key_rejects_a_negative_soft_budget_before_writing() -> None:
+@pytest.mark.parametrize(
+    "request_body",
+    [RegenerateKeyRequest(soft_budget=-1.0), RegenerateKeyRequest(soft_budget=3.0, budget_id="other")],
+    ids=["negative_soft_budget", "soft_budget_with_budget_id"],
+)
+async def test_regenerate_key_rejects_an_unusable_soft_budget_before_writing(request_body: RegenerateKeyRequest) -> None:
     from litellm.proxy.management_endpoints.key_management_endpoints import _execute_virtual_key_regeneration
 
     database: Final = _make_regenerate_mock_prisma()
@@ -21223,7 +21226,7 @@ async def test_regenerate_key_rejects_a_negative_soft_budget_before_writing() ->
             key_in_db=_make_regenerate_existing_key(),
             hashed_api_key="abc123",
             key="abc123",
-            data=RegenerateKeyRequest(soft_budget=-1.0),
+            data=request_body,
             user_api_key_dict=_make_regenerate_user_api_key_dict(),
             litellm_changed_by=None,
             user_api_key_cache=MagicMock(),
@@ -21233,6 +21236,34 @@ async def test_regenerate_key_rejects_a_negative_soft_budget_before_writing() ->
     assert exc.value.status_code == 400
     assert database.db.litellm_deletedverificationtoken.create.await_count == 0
     assert database.db.litellm_deletedverificationtoken.create_many.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_regenerate_key_rolls_back_the_soft_budget_when_the_key_was_rotated_concurrently() -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import _execute_virtual_key_regeneration
+
+    database: Final = _make_regenerate_mock_prisma()
+    database.tx = MagicMock()
+    tx: Final = database.tx.return_value.__aenter__.return_value
+    database.tx.return_value.__aexit__ = AsyncMock(return_value=None)
+    tx.litellm_verificationtoken.update = AsyncMock(return_value=None)
+    tx.litellm_budgettable.create = AsyncMock(return_value=SimpleNamespace(budget_id="new-budget"))
+
+    with _patch_regenerate_side_effects(), pytest.raises(HTTPException) as exc:
+        await _execute_virtual_key_regeneration(
+            prisma_client=database,
+            key_in_db=_make_regenerate_existing_key(),
+            hashed_api_key="abc123",
+            key="abc123",
+            data=RegenerateKeyRequest(soft_budget=3.0),
+            user_api_key_dict=_make_regenerate_user_api_key_dict(),
+            litellm_changed_by=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+        )
+
+    assert exc.value.status_code == 404
+    assert database.tx.return_value.__aexit__.await_args.args[0] is HTTPException
 
 
 @pytest.mark.asyncio
