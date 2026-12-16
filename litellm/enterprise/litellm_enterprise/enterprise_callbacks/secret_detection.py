@@ -25,7 +25,7 @@ from functools import cache, partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, Optional
 
-from pydantic import JsonValue, TypeAdapter
+from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
@@ -469,6 +469,29 @@ _PLUGINS: Final = TypeAdapter(list[dict[str, JsonValue]])
 
 _REMOVED_PLUGINS: Final = TypeAdapter(list[_RemovedPlugin])
 
+_BUNDLED_PLUGIN_PATHS: Final = MappingProxyType(
+    {plugin["name"]: plugin["path"] for plugin in _default_detect_secrets_config["plugins_used"] if "path" in plugin}
+)
+
+
+def _with_bundled_path(plugin: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    """``plugin`` with the bundled file path of the detector it names when it gives no path,
+    since detect-secrets loads a file detector only from its path."""
+    name: Final = plugin.get("name")
+    if "path" in plugin or not isinstance(name, str) or name not in _BUNDLED_PLUGIN_PATHS:
+        return plugin
+    return {**plugin, "path": _BUNDLED_PLUGIN_PATHS[name]}
+
+
+def _with_bundled_paths(plugins_used: object) -> object:
+    """``plugins_used`` with each entry passed through `_with_bundled_path`, or unchanged when it
+    is not a list of plugin entries."""
+    try:
+        plugins: Final = _PLUGINS.validate_python(plugins_used)
+    except ValidationError:
+        return plugins_used
+    return [_with_bundled_path(plugin) for plugin in plugins]
+
 
 def _resolve_detect_secrets_config(
     config: Mapping[str, object] | None,
@@ -482,7 +505,7 @@ def _resolve_detect_secrets_config(
         **config,
     }
     if "plugins_removed" not in config:
-        return resolved
+        return {**resolved, "plugins_used": _with_bundled_paths(resolved["plugins_used"])}
     plugins: Final = _PLUGINS.validate_python(resolved["plugins_used"])
     removed: Final = frozenset(
         plugin["name"]
@@ -497,7 +520,7 @@ def _resolve_detect_secrets_config(
     return {
         **resolved,
         "plugins_used": [
-            plugin for plugin in plugins if plugin.get("name") not in removed
+            _with_bundled_path(plugin) for plugin in plugins if plugin.get("name") not in removed
         ],
     }
 
