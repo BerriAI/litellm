@@ -757,16 +757,16 @@ def test_tool_search_call_is_replayed_with_its_result_instead_of_executed(respx_
     assert [block["tool_use_id"] for block in second_messages[2]["content"]] == ["toolu_01Weather"]
 
 
-def _code_run_response(content: list[dict], stop_reason: str) -> dict:
+def _code_run_response(content: list[dict[str, object]], stop_reason: str) -> dict[str, object]:
     container: Final = {"id": "container_01", "expires_at": "2026-12-16T06:00:00Z"}
     return {**_anthropic_response(content, stop_reason), "container": container}
 
 
-def _code_run_call(tool_id: str, code: str) -> dict:
+def _code_run_call(tool_id: str, code: str) -> dict[str, object]:
     return {"type": "server_tool_use", "id": tool_id, "name": "code_execution", "input": {"code": code}}
 
 
-def _code_run_result(tool_id: str, stdout: str) -> dict:
+def _code_run_result(tool_id: str, stdout: str) -> dict[str, object]:
     return {
         "type": "code_execution_tool_result",
         "tool_use_id": tool_id,
@@ -774,7 +774,7 @@ def _code_run_result(tool_id: str, stdout: str) -> dict:
     }
 
 
-def _tool_call_from_code(tool_id: str, city: str, code_run_id: str) -> dict:
+def _tool_call_from_code(tool_id: str, city: str, code_run_id: str) -> dict[str, object]:
     return {
         "type": "tool_use",
         "id": tool_id,
@@ -810,7 +810,7 @@ def test_programmatic_tool_calls_replay_their_code_run_its_result_and_its_contai
             ),
         ]
     )
-    executed: Final = []
+    executed: Final[list[str]] = []
 
     def executor(tc: ChatCompletionMessageToolCall) -> ChatCompletionToolMessage:
         executed.append(tc.id)
@@ -821,7 +821,7 @@ def test_programmatic_tool_calls_replay_their_code_run_its_result_and_its_contai
         messages=[{"role": "user", "content": "weather in Paris, then Rome?"}],
         tools=[*WEATHER_TOOLS, {"type": "code_execution_20260120", "name": "code_execution"}],
         execute_tool=executor,
-        api_key="sk-ant-test",
+        api_key="<API_KEY>",
     )
 
     assert answer == "Sunny, then rainy"
@@ -832,12 +832,16 @@ def test_programmatic_tool_calls_replay_their_code_run_its_result_and_its_contai
     assert bodies[2]["messages"][3]["content"] == [_code_run_result("srvtoolu_01Code", "sunny\n"), *rome_turn]
 
 
-
 _PARIS_FROM_CODE: Final = [
     _code_run_call("srvtoolu_01Code", "for city in cities: print(get_weather(city))"),
     _tool_call_from_code("toolu_01Paris", "Paris", "srvtoolu_01Code"),
 ]
-_ROME_DIRECT: Final = {"type": "tool_use", "id": "toolu_02Rome", "name": "get_weather", "input": {"city": "Rome"}}
+_ROME_DIRECT: Final[dict[str, object]] = {
+    "type": "tool_use",
+    "id": "toolu_02Rome",
+    "name": "get_weather",
+    "input": {"city": "Rome"},
+}
 
 
 @pytest.mark.parametrize(
@@ -858,7 +862,10 @@ _ROME_DIRECT: Final = {"type": "tool_use", "id": "toolu_02Rome", "name": "get_we
     ],
 )
 def test_a_reply_without_a_new_code_run_keeps_its_code_result_and_container(
-    respx_mock: respx.MockRouter, second_turn: list[dict], third_turn: list[dict], containers: list[str | None]
+    respx_mock: respx.MockRouter,
+    second_turn: list[dict[str, object]],
+    third_turn: list[dict[str, object]],
+    containers: list[str | None],
 ) -> None:
     respx_mock.post(ANTHROPIC_MESSAGES_URL).mock(
         side_effect=[
@@ -873,13 +880,14 @@ def test_a_reply_without_a_new_code_run_keeps_its_code_result_and_container(
         messages=[{"role": "user", "content": "weather in Paris, then Rome?"}],
         tools=[*WEATHER_TOOLS, {"type": "code_execution_20260120", "name": "code_execution"}],
         execute_tool=_tool_result,
-        api_key="sk-ant-test",
+        api_key="<API_KEY>",
     )
 
     assert answer == "Sunny, then rainy"
     bodies: Final = _request_bodies(respx_mock)
     assert [body.get("container") for body in bodies] == containers
     assert bodies[2]["messages"][3]["content"] == second_turn
+
 
 async def test_arun_tool_loop_answers_after_a_search_that_found_nothing(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
