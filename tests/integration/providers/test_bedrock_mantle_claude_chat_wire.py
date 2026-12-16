@@ -544,6 +544,44 @@ def test_chat_json_schema_on_a_mantle_row_that_supports_native_output_is_sent_as
         assert [(request.method, request.target) for request in wire.drain()] == [("POST", _MESSAGES_PATH)]
 
 
+def _native_rejection_peer(
+    native: Mapping[str, JsonValue], json_tool: Mapping[str, JsonValue], reply: Reply
+) -> Callable[[Request], Reply]:
+    def respond(request: Request) -> Reply:
+        assert (request.method, request.target) == ("POST", _MESSAGES_PATH), request.target
+        body: Final = _JSON_OBJECT.validate_json(request.body)
+        if body == native:
+            return _error_reply(400, "invalid_request_error", "compilation exceeded limits: Schema is too complex")
+        assert body == json_tool, request.body
+        return reply
+
+    return respond
+
+
+def test_chat_json_schema_mantle_rejects_as_output_config_format_is_sent_again_as_a_forced_tool(
+    gateway: Gateway,
+) -> None:
+    marker: Final = uuid4().hex
+    native: Final = _outbound(
+        gateway,
+        _HAIKU,
+        [_user_turn(marker)],
+        output_config={"format": {"type": "json_schema", "schema": {**_CITY_SCHEMA, "additionalProperties": False}}},
+    )
+    json_tool: Final = _outbound(
+        gateway,
+        _HAIKU,
+        [_user_turn(marker)],
+        tools=[{"name": "json_tool_call", "input_schema": _CITY_SCHEMA}],
+        tool_choice={"name": "json_tool_call", "type": "tool"},
+    )
+    reply: Final = _tool_reply(marker, _HAIKU, "json_tool_call")
+    with wire_server(_native_rejection_peer(native, json_tool, reply)) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(model=f"bedrock_mantle/{_HAIKU}", api_base=wire.url, api_key=_API_KEY)
+        _assert_city_json_content(_json_schema_chat(gateway, model, marker))
+        assert [(request.method, request.target) for request in wire.drain()] == [("POST", _MESSAGES_PATH)] * 2
+
+
 def _authorization_field(part: str) -> tuple[str, str]:
     name, _, value = part.partition("=")
     return name, value
