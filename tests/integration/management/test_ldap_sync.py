@@ -1,0 +1,409 @@
+"""LDAP group sync against a scripted LDAPS peer that answers like Active Directory.
+
+One sync run per proxy. Proxy A uses only the original `ldap_sync` keys and covers nested groups (including a
+cycle, a group reached by two paths and a nested group outside the group base), member lists served in 1,500-value
+ranges, and a ranged group whose second range fails. Proxy B turns on provisioning for members with no LiteLLM user.
+"""
+
+import os
+from collections.abc import Iterator, Mapping
+from contextlib import ExitStack
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import Final
+
+import pytest
+import yaml
+from pydantic import BaseModel, ConfigDict, JsonValue
+
+from tests.integration._support.client import Gateway, eventually
+from tests.integration._support.ldap import DirectoryEntry, LDAPPeer, LDAPRequest
+from tests.integration._support.process import OwnedState, graceful_stop_seconds, owned_proxy
+
+SUFFIX: Final = "DC=example,DC=test"
+PEOPLE: Final = f"OU=people,{SUFFIX}"
+GROUPS: Final = f"OU=groups,{SUFFIX}"
+ELSEWHERE: Final = f"OU=elsewhere,{SUFFIX}"
+BIND_DN: Final = f"CN=litellm-sync,{SUFFIX}"
+BIND_PASSWORD: Final = "synthetic-bind-password"
+RANGE_SIZE: Final = 1500
+BULK_USERS: Final = tuple(f"bulk-{index:04d}" for index in range(3200))
+BULK_CHUNK: Final = 500
+BROKEN: Final = "ldap-big-broken"
+SELECTED: Final = (
+    "ldap-proj",
+    "ldap-big",
+    BROKEN,
+    "ldap-cycle-a",
+    "ldap-diamond",
+    "ldap-with-foreign",
+    "ldap-direct",
+)
+SYNC_SECONDS: Final = 240
+SETTLE_SECONDS: Final = 15
+GATE_SECONDS: Final = 90
+OWNED_PROXY_SECONDS: Final = int(2 * graceful_stop_seconds() + SYNC_SECONDS + GATE_SECONDS + 6 * SETTLE_SECONDS)
+
+pytestmark: Final = pytest.mark.timeout(OWNED_PROXY_SECONDS)
+
+
+def _person_dn(uid: str) -> str:
+    return f"CN={uid},{PEOPLE}"
+
+
+def _group_dn(name: str, container: str = GROUPS) -> str:
+    return f"CN={name},{container}"
+
+
+def _person(uid: str, *extra: tuple[str, str]) -> DirectoryEntry:
+    return DirectoryEntry(
+        _person_dn(uid),
+        MappingProxyType(
+            {
+                "objectClass": ("top", "person", "organizationalPerson", "user"),
+                "cn": (uid,),
+                "uid": (uid,),
+                "mail": (f"{uid}@example.test",),
+                **{name: (value,) for name, value in extra},
+            }
+        ),
+    )
+
+
+def _group(name: str, members: tuple[str, ...], container: str = GROUPS) -> DirectoryEntry:
+    return DirectoryEntry(
+        _group_dn(name, container),
+        MappingProxyType({"objectClass": ("top", "group"), "cn": (name,), "member": members}),
+    )
+
+
+def _container(dn: str) -> DirectoryEntry:
+    return DirectoryEntry(dn, MappingProxyType({"objectClass": ("top", "organizationalUnit")}))
+
+
+CONTAINERS: Final = (
+    DirectoryEntry(SUFFIX, MappingProxyType({"objectClass": ("top", "domain"), "dc": ("example",)})),
+    _container(PEOPLE),
+    _container(GROUPS),
+    _container(ELSEWHERE),
+)
+NESTED_DIRECTORY: Final = (
+    *CONTAINERS,
+    _person("alice"),
+    _person("bob"),
+    *(_person(uid) for uid in BULK_USERS),
+    _group("ldap-proj", (_person_dn("alice"), _group_dn("ldap-staff"))),
+    _group("ldap-staff", (_person_dn("bob"),)),
+    _group("ldap-big", tuple(_person_dn(uid) for uid in BULK_USERS)),
+    _group(BROKEN, tuple(_person_dn(uid) for uid in BULK_USERS)),
+    _group("ldap-cycle-a", (_group_dn("ldap-cycle-b"),)),
+    _group("ldap-cycle-b", (_group_dn("ldap-cycle-a"), _person_dn("bob"))),
+    _group("ldap-diamond", (_group_dn("ldap-left"), _group_dn("ldap-right"))),
+    _group("ldap-left", (_group_dn("ldap-shared"),)),
+    _group("ldap-right", (_group_dn("ldap-right-inner"),)),
+    _group("ldap-right-inner", (_group_dn("ldap-shared"),)),
+    _group("ldap-shared", (_person_dn("alice"),)),
+    _group("ldap-with-foreign", (_person_dn("alice"), _group_dn("ldap-foreign", ELSEWHERE))),
+    _group("ldap-foreign", (_person_dn("bob"),), ELSEWHERE),
+    _group("ldap-outsider", (_person_dn("alice"), _person_dn("bob"))),
+    _group("ldap-direct", (_person_dn("alice"), _person_dn("bob"))),
+)
+PROVISIONING_DIRECTORY: Final = (
+    *CONTAINERS,
+    _person("carol"),
+    _person("dave", ("description", "disabled")),
+    _group("ldap-new-joiners", (_person_dn("carol"), _person_dn("dave"))),
+)
+SHARED_SETTINGS: Final[Mapping[str, JsonValue]] = MappingProxyType(
+    {
+        "enabled": True,
+        "bind_dn": BIND_DN,
+        "bind_password": BIND_PASSWORD,
+        "group_search_base": "ou=groups,dc=example,dc=test",
+        "user_search_base": "ou=people,dc=example,dc=test",
+        "member_attribute": "member",
+        "user_match_attribute": "uid",
+        "litellm_match_field": "user_id",
+        "interval_minutes": 30,
+        "timeout_seconds": 120,
+    }
+)
+NESTED_SETTINGS: Final[Mapping[str, JsonValue]] = MappingProxyType(
+    {**SHARED_SETTINGS, "group_filter": "(|" + "".join(f"(cn={name})" for name in SELECTED) + ")"}
+)
+PROVISIONING_SETTINGS: Final[Mapping[str, JsonValue]] = MappingProxyType(
+    {
+        **SHARED_SETTINGS,
+        "group_filter": "(cn=ldap-new-joiners)",
+        "user_email_attribute": "mail",
+        "provision_users": True,
+        "provision_filter": "(!(description=disabled))",
+    }
+)
+
+
+class _Member(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    user_id: str | None = None
+
+
+class _TeamInfo(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    members_with_roles: tuple[_Member, ...] = ()
+
+
+class _Team(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    team_info: _TeamInfo
+
+
+class _User(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    user_id: str
+    user_email: str | None = None
+    user_role: str | None = None
+    metadata: dict[str, JsonValue] | None = None
+    key_count: int = 0
+
+
+class _Users(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    users: tuple[_User, ...]
+
+
+class _BulkMeta(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    created: int
+    failed: int
+
+
+class _Bulk(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    meta: _BulkMeta
+
+
+@dataclass(frozen=True, slots=True)
+class SyncedDirectory:
+    proxy: Gateway
+    peer: LDAPPeer
+    broken_roster_before_sync: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class Booted:
+    proxy: Gateway
+
+
+@dataclass(frozen=True, slots=True)
+class BootFailed:
+    reason: str
+
+
+def _config(directory: Path, peer: LDAPPeer, settings: Mapping[str, JsonValue]) -> Path:
+    path: Final = directory / f"ldap-sync-{peer.port}.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "model_list": [],
+                "general_settings": {
+                    "master_key": "os.environ/LITELLM_MASTER_KEY",
+                    "database_url": "os.environ/DATABASE_URL",
+                    "coordination_redis": {"host": "os.environ/REDIS_HOST", "port": "os.environ/REDIS_PORT"},
+                    "ldap_sync": {**settings, "server_url": peer.url, "ca_cert_path": str(peer.ca_cert_path)},
+                },
+            },
+            sort_keys=False,
+        )
+    )
+    return path
+
+
+def _members(proxy: Gateway, team_id: str) -> frozenset[str] | None:
+    response: Final = proxy.request("GET", "/team/info", params={"team_id": team_id})
+    if response.status_code == 404:
+        return None
+    assert response.status_code == 200, f"/team/info {team_id}: {response.status_code} {response.text}"
+    members: Final = _Team.model_validate_json(response.content).team_info.members_with_roles
+    return frozenset(member.user_id for member in members if member.user_id is not None)
+
+
+def _users(proxy: Gateway, user_ids: tuple[str, ...]) -> Mapping[str, _User]:
+    response: Final = proxy.request("GET", "/user/list", params={"user_ids": ",".join(user_ids), "page_size": "100"})
+    assert response.status_code == 200, f"/user/list: {response.status_code} {response.text}"
+    return MappingProxyType({user.user_id: user for user in _Users.model_validate_json(response.content).users})
+
+
+def _difference(observed: frozenset[str] | None, expected: frozenset[str]) -> str:
+    if observed is None:
+        return "the team does not exist, so the sync skipped the group"
+    return (
+        f"{len(observed)} members instead of {len(expected)}, missing {sorted(expected - observed)[:5]}, "
+        f"unexpected {sorted(observed - expected)[:5]}"
+    )
+
+
+def _assert_team(proxy: Gateway, team_id: str, expected: frozenset[str]) -> None:
+    observed: Final = eventually(
+        lambda: _members(proxy, team_id),
+        lambda members: members == expected,
+        seconds=SETTLE_SECONDS,
+        return_last_on_timeout=True,
+    )
+    assert observed == expected, f"team {team_id}: {_difference(observed, expected)}"
+
+
+def _seed_users(proxy: Gateway, user_ids: tuple[str, ...]) -> None:
+    for start in range(0, len(user_ids), BULK_CHUNK):
+        chunk = user_ids[start : start + BULK_CHUNK]
+        created = _Bulk.model_validate(
+            proxy.post("/management/v1/users/bulk", {"users": [{"user_id": user_id} for user_id in chunk]})
+        )
+        assert (created.meta.created, created.meta.failed) == (len(chunk), 0), created
+
+
+def _searches(requests: tuple[LDAPRequest, ...], text: str) -> tuple[LDAPRequest, ...]:
+    return tuple(request for request in requests if request.operation == "search" and request.mentions(text))
+
+
+def _boot_failure(logs: frozenset[Path]) -> str:
+    lines: Final = tuple(line for path in sorted(logs) for line in path.read_text(errors="replace").splitlines())
+    start: Final = next(
+        (index for index, line in enumerate(lines) if "validation error" in line and "LDAPSyncSettings" in line), None
+    )
+    excerpt: Final = lines[-20:] if start is None else lines[start : start + 12]
+    return "The proxy with provisioning keys in ldap_sync did not boot:\n" + "\n".join(excerpt)
+
+
+def _boot(stack: ExitStack, gateway: Gateway, directory: Path, config: Path) -> Booted | BootFailed:
+    results: Final = Path(os.environ.get("INTEGRATION_RESULTS_DIR", str(directory)))
+    earlier: Final = frozenset(results.glob("owned-proxy-*.log"))
+    try:
+        return Booted(
+            stack.enter_context(owned_proxy(gateway, directory, {}, config=config, state=OwnedState.PRIVATE))
+        )
+    except AssertionError:
+        return BootFailed(_boot_failure(frozenset(results.glob("owned-proxy-*.log")) - earlier))
+
+
+@pytest.fixture(scope="module")
+def synced(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[SyncedDirectory]:
+    directory: Final = tmp_path_factory.mktemp("ldap-sync-nested")
+    with (
+        LDAPPeer(
+            directory,
+            NESTED_DIRECTORY,
+            bind_dn=BIND_DN,
+            bind_password=BIND_PASSWORD,
+            range_size=RANGE_SIZE,
+            failing_range_reads=(_group_dn(BROKEN),),
+            gate_base=GROUPS,
+        ) as peer,
+        owned_proxy(
+            session_gateway,
+            directory,
+            {},
+            config=_config(directory, peer, NESTED_SETTINGS),
+            state=OwnedState.PRIVATE,
+        ) as proxy,
+    ):
+        _seed_users(proxy, ("alice", "bob", *BULK_USERS))
+        proxy.post(
+            "/team/new",
+            {"team_id": BROKEN, "team_alias": BROKEN, "members_with_roles": [{"role": "user", "user_id": "alice"}]},
+        )
+        broken_roster: Final = _members(proxy, BROKEN)
+        assert broken_roster is not None and "alice" in broken_roster, broken_roster
+        peer.wait_for_gate(GATE_SECONDS)
+        peer.open_gate()
+        eventually(
+            lambda: _members(proxy, "ldap-direct"), lambda members: members == {"alice", "bob"}, seconds=SYNC_SECONDS
+        )
+        yield SyncedDirectory(proxy, peer, broken_roster)
+
+
+@pytest.fixture(scope="module")
+def provisioning(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Booted | BootFailed]:
+    directory: Final = tmp_path_factory.mktemp("ldap-sync-provisioning")
+    with (
+        LDAPPeer(directory, PROVISIONING_DIRECTORY, bind_dn=BIND_DN, bind_password=BIND_PASSWORD) as peer,
+        ExitStack() as stack,
+    ):
+        yield _boot(stack, session_gateway, directory, _config(directory, peer, PROVISIONING_SETTINGS))
+
+
+def _provisioned_roster(provisioning: Booted) -> frozenset[str] | None:
+    return eventually(
+        lambda: _members(provisioning.proxy, "ldap-new-joiners"),
+        lambda members: members is not None and "carol" in members,
+        seconds=SYNC_SECONDS,
+        return_last_on_timeout=True,
+    )
+
+
+def test_flat_group_gets_its_direct_members(synced: SyncedDirectory) -> None:
+    assert _members(synced.proxy, "ldap-direct") == {"alice", "bob"}
+
+
+def test_nested_group_members_join_the_parent_team(synced: SyncedDirectory) -> None:
+    _assert_team(synced.proxy, "ldap-proj", frozenset({"alice", "bob"}))
+
+
+def test_every_range_of_a_large_group_joins_the_team(synced: SyncedDirectory) -> None:
+    _assert_team(synced.proxy, "ldap-big", frozenset(BULK_USERS))
+
+
+def test_failed_range_read_leaves_the_team_roster_unchanged(synced: SyncedDirectory) -> None:
+    roster: Final = _members(synced.proxy, BROKEN)
+    assert roster == synced.broken_roster_before_sync, _difference(roster, synced.broken_roster_before_sync)
+    assert roster is not None and "alice" in roster
+
+
+def test_group_cycle_terminates_with_each_member_once(synced: SyncedDirectory) -> None:
+    _assert_team(synced.proxy, "ldap-cycle-a", frozenset({"bob"}))
+
+
+def test_group_reached_by_two_paths_is_read_once(synced: SyncedDirectory) -> None:
+    _assert_team(synced.proxy, "ldap-diamond", frozenset({"alice"}))
+    shared_reads: Final = _searches(synced.peer.requests(), "ldap-shared")
+    assert len(shared_reads) == 1, shared_reads
+
+
+def test_nested_group_outside_the_group_base_is_never_read(synced: SyncedDirectory) -> None:
+    _assert_team(synced.proxy, "ldap-with-foreign", frozenset({"alice"}))
+    requests: Final = synced.peer.requests()
+    assert _searches(requests, "ldap-with-foreign"), requests
+    assert _searches(requests, "ou=elsewhere") + _searches(requests, "ldap-foreign") == ()
+
+
+def test_unselected_group_is_never_read(synced: SyncedDirectory) -> None:
+    requests: Final = synced.peer.requests()
+    assert _searches(requests, "ldap-direct"), requests
+    assert _searches(requests, "ldap-outsider") == ()
+
+
+def test_provisioning_creates_a_member_with_no_user_and_adds_them_to_the_team(
+    provisioning: Booted | BootFailed,
+) -> None:
+    assert isinstance(provisioning, Booted), provisioning.reason
+    roster: Final = _provisioned_roster(provisioning)
+    assert roster is not None and "carol" in roster, _difference(roster, frozenset({"carol"}))
+    carol: Final = _users(provisioning.proxy, ("carol",)).get("carol")
+    assert carol is not None
+    assert (carol.user_email, carol.user_role, carol.key_count) == ("carol@example.test", "internal_user", 0)
+    assert (carol.metadata or {}).get("created_via") == "ldap_sync", carol.metadata
+
+
+def test_provision_filter_keeps_an_excluded_member_out(provisioning: Booted | BootFailed) -> None:
+    assert isinstance(provisioning, Booted), provisioning.reason
+    roster: Final = _provisioned_roster(provisioning)
+    users: Final = _users(provisioning.proxy, ("carol", "dave"))
+    assert "carol" in users and "dave" not in users, sorted(users)
+    assert roster == {"carol"}, _difference(roster, frozenset({"carol"}))
