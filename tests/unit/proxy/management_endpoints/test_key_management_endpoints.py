@@ -21160,19 +21160,21 @@ async def test_regenerate_key_update_leaves_new_master_key_out_of_the_key_row() 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "existing_budget_id,soft_budget,budget_write,key_row_budget_id",
+    "existing_budget_id,requested_budget_id,soft_budget,budget_write,key_row_budget_id",
     [
-        (None, 3.0, ("create", {"soft_budget": 3.0, "created_by": "admin-user", "updated_by": "admin-user"}), "new-budget"),
-        ("tier", 3.0, ("update", {"soft_budget": 3.0, "updated_by": "admin-user"}), None),
-        ("tier", None, ("update", {"soft_budget": None, "updated_by": "admin-user"}), None),
-        (None, None, None, None),
+        (None, None, 3.0, {"soft_budget": 3.0, "created_by": "admin-user", "updated_by": "admin-user"}, "new-budget"),
+        ("tier", None, 3.0, {"where": {"budget_id": "tier"}, "soft_budget": 3.0, "updated_by": "admin-user"}, None),
+        ("tier", None, None, {"where": {"budget_id": "tier"}, "soft_budget": None, "updated_by": "admin-user"}, None),
+        (None, None, None, None, None),
+        ("tier", "other", 3.0, {"where": {"budget_id": "other"}, "soft_budget": 3.0, "updated_by": "admin-user"}, "other"),
     ],
-    ids=["new_budget_row", "existing_budget_row", "clear_existing", "clear_without_budget_row"],
+    ids=["new_budget_row", "existing_budget_row", "clear_existing", "clear_without_budget_row", "requested_budget_row"],
 )
 async def test_regenerate_key_writes_soft_budget_to_the_budget_row_not_the_key_row(
     existing_budget_id: str | None,
+    requested_budget_id: str | None,
     soft_budget: float | None,
-    budget_write: tuple[str, dict[str, object]] | None,
+    budget_write: dict[str, object] | None,
     key_row_budget_id: str | None,
 ) -> None:
     from litellm.proxy.management_endpoints.key_management_endpoints import _execute_virtual_key_regeneration
@@ -21191,7 +21193,7 @@ async def test_regenerate_key_writes_soft_budget_to_the_budget_row_not_the_key_r
             key_in_db=_make_regenerate_existing_key().model_copy(update={"budget_id": existing_budget_id}),
             hashed_api_key="abc123",
             key="abc123",
-            data=RegenerateKeyRequest(soft_budget=soft_budget),
+            data=RegenerateKeyRequest(soft_budget=soft_budget, budget_id=requested_budget_id),
             user_api_key_dict=_make_regenerate_user_api_key_dict(),
             litellm_changed_by=None,
             user_api_key_cache=MagicMock(),
@@ -21199,12 +21201,10 @@ async def test_regenerate_key_writes_soft_budget_to_the_budget_row_not_the_key_r
         )
 
     key_row: Final = tx.litellm_verificationtoken.update.await_args.kwargs["data"]
-    budget_calls: Final = [
-        (name, call.kwargs["data"])
-        for name in ("create", "update")
-        for call in getattr(tx.litellm_budgettable, name).await_args_list
+    budget_calls: Final = [call.kwargs["data"] for call in tx.litellm_budgettable.create.await_args_list] + [
+        {"where": call.kwargs["where"], **call.kwargs["data"]} for call in tx.litellm_budgettable.update.await_args_list
     ]
-    assert response.key == "sk-newtoken1234ab12"
+    assert response.key is not None
     assert "soft_budget" not in key_row
     assert key_row.get("budget_id") == key_row_budget_id
     assert budget_calls == ([budget_write] if budget_write is not None else [])

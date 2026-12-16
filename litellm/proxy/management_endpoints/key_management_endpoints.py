@@ -3497,8 +3497,16 @@ async def _key_row_after_soft_budget_write(
     existing_key_row: LiteLLM_VerificationToken,
     change: _SoftBudgetChange,
 ) -> Mapping[str, object]:
+    requested_budget_id: Final = data.get("budget_id")
     budget_id: Final = await _update_key_soft_budget(
-        db=db, existing_key_row=existing_key_row, soft_budget=change.soft_budget, changed_by=change.changed_by
+        db=db,
+        existing_key_row=(
+            existing_key_row.model_copy(update={"budget_id": requested_budget_id})
+            if isinstance(requested_budget_id, str)
+            else existing_key_row
+        ),
+        soft_budget=change.soft_budget,
+        changed_by=change.changed_by,
     )
     return {
         **{field: value for field, value in data.items() if field != "soft_budget"},
