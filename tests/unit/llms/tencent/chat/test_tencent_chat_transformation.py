@@ -111,6 +111,18 @@ def test_map_openai_params_forwards_the_reasoning_effort_level_next_to_thinking(
     assert result.get("reasoning_effort") == forwarded
 
 
+def test_map_openai_params_ignores_a_non_string_reasoning_effort(local_model_cost_map):
+    result: Final = TencentChatConfig().map_openai_params(
+        non_default_params={"reasoning_effort": {"effort": "high"}},
+        optional_params={},
+        model="tencent/deepseek-v4-pro",
+        drop_params=False,
+    )
+
+    assert "reasoning_effort" not in result
+    assert "extra_body" not in result
+
+
 def test_map_openai_params_thinking_priority_over_reasoning_effort():
     config = TencentChatConfig()
     with patch(
