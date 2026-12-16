@@ -248,13 +248,14 @@ class ClockRig:
     clock_offset_file: Path
 
 
-@pytest.fixture
-def clock_rig(tmp_path: Path) -> Iterator[ClockRig]:
+@pytest.fixture(scope="module")
+def clock_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ClockRig]:
     """One worker, so the row open and the upload go through that worker's one logger, with a clock the test can
     move past the hour the logger keeps its upload client."""
-    clock_offset_file: Final = tmp_path / "clock-offset-seconds"
+    directory: Final = tmp_path_factory.mktemp("azure-storage-clock")
+    clock_offset_file: Final = directory / "clock-offset-seconds"
     for rig in _rig(
-        tmp_path,
+        directory,
         litellm_settings={**COLD_STORAGE, "callbacks": ["integration._support.azure_storage_clock.logger"]},
         workers=1,
         extra_environment={"AZURE_STORAGE_CLOCK_OFFSET_FILE": str(clock_offset_file)},
