@@ -4916,8 +4916,6 @@ def test_agentcore_runtime_allowlist_is_yaml_owned_and_cleared_on_reload() -> No
         ("POST", "/credentials"),
         ("POST", "/assemblyai/v2/transcript"),
         ("POST", "/eu.assemblyai/v2/transcript"),
-        ("DELETE", "/organization/member_delete"),
-        ("PATCH", "/organization/member_update"),
     ],
 )
 def test_a_form_labelled_json_body_auth_already_read_answers_a_415_naming_the_json_header(

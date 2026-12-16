@@ -2888,14 +2888,14 @@ def _dict_update_source(value: object) -> _KeysAndGetItem:
 @app.exception_handler(RequestValidationError)
 async def otel_request_validation_exception_handler(request: Request, exc: RequestValidationError):
     public_errors: Final = public_validation_errors(exc.errors())
-    form_labelled: Final = form_labelled_model_body_error(request, public_errors)
-    if form_labelled is not None:
-        return await openai_exception_handler(request, form_labelled)
     public_exc: Final = RequestValidationError(public_errors).with_traceback(exc.__traceback__)
     if request.url.path.startswith(MANAGEMENT_V1_PREFIX):
         problem: Final = request_validation_problem(public_errors)
         _close_dangling_otel_server_span(request, problem.status, exc=public_exc)
         return problem_response(problem)
+    form_labelled: Final = form_labelled_model_body_error(request, public_errors)
+    if form_labelled is not None:
+        return await openai_exception_handler(request, form_labelled)
     _close_dangling_otel_server_span(request, 422, exc=public_exc)
     otlp_response: Final = tracing_endpoints.otlp_error_response(request, 422)
     if otlp_response is not None:
