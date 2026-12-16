@@ -2011,6 +2011,43 @@ async def test_claude_converse_messages_count_leaves_out_the_adaptive_thinking_a
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("output_format", "count_options", "deployment_params"),
+    (
+        (None, {}, {"reasoning_effort": "low", "additional_drop_params": ["reasoning_effort"]}),
+        (
+            None,
+            {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+            {"additional_drop_params": ["thinking"]},
+        ),
+        (
+            {"type": "json_schema", "schema": _CITY_SCHEMA},
+            {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+            {"additional_drop_params": ["thinking"]},
+        ),
+    ),
+    ids=("deployment_reasoning_effort", "client_thinking", "client_thinking_beside_the_json_tool"),
+)
+async def test_claude_converse_messages_count_leaves_out_the_params_the_deployment_drops(
+    output_format: dict[str, JsonValue] | None,
+    count_options: dict[str, JsonValue],
+    deployment_params: Mapping[str, JsonValue],
+) -> None:
+    inference_body, counted_body = await _messages_inference_and_count_bodies(
+        f"bedrock/converse/{_OPUS_4_1}",
+        _OPUS_4_1,
+        (200, {"inputTokens": 27}),
+        output_format,
+        count_options,
+        deployment_params=deployment_params,
+    )
+
+    assert _thinking_and_effort_sent(inference_body)[:2] == (None, None)
+    assert _thinking_and_effort_sent(counted_body)[:2] == (None, None)
+    assert _output_schema(counted_body) == _output_schema(inference_body)
+
+
+@pytest.mark.asyncio
 async def test_claude_converse_messages_count_sends_the_effort_and_context_management_betas_together() -> None:
     bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 27}), mantle=(200, {"input_tokens": 1}))
     spec: Final[dict[str, JsonValue]] = {"edits": [{"type": "clear_tool_uses_20250919"}]}

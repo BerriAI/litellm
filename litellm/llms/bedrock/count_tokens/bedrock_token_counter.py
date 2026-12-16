@@ -17,6 +17,7 @@ from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.factory import bedrock_tool_blocks
+from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import (
     AnthropicModelInfo,
@@ -288,6 +289,8 @@ def _translated_converse_sends(
 
     bridge_params: Final = _bridge_params(bridge, model_info, litellm_params)
     requested_format: Final = output_format if isinstance(output_format, dict) else None
+    dropped: Final = drop_policy(litellm_params).additional_drop_params
+    counted_params: Final = tuple(name for name in _CONVERSE_COUNTED_PARAMS if name not in dropped)
     try:
         chat_request: Final = LiteLLMMessagesToCompletionTransformationHandler.chat_completion_kwargs(
             bridge_params, None, count_options, requested_format
@@ -295,7 +298,7 @@ def _translated_converse_sends(
         if chat_request is None:
             return ChatCountTranslationError(message="Invalid request for token counting")
         mapped: Final = bridge.config.map_openai_params(  # pyright: ignore[reportUnknownMemberType]  # BaseConfig types non_default_params as a bare dict
-            non_default_params={name: chat_request[name] for name in _CONVERSE_COUNTED_PARAMS if name in chat_request},
+            non_default_params={name: chat_request[name] for name in counted_params if name in chat_request},
             optional_params={},
             model=capability_model,
             drop_params=drop_params,
