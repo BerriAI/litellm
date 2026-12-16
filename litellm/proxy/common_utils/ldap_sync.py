@@ -166,6 +166,13 @@ class LDAPSync:
         self.users = UserRepository(prisma_client, use_writer=True)
 
     async def sync_group(self, group: DirectoryGroup, deadline: float) -> None:
+        if group.ignored_members:
+            verbose_proxy_logger.info(
+                "LDAP sync group_dn=%s ignored_members=%d examples=%s",
+                group.group_dn,
+                len(group.ignored_members),
+                list(group.ignored_members[:3]),
+            )
         member_ids: Final = await resolve_user_ids(self.users, group, self.settings)
         if isinstance(member_ids, DirectoryError):
             verbose_proxy_logger.warning("LDAP sync skipped team_id=%s: %s", group.team_id, member_ids.reason)
@@ -321,6 +328,17 @@ class LDAPSync:
             sum(response.meta.failed for response in responses) + len(allowed) - len(items),
         )
 
+    async def _provision_with_half_the_budget(
+        self, groups: Sequence[DirectoryGroup], directory_settings: LDAPSyncSettings, deadline: float
+    ) -> None:
+        started: Final = asyncio.get_running_loop().time()
+        try:
+            await self._provision(groups, directory_settings, started + (deadline - started) / 2)
+        except Exception as exc:  # noqa: BLE001  # a provisioning failure must not stop existing users from syncing
+            verbose_proxy_logger.warning(
+                "LDAP sync skipped provisioning (%s); existing users still sync", type(exc).__name__
+            )
+
     async def _sync(self) -> None:
         loop: Final = asyncio.get_running_loop()
         deadline: Final = loop.time() + self.time_budget_seconds
@@ -339,7 +357,7 @@ class LDAPSync:
             verbose_proxy_logger.warning("LDAP sync aborted: %s", snapshot.reason)
             return
         if self.settings.provision_users:
-            await self._provision(
+            await self._provision_with_half_the_budget(
                 tuple(group for group in snapshot if isinstance(group, DirectoryGroup)), directory_settings, deadline
             )
         for group in snapshot:

@@ -2,6 +2,7 @@ import re
 import ssl
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from threading import Event
 from types import MappingProxyType
 from typing import Final
@@ -37,7 +38,8 @@ _STRINGS: Final = TypeAdapter(tuple[str, ...])
 _ATTRIBUTES: Final = TypeAdapter(Mapping[str, object])
 
 Entry = Mapping[str, object]
-Predicate = Callable[[Mapping[str, object]], bool]
+Truth = bool | None
+Predicate = Callable[[Mapping[str, object]], Truth]
 
 
 @dataclass(frozen=True)
@@ -74,8 +76,8 @@ def found(uid: str) -> DirectoryUser:
     return DirectoryUser(f"{uid}@example.org", f"uid={uid},{PEOPLE}")
 
 
-def team(name: str, *uids: str) -> DirectoryGroup:
-    return DirectoryGroup(name, name, tuple(found(uid) for uid in sorted(uids)))
+def team(name: str, *uids: str, ignored: tuple[str, ...] = ()) -> DirectoryGroup:
+    return DirectoryGroup(name, name, tuple(found(uid) for uid in sorted(uids)), group_dn(name), ignored)
 
 
 def _values(attributes: Mapping[str, object], name: str) -> tuple[str, ...]:
@@ -95,28 +97,56 @@ def _project(item: Entry, attributes: Sequence[str]) -> Entry:
     return {**item, "attributes": {key: value for key, value in held.items() if key.split(";")[0].lower() in wanted}}
 
 
-def _children(text: str) -> tuple[tuple[Predicate, ...], str]:
+def _every(truths: Iterable[Truth]) -> Truth:
+    held: Final = tuple(truths)
+    if False in held:
+        return False
+    return None if None in held else True
+
+
+def _some(truths: Iterable[Truth]) -> Truth:
+    held: Final = tuple(truths)
+    if True in held:
+        return True
+    return None if None in held else False
+
+
+def _negated(truth: Truth) -> Truth:
+    return None if truth is None else not truth
+
+
+def _schema(directory: Sequence[Entry]) -> frozenset[str]:
+    classes: Final = chain.from_iterable(
+        _values(_ATTRIBUTES.validate_python(item["attributes"]), "objectClass") for item in directory
+    )
+    return frozenset(name.casefold() for name in classes)
+
+
+def _children(text: str, schema: frozenset[str]) -> tuple[tuple[Predicate, ...], str]:
     if text[0] == ")":
         return (), text[1:]
-    child, rest = _parse(text)
-    siblings, remaining = _children(rest)
+    child, rest = _parse(text, schema)
+    siblings, remaining = _children(rest, schema)
     return (child, *siblings), remaining
 
 
-def _parse(text: str) -> tuple[Predicate, str]:
-    """Just enough of RFC 4515 for the filters the reader builds: &, |, !, equality and presence."""
+def _parse(text: str, schema: frozenset[str]) -> tuple[Predicate, str]:
+    """Just enough of RFC 4515 for the filters the reader builds: &, |, !, equality and presence, evaluated with
+    RFC 4511 three-valued logic. Like OpenLDAP, an objectClass outside the schema is Undefined (None)."""
     if text[1] in "&|":
-        children, rest = _children(text[2:])
-        combine: Final = all if text[1] == "&" else any
+        children, rest = _children(text[2:], schema)
+        combine: Final = _every if text[1] == "&" else _some
         return (lambda attributes: combine(child(attributes) for child in children)), rest
     if text[1] == "!":
-        negated, rest = _parse(text[2:])
-        return (lambda attributes: not negated(attributes)), rest[1:]
+        negated, rest = _parse(text[2:], schema)
+        return (lambda attributes: _negated(negated(attributes))), rest[1:]
     end: Final = text.index(")")
     name, _, value = text[1:end].partition("=")
     if value == "*":
         return (lambda attributes: bool(_values(attributes, name))), text[end + 1 :]
     expected: Final = _unescape(value).casefold()
+    if name.lower() == "objectclass" and expected not in schema:
+        return (lambda _: None), text[end + 1 :]
     return (
         lambda attributes: expected in {held.casefold() for held in _values(attributes, name)},
         text[end + 1 :],
@@ -125,8 +155,9 @@ def _parse(text: str) -> tuple[Predicate, str]:
 
 class Connection:
     """An in-process directory: the group search returns `selected`, other searches evaluate their filter over
-    `directory` and end with a continuation reference for each of `references`, BASE reads of `member;range=...`
-    answer from `ranges`, and entries carry only requested attributes."""
+    `directory` (whose schema holds only the object classes its entries carry) and end with a continuation reference
+    for each of `references`, BASE reads of `member;range=...` answer from `ranges`, and entries carry only
+    requested attributes."""
 
     def __init__(
         self,
@@ -143,6 +174,7 @@ class Connection:
         self.selected = selected
         self.references = references
         self.directory = directory
+        self.schema = _schema(directory)
         self.failing = failing
         self.ranges = ranges
         self.result_code = result_code
@@ -200,12 +232,12 @@ class Connection:
         injected: Final = next((answer for marker, answer in self.failing.items() if marker in search_filter), None)
         if injected is not None:
             return self._answer(injected)
-        matches: Final = _parse(search_filter)[0]
+        matches: Final = _parse(search_filter, self.schema)[0]
         found: Final = tuple(
             _project(item, attributes)
             for item in self.directory
             if str(item["dn"]).casefold().endswith(search_base.casefold())
-            and matches(_ATTRIBUTES.validate_python(item["attributes"]))
+            and matches(_ATTRIBUTES.validate_python(item["attributes"])) is True
         )
         return self._answer((*found, *({"type": "searchResRef", "uri": [uri]} for uri in self.references)))
 
@@ -251,7 +283,10 @@ def test_deleted_member_entry_is_skipped_and_its_group_keeps_the_other_members()
     connection: Final = Connection(
         [group("project-a", member=[ALICE, BOB]), group("project-b", member=[BOB])], [person("alice")]
     )
-    assert read_directory(SETTINGS, connection) == (team("project-a", "alice"), team("project-b"))
+    assert read_directory(SETTINGS, connection) == (
+        team("project-a", "alice", ignored=(BOB,)),
+        team("project-b", ignored=(BOB,)),
+    )
 
 
 @pytest.mark.parametrize(
@@ -265,7 +300,7 @@ def test_deleted_member_entry_is_skipped_and_its_group_keeps_the_other_members()
 )
 def test_member_entry_that_is_not_a_user_is_not_a_member(not_a_user: Entry):
     connection: Final = Connection([group(member=[ALICE, BOB])], [person("alice"), not_a_user])
-    assert read_directory(SETTINGS, connection) == (team("project-a", "alice"),)
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice", ignored=(BOB,)),)
 
 
 @pytest.mark.parametrize("mail", [[], ["one@example.org", "two@example.org"], [" "]])
@@ -328,16 +363,31 @@ def test_ldap_attribute_names_are_case_insensitive():
     assert read_directory(SETTINGS, connection) == (team("project-a", "alice"),)
 
 
-def test_computer_account_member_is_not_a_user_and_its_group_keeps_the_other_members():
-    server: Final = f"cn=srv01,{PEOPLE}"
-    connection: Final = Connection(
-        [group(member=[ALICE, server])],
-        [
-            person("alice"),
-            entry(server, cn=["srv01"], objectClass=["top", "person", "organizationalPerson", "user", "computer"]),
-        ],
+@pytest.mark.parametrize(
+    ("member_attribute", "alice", "server"),
+    [("member", ALICE, f"cn=srv01,{PEOPLE}"), ("memberUid", "alice", "srv01")],
+)
+def test_computer_account_member_is_not_a_user_and_its_group_keeps_the_other_members(
+    member_attribute: str, alice: str, server: str
+):
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": member_attribute})
+    computer: Final = entry(
+        f"cn=srv01,{PEOPLE}",
+        cn=["srv01"],
+        uid=["srv01"],
+        objectClass=["top", "person", "organizationalPerson", "user", "computer"],
     )
-    assert read_directory(SETTINGS, connection) == (team("project-a", "alice"),)
+    connection: Final = Connection([group(**{member_attribute: [alice, server]})], [person("alice"), computer])
+    assert read_directory(settings, connection) == (team("project-a", "alice", ignored=(server,)),)
+
+
+@pytest.mark.parametrize(("member_attribute", "members"), [("member", [ALICE, BOB]), ("memberUid", ["alice", "bob"])])
+def test_members_resolve_on_a_directory_whose_schema_has_no_computer_class(member_attribute: str, members: list[str]):
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": member_attribute})
+    connection: Final = Connection(
+        [group(**{member_attribute: members})], [person("alice"), person("bob", objectClass=["inetOrgPerson"])]
+    )
+    assert read_directory(settings, connection) == (team("project-a", "alice", "bob"),)
 
 
 @pytest.mark.parametrize("object_class", ["person", "inetOrgPerson", "organizationalPerson", "user", "posixAccount"])
@@ -353,14 +403,16 @@ def test_configured_group_id_and_name_attributes_identify_the_team():
     connection: Final = Connection(
         [group(member=[ALICE], entryUUID=["0b6f-team"], description=["Project A"])], [person("alice")]
     )
-    assert read_directory(settings, connection) == (DirectoryGroup("0b6f-team", "Project A", (found("alice"),)),)
+    assert read_directory(settings, connection) == (
+        DirectoryGroup("0b6f-team", "Project A", (found("alice"),), group_dn("project-a")),
+    )
 
 
 def test_configured_user_match_attribute_supplies_member_identity():
     settings: Final = SETTINGS.model_copy(update={"user_match_attribute": "uid"})
     connection: Final = Connection([group(member=[ALICE])], [person("alice")])
     assert read_directory(settings, connection) == (
-        DirectoryGroup("project-a", "project-a", (DirectoryUser("alice", ALICE),)),
+        DirectoryGroup("project-a", "project-a", (DirectoryUser("alice", ALICE),), group_dn("project-a")),
     )
 
 
@@ -371,7 +423,10 @@ def test_provisioning_attributes_are_read_with_each_member():
     connection: Final = Connection([group(member=[ALICE])], [person("alice")])
     assert read_directory(settings, connection) == (
         DirectoryGroup(
-            "project-a", "project-a", (DirectoryUser("alice@example.org", ALICE, "alice", "alice@example.org"),)
+            "project-a",
+            "project-a",
+            (DirectoryUser("alice@example.org", ALICE, "alice", "alice@example.org"),),
+            group_dn("project-a"),
         ),
     )
 
@@ -548,7 +603,7 @@ def test_nested_group_outside_the_group_base_is_not_followed():
             entry(outsiders, cn=["outsiders"], objectClass=["groupOfNames"], member=[BOB]),
         ],
     )
-    assert read_directory(SETTINGS, connection) == (team("project-a", "alice"),)
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice", ignored=(outsiders,)),)
     assert member_searches(connection, "outsiders") == []
 
 
@@ -603,7 +658,7 @@ def test_same_named_entry_elsewhere_under_the_base_is_not_a_member():
         [group(member=[ALICE])],
         [entry(f"uid=alice,ou=x,{PEOPLE}", uid=["alice"], mail=["contractor@example.org"], objectClass=["person"])],
     )
-    assert read_directory(SETTINGS, connection) == (team("project-a"),)
+    assert read_directory(SETTINGS, connection) == (team("project-a", ignored=(ALICE,)),)
 
 
 def test_member_lookups_are_batched_into_bounded_or_filters():
@@ -680,8 +735,18 @@ def test_member_uid_values_are_resolved_in_one_batch_and_unknown_names_are_skipp
     connection: Final = Connection(
         [group(memberUid=["alice", "BOB", "ghost"])], [person("alice"), person("bob"), person("carol")]
     )
-    assert read_directory(settings, connection) == (team("project-a", "alice", "bob"),)
+    assert read_directory(settings, connection) == (team("project-a", "alice", "bob", ignored=("ghost",)),)
     assert len(member_searches(connection)) == 1
+
+
+def test_member_uid_lookups_are_batched_into_bounded_or_filters():
+    uids: Final = tuple(f"user{index:03d}" for index in range(150))
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
+    connection: Final = Connection([group(memberUid=list(uids))], [person(uid) for uid in uids])
+    assert read_directory(settings, connection) == (team("project-a", *uids),)
+    searches: Final = member_searches(connection)
+    assert len(searches) == 2
+    assert max(search.count("(uid=") for search in searches) <= 100
 
 
 def test_member_uid_lookup_escapes_filter_values():

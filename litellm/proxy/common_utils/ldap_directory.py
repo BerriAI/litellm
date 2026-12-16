@@ -44,6 +44,8 @@ class DirectoryGroup:
     team_id: str
     name: str
     users: tuple[DirectoryUser, ...]
+    group_dn: str
+    ignored_members: tuple[str, ...] = ()
 
     @property
     def identities(self) -> tuple[str, ...]:
@@ -76,9 +78,14 @@ class _Chunk:
     next_low: int | None
 
 
+@dataclass(frozen=True, slots=True)
+class _Ignored:
+    value: str
+
+
 _Member: TypeAlias = DirectoryUser | _Subgroup | DirectoryError | None
 _Members: TypeAlias = tuple[str, ...] | DirectoryError
-_Outcomes: TypeAlias = tuple[DirectoryUser | DirectoryError, ...]
+_Outcomes: TypeAlias = tuple[DirectoryUser | DirectoryError | _Ignored, ...]
 _INCOMPLETE_RANGE: Final = DirectoryError("LDAP ranged membership read was incomplete")
 _REFERRED: Final = DirectoryError("LDAP member entry is in a referred partition")
 _MEMBER_SEARCH_FAILED: Final = "LDAP member search did not complete successfully"
@@ -232,9 +239,7 @@ def _any_of(terms: Iterable[str]) -> str:
     return f"(|{''.join(terms)})"
 
 
-_PERSON_FILTER: Final = (
-    f"(&{_any_of(f'(objectClass={name})' for name in sorted(_PERSON_CLASSES))}(!(objectClass=computer)))"
-)
+_PERSON_FILTER: Final = _any_of(f"(objectClass={name})" for name in sorted(_PERSON_CLASSES))
 _GROUP_FILTER: Final = _any_of(f"(objectClass={name})" for name in sorted(_GROUP_CLASSES))
 
 
@@ -451,7 +456,11 @@ def _group_members(client: LDAPConnection, settings: LDAPSyncSettings, entry: _E
 
 def _user_attributes(settings: LDAPSyncSettings) -> tuple[str, ...]:
     attributes: Final = (settings.user_match_attribute, settings.user_id_attribute, settings.user_email_attribute)
-    return tuple(attribute for attribute in attributes if attribute is not None)
+    return (*(attribute for attribute in attributes if attribute is not None), "objectClass")
+
+
+def _is_computer(entry: _Entry) -> bool:
+    return any(value.casefold() == "computer" for value in _values(entry, "objectClass"))
 
 
 def _optional_one(entry: _Entry, attribute: str | None) -> str | None:
@@ -479,7 +488,11 @@ def _listed(lists: Iterable[_Members]) -> Iterator[str]:
 def _outcomes(members: _Members, resolved: Mapping[str, _Member]) -> _Outcomes:
     if isinstance(members, DirectoryError):
         return (members,)
-    return tuple(member for value in members if isinstance(member := resolved[value], DirectoryUser | DirectoryError))
+    return tuple(
+        _Ignored(value) if member is None else member
+        for value in members
+        if not isinstance(member := resolved[value], _Subgroup)
+    )
 
 
 def _uid_member(settings: LDAPSyncSettings, matches: Sequence[_Entry]) -> _Member:
@@ -504,7 +517,11 @@ def _uid_batch(
     )
     if isinstance(entries, DirectoryError):
         return MappingProxyType(dict.fromkeys(names, entries))
-    keyed: Final = tuple((frozenset(value.casefold() for value in _values(entry, lookup)), entry) for entry in entries)
+    keyed: Final = tuple(
+        (frozenset(value.casefold() for value in _values(entry, lookup)), entry)
+        for entry in entries
+        if not _is_computer(entry)
+    )
     return MappingProxyType(
         {
             name: _uid_member(settings, tuple(entry for keys, entry in keyed if name.casefold() in keys))
@@ -535,24 +552,29 @@ def _dn_member(
     if dn.key in groups:
         return _Subgroup(dn.key)
     user: Final = users.get(dn.key)
-    if isinstance(user, _Entry):
+    if isinstance(user, _Entry) and not _is_computer(user):
         return _user(settings, user)
     return next((failure for failure in (user, found_groups.get(dn.key)) if isinstance(failure, DirectoryError)), None)
 
 
-def _walk(
-    client: LDAPConnection,
-    settings: LDAPSyncSettings,
-    bases: tuple[DnKey, DnKey],
-    groups: Mapping[DnKey, _Members],
-    resolved: Mapping[str, _Member],
-    stop: Event,
-) -> tuple[Mapping[DnKey, _Members], Mapping[str, _Member]]:
+@dataclass(frozen=True, slots=True)
+class _Walk:
+    groups: Mapping[DnKey, _Members]
+    resolved: Mapping[str, _Member]
+    pending: tuple[str, ...]
+
+
+def _walk_state(groups: Mapping[DnKey, _Members], resolved: Mapping[str, _Member]) -> _Walk:
     pending: Final = tuple(dict.fromkeys(value for value in _listed(groups.values()) if value not in resolved))
-    if not pending:
-        return groups, resolved
+    return _Walk(groups, resolved, pending)
+
+
+def _next_level(
+    client: LDAPConnection, settings: LDAPSyncSettings, bases: tuple[DnKey, DnKey], walk: _Walk, stop: Event
+) -> _Walk:
+    groups: Final = walk.groups
     user_base, group_base = bases
-    parsed: Final = MappingProxyType({value: _parse_dn(value) for value in pending})
+    parsed: Final = MappingProxyType({value: _parse_dn(value) for value in walk.pending})
     unknown: Final = tuple({dn.key: dn for dn in parsed.values() if dn is not None and dn.key not in groups}.values())
     users: Final = _lookup(
         client,
@@ -583,7 +605,21 @@ def _walk(
         }
     )
     level: Final = {value: _dn_member(settings, dn, known, users, found_groups) for value, dn in parsed.items()}
-    return _walk(client, settings, bases, known, MappingProxyType({**resolved, **level}), stop)
+    return _walk_state(known, MappingProxyType({**walk.resolved, **level}))
+
+
+def _walk(
+    client: LDAPConnection,
+    settings: LDAPSyncSettings,
+    bases: tuple[DnKey, DnKey],
+    groups: Mapping[DnKey, _Members],
+    stop: Event,
+) -> _Walk:
+    def deeper(walk: _Walk, _: None) -> _Walk:
+        return _next_level(client, settings, bases, walk, stop)
+
+    levels: Final = accumulate(repeat(None), deeper, initial=_walk_state(groups, MappingProxyType({})))
+    return next(walk for walk in levels if not walk.pending)
 
 
 def _subgroups(members: _Members, resolved: Mapping[str, _Member]) -> frozenset[DnKey]:
@@ -592,21 +628,26 @@ def _subgroups(members: _Members, resolved: Mapping[str, _Member]) -> frozenset[
     return frozenset(member.key for value in members if isinstance(member := resolved[value], _Subgroup))
 
 
-def _reachable(
-    frontier: frozenset[DnKey],
-    seen: frozenset[DnKey],
-    groups: Mapping[DnKey, _Members],
-    resolved: Mapping[str, _Member],
-) -> frozenset[DnKey]:
-    if not frontier:
-        return seen
-    reached: Final = seen | frontier
-    children: Final = frozenset(chain.from_iterable(_subgroups(groups[key], resolved) for key in frontier))
-    return _reachable(children - reached, reached, groups, resolved)
+@dataclass(frozen=True, slots=True)
+class _Frontier:
+    unseen: frozenset[DnKey]
+    seen: frozenset[DnKey]
+
+
+def _reachable(key: DnKey, groups: Mapping[DnKey, _Members], resolved: Mapping[str, _Member]) -> frozenset[DnKey]:
+    def wider(frontier: _Frontier, _: None) -> _Frontier:
+        reached: Final = frontier.seen | frontier.unseen
+        children: Final = frozenset(
+            chain.from_iterable(_subgroups(groups[group], resolved) for group in frontier.unseen)
+        )
+        return _Frontier(children - reached, reached)
+
+    frontiers: Final = accumulate(repeat(None), wider, initial=_Frontier(frozenset({key}), frozenset()))
+    return next(frontier.seen for frontier in frontiers if not frontier.unseen)
 
 
 def _closure(key: DnKey, groups: Mapping[DnKey, _Members], resolved: Mapping[str, _Member]) -> _Outcomes:
-    scope: Final = _reachable(frozenset({key}), frozenset(), groups, resolved)
+    scope: Final = _reachable(key, groups, resolved)
     return tuple(chain.from_iterable(_outcomes(groups[reached], resolved) for reached in scope))
 
 
@@ -618,17 +659,16 @@ def _dn_outcomes(
     if user_base is None or group_base is None:
         return DirectoryError("LDAP search base is not a valid DN")
     selected: Final = MappingProxyType({dn: _parse_dn(dn) for dn in lists})
-    groups, resolved = _walk(
+    walked: Final = _walk(
         client,
         settings,
         (user_base.key, group_base.key),
         MappingProxyType({parsed.key: lists[dn] for dn, parsed in selected.items() if parsed is not None}),
-        MappingProxyType({}),
         stop,
     )
     return MappingProxyType(
         {
-            dn: _closure(parsed.key, groups, resolved)
+            dn: _closure(parsed.key, walked.groups, walked.resolved)
             if parsed is not None
             else (DirectoryError("LDAP group DN cannot be parsed"),)
             for dn, parsed in selected.items()
@@ -656,7 +696,10 @@ def _read_group(
     if error is not None:
         return DirectoryError(error.reason, entry.dn)
     users: Final = frozenset(member for member in members if isinstance(member, DirectoryUser))
-    return DirectoryGroup(team_id, name, tuple(sorted(users, key=lambda user: (user.identity, user.dn))))
+    ignored: Final = frozenset(member.value for member in members if isinstance(member, _Ignored))
+    return DirectoryGroup(
+        team_id, name, tuple(sorted(users, key=lambda user: (user.identity, user.dn))), entry.dn, tuple(sorted(ignored))
+    )
 
 
 def _read(client: LDAPConnection, settings: LDAPSyncSettings, stop: Event) -> DirectoryResult:
