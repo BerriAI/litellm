@@ -1,0 +1,167 @@
+from pathlib import Path
+
+import pytest
+
+from litellm.proxy.client.oss_telemetry import build_cli_event, cli_telemetry_enabled
+from litellm.telemetry.oss import (
+    DEFAULT_OSS_TELEMETRY_ENDPOINT,
+    OssActivityTracker,
+    canonical_callback_type,
+    canonical_guardrail_type,
+    canonical_model_name,
+    detect_runtime_environment,
+    load_or_create_machine_id,
+    maybe_emit_first_run_notice,
+    oss_telemetry_enabled,
+    oss_telemetry_endpoint,
+    volume_bucket,
+)
+
+
+@pytest.mark.parametrize(
+    ("env", "is_enterprise", "expected"),
+    [
+        ({}, False, True),
+        ({}, True, False),
+        ({"LITELLM_LICENSE": "ent-license-token"}, False, False),
+        ({"LITELLM_AIRGAPPED": "true"}, False, False),
+        ({"DO_NOT_TRACK": "1"}, False, False),
+        ({"DO_NOT_TRACK": "true"}, False, False),
+        ({"LITELLM_TELEMETRY": "false"}, False, False),
+        ({"LITELLM_TELEMETRY": "0"}, False, False),
+        ({"LITELLM_TELEMETRY_DISABLED": "true"}, False, False),
+        ({"LITELLM_TELEMETRY": "true", "DO_NOT_TRACK": "1"}, False, False),
+    ],
+)
+def test_oss_telemetry_enabled_honors_enterprise_and_opt_out_env(
+    env: dict[str, str],
+    is_enterprise: bool,
+    expected: bool,
+) -> None:
+    assert oss_telemetry_enabled(env, is_enterprise=is_enterprise) is expected
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, True),
+        ({"LITELLM_LICENSE": "ent-license-token"}, False),
+        ({"DO_NOT_TRACK": "1"}, False),
+        ({"LITELLM_TELEMETRY": "false"}, False),
+        ({"LITELLM_TELEMETRY_DISABLED": "true"}, False),
+    ],
+)
+def test_cli_telemetry_enabled_honors_opt_out_and_license(env: dict[str, str], expected: bool) -> None:
+    assert cli_telemetry_enabled(env) is expected
+
+
+def test_oss_telemetry_endpoint_defaults_and_validates_override() -> None:
+    assert oss_telemetry_endpoint({}) == DEFAULT_OSS_TELEMETRY_ENDPOINT
+    assert oss_telemetry_endpoint({"LITELLM_OSS_TELEMETRY_ENDPOINT": "https://staging.example.com/v1/events"}) == (
+        "https://staging.example.com/v1/events"
+    )
+    assert oss_telemetry_endpoint({"LITELLM_OSS_TELEMETRY_ENDPOINT": "ftp://invalid.example.com"}) == (
+        DEFAULT_OSS_TELEMETRY_ENDPOINT
+    )
+
+
+@pytest.mark.parametrize(
+    ("count", "expected"),
+    [
+        (0, "0"),
+        (1, "1-100"),
+        (100, "1-100"),
+        (101, "100-10k"),
+        (10_000, "100-10k"),
+        (10_001, "10k-1M"),
+        (1_000_000, "10k-1M"),
+        (1_000_001, "1M+"),
+    ],
+)
+def test_volume_bucket_classifies_coarse_ranges(count: int, expected: str) -> None:
+    assert volume_bucket(count) == expected
+
+
+def test_canonical_sanitizers_bucket_unknown_names_to_custom() -> None:
+    assert canonical_guardrail_type("Presidio") == "presidio"
+    assert canonical_guardrail_type("internal-corp-guardrail") == "custom"
+    assert canonical_callback_type("otel_v2") == "otel_v2"
+    assert canonical_callback_type("private_webhook_logger") == "custom"
+    known = {"gpt-4o": {}, "anthropic/claude-3-5-sonnet": {}}
+    assert canonical_model_name("gpt-4o", known) == "gpt-4o"
+    assert canonical_model_name("openai/gpt-4o", known) == "openai/gpt-4o"
+    assert canonical_model_name("internal/fine-tuned-v3", known) == "custom"
+
+
+def test_machine_id_persists_across_calls(tmp_path: Path) -> None:
+    first_id, first_ephemeral = load_or_create_machine_id(tmp_path)
+    second_id, second_ephemeral = load_or_create_machine_id(tmp_path)
+    assert first_id == second_id
+    assert first_ephemeral is False
+    assert second_ephemeral is False
+
+
+def test_first_run_notice_emits_only_once(tmp_path: Path) -> None:
+    messages: list[str] = []
+    assert maybe_emit_first_run_notice(messages.append, config_dir=tmp_path) is True
+    assert maybe_emit_first_run_notice(messages.append, config_dir=tmp_path) is False
+    assert len(messages) == 1
+    assert "DO_NOT_TRACK=1" in messages[0]
+
+
+def test_activity_tracker_reports_coarse_bucket_and_resets() -> None:
+    tracker = OssActivityTracker()
+    assert tracker.record_request(endpoint="/chat/completions", handled_by_rust=True) is True
+    assert tracker.record_request(endpoint="/mcp", handled_by_rust=False) is False
+    tracker.record_guardrail("presidio")
+    tracker.record_guardrail("my-secret-guardrail")
+    tracker.record_callback("otel_v2")
+    tracker.record_provider("Anthropic")
+    tracker.record_cache_hit()
+
+    bucket, activity = tracker.snapshot_and_reset()
+    assert bucket == "1-100"
+    assert activity == {
+        "requests": True,
+        "rust": True,
+        "cache": True,
+        "mcp": True,
+        "endpoints": ["/chat/completions", "/mcp"],
+        "providers": ["anthropic"],
+        "guardrails": ["custom", "presidio"],
+        "callbacks": ["otel_v2"],
+    }
+
+    next_bucket, next_activity = tracker.snapshot_and_reset()
+    assert next_bucket == "0"
+    assert next_activity["requests"] is False
+
+
+def test_detect_runtime_environment_marks_ci_and_k8s() -> None:
+    info = detect_runtime_environment(
+        "1.115.0",
+        {"GITHUB_ACTIONS": "true", "KUBERNETES_SERVICE_HOST": "10.0.0.1"},
+        dockerenv_exists=lambda: False,
+    )
+    props = info.to_properties()
+    assert props["is_ci"] is True
+    assert props["is_k8s"] is True
+    assert props["is_docker"] is False
+    assert props["litellm_version"] == "1.115.0"
+
+
+def test_build_cli_event_includes_only_coarse_command_metadata(tmp_path: Path) -> None:
+    event = build_cli_event(
+        command="lite",
+        subcommand="models",
+        litellm_version="1.115.0",
+        env={"XDG_CONFIG_HOME": str(tmp_path), "CI": "true"},
+    )
+    assert event["schema_version"] == 1
+    assert event["event"] == "cli_command"
+    assert event["surface"] == "cli"
+    props = event["properties"]
+    assert isinstance(props, dict)
+    assert props["command"] == "lite"
+    assert props["subcommand"] == "models"
+    assert props["is_ci"] is True

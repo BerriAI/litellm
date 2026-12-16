@@ -975,6 +975,11 @@ from litellm.proxy.spend_tracking.spend_event_producer import (
 )
 from litellm.proxy.telemetry.endpoints import router as telemetry_router
 from litellm.proxy.telemetry.middleware import TelemetryMiddleware
+from litellm.proxy.telemetry.oss_runtime import (
+    GatewayFeatureSnapshot,
+    OssTelemetryRuntime,
+    collect_gateway_feature_snapshot,
+)
 from litellm.proxy.telemetry.runtime import TelemetryRuntime
 from litellm.proxy.telemetry.settings import describe_errors as describe_telemetry_errors
 from litellm.proxy.telemetry.settings import load_settings as load_telemetry_settings
@@ -2287,6 +2292,18 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         )
         if telemetry_start is not None:
             telemetry_start.add_done_callback(_log_telemetry_start_failure)
+        oss_telemetry_start: Final = asyncio.create_task(
+            oss_telemetry_runtime.start(
+                litellm_version=version,
+                is_enterprise=lambda: premium_user or _license_check.is_premium(),
+                db=lambda: (  # pyright: ignore[reportArgumentType]  # PrismaWrapper forwards raw queries via __getattr__
+                    prisma_client.writer_db if prisma_client is not None else None
+                ),
+                snapshot_provider=_build_oss_feature_snapshot,
+                emit_notice=verbose_proxy_logger.info,
+            )
+        )
+        oss_telemetry_start.add_done_callback(_log_telemetry_start_failure)
         startup_callbacks: Final = tuple(litellm.logging_callback_manager.get_all_callbacks())
         try:
             async with AsyncExitStack() as admin_mcp_stack:
@@ -2321,6 +2338,9 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                 telemetry_start.cancel()
                 await asyncio.gather(telemetry_start, return_exceptions=True)
             await telemetry_runtime.stop()
+            oss_telemetry_start.cancel()
+            await asyncio.gather(oss_telemetry_start, return_exceptions=True)
+            await oss_telemetry_runtime.stop()
 
             # Shutdown event - finish or cancel in-flight scheduled jobs before the shutdown flushes and the DB disconnect
             if scheduler is not None and scheduler_executor is not None:
@@ -3048,6 +3068,57 @@ app.add_middleware(
     sink_factory=lambda: gateway_request_accumulator if prisma_client is not None else None,
 )
 telemetry_runtime: Final = TelemetryRuntime()
+oss_telemetry_runtime: Final = OssTelemetryRuntime()
+
+
+_OSS_MAPPING_ADAPTER: Final = TypeAdapter(dict[str, object])
+_OSS_MAPPING_LIST_ADAPTER: Final = TypeAdapter(tuple[dict[str, object], ...])
+
+
+def _str_mapping(value: object) -> Mapping[str, object]:
+    if not isinstance(value, Mapping):
+        return {}
+    try:
+        return _OSS_MAPPING_ADAPTER.validate_python(value)
+    except ValidationError:
+        return {}
+
+
+def _mapping_items(value: object) -> tuple[Mapping[str, object], ...]:
+    if not isinstance(value, list):
+        return ()
+    try:
+        return _OSS_MAPPING_LIST_ADAPTER.validate_python(value)
+    except ValidationError:
+        return ()
+
+
+def _build_oss_feature_snapshot() -> GatewayFeatureSnapshot:
+    from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    mcp_registry: Final = global_mcp_server_manager.get_registry()
+    mcp_transports: Final = tuple(str(getattr(server, "transport", "")) for server in mcp_registry.values())
+    config_map: Final = _str_mapping(proxy_config.config)
+    guardrail_entries: Final = _mapping_items(config_map.get("guardrails"))
+    guardrail_names: Final = tuple(
+        str(_str_mapping(entry.get("litellm_params")).get("guardrail", "")) for entry in guardrail_entries
+    )
+    model_list_cfg: Final = _mapping_items(llm_router.model_list) if llm_router is not None else ()
+    known_models: Final = _str_mapping(getattr(litellm, "model_cost", {}))
+    general_settings_map: Final = _str_mapping(globals().get("general_settings"))
+    return collect_gateway_feature_snapshot(
+        has_db=prisma_client is not None,
+        general_settings=general_settings_map,
+        router_settings=_str_mapping(config_map.get("router_settings")),
+        litellm_settings=_str_mapping(config_map.get("litellm_settings")),
+        model_list=model_list_cfg,
+        known_models=known_models,
+        callbacks=litellm.logging_callback_manager.get_all_callbacks(),
+        guardrail_names=guardrail_names,
+        mcp_transports=mcp_transports,
+        has_a2a_agents=bool(global_agent_registry.get_agent_list()),
+    )
 
 
 def _log_telemetry_start_failure(task: asyncio.Task[None]) -> None:
@@ -3061,6 +3132,7 @@ app.add_middleware(
     sink_provider=lambda: telemetry_runtime.sink,
     spawn=telemetry_runtime.spawn,
     settle_timeout_s=lambda: telemetry_runtime.settings.settle_timeout_seconds,
+    on_oss_request=oss_telemetry_runtime.record_request,
 )
 app.add_middleware(BudgetReservationReleaseMiddleware, release=release_unbound_budget_reservation)
 app.add_middleware(RedisRequestBatchMiddleware)

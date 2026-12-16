@@ -1,0 +1,112 @@
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from litellm.proxy.telemetry.oss_runtime import (
+    GatewayFeatureSnapshot,
+    OssTelemetryRuntime,
+    collect_gateway_feature_snapshot,
+)
+
+
+def _capturing_client(captured: list[dict[str, object]]) -> httpx.AsyncClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(202, json={"accepted": True})
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+def test_collect_gateway_feature_snapshot_sanitizes_custom_models_and_guardrails() -> None:
+    snapshot = collect_gateway_feature_snapshot(
+        has_db=True,
+        general_settings={"store_model_in_db": True, "master_key": "placeholder-not-a-secret"},
+        router_settings={"routing_strategy": "latency-based-routing", "redis_host": "localhost"},
+        litellm_settings={"cache_params": {"type": "redis"}},
+        model_list=[
+            {"litellm_params": {"model": "openai/gpt-4o"}},
+            {"litellm_params": {"model": "openai/my-private-ft-model"}},
+        ],
+        known_models={"gpt-4o": {}},
+        callbacks=["otel_v2", "my_custom_callback"],
+        guardrail_names=["presidio", "my_secret_guardrail"],
+        mcp_transports=["http", "sse"],
+        has_a2a_agents=True,
+        env={},
+    )
+    props = snapshot.to_properties()
+    assert props["has_db"] is True
+    assert props["has_redis"] is True
+    assert props["routing_strategy"] == "latency-based-routing"
+    assert props["cache_backend"] == "redis"
+    assert props["configured_providers"] == ["openai"]
+    assert props["configured_models"] == ["custom", "openai/gpt-4o"]
+    assert props["guardrail_types"] == ["custom", "presidio"]
+    assert props["callback_types"] == ["custom", "otel_v2"]
+    assert props["mcp_server_count"] == 2
+    assert props["mcp_transports"] == ["http", "sse"]
+    assert props["has_a2a_agents"] is True
+
+
+@pytest.mark.asyncio
+async def test_oss_runtime_never_sends_when_enterprise_is_enabled() -> None:
+    captured: list[dict[str, object]] = []
+    client = _capturing_client(captured)
+    runtime = OssTelemetryRuntime()
+    try:
+        await runtime.start(
+            litellm_version="1.115.0",
+            is_enterprise=lambda: True,
+            db=lambda: None,
+            snapshot_provider=GatewayFeatureSnapshot,
+            http_client=lambda: client,
+            env={"LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events"},
+            interval_seconds=3600.0,
+        )
+        runtime.record_request("/chat/completions", handled_by_rust=False)
+        await runtime.stop()
+    finally:
+        await client.aclose()
+
+    assert runtime.active is False
+    assert captured == []
+
+
+@pytest.mark.asyncio
+async def test_oss_runtime_sends_heartbeat_and_first_request_milestone_once() -> None:
+    captured: list[dict[str, object]] = []
+    client = _capturing_client(captured)
+    runtime = OssTelemetryRuntime()
+    try:
+        await runtime.start(
+            litellm_version="1.115.0",
+            is_enterprise=lambda: False,
+            db=lambda: None,
+            snapshot_provider=lambda: GatewayFeatureSnapshot(has_db=False, rust_router_enabled=True),
+            http_client=lambda: client,
+            env={"LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events"},
+            interval_seconds=3600.0,
+        )
+        runtime.record_request("/chat/completions", handled_by_rust=True)
+        runtime.record_request("/v1/responses", handled_by_rust=False)
+        await asyncio.sleep(0)
+        await runtime.send_heartbeat()
+        await runtime.stop()
+    finally:
+        await client.aclose()
+
+    events = [item["event"] for item in captured]
+    assert events == ["deployment_heartbeat", "feature_milestone", "deployment_heartbeat"]
+    assert captured[1]["properties"] == {"milestone": "first_request_served"}
+
+    second_heartbeat = captured[2]["properties"]
+    assert isinstance(second_heartbeat, dict)
+    assert second_heartbeat["volume_bucket"] == "1-100"
+    assert second_heartbeat["rust_router_enabled"] is True
+    used = second_heartbeat["used_in_last_24h"]
+    assert isinstance(used, dict)
+    assert used["requests"] is True
+    assert used["rust"] is True
+    assert used["endpoints"] == ["/chat/completions", "/v1/responses"]

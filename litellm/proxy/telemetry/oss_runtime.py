@@ -1,0 +1,329 @@
+import asyncio
+import contextlib
+import os
+from collections.abc import Callable, Coroutine, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Final
+
+import httpx
+from pydantic import TypeAdapter, ValidationError
+
+from litellm._logging import verbose_proxy_logger
+from litellm.llms.custom_httpx.http_handler import (
+    get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # legacy params: dict signature
+)
+from litellm.proxy.telemetry.store import Database, TelemetryStore, store_read_errors
+from litellm.telemetry.oss import (
+    JsonValue,
+    OssActivityTracker,
+    OssEventName,
+    build_event_payload,
+    canonical_callback_type,
+    canonical_guardrail_type,
+    canonical_model_name,
+    detect_runtime_environment,
+    load_or_create_machine_id,
+    maybe_emit_first_run_notice,
+    oss_heartbeat_interval_seconds,
+    oss_telemetry_enabled,
+    oss_telemetry_endpoint,
+    serialize_event_payload,
+)
+from litellm.types.llms.custom_http import httpxSpecialProvider
+
+OSS_HTTP_TIMEOUT_SECONDS: Final = 3.0
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayFeatureSnapshot:
+    has_db: bool = False
+    has_redis: bool = False
+    rust_router_enabled: bool = False
+    store_model_in_db: bool = False
+    routing_strategy: str | None = None
+    cache_backend: str | None = None
+    configured_providers: tuple[str, ...] = ()
+    configured_models: tuple[str, ...] = ()
+    guardrail_types: tuple[str, ...] = ()
+    callback_types: tuple[str, ...] = ()
+    mcp_server_count: int = 0
+    mcp_transports: tuple[str, ...] = ()
+    has_a2a_agents: bool = False
+    has_virtual_keys: bool = False
+    has_teams: bool = False
+    has_budgets: bool = False
+    has_jwt_auth: bool = False
+    has_sso: bool = False
+
+    def to_properties(self) -> Mapping[str, JsonValue]:
+        optional: Final[Mapping[str, JsonValue]] = {
+            **({"routing_strategy": self.routing_strategy} if self.routing_strategy is not None else {}),
+            **({"cache_backend": self.cache_backend} if self.cache_backend is not None else {}),
+        }
+        return {
+            "has_db": self.has_db,
+            "has_redis": self.has_redis,
+            "rust_router_enabled": self.rust_router_enabled,
+            "store_model_in_db": self.store_model_in_db,
+            "configured_providers": list(self.configured_providers),
+            "configured_models": list(self.configured_models),
+            "guardrail_types": list(self.guardrail_types),
+            "callback_types": list(self.callback_types),
+            "mcp_server_count": self.mcp_server_count,
+            "mcp_transports": list(self.mcp_transports),
+            "has_a2a_agents": self.has_a2a_agents,
+            "has_virtual_keys": self.has_virtual_keys,
+            "has_teams": self.has_teams,
+            "has_budgets": self.has_budgets,
+            "has_jwt_auth": self.has_jwt_auth,
+            "has_sso": self.has_sso,
+            **optional,
+        }
+
+
+_STR_MAPPING_ADAPTER: Final = TypeAdapter(dict[str, object])
+
+
+def _as_str_mapping(value: object) -> Mapping[str, object]:
+    if not isinstance(value, Mapping):
+        return {}
+    try:
+        return _STR_MAPPING_ADAPTER.validate_python(value)
+    except ValidationError:
+        return {}
+
+
+def _resolve_cache_backend(litellm_settings: Mapping[str, object]) -> str | None:
+    cache_params: Final = _as_str_mapping(litellm_settings.get("cache_params"))
+    raw_type: Final = cache_params.get("type")
+    if isinstance(raw_type, str) and raw_type.strip():
+        return raw_type.strip().lower()
+    if litellm_settings.get("cache") is True:
+        return "local"
+    return None
+
+
+def _model_from_entry(entry: Mapping[str, object]) -> str | None:
+    params: Final = _as_str_mapping(entry.get("litellm_params"))
+    raw_model: Final = params.get("model")
+    if isinstance(raw_model, str) and raw_model.strip():
+        return raw_model.strip()
+    return None
+
+
+def _extract_model_strings(model_list: Sequence[Mapping[str, object]]) -> tuple[str, ...]:
+    return tuple(model for entry in model_list if (model := _model_from_entry(entry)) is not None)
+
+
+def _shared_http_client() -> httpx.AsyncClient:
+    return get_async_httpx_client(
+        httpxSpecialProvider.LoggingCallback,
+        params={"timeout": OSS_HTTP_TIMEOUT_SECONDS},
+    ).client
+
+
+def collect_gateway_feature_snapshot(
+    *,
+    has_db: bool,
+    general_settings: Mapping[str, object],
+    router_settings: Mapping[str, object],
+    litellm_settings: Mapping[str, object],
+    model_list: Sequence[Mapping[str, object]],
+    known_models: Mapping[str, object],
+    callbacks: Sequence[object],
+    guardrail_names: Sequence[str],
+    mcp_transports: Sequence[str],
+    has_a2a_agents: bool,
+    env: Mapping[str, str] | None = None,
+) -> GatewayFeatureSnapshot:
+    environ: Final = os.environ if env is None else env
+    model_strings: Final = _extract_model_strings(model_list)
+    providers: Final = frozenset(m.split("/", 1)[0].lower()[:64] for m in model_strings if "/" in m)
+    models: Final = frozenset(canonical_model_name(m, known_models) for m in model_strings)
+    cb_types: Final = frozenset(
+        canonical_callback_type(cb if isinstance(cb, str) else type(cb).__name__) for cb in callbacks
+    )
+    guardrails: Final = frozenset(canonical_guardrail_type(g) for g in guardrail_names if g)
+    transports: Final[tuple[str, ...]] = tuple(sorted({t.strip().lower() for t in mcp_transports if t.strip()}))
+
+    routing_raw: Final = router_settings.get("routing_strategy")
+    routing_strategy: Final = str(routing_raw) if isinstance(routing_raw, str) and routing_raw else None
+    cache_backend: Final = _resolve_cache_backend(litellm_settings)
+
+    has_redis: Final = bool(
+        router_settings.get("redis_host")
+        or router_settings.get("redis_url")
+        or general_settings.get("coordination_redis")
+        or environ.get("REDIS_HOST")
+        or environ.get("REDIS_URL")
+    )
+    rust_router_enabled: Final = bool(
+        general_settings.get("use_rust_router")
+        or environ.get("LITELLM_USE_RUST_ROUTER")
+        or environ.get("LITELLM_RUST_FORWARD")
+    )
+    has_sso: Final = bool(
+        environ.get("GENERIC_CLIENT_ID")
+        or environ.get("GOOGLE_CLIENT_ID")
+        or environ.get("MICROSOFT_CLIENT_ID")
+        or environ.get("OKTA_CLIENT_ID")
+    )
+    has_jwt_auth: Final = bool(general_settings.get("enable_jwt_auth"))
+    has_master_key: Final = bool(general_settings.get("master_key") or environ.get("LITELLM_MASTER_KEY"))
+
+    return GatewayFeatureSnapshot(
+        has_db=has_db,
+        has_redis=has_redis,
+        rust_router_enabled=rust_router_enabled,
+        store_model_in_db=bool(general_settings.get("store_model_in_db") or environ.get("STORE_MODEL_IN_DB")),
+        routing_strategy=routing_strategy,
+        cache_backend=cache_backend,
+        configured_providers=tuple(sorted(providers))[:64],
+        configured_models=tuple(sorted(models))[:64],
+        guardrail_types=tuple(sorted(guardrails))[:64],
+        callback_types=tuple(sorted(cb_types))[:64],
+        mcp_server_count=len(mcp_transports),
+        mcp_transports=transports,
+        has_a2a_agents=has_a2a_agents,
+        has_virtual_keys=has_db and has_master_key,
+        has_teams=has_db and has_master_key,
+        has_budgets=has_db and has_master_key,
+        has_jwt_auth=has_jwt_auth,
+        has_sso=has_sso,
+    )
+
+
+class OssTelemetryRuntime:
+    """Manages default-on Option B OSS telemetry for the proxy gateway (hard-disabled for Enterprise)."""
+
+    def __init__(self) -> None:
+        self.activity: Final = OssActivityTracker()
+        self._enabled: bool = False
+        self._distinct_id: str = ""
+        self._ephemeral: bool = False
+        self._litellm_version: str = ""
+        self._endpoint: str = ""
+        self._is_enterprise: Callable[[], bool] = lambda: False
+        self._snapshot_provider: Callable[[], GatewayFeatureSnapshot] = GatewayFeatureSnapshot
+        self._http_client: Callable[[], httpx.AsyncClient] = _shared_http_client
+        self._heartbeat_task: asyncio.Task[None] | None = None
+        self._pending: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: keeps fire-and-forget tasks alive
+
+    @property
+    def active(self) -> bool:
+        return self._enabled and not self._is_enterprise()
+
+    async def start(
+        self,
+        *,
+        litellm_version: str,
+        is_enterprise: Callable[[], bool],
+        db: Callable[[], Database | None],
+        snapshot_provider: Callable[[], GatewayFeatureSnapshot],
+        http_client: Callable[[], httpx.AsyncClient] = _shared_http_client,
+        env: Mapping[str, str] | None = None,
+        interval_seconds: float | None = None,
+        emit_notice: Callable[[str], None] | None = None,
+    ) -> None:
+        self._is_enterprise = is_enterprise
+        self._snapshot_provider = snapshot_provider
+        self._http_client = http_client
+        self._litellm_version = litellm_version
+
+        if not oss_telemetry_enabled(env, is_enterprise=is_enterprise()):
+            self._enabled = False
+            return
+
+        self._endpoint = oss_telemetry_endpoint(env)
+        self._distinct_id, self._ephemeral = await self._resolve_distinct_id(db())
+        self._enabled = True
+
+        if emit_notice is not None:
+            maybe_emit_first_run_notice(emit_notice)
+
+        await self.send_heartbeat()
+        period: Final = oss_heartbeat_interval_seconds(env) if interval_seconds is None else interval_seconds
+        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(period))
+
+    async def _resolve_distinct_id(self, database: Database | None) -> tuple[str, bool]:
+        if database is not None:
+            try:
+                return await TelemetryStore(database, retention_days=30).instance_id(), False
+            except store_read_errors() as exc:
+                verbose_proxy_logger.debug("oss_telemetry: falling back to machine id: %s", exc)
+        return load_or_create_machine_id()
+
+    def record_request(self, endpoint: str, handled_by_rust: bool) -> None:
+        if not self.active:
+            return
+        is_first: Final = self.activity.record_request(endpoint=endpoint, handled_by_rust=handled_by_rust)
+        if is_first:
+            self._spawn(self.send_milestone("first_request_served"))
+
+    def emit_milestone(self, milestone: str) -> None:
+        if not self.active:
+            return
+        self._spawn(self.send_milestone(milestone))
+
+    def emit_setting_toggled(self, setting: str, enabled: bool) -> None:
+        if not self.active:
+            return
+        self._spawn(self._send_event("setting_toggled", {"setting": setting, "enabled": enabled}))
+
+    async def send_milestone(self, milestone: str) -> None:
+        await self._send_event("feature_milestone", {"milestone": milestone})
+
+    async def send_heartbeat(self) -> None:
+        if not self.active:
+            return
+        bucket, activity = self.activity.snapshot_and_reset()
+        runtime_props: Final = detect_runtime_environment(self._litellm_version).to_properties()
+        feature_props: Final = self._snapshot_provider().to_properties()
+        properties: Final[Mapping[str, JsonValue]] = {
+            **runtime_props,
+            **feature_props,
+            "ephemeral": self._ephemeral,
+            "volume_bucket": bucket,
+            "used_in_last_24h": activity,
+        }
+        await self._send_event("deployment_heartbeat", properties)
+
+    async def _send_event(self, event: OssEventName, properties: Mapping[str, JsonValue]) -> None:
+        if not self.active:
+            return
+        payload: Final = build_event_payload(
+            event=event,
+            surface="gateway",
+            distinct_id=self._distinct_id,
+            properties=properties,
+        )
+        try:
+            await self._http_client().post(
+                self._endpoint,
+                content=serialize_event_payload(payload),
+                headers={"content-type": "application/json"},
+                timeout=OSS_HTTP_TIMEOUT_SECONDS,
+            )
+        except Exception:  # noqa: BLE001 -- OSS telemetry must always fail silently
+            verbose_proxy_logger.debug("oss_telemetry: failed to send %s", event, exc_info=True)
+
+    def _spawn(self, coroutine: Coroutine[object, object, None]) -> None:
+        task: Final = asyncio.create_task(coroutine)
+        self._pending.add(task)
+        task.add_done_callback(self._pending.discard)
+
+    async def _heartbeat_loop(self, interval_seconds: float) -> None:
+        while True:
+            await asyncio.sleep(interval_seconds)
+            await self.send_heartbeat()
+
+    async def stop(self) -> None:
+        task: Final = self._heartbeat_task
+        self._heartbeat_task = None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        if self._pending:
+            await asyncio.gather(*self._pending, return_exceptions=True)
+        self._enabled = False
