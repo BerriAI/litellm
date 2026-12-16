@@ -1985,8 +1985,8 @@ async def test_previous_response_id_keeps_a_stored_search_and_offers_its_search_
         _SEARCH_RESULT,
         _WEATHER_USE,
     ]
-    assert [tool["name"] for tool in body["tools"]] == ["get_weather", "tool_search_tool_regex"]
-    assert body["tools"][1] == {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}
+    assert [tool["name"] for tool in body["tools"]] == ["tool_search_tool_regex", "get_weather"]
+    assert body["tools"][0] == {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}
 
 
 _SERVER_HELD_SEARCH_TURN: Final = {

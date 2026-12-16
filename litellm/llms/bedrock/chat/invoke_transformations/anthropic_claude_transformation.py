@@ -381,14 +381,13 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
                 model=model,
                 output_config=filtered_params["output_config"],
             )
-        normalized_params: Final = self._normalize_bedrock_tool_search_tools(filtered_params)
         default_max_tokens: Final = (
             None
-            if "max_tokens" in normalized_params
+            if "max_tokens" in filtered_params
             else self._default_max_tokens(model, _LITELLM_PARAMS.validate_python(litellm_params))
         )
         request_params: Final = (
-            normalized_params if default_max_tokens is None else {**normalized_params, "max_tokens": default_max_tokens}
+            filtered_params if default_max_tokens is None else {**filtered_params, "max_tokens": default_max_tokens}
         )
 
         anthropic_request: Final = AnthropicConfig.transform_request(
@@ -423,7 +422,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         normalize_tool_input_schema_types_for_bedrock_invoke(anthropic_request)
         outbound_tools: Final = tools_without_eager_input_streaming(anthropic_request)
         if outbound_tools is not None:
-            anthropic_request["tools"] = outbound_tools
+            anthropic_request["tools"] = [_bedrock_tool_search_tool(tool) for tool in outbound_tools]
         return anthropic_request
 
     def _compute_bedrock_invoke_beta_headers(
@@ -513,16 +512,6 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
                     "media_type": image_chunk["media_type"],
                     "data": image_chunk["data"],
                 }
-
-    def _normalize_bedrock_tool_search_tools(self, optional_params: dict[str, object]) -> dict[str, object]:
-        """
-        Convert tool search entries to the format supported by the Bedrock Invoke API.
-        """
-        tools: Final = optional_params.get("tools")
-        if not tools or not isinstance(tools, list):
-            return optional_params
-
-        return {**optional_params, "tools": [_bedrock_tool_search_tool(tool) for tool in tools]}
 
     def transform_response(
         self,

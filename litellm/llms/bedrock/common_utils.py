@@ -849,7 +849,7 @@ def normalize_custom_field_on_tools(request_body: Mapping[str, object]) -> None:
 _TOOL_DICTS_ADAPTER: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 
 
-def tools_without_eager_input_streaming(request_body: Mapping[str, object]) -> Sequence[object] | None:
+def tools_without_eager_input_streaming(request_body: Mapping[str, object]) -> Sequence[Mapping[str, object]] | None:
     try:
         tools: Final = _TOOL_DICTS_ADAPTER.validate_python(request_body.get("tools"))
     except ValidationError:

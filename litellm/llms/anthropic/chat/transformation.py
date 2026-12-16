@@ -2992,8 +2992,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
         ## Add code_execution tool if container_upload is in messages
         _tools: Final = [
-            *(cast(list[AllAnthropicToolsValues | dict] | None, optional_params.get("tools")) or []),
             *replayed_search_tools,
+            *(cast(list[AllAnthropicToolsValues | dict] | None, optional_params.get("tools")) or []),
         ]
         tools: Final = self.add_code_execution_tool(messages=anthropic_messages, tools=_tools)
         if len(tools) > 1 or replayed_search_tools:
