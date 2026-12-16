@@ -1425,3 +1425,42 @@ def test_a_bare_index_name_is_folded_the_same_way_when_created_and_dropped() -> 
 def test_an_exclusion_constraint_on_a_column_the_old_pods_write_is_a_write_reject(name: str) -> None:
     statement = f'ALTER TABLE "LiteLLM_VerificationToken" ADD {name}EXCLUDE USING gist ("key_name" WITH =)'
     assert _classify(statement, schema=_base_schema()).severity == impact.WRITE_REJECT
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        'WHERE ("key_name" IS NOT NULL)',
+        ', ADD COLUMN "other" TEXT GENERATED ALWAYS AS (lower("key_name")) STORED',
+    ],
+)
+def test_exclusion_key_stops_before_predicate_or_next_clause(suffix: str) -> None:
+    statement = f'ALTER TABLE "LiteLLM_VerificationToken" ADD EXCLUDE USING gist ("fresh" WITH =) {suffix}'
+    assert _classify(statement, schema=_base_schema()).severity == impact.LOCK
+
+
+def test_exclusion_key_keeps_nested_expressions_and_ignores_quoted_parentheses() -> None:
+    statement = """ALTER TABLE "LiteLLM_VerificationToken" ADD EXCLUDE USING gist
+        ((coalesce("fresh", ')') || "key_name") WITH =) WHERE ("token" IS NOT NULL)"""
+    finding = _classify(statement, schema=_base_schema())
+    assert finding.severity == impact.WRITE_REJECT
+    assert "`key_name`" in finding.effect
+    assert "`token`" not in finding.effect
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        'CREATE TABLE "New" (id TEXT REFERENCES "New", token TEXT REFERENCES public."LiteLLM_VerificationToken")',
+        'ALTER TABLE "New" ADD FOREIGN KEY (token) REFERENCES "LiteLLM_VerificationToken"("token") NOT VALID',
+    ],
+)
+def test_new_table_foreign_key_locks_the_referenced_table(statement: str) -> None:
+    finding = _classify(statement, fresh=frozenset({"New"}), schema=_base_schema())
+    assert finding.severity == impact.LOCK
+    assert "`LiteLLM_VerificationToken`" in finding.effect
+
+
+def test_new_table_references_only_other_new_tables() -> None:
+    statement = """CREATE TABLE "New" (id TEXT REFERENCES "Other", note TEXT DEFAULT 'REFERENCES Live')"""
+    assert _classify(statement, fresh=frozenset({"New", "Other"})).severity == impact.INFO

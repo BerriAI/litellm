@@ -204,7 +204,11 @@ _TYPE_CHANGE: Final = re.compile(
 _CONSTRAINT_COLUMNS: Final = re.compile(
     r"\b(?:FOREIGN\s+KEY|UNIQUE|PRIMARY\s+KEY)\s*\((?P<columns>[^)]*)\)", re.IGNORECASE
 )
-_CHECK_BODY: Final = re.compile(r"\b(?:CHECK|EXCLUDE\b[^(]*)\s*\((?P<body>.*)\)", re.IGNORECASE | re.DOTALL)
+_CONSTRAINT_OPEN: Final = re.compile(r"\b(?:CHECK|EXCLUDE\b[^(]*)\s*\(", re.IGNORECASE)
+# Consume quoted text before looking for a REFERENCES keyword, e.g. in a column default.
+_REFERENCE: Final = re.compile(
+    _QUOTED_SPLIT.pattern + r'|\bREFERENCES\s+(?:"?\w+"?\s*\.\s*)?"?(?P<table>\w+)"?', re.IGNORECASE
+)
 _INDEX_OPEN: Final = re.compile(r'\bON\s+(?:ONLY\s+)?(?:"?\w+"?\.)?"?\w+"?\s*(?:USING\s+\w+\s*)?\(', re.IGNORECASE)
 _DROP_TABLE_LIST: Final = re.compile(
     r"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?P<tables>.*?)(?:\s+(?:CASCADE|RESTRICT))?\s*;?\s*$",
@@ -618,17 +622,21 @@ def _constraint_columns(statement: str) -> tuple[str, ...]:
     listed: Final = tuple(
         chain.from_iterable(_identifiers(match.group("columns")) for match in _CONSTRAINT_COLUMNS.finditer(statement))
     )
-    check: Final = _CHECK_BODY.search(statement)
-    inside: Final = _identifiers(check.group("body")) if check is not None else ()
+    bare: Final = _QUOTED_TEXT.sub(lambda quoted: "_" * len(quoted.group()), statement)
+    elements: Final = chain.from_iterable(
+        _parenthesized_elements(statement[opened.end() :]) for opened in _CONSTRAINT_OPEN.finditer(bare)
+    )
+    inside: Final = tuple(chain.from_iterable(_identifiers(element) for element in elements))
     return tuple(dict.fromkeys(listed + inside))
 
 
 def _index_elements(statement: str) -> tuple[str, ...]:
-    """The comma-separated elements of an index's key list, with nested parentheses kept whole."""
     opened: Final = _INDEX_OPEN.search(statement)
-    if opened is None:
-        return ()
-    tail: Final = statement[opened.end() :]
+    return () if opened is None else _parenthesized_elements(statement[opened.end() :])
+
+
+def _parenthesized_elements(tail: str) -> tuple[str, ...]:
+    """Split after an opening parenthesis, stopping at its matching close."""
     # Parentheses and commas inside a string or a quoted name are text, so blank them before counting.
     bare: Final = _QUOTED_TEXT.sub(lambda quoted: "_" * len(quoted.group()), tail)
     depths: Final = tuple(accumulate((1 if char == "(" else -1 if char == ")" else 0 for char in bare), initial=1))
@@ -744,13 +752,25 @@ class _Site:
 
 
 def _rule_new_table(site: _Site) -> Finding | None:
-    if _CREATE_TABLE.search(site.statement) is not None:
-        return site.rate(INFO, "New table. The previous version does not read or write it.")
     if _TRUNCATE.search(site.statement) is not None or _DROP_TABLE.search(site.statement) is not None:
         return None
-    if site.table and site.table in site.context.fresh_tables:
-        return site.rate(INFO, "Table is created by this same upgrade, so no old pod reads or writes it yet.")
-    return None
+    creating: Final = _CREATE_TABLE.search(site.statement) is not None
+    if not creating and site.table not in site.context.fresh_tables:
+        return None
+    # Even an empty referencing table takes a SHARE ROW EXCLUSIVE lock on its parent.
+    if creating or _ALTER_TABLE.search(site.statement) is not None:
+        parents: Final = (match.group("table") for match in _REFERENCE.finditer(site.statement))
+        for parent in parents:
+            if (
+                parent
+                and parent != site.table
+                and parent not in site.context.fresh_tables
+                and site.context.knows_table(parent)
+            ):
+                return site.rate(LOCK, f"Adding a foreign key can block writes to {_inline_code(parent)} until commit.")
+    if creating:
+        return site.rate(INFO, "New table. The previous version does not read or write it.")
+    return site.rate(INFO, "Table is created by this same upgrade, so no old pod reads or writes it yet.")
 
 
 def _rule_drop(site: _Site) -> Finding | None:

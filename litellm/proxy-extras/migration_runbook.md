@@ -156,9 +156,9 @@ migration set between two refs and rates every statement by what it does to thos
 | `breaking` | The old pods cannot recover on their own. A column their client selects is dropped, renamed or changed to a type it cannot read, or a NOT NULL now rejects the rows they write |
 | `write-reject` | A new constraint (foreign key, check, unique) on columns the old pods write. Rows they write that violate it are rejected; whether any do depends on the data |
 | `prepared-plan` | The result type of a query the old pods have prepared changes: a whole-row `SELECT <alias>.*` gains a column, or a column widens. The plans cached on their pooled connections are rejected with `cached plan must not change result type` until those connections are recreated ([#36418](https://github.com/BerriAI/litellm/issues/36418)) |
-| `lock` | The migration takes a blocking lock, or rewrites rows, on a table already serving traffic |
+| `lock` | The migration takes a blocking lock, or rewrites rows, on a table already serving traffic. This includes foreign keys from new tables to existing tables the old pods use |
 | `unrated` | The report has no rule for the statement, such as a trigger change or `DROP CONSTRAINT`. Read it by hand |
-| `info` | No effect on the old pods: new tables, changes to them, and columns the old pods do not know |
+| `info` | No effect on the old pods: changes confined to new tables, and columns the old pods do not know |
 
 The evidence is the base version itself, not a hardcoded list. `schema.prisma` at `--base` says
 which columns the old Prisma client selects and writes, so dropping a column that schema never
