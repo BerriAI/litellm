@@ -106,7 +106,6 @@ from litellm.llms.custom_httpx.first_output_deadline import (
     FirstOutputDeadlinePassed,
     FirstOutputDue,
     call_due_by,
-    drop_first_output_deadline,
 )
 from litellm.llms.custom_httpx.stream_close import (
     AsyncStreamCleanup,
@@ -728,13 +727,12 @@ def _waited_for_a_human(
 
 
 def _call_before(
-    call: Callable[[], _ItemT],
-    deadline: float,
-    cut: Callable[[], None],
-    close_late: Callable[[_ItemT | None], None],
+    call: Callable[[], _ItemT], due: FirstOutputDue, close_late: Callable[[_ItemT | None], None]
 ) -> _ItemT:
-    if deadline - time.monotonic() <= 0:
-        cut()
+    if due.waived:
+        return call()
+    if due.at - time.monotonic() <= 0:
+        due.cut()
         close_late(None)
         raise _FirstOutputReadAbandoned
     answer: Final[concurrent.futures.Future[_ItemT]] = concurrent.futures.Future()
@@ -750,7 +748,7 @@ def _call_before(
             _ = done.exception()
         except concurrent.futures.CancelledError:
             raise FirstOutputDeadlinePassed("The first output deadline passed before a human could be asked") from None
-        drop_first_output_deadline()
+        due.waive()
         return done.result()
 
     def answer_the_caller() -> None:
@@ -776,11 +774,11 @@ def _call_before(
             wakes.put(None)
 
     threading.Thread(target=contextvars.copy_context().run, args=(read,), daemon=True).start()
-    if _waited_for_a_human(answer, wakes, deadline):
+    if _waited_for_a_human(answer, wakes, due.at):
         return answer.result()
-    if answer.cancel() or (answer.exception() is not None and time.monotonic() >= deadline):
+    if answer.cancel() or (answer.exception() is not None and time.monotonic() >= due.at):
         abandoned.set_result(None)
-        cut()
+        due.cut()
         raise _FirstOutputReadAbandoned
     return answer.result()
 
@@ -806,7 +804,7 @@ class _FirstOutputGate:
     stream: CustomStreamWrapper
 
     def __next__(self) -> object:
-        return _call_before(lambda: next(self.source), self.due.at, self.due.cut, lambda _late: self.stream.close())
+        return _call_before(lambda: next(self.source), self.due, lambda _late: self.stream.close())
 
     def close(self) -> None:
         close_if_supported(self.source)
@@ -817,7 +815,7 @@ def _read_through_gate(stream: CustomStreamWrapper, due: FirstOutputDue) -> _Fir
         call_due_by(due, stream.fetch_sync_stream)
 
     if stream.completion_stream is None and stream.make_call is not None:  # pyright: ignore[reportUnknownMemberType]  # untyped attributes
-        _call_before(fetch, due.at, due.cut, lambda _late: stream.close())
+        _call_before(fetch, due, lambda _late: stream.close())
     source: Final = cast("object", stream.completion_stream)  # cast-ok: an untyped attribute
     if not isinstance(source, Iterator):
         return _read_until(iter(stream), _chat_chunk_is_output)
@@ -3200,8 +3198,7 @@ def answered_before_sync(
     try:
         return _call_before(
             lambda: _call_logging_its_miss_once(attempt, due, call),
-            due.at,
-            due.cut,
+            due,
             lambda late: _log_late_answer_miss_then_close(attempt, due, late),
         )
     except _FirstOutputReadAbandoned:

@@ -52,7 +52,7 @@ class _ReleasedAfter(httpx.SyncByteStream):
 
 
 class _OpenedResponses:
-    __slots__ = ("_cancels", "_cut", "_guard", "_open", "_settled")
+    __slots__ = ("_cancels", "_cut", "_guard", "_open", "_settled", "_waived")
 
     def __init__(self) -> None:
         self._guard: Final = threading.Lock()
@@ -60,6 +60,11 @@ class _OpenedResponses:
         self._cancels: tuple[Callable[[], None], ...] = ()
         self._settled: bool = False
         self._cut: bool = False
+        self._waived: bool = False
+
+    @property
+    def waived(self) -> bool:
+        return self._waived
 
     def record(self, response: httpx.Response) -> None:
         stream: Final = response.stream
@@ -87,6 +92,13 @@ class _OpenedResponses:
             self._open = ()
             self._cancels = ()
             self._settled = True
+
+    def waive(self) -> None:
+        with self._guard:
+            self._open = ()
+            self._cancels = ()
+            self._settled = True
+            self._waived = True
 
     def cut(self) -> tuple[Callable[[], None], ...]:
         with self._guard:
@@ -116,6 +128,13 @@ class FirstOutputDue:
     def settle(self) -> None:
         self._opened.settle()
 
+    def waive(self) -> None:
+        self._opened.waive()
+
+    @property
+    def waived(self) -> bool:
+        return self._opened.waived
+
     def cut(self) -> None:
         for cancel in self._opened.cut():
             cancel()
@@ -132,8 +151,9 @@ def call_due_by(due: FirstOutputDue, call: Callable[[], _T]) -> _T:
         _DUE.reset(token)
 
 
-def drop_first_output_deadline() -> None:
-    _ = _DUE.set(None)
+def _applying_due() -> FirstOutputDue | None:
+    due: Final = _DUE.get()
+    return None if due is None or due.waived else due
 
 
 @contextlib.contextmanager
@@ -146,7 +166,7 @@ def outside_first_output_deadline() -> Generator[None]:
 
 
 def first_output_miss_or(error: Exception) -> Exception:
-    due: Final = _DUE.get()
+    due: Final = _applying_due()
     return error if due is None or time.monotonic() < due.at else due.missed()
 
 
@@ -170,7 +190,7 @@ def _on_shared_connection_event(due_at: float, event: str, info: Mapping[str, ob
 
 
 def _cap_at_first_output_deadline(request: httpx.Request) -> None:
-    due: Final = _DUE.get()
+    due: Final = _applying_due()
     if due is None:
         return
     remaining: Final = due.at - time.monotonic()

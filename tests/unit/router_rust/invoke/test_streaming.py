@@ -1553,6 +1553,34 @@ def test_a_sync_call_that_stops_for_a_human_runs_that_step_on_its_waiting_main_t
     assert login_ran_on.get_nowait() is threading.main_thread()
 
 
+@pytest.mark.parametrize("logs_in_while", ("calling", "fetching"))
+def test_a_sync_chat_stream_that_stopped_for_a_human_past_its_first_output_deadline_streams_its_answer(
+    stream_attempt: StreamAttempt, logs_in_while: str
+) -> None:
+    upstream, connection = socket.socketpair()
+    with upstream, connection, _provider_client_over(connection) as provider_client:
+        attempt: Final = _chat_attempt(stream_attempt)
+        deadline: Final = _deadline_in(stream_attempt, 0.2)
+
+        def logged_in_lines() -> Iterator[ModelResponseStream]:
+            if not can_block_current_thread():
+                raise _NeedsAHuman
+            _ = wait_for_a_human(lambda: time.sleep(0.6))
+            return _provider_lines(provider_client, reads_first_line=False)
+
+        def call() -> CustomStreamWrapper:
+            if logs_in_while == "fetching":
+                return _cached_chat_stream(None, lambda *, client: logged_in_lines())
+            return _cached_chat_stream(logged_in_lines())
+
+        upstream.sendall(b"hi\n")
+        upstream.shutdown(socket.SHUT_WR)
+        stream: Final = open_attempt_stream_sync(attempt, answered_before_sync(call, deadline, attempt), deadline)
+        assert isinstance(stream, Iterator)
+
+        assert "hi" in tuple(chunk.choices[0].delta.content for chunk in cast(Iterator[ModelResponseStream], stream))
+
+
 class _LoginFailed(Exception):
     pass
 
