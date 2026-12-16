@@ -307,7 +307,7 @@ async def _measured_server_tool_cost(
     model: str,
     tool: _ServerTool,
 ) -> _ServerToolCost:
-    billed, stand_in_count, same_name_count = await asyncio.gather(
+    billed, stand_in_count, loaded_stand_in_count, loaded_same_name_count = await asyncio.gather(
         _posted_json(
             client,
             endpoints.inference_url,
@@ -322,12 +322,15 @@ async def _measured_server_tool_cost(
         ),
         _probed_input_tokens(client, endpoints.count_url, headers, _count_probe(model, tool.stand_in)),
         _probed_input_tokens(
-            client, endpoints.count_url, headers, _count_probe(model, _client_tool(tool.name, tool.deferred))
+            client, endpoints.count_url, headers, _count_probe(model, _client_tool(tool.stand_in_name, deferred=False))
+        ),
+        _probed_input_tokens(
+            client, endpoints.count_url, headers, _count_probe(model, _client_tool(tool.name, deferred=False))
         ),
     )
     return _ServerToolCost(
         overhead=_InferenceResponse.model_validate(billed).usage.input_tokens - stand_in_count,
-        stand_in_name_cost=stand_in_count - same_name_count,
+        stand_in_name_cost=loaded_stand_in_count - loaded_same_name_count,
     )
 
 

@@ -136,7 +136,7 @@ def _is_deferred(tool: Mapping[str, JsonValue]) -> bool:
 def _tool_tokens(model: str, tool: Mapping[str, JsonValue]) -> int:
     if _is_server_tool(tool):
         return (_DEFERRED_SERVER_TOOL_TOKENS if _is_deferred(tool) else _SERVER_TOOL_TOKENS)[model]
-    return len(json.dumps(tool["name"] if _is_deferred(tool) else tool))
+    return 0 if _is_deferred(tool) else len(json.dumps(tool))
 
 
 def _input_tokens(model: str, body: Mapping[str, JsonValue]) -> int:
