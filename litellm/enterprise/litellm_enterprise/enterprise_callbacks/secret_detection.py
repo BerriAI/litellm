@@ -483,13 +483,13 @@ def _with_bundled_path(plugin: Mapping[str, JsonValue]) -> Mapping[str, JsonValu
     return {**plugin, "path": _BUNDLED_PLUGIN_PATHS[name]}
 
 
-def _with_bundled_paths(plugins_used: object) -> object:
-    """``plugins_used`` with each entry passed through `_with_bundled_path`, or unchanged when it
-    is not a list of plugin entries."""
+def _plugin_entries(plugins_used: object) -> Sequence[Mapping[str, JsonValue]] | None:
+    """``plugins_used`` with each entry passed through `_with_bundled_path`, or None when it is
+    not a list of plugin entries, which detect-secrets then rejects on every scan."""
     try:
         plugins: Final = _PLUGINS.validate_python(plugins_used)
     except ValidationError:
-        return plugins_used
+        return None
     return [_with_bundled_path(plugin) for plugin in plugins]
 
 
@@ -504,9 +504,11 @@ def _resolve_detect_secrets_config(
         "plugins_used": _default_detect_secrets_config["plugins_used"],
         **config,
     }
+    plugins: Final = _plugin_entries(resolved["plugins_used"])
+    if plugins is None:
+        return resolved
     if "plugins_removed" not in config:
-        return {**resolved, "plugins_used": _with_bundled_paths(resolved["plugins_used"])}
-    plugins: Final = _PLUGINS.validate_python(resolved["plugins_used"])
+        return {**resolved, "plugins_used": plugins}
     removed: Final = frozenset(
         plugin["name"]
         for plugin in _REMOVED_PLUGINS.validate_python(config["plugins_removed"])
@@ -519,9 +521,7 @@ def _resolve_detect_secrets_config(
         )
     return {
         **resolved,
-        "plugins_used": [
-            _with_bundled_path(plugin) for plugin in plugins if plugin.get("name") not in removed
-        ],
+        "plugins_used": [plugin for plugin in plugins if plugin.get("name") not in removed],
     }
 
 

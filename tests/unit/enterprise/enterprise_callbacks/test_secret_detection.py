@@ -1032,6 +1032,18 @@ def test_guardrail_naming_a_bundled_file_detector_without_its_path_scans_with_it
     assert token not in named.redact_text(text)
 
 
+def test_guardrail_whose_plugins_used_is_not_plugin_entries_loads_and_fails_every_scan() -> None:
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="plain-names",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": ["AWSKeyDetector"], "plugins_removed": [{"name": "AWSKeyDetector"}]},
+    )
+
+    with pytest.raises(TypeError, match="not a mapping"):
+        guardrail.redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}")
+
+
 def test_default_guardrail_keeps_its_slack_detector_after_a_custom_slack_plugin_scans(tmp_path: Path) -> None:
     get_mapping_from_secret_type_to_class.cache_clear()
     custom: Final = _custom_plugin_guardrail("CustomSlackDetector", tmp_path / "custom_slack.py", "slack.SlackDetector")
