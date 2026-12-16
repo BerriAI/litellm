@@ -1,6 +1,6 @@
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -77,13 +77,21 @@ def _launch(
     return len(spawned), notices
 
 
-def _background(tmp_path: Path, *, receipt: str | None = UNPINNED, latest: str | None = "1.111.0", auto_update=True):
+def _background(
+    tmp_path: Path,
+    *,
+    receipt: str | None = UNPINNED,
+    latest: str | None = "1.111.0",
+    auto_update=True,
+    proxy_running: Callable[[], bool] = lambda: False,
+):
     ran: Final[list[tuple[str, ...]]] = []
     state_path: Final = tmp_path / "state" / "update_check.json"
     background_update(
         state_path=state_path,
         prefix=_tool_env(tmp_path, receipt),
         auto_update=auto_update,
+        proxy_running=proxy_running,
         installed="1.110.0",
         fetch_latest=lambda: latest,
         run=lambda command, env: ran.append(command),
@@ -152,6 +160,7 @@ def test_lite_waits_on_the_lock_the_background_upgrade_holds_while_uv_runs(tmp_p
         state_path=tmp_path / ".litellm" / "update_check.json",
         prefix=_tool_env(tmp_path, UNPINNED),
         auto_update=True,
+        proxy_running=lambda: False,
         installed="1.110.0",
         fetch_latest=lambda: "1.111.0",
         run=run,
@@ -160,6 +169,30 @@ def test_lite_waits_on_the_lock_the_background_upgrade_holds_while_uv_runs(tmp_p
     assert held_while_running == [True]
     with FileLock(str(home_lock), timeout=0):
         pass
+
+
+def test_no_upgrade_runs_while_a_lite_autoroute_proxy_runs_from_the_install(tmp_path: Path):
+    ran, state = _background(tmp_path, proxy_running=lambda: True)
+    assert ran == []
+    assert state.latest_version == "1.111.0"
+
+
+def test_the_upgrade_looks_for_an_autoroute_proxy_only_while_holding_the_lock_autoroute_start_waits_on(
+    tmp_path: Path,
+):
+    held_while_checking: Final[list[bool]] = []
+
+    def proxy_running() -> bool:
+        try:
+            with FileLock(str(tmp_path / "state" / "upgrade.lock"), timeout=0):
+                held_while_checking.append(False)
+        except Timeout:
+            held_while_checking.append(True)
+        return False
+
+    ran, _state = _background(tmp_path, proxy_running=proxy_running)
+    assert held_while_checking == [True]
+    assert ran == [UPGRADE]
 
 
 def test_auto_update_turned_off_still_records_the_latest_release_but_does_not_upgrade(tmp_path: Path):
@@ -362,6 +395,7 @@ def test_background_update_upgrades_the_install_lite_runs_from_without_the_proxy
         state_path=tmp_path / "state" / "update_check.json",
         prefix=_tool_env(tool_dir / "litellm", _receipt_linking_lite_into(tmp_path / "bin")),
         auto_update=True,
+        proxy_running=lambda: False,
         environ={
             "PATH": "/usr/bin",
             "UV_TOOL_DIR": str(tmp_path / "other-tools"),

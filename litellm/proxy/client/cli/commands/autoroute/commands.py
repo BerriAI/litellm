@@ -8,6 +8,7 @@ from typing import Final
 
 import click
 import yaml
+from filelock import BaseFileLock, Timeout
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from ..claude_settings import (
@@ -22,6 +23,7 @@ from ..claude_settings import (
 )
 from ..up import BackupRecord as ClaudeBackupRecord
 from ..up import restore_claude_settings, write_backup
+from ..update import lite_state_dir, upgrade_lock
 from .config import AUTOROUTER_MODEL_NAME, master_key_from_config
 from .process import (
     CONFIG_PATH,
@@ -71,6 +73,21 @@ def _restore_claude_settings_or_report() -> bool:
 
 def _interrupt_startup(_signum: int, _frame: FrameType | None) -> None:
     raise KeyboardInterrupt
+
+
+def _wait_out_upgrade() -> BaseFileLock:
+    """Keep the proxy from booting while an upgrade replaces the files it imports, and the next upgrade from
+    starting before the proxy is recorded as running"""
+    lock: Final = upgrade_lock(lite_state_dir())
+    try:
+        lock.acquire(timeout=0)
+    except Timeout:
+        click.echo("Waiting for a lite upgrade to finish before starting the proxy", err=True)
+        try:
+            lock.acquire()
+        except Timeout:
+            raise click.ClickException("A lite upgrade is still running, try again in a few minutes")
+    return lock
 
 
 def _ensure_master_key() -> str:
@@ -177,6 +194,7 @@ def start(port: int) -> None:
     def _handle_signal(_signum: int, _frame: FrameType | None) -> None:
         stop_event.set()
 
+    upgrades_held_off: Final = _wait_out_upgrade()
     _on_stop_signals(_interrupt_startup)
     process: Final = launch_proxy(CONFIG_PATH, port, LOG_PATH)
 
@@ -211,6 +229,8 @@ def start(port: int) -> None:
         clear_pid_record()
         _restore_claude_settings_or_report()
         raise
+    finally:
+        upgrades_held_off.release()
 
     click.echo(f"litellm: ephemeral auto-router proxy up at {base_url} (pid {process.pid})")
     click.echo("Claude Code sessions started now will route through it. Press Ctrl-C to stop and restore.")

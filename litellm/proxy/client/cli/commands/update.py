@@ -14,7 +14,7 @@ from typing import Final, TextIO
 import click
 import requests
 import tomlkit
-from filelock import FileLock, Timeout
+from filelock import BaseFileLock, FileLock, Timeout
 from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from tomlkit.exceptions import TOMLKitError
@@ -83,6 +83,12 @@ _OBJECT: Final = TypeAdapter(object)
 
 def lite_state_dir() -> Path:
     return Path.home() / ".litellm"
+
+
+def upgrade_lock(state_dir: Path, timeout: float = UPGRADE_TIMEOUT_SECONDS) -> BaseFileLock:
+    """Held while uv replaces this install's files and while `lite autoroute start` boots a proxy from them"""
+    ensure_private_dir(state_dir)
+    return FileLock(str(state_dir / UPGRADE_LOCK_NAME), timeout=timeout, mode=0o600)
 
 
 def update_state_path(prefix: Path) -> Path:
@@ -323,22 +329,25 @@ def background_update(
     state_path: Path,
     prefix: Path,
     auto_update: bool,
+    proxy_running: Callable[[], bool],
     environ: Mapping[str, str] = os.environ,
     installed: str = litellm_version,
     fetch_latest: Callable[[], str | None] = _fetch_latest_version,
     run: Callable[[tuple[str, ...], Mapping[str, str]], None] = _run_quietly,
     which: Callable[[str], str | None] = shutil.which,
 ) -> None:
-    """Record the latest release, then upgrade an unpinned uv tool install when one is newer. When pypi.org cannot
-    be reached, uv decides, since it may install from a mirror the machine is configured for"""
+    """Record the latest release, then upgrade an unpinned uv tool install when one is newer and no `lite autoroute`
+    proxy runs from its files. When pypi.org cannot be reached, uv decides, since it may install from a mirror the
+    machine is configured for"""
     latest: Final = fetch_latest()
     if latest is not None:
         write_state(state_path, read_state(state_path).model_copy(update={"latest_version": latest}))
     command: Final = upgrade_command(prefix, which) if auto_update else None
     if command is None or (latest is not None and newer_version(installed, latest) is None):
         return
-    ensure_private_dir(state_path.parent)
-    with FileLock(str(state_path.parent / UPGRADE_LOCK_NAME), timeout=UPGRADE_TIMEOUT_SECONDS, mode=0o600):
+    with upgrade_lock(state_path.parent):
+        if proxy_running():
+            return
         run(command, package_manager_env(environ, prefix))
 
 
@@ -349,10 +358,8 @@ def update() -> None:
     command: Final = upgrade_command(prefix)
     if command is None:
         raise click.ClickException(manual_upgrade_help(prefix))
-    state_dir: Final = lite_state_dir()
-    ensure_private_dir(state_dir)
     try:
-        with FileLock(str(state_dir / UPGRADE_LOCK_NAME), timeout=UPGRADE_TIMEOUT_SECONDS, mode=0o600):
+        with upgrade_lock(lite_state_dir()):
             returncode: Final = subprocess.run(
                 command, env=package_manager_env(os.environ, prefix), check=False
             ).returncode
@@ -387,7 +394,12 @@ if __name__ == "__main__":
         trust_system_certificates,  # pyright: ignore[reportUnknownVariableType]  # install-time alias of litellm/cli
     )
 
+    from litellm.proxy.client.cli.commands.autoroute.process import recorded_proxy_is_running
+
     trust_system_certificates()
     background_update(
-        state_path=update_state_path(Path(sys.prefix)), prefix=Path(sys.prefix), auto_update=auto_update_enabled()
+        state_path=update_state_path(Path(sys.prefix)),
+        prefix=Path(sys.prefix),
+        auto_update=auto_update_enabled(),
+        proxy_running=recorded_proxy_is_running,
     )
