@@ -14,7 +14,11 @@ from litellm.litellm_core_utils.core_helpers import (
     process_response_headers,
     stamp_litellm_bill_on_usage,
 )
-from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import (
+    configured_api_base,
+    deployment_params,
+    get_api_base,
+)
 from litellm.litellm_core_utils.logging_utils import LiteLLMLoggingObject
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
@@ -169,11 +173,21 @@ def _is_under(url: str, base: str | None) -> bool:
     )
 
 
-def _reported_api_base(configured: str | None, logging_obj: LiteLLMLoggingObject, cache_hit: bool | None) -> str | None:
+def _own_api_base(model: str, request: object) -> str | None:
+    params: Final = deployment_params(model, request)
+    return configured_api_base(params) if params is not None else None
+
+
+def _reported_api_base(
+    model: str, request: object, logging_obj: LiteLLMLoggingObject, cache_hit: bool | None
+) -> str | None:
+    configured: Final = get_api_base(model=model, optional_params=request)
+    if _hidden_params_mapping(request).get("fastest_response") is True:
+        return configured
     called: Final = _called_url(logging_obj)
     match getattr(logging_obj, "custom_llm_provider", None):
         case "vertex_ai" | "vertex_ai_beta" if cache_hit is True:
-            return called
+            return _own_api_base(model, request)
         case "vertex_ai" | "vertex_ai_beta" if called is not None and not _is_under(called, configured):
             return called
         case "bedrock" if configured is not None and called is not None and _origin(called) != _origin(configured):
@@ -226,9 +240,7 @@ class ResponseMetadata:
         new_params: Final = {
             "litellm_call_id": getattr(logging_obj, "litellm_call_id", None),
             "api_base": _reported_api_base(
-                get_api_base(model=model or "", optional_params=_OPAQUE_REQUEST_KWARGS.validate_python(kwargs)),
-                logging_obj,
-                cache_hit,
+                model or "", _OPAQUE_REQUEST_KWARGS.validate_python(kwargs), logging_obj, cache_hit
             ),
             "model_id": model_id,
             "response_cost": logging_obj.response_cost_calculator(

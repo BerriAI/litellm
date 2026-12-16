@@ -9,7 +9,7 @@ from litellm.litellm_core_utils.llm_response_utils import get_api_base as get_ap
 from litellm.llms.chatgpt.common_utils import CHATGPT_API_BASE
 from litellm.llms.github_copilot.common_utils import DEFAULT_GITHUB_COPILOT_API_BASE
 from litellm.llms.github_copilot.per_user_auth import GithubCopilotUserSession
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.router import GenericLiteLLMParams, LiteLLM_Params
 
 
 @pytest.fixture
@@ -124,6 +124,23 @@ def test_base_url_alias_is_reported_as_the_api_base():
         litellm.get_api_base(model="groq/whisper-large-v3", optional_params={"base_url": ""})
         == "https://api.groq.com/openai/v1"
     )
+
+
+def test_router_deployment_params_report_their_own_api_base():
+    params: Final = LiteLLM_Params(model="groq/whisper-large-v3", base_url="https://groq.gateway.internal/openai/v1")
+
+    assert (
+        litellm.get_api_base(model="groq/whisper-large-v3", optional_params=params)
+        == "https://groq.gateway.internal/openai/v1"
+    )
+
+
+@pytest.mark.parametrize(
+    "optional_params",
+    [["api_base", "https://gateway.internal"], {"model": "groq/whisper-large-v3", "max_retries": "many"}],
+)
+def test_params_that_describe_no_deployment_report_no_api_base_instead_of_raising(optional_params: object):
+    assert litellm.get_api_base(model="groq/whisper-large-v3", optional_params=optional_params) is None
 
 
 @pytest.mark.usefixtures("isolated_token_dirs")

@@ -53,6 +53,19 @@ def _provider_default_api_base(model: str, custom_llm_provider: str | None, stre
     return None
 
 
+def deployment_params(model: str, optional_params: object) -> LiteLLM_Params | None:
+    try:
+        if isinstance(optional_params, LiteLLM_Params):
+            return optional_params
+        if json_contains(optional_params, "model"):
+            return LiteLLM_Params.model_validate(
+                _LiteLLMParamsFields(**keyword_arguments(optional_params, LiteLLM_Params))
+            )
+        return LiteLLM_Params(model=model, **keyword_arguments(optional_params, LiteLLM_Params))
+    except Exception:
+        return None
+
+
 def get_api_base(model: str, optional_params: object) -> str | None:
     """
     Returns the api base used for calling the model.
@@ -72,20 +85,9 @@ def get_api_base(model: str, optional_params: object) -> str | None:
     ```
     """
 
-    try:
-        if isinstance(optional_params, LiteLLM_Params):
-            _optional_params = optional_params
-        elif json_contains(optional_params, "model"):
-            _optional_params = LiteLLM_Params.model_validate(
-                _LiteLLMParamsFields(**keyword_arguments(optional_params, LiteLLM_Params))
-            )
-        else:  # prevent needing to copy and pop the dict
-            _optional_params = LiteLLM_Params(
-                model=model, **keyword_arguments(optional_params, LiteLLM_Params)
-            )  # convert to pydantic object
-    except Exception:
+    _optional_params: Final = deployment_params(model, optional_params)
+    if _optional_params is None:
         return None
-    # get llm provider
 
     if litellm.model_alias_map and model in litellm.model_alias_map:
         model = litellm.model_alias_map[model]

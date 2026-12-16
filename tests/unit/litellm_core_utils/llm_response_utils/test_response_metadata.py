@@ -852,14 +852,9 @@ async def test_bedrock_reported_api_base_names_the_host_called(
     assert response._hidden_params["api_base"] == expected_api_base
 
 
-def _call_reported_api_base(
-    model: str,
-    call_type: str,
-    deployment: dict[str, str],
-    called_url: str | None,
-    custom_llm_provider: str = "vertex_ai",
-    cache_hit: bool = False,
-) -> tuple[object, object]:
+def _logged_call(
+    model: str, call_type: str, deployment: dict[str, str], called_url: str | None, custom_llm_provider: str
+) -> Logging:
     logging_obj: Final = Logging(
         model=model,
         messages=[],
@@ -872,21 +867,40 @@ def _call_reported_api_base(
     logging_obj.update_environment_variables(
         model=model, litellm_params=dict(deployment), optional_params={}, custom_llm_provider=custom_llm_provider
     )
-    if not cache_hit:
-        logging_obj.pre_call(
-            input=[], api_key="", additional_args={} if called_url is None else {"api_base": called_url}
-        )
+    return logging_obj
+
+
+def _reported_api_base_of(
+    logging_obj: Logging, model: str, request: dict[str, object], cache_hit: bool = False
+) -> object:
     result: Final = HttpxBinaryResponseContent(httpx.Response(200, content=b"audio"))
     update_response_metadata(
         result=result,
         logging_obj=logging_obj,
         model=model,
-        kwargs=dict(deployment),
+        kwargs=dict(request),
         start_time=datetime.datetime(2026, 12, 15, 12, 0, 0),
         end_time=datetime.datetime(2026, 12, 15, 12, 0, 1),
         cache_hit=cache_hit,
     )
-    return result.hidden_params.get("api_base"), logging_obj.model_call_details["litellm_params"].get("api_base")
+    return result.hidden_params.get("api_base")
+
+
+def _call_reported_api_base(
+    model: str,
+    call_type: str,
+    deployment: dict[str, str],
+    called_url: str | None,
+    custom_llm_provider: str = "vertex_ai",
+    cache_hit: bool = False,
+) -> tuple[object, object]:
+    logging_obj: Final = _logged_call(model, call_type, deployment, called_url, custom_llm_provider)
+    if not cache_hit:
+        logging_obj.pre_call(
+            input=[], api_key="", additional_args={} if called_url is None else {"api_base": called_url}
+        )
+    reported: Final = _reported_api_base_of(logging_obj, model, dict(deployment), cache_hit)
+    return reported, logging_obj.model_call_details["litellm_params"].get("api_base")
 
 
 @pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "vertex_ai_beta"])
@@ -992,12 +1006,15 @@ def test_vertex_reported_api_base_names_no_url_on_a_cache_hit_without_a_deployme
     assert reported is None
 
 
+@pytest.mark.parametrize("base_key", ["api_base", "base_url"])
 @pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "vertex_ai_beta"])
-def test_vertex_reported_api_base_keeps_the_deployment_api_base_on_a_cache_hit(custom_llm_provider: str) -> None:
+def test_vertex_reported_api_base_keeps_the_deployment_api_base_on_a_cache_hit(
+    custom_llm_provider: str, base_key: str
+) -> None:
     deployment: Final = {
         "vertex_project": "proj",
         "vertex_location": "us-central1",
-        "api_base": "https://us-central1-aiplatform.googleapis.com",
+        base_key: "https://us-central1-aiplatform.googleapis.com",
     }
 
     reported, _ = _call_reported_api_base(
@@ -1005,6 +1022,45 @@ def test_vertex_reported_api_base_keeps_the_deployment_api_base_on_a_cache_hit(c
     )
 
     assert reported == "https://us-central1-aiplatform.googleapis.com"
+
+
+_GLOBAL_FLASH_URL: Final = (
+    "https://aiplatform.googleapis.com/v1/projects/proj/locations/global/publishers/google/models/"
+    "gemini-3.8-flash:generateContent"
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "deployment", "racer_model", "racer_provider", "racer_url"),
+    [
+        ("openai/gpt-5.4-mini", {}, "vertex_ai/gemini-3.8-flash", "vertex_ai", _GLOBAL_FLASH_URL),
+        (
+            "vertex_ai/gemini-2.5-flash-lite",
+            {"vertex_project": "proj", "vertex_location": "us-central1"},
+            "vertex_ai/gemini-3.8-flash",
+            "vertex_ai",
+            _GLOBAL_FLASH_URL,
+        ),
+        (
+            "openai/gpt-5.4-mini",
+            {},
+            "bedrock/us.openai.gpt-6.1-sol",
+            "bedrock",
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/us.openai.gpt-6.1-sol/converse",
+        ),
+    ],
+)
+def test_reported_api_base_of_a_fastest_response_racer_ignores_the_url_another_racer_logged(
+    model: str, deployment: dict[str, str], racer_model: str, racer_provider: str, racer_url: str
+) -> None:
+    shared_logging_obj: Final = _logged_call(racer_model, "acompletion", {}, racer_url, racer_provider)
+    shared_logging_obj.pre_call(input=[], api_key="", additional_args={"api_base": racer_url})
+    request: Final[dict[str, object]] = {**deployment, "fastest_response": True}
+
+    reported: Final = _reported_api_base_of(shared_logging_obj, model, request)
+
+    assert reported is not None
+    assert reported == get_api_base(model=model, optional_params=request)
 
 
 def test_reported_api_base_of_a_provider_without_a_called_url_rule_stays_the_configured_one() -> None:
