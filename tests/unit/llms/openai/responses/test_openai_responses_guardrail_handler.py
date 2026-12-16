@@ -6481,7 +6481,7 @@ class TestReasoningOutputReachesOutputGuardrails:
         done: Final = GenericEvent(type="response.reasoning_text.done", text="a persimmon", **position)
         part_done: Final = ContentPartDoneEvent(
             type=ResponsesAPIStreamEvents.CONTENT_PART_DONE,
-            part=ContentPartDonePartReasoningText(type="reasoning_text", reasoning="a persimmon"),
+            part=ContentPartDonePartReasoningText(type="reasoning_text", text="a persimmon"),
             **position,
         )
         sdk_part_done: Final = GenericEvent(
@@ -6501,7 +6501,7 @@ class TestReasoningOutputReachesOutputGuardrails:
 
         assert [event.delta for event in deltas] == ["a [MASKED]", ""]
         assert done.text == "a [MASKED]"
-        assert part_done.part.reasoning == "a [MASKED]"
+        assert part_done.part.text == "a [MASKED]"
         assert sdk_part_done.part["text"] == "a [MASKED]"
         assert item_done["item"]["content"][0]["text"] == "a [MASKED]"
 
@@ -6528,7 +6528,7 @@ class TestReasoningOutputReachesOutputGuardrails:
             item_id="rs_1",
             output_index=0,
             content_index=0,
-            part=ContentPartDonePartReasoningText(type="reasoning_text", reasoning="a persimmon"),
+            part=ContentPartDonePartReasoningText(type="reasoning_text", text="a persimmon"),
         )
         announced_empty: Final = {
             "type": "response.content_part.added",
@@ -6549,7 +6549,7 @@ class TestReasoningOutputReachesOutputGuardrails:
 
         await _deliver([announced, announced_empty, _completed_event(item)])
 
-        assert announced.part.reasoning == "a [MASKED]"
+        assert announced.part.text == "a [MASKED]"
         assert announced_empty["part"]["text"] == ""
 
     @pytest.mark.asyncio

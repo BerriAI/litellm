@@ -1852,7 +1852,7 @@ class ContentPartDonePartRefusal(BaseLiteLLMOpenAIResponseObject):
 
 class ContentPartDonePartReasoningText(BaseLiteLLMOpenAIResponseObject):
     type: Literal["reasoning_text"]
-    reasoning: str
+    text: str
 
 
 PART_UNION_TYPES = ContentPartDonePartOutputText | ContentPartDonePartRefusal | ContentPartDonePartReasoningText
