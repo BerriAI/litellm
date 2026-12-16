@@ -138,6 +138,19 @@ def get_caller_session_id(litellm_params: object | None) -> str | None:
     return next((value for value in candidates if isinstance(value, str) and value and value != trace_header), None)
 
 
+def _client_affinity_header_value(litellm_params: object | None, header_name: str) -> str | None:
+    proxy_request: Final = _get_value(litellm_params, "proxy_server_request") if litellm_params is not None else None
+    client_headers: Final = as_str_mapping(_get_value(proxy_request, "headers"))
+    return next(
+        (
+            value
+            for key, value in (client_headers or {}).items()
+            if key.lower() == header_name.lower() and isinstance(value, str) and value
+        ),
+        None,
+    )
+
+
 def add_provider_affinity_header(
     headers: Mapping[str, object], litellm_params: object | None, default_header: str | None = None
 ) -> dict[str, object]:  # mutable-ok: downstream handlers add auth and signing headers
@@ -145,7 +158,9 @@ def add_provider_affinity_header(
     if header_name is None or any(key.lower() == header_name.lower() for key in headers):
         return dict(headers)
 
-    session_id: Final = get_stable_session_id(litellm_params)
+    session_id: Final = _client_affinity_header_value(litellm_params, header_name) or get_stable_session_id(
+        litellm_params
+    )
     if session_id is None:
         return dict(headers)
     if any(character in session_id for character in ("\r", "\n", "\0")):
