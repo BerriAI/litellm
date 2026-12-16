@@ -1433,19 +1433,42 @@ def test_count_tokens_rejected_before_counting_logs_the_400_it_answers(
 
 
 @pytest.mark.parametrize(
-    ("messages", "problem"),
+    ("body", "problem"),
     [
-        ([{"role": "user"}], "Message 0 must have a 'content' field"),
-        ([{"role": "user", "content": [None]}], "Message 0 content block 0 must be an object"),
+        ({"messages": [{"role": "user"}]}, "Message 0 must have a 'content' field"),
+        ({"messages": [{"role": "user", "content": [None]}]}, "Message 0 content block 0 must be an object"),
         (
-            [
-                {"role": "user", "content": "Hello"},
-                {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]},
-                {"role": "user", "content": [{"type": "text", "text": "Again"}, 42]},
-            ],
+            {
+                "messages": [
+                    {"role": "user", "content": "Hello"},
+                    {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]},
+                    {"role": "user", "content": [{"type": "text", "text": "Again"}, 42]},
+                ]
+            },
             "Message 2 content block 1 must be an object",
         ),
-        ([{"role": "user", "content": [{"text": "Hello"}, "Again"]}], "Message 0 content block 1 must be an object"),
+        (
+            {"messages": [{"role": "user", "content": [{"text": "Hello"}, "Again"]}]},
+            "Message 0 content block 1 must be an object",
+        ),
+        (
+            {"system": [{"type": "text", "text": "Be brief"}, None], "messages": [{"role": "user", "content": "Hello"}]},
+            "System block 1 must be an object",
+        ),
+        (
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Hello"},
+                            {"type": "tool_result", "tool_use_id": "toolu_1", "content": [None]},
+                        ],
+                    }
+                ]
+            },
+            "Message 0 content block 1 content block 0 must be an object",
+        ),
     ],
 )
 @pytest.mark.parametrize(
@@ -1457,7 +1480,7 @@ def test_count_tokens_on_bedrock_answers_400_for_a_malformed_message_without_cal
     monkeypatch: pytest.MonkeyPatch,
     httpx_transport: None,
     respx_mock: respx.MockRouter,
-    messages: list[dict[str, object]],
+    body: dict[str, object],
     problem: str,
     deployment_model: str,
 ) -> None:
@@ -1492,7 +1515,7 @@ def test_count_tokens_on_bedrock_answers_400_for_a_malformed_message_without_cal
     app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth()
 
     response: Final = TestClient(app).post(
-        "/v1/messages/count_tokens", json={"model": "count-bedrock", "messages": messages}
+        "/v1/messages/count_tokens", json={"model": "count-bedrock", **body}
     )
 
     assert response.status_code == 400, response.text

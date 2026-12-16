@@ -73,17 +73,34 @@ def count_tokens_messages_problem(messages: Sequence[JsonValue]) -> str | None:
     return next((problem for problem in problems if problem is not None), None)
 
 
+def _first_non_object(blocks: JsonValue) -> int | None:
+    items: Final = blocks if isinstance(blocks, list) else []
+    return next((position for position, block in enumerate(items) if not isinstance(block, dict)), None)
+
+
+def _tool_result_block_problem(index: int, block_index: int, block: Mapping[str, JsonValue]) -> str | None:
+    nested: Final = _first_non_object(block.get("content")) if block.get("type") == "tool_result" else None
+    if nested is None:
+        return None
+    return f"Message {index} content block {block_index} content block {nested} must be an object"
+
+
+def _block_problem(index: int, block_index: int, block: JsonValue) -> str | None:
+    if not isinstance(block, dict):
+        return f"Message {index} content block {block_index} must be an object"
+    return _tool_result_block_problem(index, block_index, block)
+
+
 def _content_block_problem(index: int, message: JsonValue) -> str | None:
     content: Final = _json_dict(message).get("content")
     blocks: Final = content if isinstance(content, list) else []
-    return next(
-        (
-            f"Message {index} content block {block_index} must be an object"
-            for block_index, block in enumerate(blocks)
-            if not isinstance(block, dict)
-        ),
-        None,
-    )
+    problems: Final = (_block_problem(index, block_index, block) for block_index, block in enumerate(blocks))
+    return next((problem for problem in problems if problem is not None), None)
+
+
+def _system_block_problem(system: JsonValue) -> str | None:
+    position: Final = _first_non_object(system)
+    return None if position is None else f"System block {position} must be an object"
 
 
 def _content_blocks_problem(messages: Sequence[JsonValue]) -> str | None:
@@ -336,7 +353,7 @@ class BedrockCountTokensConfig(BaseAWSLLM):
         if not request_data.get("model"):
             return "model parameter is required"
         messages: Final = _json_list(request_data.get("messages"))
-        block_problem: Final = _content_blocks_problem(messages)
+        block_problem: Final = _system_block_problem(request_data.get("system")) or _content_blocks_problem(messages)
         if block_problem is not None:
             return block_problem
         if self._detect_input_type(request_data) == "invokeModel":
