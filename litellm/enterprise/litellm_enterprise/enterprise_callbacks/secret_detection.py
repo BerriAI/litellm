@@ -519,8 +519,9 @@ def _plugin_entries(plugins_used: object) -> Mapping[str, Mapping[str, JsonValue
 
 
 def _plugin_class_names(path: str) -> frozenset[str]:
-    """Names of the classes the file at a detect-secrets plugin ``path`` defines or imports anywhere in it, read
-    without running it, so the file is still imported only by detect-secrets; none when it cannot be read."""
+    """Names of the classes the file at a detect-secrets plugin ``path`` defines or imports outside any class or
+    function, read without running it, so the file is still imported only by detect-secrets; none when it cannot
+    be read."""
     file: Final = Path(path[len("file://") :])
     if not file.is_file():
         return frozenset()
@@ -528,15 +529,18 @@ def _plugin_class_names(path: str) -> frozenset[str]:
         tree: Final = ast.parse(file.read_bytes())
     except (OSError, SyntaxError, ValueError, RecursionError):
         return frozenset()
-    return frozenset(itertools.chain.from_iterable(map(_class_names, ast.walk(tree))))
+    return frozenset(_class_names(tree))
 
 
 def _class_names(node: ast.AST) -> Iterator[str]:
-    """``__name__`` of the classes ``node`` defines or imports, since detect-secrets finds a plugin by it."""
+    """``__name__`` of the classes ``node`` defines or imports, in it or in any block of it but not inside a class
+    or function, which is where detect-secrets finds a plugin by that name."""
     if isinstance(node, ast.ClassDef):
         yield node.name
     elif isinstance(node, ast.ImportFrom):
         yield from (alias.name for alias in node.names)
+    elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        yield from itertools.chain.from_iterable(map(_class_names, ast.iter_child_nodes(node)))
 
 
 def _with_bundled_paths(plugins: Iterable[Mapping[str, JsonValue]]) -> Sequence[Mapping[str, JsonValue]]:
@@ -671,20 +675,21 @@ def _plugin_classes(paths: tuple[str, ...]) -> Mapping[object, object]:
     )
 
     bundled: Final = map(importlib.import_module, get_modules_from_package(plugins))  # pyright: ignore[reportUnknownArgumentType]  # detect-secrets is not installed for type checking
-    modules: Final = itertools.chain(bundled, map(_plugin_module, paths))
+    files: Final = (os.path.realpath(path[len("file://") :]) for path in paths)
+    modules: Final = itertools.chain(bundled, map(_plugin_module, files))
     classes: Final = itertools.chain.from_iterable(map(get_plugins_from_module, modules))  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
     return MappingProxyType({plugin.secret_type: plugin for plugin in classes})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
 
 
 @cache
-def _plugin_module(path: str) -> ModuleType:
-    """The module of the file at a detect-secrets plugin ``path``, imported once per worker, as detect-secrets
-    imports it once when it first builds its lookup."""
+def _plugin_module(file: str) -> ModuleType:
+    """The module of the plugin file at the real path ``file``, imported once per worker however a plugin path
+    spells it, as detect-secrets imports it once when it first builds its lookup."""
     from detect_secrets.util.importlib import (
         import_file_as_module,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
     )
 
-    return import_file_as_module(path[len("file://") :])
+    return import_file_as_module(file)
 
 
 def _scan_lines(lines: Sequence[str]) -> frozenset[tuple[str, str]]:

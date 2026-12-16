@@ -1277,6 +1277,28 @@ def test_guardrail_naming_a_class_its_plugin_file_imports_under_another_name_sca
     assert guardrail.redact_text(f"api_key: {OPENAI_KEY}") == "api_key: [REDACTED]"
 
 
+def test_guardrail_whose_plugin_file_nests_the_bundled_name_in_a_class_scans_with_the_bundled_detector(
+    tmp_path: Path,
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "nested_plugins.py"
+    plugin_file.write_text(
+        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
+        "class Holder:\n"
+        "    class OpenAIApiKeyDetector(RegexBasedDetector):\n"
+        "        secret_type = 'Nested'\n"
+        "        denylist = [re.compile(r'nst_[0-9]{8}')]\n"
+    )
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="nested-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": "OpenAIApiKeyDetector", "path": f"file://{plugin_file}"}]},
+    )
+
+    assert guardrail.redact_text(f"api_key: {OPENAI_KEY}") == "api_key: [REDACTED]"
+
+
 def test_guardrail_imports_its_own_plugin_file_once(tmp_path: Path) -> None:
     get_mapping_from_secret_type_to_class.cache_clear()
     imports: Final = tmp_path / "imports.log"
@@ -1301,7 +1323,7 @@ def test_guardrail_imports_its_own_plugin_file_once(tmp_path: Path) -> None:
         detect_secrets_config={
             "plugins_used": [
                 {"name": "GitHubTokenCustomDetector"},
-                {"name": "CountedDetector", "path": f"file://{plugin_file}"},
+                {"name": "CountedDetector", "path": f"file://{tmp_path}/./{plugin_file.name}"},
             ]
         },
     )
