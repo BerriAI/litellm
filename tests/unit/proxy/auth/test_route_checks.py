@@ -9,12 +9,14 @@ import pytest
 from fastapi import HTTPException, Request
 from starlette.routing import compile_path
 
+from litellm.llms.base_llm.managed_resources.utils import encode_unified_id
 from litellm.proxy._types import (
     LiteLLM_JWTAuth,
     LiteLLM_OrganizationMembershipTable,
     LiteLLM_UserTable,
     LiteLLMRoutes,
     LitellmUserRoles,
+    ProxyException,
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_checks import _is_api_route_allowed
@@ -916,6 +918,25 @@ def test_openai_prefixed_realtime_translation_routes_denied_for_openai_virtual_k
 
     assert exc_info.value.status_code == 403
     assert f"Tried to call route: {route}" in str(exc_info.value.detail)
+
+
+@pytest.mark.parametrize("prefix", ["", "/v1"])
+def test_a_virtual_key_without_a_role_can_retrieve_its_managed_fine_tuning_job(prefix: str) -> None:
+    managed_job_id: Final = encode_unified_id("litellm_proxy;model_id:azure-ft-deployment;generic_response_id:ftjob-1")
+    route: Final = f"{prefix}/fine_tuning/jobs/{managed_job_id}"
+    request: Final = Request({"type": "http", "method": "GET", "path": route, "query_string": b"", "headers": []})
+
+    try:
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=None,
+            _user_role=None,
+            route=route,
+            request=request,
+            valid_token=UserAPIKeyAuth(token="hashed-virtual-key", models=["gpt-4.1-azure"]),
+            request_data={},
+        )
+    except ProxyException as exc:
+        pytest.fail(f"virtual key refused on {route}: {exc.message}")
 
 
 def test_virtual_key_allowed_routes_with_litellm_routes_member_name_denied():
