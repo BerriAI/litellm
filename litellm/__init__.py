@@ -779,6 +779,7 @@ eu_jev_models: Final[set[str]] = set()  # mutable-ok: populated when the shared 
 strands_decider_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 parallel_ai_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 empiriolabs_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+eevo_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 bedrock_mantle_models: Set[str] = set()
 
 
@@ -969,6 +970,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "strands_decider": strands_decider_models,
             "parallel_ai": parallel_ai_models,
             "empiriolabs": empiriolabs_models,
+            "eevo": eevo_models,
             "bedrock_mantle": bedrock_mantle_models,
         }
     )
@@ -1302,6 +1304,7 @@ def _known_models() -> frozenset[str]:
         | strands_decider_models
         | parallel_ai_models
         | empiriolabs_models
+        | eevo_models
         | bedrock_mantle_models
         | coralbricks_models
         | perplexity_orchestrator_models
@@ -1463,6 +1466,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "strands_decider": strands_decider_models,
         "parallel_ai": parallel_ai_models,
         "empiriolabs": empiriolabs_models,
+        "eevo": eevo_models,
         "bedrock_mantle": bedrock_mantle_models,
     }
 
