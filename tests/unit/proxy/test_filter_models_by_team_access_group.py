@@ -236,7 +236,8 @@ async def test_filter_db_fallback_receives_resolved_model_names():
 async def test_filter_resolves_unified_access_group_ids():
     model_a = _make_model("model-A", "id-a")
     model_b = _make_model("model-B", "id-b")
-    all_models = [model_a, model_b]
+    model_c = _make_model("model-C", "id-c")
+    all_models = [model_a, model_b, model_c]
 
     mock_router = route_entry_points_to_stubs(MagicMock())
     mock_router.get_model_access_groups.return_value = {}
@@ -247,13 +248,23 @@ async def test_filter_resolves_unified_access_group_ids():
     team_db = _make_team(models=["no-default-models"])
     team_db.model_dump.return_value["access_group_ids"] = ["ag-1"]
 
-    access_group_row = MagicMock()
-    access_group_row.access_group_id = "ag-1"
-    access_group_row.access_model_names = ["model-B"]
+    assigned_group = MagicMock()
+    assigned_group.access_group_id = "ag-1"
+    assigned_group.access_model_names = ["model-B"]
+
+    unassigned_group = MagicMock()
+    unassigned_group.access_group_id = "ag-other"
+    unassigned_group.access_model_names = ["model-C"]
+
+    stored_groups = [assigned_group, unassigned_group]
+
+    async def _find_access_groups(*, where=None):
+        requested_ids = set((where or {}).get("access_group_id", {}).get("in", []))
+        return [group for group in stored_groups if group.access_group_id in requested_ids]
 
     mock_prisma = MagicMock()
     mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=team_db)
-    mock_prisma.db.litellm_accessgrouptable.find_many = AsyncMock(return_value=[access_group_row])
+    mock_prisma.db.litellm_accessgrouptable.find_many = AsyncMock(side_effect=_find_access_groups)
     mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
 
     result = await _filter_models_by_team_id(
@@ -264,5 +275,3 @@ async def test_filter_resolves_unified_access_group_ids():
     )
 
     assert [m["model_name"] for m in result] == ["model-B"]
-    ag_call_kwargs = mock_prisma.db.litellm_accessgrouptable.find_many.call_args[1]
-    assert ag_call_kwargs["where"] == {"access_group_id": {"in": ["ag-1"]}}

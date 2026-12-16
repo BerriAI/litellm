@@ -3255,6 +3255,86 @@ def test_get_complete_model_list_intersects_key_and_team_models(
         infer_model_from_keys=False,
         return_wildcard_routes=False,
         llm_router=None,
+        expand_wildcard_routes=False,
     )
 
     assert result == expected
+
+
+def test_get_complete_model_list_intersects_wildcard_key_and_team_against_wildcard_deployment() -> None:
+    from litellm import Router
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "test-placeholder"},
+            }
+        ]
+    )
+
+    result: Final = get_complete_model_list(
+        key_models=["openai/gpt-*"],
+        team_models=["openai/*"],
+        proxy_model_list=["openai/*"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+    )
+
+    assert "openai/gpt-4o" in result
+    assert all(model.startswith("openai/gpt-") for model in result)
+
+
+def test_get_complete_model_list_preserves_router_model_group_alias_across_key_team_intersection() -> None:
+    from litellm import Router
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-4.1",
+                "litellm_params": {"model": "openai/gpt-4.1", "api_key": "test-placeholder"},
+            },
+            {
+                "model_name": "other-model",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-placeholder"},
+            },
+        ],
+        model_group_alias={"legacy": "gpt-4.1"},
+    )
+
+    key_has_alias: Final = get_complete_model_list(
+        key_models=["legacy"],
+        team_models=["gpt-4.1"],
+        proxy_model_list=["gpt-4.1", "other-model"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+    )
+    assert key_has_alias == ["legacy"]
+
+    team_has_alias: Final = get_complete_model_list(
+        key_models=["gpt-4.1"],
+        team_models=["legacy"],
+        proxy_model_list=["gpt-4.1", "other-model"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+    )
+    assert team_has_alias == ["gpt-4.1"]
+
+    disjoint: Final = get_complete_model_list(
+        key_models=["legacy"],
+        team_models=["other-model"],
+        proxy_model_list=["gpt-4.1", "other-model"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+    )
+    assert disjoint == []
