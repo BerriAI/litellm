@@ -89,18 +89,6 @@ def test_a_finished_turn_yields_its_tools_answer_and_token_usage() -> None:
     assert tuple(usage.thinking_tokens for usage in run.request_usages) == (38, 0)
 
 
-def test_a_provider_rejection_of_the_tool_schema_is_told_apart_from_other_failures() -> None:
-    rejected: Final = antigravity_run(
-        exit_code=3,
-        stdout=_result("ERROR", error="OpenAIException - Invalid schema for function 'update_steps'"),
-        stderr="AGY_ERROR",
-    )
-    throttled: Final = antigravity_run(exit_code=3, stdout=_result("ERROR", error="rate limited"), stderr="")
-
-    assert not rejected.succeeded and rejected.tool_schema_rejected
-    assert not throttled.succeeded and not throttled.tool_schema_rejected
-
-
 def test_a_success_status_with_a_failing_exit_code_is_not_a_success() -> None:
     assert not antigravity_run(exit_code=1, stdout=_result(), stderr="").succeeded
 

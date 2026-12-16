@@ -144,10 +144,6 @@ class AntigravityRun:
             Path(str(call.parameters.get("Path", ""))) for call in self.tool_calls if call.name in FILE_WRITE_TOOLS
         )
 
-    @property
-    def tool_schema_rejected(self) -> bool:
-        return not self.succeeded and "schema" in self.error.lower()
-
 
 def antigravity_run(*, exit_code: int, stdout: str, stderr: str) -> AntigravityRun:
     events: Final = tuple(_EVENT.validate_json(line) for line in stdout.splitlines() if line.strip())

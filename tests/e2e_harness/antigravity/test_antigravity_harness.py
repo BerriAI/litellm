@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import stat
 import sys
 import time
@@ -10,9 +9,10 @@ from typing import Final
 import pytest
 from antigravity.harness import AntigravityHarness, McpServer, antigravity_harness
 from cli_harness.rate_limiter import RateBucket, RateLimiter
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 GATEWAY: Final = "http://127.0.0.1:4000"
+_CONFIG: Final = TypeAdapter[dict[str, JsonValue]](dict[str, JsonValue])
 HOST_ONLY_ENV: Final = "HOST_ONLY_PROVIDER_CREDENTIAL"
 FAKE_CLI: Final = f"""#!{sys.executable}
 import json, os, sys
@@ -39,7 +39,7 @@ def _harness(tmp_path: Path, home: Path) -> AntigravityHarness:
         home=home,
         gateway=GATEWAY,
         api_key="unused",
-        rate_bucket=RateBucket.GEMINI,
+        rate_bucket=RateBucket.OPENAI,
         limiter=RateLimiter({}, tmp_path, time.monotonic, time.sleep),
         cli=str(cli),
     )
@@ -87,11 +87,11 @@ def test_an_added_mcp_server_lands_in_the_config_file_the_cli_reads_from_its_hom
     with antigravity_harness(
         gateway=GATEWAY,
         api_key="unused",
-        rate_bucket=RateBucket.GEMINI,
+        rate_bucket=RateBucket.OPENAI,
         limiter=RateLimiter({}, tmp_path, time.monotonic, time.sleep),
     ) as harness:
         harness.add_mcp_server("vault", server)
-        config: Final = json.loads((harness.home / ".gemini" / "config" / "mcp_config.json").read_text())
+        config: Final = _CONFIG.validate_json((harness.home / ".gemini" / "config" / "mcp_config.json").read_text())
         home: Final = harness.home
 
     assert config == {
