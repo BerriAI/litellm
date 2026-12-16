@@ -18494,7 +18494,7 @@ def test_a_prompt_the_counter_rejects_still_charges_completion_tokens() -> None:
             "role": "user",
             "content": [
                 {"type": "text", "text": "Write one line about budgets"},
-                {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}},
+                {"type": "unknown_block", "data": "AAAA"},
             ],
         },
     )
