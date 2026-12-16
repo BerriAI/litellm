@@ -236,7 +236,9 @@ def _users(proxy: Gateway, user_ids: tuple[str, ...]) -> Mapping[str, _User]:
     return MappingProxyType({user.user_id: user for user in _Users.model_validate_json(response.content).users})
 
 
-def _difference(observed: frozenset[str] | None, expected: frozenset[str]) -> str:
+def _difference(observed: frozenset[str] | None, expected: frozenset[str]) -> str | None:
+    if observed == expected:
+        return None
     if observed is None:
         return "the team does not exist, so the sync skipped the group"
     return (
@@ -252,7 +254,8 @@ def _assert_team(proxy: Gateway, team_id: str, expected: frozenset[str]) -> None
         seconds=SETTLE_SECONDS,
         return_last_on_timeout=True,
     )
-    assert observed == expected, f"team {team_id}: {_difference(observed, expected)}"
+    difference: Final = _difference(observed, expected)
+    assert difference is None, f"team {team_id}: {difference}"
 
 
 def _seed_users(proxy: Gateway, user_ids: tuple[str, ...]) -> None:
@@ -331,9 +334,17 @@ def provisioning(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFact
         yield _boot(stack, session_gateway, directory, _config(directory, peer, PROVISIONING_SETTINGS))
 
 
-def _provisioned_roster(provisioning: Booted) -> frozenset[str] | None:
+def _booted(provisioning: Booted | BootFailed) -> Gateway:
+    match provisioning:
+        case Booted(proxy=proxy):
+            return proxy
+        case BootFailed(reason=reason):
+            pytest.fail(reason, pytrace=False)
+
+
+def _provisioned_roster(proxy: Gateway) -> frozenset[str] | None:
     return eventually(
-        lambda: _members(provisioning.proxy, "ldap-new-joiners"),
+        lambda: _members(proxy, "ldap-new-joiners"),
         lambda members: members is not None and "carol" in members,
         seconds=SYNC_SECONDS,
         return_last_on_timeout=True,
@@ -386,18 +397,19 @@ def test_unselected_group_is_never_read(synced: SyncedDirectory) -> None:
 def test_provisioning_creates_a_member_with_no_user_and_adds_them_to_the_team(
     provisioning: Booted | BootFailed,
 ) -> None:
-    assert isinstance(provisioning, Booted), provisioning.reason
-    roster: Final = _provisioned_roster(provisioning)
+    proxy: Final = _booted(provisioning)
+    roster: Final = _provisioned_roster(proxy)
     assert roster is not None and "carol" in roster, _difference(roster, frozenset({"carol"}))
-    carol: Final = _users(provisioning.proxy, ("carol",)).get("carol")
+    carol: Final = _users(proxy, ("carol",)).get("carol")
     assert carol is not None
     assert (carol.user_email, carol.user_role, carol.key_count) == ("carol@example.test", "internal_user", 0)
     assert (carol.metadata or {}).get("created_via") == "ldap_sync", carol.metadata
 
 
 def test_provision_filter_keeps_an_excluded_member_out(provisioning: Booted | BootFailed) -> None:
-    assert isinstance(provisioning, Booted), provisioning.reason
-    roster: Final = _provisioned_roster(provisioning)
-    users: Final = _users(provisioning.proxy, ("carol", "dave"))
+    proxy: Final = _booted(provisioning)
+    roster: Final = _provisioned_roster(proxy)
+    users: Final = _users(proxy, ("carol", "dave"))
     assert "carol" in users and "dave" not in users, sorted(users)
-    assert roster == {"carol"}, _difference(roster, frozenset({"carol"}))
+    difference: Final = _difference(roster, frozenset({"carol"}))
+    assert difference is None, f"team ldap-new-joiners: {difference}"
