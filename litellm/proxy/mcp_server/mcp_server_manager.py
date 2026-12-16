@@ -2421,22 +2421,26 @@ class MCPServerManager:
     async def _delegate_resource_metadata(self, server: MCPServer) -> Mapping[str, object]:
         from litellm.proxy.mcp_server import discoverable_endpoints  # noqa: PLC0415  # circular import
 
-        with anyio.move_on_after(MCP_METADATA_TIMEOUT / 2 if server.issuer_is_anchored else None):
-            return await discoverable_endpoints.fetch_upstream_oauth_protected_resource(server) or {}
+        fetch: Final = discoverable_endpoints.fetch_upstream_oauth_protected_resource(server)
+        if not server.issuer_is_anchored:
+            return await asyncio.wait_for(fetch, timeout=MCP_METADATA_TIMEOUT) or {}
+        with anyio.move_on_after(MCP_METADATA_TIMEOUT / 2):
+            return await fetch or {}
         return {}
 
     async def _discover_delegate_endpoints(self, server: MCPServer) -> MCPOAuthMetadata | None:
-        deadline: Final = anyio.current_time() + MCP_METADATA_TIMEOUT
         doc: Final = await self._delegate_resource_metadata(server)
+        deadline: Final = anyio.current_time() + MCP_METADATA_TIMEOUT
         anchor: Final = server.issuer if server.issuer_is_anchored else None
         advertised: Final = as_object_list(doc.get("authorization_servers")) or ()
         issuers: Final = (anchor,) if anchor else tuple(url for url in advertised if isinstance(url, str))
         scopes: Final = self._extract_scopes(doc.get("scopes_supported"))
         origin: Final = anchor or server.url or ""
         for index, issuer in enumerate(issuers):
-            budget = _discovery_time_share(deadline, len(issuers) - index) if len(issuers) > 1 else None
+            budget = _discovery_time_share(deadline, len(issuers) - index) if not anchor else None
             with anyio.move_on_after(budget) as attempt:
-                selected = await self._select_delegate_issuer(server, issuer, origin, anchor, attempt.deadline)
+                url_deadline = attempt.deadline if len(issuers) > 1 else math.inf
+                selected = await self._select_delegate_issuer(server, issuer, origin, anchor, url_deadline)
                 if selected is not None:
                     return selected.model_copy(update={"scopes": scopes}) if anchor or scopes else selected
         return None
@@ -2617,15 +2621,18 @@ class MCPServerManager:
         server: MCPServer,
         generation: int,
     ) -> _OAuthDiscoveryOutcome:
+        # Unpinned discovery needs the resource document before it can try any issuer.
+        needs_resource: Final = server.upstream_resource_metadata_url and not server.issuer_is_anchored
+        timeout: Final = 2 * MCP_METADATA_TIMEOUT if needs_resource else MCP_METADATA_TIMEOUT
         try:
             outcome: Final = await asyncio.wait_for(
                 self._attempt_oauth_metadata_resolution(server, generation),
-                timeout=MCP_METADATA_TIMEOUT,
+                timeout=timeout,
             )
         except asyncio.TimeoutError:
             verbose_logger.warning(
-                "Deferred MCP OAuth discovery timed out after %ss for server %s",
-                MCP_METADATA_TIMEOUT,
+                "Deferred MCP OAuth discovery timed out (overall limit %ss) for server %s",
+                timeout,
                 server.server_id,
             )
             failure: Final = _OAuthDiscoveryFailed(server_id=server.server_id, timed_out=True)

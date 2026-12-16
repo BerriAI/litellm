@@ -1156,6 +1156,76 @@ async def test_dashboard_keeps_issuer_order_after_slow_or_malformed_fallbacks(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("issuer_count", "resource_delay"), [(1, 9.64), (2, 9.64), (2, 9.95)])
+async def test_dashboard_issuer_discovery_has_its_own_budget_after_slow_resource_metadata(
+    config_only_mcp_manager_factory,
+    delegate_upstream,
+    monkeypatch: pytest.MonkeyPatch,
+    issuer_count: int,
+    resource_delay: float,
+):
+    from litellm.proxy.mcp_server import mcp_server_manager
+
+    origin: Final = "https://tools.example.com"
+    issuer: Final = origin + "/first"
+    issuer_document: Final = origin + "/.well-known/oauth-authorization-server/first"
+    metadata_url: Final = origin + "/metadata"
+    manager: Final = config_only_mcp_manager_factory()
+    await manager.load_servers_from_config(
+        {
+            "docs": {
+                "url": origin + "/mcp",
+                "auth_type": "oauth_delegate",
+                "transport": "http",
+                "client_id": "docs",
+                "upstream_resource_metadata_url": metadata_url,
+            }
+        }
+    )
+    server: Final = next(iter(manager.config_mcp_servers.values()))
+
+    async def resource_metadata(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(resource_delay)
+        return httpx.Response(
+            200, json={"resource": server.url, "authorization_servers": (issuer, origin + "/second")[:issuer_count]}
+        )
+
+    async def issuer_metadata(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.3)
+        return httpx.Response(
+            200,
+            json={
+                "issuer": issuer,
+                "authorization_endpoint": issuer + "/authorize",
+                "token_endpoint": issuer + "/token",
+            },
+        )
+
+    delegate_upstream.get(metadata_url).mock(side_effect=resource_metadata)
+    delegate_upstream.get(issuer_document).mock(side_effect=issuer_metadata)
+    delegate_upstream.get().respond(404)
+    loop: Final = asyncio.get_running_loop()
+    clock: Final = count(loop.time(), 0.001)
+    monkeypatch.setattr(loop, "time", clock.__next__)
+    monkeypatch.setattr(mcp_server_manager, "MCP_METADATA_TIMEOUT", 10.0)
+
+    resolution: Final = asyncio.create_task(
+        manager.ensure_oauth_metadata_discovered(server, needed_endpoint=lambda current: current.effective_token_url)
+    )
+    for _ in range(12000):
+        if resolution.done():
+            break
+        await asyncio.sleep(0)
+    assert resolution.done()
+    resolved: Final = resolution.result()
+    assert (resolved.effective_authorization_url, resolved.effective_token_url) == (
+        issuer + "/authorize",
+        issuer + "/token",
+    )
+    assert tuple(str(call.request.url) for call in delegate_upstream.calls) == (metadata_url, issuer_document)
+
+
+@pytest.mark.asyncio
 async def test_default_discovery_preserves_warm_successes_when_cache_is_full(delegate_upstream):
     server: Final = MCPServer(
         server_id="other",
