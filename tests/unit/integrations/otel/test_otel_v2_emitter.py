@@ -1060,3 +1060,13 @@ def test_failed_span_redacts_prompt_bearing_provider_fields_when_content_capture
     stored = json.loads(str(span.attributes[LiteLLMError.PROVIDER_SPECIFIC_FIELDS]))
     assert stored["innererror"] == {"code": "ContentFiltered"}
     assert stored["input"] == "REDACTED_BY_LITELM"
+
+    from litellm.integrations.otel.plumbing.providers import without_message_content
+
+    mixed_engine, mixed_exporter = _engine()
+    mixed_engine.emit(SpanRole.LLM_CALL, LLMCallSpanData.from_standard_logging_payload(payload, capture_content=True))
+    (mixed_span,) = mixed_exporter.get_finished_spans()
+    stripped = without_message_content(mixed_span)
+    stripped_fields = json.loads(str(stripped.attributes[LiteLLMError.PROVIDER_SPECIFIC_FIELDS]))
+    assert stripped_fields["innererror"] == {"code": "ContentFiltered"}
+    assert stripped_fields["input"] == "REDACTED_BY_LITELM"
