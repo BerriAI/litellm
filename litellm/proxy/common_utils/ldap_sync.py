@@ -114,8 +114,9 @@ async def resolve_user_ids(
     return frozenset(row.user_id for row in rows)
 
 
-def _one_per_identity(settings: LDAPSyncSettings, group: DirectoryGroup) -> tuple[DirectoryUser, ...]:
-    return tuple({_match_key(settings, user.identity): user for user in group.users}.values())
+def _one_account_per_identity(settings: LDAPSyncSettings, group: DirectoryGroup) -> tuple[DirectoryUser, ...]:
+    accounts: Final = (user for user in group.users if user.provisionable)
+    return tuple({_match_key(settings, user.identity): user for user in accounts}.values())
 
 
 def _new_user_id(settings: LDAPSyncSettings, user: DirectoryUser) -> str | None:
@@ -335,7 +336,7 @@ class LDAPSync:
         return tuple(user for user in users if _match_key(self.settings, user.identity) not in known)
 
     async def _provisionable(self, group: DirectoryGroup, run: _Run) -> tuple[DirectoryUser, ...]:
-        unmatched: Final = await self._unknown(_one_per_identity(self.settings, group))
+        unmatched: Final = await self._unknown(_one_account_per_identity(self.settings, group))
         candidates: Final = tuple(user for user in unmatched if _new_user_id(self.settings, user) is not None)
         if len(candidates) < len(unmatched):
             verbose_proxy_logger.warning(

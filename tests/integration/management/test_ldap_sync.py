@@ -91,6 +91,13 @@ def _person(uid: str, *extra: tuple[str, str]) -> DirectoryEntry:
     )
 
 
+def _not_an_account(uid: str, classes: tuple[str, ...]) -> DirectoryEntry:
+    return DirectoryEntry(
+        _person_dn(uid),
+        MappingProxyType({"objectClass": classes, "cn": (uid,), "uid": (uid,), "mail": (f"{uid}@example.test",)}),
+    )
+
+
 def _group(name: str, members: tuple[str, ...], container: str = GROUPS) -> DirectoryEntry:
     return DirectoryEntry(
         _group_dn(name, container),
@@ -135,6 +142,17 @@ PROVISIONING_DIRECTORY: Final = (
     _person("dave", ("description", "disabled")),
     _group("ldap-new-joiners", (_person_dn("carol"), _person_dn("dave"))),
 )
+CONTACT: Final = ("top", "person", "organizationalPerson", "contact")
+COMPUTER: Final = ("top", "person", "organizationalPerson", "user", "computer")
+NOT_ACCOUNTS: Final = MappingProxyType({"kim": CONTACT, "srv-01": COMPUTER, "lou": CONTACT, "srv-02": COMPUTER})
+MATCHED_NOT_ACCOUNTS: Final = ("kim", "srv-01")
+MIXED: Final = "ldap-mixed"
+MIXED_DIRECTORY: Final = (
+    *CONTAINERS,
+    _person("gina"),
+    *(_not_an_account(uid, classes) for uid, classes in NOT_ACCOUNTS.items()),
+    _group(MIXED, tuple(_person_dn(uid) for uid in ("gina", *NOT_ACCOUNTS))),
+)
 SLOW_DIRECTORY: Final = (
     *CONTAINERS,
     *(_person(uid) for uid in ("erin", *SLOW_MEMBERS)),
@@ -165,6 +183,14 @@ PROVISIONING_SETTINGS: Final[Mapping[str, JsonValue]] = MappingProxyType(
         "user_email_attribute": "mail",
         "provision_users": True,
         "provision_filter": "(!(description=disabled))",
+    }
+)
+MIXED_SETTINGS: Final[Mapping[str, JsonValue]] = MappingProxyType(
+    {
+        **SHARED_SETTINGS,
+        "group_filter": f"(cn={MIXED})",
+        "user_email_attribute": "mail",
+        "provision_users": True,
     }
 )
 SLOW_SETTINGS: Final[Mapping[str, JsonValue]] = MappingProxyType(
@@ -421,6 +447,26 @@ def provisioning(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFact
         yield _boot(stack, session_gateway, directory, _config(directory, peer, PROVISIONING_SETTINGS))
 
 
+@pytest.fixture(scope="module")
+def mixed(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    directory: Final = tmp_path_factory.mktemp("ldap-sync-mixed")
+    with (
+        LDAPPeer(directory, MIXED_DIRECTORY, bind_dn=BIND_DN, bind_password=BIND_PASSWORD, gate_base=GROUPS) as peer,
+        owned_proxy(
+            session_gateway,
+            directory,
+            {},
+            config=_config(directory, peer, MIXED_SETTINGS),
+            state=OwnedState.PRIVATE,
+        ) as proxy,
+    ):
+        _seed_users(proxy, MATCHED_NOT_ACCOUNTS)
+        _ = _seed_team(proxy, MIXED, ("srv-01",))
+        peer.wait_for_gate(GATE_SECONDS)
+        peer.open_gate()
+        yield proxy
+
+
 def _booted(provisioning: Booted | BootFailed) -> Gateway:
     match provisioning:
         case Booted(proxy=proxy):
@@ -500,6 +546,14 @@ def test_provision_filter_keeps_an_excluded_member_out(provisioning: Booted | Bo
     assert "carol" in users and "dave" not in users, sorted(users)
     difference: Final = _difference(roster, frozenset({"carol"}))
     assert difference is None, f"team ldap-new-joiners: {difference}"
+
+
+def test_existing_users_matching_a_contact_or_computer_keep_their_team_and_neither_is_ever_provisioned(
+    mixed: Gateway,
+) -> None:
+    _assert_team(mixed, MIXED, frozenset({"gina", *MATCHED_NOT_ACCOUNTS}), seconds=SYNC_SECONDS)
+    unmatched: Final = tuple(uid for uid in NOT_ACCOUNTS if uid not in MATCHED_NOT_ACCOUNTS)
+    assert not _users(mixed, unmatched), sorted(_users(mixed, unmatched))
 
 
 def test_small_group_syncs_while_a_slow_group_is_read_and_the_slow_group_syncs_when_its_read_finishes(

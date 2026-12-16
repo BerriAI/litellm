@@ -1333,22 +1333,41 @@ async def test_user_two_groups_found_missing_before_either_wrote_is_created_and_
 
 
 @pytest.mark.asyncio
-async def test_directory_contact_in_a_group_is_neither_provisioned_nor_added_to_the_team():
-    zoe: Final = f"uid=zoe,{PEOPLE}"
-    prisma: Final = ProvisioningPrisma(existing("alice", TEAM))
+@pytest.mark.parametrize(
+    "object_classes",
+    [
+        ["top", "person", "organizationalPerson", "contact"],
+        ["Top", "Person", "OrganizationalPerson", "Contact"],
+        ["top", "person", "organizationalPerson", "user", "computer"],
+    ],
+    ids=["contact", "contact_in_another_case", "computer"],
+)
+async def test_existing_users_matched_to_contacts_or_computers_keep_their_teams_and_others_are_never_provisioned(
+    object_classes: list[str],
+):
+    prisma: Final = ProvisioningPrisma(existing("alice", TEAM), existing("kim", TEAM), existing("zoe"))
+    not_accounts: Final = ("kim", "zoe", "pat")
     connection: Final = Connection(
-        [group(TEAM, member=[ALICE, CAROL, zoe])],
-        [
-            person("alice"),
-            person("carol"),
-            person(
-                "zoe", mail=["zoe@partner.example"], objectClass=["top", "person", "organizationalPerson", "contact"]
-            ),
-        ],
+        [group(TEAM, member=[ALICE, CAROL, *(f"uid={uid},{PEOPLE}" for uid in not_accounts)])],
+        [person("alice"), person("carol"), *(person(uid, objectClass=object_classes) for uid in not_accounts)],
     )
     await job_for(prisma, connection, PROVISIONING).run()
     assert set(prisma.created()) == {"carol"}
-    assert prisma.roster() == ["alice", "carol"]
+    assert sorted(user_id for user_id in prisma.roster() if user_id is not None) == ["alice", "carol", "kim", "zoe"]
+
+
+@pytest.mark.asyncio
+async def test_account_that_shares_its_mail_with_a_contact_is_still_provisioned():
+    prisma: Final = ProvisioningPrisma(existing("alice", TEAM))
+    contact: Final = person(
+        "zz-nina", mail=["nina@example.org"], objectClass=["top", "person", "organizationalPerson", "contact"]
+    )
+    connection: Final = Connection(
+        [group(TEAM, member=[ALICE, f"uid=nina,{PEOPLE}", f"uid=zz-nina,{PEOPLE}"])],
+        [person("alice"), person("nina"), contact],
+    )
+    await job_for(prisma, connection, PROVISIONING).run()
+    assert set(prisma.created()) == {"nina"}
 
 
 @pytest.mark.asyncio

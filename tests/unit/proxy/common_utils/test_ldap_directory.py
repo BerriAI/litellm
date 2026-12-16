@@ -418,7 +418,7 @@ def test_ldap_attribute_names_are_case_insensitive():
     ("member_attribute", "alice", "other"),
     [("member", ALICE, f"cn=srv01,{PEOPLE}"), ("memberUid", "alice", "srv01")],
 )
-def test_computer_or_contact_member_is_not_a_user_and_its_group_keeps_the_other_members(
+def test_computer_or_contact_member_still_matches_an_existing_user_but_is_never_provisioned(
     member_attribute: str, alice: str, other: str, object_classes: list[str]
 ):
     settings: Final = SETTINGS.model_copy(update={"member_attribute": member_attribute})
@@ -426,7 +426,10 @@ def test_computer_or_contact_member_is_not_a_user_and_its_group_keeps_the_other_
         f"cn=srv01,{PEOPLE}", cn=["srv01"], uid=["srv01"], mail=["srv01@example.org"], objectClass=object_classes
     )
     connection: Final = Connection([group(**{member_attribute: [alice, other]})], [person("alice"), not_an_account])
-    assert read_directory(settings, connection) == (team("project-a", "alice", ignored=(other,)),)
+    srv01: Final = DirectoryUser("srv01@example.org", f"cn=srv01,{PEOPLE}", provisionable=False)
+    assert read_directory(settings, connection) == (
+        DirectoryGroup("project-a", "project-a", (found("alice"), srv01), group_dn("project-a")),
+    )
 
 
 @pytest.mark.parametrize(("member_attribute", "members"), [("member", [ALICE, BOB]), ("memberUid", ["alice", "bob"])])

@@ -38,6 +38,7 @@ class DirectoryUser:
     dn: str
     user_id: str | None = None
     user_email: str | None = None
+    provisionable: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -490,6 +491,7 @@ def _user(settings: LDAPSyncSettings, entry: _Entry) -> DirectoryUser | Director
         entry.dn,
         _optional_one(entry, settings.user_id_attribute),
         _optional_one(entry, settings.user_email_attribute),
+        not _is_computer_or_contact(entry),
     )
 
 
@@ -531,11 +533,7 @@ def _uid_batch(
     )
     if isinstance(entries, DirectoryError):
         return MappingProxyType(dict.fromkeys(names, entries))
-    keyed: Final = tuple(
-        (frozenset(value.casefold() for value in _values(entry, lookup)), entry)
-        for entry in entries
-        if not _is_computer_or_contact(entry)
-    )
+    keyed: Final = tuple((frozenset(value.casefold() for value in _values(entry, lookup)), entry) for entry in entries)
     return MappingProxyType(
         {
             name: _uid_member(settings, tuple(entry for keys, entry in keyed if name.casefold() in keys))
@@ -566,7 +564,7 @@ def _dn_member(
     if dn.key in groups:
         return _Subgroup(dn.key)
     user: Final = users.get(dn.key)
-    if isinstance(user, _Entry) and not _is_computer_or_contact(user):
+    if isinstance(user, _Entry):
         return _user(settings, user)
     return next((failure for failure in (user, found_groups.get(dn.key)) if isinstance(failure, DirectoryError)), None)
 
