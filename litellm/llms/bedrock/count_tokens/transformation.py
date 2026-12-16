@@ -357,14 +357,13 @@ class BedrockCountTokensConfig(BaseAWSLLM):
 
         return {"input_tokens": input_tokens}
 
-    def count_tokens_request_problem(self, request_data: Mapping[str, JsonValue]) -> str | None:
-        model: Final = request_data.get("model")
-        if not model:
+    def count_tokens_request_problem(self, request_data: Mapping[str, JsonValue], resolved_model: str) -> str | None:
+        if not request_data.get("model"):
             return "model parameter is required"
         messages: Final = _json_list(request_data.get("messages"))
         block_problem: Final = (
             _system_block_problem(request_data.get("system")) or _content_blocks_problem(messages)
-            if isinstance(model, str) and is_claude_model_target("bedrock", model)
+            if is_claude_model_target("bedrock", resolved_model)
             else None
         )
         if block_problem is not None:
