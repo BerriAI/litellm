@@ -7187,12 +7187,12 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
             return result.response
         elif isinstance(result, InteractionsAPIStreamingResponse):
-            return self._assemble_completed_interaction_response(result)
+            return self.assemble_completed_interaction_response(result)
         else:
             return None
 
     @staticmethod
-    def _assemble_completed_interaction_response(
+    def assemble_completed_interaction_response(
         result: InteractionsAPIStreamingResponse,
     ) -> InteractionsAPIResponse | None:
         """
