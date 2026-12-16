@@ -44,6 +44,7 @@ import litellm
 from litellm import CreateFileRequest, get_secret_str
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import ANTHROPIC_DEFAULT_FILE_LIST_LIMIT
+from litellm.integrations.otel.runtime import stamp_server_span_metadata
 from litellm.litellm_core_utils.batch_utils import rewrite_rows_naming_model, should_replace_model_in_jsonl
 from litellm.litellm_core_utils.cloud_storage_security import (
     is_managed_cloud_storage_uri,
@@ -1152,6 +1153,7 @@ async def get_file_content(
             proxy_config=proxy_config,
             route_type="afile_content",
         )
+        stamp_server_span_metadata(data)  # pyright: ignore[reportUnknownArgumentType]  # the route's request dict is untyped
 
         custom_llm_provider: Final = (
             provider
@@ -1468,6 +1470,7 @@ async def get_file(
             proxy_config=proxy_config,
             route_type="afile_retrieve",
         )
+        stamp_server_span_metadata(data)  # pyright: ignore[reportUnknownArgumentType]  # the route's request dict is untyped
 
         ## Check for model-based credential routing
         from litellm.proxy.proxy_server import llm_router
@@ -1678,6 +1681,7 @@ async def delete_file(
             proxy_config=proxy_config,
             route_type="afile_delete",
         )
+        stamp_server_span_metadata(data)  # pyright: ignore[reportUnknownArgumentType]  # the route's request dict is untyped
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(

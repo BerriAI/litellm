@@ -162,6 +162,29 @@ def _json_reply(value: Mapping[str, JsonValue]) -> Reply:
     return Reply(body=json.dumps(value).encode())
 
 
+def _file_object(file_id: str) -> dict[str, JsonValue]:
+    return {
+        "id": file_id,
+        "object": "file",
+        "bytes": 1,
+        "created_at": 1,
+        "filename": "batch.jsonl",
+        "purpose": "batch",
+        "status": "processed",
+    }
+
+
+def _file_read_reply(request: Request, path: str) -> Reply | None:
+    if "/files/" not in path:
+        return None
+    file_id: Final = path.split("/files/", 1)[1].split("/", 1)[0]
+    if request.method == "DELETE":
+        return _json_reply({"id": file_id, "object": "file", "deleted": True})
+    if path.endswith("/content"):
+        return Reply(content_type="application/octet-stream", body=b"{}\n")
+    return _json_reply(_file_object(file_id))
+
+
 _NON_CHAT_REPLIES: Final[Mapping[str, Callable[[], Reply]]] = {
     "/embeddings": lambda: _json_reply(
         {
@@ -192,17 +215,8 @@ _NON_CHAT_REPLIES: Final[Mapping[str, Callable[[], Reply]]] = {
             "meta": {"billed_units": {"search_units": 1}},
         }
     ),
-    "/files": lambda: _json_reply(
-        {
-            "id": "file-" + uuid.uuid4().hex,
-            "object": "file",
-            "bytes": 1,
-            "created_at": 1,
-            "filename": "batch.jsonl",
-            "purpose": "batch",
-            "status": "processed",
-        }
-    ),
+    "/files": lambda: _json_reply(_file_object("file-" + uuid.uuid4().hex)),
+    "/fine_tuning/jobs": lambda: _json_reply({"object": "list", "data": [], "has_more": False}),
     "/batches": lambda: _json_reply(
         {
             "id": "batch_" + uuid.uuid4().hex,
@@ -231,6 +245,9 @@ def _provider(request: Request) -> Reply:
                 gate_after_first=gate,
             )
     path: Final = request.target.split("?", 1)[0]
+    file_read: Final = _file_read_reply(request, path)
+    if file_read is not None:
+        return file_read
     for suffix, reply in _NON_CHAT_REPLIES.items():
         if path.endswith(suffix):
             return reply()
@@ -440,6 +457,8 @@ ROUTES: Final = (
     ),
     BEDROCK_CONVERSE,
 )
+FILES_ROUTE: Final = next(route for route in ROUTES if route.name == "files")
+READS: Final = ("file retrieve", "file content", "file delete", "fine-tuning list", "apply guardrail")
 POST_CALL_ROUTES: Final = tuple(
     route for route in ROUTES if route.name in ("embeddings", "images", "files", "batches", "bedrock pass-through")
 )
@@ -777,6 +796,47 @@ def test_every_route_stamps_the_values_its_guardrails_left(rig: Rig, route: Rout
         spans: Final = rig.spans(since, sent.trace_id, with_model_call=False)
 
     assert [_stamped(span) for span in _server_spans(spans)] == [route.expected(tag)], [
+        (span["name"], sorted(span["attributes"])) for span in spans
+    ]
+    assert _stamped_off_the_server_span(spans) == []
+
+
+def _send_read(rig: Rig, scenario: Scenario, read: str, tag: str) -> Sent:
+    key: Final = rig.proxy.key if read == "apply guardrail" else scenario.key()
+    model: Final = scenario.model(**_openai_model("gpt-4o-mini")(rig.upstream.url))
+    trace_id: Final = uuid.uuid4().hex
+    headers: Final = {
+        "Authorization": f"Bearer {key}",
+        "traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01",
+        "x-litellm-spend-logs-metadata": json.dumps({"caller_tag": tag, "caller_private": "unlisted"}),
+    }
+    if read == "apply guardrail":
+        body: Final[dict[str, JsonValue]] = {"guardrail_name": DECISION_GUARDRAIL, "text": "hi " + tag}
+        return Sent(rig.proxy.client.post("/guardrails/apply_guardrail", json=body, headers=headers), trace_id)
+    if read == "fine-tuning list":
+        listed: Final = rig.proxy.client.get(
+            "/v1/fine_tuning/jobs", params={"target_model_names": model}, headers=headers
+        )
+        return Sent(listed, trace_id)
+    created: Final = rig.send_route(FILES_ROUTE, key, model, tag, "hi " + tag)
+    assert created.response.status_code == 200, created.response.text
+    path: Final = "/v1/files/" + str(created.response.json()["id"])
+    if read == "file delete":
+        return Sent(rig.proxy.client.delete(path, params={"model": model}, headers=headers), trace_id)
+    suffix: Final = "/content" if read == "file content" else ""
+    return Sent(rig.proxy.client.get(path + suffix, params={"model": model}, headers=headers), trace_id)
+
+
+@pytest.mark.parametrize("read", READS)
+def test_a_route_with_no_post_call_step_stamps_the_values_its_pre_call_guardrails_left(rig: Rig, read: str) -> None:
+    with rig.proxy.scenario() as scenario:
+        tag: Final = "tag-" + uuid.uuid4().hex
+        since: Final = recorded_spans(rig.sink)[0]
+        sent: Final = _send_read(rig, scenario, read, tag)
+        assert sent.response.status_code == 200, sent.response.text
+        spans: Final = rig.spans(since, sent.trace_id, with_model_call=False)
+
+    assert [_stamped(span) for span in _server_spans(spans)] == [FILES_ROUTE.expected(tag)], [
         (span["name"], sorted(span["attributes"])) for span in spans
     ]
     assert _stamped_off_the_server_span(spans) == []
@@ -1135,6 +1195,21 @@ def test_without_the_setting_no_route_stamps_spend_logs_metadata(unlisted_rig: R
         tag: Final = "tag-" + uuid.uuid4().hex
         since: Final = recorded_spans(rig.sink)[0]
         sent: Final = rig.send_route(route, key, model, tag, "hi " + tag)
+        assert sent.response.status_code == 200, sent.response.text
+        spans: Final = rig.spans(since, sent.trace_id, with_model_call=False)
+
+    assert [(span["name"], _stamped(span)) for span in spans if _stamped(span)] == []
+
+
+@pytest.mark.parametrize("read", READS)
+def test_without_the_setting_no_route_with_no_post_call_step_stamps_spend_logs_metadata(
+    unlisted_rig: Rig, read: str
+) -> None:
+    rig: Final = unlisted_rig
+    with rig.proxy.scenario() as scenario:
+        tag: Final = "tag-" + uuid.uuid4().hex
+        since: Final = recorded_spans(rig.sink)[0]
+        sent: Final = _send_read(rig, scenario, read, tag)
         assert sent.response.status_code == 200, sent.response.text
         spans: Final = rig.spans(since, sent.trace_id, with_model_call=False)
 
