@@ -476,14 +476,6 @@ _BUNDLED_PLUGIN_PATHS: Final = MappingProxyType(
 )
 
 
-def _plugin_file(path: str) -> str:
-    """The real file a detect-secrets plugin ``path`` loads, since detect-secrets drops its ``file://`` prefix."""
-    return os.path.realpath(path[len("file://") :])
-
-
-_BUNDLED_PLUGIN_FILES: Final = frozenset(_plugin_file(path) for path in _BUNDLED_PLUGIN_PATHS.values())
-
-
 def _with_bundled_path(plugin: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
     """``plugin`` with the bundled file path of the detector it names when it gives no path,
     since detect-secrets loads a file detector only from its path."""
@@ -504,21 +496,34 @@ def _plugin_entries(plugins_used: object) -> Mapping[str, Mapping[str, JsonValue
     return dict(zip(names, plugins, strict=True))
 
 
-def _loads_own_plugin_file(plugin: Mapping[str, JsonValue]) -> bool:
-    """Whether ``plugin`` gives a path that is not one of the bundled plugin files, however it is spelled."""
-    if "path" not in plugin:
-        return False
-    path: Final = plugin["path"]
-    return not isinstance(path, str) or _plugin_file(path) not in _BUNDLED_PLUGIN_FILES
+def _plugin_class_names(path: JsonValue) -> frozenset[str]:
+    """Names of the plugin classes the file at a detect-secrets plugin ``path`` defines, or none when it
+    does not load, since detect-secrets then fails every scan on it anyway."""
+    from detect_secrets.core.plugins.util import (
+        get_plugins_from_file,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    )
+
+    if not isinstance(path, str):
+        return frozenset()
+    try:
+        plugins: Final = tuple(get_plugins_from_file(path[len("file://") :]))  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    except Exception:  # noqa: BLE001
+        return frozenset()
+    return frozenset(plugin.__name__ for plugin in plugins)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
 
 
 def _with_bundled_paths(plugins: Iterable[Mapping[str, JsonValue]]) -> Sequence[Mapping[str, JsonValue]]:
-    """``plugins`` with each entry passed through `_with_bundled_path` when every plugin file they load
-    is bundled, since a plugin file of the guardrail's own may define classes with the same names."""
+    """``plugins`` with each entry passed through `_with_bundled_path`, except an entry naming a class that
+    a plugin file of the guardrail's own defines, which keeps resolving to that class."""
     entries: Final = list(plugins)
-    if any(_loads_own_plugin_file(plugin) for plugin in entries):
-        return entries
-    return [_with_bundled_path(plugin) for plugin in entries]
+    own_names: Final = frozenset(
+        itertools.chain.from_iterable(
+            _plugin_class_names(plugin["path"])
+            for plugin in entries
+            if "path" in plugin and plugin["path"] not in _BUNDLED_PLUGIN_PATHS.values()
+        )
+    )
+    return [plugin if plugin.get("name") in own_names else _with_bundled_path(plugin) for plugin in entries]
 
 
 def _resolve_detect_secrets_config(
