@@ -28,5 +28,5 @@ class TestCopilotResumedSession:
         )
         assert second.exit_code == 0, second
         assert second.session_id == first.session_id, second
-        assert second.commands == (), second
+        assert second.tool_calls == (), second
         assert marker in second.answer, second
