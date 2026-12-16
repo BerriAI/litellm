@@ -7,6 +7,7 @@ their respective publisher-specific count-tokens endpoints.
 """
 
 import asyncio
+import hashlib
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -362,24 +363,33 @@ async def _measured_server_tool_cost(
 async def _server_tool_cost(
     client: JsonPoster,
     endpoints: CountTokensEndpoints,
-    headers: Mapping[str, str],
+    access_token: str,
     model: str,
     tool: _ServerTool,
     overheads: ServerToolOverheads,
     now: float,
 ) -> _ServerToolCost:
-    cache_key: Final = f"{endpoints.inference_url}|{tool.type}|{tool.name}|{tool.deferred}"
-    cached: Final = overheads.get_cache(cache_key)
+    measured_key: Final = f"{endpoints.count_url}|{endpoints.inference_url}|{tool.type}|{tool.name}|{tool.deferred}"
+    measured: Final = overheads.get_cache(measured_key)
+    if isinstance(measured, _ServerToolCost):
+        return measured
+    probe_key: Final = f"{measured_key}|{hashlib.sha256(access_token.encode()).hexdigest()}"
+    cached: Final = overheads.get_cache(probe_key)
     probe: Final = (
         cached
         if isinstance(cached, _ServerToolCostProbe) and cached.reusable(now)
         else _ServerToolCostProbe(
-            asyncio.create_task(_measured_server_tool_cost(client, endpoints, headers, model, tool)), started_at=now
+            asyncio.create_task(
+                _measured_server_tool_cost(client, endpoints, _authorization(access_token), model, tool)
+            ),
+            started_at=now,
         )
     )
     if probe is not cached:
-        overheads.set_cache(cache_key, probe)
-    return await asyncio.shield(probe.task)
+        overheads.set_cache(probe_key, probe)
+    cost: Final = await asyncio.shield(probe.task)
+    overheads.set_cache(measured_key, cost)
+    return cost
 
 
 async def count_input_tokens(
@@ -402,9 +412,7 @@ async def count_input_tokens(
         ),
         asyncio.gather(
             *(
-                _server_tool_cost(
-                    client, endpoints, _authorization(access_token), model, tool, server_tool_overheads, clock()
-                )
+                _server_tool_cost(client, endpoints, access_token, model, tool, server_tool_overheads, clock())
                 for tool in server_tools
             )
         ),

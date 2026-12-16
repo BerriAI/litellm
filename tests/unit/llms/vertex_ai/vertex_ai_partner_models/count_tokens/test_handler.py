@@ -190,9 +190,14 @@ def _count_refusal(body: Mapping[str, JsonValue]) -> str | None:
 
 class FakeVertexClaude:
     def __init__(
-        self, inference_faults: tuple[Literal["hold", "fail", "throttle", "unauthorized", "refuse"], ...] = ()
+        self,
+        inference_faults: tuple[Literal["hold", "fail", "throttle", "unauthorized", "refuse"], ...] = (),
+        denied_tokens: frozenset[str] = frozenset(),
+        uncounted_hosts: frozenset[str] = frozenset(),
     ) -> None:
         self.inference_faults: Final = inference_faults
+        self.denied_tokens: Final = denied_tokens
+        self.uncounted_hosts: Final = uncounted_hosts
         self.held_inference_released: Final = asyncio.Event()
         self.inference_models: tuple[str, ...] = ()
         self.client: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=httpx.MockTransport(self._answer)))
@@ -200,6 +205,10 @@ class FakeVertexClaude:
     async def _answer(self, request: httpx.Request) -> httpx.Response:
         url: Final = str(request.url)
         body: Final = _BODY.validate_python(json.loads(request.content))
+        if request.headers["authorization"].removeprefix("Bearer ") in self.denied_tokens:
+            return httpx.Response(403, json={"error": {"message": "denied"}}, request=request)
+        if url.endswith("/count-tokens:rawPredict") and request.url.host in self.uncounted_hosts:
+            return httpx.Response(400, json={"error": {"message": "not servable in region"}}, request=request)
         if url.endswith("/count-tokens:rawPredict"):
             refusal: Final = _count_refusal(body)
             if refusal is not None:
@@ -226,14 +235,16 @@ async def _count(
     body: Mapping[str, JsonValue],
     cache: InMemoryCache,
     clock: Callable[[], float] = time.monotonic,
+    access_token: str = "token",
+    count_host: str = "vertex.test",
 ) -> int:
     return await count_input_tokens(
         client=vertex.client,
         endpoints=CountTokensEndpoints(
-            count_url="https://vertex.test/v1/publishers/anthropic/models/count-tokens:rawPredict",
+            count_url=f"https://{count_host}/v1/publishers/anthropic/models/count-tokens:rawPredict",
             inference_url=f"https://vertex.test/v1/publishers/anthropic/models/{model}:rawPredict",
         ),
-        access_token="token",
+        access_token=access_token,
         request_data={"model": model, **body},
         model=model,
         drop_params=None,
@@ -364,6 +375,36 @@ async def test_a_probe_that_failed_for_a_passing_reason_is_run_again_on_the_next
     )
     assert await _count(vertex, "claude-haiku-5-5", body, cache) == _input_tokens("claude-haiku-5-5", body)
     assert vertex.inference_models == ("claude-haiku-5-5", "claude-haiku-5-5")
+
+
+async def test_a_probe_denied_to_one_credential_is_measured_again_for_a_count_with_another() -> None:
+    vertex: Final = FakeVertexClaude(denied_tokens=frozenset({"revoked"}))
+    cache: Final = InMemoryCache()
+    body: Final = {"messages": _PROMPT, "tools": [_WEB_SEARCH]}
+    assert await _refusal(_count(vertex, "claude-haiku-5-5", body, cache, access_token="revoked")) == (403, "denied")
+    assert await _count(vertex, "claude-haiku-5-5", body, cache) == _input_tokens("claude-haiku-5-5", body)
+
+
+async def test_a_probe_refused_by_one_count_region_is_measured_again_for_a_deployment_counting_in_another() -> None:
+    vertex: Final = FakeVertexClaude(uncounted_hosts=frozenset({"asia-northeast1.vertex.test"}))
+    cache: Final = InMemoryCache()
+    body: Final = {"messages": _PROMPT, "tools": [_WEB_SEARCH]}
+    assert await _refusal(_count(vertex, "claude-haiku-5-5", body, cache, count_host="asia-northeast1.vertex.test")) == (
+        400,
+        "not servable in region",
+    )
+    assert await _count(vertex, "claude-haiku-5-5", body, cache) == _input_tokens("claude-haiku-5-5", body)
+
+
+async def test_a_measurement_made_with_one_credential_serves_counts_made_with_another() -> None:
+    vertex: Final = FakeVertexClaude()
+    cache: Final = InMemoryCache()
+    body: Final = {"messages": _PROMPT, "tools": [_WEB_SEARCH]}
+    counts: Final = [
+        await _count(vertex, "claude-haiku-5-5", body, cache, access_token=token) for token in ("first", "rotated")
+    ]
+    assert counts == [_input_tokens("claude-haiku-5-5", body)] * 2
+    assert vertex.inference_models == ("claude-haiku-5-5",)
 
 
 @pytest.mark.parametrize(("seconds_later", "probes"), [(299.0, 1), (300.0, 2)])
