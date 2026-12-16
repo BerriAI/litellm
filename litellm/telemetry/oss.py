@@ -10,6 +10,8 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Final, Literal, TypeAlias
 
+from pydantic import TypeAdapter, ValidationError
+
 OSS_TELEMETRY_SCHEMA_VERSION: Final = 1
 DEFAULT_OSS_TELEMETRY_ENDPOINT: Final = "https://events.litellm.ai/v1/events"
 DEFAULT_OSS_HEARTBEAT_INTERVAL_SECONDS: Final = 86_400.0
@@ -122,6 +124,8 @@ def oss_telemetry_enabled(
         return False
     if _is_truthy(environ.get("LITELLM_AIRGAPPED")):
         return False
+    if _is_truthy(environ.get("LITELLM_OFFLINE_MODE")):
+        return False
     if _is_truthy(environ.get("DO_NOT_TRACK")):
         return False
     if _is_truthy(environ.get("LITELLM_TELEMETRY_DISABLED")):
@@ -229,27 +233,47 @@ def canonical_callback_type(name: str) -> str:
     return normalized if normalized in KNOWN_CALLBACK_TYPES else "custom"
 
 
+_KNOWN_MODELS_ADAPTER: Final = TypeAdapter(dict[str, object])
+
+
 @functools.cache
 def builtin_known_models() -> frozenset[str]:
     try:
         raw: Final = files("litellm").joinpath("model_prices_and_context_window_backup.json").read_bytes()
-        parsed: Final = json.loads(raw)
-    except (OSError, ValueError):
+        parsed: Final = _KNOWN_MODELS_ADAPTER.validate_json(raw)
+    except (OSError, ValidationError):
         return frozenset()
-    if not isinstance(parsed, dict):
-        return frozenset()
-    return frozenset(key for key in parsed if isinstance(key, str) and key != "sample_spec")
+    return frozenset(key for key in parsed if key != "sample_spec")
 
 
-def canonical_model_name(model: str, known_models: Mapping[str, object] | frozenset[str]) -> str:
+@functools.cache
+def builtin_known_providers() -> frozenset[str]:
+    from litellm.types.utils import LlmProviders
+
+    return frozenset(provider.value.lower() for provider in LlmProviders)
+
+
+def canonical_provider_name(provider: str, known_providers: frozenset[str] | None = None) -> str:
+    cleaned: Final = provider.strip().lower()
+    if not cleaned:
+        return "custom"
+    allowed: Final = builtin_known_providers() if known_providers is None else known_providers
+    return cleaned if cleaned in allowed else "custom"
+
+
+def canonical_model_name(
+    model: str,
+    known_models: Mapping[str, object] | frozenset[str],
+    known_providers: frozenset[str] | None = None,
+) -> str:
     cleaned: Final = model.strip()
     if not cleaned:
         return "custom"
     if cleaned in known_models:
         return cleaned
     if "/" in cleaned:
-        _, bare = cleaned.split("/", 1)
-        if bare in known_models:
+        prefix, bare = cleaned.split("/", 1)
+        if canonical_provider_name(prefix, known_providers) != "custom" and bare in known_models:
             return cleaned
     return "custom"
 

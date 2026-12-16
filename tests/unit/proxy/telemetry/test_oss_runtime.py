@@ -28,6 +28,7 @@ def test_collect_gateway_feature_snapshot_sanitizes_custom_models_and_guardrails
         model_list=[
             {"litellm_params": {"model": "openai/gpt-4o"}},
             {"litellm_params": {"model": "openai/my-private-ft-model"}},
+            {"litellm_params": {"model": "acme-internal/gpt-4o"}},
         ],
         known_models={"gpt-4o": {}},
         callbacks=["otel_v2", "my_custom_callback"],
@@ -41,7 +42,7 @@ def test_collect_gateway_feature_snapshot_sanitizes_custom_models_and_guardrails
     assert props["has_redis"] is True
     assert props["routing_strategy"] == "latency-based-routing"
     assert props["cache_backend"] == "redis"
-    assert props["configured_providers"] == ["openai"]
+    assert props["configured_providers"] == ["custom", "openai"]
     assert props["configured_models"] == ["custom", "openai/gpt-4o"]
     assert props["guardrail_types"] == ["custom", "presidio"]
     assert props["callback_types"] == ["custom", "otel_v2"]

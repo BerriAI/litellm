@@ -21,6 +21,7 @@ from litellm.telemetry.oss import (
     canonical_callback_type,
     canonical_guardrail_type,
     canonical_model_name,
+    canonical_provider_name,
     detect_runtime_environment,
     load_or_create_machine_id,
     maybe_emit_first_run_notice,
@@ -138,7 +139,7 @@ def collect_gateway_feature_snapshot(
 ) -> GatewayFeatureSnapshot:
     environ: Final = os.environ if env is None else env
     model_strings: Final = _extract_model_strings(model_list)
-    providers: Final = frozenset(m.split("/", 1)[0].lower()[:64] for m in model_strings if "/" in m)
+    providers: Final = frozenset(canonical_provider_name(m.split("/", 1)[0]) for m in model_strings if "/" in m)
     models: Final = frozenset(canonical_model_name(m, known_models) for m in model_strings)
     cb_types: Final = frozenset(
         canonical_callback_type(cb if isinstance(cb, str) else type(cb).__name__) for cb in callbacks

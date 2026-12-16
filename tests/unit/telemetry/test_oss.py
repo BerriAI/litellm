@@ -10,6 +10,7 @@ from litellm.telemetry.oss import (
     canonical_callback_type,
     canonical_guardrail_type,
     canonical_model_name,
+    canonical_provider_name,
     detect_runtime_environment,
     load_or_create_machine_id,
     maybe_emit_first_run_notice,
@@ -26,6 +27,7 @@ from litellm.telemetry.oss import (
         ({}, True, False),
         ({"LITELLM_LICENSE": "ent-license-token"}, False, False),
         ({"LITELLM_AIRGAPPED": "true"}, False, False),
+        ({"LITELLM_OFFLINE_MODE": "true"}, False, False),
         ({"DO_NOT_TRACK": "1"}, False, False),
         ({"DO_NOT_TRACK": "true"}, False, False),
         ({"LITELLM_TELEMETRY": "false"}, False, False),
@@ -47,6 +49,7 @@ def test_oss_telemetry_enabled_honors_enterprise_and_opt_out_env(
     [
         ({}, True),
         ({"LITELLM_LICENSE": "ent-license-token"}, False),
+        ({"LITELLM_OFFLINE_MODE": "true"}, False),
         ({"DO_NOT_TRACK": "1"}, False),
         ({"LITELLM_TELEMETRY": "false"}, False),
         ({"LITELLM_TELEMETRY_DISABLED": "true"}, False),
@@ -91,7 +94,10 @@ def test_canonical_sanitizers_bucket_unknown_names_to_custom() -> None:
     known = {"gpt-4o": {}, "anthropic/claude-3-5-sonnet": {}}
     assert canonical_model_name("gpt-4o", known) == "gpt-4o"
     assert canonical_model_name("openai/gpt-4o", known) == "openai/gpt-4o"
+    assert canonical_model_name("acme-internal/gpt-4o", known) == "custom"
     assert canonical_model_name("internal/fine-tuned-v3", known) == "custom"
+    assert canonical_provider_name("openai") == "openai"
+    assert canonical_provider_name("acme-internal") == "custom"
 
 
 def test_builtin_known_models_excludes_private_models() -> None:

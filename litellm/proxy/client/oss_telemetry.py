@@ -45,6 +45,8 @@ def cli_telemetry_enabled(env: Mapping[str, str] | None = None) -> bool:
         return False
     if _is_truthy(environ.get("LITELLM_AIRGAPPED")):
         return False
+    if _is_truthy(environ.get("LITELLM_OFFLINE_MODE")):
+        return False
     if _is_truthy(environ.get("DO_NOT_TRACK")):
         return False
     if _is_truthy(environ.get("LITELLM_TELEMETRY_DISABLED")):
