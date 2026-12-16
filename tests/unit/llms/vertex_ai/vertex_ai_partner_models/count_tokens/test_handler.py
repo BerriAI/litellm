@@ -2,7 +2,7 @@ import asyncio
 import itertools
 import json
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Final, Literal
 
 import httpx
@@ -10,6 +10,7 @@ import pytest
 from pydantic import JsonValue, TypeAdapter
 
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.vertex_ai.vertex_ai_partner_models.count_tokens.handler import (
     CountTokensEndpoints,
     count_input_tokens,
@@ -108,6 +109,7 @@ _FAILED_INFERENCE_STATUSES: Final = {"fail": 503, "throttle": 429, "unauthorized
 _BODY: Final = TypeAdapter(dict[str, JsonValue])
 _TOOLS: Final = TypeAdapter(list[dict[str, JsonValue]])
 _JSON_LIST: Final = TypeAdapter(list[JsonValue])
+_VERTEX_ERROR: Final = TypeAdapter(dict[str, dict[str, str]])
 _MESSAGES: Final = TypeAdapter(list[dict[str, JsonValue]])
 _REPLAYED_SEARCH: Final = [
     {"role": "user", "content": "Who won the match last night?"},
@@ -193,10 +195,11 @@ class FakeVertexClaude:
         self.inference_faults: Final = inference_faults
         self.held_inference_released: Final = asyncio.Event()
         self.inference_models: tuple[str, ...] = ()
+        self.client: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=httpx.MockTransport(self._answer)))
 
-    async def post(self, url: str, *, json: object, headers: Mapping[str, str], timeout: float) -> httpx.Response:
-        request: Final = httpx.Request("POST", url)
-        body: Final = _BODY.validate_python(json)
+    async def _answer(self, request: httpx.Request) -> httpx.Response:
+        url: Final = str(request.url)
+        body: Final = _BODY.validate_python(json.loads(request.content))
         if url.endswith("/count-tokens:rawPredict"):
             refusal: Final = _count_refusal(body)
             if refusal is not None:
@@ -225,7 +228,7 @@ async def _count(
     clock: Callable[[], float] = time.monotonic,
 ) -> int:
     return await count_input_tokens(
-        client=vertex,
+        client=vertex.client,
         endpoints=CountTokensEndpoints(
             count_url="https://vertex.test/v1/publishers/anthropic/models/count-tokens:rawPredict",
             inference_url=f"https://vertex.test/v1/publishers/anthropic/models/{model}:rawPredict",
@@ -309,16 +312,22 @@ async def test_count_without_a_server_tool_bills_no_inference() -> None:
     assert vertex.inference_models == ()
 
 
+async def _refusal(count: Awaitable[int]) -> tuple[int, str]:
+    with pytest.raises(httpx.HTTPStatusError) as refused:
+        await count
+    return refused.value.response.status_code, _VERTEX_ERROR.validate_json(refused.value.response.text)["error"]["message"]
+
+
 async def test_count_surfaces_the_vertex_refusal_of_a_malformed_tool_beside_web_search() -> None:
     body: Final = {"messages": _PROMPT, "tools": [_WEB_SEARCH, "get_weather"]}
-    with pytest.raises(ValueError, match=r"status 400.*valid dictionary"):
-        await _count(FakeVertexClaude(), "claude-haiku-5-5", body, InMemoryCache())
+    status_code, message = await _refusal(_count(FakeVertexClaude(), "claude-haiku-5-5", body, InMemoryCache()))
+    assert (status_code, "valid dictionary" in message) == (400, True)
 
 
 async def test_count_surfaces_the_vertex_refusal_of_only_deferred_tools_like_inference() -> None:
     body: Final = {"messages": _PROMPT, "tools": [{**_WEATHER, "defer_loading": True}, _DEFERRED_WEB_SEARCH]}
-    with pytest.raises(ValueError, match=r"status 400.*cannot be deferred"):
-        await _count(FakeVertexClaude(), "claude-haiku-5-5", body, InMemoryCache())
+    status_code, message = await _refusal(_count(FakeVertexClaude(), "claude-haiku-5-5", body, InMemoryCache()))
+    assert (status_code, "cannot be deferred" in message) == (400, True)
 
 
 async def test_deferred_and_loaded_web_search_are_each_probed() -> None:
@@ -349,8 +358,10 @@ async def test_a_probe_that_failed_for_a_passing_reason_is_run_again_on_the_next
     vertex: Final = FakeVertexClaude(inference_faults=(fault,))
     cache: Final = InMemoryCache()
     body: Final = {"messages": _PROMPT, "tools": [_WEB_SEARCH]}
-    with pytest.raises(ValueError, match=f"status {_FAILED_INFERENCE_STATUSES[fault]}"):
-        await _count(vertex, "claude-haiku-5-5", body, cache)
+    assert await _refusal(_count(vertex, "claude-haiku-5-5", body, cache)) == (
+        _FAILED_INFERENCE_STATUSES[fault],
+        fault,
+    )
     assert await _count(vertex, "claude-haiku-5-5", body, cache) == _input_tokens("claude-haiku-5-5", body)
     assert vertex.inference_models == ("claude-haiku-5-5", "claude-haiku-5-5")
 
@@ -362,10 +373,10 @@ async def test_a_refused_probe_answers_every_count_for_five_minutes_before_it_is
     vertex: Final = FakeVertexClaude(inference_faults=("refuse", "refuse"))
     cache: Final = InMemoryCache()
     body: Final = {"messages": _PROMPT, "tools": [_WEB_SEARCH]}
-    with pytest.raises(ValueError, match=r"status 400: .*refuse"):
-        await _count(vertex, "claude-haiku-5-5", body, cache, clock=lambda: 1000.0)
-    with pytest.raises(ValueError, match=r"status 400: .*refuse"):
-        await _count(vertex, "claude-haiku-5-5", body, cache, clock=lambda: 1000.0 + seconds_later)
+    assert await _refusal(_count(vertex, "claude-haiku-5-5", body, cache, clock=lambda: 1000.0)) == (400, "refuse")
+    assert await _refusal(
+        _count(vertex, "claude-haiku-5-5", body, cache, clock=lambda: 1000.0 + seconds_later)
+    ) == (400, "refuse")
     assert len(vertex.inference_models) == probes
 
 

@@ -190,10 +190,12 @@ class _ServerToolCost:
         return self.overhead - self.stand_in_name_cost if forced else self.overhead
 
 
-class _VertexStatusError(ValueError):
-    def __init__(self, status_code: int, text: str) -> None:
-        super().__init__(f"Token counting request failed with status {status_code}: {text}")
-        self.lasting = 400 <= status_code < 500 and status_code not in _RETRYABLE_CLIENT_ERROR_STATUSES
+def _is_lasting_refusal(error: BaseException) -> bool:
+    return (
+        isinstance(error, httpx.HTTPStatusError)
+        and 400 <= error.response.status_code < 500
+        and error.response.status_code not in _RETRYABLE_CLIENT_ERROR_STATUSES
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,11 +209,7 @@ class _ServerToolCostProbe:
         if self.task.cancelled():
             return False
         error: Final = self.task.exception()
-        return error is None or (
-            isinstance(error, _VertexStatusError)
-            and error.lasting
-            and now - self.started_at < _PROBE_REFUSAL_TTL_SECONDS
-        )
+        return error is None or (_is_lasting_refusal(error) and now - self.started_at < _PROBE_REFUSAL_TTL_SECONDS)
 
 
 class _CountTokensResponse(BaseModel):
@@ -309,8 +307,6 @@ def _with_server_tool_stand_ins(
 
 async def _posted_json(client: JsonPoster, url: str, headers: Mapping[str, str], body: Mapping[str, object]) -> object:
     response: Final = await client.post(url, json=dict(body), headers=headers, timeout=_COUNT_TOKENS_TIMEOUT_SECONDS)
-    if response.status_code != 200:
-        raise _VertexStatusError(response.status_code, response.text)
     return _DECODED_JSON.validate_python(response.json())
 
 
