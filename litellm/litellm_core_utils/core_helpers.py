@@ -1386,6 +1386,8 @@ def stamp_litellm_bill_on_usage(
             hidden_params[UPSTREAM_USAGE_COST]
             if UPSTREAM_USAGE_COST in hidden_params
             else provider_reported_usage_cost(usage, custom_llm_provider)
+            if custom_llm_provider == "empiriolabs"
+            else _numeric(getattr(usage, "cost", None))
         )
         hidden_params.update({"response_cost": bill, UPSTREAM_USAGE_COST: upstream})
     setattr(usage, "cost", bill)
