@@ -51,6 +51,8 @@ const SETTINGS: InternalUserSettings = {
     user_role: "internal_user",
     max_budget: 100,
     budget_duration: "30d",
+    tpm_limit: 2400,
+    rpm_limit: 60,
     max_parallel_requests: 5,
     models: ["gpt-5.2"],
     teams: [{ team_id: "team-alpha", max_budget_in_team: 25, user_role: "user" }],
@@ -62,6 +64,8 @@ const SAVED_BODY = {
   user_role: "internal_user",
   max_budget: 100,
   budget_duration: "30d",
+  tpm_limit: 2400,
+  rpm_limit: 60,
   max_parallel_requests: 5,
   models: ["gpt-5.2"],
   teams: [{ team_id: "team-alpha", max_budget_in_team: 25, user_role: "user" }],
@@ -117,6 +121,8 @@ describe("DefaultUserSettingsForm", () => {
 
     expect(await screen.findByText("Internal User")).toBeInTheDocument();
     expect(screen.getByText("100")).toBeInTheDocument();
+    expect(screen.getByText("2400")).toBeInTheDocument();
+    expect(screen.getByText("60")).toBeInTheDocument();
     expect(screen.getByText("5")).toBeInTheDocument();
     expect(screen.getByText("monthly")).toBeInTheDocument();
     expect(screen.getByText("gpt-5.2")).toBeInTheDocument();
@@ -208,6 +214,27 @@ describe("DefaultUserSettingsForm", () => {
     await user.click(await saveButton());
 
     await waitFor(() => expect(updateSettings).toHaveBeenCalledWith({ ...SAVED_BODY, max_parallel_requests: sent }));
+  });
+
+  it.each([
+    { typed: "5000", sent: 5000 },
+    { typed: "", sent: null },
+  ])("saves default TPM and RPM limits of '$typed' as $sent", async ({ typed, sent }) => {
+    const user = userEvent.setup();
+    const { updateSettings } = renderForm();
+
+    await enterEditMode(user);
+    const tpmLimit = screen.getByRole("spinbutton", { name: "TPM Limit" });
+    const rpmLimit = screen.getByRole("spinbutton", { name: "RPM Limit" });
+    expect(tpmLimit).toHaveValue(2400);
+    expect(rpmLimit).toHaveValue(60);
+    fireEvent.change(tpmLimit, { target: { value: typed } });
+    fireEvent.change(rpmLimit, { target: { value: typed } });
+    await user.click(await saveButton());
+
+    await waitFor(() =>
+      expect(updateSettings).toHaveBeenCalledWith({ ...SAVED_BODY, tpm_limit: sent, rpm_limit: sent }),
+    );
   });
 
   it("clears an emptied budget with null", async () => {
