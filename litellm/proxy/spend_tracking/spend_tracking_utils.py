@@ -1348,7 +1348,9 @@ def sanitize_error_information_for_spend_logs(
         provider_fields: Final[object] = _OBJECT_MAPPING.validate_python(sanitized).get("provider_specific_fields")
         if isinstance(provider_fields, Mapping):
             sanitized["provider_specific_fields"] = _map_nested_error_strings(
-                _OBJECT_MAPPING.validate_python(provider_fields), _redact_prompt_leaks_in_error_string
+                _OBJECT_MAPPING.validate_python(provider_fields),
+                _redact_prompt_leaks_in_error_string,
+                redacted_keys=_PROMPT_BEARING_PROVIDER_ERROR_KEYS,
             )
 
     sanitized = _sanitize_request_body_for_spend_logs_payload(sanitized)
@@ -1364,6 +1366,9 @@ _sanitize_error_information_for_spend_logs: Final = sanitize_error_information_f
 
 
 _REQUEST_METADATA_KEYS: Final = ("metadata", "litellm_metadata")
+_PROMPT_BEARING_PROVIDER_ERROR_KEYS: Final = frozenset(
+    {"input", "messages", "prompt", "input_value", "contents", "system", "instructions", "content"}
+)
 _OBJECT_MAPPING: Final = TypeAdapter(Mapping[object, object])
 _OBJECT_LIST: Final = TypeAdapter(list[object])
 _IP_ADDRESS_CHARACTERS: Final = "0123456789abcdefABCDEF.:"
@@ -1427,17 +1432,55 @@ def _masked_ip_text(text: str) -> str:
     )
 
 
-def _map_nested_error_strings(value: object, transform: Callable[[str], str]) -> object:
+def _map_nested_error_strings(
+    value: object,
+    transform: Callable[[str], str],
+    *,
+    redacted_keys: frozenset[str] = frozenset(),
+) -> object:
     if isinstance(value, str):
         return transform(value)
-    if isinstance(value, Mapping):
-        return {
-            key: _map_nested_error_strings(item, transform)
-            for key, item in _OBJECT_MAPPING.validate_python(value).items()
-        }
-    if isinstance(value, list):
-        return [_map_nested_error_strings(item, transform) for item in _OBJECT_LIST.validate_python(value)]
-    return value
+    if not isinstance(value, (Mapping, list)):
+        return value
+    root: Final[dict[object, object] | list[object]] = (  # mutable-ok: iterative tree copy avoids recursion limit
+        {} if isinstance(value, Mapping) else []
+    )
+    stack: Final[list[tuple[object, dict[object, object] | list[object]]]] = [  # mutable-ok: explicit DFS work stack
+        (value, root)
+    ]
+    while stack:
+        current, target = stack.pop()
+        if isinstance(current, Mapping) and isinstance(target, dict):
+            for key, item in _OBJECT_MAPPING.validate_python(current).items():
+                if isinstance(key, str) and key.lower() in redacted_keys:
+                    target[key] = REDACTED_BY_LITELM_STRING
+                elif isinstance(item, str):
+                    target[key] = transform(item)
+                elif isinstance(item, Mapping):
+                    child_dict: dict[object, object] = {}  # mutable-ok: populated iteratively from work stack
+                    target[key] = child_dict
+                    stack.append((_OBJECT_MAPPING.validate_python(item), child_dict))
+                elif isinstance(item, list):
+                    child_list: list[object] = []  # mutable-ok: populated iteratively from work stack
+                    target[key] = child_list
+                    stack.append((_OBJECT_LIST.validate_python(item), child_list))
+                else:
+                    target[key] = item
+        elif isinstance(current, list) and isinstance(target, list):
+            for item in _OBJECT_LIST.validate_python(current):
+                if isinstance(item, str):
+                    target.append(transform(item))
+                elif isinstance(item, Mapping):
+                    child_dict_item: dict[object, object] = {}  # mutable-ok: populated iteratively from work stack
+                    target.append(child_dict_item)
+                    stack.append((_OBJECT_MAPPING.validate_python(item), child_dict_item))
+                elif isinstance(item, list):
+                    child_list_item: list[object] = []  # mutable-ok: populated iteratively from work stack
+                    target.append(child_list_item)
+                    stack.append((_OBJECT_LIST.validate_python(item), child_list_item))
+                else:
+                    target.append(item)
+    return root
 
 
 def _error_information_without_ip_addresses(error_information: Mapping[object, object]) -> Mapping[object, object]:

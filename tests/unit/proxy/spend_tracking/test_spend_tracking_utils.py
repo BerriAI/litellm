@@ -9956,7 +9956,8 @@ def test_sanitize_error_information_preserves_and_scrubs_provider_specific_field
                 "code": "ContentFiltered",
                 "origin": "client 203.0.113.42 blocked",
                 "content_filter_result": {"jailbreak": {"filtered": True, "detected": True}},
-            }
+            },
+            "input": [{"content": "private user prompt"}],
         },
     }
     monkeypatch.setattr(proxy_server, "general_settings", {"disable_requester_ip_address_logging": True})
@@ -9973,3 +9974,4 @@ def test_sanitize_error_information_preserves_and_scrubs_provider_specific_field
     assert innererror["code"] == "ContentFiltered"
     assert innererror["content_filter_result"] == {"jailbreak": {"filtered": True, "detected": True}}
     assert "203.0.113.42" not in str(innererror["origin"])
+    assert provider_fields["input"] == "REDACTED_BY_LITELM"

@@ -110,7 +110,8 @@ describe("LogDetailContent", () => {
             status: "failure",
             error_information: {
               error_code: "400",
-              error_message: "The response was filtered due to the prompt triggering Azure OpenAI's content management policy.",
+              error_message:
+                "The response was filtered due to the prompt triggering Azure OpenAI's content management policy.",
               error_class: "ContentPolicyViolationError",
               provider_specific_fields: {
                 innererror: {
