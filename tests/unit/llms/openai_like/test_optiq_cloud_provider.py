@@ -18,7 +18,6 @@ OPTIQ_CLOUD_MODELS: Final = (
     "deepseek-v4.1-flash",
     "glm-5.3",
     "glm-5.3-flash",
-    "minimax-m3.1-flash",
 )
 
 WEATHER_TOOL: Final = {
