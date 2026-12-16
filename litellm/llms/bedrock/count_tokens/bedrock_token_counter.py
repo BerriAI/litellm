@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.factory import bedrock_tool_blocks
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import (
+    AnthropicModelInfo,
     context_management_betas,
     context_management_with_edits,
     without_unrendered_blocks,
@@ -48,7 +49,7 @@ from litellm.llms.bedrock.count_tokens.handler import (
 from litellm.llms.bedrock.count_tokens.mantle_handler import BedrockMantleCountTokensHandler
 from litellm.llms.bedrock_mantle.common_utils import is_mantle_claude_model
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.types.llms.anthropic import ANTHROPIC_EFFORT_BETA_HEADER, ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER
+from litellm.types.llms.anthropic import ANTHROPIC_EFFORT_BETA_HEADER
 from litellm.types.utils import (
     CountContextManagement,
     LiteLLMPydanticObjectBase,
@@ -76,6 +77,8 @@ _CONVERSE_FORCED_JSON_TOOL_CHOICE: Final[Mapping[str, JsonValue]] = MappingProxy
 )
 _CONVERSE_COUNTED_PARAMS: Final = ("response_format", "tool_choice", "reasoning_effort", "thinking", "output_config")
 _CONVERSE_COUNTED_FIELDS: Final = ("thinking", "output_config", "anthropic_beta")
+_RUNTIME_COUNTED_THINKING_KEYS: Final = frozenset({"type", "budget_tokens"})
+_RUNTIME_COUNTED_BETAS: Final = frozenset({ANTHROPIC_EFFORT_BETA_HEADER})
 
 
 class _CountTokensReply(LiteLLMPydanticObjectBase):
@@ -389,13 +392,23 @@ def _runtime_thinking(thinking: JsonValue) -> JsonValue:
         case {"type": "adaptive"}:
             return None
         case dict():
-            return {key: value for key, value in thinking.items() if key != "display"}
+            return {key: value for key, value in thinking.items() if key in _RUNTIME_COUNTED_THINKING_KEYS}
         case _:
             return thinking
 
 
+def _with_count_model_thinking(fields: Mapping[str, JsonValue], count_model: str) -> Mapping[str, JsonValue]:
+    match fields.get("thinking"):
+        case {"type": "between_tools"} if not AnthropicModelInfo.supports_model_capability(
+            count_model, "supports_between_tools_thinking", LlmProviders.BEDROCK.value
+        ):
+            return MappingProxyType({**fields, "thinking": {"type": "disabled"}})
+        case _:
+            return fields
+
+
 def _runtime_counted_fields(fields: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
-    betas: Final = tuple(beta for beta in _betas(fields) if beta != ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER)
+    betas: Final = tuple(beta for beta in _betas(fields) if beta in _RUNTIME_COUNTED_BETAS)
     thinking: Final = _runtime_thinking(fields.get("thinking"))
     output_config: Final = fields.get("output_config")
     kept_config: Final = (
@@ -672,7 +685,7 @@ class BedrockTokenCounter(BaseTokenCounter):
         counted_tools: Final = tools if translated is None else translated.tools
         counted_system: Final = system if translated is None else translated.system
 
-        runtime_fields: Final = _runtime_counted_fields(converse_fields)
+        runtime_fields: Final = _runtime_counted_fields(_with_count_model_thinking(converse_fields, resolved_model))
 
         def count_requests(sent_output: _ConverseStructuredOutput) -> _CountRequests:
             invoke_fields: Final = _with_merged_betas(
@@ -691,7 +704,12 @@ class BedrockTokenCounter(BaseTokenCounter):
             }
             return _CountRequests(
                 runtime=runtime_request,
-                mantle={**runtime_request, **_with_structured_output({**options, **converse_fields}, sent_output)},
+                mantle={
+                    **runtime_request,
+                    **_with_structured_output(
+                        _with_count_model_thinking({**options, **converse_fields}, resolved_model), sent_output
+                    ),
+                },
                 carries_fields=bool(invoke_fields),
             )
 

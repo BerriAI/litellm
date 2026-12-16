@@ -23,7 +23,10 @@ from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transform
 from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.anthropic.count_tokens.transformation import max_output_tokens
-from litellm.types.llms.anthropic import ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER
+from litellm.types.llms.anthropic import (
+    ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER,
+    ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER,
+)
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
     CountContextManagement,
@@ -1617,6 +1620,7 @@ _DEFS_SCHEMA: Final = {
 }
 _OPUS_4_1: Final = "us.anthropic.claude-opus-4-1-20250805-v1:0"
 _SONNET_5_5: Final = "us.anthropic.claude-sonnet-5-5"
+_OPUS_5_5: Final = "us.anthropic.claude-opus-5-5"
 _SONNET_4_5: Final = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
 _OPUS_4_5: Final = "us.anthropic.claude-opus-4-5-20251101-v1:0"
 _SONNET_4_6: Final = "us.anthropic.claude-sonnet-4-6"
@@ -2051,12 +2055,23 @@ async def test_claude_converse_messages_count_leaves_room_above_the_thinking_bud
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "thinking",
-    ({"type": "enabled", "budget_tokens": 1024, "display": "updates"}, {"type": "adaptive", "display": "updates"}),
-    ids=("enabled", "adaptive"),
+    ("thinking", "beta"),
+    (
+        ({"type": "enabled", "budget_tokens": 1024, "display": "updates"}, ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER),
+        ({"type": "adaptive", "display": "updates"}, ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER),
+        (
+            {"type": "enabled", "budget_tokens": 1024, "block_binding": {"prefix_mismatch_behavior": "error"}},
+            ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER,
+        ),
+        (
+            {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
+            ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER,
+        ),
+    ),
+    ids=("enabled_display", "adaptive_display", "enabled_block_binding", "adaptive_block_binding"),
 )
-async def test_claude_converse_messages_count_leaves_the_thinking_display_off_the_runtime_count(
-    thinking: dict[str, JsonValue],
+async def test_claude_converse_messages_count_leaves_the_thinking_controls_off_the_runtime_count(
+    thinking: dict[str, JsonValue], beta: str
 ) -> None:
     inference_body, counted_body = await _messages_inference_and_count_bodies(
         f"bedrock/converse/{_SONNET_4_6}", _SONNET_4_6, (200, {"inputTokens": 27}), None, {"thinking": thinking}
@@ -2065,13 +2080,32 @@ async def test_claude_converse_messages_count_leaves_the_thinking_display_off_th
     inference_thinking, _, inference_betas = _thinking_and_effort_sent(inference_body)
     counted_thinking, _, counted_betas = _thinking_and_effort_sent(counted_body)
     assert isinstance(inference_thinking, dict) and isinstance(inference_betas, list)
-    assert ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER in inference_betas
-    assert ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER not in (counted_betas if isinstance(counted_betas, list) else [])
+    assert beta in inference_betas
+    assert beta not in (counted_betas if isinstance(counted_betas, list) else [])
     assert counted_thinking == (
-        None
-        if inference_thinking.get("type") == "adaptive"
-        else {key: value for key, value in inference_thinking.items() if key != "display"}
+        None if inference_thinking.get("type") == "adaptive" else {"type": "enabled", "budget_tokens": 1024}
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("count_model", "counted_thinking"),
+    ((_OPUS_5_5, {"type": "disabled"}), (_SONNET_5_5, {"type": "between_tools"})),
+    ids=("count_model_without_between_tools", "count_model_with_between_tools"),
+)
+async def test_claude_converse_messages_count_sends_disabled_thinking_in_a_form_the_count_model_takes(
+    count_model: str, counted_thinking: dict[str, JsonValue]
+) -> None:
+    inference_body, counted_body = await _messages_inference_and_count_bodies(
+        f"bedrock/converse/{_SONNET_5_5}",
+        f"bedrock_mantle/{count_model}",
+        (200, {"inputTokens": 27}),
+        None,
+        {"thinking": {"type": "disabled"}},
+    )
+
+    assert _thinking_and_effort_sent(inference_body)[0] == {"type": "between_tools"}
+    assert _thinking_and_effort_sent(counted_body)[0] == counted_thinking
 
 
 def _unexpected_error(request: httpx.Request) -> httpx.Response:
