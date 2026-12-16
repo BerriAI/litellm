@@ -658,6 +658,44 @@ def test_builtin_detector_name_shared_with_a_bundled_file_keeps_the_builtin_dete
             assert _masked_types(runs, slack.guardrail) == {DETECTED_AS["aws"], "Slack Token"}, (call, runs)
 
 
+OWN_TOKENS: Final = {
+    "Own OpenAI Key": "ownkey_" + hashlib.sha256(b"own-openai").hexdigest()[:20],
+    "My Token": "mytok_" + hashlib.sha256(b"my-token").hexdigest()[:20],
+}
+
+
+def test_bundled_name_without_a_path_beside_an_own_file_defining_that_class_uses_the_own_class(
+    tmp_path: Path,
+) -> None:
+    plugin: Final = tmp_path / "own.py"
+    plugin.write_text(
+        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
+        "class OpenAIApiKeyDetector(RegexBasedDetector):\n    secret_type = 'Own OpenAI Key'\n"
+        "    denylist = (re.compile(r'ownkey_[0-9a-f]{20}'),)\n\n\n"
+        "class MyDetector(RegexBasedDetector):\n    secret_type = 'My Token'\n"
+        "    denylist = (re.compile(r'mytok_[0-9a-f]{20}'),)\n"
+    )
+    own: Final = Variant(
+        "hs-own",
+        {"plugins_used": [{"name": "OpenAIApiKeyDetector"}, {"name": "MyDetector", "path": f"file://{plugin}"}]},
+        frozenset(TOKENS),
+    )
+    calls: Final = _calls_carrying(own.guardrail, "\n".join(f"own {token}" for token in OWN_TOKENS.values()))
+    with tool_rig(tmp_path, _peer, configure=_configure((_guardrail(own, default_on=True),))) as rig:
+        rig.wire.drain()
+        responses: Final = _burst(rig.proxy, calls)
+        captured: Final = rig.wire.drain()
+        for call, response in zip(calls, responses):
+            assert response.status_code == 200 and "accepted" in response.text, (call, response.text)
+            attempts = _attempts(captured, call.marker)
+            assert len(attempts) == 1, (call, attempts)
+            sent = json.dumps(attempts[0])
+            assert not [kind for kind, token in OWN_TOKENS.items() if token in sent], (call, sent)
+        for call in calls:
+            runs = _guardrail_runs(_spend_row(rig, call.marker))
+            assert _masked_types(runs, own.guardrail) == OWN_TOKENS.keys(), (call, runs)
+
+
 PLAIN_NAME_PLUGINS: Final = {
     "plugins-used": Variant("hs-plain-names", {"plugins_used": ["AWSKeyDetector"]}, frozenset()),
     "plugins-used-and-removed": Variant(
