@@ -62,7 +62,8 @@ class AmazonMantleConfig(AmazonAnthropicClaudeConfig):
     def chat_uses_native_structured_output(
         self, model: str, request_params: Mapping[str, object], model_info: Mapping[str, object] | None
     ) -> bool:
-        return bedrock_takes_native_output(model, "bedrock_mantle", model_info)
+        provider: Final = "bedrock" if model.startswith("mantle/") else "bedrock_mantle"
+        return bedrock_takes_native_output(model, provider, model_info)
 
     def uses_native_structured_output_for_schema(
         self,

@@ -209,10 +209,15 @@ pub fn bedrock_model_capabilities(
 ) -> BedrockCapabilities {
     let model = bedrock_model(model);
     let probe = Probe::new(catalog, model, bedrock_model(model), BEDROCK, &|_| None);
-    let mapped = probe.factory(NATIVE_OUTPUT);
+    let base = match base_model.map(strip_bedrock_routing_prefix) {
+        Some(base) if is_bedrock_application_inference_profile_arn(model) => base,
+        _ => model,
+    };
+    let base_probe = Probe::new(catalog, base, bedrock_model(base), BEDROCK, &|_| None);
+    let mapped = base_probe.factory(NATIVE_OUTPUT);
     let opted_out = declared(NATIVE_OUTPUT) == Some(false)
         || declared(BEDROCK_NATIVE_OUTPUT).map_or_else(
-            || mapped_native_output_flag(catalog, model) == Some(false),
+            || mapped_native_output_flag(catalog, base) == Some(false),
             |opted_in| !opted_in,
         );
     BedrockCapabilities {
@@ -233,24 +238,17 @@ pub fn bedrock_model_capabilities(
             .unwrap_or_else(|| probe.supports(PER_TURN_CONTROL)),
         supports_per_turn_effort: declared(PER_TURN_EFFORT)
             .unwrap_or_else(|| probe.supports(PER_TURN_EFFORT)),
-        supports_server_side_fallback: declared(SERVER_SIDE_FALLBACK).unwrap_or_else(|| {
-            match base_model.map(strip_bedrock_routing_prefix) {
-                Some(base) if is_bedrock_application_inference_profile_arn(model) => {
-                    Probe::new(catalog, base, base, BEDROCK, &|_| None)
-                        .supports(SERVER_SIDE_FALLBACK)
-                }
-                _ => probe.supports(SERVER_SIDE_FALLBACK),
-            }
-        }),
+        supports_server_side_fallback: declared(SERVER_SIDE_FALLBACK)
+            .unwrap_or_else(|| base_probe.supports(SERVER_SIDE_FALLBACK)),
         native_output: NativeOutputSupport {
             enabled: declared(NATIVE_OUTPUT)
                 .unwrap_or_else(|| declared(BEDROCK_NATIVE_OUTPUT) != Some(false) && mapped),
             opt_in: declared(BEDROCK_NATIVE_OUTPUT)
-                .unwrap_or_else(|| probe.factory(BEDROCK_NATIVE_OUTPUT)),
+                .unwrap_or_else(|| base_probe.factory(BEDROCK_NATIVE_OUTPUT)),
             mapped,
             replaces_unforceable_tool: backstop(
                 catalog,
-                &probe.fallbacks,
+                &base_probe.fallbacks,
                 "supports_forced_tool_use",
             ) == Some(false)
                 && !opted_out,
@@ -906,6 +904,24 @@ mod tests {
             messages_route_capabilities(&bundled, profile, None, base_model, &|_| None)
                 .bedrock
                 .supports_server_side_fallback,
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::native_base(Some("bedrock/anthropic.claude-opus-5"), true)]
+    #[case::tool_base(Some("anthropic.claude-3-5-sonnet-20240620-v1:0"), false)]
+    #[case::no_base(None, false)]
+    fn native_output_reads_base_model_for_an_application_inference_profile(
+        bundled: Catalog,
+        #[case] base_model: Option<&str>,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            messages_route_capabilities(&bundled, APPLICATION, None, base_model, &|_| None)
+                .bedrock
+                .native_output
+                .enabled,
             expected
         );
     }

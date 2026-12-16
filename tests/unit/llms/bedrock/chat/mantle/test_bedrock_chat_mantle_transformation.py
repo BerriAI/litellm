@@ -283,6 +283,32 @@ def test_mantle_claude_that_cannot_force_a_tool_keeps_json_schema_on_the_json_to
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
+def test_both_mantle_routes_take_the_output_path_of_their_own_rows() -> None:
+    from litellm.llms.bedrock.chat.mantle.transformation import AmazonMantleConfig
+    from litellm.llms.bedrock_mantle.chat.claude_transformation import BedrockMantleClaudeChatConfig
+
+    model_ids: Final = tuple(
+        key.removeprefix("bedrock/mantle/")
+        for key in litellm.model_cost
+        if key.startswith("bedrock/mantle/anthropic.claude")
+        and f"bedrock_mantle/{key.removeprefix('bedrock/mantle/')}" in litellm.model_cost
+    )
+
+    def goes_native(config: AmazonMantleConfig, model: str) -> bool:
+        return config.chat_uses_native_structured_output(model, {}, None)
+
+    assert model_ids
+    assert [
+        model_id
+        for model_id in model_ids
+        if goes_native(AmazonMantleConfig(), f"mantle/{model_id}")
+        != goes_native(BedrockMantleClaudeChatConfig(), model_id)
+    ] == []
+    assert goes_native(AmazonMantleConfig(), "mantle/anthropic.claude-opus-5") is False
+    assert goes_native(AmazonMantleConfig(), "mantle/anthropic.claude-mythos-5") is True
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
 def test_mantle_uses_native_output_only_for_schemas_within_the_property_limit() -> None:
     from litellm.llms.bedrock_mantle.chat.claude_transformation import BedrockMantleClaudeChatConfig
 
