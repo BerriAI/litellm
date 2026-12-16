@@ -3457,6 +3457,21 @@ class TestCommonRequestProcessingHelpers:
         assert proxy_exception_from_http_exception(rejected, {}).param == answered_param
         assert sse_error_payload(rejected)[1]["param"] == answered_param
 
+    @pytest.mark.parametrize(
+        ("detail", "raised_status", "answered_status"),
+        [
+            ({"error": "capacity_exhausted", "message": "No deployments available for your team"}, 503, "503"),
+            ({"error": "tag_blocked", "message": "Not allowed to access model due to tags configuration"}, 403, "403"),
+            ({"error": "No deployments available for selected model"}, 503, "429"),
+        ],
+    )
+    async def test_http_exception_keeps_its_status_when_a_kind_carries_the_message(
+        self, detail: dict[str, str], raised_status: int, answered_status: str
+    ) -> None:
+        rejected: Final = HTTPException(status_code=raised_status, detail=detail)
+
+        assert proxy_exception_from_http_exception(rejected, {}).code == answered_status
+
     async def test_proxy_exception_from_route_error_helper(self) -> None:
         """The shared route error -> ProxyException conversion keeps the status an exception
         carries, never the OpenAI SDK's ``code`` field (``None`` on most litellm exceptions)."""

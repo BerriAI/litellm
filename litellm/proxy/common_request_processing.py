@@ -1237,13 +1237,14 @@ def serialize_http_exception_detail(
     error kind such as `{"error": "invalid_request"}` answers with the
     `message` beside it.
     """
+    kind_message: Final = _message_beside_kind(detail)
     if isinstance(detail, str):
         return detail, None
     if isinstance(detail, dict):
         err: Final = detail.get("error")
         msg: Final = detail.get("message")
         if isinstance(err, str):
-            return (msg if isinstance(msg, str) and msg.strip() and is_error_kind(err) else err), detail
+            return (kind_message or err), detail
         if isinstance(err, dict):
             nested_msg: Final = err.get("message")
             if isinstance(nested_msg, str):
@@ -1252,6 +1253,14 @@ def serialize_http_exception_detail(
             return msg, detail
         return json.dumps(detail, default=str), detail
     return str(detail), None
+
+
+def _message_beside_kind(detail: object) -> str | None:
+    match detail:
+        case {"error": str() as kind, "message": str() as message} if message.strip() and is_error_kind(kind):
+            return message
+        case _:
+            return None
 
 
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(strict=True))
@@ -1348,6 +1357,7 @@ def proxy_exception_from_http_exception(exc: StarletteHTTPException, headers: di
         code=error_status,
         provider_specific_fields=merged_fields,
         headers=under_caller_headers(relayable_headers(exc.headers or {}), headers),
+        keep_status=_message_beside_kind(raw_detail) is not None,
     )
 
 
