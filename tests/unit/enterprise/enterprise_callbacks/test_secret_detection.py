@@ -1408,7 +1408,10 @@ async def test_a_scan_waiting_for_another_config_runs_before_scans_that_arrive_a
     first: Final = request(busy_guardrail, "first")
     await asyncio.to_thread(first_scan_started.wait, 2)
     waiting: Final = request(other_config_guardrail, "other config")
-    while not secret_detection._scan_settings._turn.locked():  # pyright: ignore[reportPrivateUsage]  # only signal that the scan is waiting
+    while not (
+        secret_detection._scan_settings._turn.locked()  # pyright: ignore[reportPrivateUsage]  # only signal that the scan is waiting
+        or waiting.done()
+    ):
         await asyncio.sleep(0)
     later: Final = request(busy_guardrail, "later")
     for _ in range(100):
