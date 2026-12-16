@@ -1621,6 +1621,7 @@ _DEFS_SCHEMA: Final = {
 _OPUS_4_1: Final = "us.anthropic.claude-opus-4-1-20250805-v1:0"
 _SONNET_5_5: Final = "us.anthropic.claude-sonnet-5-5"
 _OPUS_5_5: Final = "us.anthropic.claude-opus-5-5"
+_HAIKU_5_5: Final = "us.anthropic.claude-haiku-5-5"
 _SONNET_4_5: Final = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
 _OPUS_4_5: Final = "us.anthropic.claude-opus-4-5-20251101-v1:0"
 _SONNET_4_6: Final = "us.anthropic.claude-sonnet-4-6"
@@ -2106,6 +2107,92 @@ async def test_claude_converse_messages_count_sends_disabled_thinking_in_a_form_
 
     assert _thinking_and_effort_sent(inference_body)[0] == {"type": "between_tools"}
     assert _thinking_and_effort_sent(counted_body)[0] == counted_thinking
+
+
+@pytest.mark.asyncio
+async def test_claude_converse_messages_count_keeps_between_tools_for_a_deployment_model_without_it() -> None:
+    inference_body, counted_body = await _messages_inference_and_count_bodies(
+        f"bedrock/converse/{_HAIKU_5_5}",
+        f"bedrock_mantle/{_OPUS_5_5}",
+        (200, {"inputTokens": 27}),
+        None,
+        {"thinking": {"type": "between_tools"}},
+    )
+
+    assert _thinking_and_effort_sent(counted_body)[0] == _thinking_and_effort_sent(inference_body)[0]
+
+
+def _as_counted_tool(tool: JsonValue) -> JsonValue:
+    match tool:
+        case {"toolSpec": {"name": name, "inputSchema": {"json": schema}, **spec}}:
+            return {"name": name, **spec, "input_schema": schema}
+        case _:
+            return tool
+
+
+def _tool_specs(body: Mapping[str, JsonValue]) -> list[JsonValue]:
+    match body:
+        case {"toolConfig": {"tools": list(tools)}}:
+            return [tool for tool in tools if isinstance(tool, dict) and "toolSpec" in tool]
+        case _:
+            return []
+
+
+def _computer_use_tools(body: Mapping[str, JsonValue]) -> list[JsonValue]:
+    match body:
+        case {"additionalModelRequestFields": {"tools": list(tools)}}:
+            return tools
+        case _:
+            return []
+
+
+def _tools_converse_sends(body: Mapping[str, JsonValue]) -> list[JsonValue]:
+    return [*map(_as_counted_tool, _tool_specs(body)), *_computer_use_tools(body)]
+
+
+_CLAUDE_CODE_STYLE_TOOLS: Final[tuple[dict[str, JsonValue], ...]] = (
+    {**_MESSAGES_WEATHER_TOOL, "eager_input_streaming": True, "cache_control": {"type": "ephemeral"}},
+    {"type": "computer_20251124", "name": "computer", "display_width_px": 1024, "display_height_px": 768},
+    {"type": "bash_20250124", "name": "bash"},
+    {
+        "name": "lookup",
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "strict": True,
+    },
+)
+
+
+@pytest.mark.asyncio
+async def test_claude_converse_messages_count_sends_the_tools_converse_inference_sends() -> None:
+    inference_body, counted_body = await _messages_inference_and_count_bodies(
+        f"bedrock/converse/{_SONNET_4_6}",
+        _SONNET_4_6,
+        (200, {"inputTokens": 27}),
+        None,
+        {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+        _CLAUDE_CODE_STYLE_TOOLS,
+    )
+
+    assert _sent_tools(counted_body) == _tools_converse_sends(inference_body)
+
+
+@pytest.mark.asyncio
+async def test_claude_converse_messages_count_sends_a_tool_converse_cannot_translate_as_the_client_sent_it() -> None:
+    tool: Final[dict[str, JsonValue]] = {"name": "lookup", "input_schema": None}
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 27}), mantle=(200, {"input_tokens": 27}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use=_SONNET_4_6,
+        messages=[{"role": "user", "content": "Weather in SF?"}],
+        contents=None,
+        deployment={"litellm_params": {**DEPLOYMENT["litellm_params"], "model": f"bedrock/converse/{_SONNET_4_6}"}},
+        request_model=_SONNET_4_6,
+        tools=[tool],
+        count_options={"thinking": {"type": "enabled", "budget_tokens": 1024}},
+    )
+
+    assert result is not None and result.total_tokens == 27
+    assert _sent_tools(_count_body(bedrock.requests[-1])) == [tool]
 
 
 def _unexpected_error(request: httpx.Request) -> httpx.Response:

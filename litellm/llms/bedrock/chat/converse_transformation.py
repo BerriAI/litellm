@@ -863,6 +863,34 @@ class AmazonConverseConfig(BaseConfig):
         )
         return request.get("additionalModelRequestFields", {})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # CommonRequestObject types the field as a bare dict
 
+    def tools_as_sent(
+        self,
+        tools: Sequence[Mapping[str, object]],
+        model: str,
+        deployment_model: str,
+        model_info: Mapping[str, object] | None,
+        litellm_params: Mapping[str, object],
+        drop_params: bool,
+    ) -> tuple[tuple[ToolBlock, ...], object]:
+        mapped: Final = self.map_openai_params(  # pyright: ignore[reportUnknownMemberType]  # map_openai_params types non_default_params as a bare dict
+            non_default_params={"tools": [dict(tool) for tool in tools]},
+            optional_params={},
+            model=model,
+            drop_params=drop_params,
+            model_info=model_info,
+        )
+        additional_request_params: Final[dict[str, object]] = {}  # mutable-ok: _process_tools_and_beta writes into it
+        tool_blocks, _ = self._process_tools_and_beta(
+            _tools_field(mapped.get("tools")),
+            model,
+            None,
+            additional_request_params,
+            litellm_params,
+            deployment_model,
+            model_info,
+        )
+        return tuple(tool_blocks), additional_request_params.get("tools", [])
+
     @staticmethod
     def _handle_orphaned_tool_blocks(
         messages: list[AllMessageValues], optional_params: dict[str, object], *, guards_tool_results: bool
