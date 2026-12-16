@@ -8,6 +8,7 @@ their respective publisher-specific count-tokens endpoints.
 
 import asyncio
 import hashlib
+import itertools
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -169,6 +170,7 @@ class _ServerTool:
     type: str
     name: str
     deferred: bool
+    index: int
 
     @property
     def stand_in_name(self) -> str:
@@ -181,6 +183,13 @@ class _ServerTool:
     @property
     def probed(self) -> Mapping[str, object]:
         return {"type": self.type, "name": self.name, **_defer_loading(self.deferred)}
+
+    def probe_tools(self, measured: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+        return (
+            *(_client_tool(f"{_PROBE_ANCHOR_NAME}_{position}", deferred=False) for position in range(self.index)),
+            measured,
+            _client_tool(_PROBE_ANCHOR_NAME, deferred=False),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,19 +249,19 @@ def _client_tool(name: str, deferred: bool) -> Mapping[str, object]:
     return {"name": name, "input_schema": {"type": "object"}, **_defer_loading(deferred)}
 
 
-def _server_tool(tool: object) -> _ServerTool | None:
+def _server_tool(index: int, tool: object) -> _ServerTool | None:
     if not isinstance(tool, dict):
         return None
     fields: Final = _JSON_OBJECT.validate_python(tool)
     tool_type: Final = fields.get("type")
     name: Final = fields.get("name")
     if isinstance(tool_type, str) and isinstance(name, str) and tool_type.startswith(_SERVER_TOOL_TYPE_PREFIX):
-        return _ServerTool(type=tool_type, name=name, deferred=fields.get("defer_loading") is True)
+        return _ServerTool(type=tool_type, name=name, deferred=fields.get("defer_loading") is True, index=index)
     return None
 
 
-def _stand_in_or_tool(tool: object) -> object:
-    server_tool: Final = _server_tool(tool)
+def _stand_in_or_tool(index: int, tool: object) -> object:
+    server_tool: Final = _server_tool(index, tool)
     return tool if server_tool is None else server_tool.stand_in
 
 
@@ -290,13 +299,13 @@ def _with_server_tool_stand_ins(
     if not isinstance(tools, list):
         return request_data, ()
     tool_list: Final = OBJECT_LIST_ADAPTER.validate_python(tools)
-    server_tools: Final = tuple(tool for tool in map(_server_tool, tool_list) if tool is not None)
+    server_tools: Final = tuple(tool for tool in itertools.starmap(_server_tool, enumerate(tool_list)) if tool)
     if not server_tools:
         return request_data, ()
     return (
         {
             **request_data,
-            "tools": [_stand_in_or_tool(tool) for tool in tool_list],
+            "tools": list(itertools.starmap(_stand_in_or_tool, enumerate(tool_list))),
             **(
                 {"tool_choice": _tool_choice_with_stand_in(request_data["tool_choice"], server_tools)}
                 if "tool_choice" in request_data
@@ -312,11 +321,11 @@ async def _posted_json(client: JsonPoster, url: str, headers: Mapping[str, str],
     return _DECODED_JSON.validate_python(response.json())
 
 
-def _count_probe(model: str, tool: Mapping[str, object]) -> Mapping[str, object]:
+def _count_probe(model: str, tools: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
     return {
         "model": model,
         "messages": list(_OVERHEAD_PROBE_MESSAGES),
-        "tools": [tool, _client_tool(_PROBE_ANCHOR_NAME, deferred=False)],
+        "tools": list(tools),
         "tool_choice": dict(_NO_TOOL_CHOICE),
     }
 
@@ -341,18 +350,26 @@ async def _measured_server_tool_cost(
         {
             "anthropic_version": _VERTEX_ANTHROPIC_VERSION,
             "messages": list(_OVERHEAD_PROBE_MESSAGES),
-            "tools": [tool.probed, _client_tool(_PROBE_ANCHOR_NAME, deferred=False)],
+            "tools": list(tool.probe_tools(tool.probed)),
             "tool_choice": dict(_NO_TOOL_CHOICE),
             "max_tokens": 1,
         },
     )
     stand_in_count, loaded_stand_in_count, loaded_same_name_count = await asyncio.gather(
-        _probed_input_tokens(client, endpoints.count_url, headers, _count_probe(model, tool.stand_in)),
         _probed_input_tokens(
-            client, endpoints.count_url, headers, _count_probe(model, _client_tool(tool.stand_in_name, deferred=False))
+            client, endpoints.count_url, headers, _count_probe(model, tool.probe_tools(tool.stand_in))
         ),
         _probed_input_tokens(
-            client, endpoints.count_url, headers, _count_probe(model, _client_tool(tool.name, deferred=False))
+            client,
+            endpoints.count_url,
+            headers,
+            _count_probe(model, tool.probe_tools(_client_tool(tool.stand_in_name, deferred=False))),
+        ),
+        _probed_input_tokens(
+            client,
+            endpoints.count_url,
+            headers,
+            _count_probe(model, tool.probe_tools(_client_tool(tool.name, deferred=False))),
         ),
     )
     return _ServerToolCost(
@@ -377,7 +394,7 @@ async def _server_tool_cost(
     if isinstance(measured, _ServerToolCost):
         return measured
     credential: Final = hashlib.sha256((credential_cache_identity(credentials) or "").encode()).hexdigest()
-    probe_key: Final = f"{measured_key}|{credential}"
+    probe_key: Final = f"{measured_key}|{tool.index}|{credential}"
     cached: Final = probes.get_cache(probe_key)
     probe: Final = (
         cached

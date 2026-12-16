@@ -367,10 +367,27 @@ async def test_count_surfaces_the_vertex_refusal_of_only_deferred_tools_like_inf
     assert (status_code, "cannot be deferred" in message) == (400, True)
 
 
-async def test_a_lone_web_search_tool_vertex_refuses_is_reported_at_the_index_the_caller_sent() -> None:
-    body: Final = {"messages": _PROMPT, "tools": [_UNRELEASED_WEB_SEARCH]}
-    status_code, message = await _refusal(_count(FakeVertexClaude(), "claude-haiku-5-5", body, _Caches()))
-    assert (status_code, message.split(":")[0]) == (400, "tools.0")
+async def test_a_web_search_tool_vertex_refuses_is_reported_at_the_index_each_caller_sent() -> None:
+    vertex: Final = FakeVertexClaude()
+    caches: Final = _Caches()
+    refusals: Final = [
+        await _refusal(_count(vertex, "claude-haiku-5-5", {"messages": _PROMPT, "tools": tools}, caches))
+        for tools in ([_UNRELEASED_WEB_SEARCH], [_WEATHER, _UNRELEASED_WEB_SEARCH])
+    ]
+    assert [(status_code, message.split(":")[0]) for status_code, message in refusals] == [
+        (400, "tools.0"),
+        (400, "tools.1"),
+    ]
+
+
+async def test_a_measurement_made_at_one_tool_position_serves_counts_at_another() -> None:
+    vertex: Final = FakeVertexClaude()
+    caches: Final = _Caches()
+    bodies: Final = [{"messages": _PROMPT, "tools": tools} for tools in ([_WEB_SEARCH], [_WEATHER, _WEB_SEARCH])]
+    assert [await _count(vertex, "claude-haiku-5-5", body, caches) for body in bodies] == [
+        _input_tokens("claude-haiku-5-5", body) for body in bodies
+    ]
+    assert vertex.inference_models == ("claude-haiku-5-5",)
 
 
 async def test_a_web_search_tool_inference_refuses_costs_one_count_and_one_inference_call() -> None:
