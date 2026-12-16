@@ -78,6 +78,7 @@ OPT_IN_MARKERS: Final = MappingProxyType(
         "sagemaker_nova": SAGEMAKER_NOVA_OPT_IN_ENV,
         "sagemaker_nova2_lite": SAGEMAKER_NOVA2_LITE_OPT_IN_ENV,
         "proxy_wide_config": PROXY_WIDE_CONFIG_OPT_IN_ENV,
+        "mcp_atlassian_pagination": "E2E_MCP_ATLASSIAN_TOOL_PAGES",
     }
 )
 
@@ -116,6 +117,7 @@ def pytest_configure(config: pytest.Config) -> None:
     if hosted == "1" and FIXTURE_MODE_RAW != "live":
         raise pytest.UsageError("Hosted MCP requires live mode")
     config.addinivalue_line("markers", "mcp_hosted: native sandbox read requiring E2E_MCP_HOSTED=1")
+    config.addinivalue_line("markers", "mcp_atlassian_pagination: needs a fresh, paginated Rovo reference catalog")
     config.addinivalue_line(
         "markers", "migration_startup: isolated container startup tests run by the migration CI workflow"
     )

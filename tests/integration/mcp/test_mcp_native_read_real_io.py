@@ -6,9 +6,17 @@ from threading import Event
 from typing import Final
 
 import pytest
-from e2e.mcp_native_read import CleanupError, Connection, DiscoveryError, InvocationError, ToolRequest, read_native
+from e2e.mcp_native_read import (
+    CleanupError,
+    Connection,
+    DiscoveryError,
+    InvocationError,
+    ToolRequest,
+    read_native,
+    reference_pages,
+)
 from integration._support.client import eventually
-from integration._support.mcp import JsonRpc, jsonrpc_reply, text_result
+from integration._support.mcp import JsonRpc, jsonrpc_error, jsonrpc_reply, paginated_mcp_peer, text_result
 from integration._support.wire import Reply, Request, wire_server
 from mcp.shared.exceptions import MCPError
 from mcp.types import TextContent
@@ -162,6 +170,165 @@ async def test_discovery_finishes_before_execution(duplicate: bool, delete_statu
         assert asyncio.all_tasks() == before
 
 
+@pytest.mark.asyncio
+async def test_reference_walks_session_bound_cursors_without_calling_a_tool() -> None:
+    with paginated_mcp_peer(page_size=1, total_tools=3, session_bound=True) as peer:
+        assert await reference_pages(peer.url, "reference-stub") == (("add0",), ("add1",), ("add2",))
+        methods: Final = tuple(Rpc.model_validate(event["body"]).method for event in peer.drain() if "body" in event)
+        assert tuple(method for method in methods if method.startswith("tools/")) == ("tools/list",) * 3
+
+
+@pytest.mark.parametrize(
+    "status,delete_status,reason",
+    [(200, 204, None), (403, 204, "access denied"), (503, 204, "unavailable"), (200, 500, "cleanup failed")],
+)
+@pytest.mark.asyncio
+async def test_reference_requires_successful_continuation_and_cleanup(
+    status: int, delete_status: int, reason: str | None
+) -> None:
+    def respond(request: Request) -> Reply:
+        if request.method != "POST":
+            return Reply(status=delete_status if request.method == "DELETE" else 405)
+        body: Final = Rpc.model_validate_json(request.body)
+        if body.id is None:
+            return Reply(status=202)
+        if body.method == "initialize":
+            return initialize(body)
+        if "cursor" not in body.params:
+            return jsonrpc_reply(body.id, {"tools": [{"name": "guide", "inputSchema": SCHEMA}], "nextCursor": "next"})
+        if status != 200:
+            return Reply(status=status)
+        return jsonrpc_reply(body.id, {"tools": [{"name": "read", "inputSchema": SCHEMA}]})
+
+    with wire_server(respond, keep_alive=True) as wire:
+        if reason is None:
+            assert await reference_pages(wire.url, "reference-stub") == (("guide",), ("read",))
+        else:
+            with pytest.raises(DiscoveryError, match=reason):
+                await reference_pages(wire.url, "reference-stub")
+        traffic: Final = wire.drain()
+        posts: Final = tuple(Rpc.model_validate_json(item.body) for item in traffic if item.method == "POST")
+        assert [body.method for body in posts if body.method.startswith("tools/")] == ["tools/list", "tools/list"]
+        assert [item.headers["mcp-session-id"] for item in traffic if item.method == "DELETE"] == ["owned"]
+
+
+@pytest.mark.parametrize(
+    "pages,reason",
+    [
+        pytest.param((("guide",), ("read",), ("other",)), None, id="complete"),
+        pytest.param((("guide",), ("read", "other")), "incomplete tool result", id="unfinished-call"),
+        pytest.param((("other", "guide"), ("read",)), None, id="reordered"),
+        pytest.param(((), ("guide", "read", "other")), "first page", id="empty-first-page"),
+        pytest.param((("guide", "read", "other"),), "first page", id="unpaginated"),
+        pytest.param((("guide", "read"), ("other",)), "first page", id="early-target"),
+        pytest.param((("guide",), ("read",)), "catalog", id="truncated-after-target"),
+        pytest.param((("guide",), ("read", "wrong")), "catalog", id="wrong-tool"),
+        pytest.param((("guide",), ("read", "guide", "other")), "catalog", id="duplicate-across-pages"),
+        pytest.param((("guide",), ("read", "other", "extra")), "catalog", id="extra-tool"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_later_page_read_requires_the_complete_catalog(
+    pages: tuple[tuple[str, ...], ...], reason: str | None
+) -> None:
+    def respond(request: Request) -> Reply:
+        if request.method != "POST":
+            return Reply(status=204 if request.method == "DELETE" else 405)
+        body: Final = Rpc.model_validate_json(request.body)
+        if body.id is None:
+            return Reply(status=202)
+        if body.method == "initialize":
+            return initialize(body)
+        if body.method == "tools/list":
+            index: Final = int(str(body.params.get("cursor", "0")))
+            tools: Final = [{"name": f"a-{name}", "inputSchema": SCHEMA} for name in pages[index]]
+            following: Final = {"nextCursor": str(index + 1)} if index + 1 < len(pages) else {}
+            meta: Final = {"litellm.ai/server_outcomes": {"a": {"status": "ok", "tool_count": len(tools)}}}
+            return jsonrpc_reply(body.id, {"tools": tools, "_meta": meta, **following})
+        result: Final = text_result("private marker")
+        if reason == "incomplete tool result":
+            return jsonrpc_reply(body.id, {**result, "resultType": "input_required"})
+        return jsonrpc_reply(body.id, result)
+
+    with wire_server(respond, keep_alive=True) as wire:
+        connection: Final = Connection(wire.url, "a", "test-key")
+        request: Final = replace(
+            READ, strict_result=True, later_page_catalog=frozenset(("a-guide", "a-read", "a-other"))
+        )
+        if reason == "incomplete tool result":
+            with pytest.raises(InvocationError, match=reason):
+                await read_native(connection, request)
+        elif reason is not None:
+            with pytest.raises(DiscoveryError, match=reason):
+                await read_native(connection, request)
+        else:
+            result: Final = await read_native(connection, request)
+            assert result.content == [TextContent(type="text", text="private marker")]
+        traffic: Final = wire.drain()
+        posts: Final = tuple(item for item in traffic if item.method == "POST")
+        assert {item.headers.get("mcp-session-id") for item in posts[1:]} == {"owned"}
+        bodies: Final = tuple(Rpc.model_validate_json(item.body) for item in posts)
+        calls: Final = [body.params for body in bodies if body.method == "tools/call"]
+        should_call: Final = reason in (None, "incomplete tool result")
+        assert calls == ([{"name": "a-read", "arguments": {"id": "issue"}}] if should_call else [])
+        if should_call:
+            assert [body.method for body in bodies if body.method.startswith("tools/")] == [
+                *(["tools/list"] * len(pages)),
+                "tools/call",
+            ]
+        assert sum(item.method == "DELETE" for item in traffic) == 1
+
+
+@pytest.mark.parametrize(
+    "failure", ["stale-cursor", "repeat-cursor", "partial", "input-required", "missing-count", "wrong-count"]
+)
+@pytest.mark.asyncio
+async def test_failed_continuation_after_matching_all_tools_prevents_the_read(failure: str) -> None:
+    def respond(request: Request) -> Reply:
+        if request.method != "POST":
+            return Reply(status=204 if request.method == "DELETE" else 405)
+        body: Final = Rpc.model_validate_json(request.body)
+        if body.id is None:
+            return Reply(status=202)
+        if body.method == "initialize":
+            return initialize(body)
+        if body.method != "tools/list":
+            return jsonrpc_reply(body.id, text_result("unexpected execution"))
+        if "cursor" not in body.params:
+            return jsonrpc_reply(body.id, {"tools": [{"name": "a-guide", "inputSchema": SCHEMA}], "nextCursor": "next"})
+        if body.params["cursor"] == "next":
+            return jsonrpc_reply(body.id, {"tools": [{"name": "a-read", "inputSchema": SCHEMA}], "nextCursor": "last"})
+        if failure == "stale-cursor":
+            return jsonrpc_error(body.id, -32602, "Stale pagination cursor for this session")
+        if failure == "repeat-cursor":
+            return jsonrpc_reply(body.id, {"tools": [], "nextCursor": "next"})
+        if failure == "input-required":
+            return jsonrpc_reply(body.id, {"tools": [], "resultType": "input_required"})
+        outcome: Final[JsonRpc] = {
+            "partial": {"status": "internal"},
+            "missing-count": {"status": "ok"},
+            "wrong-count": {"status": "ok", "tool_count": 1},
+        }[failure]
+        meta: Final = {"litellm.ai/server_outcomes": {"a": outcome}}
+        return jsonrpc_reply(body.id, {"tools": [], "_meta": meta})
+
+    with wire_server(respond, keep_alive=True) as wire:
+        request: Final = replace(READ, later_page_catalog=frozenset(("a-guide", "a-read")))
+        if failure == "stale-cursor":
+            with pytest.raises(MCPError) as error:
+                await read_native(Connection(wire.url, "a", "test-key"), request)
+            assert error.value.code == -32602
+        else:
+            reason: Final = "invalid cursor" if failure == "repeat-cursor" else "incomplete listing"
+            with pytest.raises(DiscoveryError, match=reason):
+                await read_native(Connection(wire.url, "a", "test-key"), request)
+        traffic: Final = wire.drain()
+        bodies: Final = tuple(Rpc.model_validate_json(item.body) for item in traffic if item.method == "POST")
+        assert [body.params.get("cursor") for body in bodies if body.method == "tools/list"] == [None, "next", "last"]
+        assert all(body.method != "tools/call" for body in bodies)
+        assert sum(item.method == "DELETE" for item in traffic) == 1
+
+
 @pytest.mark.parametrize(
     "case,reason",
     [
@@ -227,8 +394,9 @@ async def test_initialization_rejection_releases_connection() -> None:
         assert asyncio.all_tasks() == before
 
 
+@pytest.mark.parametrize("catalog", [None, frozenset(("a-guide", "a-read"))], ids=["ordinary", "later-page"])
 @pytest.mark.asyncio
-async def test_two_pages_share_one_read_deadline() -> None:
+async def test_two_pages_share_one_read_deadline(catalog: frozenset[str] | None) -> None:
     loop: Final = asyncio.get_running_loop()
     first_release: Final = Event()
     second_release: Final = Event()
@@ -246,7 +414,9 @@ async def test_two_pages_share_one_read_deadline() -> None:
             release: Final = first_release if first else second_release
             loop.call_soon_threadsafe(loop.call_later, 2, release.set)
             page: Final[JsonRpc] = (
-                {"tools": [], "nextCursor": "next"} if first else {"tools": [{"name": "a-read", "inputSchema": SCHEMA}]}
+                {"tools": [{"name": "a-guide", "inputSchema": SCHEMA}], "nextCursor": "next"}
+                if first
+                else {"tools": [{"name": "a-read", "inputSchema": SCHEMA}]}
             )
             reply: Final = jsonrpc_reply(body.id, page)
             return replace(reply, chunks=(reply.body,), gate_before_first=release)
@@ -256,7 +426,9 @@ async def test_two_pages_share_one_read_deadline() -> None:
         before: Final = asyncio.all_tasks()
         try:
             with pytest.raises(TimeoutError):
-                await read_native(Connection(wire.url, "a", "test-key"), READ, timeout=3)
+                await read_native(
+                    Connection(wire.url, "a", "test-key"), replace(READ, later_page_catalog=catalog), timeout=3
+                )
             assert not second_release.is_set()
         finally:
             first_release.set()

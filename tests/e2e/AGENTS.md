@@ -73,6 +73,14 @@ For GitHub, supply `E2E_MCP_GITHUB_` variables ending in `KEY`, `SERVER_ID`, `AL
 
 For Notion, supply `E2E_MCP_NOTION_` variables ending in `KEY`, `SERVER_ID`, `ALIAS`, `PAGE_ID`, and `PARAGRAPH_MARKER`. Use a lowercase page ID and seed one plain-text body paragraph with the marker. Keep the marker out of the title and request. The `notion-fetch` name, `id` argument, and text envelope still need verification in the approved sandbox.
 
+For Atlassian Rovo, set `E2E_MCP_ATLASSIAN_KEY` to a LiteLLM member key. Set the matching `E2E_MCP_ATLASSIAN_SERVER_ID` and `E2E_MCP_ATLASSIAN_ALIAS`. From an independent Jira read, set `E2E_MCP_ATLASSIAN_CLOUD_ID` to the lowercase cloud UUID, `E2E_MCP_ATLASSIAN_ISSUE_KEY` to the canonical key, and `E2E_MCP_ATLASSIAN_SUMMARY_MARKER` to the exact summary. The test checks the site in Jira's `https://api.atlassian.com/ex/jira/<cloud ID>/` issue URL. It never edits Jira. Keep both live checks out of CI.
+
+The ordinary read can pass with one page. Run it with `E2E_MCP_HOSTED=1 E2E_FIXTURE_MODE=live python -m pytest --reruns 0 tests/e2e/mcp/test_atlassian_native_e2e.py::test_atlassian_native_read`.
+
+For pagination, use a separate read-only sandbox connection to [Rovo's flat catalog](https://developer.atlassian.com/cloud/rovo-mcp/guides/supported-tools/) at `https://mcp.atlassian.com/v2/mcp?tools=all`. Use a service account with `read:jira:agent-interface`. Grant the member the same read-only catalog the account sees. On gateways with [session retention](https://github.com/BerriAI/litellm/pull/57828), configure `LITELLM_SALT_KEY` and include the server ID or name in `LITELLM_MCP_SESSION_BOUND_LISTING_SERVERS` on every worker.
+
+On the trusted setup host only, bind `ATLASSIAN_QA` to the gateway's upstream token. From the repo root, run `PYTHONPATH=tests/e2e E2E_MCP_HOSTED=1 E2E_FIXTURE_MODE=live python tests/e2e/mcp/run_atlassian_pagination.py`. The runner lists Rovo directly and removes the token before it starts pytest. It supplies `E2E_MCP_ATLASSIAN_TOOL_PAGES` for that run only. Do not set it by hand. Both listings must put `getJiraIssue` after page one and agree on every tool before the member calls it. A one-page catalog cannot prove pagination.
+
 Run `pytest tests/e2e/mcp -m mcp_hosted --reruns 0` with every hosted fixture configured. A matching read proves gateway delivery. Fresh consent and upstream execution need separate observations.
 
 ## Codex compatibility table

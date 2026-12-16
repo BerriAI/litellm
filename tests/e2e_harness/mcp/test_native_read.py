@@ -80,6 +80,14 @@ def test_last_allowed_page_must_be_terminal() -> None:
         asyncio.run(discover(Pages(iter((*prefix, page("another")))), "a-read", ToolRequest("read", {"id": "issue"})))
 
 
+def test_incomplete_result_after_the_last_expected_tool_blocks_the_read() -> None:
+    first: Final = ListToolsResult(tools=[Tool(name="a-guide", input_schema={})], next_cursor="next")
+    last: Final = ListToolsResult(tools=[], result_type="input_required")
+    request: Final = ToolRequest("read", {"id": "issue"}, later_page_catalog=frozenset(("a-guide", "a-read")))
+    with pytest.raises(DiscoveryError, match="incomplete listing"):
+        asyncio.run(discover(Pages(iter((first, page("last"), last))), "a-read", request))
+
+
 def test_supplied_optional_arguments_still_require_matching_schema() -> None:
     request: Final = ToolRequest("read", {"id": "issue", "optional": "value"}, optional=frozenset(("optional",)))
     with pytest.raises(DiscoveryError, match="changed argument type"):
