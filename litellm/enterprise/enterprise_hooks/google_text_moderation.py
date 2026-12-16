@@ -21,13 +21,11 @@ from litellm.proxy.guardrails._content_utils import (
 )
 from litellm.types.utils import CallTypesLiteral
 
-_THRESHOLD_VALUE: Final = TypeAdapter(float | None)
+_THRESHOLD_VALUE: Final = TypeAdapter[float | None](float | None)
 
 
-def _confidence_threshold(category_name: str) -> float:
-    category_threshold: Final = _THRESHOLD_VALUE.validate_python(
-        getattr(litellm, f"{category_name}_confidence_threshold", None)
-    )
+def _confidence_threshold(setting: str) -> float:
+    category_threshold: Final = _THRESHOLD_VALUE.validate_python(getattr(litellm, setting, None))
     if category_threshold is not None:
         return category_threshold
     return litellm.google_moderation_confidence_threshold or 0.8
@@ -91,7 +89,7 @@ class ENTERPRISE_GoogleTextModeration(CustomLogger):
                 category_name = category_name.replace(
                     " ", "_"
                 )  # e.g. go from 'Firearms & Weapons' to 'firearms_and_weapons'
-                if category.confidence > _confidence_threshold(category_name):
+                if category.confidence > _confidence_threshold(f"{category_name}_confidence_threshold"):
                     raise HTTPException(
                         status_code=400,
                         detail={
