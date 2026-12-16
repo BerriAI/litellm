@@ -323,21 +323,19 @@ class SamplingProvider:
         hold: Final = b"hold" in request.body
         if hold:
             self.held.set()
-        return Reply(
-            body=json.dumps(
-                {
-                    "id": "sampled",
-                    "object": "chat.completion",
-                    "created": 1,
-                    "model": SAMPLING_MODEL,
-                    "choices": [
-                        {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
-                    ],
-                    "usage": {"prompt_tokens": 40_000, "completion_tokens": 60_000, "total_tokens": SAMPLED_TOKENS},
-                }
-            ).encode(),
-            gate_before_first=self.release if hold else None,
-        )
+        body: Final = json.dumps(
+            {
+                "id": "sampled",
+                "object": "chat.completion",
+                "created": 1,
+                "model": SAMPLING_MODEL,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 40_000, "completion_tokens": 60_000, "total_tokens": SAMPLED_TOKENS},
+            }
+        ).encode()
+        if hold:
+            return Reply(body=body, chunks=(body,), gate_before_first=self.release)
+        return Reply(body=body)
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,9 +434,11 @@ def test_sampling_tool_call_runs_on_its_own_slot_at_one_parallel_request(
             eventually(lambda: sampling_rig.provider.held.is_set() or running.done(), bool, seconds=30)
             assert sampling_rig.provider.held.is_set(), running.result().text
             overlapping: Final = sampling_rig.chat(key)
+            overlapped: Final = not running.done()
         finally:
             sampling_rig.provider.release.set()
         finished: Final = running.result()
+    assert overlapped, finished.text
     assert _sampled(finished), finished.text
     assert overlapping.status_code == 429, overlapping.text
     assert "max_parallel_requests" in overlapping.text
