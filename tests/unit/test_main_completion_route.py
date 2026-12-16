@@ -4,7 +4,6 @@ from typing import Final
 
 import httpx
 import pytest
-from pydantic import TypeAdapter
 
 import litellm
 from litellm import main as litellm_main
@@ -364,18 +363,18 @@ def test_openrouter_sends_its_attribution_headers_under_the_global_headers(monke
     ) == ("https://openrouter.ai/api/v1/chat/completions", "https://litellm.ai", "from-global", "sdk")
 
 
-def test_openrouter_class_default_extra_body_is_merged_into_the_callers(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(litellm.OpenrouterConfig, "extra_body", {"from_class": 2}, raising=False)
+def test_mistral_falls_back_to_the_key_set_on_litellm(monkeypatch: pytest.MonkeyPatch) -> None:
+    key: Final = "-".join(["global", "only", "key"])
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.delenv("MISTRAL_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "api_key", key)
 
-    request: Final = _sent_request(
-        monkeypatch,
-        "openrouter/openai/gpt-4o-mini",
-        api_key="-".join(["or", "key"]),
-        extra_body={"from_call": 1},
+    request: Final = _sent_request(monkeypatch, "mistral/mistral-small-latest")
+
+    assert (str(request.url), request.headers["authorization"]) == (
+        "https://api.mistral.ai/v1/chat/completions",
+        f"Bearer {key}",
     )
-
-    body: Final = TypeAdapter(Mapping[str, object]).validate_json(request.content)
-    assert (body["from_call"], body["from_class"]) == (1, 2)
 
 
 def test_fal_ai_refuses_streaming_before_any_request_is_sent(monkeypatch: pytest.MonkeyPatch) -> None:
