@@ -21,6 +21,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_scan_only_tool_results_for_guardrail,
 )
 from litellm.llms.custom_httpx.http_handler import (
+    AsyncHTTPHandler,
     get_async_httpx_client,
     httpxSpecialProvider,
 )
@@ -59,6 +60,7 @@ class ZscalerAIGuard(CustomGuardrail):
         send_user_api_key_team_id: bool | None = None,
         timeout: float | None = None,
         streaming: "ZscalerAIGuardStreamingParams | None" = None,
+        async_handler: AsyncHTTPHandler | None = None,
         **kwargs,
     ):
         kwargs.setdefault("supported_event_hooks", list(self.get_supported_event_hooks()))
@@ -93,6 +95,7 @@ class ZscalerAIGuard(CustomGuardrail):
 
         super().__init__(**kwargs)
         self.timeout = self._resolve_timeout(timeout)
+        self.async_handler: Final = async_handler
         if streaming is not None:
             self._apply_streaming_settings(streaming)
 
@@ -352,7 +355,9 @@ class ZscalerAIGuard(CustomGuardrail):
         return extra_headers
 
     async def _send_request(self, url: str, headers: dict[str, str], data: dict[str, object]):
-        async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)
+        async_client: Final = self.async_handler or get_async_httpx_client(
+            llm_provider=httpxSpecialProvider.LoggingCallback
+        )
 
         response: Final = await async_client.post(
             f"{url}",

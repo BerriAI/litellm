@@ -584,30 +584,40 @@ def _converged_on(rig: Rig, pid: int, guardrail: str, satisfied: Callable[[Strea
     )
 
 
-def test_patching_a_stored_guardrail_applies_the_setting_on_every_worker(rig: Rig) -> None:
+def _streamed_live(attempt: Streamed) -> bool:
+    return len(attempt.scans) > 0 and SECRET in attempt.content
+
+
+def _held_back(attempt: Streamed) -> bool:
+    return attempt.response.status_code == 400 and attempt.content == "" and SECRET not in attempt.response.text
+
+
+@pytest.mark.parametrize(
+    ("stored", "edit", "before_edit", "after_edit"),
+    [
+        ("unset", {"streaming_buffer_until_moderated": True}, _streamed_live, _held_back),
+        ("buffered_nested", {"streaming_buffer_until_moderated": False}, _held_back, _streamed_live),
+    ],
+    ids=["turn_on", "dashboard_edit_over_nested"],
+)
+def test_patching_a_stored_guardrail_applies_the_setting_on_every_worker(
+    rig: Rig,
+    stored: Variant,
+    edit: Mapping[str, JsonValue],
+    before_edit: Callable[[Streamed], bool],
+    after_edit: Callable[[Streamed], bool],
+) -> None:
     name: Final = f"zscaler-patched-{uuid.uuid4().hex[:8]}"
     workers: Final = sorted(eventually(rig.proxy.worker_pids, lambda found: len(found) == 2, seconds=30))
-    identity: Final = _store(rig.gateway, rig.guard_url, name, 999, "unset")
+    identity: Final = _store(rig.gateway, rig.guard_url, name, 999, stored)
     try:
-        before: Final = tuple(
-            chain.from_iterable(
-                _converged_on(rig, pid, name, lambda attempt: len(attempt.scans) > 0) for pid in workers
-            )
-        )
-        assert all(SECRET in attempt.content for attempt in before), [attempt.response.text for attempt in before]
+        before: Final = tuple(chain.from_iterable(_converged_on(rig, pid, name, before_edit) for pid in workers))
+        assert all(before_edit(attempt) for attempt in before), [attempt.response.text for attempt in before]
 
-        patched: Final = rig.gateway.request(
-            "PATCH", f"/guardrails/{identity}", {"litellm_params": {"streaming_buffer_until_moderated": True}}
-        )
+        patched: Final = rig.gateway.request("PATCH", f"/guardrails/{identity}", {"litellm_params": dict(edit)})
         assert patched.status_code == 200, patched.text
-        after: Final = tuple(
-            chain.from_iterable(
-                _converged_on(rig, pid, name, lambda attempt: attempt.response.status_code == 400) for pid in workers
-            )
-        )
-        assert all(attempt.content == "" and SECRET not in attempt.response.text for attempt in after), [
-            attempt.response.text for attempt in after
-        ]
+        after: Final = tuple(chain.from_iterable(_converged_on(rig, pid, name, after_edit) for pid in workers))
+        assert all(after_edit(attempt) for attempt in after), [attempt.response.text for attempt in after]
     finally:
         deleted: Final = rig.gateway.request("DELETE", f"/guardrails/{identity}")
         assert deleted.status_code == 200, deleted.text

@@ -6,17 +6,20 @@ from litellm.types.proxy.guardrails.guardrail_hooks.zscaler_ai_guard import Zsca
 from .zscaler_ai_guard import ZscalerAIGuard
 
 if TYPE_CHECKING:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
     from litellm.types.guardrails import Guardrail, LitellmParams
 
 
-def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"):
+def initialize_guardrail(
+    litellm_params: "LitellmParams", guardrail: "Guardrail", async_handler: "AsyncHTTPHandler | None" = None
+):
     import litellm
 
     guardrail_name: Final = guardrail.get("guardrail_name", "")
     nested: Final = litellm_params.optional_params
     streaming_settings: Final = {
-        **(litellm_params.model_extra or {}),
         **({} if nested is None else nested.model_dump(exclude_unset=True)),
+        **(litellm_params.model_extra or {}),
     }
     _zscaler_ai_guard_callback: Final = ZscalerAIGuard(
         api_base=litellm_params.api_base,
@@ -29,6 +32,7 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
         streaming=ZscalerAIGuardStreamingParams.model_validate(
             streaming_settings, context={"guardrail_name": guardrail_name}
         ),
+        async_handler=async_handler,
         guardrail_name=guardrail_name,
         event_hook=litellm_params.mode,
         default_on=litellm_params.default_on,

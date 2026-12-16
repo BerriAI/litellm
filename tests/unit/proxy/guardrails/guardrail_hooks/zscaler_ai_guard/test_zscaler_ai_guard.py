@@ -12,18 +12,21 @@ Tests covering:
 
 import asyncio
 import importlib
+import json
 import os
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Final, Literal
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from fastapi import HTTPException
 
 import litellm
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_endpoints import get_provider_specific_params
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
@@ -832,6 +835,7 @@ async def test_apply_guardrail_sends_request_user_in_execute_policy_body(
 _SECRET: Final = "jane@example.com"
 _PIECES: Final = ("Hi", f" {_SECRET}", " is", " my", " work", " email", " for", " the", " report", ".")
 _EXECUTE_POLICY: Final = "/v1/detection/execute-policy"
+_EVENT_LOOP_TURNS: Final = 10_000
 _STREAMING_SETTINGS: Final = frozenset(
     {
         "streaming_sampling_rate",
@@ -875,59 +879,57 @@ def _blocks_after_the_first_scan(_content: str, earlier: int) -> bool:
 async def _stream_through_ai_guard(
     settings: Mapping[str, object],
     blocked: Callable[[str, int], bool],
-    hold: asyncio.Event | None = None,
+    before_verdict: Callable[[int], Awaitable[None]] | None = None,
     on_piece: Callable[[int], None] | None = None,
 ) -> _Streamed:
-    """Stream `_PIECES` through a post_call guardrail built from config litellm_params, against a local AI Guard."""
+    """Stream `_PIECES` through a post_call guardrail built from config litellm_params, against an in-process AI Guard."""
     scans: Final[list[str]] = []
 
-    async def execute_policy(request: web.Request) -> web.Response:
-        body: Final = await request.json()
-        verdict: Final = "BLOCK" if blocked(body["content"], len(scans)) else "ALLOW"
-        scans.append(body["content"])
-        if hold is not None:
-            await hold.wait()
-        return web.json_response(
-            {"statusCode": 200, "action": verdict, "transactionId": "txn-1", "detectorResponses": {}}
+    async def execute_policy(request: httpx.Request) -> httpx.Response:
+        content: Final = json.loads(request.content)["content"]
+        verdict: Final = "BLOCK" if blocked(content, len(scans)) else "ALLOW"
+        scans.append(content)
+        if before_verdict is not None:
+            await before_verdict(len(scans))
+        return httpx.Response(
+            200, json={"statusCode": 200, "action": verdict, "transactionId": "txn-1", "detectorResponses": {}}
         )
 
-    app: Final = web.Application()
-    app.router.add_post(_EXECUTE_POLICY, execute_policy)
+    guardrail: Final = initialize_guardrail(
+        LitellmParams(
+            guardrail="zscaler_ai_guard",
+            mode="post_call",
+            api_key="test_key",
+            api_base=f"http://ai-guard.test{_EXECUTE_POLICY}",
+            policy_id=1,
+            **settings,
+        ),
+        {"guardrail_name": "zscaler-streaming"},
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(execute_policy)),
+    )
     texts: Final[list[str]] = []
     frames: Final[list[bytes]] = []
-    async with TestServer(app) as server:
-        guardrail: Final = initialize_guardrail(
-            LitellmParams(
-                guardrail="zscaler_ai_guard",
-                mode="post_call",
-                api_key="test_key",
-                api_base=str(server.make_url(_EXECUTE_POLICY)),
-                policy_id=1,
-                **settings,
-            ),
-            {"guardrail_name": "zscaler-streaming"},
-        )
-        try:
-            async for item in UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
-                user_api_key_dict=UserAPIKeyAuth(api_key="test", request_route="/chat/completions"),
-                response=_upstream(),
-                request_data={
-                    "messages": [{"role": "user", "content": "contact?"}],
-                    "guardrail_to_apply": guardrail,
-                    "metadata": {"guardrails": ["zscaler-streaming"]},
-                },
-            ):
-                if isinstance(item, bytes):
-                    frames.append(item)
-                    continue
-                assert isinstance(item, ModelResponseStream), item
-                text = item.choices[0].delta.content or ""
-                if text:
-                    texts.append(text)
-                    if on_piece is not None:
-                        on_piece(len(texts))
-        except HTTPException as raised:
-            return _Streamed("".join(texts), len(frames), raised, tuple(scans))
+    try:
+        async for item in UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test", request_route="/chat/completions"),
+            response=_upstream(),
+            request_data={
+                "messages": [{"role": "user", "content": "contact?"}],
+                "guardrail_to_apply": guardrail,
+                "metadata": {"guardrails": ["zscaler-streaming"]},
+            },
+        ):
+            if isinstance(item, bytes):
+                frames.append(item)
+                continue
+            assert isinstance(item, ModelResponseStream), item
+            text = item.choices[0].delta.content or ""
+            if text:
+                texts.append(text)
+                if on_piece is not None:
+                    on_piece(len(texts))
+    except HTTPException as raised:
+        return _Streamed("".join(texts), len(frames), raised, tuple(scans))
     return _Streamed("".join(texts), len(frames), None, tuple(scans))
 
 
@@ -969,9 +971,20 @@ async def test_end_of_stream_only_from_config_scans_the_finished_stream_once() -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rate", [1, "1"], ids=["int", "string"])
-async def test_sampling_rate_from_config_stops_the_stream_before_the_flagged_piece(rate: object) -> None:
-    streamed: Final = await _stream_through_ai_guard({"streaming_sampling_rate": rate}, _blocks_the_secret)
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"streaming_sampling_rate": 1},
+        {"streaming_sampling_rate": "1"},
+        {"optional_params": {"streaming_sampling_rate": 1}},
+        {"optional_params": {"streaming_sampling_rate": 5}, "streaming_sampling_rate": 1},
+    ],
+    ids=["int", "string", "nested", "flat_wins_over_nested"],
+)
+async def test_sampling_rate_from_config_stops_the_stream_before_the_flagged_piece(
+    settings: Mapping[str, object],
+) -> None:
+    streamed: Final = await _stream_through_ai_guard(settings, _blocks_the_secret)
 
     assert streamed.text == _PIECES[0]
     assert streamed.error_frames == 1
@@ -992,32 +1005,30 @@ async def test_release_on_scan_from_config_releases_only_the_passing_window() ->
 
 @pytest.mark.asyncio
 async def test_scan_in_background_from_config_streams_while_the_first_scan_is_pending() -> None:
-    hold: Final = asyncio.Event()
-    released_by: Final[list[str]] = []
+    every_piece_read: Final = asyncio.Event()
+    every_piece_read_before_first_verdict: Final[list[bool]] = []
 
-    def release_once_every_piece_arrived(count: int) -> None:
-        if count == len(_PIECES) and not hold.is_set():
-            released_by.append("reader")
-            hold.set()
+    def note_piece(count: int) -> None:
+        if count == len(_PIECES):
+            every_piece_read.set()
 
-    async def release_after_a_while() -> None:
-        await asyncio.sleep(2)
-        if not hold.is_set():
-            released_by.append("timer")
-            hold.set()
+    async def hold_first_scan(scan: int) -> None:
+        if scan > 1:
+            return
+        for _ in range(_EVENT_LOOP_TURNS):
+            if every_piece_read.is_set():
+                break
+            await asyncio.sleep(0)
+        every_piece_read_before_first_verdict.append(every_piece_read.is_set())
 
-    timer: Final = asyncio.create_task(release_after_a_while())
-    try:
-        streamed: Final = await _stream_through_ai_guard(
-            {"streaming_scan_in_background": True},
-            lambda _content, _earlier: False,
-            hold=hold,
-            on_piece=release_once_every_piece_arrived,
-        )
-    finally:
-        timer.cancel()
+    streamed: Final = await _stream_through_ai_guard(
+        {"streaming_scan_in_background": True},
+        lambda _content, _earlier: False,
+        before_verdict=hold_first_scan,
+        on_piece=note_piece,
+    )
 
-    assert released_by == ["reader"]
+    assert every_piece_read_before_first_verdict == [True]
     assert streamed.text == "".join(_PIECES)
     assert streamed.raised is None and streamed.error_frames == 0
 
