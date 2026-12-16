@@ -43,7 +43,7 @@ export function ControlPlaneLogin({
     <main className="flex min-h-screen items-center justify-center bg-muted p-4">
       <Card className="w-full max-w-lg shadow-md">
         <CardContent className="flex flex-col gap-4">
-          <LoginLogo />
+          <LoginLogo bundled />
           <div className="text-center">
             <h1 className="text-2xl font-semibold text-foreground">{t("controlPlane.controlPlaneLogin")}</h1>
           </div>

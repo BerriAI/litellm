@@ -40,16 +40,17 @@ const loginSchema = z.object({
 
 type LoginFormValues = z.infer<typeof loginSchema>;
 
-export function LoginLogo() {
+export function LoginLogo({ bundled = false }: { bundled?: boolean }) {
+  const baseUrl = getProxyBaseUrl();
   return (
     <div className="flex justify-center">
       <img
-        src={uiHref("assets/logos/litellm_logo.png")}
+        src={bundled ? uiHref("assets/logos/litellm_logo.png") : `${baseUrl}/get_image`}
         alt={productNames.liteLLM}
         className="h-10 w-auto dark:hidden"
       />
       <img
-        src={uiHref("assets/logos/litellm_logo_dark.png")}
+        src={bundled ? uiHref("assets/logos/litellm_logo_dark.png") : `${baseUrl}/get_image?theme=dark`}
         alt={productNames.liteLLM}
         className="hidden h-10 w-auto dark:block"
       />

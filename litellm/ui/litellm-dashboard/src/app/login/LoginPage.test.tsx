@@ -116,6 +116,32 @@ describe("LoginPage", () => {
     });
   });
 
+  it("loads both login logos from the proxy image endpoint", async () => {
+    (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
+      data: {
+        auto_redirect_to_sso: false,
+        server_root_path: "/",
+        proxy_base_url: null,
+        sso_configured: false,
+      },
+      isLoading: false,
+    });
+    (getCookieFromDocument as ReturnType<typeof vi.fn>).mockReturnValue(null);
+
+    const queryClient = createQueryClient();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LoginPage />
+      </QueryClientProvider>,
+    );
+
+    const logos = await screen.findAllByAltText("LiteLLM");
+    expect(logos.map((logo) => logo.getAttribute("src"))).toEqual([
+      "http://localhost:4000/get_image",
+      "http://localhost:4000/get_image?theme=dark",
+    ]);
+  });
+
   it("loads a fresh dashboard document when jwt is valid", async () => {
     const validToken = "valid-token";
     (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
