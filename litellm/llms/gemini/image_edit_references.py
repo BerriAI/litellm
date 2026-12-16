@@ -5,17 +5,12 @@ from typing import Final, TypeVar
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
-from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     RemoteMedia,
     async_convert_urls_to_base64,
     convert_url_to_base64,
 )
-from litellm.llms.vertex_ai.gemini.transformation import (
-    gs_uri_requires_content_type_metadata,
-    process_gemini_media,
-    should_inline_remote_media,
-)
+from litellm.llms.vertex_ai.gemini.transformation import process_gemini_media, should_inline_remote_media
 from litellm.types.images.main import UnsupportedImageParam
 from litellm.types.llms.vertex_ai import PartType
 
@@ -30,24 +25,20 @@ _Request = TypeVar("_Request")
 _REFERENCE: Final = TypeAdapter(_ImageReference)
 _ENTRIES: Final = TypeAdapter(tuple[object, ...])
 _REFERENCE_URLS: Final = TypeAdapter(tuple[str, ...])
-_INLINE_URL: Final = re.compile(r"https?://|data:[^,]*;base64,")
-_GCS_URL_PREFIX: Final = "gs://"
+_INLINE_URL: Final = re.compile(r"https?://|data:image/[^;,]+;base64,")
 _REMOTE_URL_PREFIXES: Final = ("http://", "https://")
 _NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 _UNREADABLE_IMAGES: Final = UnsupportedImageParam(
-    "images", 'takes only a list of {"image_url": "<https or base64 data URL>"} objects'
-)
-_UNREADABLE_IMAGES_OR_GCS: Final = UnsupportedImageParam(
-    "images", 'takes only a list of {"image_url": "<https, base64 data, or gs URL>"} objects'
+    "images", 'takes only a list of {"image_url": "<https or base64 image data URL>"} objects'
 )
 
 
-def _reference_url(entry: object, accepts_gcs: bool) -> str | None:
+def _reference_url(entry: object) -> str | None:
     try:
         url: Final = _REFERENCE.validate_python(entry).image_url
     except ValidationError:
         return None
-    return url if _INLINE_URL.match(url) or (accepts_gcs and url.startswith(_GCS_URL_PREFIX)) else None
+    return url if _INLINE_URL.match(url) else None
 
 
 def _entries(images: object) -> tuple[object, ...] | None:
@@ -57,15 +48,13 @@ def _entries(images: object) -> tuple[object, ...] | None:
         return None
 
 
-def image_reference_urls(
-    params: Mapping[str, object], drop_params: bool, *, accepts_gcs: bool
-) -> tuple[str, ...] | UnsupportedImageParam:
+def image_reference_urls(params: Mapping[str, object], drop_params: bool) -> tuple[str, ...] | UnsupportedImageParam:
     if "images" not in params:
         return ()
     entries: Final = _entries(params["images"])
-    urls: Final = (None,) if entries is None else tuple(_reference_url(entry, accepts_gcs) for entry in entries)
+    urls: Final = (None,) if entries is None else tuple(map(_reference_url, entries))
     if None in urls and not drop_params:
-        return _UNREADABLE_IMAGES_OR_GCS if accepts_gcs else _UNREADABLE_IMAGES
+        return _UNREADABLE_IMAGES
     return tuple(url for url in urls if url is not None)
 
 
@@ -112,7 +101,4 @@ async def async_transform_with_image_references(
     custom_llm_provider: str,
     transform: Callable[[Mapping[str, object]], _Request],
 ) -> _Request:
-    params: Final = await _with_downloaded_image_references(image_edit_optional_request_params, custom_llm_provider)
-    if any(map(gs_uri_requires_content_type_metadata, _mapped_reference_urls(params))):
-        return await asyncify(transform)(params)
-    return transform(params)
+    return transform(await _with_downloaded_image_references(image_edit_optional_request_params, custom_llm_provider))

@@ -448,6 +448,7 @@ async def test_gemini_async_edit_downloads_json_image_url_references_off_the_eve
     (
         [{"file_id": "file-abc"}],
         [{"image_url": "data:image/png,not-base64"}],
+        [{"image_url": "data:application/pdf;base64,JVBERi0xLjc="}],
         [{"image_url": "gs://qa-bucket/subject.png"}],
     ),
 )

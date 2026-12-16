@@ -12,6 +12,7 @@ from pydantic import ConfigDict, TypeAdapter
 import litellm
 from litellm.images.fan_out import image_request_count
 from litellm.images.utils import ImageEditRequestUtils
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.image_edit.transformation import BaseImageEditConfig
 from litellm.llms.gemini.empty_image_response import empty_image_response_error
 from litellm.llms.gemini.image_edit_references import (
@@ -47,6 +48,7 @@ from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import FileTypes, ImageObject, ImageResponse
 
 _JSON_DICT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
+_DEAD_REFERENCE_LINK: Final = "Cannot fetch content from the provided URL"
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -104,7 +106,7 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
         image_params: Final = map_vertex_gemini_image_params(params, model, drop_params)
         if isinstance(image_params, UnsupportedImageParam):
             raise_unsupported_image_param(image_params, model)
-        references: Final = image_reference_urls(params, drop_params, accepts_gcs=True)
+        references: Final = image_reference_urls(params, drop_params)
         if isinstance(references, UnsupportedImageParam):
             raise_unsupported_image_param(references, model)
         return {
@@ -112,6 +114,12 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
             **image_params,
             **({"images": references} if references else {}),
         }
+
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers
+    ) -> BaseLLMException:
+        dead_reference_link: Final = status_code == 404 and _DEAD_REFERENCE_LINK in error_message
+        return super().get_error_class(error_message, 400 if dead_reference_link else status_code, headers)
 
     def get_request_count(self, model: str, image_edit_optional_request_params: Mapping[str, object]) -> int:
         return image_request_count(image_edit_optional_request_params.get("n"), model=model, llm_provider="vertex_ai")
