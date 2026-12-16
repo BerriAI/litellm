@@ -19,6 +19,7 @@ import re
 import secrets
 import traceback
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import chain, groupby
@@ -7253,20 +7254,19 @@ async def get_new_token(data: RegenerateKeyRequest | None) -> str:
     return new_token
 
 
-def _grace_period_seconds(requested: str | None) -> int:
+@dataclass(frozen=True, slots=True)
+class _InvalidGracePeriod:
+    requested: str
+
+
+def _grace_period_seconds(requested: str | None) -> int | _InvalidGracePeriod:
     """How long the rotated-away key stays valid, 0 when the old key is revoked at once."""
     env_default: Final = os.getenv("LITELLM_KEY_ROTATION_GRACE_PERIOD", "")
     if requested and requested != env_default:
         try:
             return duration_in_seconds(requested)
         except ValueError:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "error": f"Invalid grace_period: '{requested}'. Expected a duration like '30s', '24h', or '2d'. "
-                    "The key was not regenerated."
-                },
-            ) from None
+            return _InvalidGracePeriod(requested)
     if not env_default:
         return 0
     try:
@@ -7329,6 +7329,14 @@ async def _execute_virtual_key_regeneration(
         resolve_key_allowed_ips(key_in_db.allowed_ips or [], user_api_key_dict)
 
     grace_seconds: Final = _grace_period_seconds(data.grace_period if data else None)
+    if isinstance(grace_seconds, _InvalidGracePeriod):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": f"Invalid grace_period: '{grace_seconds.requested}'. "
+                "Expected a duration like '30s', '24h', or '2d'. The key was not regenerated."
+            },
+        )
 
     # Mirror the /key/update ownership rebind guard. See helper docstring.
     _validate_caller_can_change_key_ownership(
