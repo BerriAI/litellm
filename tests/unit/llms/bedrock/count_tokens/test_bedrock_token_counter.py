@@ -1683,11 +1683,12 @@ async def _messages_inference_and_count_bodies(
     count_options: dict[str, JsonValue],
     tools: tuple[dict[str, JsonValue], ...] = (),
     deployment_params: Mapping[str, JsonValue] = MappingProxyType({}),
+    messages: tuple[dict[str, JsonValue], ...] = ({"role": "user", "content": "Weather in SF?"},),
 ) -> tuple[Mapping[str, JsonValue], Mapping[str, JsonValue]]:
     inference: Final = _Bedrock(runtime=(200, _CONVERSE_REPLY), mantle=(200, _CONVERSE_REPLY))
     await litellm.anthropic.messages.acreate(
         model=deployment_model,
-        messages=[{"role": "user", "content": "Weather in SF?"}],
+        messages=copy.deepcopy(list(messages)),
         max_tokens=4096,
         client=AsyncHTTPHandler(transport=httpx.MockTransport(inference)),
         **({} if "output_config" in count_options else {"output_format": output_format}),
@@ -1700,7 +1701,7 @@ async def _messages_inference_and_count_bodies(
 
     result: Final = await _counter(bedrock).count_tokens(
         model_to_use=model,
-        messages=[{"role": "user", "content": "Weather in SF?"}],
+        messages=list(messages),
         contents=None,
         deployment={"litellm_params": {**DEPLOYMENT["litellm_params"], "model": deployment_model, **deployment_params}},
         request_model=model,
@@ -2200,6 +2201,198 @@ async def test_claude_converse_messages_count_sends_a_tool_converse_cannot_trans
 
     assert result is not None and result.total_tokens == 27
     assert _sent_tools(_count_body(bedrock.requests[-1])) == [tool]
+
+
+def _tool_choice_sent(body: Mapping[str, JsonValue]) -> JsonValue:
+    match body:
+        case {"toolConfig": {"toolChoice": {"tool": {"name": str(name)}}}} | {
+            "tool_choice": {"type": "tool", "name": str(name)}
+        }:
+            return name
+        case {"toolConfig": {"toolChoice": {"any": dict()}}} | {"tool_choice": {"type": "any"}}:
+            return "any"
+        case {"toolConfig": {"toolChoice": {"auto": dict()}}} | {"tool_choice": {"type": "auto"}}:
+            return "auto"
+        case _:
+            return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tools", "tool_choice"),
+    (
+        ((_MESSAGES_WEATHER_TOOL,), {"type": "auto"}),
+        ((_MESSAGES_WEATHER_TOOL,), {"type": "any"}),
+        (({**_MESSAGES_WEATHER_TOOL, "name": "1st_weather"},), {"type": "tool", "name": "1st_weather"}),
+        (({"type": "memory_20250818", "name": "memory"},), {"type": "any"}),
+        (({"type": "bash_20250124", "name": "bash"},), {"type": "any"}),
+        ((), {"type": "auto"}),
+    ),
+    ids=(
+        "auto",
+        "any",
+        "tool_name_converse_renames",
+        "only_a_tool_converse_drops",
+        "only_an_anthropic_typed_tool",
+        "no_tools",
+    ),
+)
+async def test_claude_converse_messages_count_on_mantle_sends_the_tool_choice_converse_inference_sends(
+    tools: tuple[dict[str, JsonValue], ...], tool_choice: dict[str, JsonValue]
+) -> None:
+    inference_body, counted_body = await _messages_inference_and_count_bodies(
+        f"bedrock/converse/{_OPUS_4_1}", _OPUS_4_1, (400, UNSUPPORTED), None, {"tool_choice": tool_choice}, tools
+    )
+
+    assert [_tool_name(tool) for tool in _sent_tools(counted_body)] == [
+        _tool_name(tool) for tool in _tools_converse_sends(inference_body)
+    ]
+    assert _tool_choice_sent(counted_body) == _tool_choice_sent(inference_body)
+
+
+class _RuntimeFailsToCountStructuredOutput:
+    def __init__(self) -> None:
+        self.requests: tuple[httpx.Request, ...] = ()
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests = (*self.requests, request)
+        if request.url.path.endswith("/messages/count_tokens"):
+            return httpx.Response(200, json={"input_tokens": 27}, request=request)
+        if _structured_output_sent(_count_body(request))[1] is not None:
+            return _unexpected_error(request)
+        return httpx.Response(400, json=UNSUPPORTED, request=request)
+
+
+@pytest.mark.asyncio
+async def test_claude_converse_messages_count_on_mantle_without_the_json_tool_drops_its_forced_tool_choice() -> None:
+    bedrock: Final = _RuntimeFailsToCountStructuredOutput()
+
+    result: Final = await BedrockTokenCounter(
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(bedrock))
+    ).count_tokens(
+        model_to_use=_OPUS_4_1,
+        messages=[{"role": "user", "content": "Weather in SF?"}],
+        contents=None,
+        deployment={"litellm_params": {**DEPLOYMENT["litellm_params"], "model": f"bedrock/converse/{_OPUS_4_1}"}},
+        request_model=_OPUS_4_1,
+        tools=[_MESSAGES_WEATHER_TOOL],
+        output_format={"type": "json_schema", "schema": _CITY_SCHEMA},
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens) == (False, 27)
+    mantle_body: Final = _count_body(bedrock.requests[-1])
+    assert [_tool_name(tool) for tool in _sent_tools(mantle_body)] == ["get_weather"]
+    assert _forced_tool(mantle_body) is None
+
+
+_STRICT_TOOL_REJECTION: Final = "tools.0.custom: For 'object' type, 'additionalProperties' must be explicitly set to false"
+
+
+class _RejectsStrictTools:
+    def __init__(self) -> None:
+        self.requests: tuple[httpx.Request, ...] = ()
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests = (*self.requests, request)
+        if request.url.path.endswith("/messages/count_tokens"):
+            return httpx.Response(404, json={"message": "The model does not exist."}, request=request)
+        if any(isinstance(tool, dict) and "strict" in tool for tool in _sent_tools(_count_body(request))):
+            return httpx.Response(400, json={"message": _STRICT_TOOL_REJECTION}, request=request)
+        return httpx.Response(200, json={"inputTokens": 27}, request=request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("drop_params", "expected"),
+    ((True, (False, None, 27)), (False, (True, 400, 0))),
+    ids=("drop_params_recounts_without_strict", "default_answers_the_runtime_400"),
+)
+async def test_claude_converse_messages_count_follows_inference_when_bedrock_rejects_a_strict_tool(
+    drop_params: bool, expected: tuple[bool, int | None, int]
+) -> None:
+    bedrock: Final = _RejectsStrictTools()
+
+    result: Final = await BedrockTokenCounter(
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(bedrock))
+    ).count_tokens(
+        model_to_use=_SONNET_4_6,
+        messages=[{"role": "user", "content": "Weather in SF?"}],
+        contents=None,
+        deployment={
+            "litellm_params": {
+                **DEPLOYMENT["litellm_params"],
+                "model": f"bedrock/converse/{_SONNET_4_6}",
+                "drop_params": drop_params,
+            }
+        },
+        request_model=_SONNET_4_6,
+        tools=[
+            {"name": "lookup", "input_schema": {"type": "object", "properties": {}}, "strict": True},
+            {"type": "bash_20250124", "name": "bash"},
+        ],
+    )
+
+    assert result is not None
+    assert (result.error, result.status_code, result.total_tokens) == expected
+    assert (_STRICT_TOOL_REJECTION in (result.error_message or "")) == result.error
+    assert [_tool_name(tool) for tool in _sent_tools(_count_body(bedrock.requests[-1]))] == ["lookup", "bash"]
+
+
+@pytest.mark.asyncio
+async def test_claude_converse_messages_count_sends_the_client_tools_when_the_adapter_cannot_translate_them() -> None:
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 27}), mantle=(200, {"input_tokens": 27}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use=_SONNET_4_6,
+        messages=[{"role": "user", "content": "Weather in SF?"}],
+        contents=None,
+        deployment={
+            "litellm_params": {
+                **DEPLOYMENT["litellm_params"],
+                "model": f"bedrock/converse/{_SONNET_4_6}",
+                "mcp_servers": [{"type": "url", "url": "https://mcp.example.com", "name": "docs"}],
+            }
+        },
+        request_model=_SONNET_4_6,
+        tools=[_MESSAGES_WEATHER_TOOL],
+    )
+
+    assert result is not None and result.total_tokens == 27
+    assert _sent_tools(_count_body(bedrock.requests[-1])) == [_MESSAGES_WEATHER_TOOL]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("modify_params", (False, True), ids=("modify_params_off", "modify_params"))
+@pytest.mark.parametrize(
+    ("model", "runtime"),
+    ((_SONNET_4_6, (200, {"inputTokens": 27})), (_OPUS_4_1, (400, UNSUPPORTED))),
+    ids=("runtime", "mantle"),
+)
+async def test_claude_converse_messages_count_drops_the_thinking_inference_drops_for_tool_history_without_it(
+    model: str, runtime: tuple[int, Mapping[str, object]], modify_params: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", modify_params)
+
+    inference_body, counted_body = await _messages_inference_and_count_bodies(
+        f"bedrock/converse/{model}",
+        model,
+        runtime,
+        None,
+        {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+        (_MESSAGES_WEATHER_TOOL,),
+        messages=(
+            {"role": "user", "content": "Weather in SF?"},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "SF"}}],
+            },
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny"}]},
+        ),
+    )
+
+    assert (_thinking_and_effort_sent(inference_body)[0] is None) == modify_params
+    assert _thinking_and_effort_sent(counted_body)[0] == _thinking_and_effort_sent(inference_body)[0]
 
 
 def _unexpected_error(request: httpx.Request) -> httpx.Response:

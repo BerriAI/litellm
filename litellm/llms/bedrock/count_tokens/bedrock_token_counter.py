@@ -22,6 +22,8 @@ from litellm.llms.anthropic.common_utils import (
     AnthropicModelInfo,
     context_management_betas,
     context_management_with_edits,
+    is_claude_strict_tools_rejection,
+    tools_without_strict,
     without_unrendered_blocks,
 )
 from litellm.llms.anthropic.count_tokens.transformation import (
@@ -57,6 +59,7 @@ from litellm.types.utils import (
     TokenCountMessagesFormat,
     TokenCountResponse,
 )
+from litellm.utils import thinking_param_needs_replayed_thinking_blocks
 
 if TYPE_CHECKING:
     from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
@@ -69,6 +72,7 @@ _NO_OPTIONS: Final[Mapping[str, JsonValue]] = MappingProxyType({})
 _COUNTED_MESSAGES: Final = TypeAdapter(list[dict[str, JsonValue]])
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 _TOOLS: Final = TypeAdapter(tuple[dict[str, object], ...])
+_CHAT_TURNS: Final = TypeAdapter(tuple[dict[str, object], ...])
 _FORCED_JSON_TOOL_CHOICE: Final[Mapping[str, JsonValue]] = MappingProxyType(
     {"type": "tool", "name": RESPONSE_FORMAT_TOOL_NAME}
 )
@@ -128,6 +132,7 @@ _ConverseStructuredOutput: TypeAlias = _NativeOutput | _JsonTool | None
 @dataclass(frozen=True, slots=True)
 class _ConverseSends:
     structured_output: _ConverseStructuredOutput
+    tool_choice: Mapping[str, JsonValue] | None
     fields: Mapping[str, JsonValue]
 
 
@@ -230,9 +235,49 @@ def _structured_output_converse_sends(mapped: Mapping[str, object], model: str) 
             return None
 
 
+def _anthropic_tool_choice(tool_choice: object) -> Mapping[str, JsonValue] | None:
+    match tool_choice:
+        case {"auto": dict()}:
+            return MappingProxyType({"type": "auto"})
+        case {"any": dict()}:
+            return MappingProxyType({"type": "any"})
+        case {"tool": {"name": str(name)}} if name != RESPONSE_FORMAT_TOOL_NAME:
+            return MappingProxyType({"type": "tool", "name": name})
+        case _:
+            return None
+
+
+def _bridge_params(
+    bridge: _ConverseBridge, model_info: Mapping[str, object] | None, litellm_params: Mapping[str, object]
+) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            **litellm_params,
+            "model": bridge.model,
+            "custom_llm_provider": LlmProviders.BEDROCK.value,
+            "model_info": model_info,
+        }
+    )
+
+
+def _inference_chat_turns(
+    bridge_params: Mapping[str, object],
+    messages: Sequence[Mapping[str, object]],
+    count_options: Mapping[str, JsonValue],
+    output_format: Mapping[str, JsonValue] | None,
+) -> Sequence[Mapping[str, object]] | None:
+    from litellm.llms.anthropic.messages.adapters.handler import LiteLLMMessagesToCompletionTransformationHandler
+
+    chat_request: Final = LiteLLMMessagesToCompletionTransformationHandler.chat_completion_kwargs(
+        bridge_params, None, count_options, output_format, messages=messages
+    )
+    return None if chat_request is None else _CHAT_TURNS.validate_python(chat_request.get("messages"))
+
+
 def _translated_converse_sends(
     bridge: _ConverseBridge,
     capability_model: str,
+    messages: Sequence[Mapping[str, object]],
     count_options: Mapping[str, JsonValue],
     output_format: JsonValue,
     model_info: Mapping[str, object] | None,
@@ -241,17 +286,11 @@ def _translated_converse_sends(
 ) -> _ConverseSends | ChatCountTranslationError:
     from litellm.llms.anthropic.messages.adapters.handler import LiteLLMMessagesToCompletionTransformationHandler
 
+    bridge_params: Final = _bridge_params(bridge, model_info, litellm_params)
+    requested_format: Final = output_format if isinstance(output_format, dict) else None
     try:
         chat_request: Final = LiteLLMMessagesToCompletionTransformationHandler.chat_completion_kwargs(
-            {
-                **litellm_params,
-                "model": bridge.model,
-                "custom_llm_provider": LlmProviders.BEDROCK.value,
-                "model_info": model_info,
-            },
-            None,
-            count_options,
-            output_format if isinstance(output_format, dict) else None,
+            bridge_params, None, count_options, requested_format
         )
         if chat_request is None:
             return ChatCountTranslationError(message="Invalid request for token counting")
@@ -264,11 +303,22 @@ def _translated_converse_sends(
         )
         additional_fields: Final = _JSON_OBJECT.validate_python(
             bridge.config.additional_model_request_fields(
-                mapped, capability_model, bridge.model, model_info, litellm_params, drop_params
+                mapped,
+                capability_model,
+                bridge.model,
+                model_info,
+                litellm_params,
+                drop_params,
+                (
+                    _inference_chat_turns(bridge_params, messages, count_options, requested_format)
+                    if litellm.modify_params and thinking_param_needs_replayed_thinking_blocks(mapped.get("thinking"))
+                    else None
+                ),
             )
         )
         return _ConverseSends(
             structured_output=_structured_output_converse_sends(mapped, capability_model),
+            tool_choice=_anthropic_tool_choice(mapped.get("tool_choice")),
             fields=MappingProxyType(
                 {name: additional_fields[name] for name in _CONVERSE_COUNTED_FIELDS if name in additional_fields}
             ),
@@ -302,18 +352,12 @@ def _converse_tools_as_sent(
 
     try:
         chat_request: Final = LiteLLMMessagesToCompletionTransformationHandler.chat_completion_kwargs(
-            {
-                **litellm_params,
-                "model": bridge.model,
-                "custom_llm_provider": LlmProviders.BEDROCK.value,
-                "model_info": model_info,
-            },
-            tools,
-            _NO_OPTIONS,
-            None,
+            _bridge_params(bridge, model_info, litellm_params), tools, _NO_OPTIONS, None
         )
+        if chat_request is None:
+            return None
         tool_blocks, computer_use_tools = bridge.config.tools_as_sent(
-            _TOOLS.validate_python((chat_request or _NO_OPTIONS).get("tools") or ()),
+            _TOOLS.validate_python(chat_request.get("tools") or ()),
             capability_model,
             bridge.model,
             model_info,
@@ -329,6 +373,7 @@ def _converse_tools_as_sent(
 def _converse_sends(
     bridge: _ConverseBridge,
     capability_model: str,
+    messages: Sequence[Mapping[str, object]],
     count_options: Mapping[str, JsonValue],
     output_format: JsonValue,
     model_info: Mapping[str, object] | None,
@@ -336,7 +381,7 @@ def _converse_sends(
 ) -> _ConverseSends | ChatCountTranslationError | None:
     drop_params: Final = drops_unsupported_params(litellm_params.get("drop_params"))
     match _translated_converse_sends(
-        bridge, capability_model, count_options, output_format, model_info, litellm_params, drop_params
+        bridge, capability_model, messages, count_options, output_format, model_info, litellm_params, drop_params
     ):
         case _ConverseSends() as sends:
             return sends
@@ -346,6 +391,7 @@ def _converse_sends(
             without_format: Final = _translated_converse_sends(
                 bridge,
                 capability_model,
+                messages,
                 _without_output_format(count_options),
                 None,
                 model_info,
@@ -402,6 +448,20 @@ def _with_json_tool(
             return (tool, *(tools or ()))
         case _NativeOutput() | None:
             return tools
+
+
+def _bridged_mantle_options(
+    options: Mapping[str, JsonValue], sends: _ConverseSends | None, tools: Sequence[Mapping[str, object]] | None
+) -> Mapping[str, JsonValue]:
+    if sends is None:
+        return options
+    sends_tool_choice: Final = any("type" not in tool for tool in tools or ())
+    return MappingProxyType(
+        {
+            **{key: value for key, value in options.items() if key not in ("thinking", "tool_choice")},
+            **({"tool_choice": dict(sends.tool_choice)} if sends.tool_choice is not None and sends_tool_choice else {}),
+        }
+    )
 
 
 def _betas(fields: Mapping[str, JsonValue]) -> tuple[str, ...]:
@@ -634,6 +694,24 @@ class BedrockTokenCounter(BaseTokenCounter):
             )
         )
 
+    async def _with_mantle_retry(
+        self,
+        use_mantle: bool,
+        requests: _CountRequests,
+        primary: CountTokensOutcome,
+        litellm_params: Mapping[str, object],
+        resolved_model: str,
+    ) -> CountTokensOutcome:
+        if use_mantle or not _runtime_rejected_claude_model(primary, resolved_model):
+            return primary
+        return _mantle_retry_outcome(
+            primary,
+            await self._count_with(
+                self._mantle_handler, MANTLE_TOKENIZER_TYPE, requests.mantle, litellm_params, resolved_model
+            ),
+            carried_fields=requests.carries_fields,
+        )
+
     async def count_tokens(
         self,
         model_to_use: str,
@@ -710,6 +788,7 @@ class BedrockTokenCounter(BaseTokenCounter):
             await asyncify(_converse_sends)(
                 converse_bridge,
                 capability_model,
+                rendered_messages,
                 count_options,
                 _inference_output_format(output_format, count_options),
                 _deployment_model_info(deployment),
@@ -756,7 +835,10 @@ class BedrockTokenCounter(BaseTokenCounter):
             _with_count_model_thinking(converse_fields, resolved_model, capability_model)
         )
 
-        def count_requests(sent_output: _ConverseStructuredOutput) -> _CountRequests:
+        def count_requests(
+            sent_output: _ConverseStructuredOutput, tools: Sequence[Mapping[str, object]] | None
+        ) -> _CountRequests:
+            sent_tools: Final = _with_json_tool(tools, sent_output)
             invoke_fields: Final = _with_merged_betas(
                 native_context_management,
                 _with_structured_output(runtime_fields, sent_output),
@@ -770,7 +852,7 @@ class BedrockTokenCounter(BaseTokenCounter):
                         if invoke_fields or counts_anthropic_tool_types
                         else counted_messages
                     ),
-                    _with_json_tool(counted_tools, sent_output),
+                    sent_tools,
                     counted_system,
                 ),
                 **invoke_fields,
@@ -780,36 +862,51 @@ class BedrockTokenCounter(BaseTokenCounter):
                 mantle={
                     **runtime_request,
                     **_with_structured_output(
-                        _with_count_model_thinking({**options, **converse_fields}, resolved_model, capability_model),
+                        _with_count_model_thinking(
+                            {**_bridged_mantle_options(options, converse_sends, sent_tools), **converse_fields},
+                            resolved_model,
+                            capability_model,
+                        ),
                         sent_output,
                     ),
                 },
-                carries_fields=bool(invoke_fields),
+                carries_fields=bool(invoke_fields) or counts_anthropic_tool_types,
             )
 
-        requests: Final = count_requests(structured_output)
+        requests: Final = count_requests(structured_output, counted_tools)
         counted_with_output: Final = await self._count_primary(use_mantle, requests, litellm_params, resolved_model)
         output_failed: Final = structured_output is not None and _provider_failed_to_count(counted_with_output)
         if output_failed:
             verbose_logger.warning(
                 "Bedrock could not count the structured output for %s, so the count leaves it out", resolved_model
             )
-        sent: Final = count_requests(None) if output_failed else requests
+        sent_output: Final = None if output_failed else structured_output
+        sent: Final = count_requests(sent_output, counted_tools) if output_failed else requests
         primary: Final = (
             await self._count_primary(use_mantle, sent, litellm_params, resolved_model)
             if output_failed
             else counted_with_output
         )
+        counted: Final = await self._with_mantle_retry(use_mantle, sent, primary, litellm_params, resolved_model)
+        strict_free_tools: Final = (
+            tools_without_strict(counted_tools)
+            if converse_bridge is not None
+            and drops_unsupported_params(litellm_params.get("drop_params"))
+            and isinstance(counted, CountTokensFailure)
+            and is_claude_strict_tools_rejection(counted.status_code, counted.message)
+            else None
+        )
+        strict_free: Final = None if strict_free_tools is None else count_requests(sent_output, strict_free_tools.tools)
         outcome: Final = (
-            _mantle_retry_outcome(
-                primary,
-                await self._count_with(
-                    self._mantle_handler, MANTLE_TOKENIZER_TYPE, sent.mantle, litellm_params, resolved_model
-                ),
-                carried_fields=sent.carries_fields,
+            counted
+            if strict_free is None
+            else await self._with_mantle_retry(
+                use_mantle,
+                strict_free,
+                await self._count_primary(use_mantle, strict_free, litellm_params, resolved_model),
+                litellm_params,
+                resolved_model,
             )
-            if not use_mantle and _runtime_rejected_claude_model(primary, resolved_model)
-            else primary
         )
         match outcome:
             case CountedTokens():

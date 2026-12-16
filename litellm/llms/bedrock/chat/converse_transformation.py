@@ -850,6 +850,7 @@ class AmazonConverseConfig(BaseConfig):
         model_info: Mapping[str, object] | None,
         litellm_params: Mapping[str, object],
         drop_params: bool,
+        messages: Sequence[Mapping[str, object]] | None = None,
     ) -> object:
         request: Final = self._transform_request_helper(
             model=model,
@@ -857,6 +858,11 @@ class AmazonConverseConfig(BaseConfig):
             model_info=model_info,
             system_content_blocks=[],
             optional_params=dict(optional_params),
+            messages=(
+                None
+                if messages is None
+                else list(cast(Sequence[AllMessageValues], messages))  # cast-ok: the chat turns inference builds
+            ),
             headers={},
             drop_params=drop_params,
             litellm_params=dict(litellm_params),
