@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Callable, Generator, Iterator, Mapping, MutableMapping
 from contextvars import ContextVar
+from types import MappingProxyType
 from typing import Final, TypeVar, cast  # noqa: TID251  # httpcore's get_extra_info returns Any
 
 import httpcore
@@ -18,6 +19,12 @@ _T = TypeVar("_T")
 _UNCAPPED_TIMEOUT: Final = "litellm_timeout_before_first_output_cap"
 _TIMEOUT_KINDS: Final = ("connect", "read", "write", "pool")
 _TIMEOUTS: Final = TypeAdapter(dict[str, float | None])
+_LATE_SENDS: Final = MappingProxyType(
+    {
+        "http11.send_request_headers.started": "The first output deadline passed while waiting for a connection",
+        "http2.send_request_headers.started": "The first output deadline passed while waiting for an HTTP/2 stream",
+    }
+)
 
 
 class FirstOutputDeadlinePassed(httpx.TimeoutException):
@@ -173,13 +180,15 @@ def _uncap(request: httpx.Request | httpcore.Request) -> None:
         extensions["timeout"] = extensions.pop(_UNCAPPED_TIMEOUT)
 
 
-def _on_shared_connection_event(due: FirstOutputDue, event: str, info: Mapping[str, object]) -> None:
+def _on_connection_event(due: FirstOutputDue, event: str, info: Mapping[str, object]) -> None:
     request: Final = info.get("request")
-    if not event.startswith("http2.") or not isinstance(request, httpcore.Request):
+    if not isinstance(request, httpcore.Request):
         return
-    _uncap(request)
-    if event == "http2.send_request_headers.started" and time.monotonic() >= due.at:
-        raise FirstOutputDeadlinePassed("The first output deadline passed while waiting for an HTTP/2 stream")
+    if event.startswith("http2."):
+        _uncap(request)
+    late_send: Final = _LATE_SENDS.get(event)
+    if late_send is not None and time.monotonic() >= due.at:
+        raise FirstOutputDeadlinePassed(late_send)
 
 
 def _cap_at_first_output_deadline(request: httpx.Request) -> None:
@@ -193,7 +202,7 @@ def _cap_at_first_output_deadline(request: httpx.Request) -> None:
     capped: Final = {kind: _capped(timeouts.get(kind), remaining) for kind in _TIMEOUT_KINDS}
     request.extensions[_UNCAPPED_TIMEOUT] = timeouts  # rebind-ok: an httpx request hook works by editing its request
     request.extensions["timeout"] = capped  # rebind-ok: an httpx request hook works by editing its request
-    request.extensions["trace"] = functools.partial(_on_shared_connection_event, due)  # rebind-ok: a request hook
+    request.extensions["trace"] = functools.partial(_on_connection_event, due)  # rebind-ok: a request hook
     request.extensions[HTTP2_STREAM_OPENED] = due.record_stream  # rebind-ok: an httpx request hook edits its request
 
 

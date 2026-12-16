@@ -11,6 +11,7 @@ from collections.abc import AsyncIterable, Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Final, TypeAlias, cast
@@ -79,7 +80,7 @@ class _SyncAttemptLog(CustomLogger):
         self.successes: tuple[object, ...] = ()
         self.success_exceptions: tuple[object, ...] = ()
         self.failures: tuple[tuple[object, str, bool], ...] = ()
-        self.failed_at: tuple[float, ...] = ()
+        self.failed_attempts: tuple[tuple[datetime, datetime], ...] = ()
         self.served: Final = threading.Event()
         self._failed: Final = threading.Condition()
 
@@ -92,7 +93,7 @@ class _SyncAttemptLog(CustomLogger):
         self.served.set()
 
     def log_failure_event(
-        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
         payload: Final = as_str_mapping(kwargs.get("standard_logging_object")) or {}
         exception: Final = kwargs.get("exception")
@@ -101,13 +102,13 @@ class _SyncAttemptLog(CustomLogger):
                 *self.failures,
                 (payload.get("model_id"), type(exception).__name__, _router_miss(exception)),
             )
-            self.failed_at = (*self.failed_at, time.monotonic())
+            self.failed_attempts = (*self.failed_attempts, (start_time, end_time))
             self._failed.notify_all()
 
-    def failure_times(self, count: int, within: float) -> tuple[float, ...]:
+    def failed_attempts_within(self, count: int, within: float) -> tuple[tuple[datetime, datetime], ...]:
         with self._failed:
-            _ = self._failed.wait_for(lambda: len(self.failed_at) >= count, timeout=within)
-            return self.failed_at
+            _ = self._failed.wait_for(lambda: len(self.failed_attempts) >= count, timeout=within)
+            return self.failed_attempts
 
 
 def _messages_answer(text: str, input_tokens: int) -> tuple[tuple[str, Mapping[str, object]], ...]:
@@ -189,6 +190,7 @@ def _chunk_text(chunk: object) -> str:
 
 
 def test_a_sync_chat_stream_held_by_pings_past_its_first_output_deadline_is_served_by_the_fallback() -> None:
+    _warm_up("anthropic")
     with recording_service() as server:
         server.expected_requests = 2
         server.enqueue(
@@ -217,6 +219,7 @@ def test_a_sync_chat_stream_held_by_pings_past_its_first_output_deadline_is_serv
 async def test_a_text_completion_stream_held_by_pings_past_its_first_output_deadline_is_served_by_the_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    await _warm_up_async("anthropic", "atext_completion")
     await GLOBAL_LOGGING_WORKER.flush()
     attempt_log: Final = _AttemptLog()
     monkeypatch.setattr(litellm, "_async_success_callback", [attempt_log])
@@ -310,6 +313,7 @@ def test_a_sync_chat_stream_whose_headers_come_after_its_first_output_deadline_i
 _SILENCE: Final = 4.0
 _DEADLINE: Final = 1.0
 _SETTLE: Final = 1.0
+_COLD_START: Final = 60.0
 _TEXT: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
 
 
@@ -317,6 +321,7 @@ _TEXT: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
 class _SilentRequest:
     client_port: int
     client_closed_at: float | None
+    caller: str
 
 
 def _assert_closed_at_the_deadline(request: _SilentRequest, started: float) -> None:
@@ -329,11 +334,20 @@ def _assert_closed_at_the_deadline(request: _SilentRequest, started: float) -> N
 
 
 @dataclass(frozen=True, slots=True)
+class _StalledArrival:
+    caller: str
+    at: float
+
+
+_CALLER_HEADER: Final = "x-ttft-caller"
+
+
+@dataclass(frozen=True, slots=True)
 class _SilentUpstream:
     api_base: str
     silent: "queue.SimpleQueue[_SilentRequest]"
     answered_ports: "queue.SimpleQueue[int]"
-    stalled_arrivals: "queue.SimpleQueue[float]"
+    stalled_arrivals: "queue.SimpleQueue[_StalledArrival]"
 
     def silent_requests(self, count: int) -> tuple[_SilentRequest, ...]:
         return tuple(self.silent.get(timeout=_SILENCE + 1) for _ in range(count))
@@ -341,7 +355,7 @@ class _SilentUpstream:
     def ports_answered(self) -> frozenset[int]:
         return frozenset(self.answered_ports.get_nowait() for _ in range(self.answered_ports.qsize()))
 
-    def stalled_arrival_times(self) -> tuple[float, ...]:
+    def stalled_arrivals_so_far(self) -> tuple[_StalledArrival, ...]:
         return tuple(self.stalled_arrivals.get_nowait() for _ in range(self.stalled_arrivals.qsize()))
 
 
@@ -390,7 +404,7 @@ def _anthropic_answer(text: str) -> tuple[bytes, bytes]:
 def _upstream_silent(silent_requests: int, *, before_headers: bool = False) -> Generator[_SilentUpstream]:
     silent: Final = queue.SimpleQueue[_SilentRequest]()
     answered_ports: Final = queue.SimpleQueue[int]()
-    stalled_arrivals: Final = queue.SimpleQueue[float]()
+    stalled_arrivals: Final = queue.SimpleQueue[_StalledArrival]()
     silent_turns: Final = itertools.count()
 
     class Handler(BaseHTTPRequestHandler):
@@ -401,7 +415,7 @@ def _upstream_silent(silent_requests: int, *, before_headers: bool = False) -> G
             answers_at_once: Final = self.path.startswith(("/answer/", "/paused/"))
             stalls: Final = not answers_at_once and next(silent_turns) < silent_requests
             if stalls:
-                stalled_arrivals.put(time.monotonic())
+                stalled_arrivals.put(_StalledArrival(self._caller(), time.monotonic()))
             if not (stalls and before_headers):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -409,7 +423,7 @@ def _upstream_silent(silent_requests: int, *, before_headers: bool = False) -> G
                 self.end_headers()
                 self.wfile.flush()
             if stalls:
-                silent.put(_SilentRequest(self.client_address[1], self._client_closed_at()))
+                silent.put(_SilentRequest(self.client_address[1], self._client_closed_at(), self._caller()))
                 self.close_connection = True
                 return
             answered_ports.put(self.client_address[1])
@@ -420,6 +434,9 @@ def _upstream_silent(silent_requests: int, *, before_headers: bool = False) -> G
                 time.sleep(_DEADLINE * 3)
             self._write_chunk(rest)
             self._write_chunk(b"")
+
+        def _caller(self) -> str:
+            return self.headers.get(_CALLER_HEADER, "")
 
         def _write_chunk(self, data: bytes) -> None:
             _ = self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
@@ -452,7 +469,7 @@ _PRIMARY_PATHS: Final[Mapping[str, str]] = {
 }
 
 
-def _silent_primary(provider: str, api_base: str) -> Mapping[str, object]:
+def _silent_primary(provider: str, api_base: str, deadline: float) -> Mapping[str, object]:
     params: Final[Mapping[str, Mapping[str, object]]] = {
         "openai": {"model": "openai/ttft-primary", "api_key": "fake"},
         "anthropic": {"model": "anthropic/ttft-primary", "api_key": "fake"},
@@ -479,16 +496,18 @@ def _silent_primary(provider: str, api_base: str) -> Mapping[str, object]:
         "litellm_params": {
             **params[provider],
             "api_base": f"{api_base}{_PRIMARY_PATHS.get(provider, '')}",
-            "stream_ttft_timeout": _DEADLINE,
+            "stream_ttft_timeout": deadline,
         },
         "model_info": {"id": "ttft-primary"},
     }
 
 
-def _router_over_silent_primary(provider: str, upstream: _SilentUpstream, primary_path: str = "") -> Router:
+def _router_over_silent_primary(
+    provider: str, upstream: _SilentUpstream, primary_path: str = "", deadline: float = _DEADLINE
+) -> Router:
     return Router(
         model_list=[
-            _silent_primary(provider, f"{upstream.api_base}{primary_path}"),
+            _silent_primary(provider, f"{upstream.api_base}{primary_path}", deadline),
             {
                 "model_name": "fallback",
                 "litellm_params": {
@@ -505,11 +524,28 @@ def _router_over_silent_primary(provider: str, upstream: _SilentUpstream, primar
     )
 
 
-def _served(router: Router) -> str:
+def _served(router: Router, **request: object) -> str:
     stream: Final = router.completion(
-        model="primary", messages=[{"role": "user", "content": "hi"}], max_tokens=10, stream=True
+        model="primary", messages=[{"role": "user", "content": "hi"}], max_tokens=10, stream=True, **request
     )
     return "".join(_chunk_text(chunk) for chunk in stream)
+
+
+@dataclass(frozen=True, slots=True)
+class _CallerServed:
+    caller: str
+    started: float
+    text: str
+
+
+def _served_to(router: Router, caller: str) -> _CallerServed:
+    started: Final = time.monotonic()
+    return _CallerServed(caller, started, _served(router, extra_headers={_CALLER_HEADER: caller}))
+
+
+def _warm_up(provider: str) -> None:
+    with _upstream_silent(silent_requests=0) as upstream:
+        _ = _served(_router_over_silent_primary(provider, upstream, deadline=_COLD_START))
 
 
 def _text_of(chunk: object) -> str:
@@ -531,15 +567,21 @@ async def _served_async(router: Router, call: str, **request: object) -> str:
     return "".join([_chunk_text(chunk) async for chunk in chat_stream])
 
 
+async def _warm_up_async(provider: str, call: str) -> None:
+    with _upstream_silent(silent_requests=0) as upstream:
+        _ = await _served_async(_router_over_silent_primary(provider, upstream, deadline=_COLD_START), call)
+
+
 @pytest.mark.parametrize("provider", ("openai", "anthropic", "bedrock", "gemini", "openai-text", "azure-cloudflare"))
 def test_a_sync_chat_stream_whose_headers_are_held_past_its_first_output_deadline_closes_its_connection_then(
     provider: str,
 ) -> None:
+    _warm_up(provider)
     with _upstream_silent(silent_requests=1, before_headers=True) as upstream:
         router: Final = _router_over_silent_primary(provider, upstream)
         started: Final = time.monotonic()
         served: Final = _served(router)
-        held: Final = upstream.silent_requests(len(upstream.stalled_arrival_times()))
+        held: Final = upstream.silent_requests(len(upstream.stalled_arrivals_so_far()))
     assert served == "ttft-fallback"
     assert held, "the primary never reached the upstream"
     for request in held:
@@ -603,14 +645,13 @@ def test_a_sync_chat_stream_whose_device_login_ends_past_its_first_output_deadli
         _github_device_login(_DEADLINE * 1.5, monkeypatch, tmp_path) as login,
         _upstream_silent(silent_requests=0) as upstream,
     ):
-        router: Final = _router_over_silent_primary("github_copilot", upstream)
         stored_login: Final = tmp_path / "access-token"
         _ = stored_login.write_text("ttft-token")
-        warmed: Final = _served(router)
+        _warm_up("github_copilot")
         stored_login.unlink()
-        served: Final = _served(router)
+        served: Final = _served(_router_over_silent_primary("github_copilot", upstream))
         logged_in: Final = login.finished_at.qsize()
-    assert (warmed, served, logged_in) == ("ttft-primary", "ttft-primary", 1)
+    assert (served, logged_in) == ("ttft-primary", 1)
 
 
 @pytest.mark.parametrize("before_headers", (True, False), ids=("headers-held", "silent-after-headers"))
@@ -621,6 +662,10 @@ def test_a_sync_chat_stream_held_after_a_device_login_past_its_first_output_dead
         _github_device_login(_DEADLINE * 1.5, monkeypatch, tmp_path) as login,
         _upstream_silent(silent_requests=1, before_headers=before_headers) as upstream,
     ):
+        stored_login: Final = tmp_path / "access-token"
+        _ = stored_login.write_text("ttft-token")
+        _warm_up("github_copilot")
+        stored_login.unlink()
         served: Final = _served(_router_over_silent_primary("github_copilot", upstream))
         (held,) = upstream.silent_requests(1)
         logged_in_at: Final = login.finished_at.get(timeout=_SILENCE)
@@ -632,28 +677,38 @@ def test_sync_chat_streams_queued_behind_held_headers_send_nothing_once_their_fi
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pool_size: Final = 2
-    callers: Final = 4
+    callers: Final = tuple(f"caller-{number}" for number in range(4))
     attempt_log: Final = _SyncAttemptLog()
     monkeypatch.setattr(litellm, "failure_callback", [attempt_log])
     monkeypatch.setattr(
         litellm, "sync_transport", httpx.HTTPTransport(limits=httpx.Limits(max_connections=pool_size)), raising=False
     )
     monkeypatch.setattr(litellm, "module_level_client", HTTPHandler())
-    with _upstream_silent(silent_requests=callers, before_headers=True) as upstream:
+    with _upstream_silent(silent_requests=len(callers) + 1, before_headers=True) as upstream:
         router: Final = _router_over_silent_primary("anthropic", upstream)
-        started: Final = time.monotonic()
-        with ThreadPoolExecutor(max_workers=callers) as pool:
-            served: Final = tuple(pool.map(_served, itertools.repeat(router, callers)))
-        ended: Final = attempt_log.failure_times(callers, within=_SILENCE)
-        arrivals: Final = upstream.stalled_arrival_times()
-        held: Final = upstream.silent_requests(len(arrivals))
-    assert served == ("ttft-fallback",) * callers
-    assert len(ended) == callers, f"{len(ended)} of the {callers} abandoned primary calls ended within {_SILENCE}s"
-    assert attempt_log.failures == (("ttft-primary", "Timeout", True),) * callers
-    assert_enforced_within(max(ended) - started, configured=_DEADLINE, slack=1.5)
-    assert_enforced_within(max(arrivals, default=started) - started, configured=_DEADLINE, slack=0.25)
+        warmed: Final = _served_to(router, "warm-up")
+        warm_up_failures: Final = len(attempt_log.failed_attempts_within(1, within=_COLD_START))
+        with ThreadPoolExecutor(max_workers=len(callers)) as pool:
+            served: Final = tuple(pool.map(functools.partial(_served_to, router), callers))
+        measured: Final = attempt_log.failed_attempts_within(len(callers) + 1, within=_SILENCE)[1:]
+        every_arrival: Final = upstream.stalled_arrivals_so_far()
+        every_held: Final = upstream.silent_requests(len(every_arrival))
+    ended_after: Final = tuple((end - start).total_seconds() for start, end in measured)
+    caller_started: Final = {outcome.caller: outcome.started for outcome in served}
+    arrivals: Final = tuple(arrival for arrival in every_arrival if arrival.caller != warmed.caller)
+    held: Final = tuple(request for request in every_held if request.caller != warmed.caller)
+    assert warm_up_failures == 1, f"the warm-up's primary failure was not logged within {_COLD_START}s"
+    assert tuple(outcome.text for outcome in (warmed, *served)) == ("ttft-fallback",) * (len(callers) + 1)
+    assert len(ended_after) == len(callers), (
+        f"{len(ended_after)} of the {len(callers)} abandoned primary calls ended within {_SILENCE}s"
+    )
+    assert attempt_log.failures == (("ttft-primary", "Timeout", True),) * (len(callers) + 1)
+    for seconds in ended_after:
+        assert_enforced_within(seconds, configured=_DEADLINE, slack=1.5)
+    for arrival in arrivals:
+        assert_enforced_within(arrival.at - caller_started[arrival.caller], configured=_DEADLINE, slack=0.25)
     for request in held:
-        _assert_closed_at_the_deadline(request, started)
+        _assert_closed_at_the_deadline(request, caller_started[request.caller])
 
 
 @pytest.mark.parametrize("shared_logging", (False, True), ids=("own-logging", "shared-logging"))
@@ -672,8 +727,8 @@ def test_a_sync_chat_stream_whose_headers_are_held_past_its_first_output_deadlin
         )
         text: Final = "".join(_chunk_text(chunk) for chunk in stream)
         assert attempt_log.served.wait(timeout=_SILENCE)
-        _ = attempt_log.failure_times(1, within=_SILENCE)
-        _ = attempt_log.failure_times(2, within=_SETTLE)
+        _ = attempt_log.failed_attempts_within(1, within=_COLD_START)
+        _ = attempt_log.failed_attempts_within(2, within=_SETTLE)
     assert text == "ttft-fallback"
     assert attempt_log.successes == ("ttft-fallback",)
     assert attempt_log.success_exceptions == (None,)
@@ -737,6 +792,7 @@ async def test_an_async_stream_cut_at_its_first_output_deadline_logs_one_marked_
 def test_a_sync_chat_stream_that_pauses_past_its_first_output_deadline_after_its_first_output_is_served_whole(
     provider: str,
 ) -> None:
+    _warm_up(provider)
     with _upstream_silent(silent_requests=0) as upstream:
         router: Final = _router_over_silent_primary(provider, upstream, primary_path="/paused")
         served: Final = _served(router)
@@ -747,6 +803,7 @@ def test_a_sync_chat_stream_that_pauses_past_its_first_output_deadline_after_its
 def test_a_sync_chat_stream_whose_upstream_goes_silent_after_its_headers_closes_its_connection_at_the_deadline(
     provider: str,
 ) -> None:
+    _warm_up(provider)
     with _upstream_silent(silent_requests=1) as upstream:
         router: Final = _router_over_silent_primary(provider, upstream)
         started: Final = time.monotonic()
@@ -759,20 +816,22 @@ def test_a_sync_chat_stream_whose_upstream_goes_silent_after_its_headers_closes_
 def test_concurrent_sync_chat_streams_whose_upstream_goes_silent_after_their_headers_all_close_at_the_deadline() -> (
     None
 ):
-    callers: Final = 8
-    with _upstream_silent(silent_requests=callers) as upstream:
+    callers: Final = tuple(f"caller-{number}" for number in range(8))
+    _warm_up("openai")
+    with _upstream_silent(silent_requests=len(callers)) as upstream:
         router: Final = _router_over_silent_primary("openai", upstream)
-        started: Final = time.monotonic()
-        with ThreadPoolExecutor(max_workers=callers) as pool:
-            served: Final = tuple(pool.map(_served, itertools.repeat(router, callers)))
-        cut: Final = upstream.silent_requests(callers)
-    assert served == ("ttft-fallback",) * callers
+        with ThreadPoolExecutor(max_workers=len(callers)) as pool:
+            served: Final = tuple(pool.map(functools.partial(_served_to, router), callers))
+        cut: Final = upstream.silent_requests(len(callers))
+    caller_started: Final = {outcome.caller: outcome.started for outcome in served}
+    assert tuple(outcome.text for outcome in served) == ("ttft-fallback",) * len(callers)
     for request in cut:
-        _assert_closed_at_the_deadline(request, started)
+        _assert_closed_at_the_deadline(request, caller_started[request.caller])
 
 
 @pytest.mark.parametrize("provider", ("openai", "anthropic"))
 def test_a_connection_shut_down_at_the_first_output_deadline_is_not_reused_by_the_next_call(provider: str) -> None:
+    _warm_up(provider)
     with _upstream_silent(silent_requests=1) as upstream:
         router: Final = _router_over_silent_primary(provider, upstream)
         started: Final = time.monotonic()

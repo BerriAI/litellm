@@ -1,5 +1,6 @@
 import concurrent.futures
 import contextlib
+import functools
 import gc
 import queue
 import select
@@ -482,20 +483,24 @@ def _reset_within(peer: _Http2Peer, seconds: float) -> tuple[int, int] | None:
         return None
 
 
-def _headers_written_after(hold: Callable[[], None]) -> Callable[[httpx.Request], None]:
-    def hold_the_headers_write(request: httpx.Request) -> None:
+def _held_after(held_event: str, hold: Callable[[], None]) -> Callable[[httpx.Request], None]:
+    def hold_after_the_event(request: httpx.Request) -> None:
         checked: Final[object] = request.extensions.get("trace")
         if not callable(checked):
             return
 
         def trace(event: str, info: Mapping[str, object]) -> None:
             _ = checked(event, info)
-            if event == "http2.send_request_headers.started":
+            if event == held_event:
                 hold()
 
         request.extensions["trace"] = trace  # rebind-ok: an httpx request hook works by editing its request
 
-    return hold_the_headers_write
+    return hold_after_the_event
+
+
+def _headers_written_after(hold: Callable[[], None]) -> Callable[[httpx.Request], None]:
+    return _held_after("http2.send_request_headers.started", hold)
 
 
 def _past_the_deadline_of(due: FirstOutputDue) -> Callable[[], None]:
@@ -503,6 +508,31 @@ def _past_the_deadline_of(due: FirstOutputDue) -> Callable[[], None]:
         _ = threading.Event().wait(due.at - time.monotonic() + 0.1)
 
     return wait
+
+
+def _bytes_received_on_one_connection(listener: socket.socket) -> "concurrent.futures.Future[object]":
+    def receive() -> bytes:
+        connection, _ = listener.accept()
+        with connection:
+            chunks: Final = iter(functools.partial(connection.recv, 65536), b"")
+            return b"".join(chunks)
+
+    return _on_a_daemon_thread(receive)
+
+
+def test_a_request_whose_http11_connection_opens_after_its_first_output_deadline_is_never_sent(
+    socket_dir: Path,
+) -> None:
+    path: Final = socket_dir / "provider.sock"
+    due: Final = _due(time.monotonic() + 0.5)
+    late_connection: Final = _held_after("connection.connect_unix_socket.complete", _past_the_deadline_of(due))
+    with _listening(path) as listener, _client_at(path, http2=False, later_request_hooks=(late_connection,)) as client:
+        received: Final = _bytes_received_on_one_connection(listener)
+        with pytest.raises(httpx.TimeoutException):
+            _ = call_due_by(due, lambda: client.post(_PROVIDER_URL, content=b"the prompt"))
+        sent: Final = received.result(timeout=5)
+
+    assert sent == b"", "the request whose connection opened after its deadline was sent"
 
 
 def test_a_request_whose_http2_headers_go_out_after_its_first_output_deadline_resets_its_stream_before_its_body(
