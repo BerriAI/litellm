@@ -9,6 +9,7 @@ they may send a stale `mcp-session-id` header. This test verifies that:
 
 import asyncio
 import json
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1888,8 +1889,9 @@ async def test_streamable_http_skips_preflight_for_disabled_methods(  # test-qua
 
 @pytest.mark.asyncio
 async def test_session_ui_extension_follows_the_session_to_another_worker():
-    """A worker that never saw the session's initialize still learns the client's MCP Apps UI capability, and only
-    for the caller that opened the session."""
+    """The session id the client gets back carries its MCP Apps UI capability, so a worker that never saw the
+    session's initialize and shares no store still learns it, while the worker holding the session keeps
+    seeing the id the MCP SDK issued."""
     from mcp.server.context import ServerRequestContext
     from starlette.requests import Request
 
@@ -1905,7 +1907,7 @@ async def test_session_ui_extension_follows_the_session_to_another_worker():
         session_manager_stateless,
     )
 
-    session_id: Final = "session-opened-on-another-worker"
+    issued_session_id: Final = "session-opened-on-another-worker"
     settings: Final = {"mimeTypes": ["text/html;profile=mcp-app"]}
     opener: Final = UserAPIKeyAuth(api_key="opener-key")
     initialize: Final = json.dumps(
@@ -1921,44 +1923,59 @@ async def test_session_ui_extension_follows_the_session_to_another_worker():
         }
     ).encode()
 
-    initialize_send: Final = _wrap_send_with_stateful_session_auth_context(
-        AsyncMock(),
+    def session_id_header(message_or_scope: Mapping[str, object]) -> str | None:
+        return next(
+            (value.decode() for name, value in message_or_scope["headers"] if name == b"mcp-session-id"),
+            None,
+        )
+
+    client_send: Final = AsyncMock()
+    await _wrap_send_with_stateful_session_auth_context(
+        client_send,
         MagicMock(),
         _owner_fingerprint_for(opener),
         ui_extension=_extract_initialize_ui_extension(initialize),
-    )
-    await initialize_send(
-        {"type": "http.response.start", "status": 200, "headers": [(b"mcp-session-id", session_id.encode())]}
-    )
-    _remove_stateful_session_tracking(session_id)
+    )({"type": "http.response.start", "status": 200, "headers": [(b"mcp-session-id", issued_session_id.encode())]})
+    _remove_stateful_session_tracking(issued_session_id)
+    client_session_id: Final = session_id_header(client_send.await_args.args[0])
+    assert client_session_id is not None and client_session_id != issued_session_id
 
-    async def seen_by_the_other_worker(caller: UserAPIKeyAuth) -> object:
+    async def handled_by_a_worker(sent_session_id: str, held_sessions: Mapping[str, object]):
         forwarded: Final[dict[str, object]] = {}
+        worker_send: Final = AsyncMock()
 
-        async def capture(scope, _receive, _send) -> None:
+        async def capture(scope, _receive, send) -> None:
             forwarded.update(scope)
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(name, value) for name, value in scope["headers"] if name == b"mcp-session-id"],
+                }
+            )
 
         with (
             patch(
                 "litellm.proxy.mcp_server.server.extract_mcp_auth_context",
                 new_callable=AsyncMock,
-                return_value=(caller, None, None, None, None, None),
+                return_value=(opener, None, None, None, None, None),
             ),
             patch("litellm.proxy.mcp_server.server.set_auth_context"),
             patch("litellm.proxy.mcp_server.server._SESSION_MANAGERS_INITIALIZED", True),
             patch.object(session_manager_stateless, "handle_request", new=AsyncMock(side_effect=capture)),
+            patch.object(session_manager_stateful, "handle_request", new=AsyncMock(side_effect=capture)),
             patch.object(session_manager_stateless, "_server_instances", {}),
-            patch.object(session_manager_stateful, "_server_instances", {}),
+            patch.object(session_manager_stateful, "_server_instances", dict(held_sessions)),
         ):
             await handle_streamable_http_mcp(
                 {
                     "type": "http",
                     "method": "POST",
                     "path": "/mcp",
-                    "headers": [(b"content-type", b"application/json"), (b"mcp-session-id", session_id.encode())],
+                    "headers": [(b"content-type", b"application/json"), (b"mcp-session-id", sent_session_id.encode())],
                 },
                 AsyncMock(),
-                AsyncMock(),
+                worker_send,
             )
         token: Final = active_mcp_request_ctx_var.set(
             ServerRequestContext(
@@ -1970,38 +1987,23 @@ async def test_session_ui_extension_follows_the_session_to_another_worker():
             )
         )
         try:
-            return get_client_ui_extension()
+            return (
+                get_client_ui_extension(),
+                session_id_header(forwarded),
+                session_id_header(worker_send.await_args.args[0]),
+            )
         finally:
             active_mcp_request_ctx_var.reset(token)
+            _remove_stateful_session_tracking(issued_session_id)
 
-    assert await seen_by_the_other_worker(opener) == {MCP_UI_EXTENSION: settings}
-    assert await seen_by_the_other_worker(UserAPIKeyAuth(api_key="another-key")) is None
-
-
-@pytest.mark.asyncio
-async def test_worker_holding_the_session_rewrites_an_expired_shared_ui_extension():
-    """The worker that holds the session restores the shared UI capability from its own memory once the shared
-    record is an idle timeout old, so a session kept alive past the record's lifetime keeps its UI tools on
-    other workers."""
-    from litellm.proxy.mcp_server import server as mcp_server
-    from litellm.proxy.proxy_server import mcp_session_cache
-
-    session_id: Final = "session-kept-alive-past-the-shared-record"
-    settings: Final = {"mimeTypes": ["text/html;profile=mcp-app"]}
-    owner: Final = mcp_server._owner_fingerprint_for(UserAPIKeyAuth(api_key="opener-key"))
-    opened_at: Final = 1_000.0
-
-    with patch.object(mcp_server, "time", MagicMock(monotonic=MagicMock(return_value=opened_at))):
-        await mcp_server._wrap_send_with_stateful_session_auth_context(
-            AsyncMock(), MagicMock(), owner, ui_extension=settings
-        )({"type": "http.response.start", "status": 200, "headers": [(b"mcp-session-id", session_id.encode())]})
-    await mcp_session_cache.async_delete_cache(mcp_server._session_ui_extension_cache_key(session_id))
-    assert await mcp_server._shared_session_ui_extension(session_id, owner) is None
-
-    later: Final = opened_at + mcp_server._STATEFUL_SESSION_IDLE_TIMEOUT_SECONDS
-    try:
-        with patch.object(mcp_server, "time", MagicMock(monotonic=MagicMock(return_value=later))):
-            await mcp_server._keep_session_ui_extension_shared(session_id, owner)
-        assert await mcp_server._shared_session_ui_extension(session_id, owner) == settings
-    finally:
-        mcp_server._remove_stateful_session_tracking(session_id)
+    assert await handled_by_a_worker(client_session_id, {}) == (
+        {MCP_UI_EXTENSION: settings},
+        None,
+        None,
+    )
+    assert await handled_by_a_worker(client_session_id, {issued_session_id: MagicMock()}) == (
+        None,
+        issued_session_id,
+        client_session_id,
+    )
+    assert (await handled_by_a_worker(issued_session_id, {}))[0] is None

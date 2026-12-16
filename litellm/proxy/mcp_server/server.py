@@ -5,6 +5,8 @@ LiteLLM MCP Server Routes
 # pyright: reportInvalidTypeForm=false, reportArgumentType=false, reportOptionalCall=false
 
 import asyncio
+import base64
+import binascii
 import contextlib
 import contextvars
 import hashlib
@@ -18,7 +20,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, M
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Final, Literal, NamedTuple, NoReturn, Protocol
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol
 
 import httpx
 from fastapi import FastAPI, HTTPException
@@ -27,9 +29,7 @@ from starlette.requests import Request as StarletteRequest
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from starlette.types import Message, Receive, Scope, Send
-from typing_extensions import ReadOnly, TypedDict
 
-from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.constants import (
     MCP_ADMISSION_BODY_PEEK_TIMEOUT_SECONDS,
@@ -131,7 +131,6 @@ if TYPE_CHECKING:
 _redact_mcp_resource_url: Final = redact_mcp_resource_url
 
 _STATEFUL_SESSION_IDLE_TIMEOUT_SECONDS: Final = 30 * 60
-_SESSION_UI_EXTENSIONS_TARGET: Final = "mcp_session_ui_extensions"
 # Upper bound on concurrent stateful sessions a single caller may hold. Each
 # `initialize` creates a session that survives until the idle timeout, so
 # without a cap an authenticated client could spam `initialize` and exhaust
@@ -145,24 +144,9 @@ _MAX_STATEFUL_SESSIONS_PER_OWNER: Final = 100
 # arbitrarily large body just to make a routing decision.
 _MCP_ROUTING_PEEK_MAX_BYTES: Final = 4096
 
-
-class _SharedSessionUIExtension(TypedDict):
-    owner: ReadOnly[str]
-    settings: ReadOnly[Mapping[str, object]]
-
-
-class _SessionUIExtension(NamedTuple):
-    settings: Mapping[str, object]
-    shared_at: float
-
-
-_SHARED_SESSION_UI_EXTENSION: Final = TypeAdapter[_SharedSessionUIExtension | None](_SharedSessionUIExtension | None)
-
-
-def _session_ui_extension_cache_key(session_id: str) -> str:
-    return f"mcp_session_ui_extension:{session_id}"
-
-
+_MCP_SESSION_ID_HEADER: Final = b"mcp-session-id"
+_SESSION_UI_EXTENSION_SEPARATOR: Final = "."
+_CARRIED_UI_EXTENSION: Final = TypeAdapter[dict[str, object]](dict[str, object])
 # ASGI scope keys carrying OTel request state into a stateful MCP message handler.
 _MCP_TRANSPORT_SPAN_SCOPE_KEY: Final = "litellm_otel_transport_span"
 _MCP_DESTINATIONS_SCOPE_KEY: Final = "litellm_otel_request_destinations"
@@ -800,7 +784,6 @@ if MCP_AVAILABLE:
     _stateful_session_locks: Final[dict[str, asyncio.Lock]] = {}
     _stateful_session_active_request_counts: Final[dict[str, int]] = {}
     _stateful_session_client_info: Final[dict[str, Implementation]] = {}  # mutable-ok: cleared on session teardown
-    _stateful_session_ui_extensions: Final[dict[str, _SessionUIExtension]] = {}  # mutable-ok: cleared on teardown
     _admin_terminated_session_ids: Final[dict[str, float]] = {}  # mutable-ok: admin-closed id -> last replay
 
     class _TerminableTransport(Protocol):
@@ -821,7 +804,6 @@ if MCP_AVAILABLE:
         _stateful_session_locks.pop(session_id, None)
         _stateful_session_active_request_counts.pop(session_id, None)
         _stateful_session_client_info.pop(session_id, None)
-        _stateful_session_ui_extensions.pop(session_id, None)
         operations.global_mcp_server_manager.release_upstream_sessions(session_id)
 
     # Keep this alias so existing references to session_manager still work
@@ -1634,41 +1616,58 @@ if MCP_AVAILABLE:
             return None
         return ui_extension_settings((capabilities.extensions or {}).get(MCP_UI_EXTENSION))
 
-    @with_service_target(_SESSION_UI_EXTENSIONS_TARGET)
-    async def _share_session_ui_extension(
-        session_id: str, owner_fingerprint: str, ui_extension: Mapping[str, object]
-    ) -> None:
-        """Workers hold MCP sessions in their own memory, so the session's UI capability goes to the
-        shared MCP session cache for the worker that receives a later request of that session.
+    def _session_id_carrying_ui_extension(session_id: str, ui_extension: Mapping[str, object]) -> str:
+        """Workers hold MCP sessions in their own memory and share no store by default, so the session id
+        the client gets back carries its UI capability to whichever worker receives the next request."""
+        encoded: Final = base64.urlsafe_b64encode(json.dumps(ui_extension, separators=(",", ":")).encode())
+        return f"{session_id}{_SESSION_UI_EXTENSION_SEPARATOR}{encoded.decode().rstrip('=')}"
 
-        The record outlives two idle timeouts and is rewritten once it is one idle timeout old, so it
-        cannot expire while the worker that holds the session still does."""
-        from litellm.proxy.proxy_server import mcp_session_cache  # noqa: PLC0415  # proxy imports this module
-
-        await mcp_session_cache.async_set_cache(
-            key=_session_ui_extension_cache_key(session_id),
-            value={"owner": owner_fingerprint, "settings": dict(ui_extension)},
-            ttl=2 * _STATEFUL_SESSION_IDLE_TIMEOUT_SECONDS,
-        )
-        _stateful_session_ui_extensions[session_id] = _SessionUIExtension(ui_extension, time.monotonic())
-
-    @with_service_target(_SESSION_UI_EXTENSIONS_TARGET)
-    async def _shared_session_ui_extension(session_id: str, owner_fingerprint: str) -> Mapping[str, object] | None:
-        from litellm.proxy.proxy_server import mcp_session_cache  # noqa: PLC0415  # proxy imports this module
-
-        try:
-            shared: Final = _SHARED_SESSION_UI_EXTENSION.validate_python(
-                await mcp_session_cache.async_get_cache(key=_session_ui_extension_cache_key(session_id))
-            )
-        except ValidationError:
+    def _ui_extension_carried_by(session_id: str) -> tuple[str, Mapping[str, object]] | None:
+        bare_session_id, separator, encoded = session_id.partition(_SESSION_UI_EXTENSION_SEPARATOR)
+        if not separator:
             return None
-        return shared["settings"] if shared is not None and shared["owner"] == owner_fingerprint else None
+        try:
+            return bare_session_id, _CARRIED_UI_EXTENSION.validate_json(
+                base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+            )
+        except (binascii.Error, ValidationError):
+            return None
 
-    async def _keep_session_ui_extension_shared(session_id: str, owner_fingerprint: str) -> None:
-        held: Final = _stateful_session_ui_extensions.get(session_id)
-        if held is None or time.monotonic() - held.shared_at < _STATEFUL_SESSION_IDLE_TIMEOUT_SECONDS:
-            return
-        await _share_session_ui_extension(session_id, owner_fingerprint, held.settings)
+    def _is_session_id_header(name: bytes | str) -> bool:
+        return (name if isinstance(name, bytes) else name.encode()).lower() == _MCP_SESSION_ID_HEADER
+
+    def _take_ui_extension_from_session_id(scope: Scope) -> tuple[str, Mapping[str, object]] | None:
+        """Hands the rest of the gateway the session id the MCP SDK issued and returns the id the client
+        sent with the UI capability it carried, or None when the id carries none."""
+        client_session_id: Final = _get_session_id_from_scope(scope)
+        carried: Final = _ui_extension_carried_by(client_session_id) if client_session_id is not None else None
+        if client_session_id is None or carried is None:
+            return None
+        bare_session_id, ui_extension = carried
+        scope["headers"] = [  # rebind-ok: the handlers after this one read the session id from the ASGI scope
+            (name, bare_session_id.encode() if _is_session_id_header(name) else value)
+            for name, value in _raw_header_pairs(scope)
+        ]
+        return client_session_id, ui_extension
+
+    def _with_session_id(message: Message, session_id: str) -> Message:
+        return {
+            **message,
+            "headers": [
+                (name, session_id.encode() if _is_session_id_header(name) else value)
+                for name, value in _raw_header_pairs(message)
+            ],
+        }
+
+    def _wrap_send_with_client_session_id(send: Send, client_session_id: str) -> Send:
+        async def wrapped_send(message: Message) -> None:
+            await send(
+                _with_session_id(message, client_session_id)
+                if message.get("type") == "http.response.start"
+                else message
+            )
+
+        return wrapped_send
 
     def _group_session_counts(
         sessions: Sequence[MCPGatewaySession],
@@ -2715,6 +2714,9 @@ if MCP_AVAILABLE:
         """Handle MCP requests through StreamableHTTP."""
         try:
             reject_disallowed_mcp_origin(StarletteRequest(scope))
+            carried: Final = _take_ui_extension_from_session_id(scope)
+            if carried is not None:
+                send = _wrap_send_with_client_session_id(send, carried[0])  # rebind-ok: wraps the ASGI send
             bad_version: Final = unsupported_protocol_version(scope)
             if bad_version is not None:
                 supported: Final = ", ".join(configured_versions())
@@ -2871,12 +2873,8 @@ if MCP_AVAILABLE:
                 if handled:
                     # Request was fully handled (e.g., DELETE on non-existent session)
                     return
-                session_owner: Final = _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip)
-                if _get_session_id_from_scope(scope) is None:
-                    shared_ui_extension: Final = await _shared_session_ui_extension(session_id, session_owner)
-                    scope[SESSION_UI_EXTENSION_KEY] = shared_ui_extension  # rebind-ok: ASGI scope carries request state
-                else:
-                    await _keep_session_ui_extension_shared(session_id, session_owner)
+                if carried is not None and _get_session_id_from_scope(scope) is None:
+                    scope[SESSION_UI_EXTENSION_KEY] = carried[1]  # rebind-ok: ASGI scope carries request state
                 session_id = _get_session_id_from_scope(scope)
 
             rejection: Final = await _preflight_streamable_http_modern_interaction(
@@ -3483,7 +3481,10 @@ if MCP_AVAILABLE:
                         if client_info is not None:
                             _stateful_session_client_info[session_id] = client_info
                         if ui_extension is not None:
-                            await _share_session_ui_extension(session_id, owner_fingerprint, ui_extension)
+                            await send(
+                                _with_session_id(message, _session_id_carrying_ui_extension(session_id, ui_extension))
+                            )
+                            return
                         break
             await send(message)
 

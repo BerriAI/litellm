@@ -110,7 +110,6 @@ def _patched_init_cache(
         patched.enter_context(patch.object(ps, "spend_counter_store", wired.spend_store))
         patched.enter_context(patch.object(ps, "cli_sso_session_cache", wired.cli_sso_cache))
         patched.enter_context(patch.object(ps, "saml_sso_cache", DualCache()))
-        patched.enter_context(patch.object(ps, "mcp_session_cache", DualCache()))
         patched.enter_context(patch.object(ps, "litellm_config_cache", DualCache()))
         patched.enter_context(patch.object(ps, "llm_router", None))
         patched.enter_context(patch("litellm.Cache", return_value=mock_litellm_cache))
@@ -208,7 +207,6 @@ class TestRedisAuthCacheFlag:
             ps.spend_counter_cache,
             ps.cli_sso_session_cache,
             ps.saml_sso_cache,
-            ps.mcp_session_cache,
             ps.litellm_config_cache,
         )
         with ExitStack() as detached:
@@ -232,13 +230,3 @@ class TestRedisAuthCacheFlag:
 def test_saml_sso_cache_always_gets_redis_regardless_of_flag(litellm_settings: dict[str, bool]) -> None:
     with _patched_init_cache(litellm_settings, _REDIS_PARAMS):
         assert ps.saml_sso_cache.redis_cache is not None
-
-
-@pytest.mark.parametrize(
-    "litellm_settings",
-    [{"enable_redis_auth_cache": True}, {"enable_redis_auth_cache": False}, {}],
-    ids=["flag-true", "flag-false", "flag-absent"],
-)
-def test_mcp_session_cache_always_gets_redis_regardless_of_flag(litellm_settings: dict[str, bool]) -> None:
-    with _patched_init_cache(litellm_settings, _REDIS_PARAMS):
-        assert ps.mcp_session_cache.redis_cache is not None

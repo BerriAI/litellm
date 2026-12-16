@@ -3160,7 +3160,6 @@ spend_counter_cache: Final = DualCache(default_in_memory_ttl=UserAPIKeyCacheTTLE
 spend_counter_store: Final = SpendCounterStore(connect(None).spend_counters())
 cli_sso_session_cache: Final = DualCache(default_in_memory_ttl=CLI_SSO_SESSION_TTL_SECONDS)
 saml_sso_cache: Final = DualCache(default_in_memory_ttl=SAML_AUTHN_REQUEST_TTL_SECONDS)
-mcp_session_cache: Final = StateCache(default_in_memory_ttl=UserAPIKeyCacheTTLEnum.in_memory_cache_ttl.value)
 model_max_budget_limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=spend_counter_cache)
 litellm.logging_callback_manager.add_litellm_callback(model_max_budget_limiter)
 redis_usage_cache: RedisCache | None = None  # redis cache used for tracking spend, tpm/rpm limits
@@ -5189,8 +5188,8 @@ def _attach_redis_usage_cache(redis_cache: RedisCache, enable_redis_auth_cache: 
     """
     Wires an established coordination Redis into the proxy-level caches that
     consume it directly: the spend counter cache, the CLI SSO login-session
-    cache, the SAML SSO sign-in cache, the MCP session cache, the cluster-wide
-    config cache, and (only when opted in) the virtual-key auth cache.
+    cache, the SAML SSO sign-in cache, the cluster-wide config cache, and (only
+    when opted in) the virtual-key auth cache.
 
     The CLI SSO login-session cache and the SAML SSO sign-in cache are always
     backed by Redis when available so that the browser SSO flows behind
@@ -5213,7 +5212,6 @@ def _attach_redis_usage_cache(redis_cache: RedisCache, enable_redis_auth_cache: 
         redis_cache,
         default_redis_ttl=SAML_AUTHN_REQUEST_TTL_SECONDS,
     )
-    mcp_session_cache.attach_redis_cache(redis_cache, default_redis_ttl=litellm.default_redis_ttl)
     if enable_redis_auth_cache is True:
         user_api_key_cache.attach_redis_cache(redis_cache)
         for shared_cache in (hook_cache, mcp_state_cache, jwks_cache, ui_settings_cache):
