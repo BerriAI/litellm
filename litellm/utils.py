@@ -4847,6 +4847,10 @@ def _is_prefixed_bedrock_arn_of(key: str, landed_key: str) -> bool:
     return landed_key.startswith("arn:") and key != landed_key
 
 
+def _is_plain_row_of_routed_name(key: str, landing_key: str, custom_llm_provider: str | None) -> bool:
+    return landing_key != key and _strip_api_routing_prefix(key, custom_llm_provider) != key
+
+
 def registration_base(key: str, value: Mapping[str, object], custom_llm_provider: str | None) -> Landing:
     provider: Final = str(value.get("litellm_provider") or "")
     if _skips_builtin_registration_lookup(key, provider):
@@ -4854,8 +4858,10 @@ def registration_base(key: str, value: Mapping[str, object], custom_llm_provider
     builtin_model_info: Final = _get_builtin_model_info_for_registration(
         model=key, custom_llm_provider=custom_llm_provider
     )
-    if not isinstance(builtin_model_info, ModelInfoLookupMiss) and not _is_prefixed_bedrock_arn_of(
-        key, builtin_model_info["key"]
+    if (
+        not isinstance(builtin_model_info, ModelInfoLookupMiss)
+        and not _is_prefixed_bedrock_arn_of(key, builtin_model_info["key"])
+        and not _is_plain_row_of_routed_name(key, builtin_model_info["key"], custom_llm_provider)
     ):
         return Landing(
             key=builtin_model_info["key"],
@@ -7739,10 +7745,10 @@ def _strip_api_routing_prefix(model: str, custom_llm_provider: str | None) -> st
     return provider_prefix + provider_local_model[len(routing_prefix) :]
 
 
-def _model_cost_lookup_order(
+def _exact_model_cost_lookup_order(
     model: str, potential_model_names: PotentialModelNamesAndCustomLLMProvider
 ) -> tuple[str, ...]:
-    routed_names: Final = (
+    return (
         potential_model_names["combined_model_name"],
         model,
         potential_model_names["region_free_combined_model_name"],
@@ -7751,11 +7757,17 @@ def _model_cost_lookup_order(
         potential_model_names["stripped_model_name"],
         potential_model_names["provider_prefixed_model_name"],
     )
+
+
+def _model_cost_lookup_order(
+    model: str, potential_model_names: PotentialModelNamesAndCustomLLMProvider
+) -> tuple[str, ...]:
+    routed_names: Final = _exact_model_cost_lookup_order(model, potential_model_names)
     custom_llm_provider: Final = potential_model_names["custom_llm_provider"] or None
     plain_model: Final = _strip_api_routing_prefix(model, custom_llm_provider)
     if plain_model == model:
         return routed_names
-    return routed_names + _model_cost_lookup_order(
+    return routed_names + _exact_model_cost_lookup_order(
         plain_model, get_potential_model_names(plain_model, custom_llm_provider)
     )
 
