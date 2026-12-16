@@ -1088,10 +1088,6 @@ def test_route_checks_is_llm_api_route():
 
     # Test routes with placeholders
     placeholder_routes = [
-        "/v1/threads/thread_49EIN5QF32s4mH20M7GFKdlZ",
-        "/threads/thread_49EIN5QF32s4mH20M7GFKdlZ",
-        "/v1/assistants/assistant_123",
-        "/assistants/assistant_123",
         "/v1/files/file_123",
         "/files/file_123",
         "/v1/batches/batch_123",

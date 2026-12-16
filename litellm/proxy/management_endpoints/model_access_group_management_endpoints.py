@@ -800,6 +800,23 @@ def _access_groups_of_deployments(deployments: Sequence[_DeploymentRow]) -> Mapp
     }
 
 
+def _validate_access_group_name(access_group: str) -> None:
+    if not access_group or not access_group.strip():
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "access_group is required and cannot be empty"},
+        )
+    if any(segment in {"", ".", ".."} for segment in access_group.split("/")):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": (
+                    "access_group cannot start or end with '/', contain '//', or include '.' or '..' path segments"
+                )
+            },
+        )
+
+
 @router.post(
     "/access_group/new",
     dependencies=_AUTH_DEPENDENCIES,
@@ -844,12 +861,7 @@ async def create_model_group(
 
     verbose_proxy_logger.debug("Creating access group: %s with models: %s", data.access_group, data.model_names)
 
-    # Validation: Check if access_group is provided
-    if not data.access_group or not data.access_group.strip():
-        raise HTTPException(
-            status_code=400,
-            detail={"error": "access_group is required and cannot be empty"},
-        )
+    _validate_access_group_name(data.access_group)
 
     # Validation: Check that at least one of model_names or model_ids is provided
     has_model_names: Final = data.model_names and len(data.model_names) > 0
@@ -997,7 +1009,7 @@ async def list_access_groups(
 
 
 @router.get(
-    "/access_group/{access_group}/info",
+    "/access_group/{access_group:path}/info",
     dependencies=_AUTH_DEPENDENCIES,
     response_model=AccessGroupInfo,
 )
@@ -1056,7 +1068,7 @@ async def get_access_group_info(
 
 
 @router.put(
-    "/access_group/{access_group}/update",
+    "/access_group/{access_group:path}/update",
     dependencies=_AUTH_DEPENDENCIES,
     response_model=NewModelGroupResponse,
 )
@@ -1175,7 +1187,7 @@ async def update_access_group(
 
 
 @router.delete(
-    "/access_group/{access_group}/delete",
+    "/access_group/{access_group:path}/delete",
     dependencies=_AUTH_DEPENDENCIES,
     response_model=DeleteModelGroupResponse,
 )
@@ -1285,7 +1297,7 @@ async def delete_access_group(
 
 
 @router.get(
-    "/access_group/{access_group}/budget",
+    "/access_group/{access_group:path}/budget",
     dependencies=_AUTH_DEPENDENCIES,
     response_model=AccessGroupBudgetResponse,
 )
@@ -1320,7 +1332,7 @@ async def get_access_group_budget(
 
 
 @router.put(
-    "/access_group/{access_group}/budget",
+    "/access_group/{access_group:path}/budget",
     dependencies=_AUTH_DEPENDENCIES,
     response_model=AccessGroupBudgetResponse,
 )
@@ -1398,7 +1410,7 @@ async def set_access_group_budget(
 
 
 @router.delete(
-    "/access_group/{access_group}/budget",
+    "/access_group/{access_group:path}/budget",
     dependencies=_AUTH_DEPENDENCIES,
     response_model=DeleteAccessGroupBudgetResponse,
 )

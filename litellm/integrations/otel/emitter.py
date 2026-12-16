@@ -174,7 +174,7 @@ class SpanEmitter:
         # The mapper chain is the sole source of span attributes. When not
         # passed in, resolve it from the config so there's one source of truth.
         self._mappers: list[AttributeMapper] = (
-            list(mappers) if mappers is not None else resolve_mappers(config.mapper_names)
+            list(mappers) if mappers is not None else resolve_mappers(config.mapper_names, config.semconv_message_parts)
         )
         self._langfuse: Final = (
             None if any(isinstance(mapper, LangfuseMapper) for mapper in self._mappers) else LangfuseMapper()

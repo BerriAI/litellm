@@ -17,7 +17,7 @@ class TestVertexAIFilesIntegration:
         # This test ensures the type annotations and error messages include vertex_ai
 
         # Test that calling with unsupported provider raises appropriate error
-        with pytest.raises(Exception, match="unsupported_provider' is not a valid LlmProviders") as exc_info:
+        with pytest.raises(litellm.BadRequestError) as exc_info:
             litellm.file_content(
                 file_id="test-file-id",
                 custom_llm_provider="unsupported_provider",  # This should fail
@@ -25,7 +25,8 @@ class TestVertexAIFilesIntegration:
 
         # The error message should mention supported providers including vertex_ai
         error_message = str(exc_info.value)
-        assert "vertex_ai" in error_message or "supported" in error_message.lower()
+        assert "unsupported_provider" in error_message
+        assert "vertex_ai" in error_message
 
     @pytest.mark.asyncio
     async def test_vertex_ai_file_content_with_timeout_and_retries(self):
