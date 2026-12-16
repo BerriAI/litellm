@@ -119,40 +119,46 @@ class Authorization:
     verifier: str = field(default_factory=lambda: secrets.token_urlsafe(48), repr=False)
     state: str = field(default_factory=lambda: secrets.token_urlsafe(24), repr=False)
 
-    def start(self, client: httpx.Client, endpoint: str, **extra: str) -> httpx.Response:
+    def _params(self, **extra: str) -> dict[str, str]:
         digest: Final = hashlib.sha256(self.verifier.encode()).digest()
-        return client.get(
-            endpoint,
-            params={
-                "client_id": self.client_id,
-                "redirect_uri": self.redirect_uri,
-                "response_type": "code",
-                "state": self.state,
-                "code_challenge": base64.urlsafe_b64encode(digest).rstrip(b"=").decode(),
-                "code_challenge_method": "S256",
-                **extra,
-            },
-        )
+        return {
+            "client_id": self.client_id,
+            "redirect_uri": self.redirect_uri,
+            "response_type": "code",
+            "state": self.state,
+            "code_challenge": base64.urlsafe_b64encode(digest).rstrip(b"=").decode(),
+            "code_challenge_method": "S256",
+            **extra,
+        }
+
+    def url(self, endpoint: str, **extra: str) -> httpx.URL:
+        return httpx.URL(endpoint).copy_merge_params(self._params(**extra))
+
+    def start(self, client: httpx.Client, endpoint: str, **extra: str) -> httpx.Response:
+        return client.get(endpoint, params=self._params(**extra))
 
     def exchange(self, client: httpx.Client, endpoint: str, callback: str) -> str:
+        response: Final = self.redeem(client, endpoint, callback, verifier=self.verifier)
+        assert response.status_code == 200
+        return string_value(JSON_OBJECT.validate_json(response.content)["access_token"])
+
+    def redeem(self, client: httpx.Client, endpoint: str, callback: str, *, verifier: str) -> httpx.Response:
         assert callback.partition("?")[0] == self.redirect_uri
         params: Final = parse_qs(urlsplit(callback).query, keep_blank_values=True)
         assert set(params) == {"state", "code"}
         assert params["state"] == [self.state]
         (code,) = params["code"]
         assert code
-        response: Final = client.post(
+        return client.post(
             endpoint,
             data={
                 "client_id": self.client_id,
                 "redirect_uri": self.redirect_uri,
                 "grant_type": "authorization_code",
                 "code": code,
-                "code_verifier": self.verifier,
+                "code_verifier": verifier,
             },
         )
-        assert response.status_code == 200
-        return string_value(JSON_OBJECT.validate_json(response.content)["access_token"])
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,12 +176,13 @@ class Desktop:
 
 
 @contextmanager
-def desktop(base: str) -> Generator[Desktop]:
+def desktop(base: str, *, alias: str | None = None) -> Generator[Desktop]:
+    resource_path: Final = "/mcp" if alias is None else f"/mcp/{alias}"
     with wire_server(lambda _: Reply(), port=None) as listener, httpx.Client(trust_env=False) as client:
         resource: Final = JSON_OBJECT.validate_json(
-            client.get(base + "/.well-known/oauth-protected-resource/mcp").raise_for_status().content
+            client.get(base + "/.well-known/oauth-protected-resource" + resource_path).raise_for_status().content
         )
-        assert resource["resource"] == base + "/mcp"
+        assert resource["resource"] == base + resource_path
         assert resource["authorization_servers"] == [base + "/mcp"]
         metadata: Final = JSON_OBJECT.validate_json(
             client.get(base + "/.well-known/oauth-authorization-server/mcp").raise_for_status().content
@@ -226,7 +233,14 @@ async def call_add(base: str, session_token: str, tool: str) -> str:
         return content.text
 
 
-def login_member(scenario: Scenario, browser: httpx.Client) -> str:
+@dataclass(frozen=True, slots=True)
+class Member:
+    identity: str
+    email: str
+    password: str = field(repr=False)
+
+
+def create_member(scenario: Scenario) -> Member:
     from integration._support.database import write_rows
 
     from litellm.proxy.utils import hash_password
@@ -239,8 +253,13 @@ def login_member(scenario: Scenario, browser: httpx.Client) -> str:
         (hash_password(password), user),
         database_url=scenario.gateway.database_url,
     )
-    login: Final = browser.post("/login", data={"username": email, "password": password})
+    return Member(user, email, password)
+
+
+def login_member(scenario: Scenario, browser: httpx.Client) -> str:
+    member: Final = create_member(scenario)
+    login: Final = browser.post("/login", data={"username": member.email, "password": member.password})
     assert login.status_code in (200, 303)
     claims: Final = jwt.decode(browser.cookies["token"], scenario.gateway.key, algorithms=["HS256"])
-    assert claims["user_id"] == user
-    return user
+    assert claims["user_id"] == member.identity
+    return member.identity

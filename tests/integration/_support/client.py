@@ -331,11 +331,12 @@ class Scenario:
 
 
 @contextmanager
-def gateway_from_environment() -> Iterator[Gateway]:
-    url: Final = os.environ["INTEGRATION_PROXY_URL"]
-    upstream: Final = os.environ["INTEGRATION_UPSTREAM_URL"]
+def gateway_from_environment(*, environment: Mapping[str, str] | None = None) -> Iterator[Gateway]:
+    env: Final = os.environ if environment is None else environment
+    url: Final = env["INTEGRATION_PROXY_URL"]
+    upstream: Final = env["INTEGRATION_UPSTREAM_URL"]
     with httpx.Client(base_url=url, timeout=15, trust_env=False, limits=GATEWAY_LIMITS) as client:
-        yield Gateway(client, os.environ["INTEGRATION_MASTER_KEY"], upstream)
+        yield Gateway(client, env["INTEGRATION_MASTER_KEY"], upstream)
 
 
 def _set_team_admin_permissions(gateway: Gateway, fields: Sequence[str]) -> None:
