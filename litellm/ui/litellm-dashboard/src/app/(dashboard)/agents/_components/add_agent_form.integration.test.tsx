@@ -529,6 +529,91 @@ describe("AddAgentForm submit payload", () => {
     expect(createdPayload()).toEqual(expectedPayload);
   });
 
+  describe("spiffe", () => {
+    const issuer = "http://spire.example";
+    const spiffeId = "spiffe://poc.example/agents/research-bot";
+    const startSpiffeAgent = async (user: ReturnType<typeof userEvent.setup>, issuers: unknown[]) => {
+      vi.mocked(networking.apiClient.get).mockImplementation(async (path) =>
+        path === "/v1/agents/identity/providers/spiffe" ? issuers : [],
+      );
+      renderForm();
+      await screen.findByLabelText("Agent Name");
+      await selectAgentType(user, "Custom / Other");
+      fireEvent.change(await screen.findByLabelText("Agent Name"), { target: { value: "research-bot" } });
+      await chooseSelectOption(user, screen.getByLabelText("Identity Provider"), "SPIFFE");
+    };
+
+    it("registers a SPIFFE-bound autonomous agent without a virtual key", async () => {
+      const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+      await startSpiffeAgent(user, [
+        { issuer, trust_domain: "poc.example" },
+        { issuer: "http://partner-spire.example", trust_domain: "partner.example" },
+      ]);
+      await user.click(screen.getByLabelText("Trusted SPIFFE Issuer"));
+      const options = await screen.findAllByRole("option");
+      expect(options.map((option) => option.textContent)).toEqual([issuer, "http://partner-spire.example"]);
+      await user.click(options[0]);
+      fireEvent.change(screen.getByLabelText("SPIFFE ID"), { target: { value: spiffeId } });
+      expect(screen.queryByLabelText("Execution Mode")).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+      await user.click(await screen.findByRole("button", { name: /^Next/ }));
+      await user.click(await screen.findByRole("button", { name: /^Next/ }));
+      expect(
+        screen.getByText("This agent will authenticate with SPIFFE JWT-SVIDs. You can skip Virtual Key creation."),
+      ).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Use SPIFFE JWT-SVID authentication" }));
+      await user.click(screen.getByRole("button", { name: /Create Agent/ }));
+      await waitFor(() => expect(networking.createAgentCall).toHaveBeenCalledTimes(1));
+
+      const expectedPayload = {
+        agent_name: "research-bot",
+        identity: { provider: "spiffe", issuer, spiffe_id: spiffeId },
+        execution_mode: "autonomous",
+        enabled: true,
+      };
+      expect(createdPayload()).toEqual(expectedPayload);
+      expect(networking.keyCreateForAgentCall).not.toHaveBeenCalled();
+      expect(
+        screen.getByText("SPIFFE is configured. Send a request with the workload's JWT-SVID to verify the connection."),
+      ).toBeInTheDocument();
+    });
+
+    it("blocks a SPIFFE ID outside the selected issuer's trust domain", async () => {
+      const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+      await startSpiffeAgent(user, [{ issuer, trust_domain: "poc.example" }]);
+      await chooseSelectOption(user, screen.getByLabelText("Trusted SPIFFE Issuer"), issuer);
+      fireEvent.change(screen.getByLabelText("SPIFFE ID"), {
+        target: { value: "spiffe://partner.example/agents/research-bot" },
+      });
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+
+      expect(
+        await screen.findByText("This SPIFFE ID must be in the issuer's trust domain, poc.example"),
+      ).toBeInTheDocument();
+      expect(networking.createAgentCall).not.toHaveBeenCalled();
+    });
+
+    it("blocks a value that is not a SPIFFE workload ID", async () => {
+      const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+      await startSpiffeAgent(user, [{ issuer, trust_domain: "poc.example" }]);
+      await chooseSelectOption(user, screen.getByLabelText("Trusted SPIFFE Issuer"), issuer);
+      fireEvent.change(screen.getByLabelText("SPIFFE ID"), { target: { value: "spiffe://poc.example" } });
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+
+      expect(
+        await screen.findByText("Enter a SPIFFE ID with a lowercase trust domain and a workload path"),
+      ).toBeInTheDocument();
+      expect(networking.createAgentCall).not.toHaveBeenCalled();
+    });
+
+    it("tells the admin how to opt in when no SPIFFE issuer is available", async () => {
+      const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+      await startSpiffeAgent(user, []);
+
+      expect(await screen.findByText(/spiffe_trust_domain, and agent_identity_provider: spiffe/)).toBeInTheDocument();
+    });
+  });
+
   it("sends credential fields and the model template for a dynamic agent type", async () => {
     const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
     renderForm();

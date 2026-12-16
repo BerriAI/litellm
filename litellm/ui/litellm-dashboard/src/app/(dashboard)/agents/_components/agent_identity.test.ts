@@ -175,4 +175,68 @@ describe("agent identity configuration", () => {
       });
     });
   });
+
+  describe("spiffe", () => {
+    const spiffe = {
+      provider: "spiffe",
+      issuer: "http://spire.example",
+      spiffe_id: "spiffe://poc.example/agents/research-bot",
+    } satisfies import("./agent_identity").SpiffeAgentIdentity;
+    const stored = {
+      provider: "spiffe",
+      issuer: spiffe.issuer,
+      tenant_id: "poc.example",
+      client_id: spiffe.spiffe_id,
+      agent_id: "stable",
+      active: true,
+      revision: "rev",
+      service_principal_id: null,
+      required_roles: [],
+      required_scopes: [],
+    };
+    const values = { identity_provider: "spiffe", identity_spiffe_issuer: spiffe.issuer };
+
+    it("reads a stored binding back as the SPIFFE ID it was bound to", () => {
+      expect(readAgentIdentity(stored)).toEqual(spiffe);
+      expect(buildIdentityParams(parseIdentityForForm({ identity: stored }))).toEqual({ identity: spiffe });
+    });
+    it("trims what the admin typed", () => {
+      const typed = {
+        ...values,
+        identity_spiffe_issuer: ` ${spiffe.issuer} `,
+        identity_spiffe_id: ` ${spiffe.spiffe_id} `,
+      };
+      expect(buildIdentityParams(typed)).toEqual({ identity: spiffe });
+    });
+    it.each([
+      "spiffe://Poc.example/agents/research-bot",
+      "spiffe://poc.example",
+      "spiffe://poc.example/",
+      "spiffe://poc.example/agents/../research-bot",
+      "spiffe://poc.example/agents//research-bot",
+      "spiffe://poc.example:8443/agents/research-bot",
+      "https://poc.example/agents/research-bot",
+      `spiffe://poc.example/${"a".repeat(2048)}`,
+      "",
+    ])("rejects a value that is not a SPIFFE workload ID: %j", (spiffeId) => {
+      expect(withAgentIdentity({}, { ...values, identity_spiffe_id: spiffeId })).toBe(
+        "agents.identityFields.errors.invalidSpiffeBinding",
+      );
+    });
+    it("rejects a binding without an issuer", () => {
+      const missingIssuer = { identity_provider: "spiffe", identity_spiffe_id: spiffe.spiffe_id };
+      expect(withAgentIdentity({}, missingIssuer)).toBe("agents.identityFields.errors.invalidSpiffeBinding");
+    });
+    it.each(["autonomous", "delegated", "both"])(
+      "submits a SPIFFE agent as autonomous when the form holds %s",
+      (mode) => {
+        const form = { ...values, identity_spiffe_id: spiffe.spiffe_id, execution_mode: mode, enabled: false };
+        const expected = { agent_name: "workload", identity: spiffe, execution_mode: "autonomous", enabled: false };
+        expect(withAgentIdentity({ agent_name: "workload" }, form)).toEqual(expected);
+      },
+    );
+    it("clears a SPIFFE binding when the admin picks no provider", () => {
+      expect(buildIdentityParams({ identity_provider: "none" }, stored)).toEqual({ identity: null });
+    });
+  });
 });

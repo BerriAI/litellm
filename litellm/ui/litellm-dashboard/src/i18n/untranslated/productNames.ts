@@ -1,5 +1,6 @@
 export const productNames = {
   okta: "Okta",
+  spiffe: "SPIFFE",
   liteLLM: "LiteLLM",
   liteLLMWithLogo: "🚅 LiteLLM",
   liteLLMProxy: "LiteLLM Proxy",

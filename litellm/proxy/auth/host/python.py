@@ -41,6 +41,7 @@ from litellm.proxy.agent_endpoints.identity import has_legacy_identity
 from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore, resolve_managed_agent
 from litellm.proxy.agent_endpoints.managed_identity import raise_identity_failure
 from litellm.proxy.agent_endpoints.okta_identity import OktaAgents, okta_issuers, stamped_agent_context
+from litellm.proxy.agent_endpoints.spiffe_identity import spiffe_issuers
 from litellm.proxy.auth.auth_checks import (
     ExperimentalUIJWTToken,
     TeamNotFoundError,
@@ -824,6 +825,7 @@ class PythonAuthHost:
             self.prisma_client,
             cache=self.user_api_key_cache,
             okta=OktaAgents(okta_issuers(self.litellm_jwtauth), self.okta_person),
+            spiffe=spiffe_issuers(self.litellm_jwtauth),
         )
 
     async def okta_person(self, claims: Mapping[str, object], /) -> str | AgentIdentityFailure | None:

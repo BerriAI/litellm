@@ -692,7 +692,14 @@
       "executionSummary": "Execution: {{execution}} · Mode: {{mode}}",
       "evidenceNote": "Recent evidence comes from a validated Entra token matching this binding. It is persisted across restarts and cleared when the binding changes. Tool and model permissions are checked separately.",
       "refresh": "Refresh authentication evidence",
-      "viewLogs": "View request logs"
+      "viewLogs": "View request logs",
+      "spiffe": {
+        "title": "Agent Identity: SPIFFE",
+        "issuer": "Issuer:",
+        "spiffeId": "SPIFFE ID:",
+        "trustDomain": "Trust domain:",
+        "evidenceNote": "Recent evidence comes from a validated JWT-SVID matching this binding. It is persisted across restarts and cleared when the binding changes. Tool and model permissions are checked separately."
+      }
     },
     "identityFields": {
       "providers": {
@@ -709,7 +716,8 @@
       },
       "errors": {
         "invalidOktaBinding": "Select a trusted Okta issuer and enter the application client ID",
-        "providersLoadFailed": "Could not load the gateway's trusted identity providers"
+        "providersLoadFailed": "Could not load the gateway's trusted identity providers",
+        "invalidSpiffeBinding": "Select a trusted SPIFFE issuer and enter a SPIFFE ID in its trust domain"
       },
       "regionLabel": "Agent Identity",
       "title": "Agent Identity",
@@ -764,7 +772,24 @@
         },
         "verificationNote": "LiteLLM verifies the agent's Okta token before matching this identity. On behalf of a user, the token must name a LiteLLM user who has access to this agent."
       },
-      "verificationNote": "LiteLLM verifies the agent's Entra token before matching this identity. Saving these fields configures the binding; an authenticated request provides verification. Runtime authentication headers are configured separately."
+      "verificationNote": "LiteLLM verifies the agent's Entra token before matching this identity. Saving these fields configures the binding; an authenticated request provides verification. Runtime authentication headers are configured separately.",
+      "spiffe": {
+        "issuer": {
+          "label": "Trusted SPIFFE Issuer",
+          "required": "Select a trusted SPIFFE issuer",
+          "placeholder": "Select the gateway's trusted SPIFFE issuer",
+          "noneAvailable": "Add a trusted issuer with an audience, spiffe_trust_domain, and agent_identity_provider: spiffe to the gateway JWT settings.",
+          "description": "The JWT-SVID issuer for the workload's trust domain, such as the SPIRE OIDC Discovery Provider."
+        },
+        "spiffeId": {
+          "label": "SPIFFE ID",
+          "required": "Enter the workload's SPIFFE ID",
+          "invalid": "Enter a SPIFFE ID with a lowercase trust domain and a workload path",
+          "foreignTrustDomain": "This SPIFFE ID must be in the issuer's trust domain, {{trustDomain}}",
+          "description": "The exact subject of the workload's JWT-SVIDs. Each SPIFFE ID can be bound to one agent."
+        },
+        "verificationNote": "LiteLLM verifies the workload's JWT-SVID, including its trust domain, before matching this identity. SPIFFE workloads always run as autonomous agents."
+      }
     },
     "formKit": {
       "noMatchingOptions": "No matching options"
@@ -1255,15 +1280,18 @@
         "skip": {
           "entra": "Use Entra JWT authentication",
           "okta": "Use Okta JWT authentication",
-          "later": "Skip for now, I’ll assign a key later"
-        }
+          "later": "Skip for now, I’ll assign a key later",
+          "spiffe": "Use SPIFFE JWT-SVID authentication"
+        },
+        "spiffeNotice": "This agent will authenticate with SPIFFE JWT-SVIDs. You can skip Virtual Key creation."
       },
       "ready": {
         "title": "Agent Created!",
         "keyAssigned": "Key <alias/> has been assigned to this agent.",
         "entraConfigured": "Microsoft Entra ID is configured. Send an authenticated agent request to verify the connection.",
         "oktaConfigured": "Okta is configured. Send an authenticated agent request to verify the connection.",
-        "noKey": "No key assigned. You can create one from the Virtual Keys page."
+        "noKey": "No key assigned. You can create one from the Virtual Keys page.",
+        "spiffeConfigured": "SPIFFE is configured. Send a request with the workload's JWT-SVID to verify the connection."
       },
       "dialog": {
         "logoLabel": "Agent",

@@ -210,6 +210,68 @@ describe("AgentInfoView update payload", () => {
     expect(patchedPayload().identity).toBeNull();
   });
 
+  describe("spiffe", () => {
+    const issuer = "http://spire.example";
+    const spiffeId = "spiffe://poc.example/agents/research-bot";
+    const openSpiffeAgent = async (user: ReturnType<typeof setup>) => {
+      vi.mocked(networking.getAgentInfo).mockResolvedValue({
+        ...A2A_AGENT,
+        identity: {
+          provider: "spiffe",
+          issuer,
+          tenant_id: "poc.example",
+          client_id: spiffeId,
+          agent_id: "agent-1",
+          revision: "rev",
+          active: true,
+          required_scopes: [],
+          required_roles: [],
+        },
+        identity_managed: true,
+        execution_mode: "autonomous",
+        enabled: true,
+      } as never);
+      vi.mocked(networking.apiClient.get).mockImplementation(async (path) =>
+        path === "/v1/agents/identity/providers/spiffe"
+          ? [{ issuer, trust_domain: "poc.example" }]
+          : { last_authenticated_at: null },
+      );
+      renderView();
+      expect(await screen.findByRole("heading", { name: "Agent Identity: SPIFFE" })).toBeInTheDocument();
+      await openEditor(user);
+    };
+
+    it("keeps a SPIFFE binding when the agent is renamed", async () => {
+      const user = setup();
+      await openSpiffeAgent(user);
+      expect(screen.getByRole("combobox", { name: "Identity Provider" })).toHaveTextContent("SPIFFE");
+      expect(screen.getByLabelText("SPIFFE ID")).toHaveValue(spiffeId);
+      fireEvent.change(screen.getByLabelText("Agent Name"), { target: { value: "Renamed agent" } });
+      await save(user);
+      expect(patchedPayload().identity).toEqual({ provider: "spiffe", issuer, spiffe_id: spiffeId });
+      expect(patchedPayload().execution_mode).toBe("autonomous");
+    });
+
+    it("rebinds a SPIFFE agent to another workload in the same trust domain", async () => {
+      const user = setup();
+      await openSpiffeAgent(user);
+      const replacement = "spiffe://poc.example/agents/summarizer";
+      fireEvent.change(screen.getByLabelText("SPIFFE ID"), { target: { value: replacement } });
+      await save(user);
+      expect(patchedPayload().identity).toEqual({ provider: "spiffe", issuer, spiffe_id: replacement });
+    });
+
+    it("disables a SPIFFE agent without unbinding it", async () => {
+      const user = setup();
+      await openSpiffeAgent(user);
+      await user.click(screen.getByRole("combobox", { name: "Execution" }));
+      await user.click(await screen.findByRole("option", { name: "Disabled" }));
+      await save(user);
+      expect(patchedPayload().enabled).toBe(false);
+      expect(patchedPayload().identity).toEqual({ provider: "spiffe", issuer, spiffe_id: spiffeId });
+    });
+  });
+
   it("blocks an edit that switches an org issuer to autonomous-only execution", async () => {
     const user = setup();
     const issuer = "https://example.okta.com";

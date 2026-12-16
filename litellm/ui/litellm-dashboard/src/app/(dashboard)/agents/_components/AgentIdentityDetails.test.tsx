@@ -89,4 +89,27 @@ describe("agent identity evidence", () => {
     const row = await screen.findByText(/Workload principal ID:/);
     expect(row).toHaveTextContent(`Workload principal ID: ${expected}`);
   });
+
+  it("shows a SPIFFE binding's SPIFFE ID, trust domain and issuer", async () => {
+    vi.mocked(apiClient.get).mockResolvedValue(status);
+    const stored = {
+      provider: "spiffe",
+      issuer: "http://spire.example",
+      tenant_id: "poc.example",
+      client_id: "spiffe://poc.example/agents/research-bot",
+      agent_id: "spiffe",
+      active: true,
+      revision: "rev",
+      required_scopes: [],
+      required_roles: [],
+    };
+    renderWithProviders(<AgentIdentityDetails agentId="spiffe" identity={stored} accessToken="admin" isAdmin />);
+    expect(await screen.findByText(/Last authenticated identity match:/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Agent Identity: SPIFFE" })).toBeInTheDocument();
+    expect(screen.getByText(/SPIFFE ID:/)).toHaveTextContent("SPIFFE ID: spiffe://poc.example/agents/research-bot");
+    expect(screen.getByText(/Trust domain:/)).toHaveTextContent("Trust domain: poc.example");
+    expect(screen.getByText(/Issuer:/)).toHaveTextContent("Issuer: http://spire.example");
+    expect(screen.queryByText(/Client ID:/)).not.toBeInTheDocument();
+    expect(screen.getByText(/validated JWT-SVID matching this binding/)).toBeInTheDocument();
+  });
 });

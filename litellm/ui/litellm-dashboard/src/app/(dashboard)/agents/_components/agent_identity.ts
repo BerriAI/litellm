@@ -6,7 +6,9 @@ export type EntraAgentIdentity = components["schemas"]["EntraIdentityConfig"];
 export type OktaAgentIdentity = components["schemas"]["OktaIdentityConfig"] & {
   workload_principal_id?: string | null;
 };
-export type AgentIdentity = EntraAgentIdentity | OktaAgentIdentity;
+export type SpiffeAgentIdentity = components["schemas"]["SpiffeIdentityConfig"];
+export type SpiffeAgentIssuer = components["schemas"]["SpiffeAgentIssuer"];
+export type AgentIdentity = EntraAgentIdentity | OktaAgentIdentity | SpiffeAgentIdentity;
 type AgentIdentityState = Pick<
   components["schemas"]["AgentResponse"],
   "identity" | "enabled" | "execution_mode" | "agent_card_params"
@@ -14,8 +16,12 @@ type AgentIdentityState = Pick<
 
 export const IDENTITY_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const isBoundIdentityProvider = (provider: unknown): boolean =>
-  provider === "microsoft_entra" || provider === "okta";
+  provider === "microsoft_entra" || provider === "okta" || provider === "spiffe";
 export const OKTA_ISSUER_PATTERN = /^https:\/\/[^\s/?#]+(\/oauth2\/[^\s/?#]+)?$/;
+export const SPIFFE_ID_PATTERN = /^spiffe:\/\/[a-z0-9._-]{1,255}(\/(?!\.\.?(?:\/|$))[A-Za-z0-9._-]+)+$/;
+const SPIFFE_ID_MAX_LENGTH = 2048;
+
+export const spiffeTrustDomain = (spiffeId: string): string => spiffeId.slice("spiffe://".length).split("/")[0];
 
 const stringGrants = (fallback: string[]) =>
   z
@@ -40,10 +46,23 @@ const oktaShape = {
   workload_principal_id: z.string().min(1).nullable().optional(),
   required_scopes: stringGrants([]),
 };
-const identitySchema = z.discriminatedUnion("provider", [z.object(identityShape), z.object(oktaShape)]);
+const spiffeShape = {
+  provider: z.literal("spiffe"),
+  issuer: z.string().min(1),
+  spiffe_id: z.string().max(SPIFFE_ID_MAX_LENGTH).regex(SPIFFE_ID_PATTERN),
+};
+const identitySchema = z.discriminatedUnion("provider", [
+  z.object(identityShape),
+  z.object(oktaShape),
+  z.object(spiffeShape),
+]);
+const storedSpiffeBinding = z
+  .object({ provider: z.literal("spiffe"), issuer: z.string(), client_id: z.string() })
+  .transform(({ issuer, client_id }) => ({ provider: "spiffe", issuer, spiffe_id: client_id }));
 
 export const readAgentIdentity = (value: unknown): AgentIdentity | null => {
-  const parsed = identitySchema.safeParse(value);
+  const stored = storedSpiffeBinding.safeParse(value);
+  const parsed = identitySchema.safeParse(stored.success ? stored.data : value);
   return parsed.success ? parsed.data : null;
 };
 
@@ -64,8 +83,17 @@ const entraFormFields = (identity: EntraAgentIdentity | null): AgentFormValues =
   identity_required_scopes: identity?.required_scopes?.join(", ") ?? "user_impersonation",
 });
 
-const identityFormFields = (identity: AgentIdentity | null): AgentFormValues =>
-  identity?.provider === "okta" ? oktaFormFields(identity) : entraFormFields(identity);
+const spiffeFormFields = (identity: SpiffeAgentIdentity): AgentFormValues => ({
+  identity_provider: "spiffe",
+  identity_spiffe_issuer: identity.issuer,
+  identity_spiffe_id: identity.spiffe_id,
+});
+
+const identityFormFields = (identity: AgentIdentity | null): AgentFormValues => {
+  if (identity?.provider === "okta") return oktaFormFields(identity);
+  if (identity?.provider === "spiffe") return spiffeFormFields(identity);
+  return entraFormFields(identity);
+};
 
 export const parseIdentityForForm = (agent?: Partial<AgentIdentityState> | null): AgentFormValues => {
   const identity = agent?.identity?.active === false ? null : readAgentIdentity(agent?.identity);
@@ -106,16 +134,32 @@ const buildOktaIdentity = (values: AgentFormValues, existingIdentity?: unknown):
   return identity?.provider === "okta" ? identity : null;
 };
 
-type OktaBindingError = "agents.identityFields.errors.invalidOktaBinding";
+const buildSpiffeIdentity = (values: AgentFormValues): SpiffeAgentIdentity | null => {
+  const identity = readAgentIdentity({
+    provider: "spiffe",
+    issuer: trimmed(values.identity_spiffe_issuer),
+    spiffe_id: trimmed(values.identity_spiffe_id),
+  });
+  return identity?.provider === "spiffe" ? identity : null;
+};
+
+type IdentityBindingError =
+  | "agents.identityFields.errors.invalidOktaBinding"
+  | "agents.identityFields.errors.invalidSpiffeBinding";
 
 export const buildIdentityParams = (
   values: AgentFormValues,
   existingIdentity?: unknown,
-): { identity?: AgentIdentity | null } | OktaBindingError => {
+): { identity?: AgentIdentity | null } | IdentityBindingError => {
   if (values.identity_provider === undefined) return {};
   if (values.identity_provider === "okta") {
     const identity = buildOktaIdentity(values, existingIdentity);
     if (!identity) return "agents.identityFields.errors.invalidOktaBinding";
+    return { identity };
+  }
+  if (values.identity_provider === "spiffe") {
+    const identity = buildSpiffeIdentity(values);
+    if (!identity) return "agents.identityFields.errors.invalidSpiffeBinding";
     return { identity };
   }
   if (values.identity_provider !== "microsoft_entra")
@@ -149,17 +193,18 @@ export const withAgentIdentity = (
   values: AgentFormValues,
   existing?: Partial<AgentIdentityState>,
   cardEdited = false,
-): AgentRequestPayload | OktaBindingError => {
+): AgentRequestPayload | IdentityBindingError => {
   const { agent_card_params, ...settings } = payload;
   const hasCard = !existing || cardEdited || Object.keys(existing.agent_card_params ?? {}).length > 0;
   const identityFields = buildIdentityParams(values, existing?.identity);
   if (typeof identityFields === "string") return identityFields;
   const managed = isBoundIdentityProvider(values.identity_provider) || Boolean(readAgentIdentity(existing?.identity));
+  const executionMode = values.identity_provider === "spiffe" ? "autonomous" : values.execution_mode;
   return {
     ...settings,
     ...(hasCard && agent_card_params ? { agent_card_params } : {}),
     ...identityFields,
-    ...(managed && values.execution_mode !== undefined ? { execution_mode: values.execution_mode } : {}),
+    ...(managed && executionMode !== undefined ? { execution_mode: executionMode } : {}),
     ...(managed && values.enabled !== undefined ? { enabled: values.enabled } : {}),
   };
 };

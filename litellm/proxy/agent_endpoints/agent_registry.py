@@ -23,6 +23,7 @@ from litellm.proxy.agent_endpoints.managed_identity import (
     raise_identity_failure,
 )
 from litellm.proxy.agent_endpoints.okta_identity import okta_issuers
+from litellm.proxy.agent_endpoints.spiffe_identity import spiffe_issuers
 from litellm.proxy.management_helpers.object_permission_utils import (
     prepare_object_permission_upsert,
 )
@@ -35,7 +36,12 @@ from litellm.repositories.table_repositories import (
     RetiredAgentIdentityRepository,
 )
 from litellm.types.agents import AgentConfig, AgentKillSwitchConfig, AgentResponse, PatchAgentRequest
-from litellm.types.proxy.agent_identity import AgentIdentityFailure, OktaIdentityConfig, identity_config_model
+from litellm.types.proxy.agent_identity import (
+    AgentIdentityFailure,
+    OktaIdentityConfig,
+    SpiffeIdentityConfig,
+    identity_config_model,
+)
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -182,7 +188,7 @@ async def _managed_fields(
     from litellm.proxy.proxy_server import litellm_jwtauth
 
     okta_orgs: Final = MappingProxyType({issuer: okta.org for issuer, okta in okta_issuers(litellm_jwtauth).items()})
-    result: Final = managed_write_fields(incoming, existing, updated_by, okta_orgs)
+    result: Final = managed_write_fields(incoming, existing, updated_by, okta_orgs, spiffe_issuers(litellm_jwtauth))
     if isinstance(result, AgentIdentityFailure):
         raise_identity_failure(result, 400)
     history: Final = result.get("retired_identities")
@@ -222,8 +228,10 @@ async def _new_identity_history(
     if prior is None:
         return entry
     if existing is None or prior.agent_id != existing.agent_id:
-        provider: Final = "Okta" if entry["provider"] == "okta" else "Entra"
-        return AgentIdentityFailure(message=f"{provider} application was already registered to another agent")
+        provider: Final = {"okta": "Okta application", "spiffe": "SPIFFE ID"}.get(
+            entry["provider"], "Entra application"
+        )
+        return AgentIdentityFailure(message=f"{provider} was already registered to another agent")
     return None
 
 
@@ -264,6 +272,9 @@ def _registration_conflict(agent: Mapping[str, object], existing_identity: objec
     identity: Final = agent.get("identity") if agent.get("identity") is not None else existing_identity
     provider_name: Final[object] = getattr(identity, "provider", None)
     is_okta: Final = identity_config_model(identity) is OktaIdentityConfig or provider_name == "okta"
+    is_spiffe: Final = identity_config_model(identity) is SpiffeIdentityConfig or provider_name == "spiffe"
+    if is_spiffe:
+        return HTTPException(409, "Agent name or SPIFFE ID is already registered")
     provider: Final = "Okta" if is_okta else "Entra"
     return HTTPException(409, f"Agent name or {provider} application is already registered")
 

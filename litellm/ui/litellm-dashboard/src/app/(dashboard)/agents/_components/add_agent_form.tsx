@@ -65,12 +65,14 @@ import i18n from "@/i18n/i18n";
 const skipKeyLabel = (t: TFunction, provider: unknown): string => {
   if (provider === "microsoft_entra") return t("agents.addForm.assignKey.skip.entra");
   if (provider === "okta") return t("agents.addForm.assignKey.skip.okta");
+  if (provider === "spiffe") return t("agents.addForm.assignKey.skip.spiffe");
   return t("agents.addForm.assignKey.skip.later");
 };
 
 const noKeyMessage = (t: TFunction, provider: unknown): string => {
   if (provider === "microsoft_entra") return t("agents.addForm.ready.entraConfigured");
   if (provider === "okta") return t("agents.addForm.ready.oktaConfigured");
+  if (provider === "spiffe") return t("agents.addForm.ready.spiffeConfigured");
   return t("agents.addForm.ready.noKey");
 };
 
@@ -919,6 +921,9 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
         )}
         {form.getValues("identity_provider") === "okta" && (
           <p className="mb-4 text-sm text-muted-foreground">{t("agents.addForm.assignKey.oktaNotice")}</p>
+        )}
+        {form.getValues("identity_provider") === "spiffe" && (
+          <p className="mb-4 text-sm text-muted-foreground">{t("agents.addForm.assignKey.spiffeNotice")}</p>
         )}
         <RadioGroup
           value={keyAssignOption}

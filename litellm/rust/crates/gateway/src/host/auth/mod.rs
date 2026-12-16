@@ -103,7 +103,7 @@ pub struct RustAuthHost {
     /// sign-in is linked to.
     links_any_user: bool,
     /// Issuer URLs whose first configured entry opts into Okta managed agents.
-    okta_agent_issuers: HashSet<String>,
+    managed_agent_issuers: HashSet<String>,
 }
 
 impl RustAuthHost {
@@ -117,7 +117,7 @@ impl RustAuthHost {
             jwt_io: None,
             router: None,
             links_any_user: false,
-            okta_agent_issuers: HashSet::new(),
+            managed_agent_issuers: HashSet::new(),
         }
     }
 
@@ -146,7 +146,7 @@ impl RustAuthHost {
     }
 }
 
-fn okta_agent_issuers(config: &Config) -> HashSet<String> {
+fn managed_agent_issuers(config: &Config) -> HashSet<String> {
     let mut seen = HashSet::new();
     let mut opted_in = HashSet::new();
     let Some(issuers) = config
@@ -161,9 +161,14 @@ fn okta_agent_issuers(config: &Config) -> HashSet<String> {
         if !seen.insert(item.issuer.as_str()) {
             continue;
         }
-        if item.agent_identity_provider == Some(AgentIdentityProvider::Okta)
-            && item.okta_org.as_deref().is_some_and(|org| !org.is_empty())
-        {
+        let opted_in_agent_issuer = match item.agent_identity_provider {
+            Some(AgentIdentityProvider::Okta) => {
+                item.okta_org.as_deref().is_some_and(|org| !org.is_empty())
+            }
+            Some(AgentIdentityProvider::Spiffe) => item.spiffe_trust_domain.is_some(),
+            None => false,
+        };
+        if opted_in_agent_issuer {
             opted_in.insert(item.issuer.clone());
         }
     }
@@ -304,7 +309,7 @@ pub fn auth_over(
         jwt_io,
         router,
         links_any_user: links_any_user(environment),
-        okta_agent_issuers: okta_agent_issuers(config),
+        managed_agent_issuers: managed_agent_issuers(config),
     };
     let keys = CoreAuthenticator::new(host, settings, Arc::new(SystemClock));
     Auth::new(Arc::new(keys)).with_extractor(Arc::new(BearerOrXApiKey))
@@ -454,11 +459,11 @@ impl AuthHost for RustAuthHost {
         &self,
         claims: &Value,
     ) -> Result<Option<ManagedAgent<Infallible>>, Error> {
-        let is_okta = claims
+        let is_opted_in = claims
             .get("iss")
             .and_then(Value::as_str)
-            .is_some_and(|issuer| self.okta_agent_issuers.contains(issuer));
-        if !is_entra_agent_candidate(claims) && !is_okta {
+            .is_some_and(|issuer| self.managed_agent_issuers.contains(issuer));
+        if !is_entra_agent_candidate(claims) && !is_opted_in {
             return Ok(None);
         }
         decline("managed_agent")
@@ -2103,28 +2108,51 @@ mod tests {
         assert_eq!(is_entra_agent_candidate(&claims), candidate);
     }
 
+    /// An issuer entry: its URL, agent identity provider, Okta org and SPIFFE trust domain.
+    type ConfiguredIssuer<'a> = (
+        &'a str,
+        Option<AgentIdentityProvider>,
+        Option<&'a str>,
+        Option<&'a str>,
+    );
+
     #[rstest]
     #[case::opted_in_okta_issuer_declines_to_python(
-        vec![("https://acme.okta.com/oauth2/aus1", Some(AgentIdentityProvider::Okta), Some("acme"))],
+        vec![("https://acme.okta.com/oauth2/aus1", Some(AgentIdentityProvider::Okta), Some("acme"), None)],
         "https://acme.okta.com/oauth2/aus1",
         Err(Error::NeedsPython)
     )]
     #[case::non_opted_in_issuer_stays_in_rust(
-        vec![("https://acme.okta.com/oauth2/aus1", None, None)],
+        vec![("https://acme.okta.com/oauth2/aus1", None, None, None)],
         "https://acme.okta.com/oauth2/aus1",
+        Ok(None)
+    )]
+    #[case::opted_in_spiffe_issuer_declines_to_python(
+        vec![("http://spire.example", Some(AgentIdentityProvider::Spiffe), None, Some("poc.example"))],
+        "http://spire.example",
+        Err(Error::NeedsPython)
+    )]
+    #[case::spiffe_provider_without_trust_domain_stays_in_rust(
+        vec![("http://spire.example", Some(AgentIdentityProvider::Spiffe), None, None)],
+        "http://spire.example",
+        Ok(None)
+    )]
+    #[case::trust_domain_without_spiffe_provider_stays_in_rust(
+        vec![("http://spire.example", None, None, Some("poc.example"))],
+        "http://spire.example",
         Ok(None)
     )]
     #[case::duplicate_issuer_follows_first_entry(
         vec![
-            ("https://acme.okta.com/oauth2/aus1", None, None),
-            ("https://acme.okta.com/oauth2/aus1", Some(AgentIdentityProvider::Okta), Some("acme")),
+            ("https://acme.okta.com/oauth2/aus1", None, None, None),
+            ("https://acme.okta.com/oauth2/aus1", Some(AgentIdentityProvider::Okta), Some("acme"), None),
         ],
         "https://acme.okta.com/oauth2/aus1",
         Ok(None)
     )]
     #[tokio::test]
-    async fn opted_in_okta_issuer_declines_managed_agent_resolution_to_python(
-        #[case] configured: Vec<(&str, Option<AgentIdentityProvider>, Option<&str>)>,
+    async fn opted_in_agent_issuer_declines_managed_agent_resolution_to_python(
+        #[case] configured: Vec<ConfiguredIssuer<'_>>,
         #[case] token_issuer: &str,
         #[case] expected: Result<Option<ManagedAgent<Infallible>>, Error>,
     ) {
@@ -2135,10 +2163,12 @@ mod tests {
             issuers: Some(
                 configured
                     .into_iter()
-                    .map(|(issuer, provider, org)| JwtIssuerConfig {
+                    .map(|(issuer, provider, org, trust_domain)| JwtIssuerConfig {
                         issuer: issuer.to_owned(),
                         agent_identity_provider: provider,
                         okta_org: org.map(str::to_owned),
+                        spiffe_trust_domain: trust_domain
+                            .map(|name| spiffe::TrustDomain::new(name).unwrap()),
                         ..JwtIssuerConfig::default()
                     })
                     .collect(),
@@ -2146,7 +2176,7 @@ mod tests {
             ..JwtAuthSettings::default()
         });
         let host = RustAuthHost {
-            okta_agent_issuers: okta_agent_issuers(&config),
+            managed_agent_issuers: managed_agent_issuers(&config),
             ..RustAuthHost::credential_store()
         };
 
@@ -2521,7 +2551,7 @@ router_settings:",
             jwt_io: None,
             router: None,
             links_any_user: false,
-            okta_agent_issuers: HashSet::new(),
+            managed_agent_issuers: HashSet::new(),
         }
     }
 
