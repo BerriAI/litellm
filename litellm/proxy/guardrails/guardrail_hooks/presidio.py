@@ -194,28 +194,32 @@ def _holds_json_object_frame(frames: bytes) -> bool:
 class _PlaceholderStarts(NamedTuple):
     """What a stream needs to spot placeholder text in a chunk without walking the whole placeholder map."""
 
-    unfinished: frozenset[str]
-    longest_unfinished: int
+    ordered: tuple[str, ...]
+    longest: int
     first_characters: frozenset[str]
 
 
-def _unfinished_starts(token: str) -> Iterator[str]:
-    return (token[:size] for size in range(1, len(token)))
-
-
 def _placeholder_starts(pii_tokens: Mapping[str, str]) -> _PlaceholderStarts:
-    unfinished: Final = frozenset(chain.from_iterable(map(_unfinished_starts, pii_tokens)))
     return _PlaceholderStarts(
-        unfinished=unfinished,
-        longest_unfinished=max(map(len, unfinished), default=0),
+        ordered=tuple(sorted(pii_tokens)),
+        longest=max(map(len, pii_tokens), default=0),
         first_characters=frozenset(token[:1] for token in pii_tokens),
     )
+
+
+def _starts_a_longer_placeholder(text: str, starts: _PlaceholderStarts) -> bool:
+    following: Final = bisect_right(starts.ordered, text)
+    return following < len(starts.ordered) and starts.ordered[following].startswith(text)
 
 
 def _unfinished_placeholder_length(text: str, starts: _PlaceholderStarts) -> int:
     """Length of the longest ending of text that a later chunk could complete into a placeholder."""
     return next(
-        (size for size in range(min(starts.longest_unfinished, len(text)), 0, -1) if text[-size:] in starts.unfinished),
+        (
+            size
+            for size in range(min(starts.longest - 1, len(text)), 0, -1)
+            if text[-size] in starts.first_characters and _starts_a_longer_placeholder(text[-size:], starts)
+        ),
         0,
     )
 

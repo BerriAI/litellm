@@ -8,6 +8,7 @@ import copy
 import json
 import os
 import re
+import tracemalloc
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -5228,6 +5229,34 @@ async def test_output_parse_pii_streaming_restores_a_cut_off_placeholder_to_the_
     ]
 
     assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "Bob Stone met Alice Brenner"
+
+
+@pytest.mark.asyncio
+async def test_output_parse_pii_streaming_keeps_memory_flat_for_a_very_long_client_sent_placeholder():
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
+    long_placeholder: Final = "<" + "A" * 20_000 + ">"
+
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        yield _chat_text_chunk("Hi <PER")
+        yield _chat_text_chunk("SON_1> and <AA")
+        yield _chat_text_chunk(None, finish_reason="stop")
+
+    tracemalloc.start()
+    try:
+        chunks: Final = [
+            chunk
+            async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+                response=upstream(),
+                request_data={"metadata": {"pii_tokens": {"<PERSON_1>": "Alice Brenner", long_placeholder: "x"}}},
+            )
+        ]
+        peak_bytes: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert [chunk.choices[0].delta.content for chunk in chunks] == ["Hi ", "Alice Brenner and ", "<AA"]
+    assert peak_bytes < 20_000_000
 
 
 @pytest.mark.asyncio
