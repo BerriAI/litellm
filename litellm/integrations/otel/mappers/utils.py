@@ -38,7 +38,7 @@ class MessageToolCall:
             "id": self.id,
             "name": self.name,
             "arguments": safe_json_loads_value(self.arguments, default=self.arguments)
-            if self.arguments
+            if self.arguments and self.type != "custom"
             else self.arguments,
         }
 

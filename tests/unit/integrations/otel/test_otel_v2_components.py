@@ -401,7 +401,7 @@ def test_genai_mapper_writes_custom_and_legacy_function_calls_as_semconv_tool_ca
                     "role": "assistant",
                     "content": None,
                     "tool_calls": [
-                        {"id": "call_c1", "type": "custom", "custom": {"name": "run_sql", "input": "SELECT 1"}}
+                        {"id": "call_c1", "type": "custom", "custom": {"name": "run_sql", "input": '"hello"'}}
                     ],
                 },
             },
@@ -419,7 +419,7 @@ def test_genai_mapper_writes_custom_and_legacy_function_calls_as_semconv_tool_ca
     assert json.loads(str(attrs[GenAI.OUTPUT_MESSAGES])) == [
         {
             "role": "assistant",
-            "parts": [{"type": "tool_call", "id": "call_c1", "name": "run_sql", "arguments": "SELECT 1"}],
+            "parts": [{"type": "tool_call", "id": "call_c1", "name": "run_sql", "arguments": '"hello"'}],
             "finish_reason": "tool_calls",
         },
         {
