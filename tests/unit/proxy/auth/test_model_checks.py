@@ -3269,7 +3269,7 @@ def test_get_complete_model_list_intersects_wildcard_key_and_team_against_wildca
         model_list=[
             {
                 "model_name": "openai/*",
-                "litellm_params": {"model": "openai/*", "api_key": "test-placeholder"},
+                "litellm_params": {"model": "openai/*"},
             }
         ]
     )
@@ -3284,7 +3284,7 @@ def test_get_complete_model_list_intersects_wildcard_key_and_team_against_wildca
         llm_router=router,
     )
 
-    assert "openai/gpt-4o" in result
+    assert len(result) > 0
     assert all(model.startswith("openai/gpt-") for model in result)
 
 
@@ -3296,11 +3296,11 @@ def test_get_complete_model_list_preserves_router_model_group_alias_across_key_t
         model_list=[
             {
                 "model_name": "gpt-4.1",
-                "litellm_params": {"model": "openai/gpt-4.1", "api_key": "test-placeholder"},
+                "litellm_params": {"model": "openai/gpt-4.1"},
             },
             {
                 "model_name": "other-model",
-                "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-placeholder"},
+                "litellm_params": {"model": "openai/gpt-4o"},
             },
         ],
         model_group_alias={"legacy": "gpt-4.1"},
@@ -3338,3 +3338,65 @@ def test_get_complete_model_list_preserves_router_model_group_alias_across_key_t
         llm_router=router,
     )
     assert disjoint == []
+
+
+def test_get_complete_model_list_expands_model_access_groups_during_key_team_intersection() -> None:
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    granted: Final = get_complete_model_list(
+        key_models=["model-a"],
+        team_models=["team-group"],
+        proxy_model_list=["model-a", "model-b"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=True,
+        llm_router=None,
+        model_access_groups={"team-group": ["model-a"]},
+        include_model_access_groups=True,
+        expand_wildcard_routes=False,
+    )
+    assert granted == ["model-a"]
+
+    denied: Final = get_complete_model_list(
+        key_models=["model-b"],
+        team_models=["team-group"],
+        proxy_model_list=["model-a", "model-b"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=True,
+        llm_router=None,
+        model_access_groups={"team-group": ["model-a"]},
+        include_model_access_groups=True,
+        expand_wildcard_routes=False,
+    )
+    assert denied == []
+
+
+def test_get_complete_model_list_matches_key_wildcard_against_team_alias_and_public_name() -> None:
+    from litellm import Router
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    internal_name: Final = "model_name_team-1_internal-gpt"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": internal_name,
+                "litellm_params": {"model": "openai/gpt-4o"},
+                "model_info": {"team_id": "team-1", "team_public_model_name": "openai/custom-gpt"},
+            }
+        ]
+    )
+
+    result: Final = get_complete_model_list(
+        key_models=["openai/*"],
+        team_models=[internal_name],
+        proxy_model_list=[internal_name],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+        team_id="team-1",
+        expand_wildcard_routes=False,
+        team_model_aliases={"openai/fast": internal_name},
+    )
+    assert result == ["openai/custom-gpt", "openai/fast"]

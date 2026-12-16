@@ -17817,6 +17817,25 @@ async def _load_team_object_for_model_filter(team_id: str, prisma_client: Prisma
         return None
 
 
+async def _fetch_team_access_group_models(
+    team_id: str,
+    access_group_ids: Sequence[str],
+    prisma_client: PrismaClient,
+) -> tuple[str, ...]:
+    from prisma.errors import PrismaError
+
+    try:
+        access_group_rows: Final = await find_many_in(
+            AccessGroupRepository(prisma_client).table,
+            "access_group_id",
+            access_group_ids,
+        )
+    except (PrismaError, AttributeError, RuntimeError, ValueError, TypeError) as e:
+        verbose_proxy_logger.debug("Error querying access groups for team %s: %s", team_id, e)
+        return ()
+    return tuple(chain.from_iterable(row.access_model_names for row in access_group_rows if row.access_model_names))
+
+
 async def _gather_team_accessible_model_ids(
     team_object: LiteLLM_TeamTable,
     team_id: str,
@@ -17827,21 +17846,14 @@ async def _gather_team_accessible_model_ids(
     team_accessible_model_ids: Final[set[str]] = set()
     access_groups: Final = llm_router.registry().access_groups() if llm_router else {}
 
-    access_group_rows: Final = (
-        await find_many_in(
-            AccessGroupRepository(prisma_client).table,
-            "access_group_id",
-            team_object.access_group_ids,
-        )
+    unified_access_group_models: Final = (
+        await _fetch_team_access_group_models(team_id, team_object.access_group_ids, prisma_client)
         if (
             team_object.models
             and SpecialModelNames.all_proxy_models.value not in team_object.models
             and team_object.access_group_ids
         )
         else ()
-    )
-    unified_access_group_models: Final = tuple(
-        chain.from_iterable(row.access_model_names for row in access_group_rows if row.access_model_names)
     )
 
     effective_team_models: Final = (*team_object.models, *unified_access_group_models)
