@@ -236,6 +236,7 @@ async def _count(
     cache: InMemoryCache,
     clock: Callable[[], float] = time.monotonic,
     access_token: str = "token",
+    credentials: str | None = None,
     count_host: str = "vertex.test",
 ) -> int:
     return await count_input_tokens(
@@ -245,6 +246,7 @@ async def _count(
             inference_url=f"https://vertex.test/v1/publishers/anthropic/models/{model}:rawPredict",
         ),
         access_token=access_token,
+        credentials=credentials,
         request_data={"model": model, **body},
         model=model,
         drop_params=None,
@@ -381,7 +383,7 @@ async def test_a_probe_denied_to_one_credential_is_measured_again_for_a_count_wi
     vertex: Final = FakeVertexClaude(denied_tokens=frozenset({"revoked"}))
     cache: Final = InMemoryCache()
     body: Final = {"messages": _PROMPT, "tools": [_WEB_SEARCH]}
-    assert await _refusal(_count(vertex, "claude-haiku-5-5", body, cache, access_token="revoked")) == (403, "denied")
+    assert await _refusal(_count(vertex, "claude-haiku-5-5", body, cache, access_token="revoked", credentials="revoked.json")) == (403, "denied")
     assert await _count(vertex, "claude-haiku-5-5", body, cache) == _input_tokens("claude-haiku-5-5", body)
 
 
@@ -401,7 +403,8 @@ async def test_a_measurement_made_with_one_credential_serves_counts_made_with_an
     cache: Final = InMemoryCache()
     body: Final = {"messages": _PROMPT, "tools": [_WEB_SEARCH]}
     counts: Final = [
-        await _count(vertex, "claude-haiku-5-5", body, cache, access_token=token) for token in ("first", "rotated")
+        await _count(vertex, "claude-haiku-5-5", body, cache, access_token=token, credentials=f"{token}.json")
+        for token in ("first", "rotated")
     ]
     assert counts == [_input_tokens("claude-haiku-5-5", body)] * 2
     assert vertex.inference_models == ("claude-haiku-5-5",)
@@ -414,9 +417,11 @@ async def test_a_refused_probe_answers_every_count_for_five_minutes_before_it_is
     vertex: Final = FakeVertexClaude(inference_faults=("refuse", "refuse"))
     cache: Final = InMemoryCache()
     body: Final = {"messages": _PROMPT, "tools": [_WEB_SEARCH]}
-    assert await _refusal(_count(vertex, "claude-haiku-5-5", body, cache, clock=lambda: 1000.0)) == (400, "refuse")
     assert await _refusal(
-        _count(vertex, "claude-haiku-5-5", body, cache, clock=lambda: 1000.0 + seconds_later)
+        _count(vertex, "claude-haiku-5-5", body, cache, clock=lambda: 1000.0, access_token="minted-first")
+    ) == (400, "refuse")
+    assert await _refusal(
+        _count(vertex, "claude-haiku-5-5", body, cache, clock=lambda: 1000.0 + seconds_later, access_token="minted-next")
     ) == (400, "refuse")
     assert len(vertex.inference_models) == probes
 

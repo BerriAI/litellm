@@ -41,8 +41,8 @@ from litellm.llms.anthropic.common_utils import (
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.llms.vertex_ai.common_utils import get_vertex_base_url
 from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
-from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
-from litellm.types.llms.vertex_ai import VertexPartnerProvider
+from litellm.llms.vertex_ai.vertex_llm_base import VertexBase, credential_cache_identity
+from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES, VertexPartnerProvider
 
 _COUNT_TOKENS_PUBLISHERS: Final = (
     ("claude", "anthropic"),
@@ -364,6 +364,7 @@ async def _server_tool_cost(
     client: JsonPoster,
     endpoints: CountTokensEndpoints,
     access_token: str,
+    credentials: VERTEX_CREDENTIALS_TYPES | None,
     model: str,
     tool: _ServerTool,
     overheads: ServerToolOverheads,
@@ -373,7 +374,8 @@ async def _server_tool_cost(
     measured: Final = overheads.get_cache(measured_key)
     if isinstance(measured, _ServerToolCost):
         return measured
-    probe_key: Final = f"{measured_key}|{hashlib.sha256(access_token.encode()).hexdigest()}"
+    credential: Final = hashlib.sha256((credential_cache_identity(credentials) or "").encode()).hexdigest()
+    probe_key: Final = f"{measured_key}|{credential}"
     cached: Final = overheads.get_cache(probe_key)
     probe: Final = (
         cached
@@ -396,6 +398,7 @@ async def count_input_tokens(
     client: JsonPoster,
     endpoints: CountTokensEndpoints,
     access_token: str,
+    credentials: VERTEX_CREDENTIALS_TYPES | None,
     request_data: Mapping[str, object],
     model: str,
     drop_params: object,
@@ -412,7 +415,9 @@ async def count_input_tokens(
         ),
         asyncio.gather(
             *(
-                _server_tool_cost(client, endpoints, access_token, model, tool, server_tool_overheads, clock())
+                _server_tool_cost(
+                    client, endpoints, access_token, credentials, model, tool, server_tool_overheads, clock()
+                )
                 for tool in server_tools
             )
         ),
@@ -579,6 +584,7 @@ class VertexAIPartnerModelsTokenCounter(VertexBase):
                 ),
             ),
             access_token=access_token,
+            credentials=vertex_credentials,
             request_data=request_data,
             model=model,
             drop_params=litellm_params.get("drop_params"),
