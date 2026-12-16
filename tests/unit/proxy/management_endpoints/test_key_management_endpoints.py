@@ -14170,7 +14170,14 @@ def _make_regenerate_mock_prisma():
         return_value=None
     )
     mock_prisma_client.jsonify_object = MagicMock(side_effect=lambda data: data)
+    _run_transactions_on_db(mock_prisma_client)
     return mock_prisma_client
+
+
+def _run_transactions_on_db(mock_prisma_client) -> None:
+    mock_prisma_client.tx = MagicMock()
+    mock_prisma_client.tx.return_value.__aenter__ = AsyncMock(return_value=mock_prisma_client.db)
+    mock_prisma_client.tx.return_value.__aexit__ = AsyncMock(return_value=None)
 
 
 def _make_regenerate_user_api_key_dict():
@@ -16324,6 +16331,7 @@ async def test_execute_virtual_key_regeneration_cache_invalidation_with_token_ha
     )
     mock_prisma_client.db.litellm_verificationtoken.create = AsyncMock(return_value=None)
     mock_prisma_client.jsonify_object = MagicMock(side_effect=lambda data: data)
+    _run_transactions_on_db(mock_prisma_client)
 
     mock_user_api_key_cache = MagicMock()
     mock_proxy_logging_obj = MagicMock()
@@ -21239,7 +21247,14 @@ async def test_regenerate_key_rejects_an_unusable_soft_budget_before_writing(req
 
 
 @pytest.mark.asyncio
-async def test_regenerate_key_rolls_back_the_soft_budget_when_the_key_was_rotated_concurrently() -> None:
+@pytest.mark.parametrize(
+    "request_body",
+    [RegenerateKeyRequest(soft_budget=3.0), RegenerateKeyRequest(grace_period="1h"), None],
+    ids=["soft_budget", "grace_period", "no_body"],
+)
+async def test_regenerate_key_that_lost_a_concurrent_rotation_writes_nothing(
+    request_body: RegenerateKeyRequest | None,
+) -> None:
     from litellm.proxy.management_endpoints.key_management_endpoints import _execute_virtual_key_regeneration
 
     database: Final = _make_regenerate_mock_prisma()
@@ -21249,13 +21264,20 @@ async def test_regenerate_key_rolls_back_the_soft_budget_when_the_key_was_rotate
     tx.litellm_verificationtoken.update = AsyncMock(return_value=None)
     tx.litellm_budgettable.create = AsyncMock(return_value=SimpleNamespace(budget_id="new-budget"))
 
-    with _patch_regenerate_side_effects(), pytest.raises(HTTPException) as exc:
+    with (
+        patch(  # test-quality-ok: deterministic token setup, the grace-period and archive writes run for real
+            "litellm.proxy.management_endpoints.key_management_endpoints.get_new_token",
+            new_callable=AsyncMock,
+            return_value="sk-newtoken1234ab12",
+        ),
+        pytest.raises(HTTPException) as exc,
+    ):
         await _execute_virtual_key_regeneration(
             prisma_client=database,
             key_in_db=_make_regenerate_existing_key(),
             hashed_api_key="abc123",
             key="abc123",
-            data=RegenerateKeyRequest(soft_budget=3.0),
+            data=request_body,
             user_api_key_dict=_make_regenerate_user_api_key_dict(),
             litellm_changed_by=None,
             user_api_key_cache=MagicMock(),
@@ -21264,6 +21286,15 @@ async def test_regenerate_key_rolls_back_the_soft_budget_when_the_key_was_rotate
 
     assert exc.value.status_code == 404
     assert database.tx.return_value.__aexit__.await_args.args[0] is HTTPException
+    committed_outside_the_transaction: Final = [
+        write
+        for table in (database.db.litellm_deprecatedverificationtoken, database.db.litellm_deletedverificationtoken)
+        for write in (table.upsert, table.create, table.create_many)
+        if write.await_count
+    ]
+    assert committed_outside_the_transaction == []
+    assert tx.litellm_deprecatedverificationtoken.upsert.await_count == 0
+    assert tx.litellm_deletedverificationtoken.create_many.await_count == 0
 
 
 @pytest.mark.asyncio
