@@ -239,3 +239,17 @@ def test_str_as_given_keeps_a_marked_str_and_reads_a_str_enum_as_its_value():
 
     assert TypeAdapter(StrAsGiven).validate_python(marked) is marked
     assert f"Bearer {TypeAdapter(StrAsGiven).validate_python(_KeyName.PROD)}" == "Bearer sk-prod"
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_local_model_resolves_a_sibling_defined_later(explicit: bool) -> None:
+    class Envelope(LiteLLMBaseModel):
+        item: "LocalItem"
+
+    class LocalItem(LiteLLMBaseModel):
+        value: int
+
+    if explicit:
+        Envelope.model_rebuild()
+    envelope: Final = Envelope.model_validate({"item": {"value": 3}})
+    assert envelope.item == LocalItem(value=3)

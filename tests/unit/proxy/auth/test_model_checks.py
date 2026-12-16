@@ -3219,3 +3219,15 @@ def test_deployment_check_provider_endpoint_false_overrides_global_flag(
 
     assert listed == []
     assert not models_route.called
+
+
+def test_model_info_keeps_a_team_wildcard_listed_by_public_name() -> None:
+    from litellm.proxy.auth.model_checks import expand_wildcard_deployments_for_model_info
+
+    deployment: Final[dict[str, object]] = {
+        "model_name": "local/*_team_1",
+        "model_info": {"team_id": "1", "team_public_model_name": "local/*"},
+        "litellm_params": {"model": "openai/*"},
+    }
+    assert expand_wildcard_deployments_for_model_info([deployment], allowed_model_names={"local/*"}) == [deployment]
+    assert expand_wildcard_deployments_for_model_info([deployment], allowed_model_names={"other/*"}) == []

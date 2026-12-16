@@ -875,9 +875,7 @@ def _names_no_deployment_serves_by_name(
     return tuple(name for name in names if not deployed_by_name(name, team_id))
 
 
-def _can_expand_to_an_allowed_name(wildcard_pattern: str, allowed_model_names: Collection[str] | None) -> bool:
-    if allowed_model_names is None:
-        return True
+def _can_expand_to_an_allowed_name(wildcard_pattern: str, allowed_model_names: Collection[str]) -> bool:
     pattern: Final = _wildcard_name_regex(wildcard_pattern)
     return any(pattern.match(name) for name in allowed_model_names)
 
@@ -906,7 +904,10 @@ def expand_wildcard_deployments_for_model_info(
         if not _check_wildcard_routing(model_name):
             expanded.append(deployment)
             continue
-        if not _can_expand_to_an_allowed_name(model_name, allowed_model_names):
+        if allowed_model_names is not None and not _can_expand_to_an_allowed_name(model_name, allowed_model_names):
+            public_name = _model_info_field(deployment, "team_public_model_name")
+            if isinstance(public_name, str) and public_name in allowed_model_names:
+                expanded.append(deployment)
             continue
 
         try:
