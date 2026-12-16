@@ -33,6 +33,7 @@ class GenAIOperation(str, Enum):
     LITELLM_VECTOR_STORE_MANAGEMENT = "litellm.vector_store_management"
     LITELLM_VECTOR_STORE_FILE_MANAGEMENT = "litellm.vector_store_file_management"
     LITELLM_RESPONSES_MANAGEMENT = "litellm.responses_management"
+    LITELLM_SKILLS_MANAGEMENT = "litellm.skills_management"
     LITELLM_MODERATION = "litellm.moderation"
     LITELLM_PASSTHROUGH = "litellm.passthrough"
 
@@ -345,6 +346,7 @@ class LiteLLM:
     MCP_SERVER_NAME: Final = "litellm.mcp.server.name"
     CACHE_HIT: Final = "litellm.cache_hit"
     SAVED_CACHE_COST: Final = "litellm.saved_cache_cost"
+    USED_CLIENT_OAUTH_TOKEN: Final = "litellm.used_client_oauth_token"
     NAMED_TRACE_ID: Final = "litellm.otel.named_trace_id"
     TRACE_ID_SKIPPED: Final = "litellm.otel.trace_id_skipped"
 
@@ -455,6 +457,14 @@ _OPERATION_BY_CALL_TYPE: Final[dict[str, GenAIOperation]] = {
     "avector_store_file_update": GenAIOperation.LITELLM_VECTOR_STORE_FILE_MANAGEMENT,
     "vector_store_file_delete": GenAIOperation.LITELLM_VECTOR_STORE_FILE_MANAGEMENT,
     "avector_store_file_delete": GenAIOperation.LITELLM_VECTOR_STORE_FILE_MANAGEMENT,
+    "create_skill": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "acreate_skill": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "list_skills": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "alist_skills": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "get_skill": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "aget_skill": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "delete_skill": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "adelete_skill": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
 }
 
 

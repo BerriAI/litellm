@@ -67,6 +67,7 @@ from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 from litellm.types.utils import CredentialItem, LiteLLMBatch, SpecialEnums
 
 from fastapi import HTTPException, Request, Response
+from fastapi.testclient import TestClient
 from starlette.datastructures import Headers, QueryParams
 
 # --------------------------------------------------------------------------- #
@@ -3989,3 +3990,37 @@ async def test_cancel__executed_batch_rejects_key_without_model_grant(cancel_har
     factory.assert_not_called()
     runner.cancel.assert_not_called()
     cancel_harness.router_acancel.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "request_kwargs", "call_type"),
+    [
+        (
+            "POST",
+            "/v1/batches",
+            {
+                "json": {"input_file_id": "file-1", "endpoint": "/v1/chat/completions", "completion_window": "24h"},
+                "headers": [("x-litellm-model", "model-a"), ("x-litellm-model", "model-b")],
+            },
+            "acreate_batch",
+        ),
+        ("GET", "/v1/batches", {"json": {"model": 123}}, "alist_batches"),
+        ("GET", "/v1/batches/batch-raw", {}, "aretrieve_batch"),
+        ("POST", "/v1/batches/batch-raw/cancel", {}, "acancel_batch"),
+    ],
+)
+def test_a_rejected_batches_request_logs_the_batches_call_type(
+    monkeypatch: pytest.MonkeyPatch,
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    method: str,
+    path: str,
+    request_kwargs: dict[str, object],
+    call_type: str,
+) -> None:
+    monkeypatch.setattr(litellm, "require_managed_files", True)
+
+    response: Final = admin_proxy_client.request(method, path, **request_kwargs)
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", call_type)
