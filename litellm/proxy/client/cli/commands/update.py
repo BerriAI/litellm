@@ -287,7 +287,8 @@ def notify_and_schedule_update(
     spawn: Callable[[Path], object] = spawn_background_update,
     notify: Callable[[str], None] = lambda message: click.secho(message, fg="yellow", err=True),
 ) -> None:
-    """On a launch from a terminal, say when a newer `lite` exists and start at most one background check a day"""
+    """On a launch from a terminal, say when a newer `lite` exists and start at most one background check a day,
+    except from `lite autoroute`, whose proxy would boot from files the upgrade is replacing"""
     if invoked_subcommand == "update" or not interactive or _never_checks(environ, prefix):
         return
     state: Final = read_state(state_path)
@@ -299,7 +300,8 @@ def notify_and_schedule_update(
             else manual_upgrade_hint(prefix)
         )
         notify(f"lite {newer} is available (you have {installed}). {how}.")
-    _start_daily_check(state, state_path, now, spawn)
+    if invoked_subcommand != "autoroute":
+        _start_daily_check(state, state_path, now, spawn)
 
 
 def schedule_update_check(

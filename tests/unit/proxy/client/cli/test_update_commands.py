@@ -176,6 +176,14 @@ def test_first_interactive_launch_starts_one_check_and_the_next_waits_a_day(tmp_
     assert _launch(state_path) == (1, [])
 
 
+def test_lite_autoroute_shows_the_notice_but_leaves_the_daily_check_to_a_launch_that_boots_no_proxy(tmp_path: Path):
+    state_path: Final = tmp_path / "update_check.json"
+    write_state(state_path, UpdateState(latest_version="1.111.0"))
+    spawned, notices = _launch(state_path, subcommand="autoroute")
+    assert (spawned, len(notices)) == (0, 1)
+    assert _launch(state_path)[0] == 1
+
+
 def test_each_install_in_one_home_folder_starts_its_own_daily_check(tmp_path: Path):
     pip_venv: Final = tmp_path / "venv"
     install_script_tool: Final = tmp_path / "tools" / "litellm"
