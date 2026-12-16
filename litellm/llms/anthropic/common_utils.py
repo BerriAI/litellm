@@ -3244,6 +3244,12 @@ _HOSTED_CALL_TOOL_IDS: Final = (
     ("tool_results", _tool_result_tool_use_id),
     ("web_search_results", _tool_result_tool_use_id),
 )
+SERVER_TOOL_CALL_FIELDS: Final = frozenset(
+    (
+        "server_tool_calls",
+        *(key for key, _ in (*_HOSTED_CALL_TOOL_IDS, *_RESPONSE_HOSTED_CALL_REWRITES, *_REQUEST_HOSTED_CALL_REWRITES)),
+    )
+)
 
 
 def write_anthropic_server_tool_call_arguments(holder: Message | Delta, index: int, arguments: str) -> None:
