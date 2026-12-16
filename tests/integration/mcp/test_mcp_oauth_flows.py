@@ -1857,7 +1857,7 @@ def test_team_hint_is_ignored_by_every_authorize_branch_that_renders_no_consent_
         connect: Final = gateway.client.get("/authorize", params={**aggregate, **hint}, cookies=cookies)
         assert connect.status_code == 303, connect.text
         connect_page: Final = urlsplit(connect.headers["location"])
-        assert connect_page.path == "/ui/connect", connect.headers["location"]
+        assert connect_page.path == "/ui/connect/", connect.headers["location"]
         assert list(parse_qs(connect_page.query)) == ["connect_flow"], connect.headers["location"]
 
         hosted: Final = gateway.client.post(
