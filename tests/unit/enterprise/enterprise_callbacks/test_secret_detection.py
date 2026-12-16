@@ -1112,6 +1112,23 @@ def test_guardrail_whose_last_entry_for_a_bundled_name_has_no_path_scans_with_th
     assert token not in guardrail.redact_text(f"token {token} here")
 
 
+def test_guardrail_removing_its_own_plugin_file_scans_with_the_bundled_detectors_it_names(tmp_path: Path) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    token: Final = "_".join(("ghp", "a1" * 18))
+    path: Final = _own_plugin_file(tmp_path, "OwnGitHubDetector", "Own GitHub")
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="removed-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [{"name": "OwnDetector", "path": path}, {"name": "GitHubTokenCustomDetector"}],
+            "plugins_removed": [{"name": "OwnDetector"}],
+        },
+    )
+
+    assert token not in guardrail.redact_text(f"token {token} here")
+
+
 def test_guardrail_whose_plugins_used_is_not_plugin_entries_loads_and_fails_every_scan() -> None:
     guardrail: Final = _ENTERPRISE_SecretDetection(
         guardrail_name="plain-names",
