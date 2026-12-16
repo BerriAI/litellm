@@ -3699,6 +3699,8 @@ _UNSPLIT_PARTIAL_CACHE_INPUT: Final = 5 * _IMAGE_CACHE_IMAGE_RATE + 5 * _IMAGE_C
         (5, None, _UNSPLIT_PARTIAL_CACHE_INPUT),
         (5, {}, _UNSPLIT_PARTIAL_CACHE_INPUT),
         (5, {"text_tokens": 2}, _UNSPLIT_PARTIAL_CACHE_INPUT),
+        (10, {}, 4 * _IMAGE_CACHE_CACHED_TEXT_RATE + 6 * _IMAGE_CACHE_CACHED_IMAGE_RATE),
+        (10, {"text_tokens": 4}, 4 * _IMAGE_CACHE_CACHED_TEXT_RATE + 6 * _IMAGE_CACHE_CACHED_IMAGE_RATE),
     ),
     ids=(
         "uncached",
@@ -3707,6 +3709,8 @@ _UNSPLIT_PARTIAL_CACHE_INPUT: Final = 5 * _IMAGE_CACHE_IMAGE_RATE + 5 * _IMAGE_C
         "partial_cache_without_split",
         "partial_cache_empty_split",
         "partial_cache_incomplete_split",
+        "fully_cached_empty_split",
+        "fully_cached_incomplete_split",
     ),
 )
 def test_image_response_bills_cached_input_at_its_modality_rate_and_an_unsplit_cache_at_the_text_rate(

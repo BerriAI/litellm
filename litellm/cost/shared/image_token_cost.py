@@ -107,11 +107,19 @@ def _image_cache_details(
     *,
     infer_full_cache_split: bool,
 ) -> CachedTokensDetails | None:
-    if cached_details is not None:
-        return CachedTokensDetails.model_validate(cached_details, from_attributes=True)
-    if infer_full_cache_split and cached_tokens == prompt_tokens == (text_tokens or 0) + (image_tokens or 0):
+    supplied: Final = (
+        None if cached_details is None else CachedTokensDetails.model_validate(cached_details, from_attributes=True)
+    )
+    split_is_complete: Final = (
+        supplied is not None and (supplied.text_tokens or 0) + (supplied.image_tokens or 0) == cached_tokens
+    )
+    if (
+        infer_full_cache_split
+        and not split_is_complete
+        and cached_tokens == prompt_tokens == (text_tokens or 0) + (image_tokens or 0)
+    ):
         return CachedTokensDetails(text_tokens=text_tokens, image_tokens=image_tokens)
-    return None
+    return supplied
 
 
 def calculate_image_response_cost_from_usage(
@@ -151,7 +159,9 @@ def calculate_image_response_cost_from_usage(
     if model_info is not None and not prices_tokens(model_info):
         return None
 
-    input_tokens_details: Final[object] = getattr(usage, "input_tokens_details", None)
+    input_tokens_details: Final[object] = getattr(usage, "input_tokens_details", None) or getattr(
+        usage, "prompt_tokens_details", None
+    )
     prompt_tokens_details: PromptTokensDetailsWrapper | None = None
     if input_tokens_details is not None:
         # input_tokens_details may be a dict (e.g. OpenAI image edit responses)

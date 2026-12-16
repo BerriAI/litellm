@@ -243,6 +243,7 @@ _CACHE_PROBE_PRICES: Final[ModelInfo] = {
 }
 
 
+@pytest.mark.parametrize("details_field", ["input_tokens_details", "prompt_tokens_details"])
 @pytest.mark.parametrize(
     ("cached_tokens", "cached_details", "expected_input_cost"),
     (
@@ -253,6 +254,7 @@ _CACHE_PROBE_PRICES: Final[ModelInfo] = {
     ids=("fully_cached", "partial_cache_without_split", "partial_modality_cache"),
 )
 def test_gpt_image_usage_with_output_breakdown_keeps_input_cache_modalities(
+    details_field: str,
     cached_tokens: int,
     cached_details: dict[str, int] | None,
     expected_input_cost: float,
@@ -261,16 +263,18 @@ def test_gpt_image_usage_with_output_breakdown_keeps_input_cache_modalities(
 
     response: Final = ImageResponse(data=[ImageObject(b64_json="x")])
     response.usage = Usage(
-        prompt_tokens=0,
-        completion_tokens=0,
+        prompt_tokens=10,
+        completion_tokens=10,
         total_tokens=20,
         input_tokens=10,
         output_tokens=10,
-        input_tokens_details={
-            "text_tokens": 4,
-            "image_tokens": 6,
-            "cached_tokens": cached_tokens,
-            **({"cached_tokens_details": dict(cached_details)} if cached_details is not None else {}),
+        **{
+            details_field: {
+                "text_tokens": 4,
+                "image_tokens": 6,
+                "cached_tokens": cached_tokens,
+                **({"cached_tokens_details": dict(cached_details)} if cached_details is not None else {}),
+            }
         },
         output_tokens_details={"image_tokens": 10, "text_tokens": 0},
         completion_tokens_details={"image_tokens": 10, "text_tokens": 0},

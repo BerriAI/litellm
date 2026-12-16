@@ -47,7 +47,8 @@ _PNG: Final = (
         (5, {"text_tokens": 2, "image_tokens": 3}, 2 * 0.000005 + 3 * 0.000008 + 2 * 0.00000125 + 3 * 0.000002),
         (5, None, 5 * 0.000008 + 5 * 0.00000125),
         (5, {}, 5 * 0.000008 + 5 * 0.00000125),
-        (5, {"text_tokens": 2}, 5 * 0.000008 + 5 * 0.00000125),
+        (5, {"text_tokens": 2}, 5 * 0.000008 + 5 * 0.00000125),        (10, {}, 4 * 0.00000125 + 6 * 0.000002),
+        (10, {"text_tokens": 4}, 4 * 0.00000125 + 6 * 0.000002),
     ),
     ids=(
         "uncached",
@@ -56,6 +57,8 @@ _PNG: Final = (
         "partial_cache_without_split",
         "partial_cache_empty_split",
         "partial_cache_incomplete_split",
+        "fully_cached_empty_split",
+        "fully_cached_incomplete_split",
     ),
 )
 def test_image_usage_cache_discounts_are_reported_and_persisted(
