@@ -3747,6 +3747,7 @@ def test_image_response_bills_cached_input_at_its_modality_rate_and_an_unsplit_c
         image_response=response,
         custom_llm_provider="openai",
         model_info=_IMAGE_CACHE_PRICES,
+        infer_full_cache_split=True,
     )
 
     assert cost == pytest.approx(expected_input_cost + 10 * _IMAGE_CACHE_OUTPUT_IMAGE_RATE)
@@ -3768,6 +3769,7 @@ def _image_cache_cost(input_details: dict[str, object]) -> float:
         image_response=response,
         custom_llm_provider="openai",
         model_info=_IMAGE_CACHE_PRICES,
+        infer_full_cache_split=True,
     )
     assert cost is not None
     return cost

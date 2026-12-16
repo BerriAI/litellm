@@ -104,10 +104,12 @@ def _image_cache_details(
     prompt_tokens: int,
     text_tokens: int | None,
     image_tokens: int | None,
+    *,
+    infer_full_cache_split: bool,
 ) -> CachedTokensDetails | None:
     if cached_details is not None:
         return CachedTokensDetails.model_validate(cached_details, from_attributes=True)
-    if cached_tokens == prompt_tokens == (text_tokens or 0) + (image_tokens or 0):
+    if infer_full_cache_split and cached_tokens == prompt_tokens == (text_tokens or 0) + (image_tokens or 0):
         return CachedTokensDetails(text_tokens=text_tokens, image_tokens=image_tokens)
     return None
 
@@ -121,6 +123,7 @@ def calculate_image_response_cost_from_usage(
     service_tier: str | None = None,
     *,
     report_token_cost: ImageTokenCostReporter | None = None,
+    infer_full_cache_split: bool = False,
 ) -> float | None:
     """
     Calculate image generation cost from usage metadata when available.
@@ -173,6 +176,7 @@ def calculate_image_response_cost_from_usage(
                 prompt_tokens=prompt_tokens,
                 text_tokens=input_text_tokens,
                 image_tokens=input_image_tokens,
+                infer_full_cache_split=infer_full_cache_split,
             ),
         )
 

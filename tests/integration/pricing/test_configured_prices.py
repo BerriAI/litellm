@@ -31,6 +31,14 @@ REALTIME_OUTPUT_TEXT_TOKENS: Final = 5
 REALTIME_OUTPUT_AUDIO_TOKENS: Final = 7
 
 
+_PNG: Final = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00"
+    b"\x1f\x15\xc4\x89\x00\x00\x00\rIDAT\x08\xd7c\xf8\xcf\xc0\xf0\x1f\x00\x05\x00\x01\xff"
+    b"\x89\x99=\x1d\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+@pytest.mark.parametrize("edits", [False, True], ids=("generations", "edits"))
 @pytest.mark.parametrize(
     ("cached_tokens", "cached_details", "expected_input_cost"),
     (
@@ -52,6 +60,7 @@ REALTIME_OUTPUT_AUDIO_TOKENS: Final = 7
 )
 def test_image_usage_cache_discounts_are_reported_and_persisted(
     gateway: Gateway,
+    edits: bool,
     cached_tokens: int,
     cached_details: dict[str, int] | None,
     expected_input_cost: float,
@@ -95,8 +104,15 @@ def test_image_usage_cache_discounts_are_reported_and_persisted(
                 "output_cost_per_image_token": 0.000030,
             },
         )
-        response: Final = gateway.request(
-            "POST", "/v1/images/generations", {"model": model, "prompt": scenario_id}, key=key
+        response: Final = (
+            gateway.request_multipart(
+                "/v1/images/edits",
+                {"model": model, "prompt": scenario_id},
+                {"image": ("input.png", _PNG, "image/png")},
+                key=key,
+            )
+            if edits
+            else gateway.request("POST", "/v1/images/generations", {"model": model, "prompt": scenario_id}, key=key)
         )
         assert response.status_code == 200, response.text
         usage: Final = object_value(object_value(response.json())["usage"])

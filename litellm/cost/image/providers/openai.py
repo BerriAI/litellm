@@ -79,6 +79,7 @@ def _rendering_cost(
             custom_llm_provider=provider,
             model_info=price_table,
             report_token_cost=report_token_cost,
+            infer_full_cache_split=True,
         )
         if token_based_cost is not None:
             return token_based_cost
