@@ -2106,10 +2106,13 @@ class DBSpendUpdateWriter:
             - Regular flow of this method
         """
         from litellm.accounting.worker import flush_accounting_deliveries
-        from litellm.proxy.spend_tracking.rust_spend_log_rows import drains_spend_logs_ledger
+        from litellm.proxy.spend_tracking.rust_spend_log_rows import (
+            drains_spend_logs_ledger,
+            leaves_spend_logs_ledger_unset,
+        )
 
         drains_ledger: Final = drains_spend_logs_ledger()
-        if drains_ledger or not on_shutdown:
+        if drains_ledger or (not on_shutdown and leaves_spend_logs_ledger_unset()):
             try:
                 await flush_accounting_deliveries(
                     self, prisma_client, proxy_logging_obj, only_when_needed=not drains_ledger

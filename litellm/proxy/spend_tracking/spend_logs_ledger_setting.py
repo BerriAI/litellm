@@ -62,10 +62,15 @@ def note_spend_logs_delivery_stored() -> Callable[[], None]:
 
 def spend_logs_ledger_drains(live_settings: Mapping[str, object], *, behind_rust_gateway: bool) -> bool:
     """Every flush applies stored deliveries in a process with a reason to: the setting is true, the Rust gateway
-    serves requests in front of it, or it stored a delivery itself. Any other process applies them only once it finds
-    one due, which a pod of an earlier release that stored a delivery for every request can leave behind, and leaves
-    them to the pods that keep running while it shuts down."""
+    serves requests in front of it, or it stored a delivery itself."""
     return spend_logs_ledger_enabled(live_settings) or behind_rust_gateway or _PROCESS.stored
+
+
+def spend_logs_ledger_unset(live_settings: Mapping[str, object]) -> bool:
+    """A process with the setting unset also applies deliveries once it finds one due, which a pod of an earlier
+    release that stored a delivery for every request can leave behind. Written as false, it leaves them stored until
+    the setting is true again."""
+    return _setting(live_settings) is None
 
 
 __all__ = [
@@ -73,4 +78,5 @@ __all__ = [
     "note_spend_logs_delivery_stored",
     "spend_logs_ledger_drains",
     "spend_logs_ledger_enabled",
+    "spend_logs_ledger_unset",
 ]

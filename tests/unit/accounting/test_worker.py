@@ -877,10 +877,11 @@ async def test_a_flush_only_when_needed_applies_what_is_due_deletes_what_is_past
         ({}, True, True, False, 0),
         ({"use_spend_logs_ledger": True}, True, True, True, 2),
         ({}, False, False, False, 1),
+        ({"use_spend_logs_ledger": False}, False, True, False, 0),
     ],
-    ids=["unset", "unset-shutting-down", "true-shutting-down", "unset-nothing-due"],
+    ids=["unset", "unset-shutting-down", "true-shutting-down", "unset-nothing-due", "false"],
 )
-async def test_a_pod_with_the_ledger_setting_unset_applies_a_delivery_an_earlier_release_left_unless_shutting_down(
+async def test_only_a_pod_with_the_ledger_setting_unset_applies_a_delivery_an_earlier_release_left_unless_shutting_down(
     monkeypatch: pytest.MonkeyPatch,
     settings: dict[str, object],
     on_shutdown: bool,
