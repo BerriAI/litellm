@@ -1492,6 +1492,47 @@ async def test_a_tool_the_upstream_stopped_listing_to_plain_clients_is_refused_o
 
 
 @pytest.mark.asyncio
+async def test_a_plain_listing_overtaken_by_an_invalidation_does_not_keep_a_tool_callable_once_only_mcp_apps_clients_list_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    called_tools: Final[list[str]] = []
+    listed_to_plain_clients: Final = ["report", "dashboard"]
+    upstream: Final = _upstream_listing_a_ui_tool_for_ui_clients([], called_tools, listed_to_plain_clients)
+    invalidations_left: Final = [1]
+
+    def upstream_overtaken_by_an_invalidation(request: httpx2.Request) -> httpx2.Response:
+        if invalidations_left[0] and b'"tools/list"' in request.content:
+            invalidations_left[0] -= 1
+            manager.invalidate_server_definition_caches(_STATIC.server_id)
+        return upstream(request)
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(upstream_overtaken_by_an_invalidation))
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    manager.registry[_STATIC.server_id] = _STATIC
+    context: Final = mcp_operations.prepare_context(UserAPIKeyAuth(token="h", user_id="u1"))
+
+    async def lists_tools() -> None:
+        await catalog.get_filtered_server_tools(
+            _STATIC, context=context, allowed_mcp_servers=[_STATIC], prefetched_oauth_creds={}
+        )
+
+    await lists_tools()
+    listed_to_plain_clients.remove("dashboard")
+    gate: Final = OAuthScopeResponse(AsyncMock(), _GATEWAY, "/docs/mcp", reauthorize_as="docs")
+    token: Final = active_mcp_request_ctx_var.set(
+        _request_context(gate, "tools/list", ClientCapabilities(extensions=_UI_EXTENSION))
+    )
+    try:
+        await lists_tools()
+    finally:
+        active_mcp_request_ctx_var.reset(token)
+
+    with pytest.raises(ValueError, match="Tool dashboard not found"):
+        await manager.call_tool("docs", "dashboard", {}, user_api_key_auth=context.user_api_key_auth)
+    assert (called_tools, invalidations_left) == ([], [0])
+
+
+@pytest.mark.asyncio
 async def test_a_plain_tool_is_still_callable_when_the_server_caches_are_invalidated_during_the_listing_for_the_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

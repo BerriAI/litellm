@@ -5056,14 +5056,7 @@ class MCPServerManager:
                 )
                 tools = page.tools
                 self._remember_upstream_initialize_instructions(server, client)
-                names_by_client: Final = (
-                    self._tool_names_listed_to_plain_clients
-                    if get_client_ui_extension() is None
-                    else self._ui_tool_names_listed_to_mcp_apps_clients
-                )
-                names_by_client[server.server_id] = names_by_client.get(server.server_id, frozenset()) | {
-                    tool.name for tool in tools if get_client_ui_extension() is None or _is_mcp_apps_ui_tool(tool)
-                }
+                self._remember_tool_names_listed_by_client(server, tools, listed_generation)
 
             guarded_tools: Final = await self._guard_tool_catalog(
                 server=server,
@@ -5305,6 +5298,21 @@ class MCPServerManager:
         return tuple(
             sorted((name.lower(), value) for name, value in raw_headers.items() if name.lower() in forwarded_names)
         )
+
+    def _remember_tool_names_listed_by_client(
+        self, server: MCPServer, tools: Sequence[MCPTool], generation: int
+    ) -> None:
+        """A plain listing overtaken by a cache invalidation is not remembered: it would keep a tool callable
+        without the MCP Apps UI capability after the upstream stopped listing it to plain clients."""
+        if get_client_ui_extension() is not None:
+            self._ui_tool_names_listed_to_mcp_apps_clients[server.server_id] = (
+                self._ui_tool_names_listed_to_mcp_apps_clients.get(server.server_id, frozenset())
+                | {tool.name for tool in tools if _is_mcp_apps_ui_tool(tool)}
+            )
+        elif generation == self._listed_tools_generations.get(server.server_id, 0):
+            self._tool_names_listed_to_plain_clients[server.server_id] = self._tool_names_listed_to_plain_clients.get(
+                server.server_id, frozenset()
+            ) | {tool.name for tool in tools}
 
     def listed_tools_generation(self, server_id: str) -> int:
         return self._listed_tools_generations.get(server_id, 0)
