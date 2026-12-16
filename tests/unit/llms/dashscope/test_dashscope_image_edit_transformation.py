@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 import litellm
-from litellm.litellm_core_utils.llm_cost_calc.utils import CostCalculatorUtils
+from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.dashscope.image_edit.transformation import DashScopeImageEditConfig
 from litellm.llms.dashscope.text_to_speech.transformation import DashScopeTextToSpeechConfig

@@ -33,6 +33,7 @@ class GenAIOperation(str, Enum):
     LITELLM_VECTOR_STORE_MANAGEMENT = "litellm.vector_store_management"
     LITELLM_VECTOR_STORE_FILE_MANAGEMENT = "litellm.vector_store_file_management"
     LITELLM_RESPONSES_MANAGEMENT = "litellm.responses_management"
+    LITELLM_SKILLS_MANAGEMENT = "litellm.skills_management"
     LITELLM_MODERATION = "litellm.moderation"
     LITELLM_PASSTHROUGH = "litellm.passthrough"
 
@@ -255,6 +256,10 @@ class Server:
     PORT: Final = "server.port"
 
 
+class User:
+    ID: Final = "user.id"
+
+
 class DB:
     """Database / cache client-span keys (OTel ``db.*`` semconv).
 
@@ -334,8 +339,6 @@ class LiteLLM:
     SERVICE_CALL_TYPE: Final = "litellm.service.call_type"
     SERVICE_CALLER: Final = "litellm.service.caller"
     SERVICE_TARGET: Final = "litellm.service.target"
-    # The sorted, comma-joined key families one Redis pipeline carried ops for; bounded, unlike the keys.
-    REDIS_FAMILIES: Final = "litellm.redis.families"
     PREPROCESSING_MS: Final = "litellm.preprocessing.duration_ms"
     # The logical name of the MCP server a tool call was routed to. There is no
     # semconv key for an MCP server's *name* (the convention uses ``server.address``
@@ -343,6 +346,9 @@ class LiteLLM:
     MCP_SERVER_NAME: Final = "litellm.mcp.server.name"
     CACHE_HIT: Final = "litellm.cache_hit"
     SAVED_CACHE_COST: Final = "litellm.saved_cache_cost"
+    USED_CLIENT_OAUTH_TOKEN: Final = "litellm.used_client_oauth_token"
+    NAMED_TRACE_ID: Final = "litellm.otel.named_trace_id"
+    TRACE_ID_SKIPPED: Final = "litellm.otel.trace_id_skipped"
 
 
 class Metric:
@@ -451,6 +457,14 @@ _OPERATION_BY_CALL_TYPE: Final[dict[str, GenAIOperation]] = {
     "avector_store_file_update": GenAIOperation.LITELLM_VECTOR_STORE_FILE_MANAGEMENT,
     "vector_store_file_delete": GenAIOperation.LITELLM_VECTOR_STORE_FILE_MANAGEMENT,
     "avector_store_file_delete": GenAIOperation.LITELLM_VECTOR_STORE_FILE_MANAGEMENT,
+    "create_skill": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "acreate_skill": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "list_skills": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "alist_skills": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "get_skill": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "aget_skill": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "delete_skill": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "adelete_skill": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
 }
 
 

@@ -1,28 +1,53 @@
 import asyncio
+import base64
 import contextvars
+import json
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Generator, Iterator, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, ClassVar, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, runtime_checkable
 
 import httpx
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
+from pydantic_core import to_jsonable_python
 
 import litellm
-from litellm.constants import request_timeout
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH, request_timeout
 
 # Import the adapter for fallback to completion format
-from litellm.google_genai.adapters.handler import GenerateContentToCompletionHandler
+from litellm.google_genai.adapters.handler import CUSTOM_PRICING_PARAMS, GenerateContentToCompletionHandler
+from litellm.google_genai.adapters.transformation import (
+    adapter_untranslated_generation_config,
+    generate_content_body_to_completion,
+)
+from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of, optional_str
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, has_attributes
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
+from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.llms.base_llm.google_genai.transformation import (
+    GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS,
     BaseGoogleGenAIGenerateContentConfig,
 )
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+from litellm.llms.custom_llm import CustomLLM
+from litellm.llms.vertex_ai.gemini.transformation import (
+    snake_to_camel,
+    tool_config_keeping_tool_choice,
+    without_streamed_args_flag,
+)
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.utils import CallTypes
+from litellm.types.utils import CallTypes, LlmProviders
 from litellm.utils import ProviderConfigManager, client
 
 if TYPE_CHECKING:
+    from litellm.google_genai.streaming_iterator import (
+        AsyncCustomGenerateContentStreamingIterator,
+        CustomGenerateContentStreamingIterator,
+    )
     from litellm.types.google_genai.main import (
         GenerateContentConfigDict,
         GenerateContentContentListUnionDict,
@@ -40,12 +65,33 @@ else:
 # Initialize any necessary instances or variables here
 base_llm_http_handler = BaseLLMHTTPHandler()
 _GENERATE_CONTENT_RESULT: Final = TypeAdapter(object)
+_CUSTOM_GENERATE_CONTENT_BODY: Final = TypeAdapter(dict[str, object])
+_CUSTOM_NATIVE_REQUEST_FIELDS: Final = (
+    *GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS,
+    "systemInstruction",
+    "system_instruction",
+)
+_GUARDRAIL_CHECKED_FIELDS: Final = frozenset({"contents", "config", "systemInstruction", "system_instruction", "tools"})
+_BUILT_IN_PROVIDERS: Final = frozenset(provider.value for provider in LlmProviders)
+_CALLER_DATA_FIELDS: Final = frozenset({"args", "response"})
+_SDK_ONLY_RESPONSE_FIELDS: Final = frozenset({"sdkHttpResponse", "automaticFunctionCallingHistory", "parsed"})
+_STR_KEYED_MAPPING: Final = TypeAdapter(Mapping[str, object])
+_OBJECT_SEQUENCE: Final = TypeAdapter(Sequence[object])
+_JSON_VALUE: Final = TypeAdapter[JsonValue](JsonValue)
+_GENERATE_CONTENT_PAYLOAD: Final = TypeAdapter(object)
+_STREAM_END: Final = object()
 #################################################
 
 
-def _mark_async_entrypoint(logging_obj: LiteLLMLoggingObj | None, marker: str, is_async: bool) -> None:
-    if logging_obj is not None:
-        logging_obj.model_call_details.setdefault("litellm_params", {})[marker] = is_async
+def _custom_generate_content_handler(provider: str) -> CustomLLM | None:
+    if provider in _BUILT_IN_PROVIDERS:
+        return None
+    return ProviderConfigManager.get_custom_llm_handler(provider)
+
+
+def _mark_async_entrypoint(raw_logging_obj: object, marker: str, is_async: object) -> None:
+    if raw_logging_obj is not None:
+        logging_obj_of(raw_logging_obj).model_call_details.setdefault("litellm_params", {})[marker] = is_async
 
 
 class GenerateContentSetupResult(LiteLLMBaseModel):
@@ -96,7 +142,7 @@ class GenerateContentHelper:
         config: GenerateContentConfigDict | None = None,
         custom_llm_provider: str | None = None,
         tools: ToolConfigDict | None = None,
-        **kwargs,
+        **kwargs: object,
     ) -> GenerateContentSetupResult:
         """
         Common setup logic for generate_content calls
@@ -112,8 +158,15 @@ class GenerateContentHelper:
         Returns:
             GenerateContentSetupResult containing all setup information
         """
-        litellm_logging_obj: Final[LiteLLMLoggingObj | None] = kwargs.get("litellm_logging_obj")
-        litellm_call_id: Final[str | None] = kwargs.get("litellm_call_id", None)
+        raw_logging_obj: Final = kwargs.get("litellm_logging_obj")
+        litellm_logging_obj: Final = None if raw_logging_obj is None else logging_obj_of(raw_logging_obj)
+        litellm_call_id: Final = optional_str(kwargs.get("litellm_call_id", None))
+        sent_config: Final = config or kwargs.get("generationConfig") or kwargs.get("generation_config")
+        request_config: Final = (
+            sent_config.model_dump(mode="json", exclude_none=True)
+            if isinstance(sent_config, BaseModel)
+            else sent_config
+        )
 
         # get llm provider logic
         litellm_params: Final = GenericLiteLLMParams(**kwargs)
@@ -141,6 +194,14 @@ class GenerateContentHelper:
         if litellm_params.custom_llm_provider is None:
             litellm_params.custom_llm_provider = custom_llm_provider
 
+        if request_config is not None and not isinstance(request_config, Mapping):
+            raise litellm.BadRequestError(
+                message="generationConfig must be an object",
+                model=model,
+                llm_provider=custom_llm_provider,
+            )
+
+        custom_handler: Final = _custom_generate_content_handler(custom_llm_provider)
         # get provider config
         generate_content_provider_config: Final[BaseGoogleGenAIGenerateContentConfig | None] = (
             ProviderConfigManager.get_provider_google_genai_generate_content_config(
@@ -148,6 +209,8 @@ class GenerateContentHelper:
                 provider=litellm.LlmProviders(custom_llm_provider),
                 litellm_params=litellm_params.model_dump(include={"base_model", "api_base"}),
             )
+            if custom_handler is None
+            else None
         )
 
         if generate_content_provider_config is None:
@@ -155,12 +218,29 @@ class GenerateContentHelper:
             # Signal that we should use the adapter by returning special result
             if litellm_logging_obj is None:
                 raise ValueError("litellm_logging_obj is required, but got None")
+            if custom_handler is not None:
+                request_kwargs: Final = _STR_KEYED_MAPPING.validate_python(kwargs)
+                litellm_logging_obj.update_from_kwargs(  # pyright: ignore[reportUnknownMemberType]  # legacy logging interface is untyped
+                    kwargs=kwargs,
+                    model=model,
+                    optional_params={
+                        "generationConfig": _CUSTOM_GENERATE_CONTENT_BODY.validate_python(request_config or {})
+                    },
+                    litellm_params={
+                        "litellm_call_id": litellm_call_id,
+                        **{key: value for key, value in request_kwargs.items() if key in CUSTOM_PRICING_PARAMS},
+                    },
+                    custom_llm_provider=custom_llm_provider,
+                )
+                litellm_logging_obj.set_per_call_pricing(  # pyright: ignore[reportUnknownMemberType]  # ModelInfo has untyped fields
+                    per_call_model_info(model, custom_llm_provider, request_kwargs, "chat")
+                )
             return GenerateContentSetupResult(
                 model=model,
                 custom_llm_provider=custom_llm_provider,
                 request_body={},  # Will be handled by adapter
                 generate_content_provider_config=None,
-                generate_content_config_dict=dict(config or {}),
+                generate_content_config_dict=dict(request_config or {}),
                 native_request_fields={},
                 litellm_params=litellm_params,
                 litellm_logging_obj=litellm_logging_obj,
@@ -172,7 +252,7 @@ class GenerateContentHelper:
         #########################################################################################
         # Create Google Optional Params Config
         generate_content_config_dict: Final = generate_content_provider_config.map_generate_content_optional_params(
-            generate_content_config_dict=config or {},
+            generate_content_config_dict=request_config or {},
             model=model,
         )
         # Extract systemInstruction from kwargs to pass to transform
@@ -222,18 +302,363 @@ class GenerateContentHelper:
 
 def _merge_native_request_fields(
     native_request_fields: dict[str, object],
-    extra_body: dict[str, object] | None,
+    extra_body: Mapping[str, object] | None,
 ) -> dict[str, object] | None:
     """
     Merge native top-level request fields into ``extra_body`` so the HTTP handler
     forwards them verbatim onto the outgoing request body. An explicit ``extra_body``
-    value wins on conflict. Returns ``None`` only when there is genuinely nothing to
+    value wins on conflict, except that a ``functionCallingConfig`` setting neither a mode
+    nor allowed function names keeps the request's. Returns ``None`` only when there is genuinely nothing to
     forward (no native fields and no caller-supplied ``extra_body``), preserving the
     prior behavior without discarding an explicit ``extra_body={}``.
     """
     if not native_request_fields and extra_body is None:
         return None
-    return {**native_request_fields, **(extra_body or {})}
+    caller_fields: Final = extra_body or {}
+    merged: Final = {**native_request_fields, **caller_fields}
+    tool_config: Final = tool_config_keeping_tool_choice(
+        native_request_fields.get("toolConfig"), caller_fields.get("toolConfig")
+    )
+    return merged if tool_config is None else {**merged, "toolConfig": tool_config}
+
+
+def _unary_extra_body(
+    setup_result: GenerateContentSetupResult, extra_body: Mapping[str, object] | None
+) -> Mapping[str, object] | None:
+    merged: Final = _merge_native_request_fields(setup_result.native_request_fields, extra_body)
+    if merged is None or not drops_unsupported_params(setup_result.litellm_params.drop_params):
+        return merged
+    return without_streamed_args_flag(merged)
+
+
+def _custom_adapter_logging_obj(setup_result: GenerateContentSetupResult) -> LiteLLMLoggingObj | None:
+    if _custom_generate_content_handler(setup_result.custom_llm_provider) is None:
+        return None
+    return setup_result.litellm_logging_obj
+
+
+def _require_custom_stream_hook(setup_result: GenerateContentSetupResult, is_async: bool) -> None:
+    custom_handler: Final = _custom_generate_content_handler(setup_result.custom_llm_provider)
+    if custom_handler is None:
+        return
+    hook_name: Final = "astreaming" if is_async else "streaming"
+    native_hook_name: Final = "agenerate_content_stream" if is_async else "generate_content_stream"
+    if getattr(type(custom_handler), hook_name) is getattr(CustomLLM, hook_name):
+        raise litellm.APIConnectionError(
+            message=f"{setup_result.custom_llm_provider} implements neither {native_hook_name} nor {hook_name}, so it cannot stream generateContent",
+            llm_provider=setup_result.custom_llm_provider,
+            model=setup_result.model,
+        )
+
+
+def _require_adapter_generation_config(setup_result: GenerateContentSetupResult) -> None:
+    if _custom_generate_content_handler(setup_result.custom_llm_provider) is None:
+        return
+    if setup_result.litellm_params.drop_params or litellm.drop_params:
+        return
+    untranslated: Final = adapter_untranslated_generation_config(setup_result.generate_content_config_dict)
+    if untranslated:
+        raise litellm.UnsupportedParamsError(
+            message=(
+                f"{setup_result.custom_llm_provider} has no generateContent hook, and the completion adapter cannot "
+                f"send generationConfig {list(untranslated)}. Set drop_params=True to drop them."
+            ),
+            llm_provider=setup_result.custom_llm_provider,
+            model=setup_result.model,
+        )
+
+
+def _plain_json_value(value: object) -> JsonValue:
+    return _JSON_VALUE.validate_python(to_jsonable_python(value, fallback=str))
+
+
+def _gemini_wire_value(value: object, camel_case_keys: bool, depth: int = 0) -> JsonValue:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH:
+        return _plain_json_value(value)
+    match value:
+        case bytes():
+            return base64.b64encode(value).decode()
+        case str():
+            return value
+        case Mapping():
+            return {
+                (snake_to_camel(key) if camel_case_keys else key): _gemini_wire_value(
+                    item, camel_case_keys and key not in _CALLER_DATA_FIELDS, depth + 1
+                )
+                for key, item in _STR_KEYED_MAPPING.validate_python(value).items()
+                if item is not None or not camel_case_keys
+            }
+        case Sequence():
+            return [
+                _gemini_wire_value(item, camel_case_keys, depth + 1) for item in _OBJECT_SEQUENCE.validate_python(value)
+            ]
+        case _:
+            return _plain_json_value(value)
+
+
+def _custom_generate_content_wire_dict(response: object) -> Mapping[str, JsonValue] | None:
+    wire_body: Final = _gemini_wire_value(
+        _GENERATE_CONTENT_RESULT.validate_python(
+            _GENERATE_CONTENT_RESULT.dump_python(response, by_alias=True, exclude_none=True)
+        ),
+        camel_case_keys=True,
+    )
+    if not isinstance(wire_body, dict):
+        return None
+    return {key: value for key, value in wire_body.items() if key not in _SDK_ONLY_RESPONSE_FIELDS}
+
+
+def _custom_generate_content_wire_body(response: object) -> Mapping[str, JsonValue]:
+    return _custom_generate_content_wire_dict(response) or {}
+
+
+def _custom_stream_wire_chunk(chunk: object, hook: str) -> Mapping[str, JsonValue]:
+    wire_body: Final = _custom_generate_content_wire_dict(chunk)
+    if wire_body is None:
+        raise TypeError(
+            f"custom {hook} chunks must be GenerateContentResponse objects or dicts, got {type(chunk).__name__}"
+        )
+    return wire_body
+
+
+def _log_custom_generate_content_response(
+    response: object, logging_obj: LiteLLMLoggingObj, contents: object, api_key: str | None
+) -> Mapping[str, JsonValue]:
+    wire_body: Final = _custom_generate_content_wire_body(response)
+    raw_response: Final = httpx.Response(status_code=200, json={"usageMetadata": {}, **wire_body})
+    logging_obj.model_call_details["httpx_response"] = raw_response  # rebind-ok: success logging needs raw response
+    logging_obj.post_call(input=contents, api_key=api_key, original_response=raw_response.text)  # pyright: ignore[reportUnknownMemberType]  # legacy logging interface is untyped
+    return wire_body
+
+
+class _NativeContentHook(Protocol):
+    def __call__(
+        self,
+        *,
+        model: str,
+        contents: object,
+        config: Mapping[str, object] | None,
+        tools: object | None,
+        litellm_params: GenericLiteLLMParams,
+        logging_obj: LiteLLMLoggingObj,
+        optional_params: Mapping[str, object],
+        api_key: str | None,
+        api_base: str | None,
+        timeout: float | httpx.Timeout | None,
+    ) -> object: ...
+
+
+@runtime_checkable
+class _AsyncChunkStream(Protocol):
+    def __aiter__(self) -> AsyncIterator[object]: ...
+
+    def __anext__(self) -> Awaitable[object]: ...
+
+
+@runtime_checkable
+class _ChunkStream(Protocol):
+    def __iter__(self) -> Iterator[object]: ...
+
+    def __next__(self) -> object: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _CustomNativeCall:
+    setup_result: GenerateContentSetupResult
+    contents: object
+    config: Mapping[str, object] | None
+    tools: object
+    optional_params: Mapping[str, object]
+    timeout: float | httpx.Timeout
+
+    def send(self, hook: _NativeContentHook) -> object:
+        litellm_params: Final = self.setup_result.litellm_params
+        self.setup_result.litellm_logging_obj.pre_call(  # pyright: ignore[reportUnknownMemberType]  # legacy logging interface is untyped
+            input=self.contents,
+            api_key=litellm_params.api_key,
+            additional_args={
+                "complete_input_dict": {"contents": self.contents, "generationConfig": self.config, "tools": self.tools}
+            },
+        )
+        return hook(
+            model=self.setup_result.model,
+            contents=self.contents,
+            config=self.config,
+            tools=self.tools,
+            litellm_params=litellm_params,
+            logging_obj=self.setup_result.litellm_logging_obj,
+            optional_params=self.optional_params,
+            api_key=litellm_params.api_key,
+            api_base=litellm_params.api_base,
+            timeout=self.timeout,
+        )
+
+    def count_prompt_tokens(self) -> int:
+        model: Final = self.setup_result.model
+        contents: Final = _request_json(self.contents)
+        request: Final = generate_content_body_to_completion(
+            {**self.optional_params, "contents": _user_turn_if_text(contents)}, model
+        )
+        tools_tokens: Final = (
+            0 if self.tools is None else token_counter(model=model, text=_prompt_text(_request_json(self.tools)))
+        )
+        if request is None or not request["messages"]:
+            return token_counter(model=model, text=_prompt_text(contents)) + tools_tokens
+        return token_counter(model=model, messages=request["messages"]) + tools_tokens
+
+
+def _request_json(value: object) -> JsonValue:
+    return _JSON_VALUE.validate_python(to_jsonable_python(value, by_alias=True, exclude_none=True, fallback=str))
+
+
+def _user_turn_if_text(contents: JsonValue) -> JsonValue:
+    return [{"role": "user", "parts": [{"text": contents}]}] if isinstance(contents, str) else contents
+
+
+def _prompt_text(value: JsonValue) -> str:
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+def _custom_native_call(
+    setup_result: GenerateContentSetupResult,
+    contents: object,
+    config: object,
+    tools: object,
+    request_kwargs: Mapping[str, object],
+    extra_headers: Mapping[str, object] | None,
+    extra_query: Mapping[str, object] | None,
+    extra_body: Mapping[str, object] | None,
+    timeout: float | httpx.Timeout | None,
+) -> _CustomNativeCall:
+    request_sent_config: Final = config is not None or any(
+        request_kwargs.get(field) is not None for field in ("generationConfig", "generation_config")
+    )
+    return _CustomNativeCall(
+        setup_result=setup_result,
+        contents=contents,
+        config=setup_result.generate_content_config_dict if request_sent_config else None,
+        tools=tools,
+        optional_params=_CUSTOM_GENERATE_CONTENT_BODY.validate_python(
+            {
+                **{field: request_kwargs[field] for field in _CUSTOM_NATIVE_REQUEST_FIELDS if field in request_kwargs},
+                "extra_headers": extra_headers,
+                "extra_query": extra_query,
+                "extra_body": extra_body,
+            }
+        ),
+        timeout=timeout or request_timeout,
+    )
+
+
+def _unchecked_extra_body(extra_body: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    if extra_body is None:
+        return None
+    return {key: value for key, value in extra_body.items() if key not in _GUARDRAIL_CHECKED_FIELDS}
+
+
+def _overrides_native_stream_hook(handler: CustomLLM, is_async: bool) -> bool:
+    if is_async:
+        return type(handler).agenerate_content_stream is not CustomLLM.agenerate_content_stream
+    return type(handler).generate_content_stream is not CustomLLM.generate_content_stream
+
+
+async def _awaited(result: Awaitable[object]) -> object:
+    return await result
+
+
+def _first_stream_wire_chunk(first: object, provider: str, hook: str) -> Mapping[str, JsonValue]:
+    if first is _STREAM_END:
+        raise ValueError(f"{provider} {hook} yielded no chunks")
+    return _custom_stream_wire_chunk(first, hook)
+
+
+async def _async_wire_chunks(
+    first: Mapping[str, JsonValue], rest: _AsyncChunkStream
+) -> AsyncGenerator[Mapping[str, JsonValue], None]:
+    yield first
+    async for chunk in rest:
+        yield _custom_stream_wire_chunk(chunk, "agenerate_content_stream")
+
+
+def _wire_chunks(first: Mapping[str, JsonValue], rest: _ChunkStream) -> Generator[Mapping[str, JsonValue], None, None]:
+    yield first
+    yield from (_custom_stream_wire_chunk(chunk, "generate_content_stream") for chunk in rest)
+
+
+async def _open_async_custom_stream(
+    hook_result: object, native_call: _CustomNativeCall
+) -> "AsyncCustomGenerateContentStreamingIterator":
+    from litellm.google_genai.streaming_iterator import AsyncClosable, AsyncCustomGenerateContentStreamingIterator
+
+    setup_result: Final = native_call.setup_result
+    stream: Final = await _awaited(hook_result) if asyncio.iscoroutine(hook_result) else hook_result
+    if not isinstance(stream, _AsyncChunkStream):
+        raise TypeError(
+            f"{setup_result.custom_llm_provider} agenerate_content_stream must return an async iterator, "
+            f"got {type(stream).__name__}"
+        )
+    try:
+        first: Final = _first_stream_wire_chunk(
+            await anext(stream, _STREAM_END), setup_result.custom_llm_provider, "agenerate_content_stream"
+        )
+    except BaseException:
+        if isinstance(stream, AsyncClosable):
+            with suppress(Exception):
+                await stream.aclose()
+        raise
+    return AsyncCustomGenerateContentStreamingIterator(
+        chunks=_async_wire_chunks(first, stream),
+        source=stream if isinstance(stream, AsyncClosable) else None,
+        logging_obj=setup_result.litellm_logging_obj,
+        model=setup_result.model,
+        custom_llm_provider=setup_result.custom_llm_provider,
+        count_prompt_tokens=native_call.count_prompt_tokens,
+    )
+
+
+def _open_custom_stream(
+    hook_result: object, native_call: _CustomNativeCall
+) -> "CustomGenerateContentStreamingIterator":
+    from litellm.google_genai.streaming_iterator import Closable, CustomGenerateContentStreamingIterator
+
+    setup_result: Final = native_call.setup_result
+    if not isinstance(hook_result, _ChunkStream):
+        raise TypeError(
+            f"{setup_result.custom_llm_provider} generate_content_stream must return an iterator, "
+            f"got {type(hook_result).__name__}"
+        )
+    try:
+        first: Final = _first_stream_wire_chunk(
+            next(hook_result, _STREAM_END), setup_result.custom_llm_provider, "generate_content_stream"
+        )
+    except BaseException:
+        if isinstance(hook_result, Closable):
+            with suppress(Exception):
+                hook_result.close()
+        raise
+    return CustomGenerateContentStreamingIterator(
+        chunks=_wire_chunks(first, hook_result),
+        source=hook_result if isinstance(hook_result, Closable) else None,
+        logging_obj=setup_result.litellm_logging_obj,
+        model=setup_result.model,
+        custom_llm_provider=setup_result.custom_llm_provider,
+        count_prompt_tokens=native_call.count_prompt_tokens,
+    )
+
+
+async def _await_custom_generate_content_response(
+    response: Awaitable[object], logging_obj: LiteLLMLoggingObj, contents: object, api_key: str | None
+) -> Mapping[str, JsonValue]:
+    result: Final = await response
+    return _log_custom_generate_content_response(result, logging_obj, contents, api_key)
+
+
+def _finish_custom_generate_content_response(
+    response: object, logging_obj: LiteLLMLoggingObj, contents: object, api_key: str | None
+) -> object:
+    if asyncio.iscoroutine(response):
+        return _await_custom_generate_content_response(response, logging_obj, contents, api_key)
+    return _log_custom_generate_content_response(response, logging_obj, contents, api_key)
 
 
 @client
@@ -250,7 +675,7 @@ async def agenerate_content(
     timeout: float | httpx.Timeout | None = None,
     # LiteLLM specific params,
     custom_llm_provider: str | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> object:
     """
     Async: Generate content using Google GenAI
@@ -260,9 +685,6 @@ async def agenerate_content(
         loop: Final = asyncio.get_event_loop()
         kwargs["agenerate_content"] = True
 
-        # Handle generationConfig parameter from kwargs for backward compatibility
-        if "generationConfig" in kwargs and config is None:
-            config = kwargs.pop("generationConfig")
         # get custom llm provider so we can use this for mapping exceptions
         if custom_llm_provider is None:
             _, custom_llm_provider, _, _ = litellm.get_llm_provider(
@@ -318,7 +740,7 @@ def generate_content(
     timeout: float | httpx.Timeout | None = None,
     # LiteLLM specific params,
     custom_llm_provider: str | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> object:
     """
     Generate content using Google GenAI
@@ -329,9 +751,6 @@ def generate_content(
 
         _mark_async_entrypoint(kwargs.get("litellm_logging_obj"), CallTypes.agenerate_content.value, _is_async)
 
-        # Handle generationConfig parameter from kwargs for backward compatibility
-        if "generationConfig" in kwargs and config is None:
-            config = kwargs.pop("generationConfig")
         # Check for mock response first
         litellm_params: Final = GenericLiteLLMParams(**kwargs)
         if litellm_params.mock_response and isinstance(litellm_params.mock_response, str):
@@ -347,40 +766,79 @@ def generate_content(
             **kwargs,
         )
 
+        custom_handler: Final = _custom_generate_content_handler(setup_result.custom_llm_provider)
+        native_hook_overridden: Final = custom_handler is not None and (
+            type(custom_handler).agenerate_content is not CustomLLM.agenerate_content
+            if _is_async
+            else type(custom_handler).generate_content is not CustomLLM.generate_content
+        )
+        if custom_handler is not None and native_hook_overridden:
+            native_call: Final = _custom_native_call(
+                setup_result,
+                _GENERATE_CONTENT_PAYLOAD.validate_python(contents),
+                _GENERATE_CONTENT_PAYLOAD.validate_python(config),
+                _GENERATE_CONTENT_PAYLOAD.validate_python(tools),
+                kwargs,
+                extra_headers,
+                extra_query,
+                extra_body,
+                timeout,
+            )
+            return _finish_custom_generate_content_response(
+                native_call.send(custom_handler.agenerate_content if _is_async else custom_handler.generate_content),
+                setup_result.litellm_logging_obj,
+                native_call.contents,
+                setup_result.litellm_params.api_key,
+            )
+
         # Extract systemInstruction from kwargs to pass to handler
         system_instruction: Final = kwargs.get("systemInstruction") or kwargs.get("system_instruction")
 
         # Check if we should use the adapter (when provider config is None)
         if setup_result.generate_content_provider_config is None:
+            _require_adapter_generation_config(setup_result)
             # Use the adapter to convert to completion format
-            return GenerateContentToCompletionHandler.generate_content_handler(
+            adapter_response: Final = GenerateContentToCompletionHandler.generate_content_handler(
                 model=model,
                 contents=contents,
                 config=setup_result.generate_content_config_dict,
                 tools=tools,
-                _is_async=_is_async,
+                _is_async=bool(_is_async),
                 litellm_params=setup_result.litellm_params,
                 extra_headers=extra_headers,
+                custom_logging_obj=setup_result.litellm_logging_obj if custom_handler is not None else None,
                 **kwargs,
             )
+            if custom_handler is not None:
+                return _finish_custom_generate_content_response(
+                    adapter_response,
+                    setup_result.litellm_logging_obj,
+                    _GENERATE_CONTENT_RESULT.validate_python(contents),
+                    setup_result.litellm_params.api_key,
+                )
+            return adapter_response
 
         # Call the standard handler
         response: Final = _GENERATE_CONTENT_RESULT.validate_python(
             base_llm_http_handler.generate_content_handler(
                 model=setup_result.model,
-                contents=contents,
-                tools=tools,
+                contents=_GENERATE_CONTENT_PAYLOAD.validate_python(contents),
+                tools=_GENERATE_CONTENT_PAYLOAD.validate_python(tools),
                 generate_content_provider_config=setup_result.generate_content_provider_config,
                 generate_content_config_dict=setup_result.generate_content_config_dict,
                 custom_llm_provider=setup_result.custom_llm_provider,
                 litellm_params=setup_result.litellm_params,
                 logging_obj=setup_result.litellm_logging_obj,
                 extra_headers=extra_headers,
-                extra_body=_merge_native_request_fields(setup_result.native_request_fields, extra_body),
+                extra_body=_unary_extra_body(setup_result, extra_body),
                 timeout=timeout or request_timeout,
-                _is_async=_is_async,
-                client=kwargs.get("client"),
-                litellm_metadata=kwargs.get("litellm_metadata", {}),
+                _is_async=bool(_is_async),
+                client=http_client_of(kwargs.get("client")),
+                litellm_metadata=(
+                    metadata
+                    if has_attributes(metadata := kwargs.get("litellm_metadata", {}), dict[str, object], "get")
+                    else None
+                ),
                 system_instruction=system_instruction,
             )
         )
@@ -410,7 +868,7 @@ async def agenerate_content_stream(
     timeout: float | httpx.Timeout | None = None,
     # LiteLLM specific params,
     custom_llm_provider: str | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> object:
     """
     Async: Generate content using Google GenAI with streaming response
@@ -421,9 +879,6 @@ async def agenerate_content_stream(
 
         _mark_async_entrypoint(kwargs.get("litellm_logging_obj"), CallTypes.agenerate_content_stream.value, True)
 
-        # Handle generationConfig parameter from kwargs for backward compatibility
-        if "generationConfig" in kwargs and config is None:
-            config = kwargs.pop("generationConfig")
         # get custom llm provider so we can use this for mapping exceptions
         if custom_llm_provider is None:
             _, custom_llm_provider, _, _ = litellm.get_llm_provider(
@@ -440,6 +895,23 @@ async def agenerate_content_stream(
             **kwargs,
         )
 
+        custom_handler: Final = _custom_generate_content_handler(setup_result.custom_llm_provider)
+        if custom_handler is not None and _overrides_native_stream_hook(custom_handler, is_async=True):
+            native_call: Final = _custom_native_call(
+                setup_result,
+                _GENERATE_CONTENT_PAYLOAD.validate_python(contents),
+                _GENERATE_CONTENT_PAYLOAD.validate_python(config),
+                _GENERATE_CONTENT_PAYLOAD.validate_python(tools),
+                kwargs,
+                extra_headers,
+                extra_query,
+                _unchecked_extra_body(extra_body),
+                timeout,
+            )
+            return await _open_async_custom_stream(
+                native_call.send(custom_handler.agenerate_content_stream), native_call
+            )
+
         # Extract systemInstruction from kwargs to pass to handler
         system_instruction: Final = kwargs.get("systemInstruction") or kwargs.get("system_instruction")
 
@@ -447,6 +919,8 @@ async def agenerate_content_stream(
         if setup_result.generate_content_provider_config is None:
             if "stream" in kwargs:
                 kwargs.pop("stream", None)
+            _require_custom_stream_hook(setup_result, is_async=True)
+            _require_adapter_generation_config(setup_result)
 
             # Use the adapter to convert to completion format
             return await GenerateContentToCompletionHandler.async_generate_content_handler(
@@ -457,6 +931,7 @@ async def agenerate_content_stream(
                 tools=tools,
                 stream=True,
                 extra_headers=extra_headers,
+                custom_logging_obj=_custom_adapter_logging_obj(setup_result),
                 **kwargs,
             )
 
@@ -465,10 +940,10 @@ async def agenerate_content_stream(
         return _GENERATE_CONTENT_RESULT.validate_python(
             await base_llm_http_handler.generate_content_handler(
                 model=setup_result.model,
-                contents=contents,
+                contents=_GENERATE_CONTENT_PAYLOAD.validate_python(contents),
                 generate_content_provider_config=setup_result.generate_content_provider_config,
                 generate_content_config_dict=setup_result.generate_content_config_dict,
-                tools=tools,
+                tools=_GENERATE_CONTENT_PAYLOAD.validate_python(tools),
                 custom_llm_provider=setup_result.custom_llm_provider,
                 litellm_params=setup_result.litellm_params,
                 logging_obj=setup_result.litellm_logging_obj,
@@ -476,9 +951,13 @@ async def agenerate_content_stream(
                 extra_body=_merge_native_request_fields(setup_result.native_request_fields, extra_body),
                 timeout=timeout or request_timeout,
                 _is_async=True,
-                client=kwargs.get("client"),
+                client=http_client_of(kwargs.get("client")),
                 stream=True,
-                litellm_metadata=kwargs.get("litellm_metadata", {}),
+                litellm_metadata=(
+                    metadata
+                    if has_attributes(metadata := kwargs.get("litellm_metadata", {}), dict[str, object], "get")
+                    else None
+                ),
                 system_instruction=system_instruction,
             )
         )
@@ -507,7 +986,7 @@ def generate_content_stream(
     timeout: float | httpx.Timeout | None = None,
     # LiteLLM specific params,
     custom_llm_provider: str | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> object:
     """
     Generate content using Google GenAI with streaming response
@@ -519,9 +998,6 @@ def generate_content_stream(
 
         _mark_async_entrypoint(kwargs.get("litellm_logging_obj"), CallTypes.agenerate_content_stream.value, _is_async)
 
-        # Handle generationConfig parameter from kwargs for backward compatibility
-        if "generationConfig" in kwargs and config is None:
-            config = kwargs.pop("generationConfig")
         # Setup the call
         setup_result: Final = GenerateContentHelper.setup_generate_content_call(
             model=model,
@@ -532,6 +1008,23 @@ def generate_content_stream(
             **kwargs,
         )
 
+        custom_handler: Final = _custom_generate_content_handler(setup_result.custom_llm_provider)
+        if custom_handler is not None and _overrides_native_stream_hook(custom_handler, is_async=_is_async is True):
+            native_call: Final = _custom_native_call(
+                setup_result,
+                _GENERATE_CONTENT_PAYLOAD.validate_python(contents),
+                _GENERATE_CONTENT_PAYLOAD.validate_python(config),
+                _GENERATE_CONTENT_PAYLOAD.validate_python(tools),
+                kwargs,
+                extra_headers,
+                extra_query,
+                _unchecked_extra_body(extra_body),
+                timeout,
+            )
+            if _is_async is True:
+                return _open_async_custom_stream(native_call.send(custom_handler.agenerate_content_stream), native_call)
+            return _open_custom_stream(native_call.send(custom_handler.generate_content_stream), native_call)
+
         # Extract systemInstruction from kwargs to pass to handler
         system_instruction: Final = kwargs.get("systemInstruction") or kwargs.get("system_instruction")
 
@@ -539,16 +1032,19 @@ def generate_content_stream(
         if setup_result.generate_content_provider_config is None:
             if "stream" in kwargs:
                 kwargs.pop("stream", None)
+            _require_custom_stream_hook(setup_result, is_async=_is_async is True)
+            _require_adapter_generation_config(setup_result)
 
             # Use the adapter to convert to completion format
             return GenerateContentToCompletionHandler.generate_content_handler(
                 model=model,
                 contents=contents,
                 config=setup_result.generate_content_config_dict,
-                _is_async=_is_async,
+                _is_async=bool(_is_async),
                 litellm_params=setup_result.litellm_params,
                 stream=True,
                 extra_headers=extra_headers,
+                custom_logging_obj=_custom_adapter_logging_obj(setup_result),
                 **kwargs,
             )
 
@@ -556,20 +1052,24 @@ def generate_content_stream(
         return _GENERATE_CONTENT_RESULT.validate_python(
             base_llm_http_handler.generate_content_handler(
                 model=setup_result.model,
-                contents=contents,
+                contents=_GENERATE_CONTENT_PAYLOAD.validate_python(contents),
                 generate_content_provider_config=setup_result.generate_content_provider_config,
                 generate_content_config_dict=setup_result.generate_content_config_dict,
-                tools=tools,
+                tools=_GENERATE_CONTENT_PAYLOAD.validate_python(tools),
                 custom_llm_provider=setup_result.custom_llm_provider,
                 litellm_params=setup_result.litellm_params,
                 logging_obj=setup_result.litellm_logging_obj,
                 extra_headers=extra_headers,
                 extra_body=_merge_native_request_fields(setup_result.native_request_fields, extra_body),
                 timeout=timeout or request_timeout,
-                _is_async=_is_async,
-                client=kwargs.get("client"),
+                _is_async=bool(_is_async),
+                client=http_client_of(kwargs.get("client")),
                 stream=True,
-                litellm_metadata=kwargs.get("litellm_metadata", {}),
+                litellm_metadata=(
+                    metadata
+                    if has_attributes(metadata := kwargs.get("litellm_metadata", {}), dict[str, object], "get")
+                    else None
+                ),
                 system_instruction=system_instruction,
             )
         )
