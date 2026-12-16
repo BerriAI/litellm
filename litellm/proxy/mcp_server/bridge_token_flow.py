@@ -13,6 +13,7 @@ from pydantic import SecretStr
 from typing_extensions import assert_never
 
 from litellm._logging import verbose_logger
+from litellm.proxy.auth.auth_utils import enforce_request_key_ip_allowlist
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # legacy module exports
     _V2_GCM_PREFIX,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     V2_GCM_PREFIX,  # pyright: ignore[reportPrivateUsage]  # reuse the encrypted credential's format discriminator
@@ -23,7 +24,7 @@ from litellm.types.mcp_server.mcp_server_manager import MCPServer
 if TYPE_CHECKING:
     from litellm.models.user import LiteLLM_UserTable
     from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.proxy.auth.handle_jwt import JWTIdentity
+    from litellm.proxy.auth.jwt import JwtIdentity
     from litellm.proxy.mcp_server.discoverable_endpoints import _BridgeAuthorizationCode
     from litellm.proxy.mcp_server.outbound_credentials.envelope import (
         EnvelopeIdentity,
@@ -57,9 +58,9 @@ def _litellm_key_from_request(request: Request) -> str | None:
 
 async def oauth_authorization_uses_gateway_credential(request: Request) -> bool:
     """Classify credentials for browser authorize; candidates still require full authorization."""
-    from litellm.proxy.auth.handle_jwt import JWTHandler  # noqa: PLC0415  # proxy import cycle
+    from litellm.proxy.auth import jwt as proxy_jwt  # noqa: PLC0415  # proxy import cycle
     from litellm.proxy.proxy_server import (  # noqa: PLC0415  # startup owns the active auth configuration
-        jwt_handler,
+        litellm_jwtauth,
         master_key,
     )
 
@@ -70,9 +71,9 @@ async def oauth_authorization_uses_gateway_credential(request: Request) -> bool:
         return "authorization" in request.headers
     if token.startswith("sk-") or (master_key and secrets.compare_digest(token.encode(), master_key.encode())):
         return True
-    if custom_auth_configured() or jwt_handler.litellm_jwtauth.oidc_userinfo_enabled:
+    if custom_auth_configured() or litellm_jwtauth.oidc_userinfo_enabled:
         return True
-    if not JWTHandler.is_jwt(token):
+    if not proxy_jwt.is_jwt(token):
         return is_sealed_gateway_bearer(token) or await virtual_key_may_exist(token)
     return jwt_issuer_may_be_litellm(token)
 
@@ -87,18 +88,18 @@ def custom_auth_configured() -> bool:
 
 def jwt_issuer_may_be_litellm(token: str) -> bool:
     """False only when the JWT names an issuer LiteLLM's JWT auth is not configured to accept."""
-    from litellm.proxy.auth.handle_jwt import JWTHandler  # noqa: PLC0415  # proxy import cycle
-    from litellm.proxy.proxy_server import jwt_handler  # noqa: PLC0415  # startup owns the active auth configuration
+    from litellm.proxy.auth import jwt as proxy_jwt  # noqa: PLC0415  # proxy import cycle
+    from litellm.proxy.proxy_server import (
+        litellm_jwtauth,  # noqa: PLC0415  # startup owns the active auth configuration
+    )
 
-    claims: Final = JWTHandler.get_unverified_claims(token)
+    claims: Final = proxy_jwt.unverified_claims(token)
     issuer: Final = claims.get("iss") if claims is not None else None
     global_issuer: Final = os.getenv("JWT_ISSUER")
     # An unscoped global validator can accept issuers absent from the configured issuer list.
     if not isinstance(issuer, str) or not issuer or not global_issuer:
         return True
-    return issuer == global_issuer or any(
-        issuer == configured.issuer for configured in jwt_handler.litellm_jwtauth.issuers or ()
-    )
+    return issuer == global_issuer or any(issuer == configured.issuer for configured in litellm_jwtauth.issuers or ())
 
 
 def is_sealed_gateway_bearer(token: str) -> bool:
@@ -232,7 +233,10 @@ async def _resolve_active_litellm_key(request: Request) -> "_ResolvedKey | _KeyR
         return "no_active_key"
     from litellm.proxy._types import hash_token  # noqa: PLC0415  # inline import avoids a module-load circular import
 
-    return await _reload_active_key_by_hash(hash_token(token))
+    resolved: Final = await _reload_active_key_by_hash(hash_token(token))
+    if isinstance(resolved, _ResolvedKey):
+        enforce_request_key_ip_allowlist(resolved.key.allowed_ips, request)
+    return resolved
 
 
 def master_key_admin_auth(key_hash: str) -> "UserAPIKeyAuth | None":
@@ -413,7 +417,7 @@ async def _key_owner_scim_deactivated(key: "UserAPIKeyAuth") -> bool:
     return owner is not None and isinstance(owner.metadata, dict) and owner.metadata.get("scim_active") is False
 
 
-async def _revalidate_active_subject(identity: "EnvelopeIdentity") -> "_KeyResolutionFailure | None":
+async def _revalidate_active_subject(identity: "EnvelopeIdentity", request: Request) -> "_KeyResolutionFailure | None":
     """Re-validate that the subject sealed in a refresh envelope is still live, dispatching on its type:
     a key_hash reloads the virtual key, a user_id reloads the user. Returns ``None`` when the subject is
     active or a precise failure otherwise, so revocation gates renewal for either identity source the same
@@ -427,6 +431,7 @@ async def _revalidate_active_subject(identity: "EnvelopeIdentity") -> "_KeyResol
                 return reloaded
             if await _key_owner_scim_deactivated(reloaded.key):
                 return "no_active_key"
+            enforce_request_key_ip_allowlist(reloaded.key.allowed_ips, request)
             return None
         case "user_id":
             return await reload_active_user_by_id(identity.subject)
@@ -436,10 +441,10 @@ async def _revalidate_active_subject(identity: "EnvelopeIdentity") -> "_KeyResol
 
 async def extract_user_id_from_request(request: Request) -> str | None:
     """Resolve the caller for identity binding without granting credential-write permission."""
-    from litellm.proxy.auth.handle_jwt import JWTIdentity  # noqa: PLC0415  # proxy import cycle
+    from litellm.proxy.auth.jwt import JwtIdentity  # noqa: PLC0415  # proxy import cycle
 
-    resolved: Final = await _resolve_request_auth(request)
-    if isinstance(resolved, JWTIdentity):
+    resolved: Final = await resolve_mcp_request_auth(request)
+    if isinstance(resolved, JwtIdentity):
         return resolved.user_id
     return _active_key_user_id(resolved) if resolved is not None else None
 
@@ -450,7 +455,7 @@ _extract_user_id_from_request: Final = extract_user_id_from_request
 async def authorize_oauth_credential_request(request: Request, server_id: str) -> str | None:
     from litellm.proxy._types import UserAPIKeyAuth  # noqa: PLC0415  # proxy import cycle
 
-    resolved: Final = await _resolve_request_auth(request, f"/v1/mcp/server/{server_id}/oauth-user-credential")
+    resolved: Final = await resolve_mcp_request_auth(request, f"/v1/mcp/server/{server_id}/oauth-user-credential")
     if not isinstance(resolved, UserAPIKeyAuth) or not _active_key_user_id(resolved):
         return None
     if not await can_store_oauth_credential(request, resolved, server_id):
@@ -458,16 +463,24 @@ async def authorize_oauth_credential_request(request: Request, server_id: str) -
     return resolved.user_id
 
 
-async def _resolve_request_auth(
-    request: Request, write_route: str | None = None
-) -> "UserAPIKeyAuth | JWTIdentity | None":
-    from litellm.proxy.auth.handle_jwt import JWTHandler  # noqa: PLC0415  # proxy import cycle
+async def resolve_mcp_request_auth(
+    request: Request, write_route: str | None = None, *, report_outages: bool = False
+) -> "UserAPIKeyAuth | JwtIdentity | None":
+    from litellm.proxy._types import UserAPIKeyAuth  # noqa: PLC0415  # proxy import cycle
+    from litellm.proxy.auth import jwt as proxy_jwt  # noqa: PLC0415  # proxy import cycle
 
     token: Final = _litellm_key_from_request(request)
-    if token is not None and JWTHandler.is_jwt(token):
-        return await _resolve_jwt_auth(request, token, write_route)
+    if token is not None and proxy_jwt.is_jwt(token):
+        mapped: Final = await _resolve_jwt_auth(request, token, write_route, report_outages=report_outages)
+        if isinstance(mapped, UserAPIKeyAuth):
+            enforce_request_key_ip_allowlist(mapped.allowed_ips, request)
+        return mapped
     resolved: Final = await _resolve_active_litellm_key(request)
-    return resolved.key if isinstance(resolved, _ResolvedKey) else None
+    if isinstance(resolved, _ResolvedKey):
+        return resolved.key
+    if report_outages and resolved != "no_active_key":
+        raise HTTPException(503, "Gateway credential lookup is unavailable.")
+    return None
 
 
 async def can_store_oauth_credential(request: Request, auth: "UserAPIKeyAuth", server_id: str) -> bool:
@@ -502,71 +515,54 @@ async def _resolve_jwt_auth(
     request: Request,
     token: str,
     write_route: str | None,
-) -> "UserAPIKeyAuth | JWTIdentity | None":
+    *,
+    report_outages: bool = False,
+) -> "UserAPIKeyAuth | JwtIdentity | None":
     from litellm.proxy._types import UserAPIKeyAuth  # noqa: PLC0415  # proxy import cycle
-    from litellm.proxy.auth.handle_jwt import JWTAuthManager  # noqa: PLC0415  # proxy import cycle
-    from litellm.proxy.auth.user_api_key_auth import (  # noqa: PLC0415  # proxy import cycle
-        _resolve_jwt_to_virtual_key,  # pyright: ignore[reportPrivateUsage]  # reuse admission mapping policy without provisioning a new key
-    )
+    from litellm.proxy.auth import core as auth_core  # noqa: PLC0415  # proxy import cycle
+    from litellm.proxy.auth import jwt as proxy_jwt  # noqa: PLC0415  # proxy import cycle
     from litellm.proxy.proxy_server import (  # noqa: PLC0415  # proxy globals initialized at startup
         general_settings,
-        jwt_handler,
+        litellm_jwtauth,
         premium_user,
         prisma_client,
-        proxy_logging_obj,
-        user_api_key_cache,
     )
 
-    if general_settings.get("enable_jwt_auth") is not True or premium_user is not True or prisma_client is None:
+    if general_settings.get("enable_jwt_auth") is not True or premium_user is not True:
+        return None
+    if prisma_client is None:
+        if report_outages:
+            raise HTTPException(503, "Gateway credential lookup is unavailable.")
         return None
     try:
-        if jwt_handler.litellm_jwtauth.is_virtual_key_mapping_configured():
-            claims: Final = await jwt_handler.auth_jwt(token=token)
-            validate: Final = jwt_handler.litellm_jwtauth.custom_validate
-            if validate is not None and not validate(claims):
-                return None
-            mapped: Final = await _resolve_jwt_to_virtual_key(
-                jwt_claims=claims,
-                jwt_handler=jwt_handler,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                parent_otel_span=None,
-                proxy_logging_obj=proxy_logging_obj,
-            )
+        settings: Final = auth_core.proxy_settings()
+        if litellm_jwtauth.is_virtual_key_mapping_configured():
+            mapped: Final = await proxy_jwt.resolve_mapping(settings, token)
             if isinstance(mapped, UserAPIKeyAuth):
                 return None if await _key_owner_scim_deactivated(mapped) or not _key_is_active(mapped) else mapped
-            if mapped is not None:
+            if mapped != proxy_jwt.RustJwtMapping.Unmapped:
                 return None
         if write_route is None:
-            identity: Final = await JWTAuthManager.resolve_identity(
-                api_key=token,
-                jwt_handler=jwt_handler,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                parent_otel_span=None,
-                proxy_logging_obj=proxy_logging_obj,
-            )
+            identity: Final = await proxy_jwt.resolve_identity(settings, token)
             if identity.user_object is not None and isinstance(_active_user_record(identity.user_object), str):
                 return None
             return identity
-        authorized: Final = await JWTAuthManager.authorize_jwt(
-            api_key=token,
-            jwt_handler=jwt_handler,
-            request_data={},
-            general_settings=general_settings,
-            route=write_route,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            parent_otel_span=None,
-            proxy_logging_obj=proxy_logging_obj,
-            request_headers=dict(request.headers),
-            request_method=request.method,
+        authorized: Final = await proxy_jwt.authorize(
+            settings, token, write_route, request.method, headers=dict(request.headers), provisioning=False
         )
         resolved_user: Final = authorized["user_object"]
         if resolved_user is not None and isinstance(_active_user_record(resolved_user), str):
             return None
-        return JWTAuthManager.user_api_key_auth_from_result(authorized)
+        return proxy_jwt.auth_from_result(authorized)
     except Exception as exc:  # noqa: BLE001  # public OAuth exchange stays available; unvalidated identities never write credentials
+        if report_outages:
+            from litellm.proxy.db.exception_handler import (
+                PrismaDBExceptionHandler,  # noqa: PLC0415  # proxy import cycle
+            )
+
+            status: Final = str(getattr(exc, "status_code", "") or getattr(exc, "code", ""))
+            if status.startswith("5") or PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(exc):
+                raise HTTPException(503, "Gateway credential lookup is unavailable.") from exc
         verbose_logger.debug("OAuth JWT identity could not be validated (%s)", type(exc).__name__)
         return None
 
@@ -816,7 +812,7 @@ async def prepare_bridge_mint(
     present is ``no_identity``. The refresh_token grant has its own phase-1
     (:func:`_prepare_bridge_refresh`), which recovers identity from the presented refresh envelope."""
     from litellm.proxy._types import UserAPIKeyAuth  # noqa: PLC0415  # proxy import cycle
-    from litellm.proxy.auth.handle_jwt import JWTHandler  # noqa: PLC0415  # proxy import cycle
+    from litellm.proxy.auth import jwt as proxy_jwt  # noqa: PLC0415  # proxy import cycle
     from litellm.proxy.mcp_server.client_allowlist import (  # noqa: PLC0415  # keep mint policy dependencies local
         load_mcp_client_allowlist,
     )
@@ -839,12 +835,13 @@ async def prepare_bridge_mint(
         identity = user_identity(server_id=mcp_server.server_id, user_id=bridge_identity.litellm_user_id)
         return _BridgeMintReady(identity=identity, keys=keys)
     presented_token: Final = _litellm_key_from_request(request)
-    if presented_token is not None and JWTHandler.is_jwt(presented_token):
+    if presented_token is not None and proxy_jwt.is_jwt(presented_token):
         client_allowlist: Final = load_mcp_client_allowlist(general_settings)
         if client_allowlist is not None and client_allowlist.jwt_field is not None:
             return "jwt_client_policy_unsupported"
         resolved_jwt: Final = await _resolve_jwt_auth(request, presented_token, None)
         if isinstance(resolved_jwt, UserAPIKeyAuth) and resolved_jwt.token:
+            enforce_request_key_ip_allowlist(resolved_jwt.allowed_ips, request)
             identity = key_hash_identity(server_id=mcp_server.server_id, key_hash=resolved_jwt.token)
             return _BridgeMintReady(identity=identity, keys=keys)
         return "no_identity"
@@ -893,12 +890,12 @@ def _refresh_key_failure_to_mint_error(failure: _KeyResolutionFailure) -> _Bridg
 
 
 async def prepare_bridge_refresh(
-    mcp_server: MCPServer, refresh_value: str | None
+    request: Request, mcp_server: MCPServer, refresh_value: str | None
 ) -> "_BridgeRefreshReady | _BridgeMintError":
     """Phase 1 for the refresh_token grant, BEFORE the upstream exchange: open the client's refresh
     envelope, re-validate the sealed litellm identity so a revoked key cannot keep refreshing, and
-    recover the upstream refresh token to exchange. Identity comes entirely from the sealed envelope, not
-    the HTTP request, so the request object is not needed here. The client presents a refresh envelope,
+    recover the upstream refresh token to exchange. Identity comes entirely from the sealed envelope.
+    The client presents a refresh envelope,
     never a raw upstream refresh token, so a missing value, a non-envelope, an unopenable envelope, or one
     minted for another server is ``invalid_grant``. Running before the exchange means a rejected refresh
     never consumes or rotates the upstream refresh token."""
@@ -919,7 +916,7 @@ async def prepare_bridge_refresh(
     opened: Final = open_bridge_refresh_envelope(refresh_value, keys, datetime.now(timezone.utc), mcp_server.server_id)
     if not isinstance(opened, BridgeRefreshOpened):
         return "invalid_refresh"
-    failure: Final = await _revalidate_active_subject(opened.identity)
+    failure: Final = await _revalidate_active_subject(opened.identity, request)
     if failure is not None:
         return _refresh_key_failure_to_mint_error(failure)
     return _BridgeRefreshReady(

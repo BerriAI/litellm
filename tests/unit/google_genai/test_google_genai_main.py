@@ -4,8 +4,10 @@ Test to verify the Google GenAI generate_content adapter functionality
 """
 
 import asyncio
+import base64
+import contextlib
 import json
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from datetime import datetime
 from threading import Event
 from types import MappingProxyType
@@ -14,10 +16,15 @@ from typing import Final, Literal
 import httpx
 import pytest
 import respx
+from google.genai import types
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
 from litellm.google_genai.main import agenerate_content_stream, generate_content_stream
+from litellm.google_genai.streaming_iterator import (
+    AsyncCustomGenerateContentStreamingIterator,
+    CustomGenerateContentStreamingIterator,
+)
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -25,6 +32,8 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.custom_llm import CustomLLM, CustomLLMError
 from litellm.llms.gemini.google_genai.transformation import GoogleGenAIConfig
 from litellm.llms.vertex_ai.google_genai.transformation import VertexAIGoogleGenAIConfig
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.google_genai.main import GenerateContentResponse
 from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
 from litellm.types.router import GenericLiteLLMParams
@@ -399,6 +408,213 @@ async def test_vertex_generate_content_spend_follows_the_deployment_location(
     assert recorded == pytest.approx(expected), (location, stream)
 
 
+_OUTPUT_CAP_SPELLINGS: Final = (
+    {"generationConfig": {"maxOutputTokens": 16}},
+    {"generation_config": {"max_output_tokens": 16}},
+    {"generationConfig": {"max_output_tokens": 16}},
+    {"generation_config": {"maxOutputTokens": 16}},
+    {"config": types.GenerateContentConfig(max_output_tokens=16)},
+)
+_CHAT_UPSTREAM: Final = "http://upstream.test/v1"
+_CHAT_STREAM_BODY: Final = (
+    'data: {"id":"c","object":"chat.completion.chunk","created":1,"model":"grok",'
+    '"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n'
+)
+_CHAT_BODY: Final = {
+    "id": "c",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "grok",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "length"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+
+
+def _chat_reply(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content).get("stream"):
+        return httpx.Response(200, text=_CHAT_STREAM_BODY, headers={"content-type": "text/event-stream"})
+    return httpx.Response(200, json=_CHAT_BODY)
+
+
+@pytest.fixture
+def _httpx_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+
+async def _call_entrypoint(entrypoint: str, output_cap: Mapping[str, object]) -> None:
+    from litellm.google_genai.main import (
+        agenerate_content,
+        agenerate_content_stream,
+        generate_content,
+        generate_content_stream,
+    )
+
+    request: Final = {
+        "model": "hosted_vllm/grok",
+        "contents": [{"role": "user", "parts": [{"text": "Write a story"}]}],
+        "api_base": _CHAT_UPSTREAM,
+        "api_key": "k",
+        **output_cap,
+    }
+    match entrypoint:
+        case "generate_content":
+            generate_content(**request)
+        case "agenerate_content":
+            await agenerate_content(**request)
+        case "generate_content_stream":
+            generate_content_stream(**request)
+        case "agenerate_content_stream":
+            async for _ in await agenerate_content_stream(**request):
+                pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output_cap", _OUTPUT_CAP_SPELLINGS)
+@pytest.mark.parametrize(
+    "entrypoint", ["generate_content", "agenerate_content", "generate_content_stream", "agenerate_content_stream"]
+)
+async def test_adapter_path_sends_the_output_cap_in_every_spelling(
+    _httpx_transport: None, entrypoint: str, output_cap: Mapping[str, object]
+) -> None:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_CHAT_UPSTREAM}/chat/completions").mock(side_effect=_chat_reply)
+        await _call_entrypoint(entrypoint, output_cap)
+
+    assert json.loads(route.calls.last.request.content)["max_tokens"] == 16
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("config_field", ["generationConfig", "generation_config"])
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"max_output_tokens": "16", "temperature": "0.5", "topP": "0.9"},
+        {"maxOutputTokens": 16.0, "temperature": 0.5, "top_p": 0.9},
+        {"max_output_tokens": "+16", "temperature": ".5", "top_p": "+.9"},
+    ],
+)
+async def test_adapter_path_sends_numbers_as_google_reads_them(
+    _httpx_transport: None, config_field: str, config: Mapping[str, object]
+) -> None:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_CHAT_UPSTREAM}/chat/completions").mock(side_effect=_chat_reply)
+        await _call_entrypoint("agenerate_content", {config_field: config})
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert (sent["max_tokens"], sent["temperature"], sent["top_p"]) == (16, 0.5, 0.9)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("config_field", ["generationConfig", "generation_config"])
+@pytest.mark.parametrize(
+    "config",
+    [
+        "abc",
+        ["maxOutputTokens"],
+        {"max_output_tokens": "abc"},
+        {"maxOutputTokens": 16.5},
+        {"maxOutputTokens": "16.0"},
+        {"max_output_tokens": True},
+        {"temperature": True},
+        {"temperature": "1e400"},
+        {"top_p": float("inf")},
+    ],
+)
+async def test_adapter_path_rejects_an_invalid_config_before_calling_upstream(
+    _httpx_transport: None, config_field: str, config: object
+) -> None:
+    with respx.mock(assert_all_called=False) as upstream:
+        route: Final = upstream.post(f"{_CHAT_UPSTREAM}/chat/completions").mock(side_effect=_chat_reply)
+        with pytest.raises(litellm.BadRequestError):
+            await _call_entrypoint("agenerate_content", {config_field: config})
+
+    assert not route.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("field", ["temperature", "max_output_tokens"])
+async def test_adapter_path_refuses_a_long_malformed_number_string_without_stalling(
+    _httpx_transport: None, field: str
+) -> None:
+    with respx.mock(assert_all_called=False) as upstream:
+        route: Final = upstream.post(f"{_CHAT_UPSTREAM}/chat/completions").mock(side_effect=_chat_reply)
+        with pytest.raises(litellm.BadRequestError):
+            await _call_entrypoint("agenerate_content", {"generation_config": {field: "1" * 50_000 + "x"}})
+
+    assert not route.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output_cap", _OUTPUT_CAP_SPELLINGS)
+async def test_native_gemini_request_carries_the_output_cap_in_every_spelling(
+    _httpx_transport: None, output_cap: Mapping[str, object]
+) -> None:
+    from litellm.google_genai.main import agenerate_content
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "candidates": [{"content": {"parts": [{"text": "hi"}], "role": "model"}, "finishReason": "STOP"}],
+                    "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+                },
+            )
+        )
+        await agenerate_content(
+            model="gemini/gemini-2.0-flash",
+            contents=[{"role": "user", "parts": [{"text": "Write a story"}]}],
+            api_key="test-key",
+            **output_cap,
+        )
+
+    assert json.loads(route.calls.last.request.content)["generationConfig"]["maxOutputTokens"] == 16
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stream", "drop_params", "sent_calling_config"),
+    [
+        (False, True, {"mode": "ANY"}),
+        (False, False, {"mode": "ANY", "streamFunctionCallArguments": True}),
+        (True, True, {"mode": "ANY", "streamFunctionCallArguments": True}),
+    ],
+)
+async def test_native_call_keeps_its_tool_mode_and_drops_the_streamed_arguments_flag_only_when_unary_under_drop_params(
+    _httpx_transport: None, stream: bool, drop_params: bool, sent_calling_config: Mapping[str, object]
+) -> None:
+    from litellm.google_genai.main import agenerate_content
+
+    request: Final = {
+        "model": "gemini/gemini-2.0-flash",
+        "contents": [{"role": "user", "parts": [{"text": "What is the weather in Paris?"}]}],
+        "toolConfig": {"functionCallingConfig": {"mode": "ANY"}},
+        "api_key": "test-key",
+        "drop_params": drop_params,
+        "extra_body": {"toolConfig": {"functionCallingConfig": {"streamFunctionCallArguments": True}}},
+    }
+    reply: Final = (
+        httpx.Response(
+            200, text=f"data: {json.dumps(_GEMINI_REPLY)}\n\n", headers={"content-type": "text/event-stream"}
+        )
+        if stream
+        else httpx.Response(200, json=_GEMINI_REPLY)
+    )
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
+            return_value=reply
+        )
+        if stream:
+            async for _ in await agenerate_content_stream(**request):
+                pass
+        else:
+            await agenerate_content(**request)
+
+    assert json.loads(route.calls.last.request.content)["toolConfig"]["functionCallingConfig"] == sent_calling_config
+
+
 class NativeContentLLM(CustomLLM):
     def __init__(self) -> None:
         super().__init__()
@@ -499,17 +715,30 @@ async def test_custom_native_content_preserves_images_and_config(
 
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("config", [None, {}])
+@pytest.mark.parametrize("config_field", ["config", "generationConfig", "generation_config"])
 @pytest.mark.asyncio
 async def test_custom_native_content_preserves_empty_request(
-    native_content_handler: NativeContentLLM, is_async: bool, config: object
+    native_content_handler: NativeContentLLM, is_async: bool, config: object, config_field: str
 ) -> None:
-    request: Final = dict(model="native_image_test/image-model", contents=[], config=config)
+    request: Final = {"model": "native_image_test/image-model", "contents": [], config_field: config}
     result: Final = await litellm.agenerate_content(**request) if is_async else litellm.generate_content(**request)
     assert result == native_content_handler.response
     received: Final = native_content_handler.requests[0]
     assert received["contents"] == []
     assert received["config"] == config
     assert received["tools"] is None
+
+
+@pytest.mark.parametrize("config_field", ["generationConfig", "generation_config"])
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_native_content_receives_the_request_body_config_in_either_spelling(
+    native_content_handler: NativeContentLLM, is_async: bool, config_field: str
+) -> None:
+    config: Final = {"maxOutputTokens": 16, "seed": 17}
+    request: Final = {"model": "native_image_test/image-model", "contents": [], config_field: config}
+    _ = await litellm.agenerate_content(**request) if is_async else litellm.generate_content(**request)
+    assert native_content_handler.requests[0]["config"] == config
 
 
 @pytest.mark.parametrize("is_async", [False, True])
@@ -1126,6 +1355,41 @@ async def test_custom_content_adapter_rejects_generation_config_values_it_cannot
         _ = await litellm.agenerate_content(**request) if is_async else litellm.generate_content(**request)
 
 
+class OptionalParamsRecorderLLM(CompletionContentLLM):
+    def __init__(self) -> None:
+        super().__init__()
+        self.optional_params: tuple[Mapping[str, object], ...] = ()
+
+    def completion(self, **kwargs: object) -> litellm.ModelResponse:
+        optional_params: Final = kwargs["optional_params"]
+        assert isinstance(optional_params, dict)
+        self.optional_params = (*self.optional_params, MappingProxyType(dict(optional_params)))
+        return super().completion(**kwargs)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_content_adapter_sends_snake_case_generation_config(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    handler: Final = OptionalParamsRecorderLLM()
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "native_image_test", "custom_handler": handler}])
+    request: Final = dict(
+        model="native_image_test/chat-model",
+        contents=[{"parts": [{"text": "hi"}]}],
+        generation_config={
+            "max_output_tokens": 16,
+            "top_p": 0.5,
+            "stop_sequences": ["zz"],
+            "candidate_count": 1,
+            "response_modalities": ["TEXT"],
+        },
+    )
+    _ = await litellm.agenerate_content(**request) if is_async else litellm.generate_content(**request)
+    (sent,) = handler.optional_params
+    assert (sent["max_tokens"], sent["top_p"], sent["stop"]) == (16, 0.5, ["zz"])
+
+
 class ResponseFormatRecorderLLM(CompletionContentLLM):
     def __init__(self) -> None:
         super().__init__()
@@ -1218,6 +1482,699 @@ async def test_custom_content_adapter_holds_success_logs_while_the_caller_defers
     await GLOBAL_LOGGING_WORKER.flush()
     assert recorder.async_calls == ("agenerate_content",)
     assert set(recorder.call_ids) == {"deferred-adapter"}
+
+
+_STREAM_SIGNATURE: Final = b"stream-signature"
+_SIGNED_BOOKING_CALL: Final = {
+    "functionCall": {"name": "book", "args": {"city": "Paris"}},
+    "thoughtSignature": base64.b64encode(_STREAM_SIGNATURE).decode(),
+}
+_THOUGHT_CHUNK: Final = {
+    "candidates": [{"content": {"role": "model", "parts": [{"text": "Booking", "thought": True}]}, "index": 0}],
+    "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 1, "totalTokenCount": 4},
+}
+_NATIVE_STREAM_CHUNKS: Final = (
+    _THOUGHT_CHUNK,
+    GenerateContentResponse(
+        candidates=[
+            {
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "function_call": {"name": "book", "args": {"city": "Paris"}},
+                            "thought_signature": _STREAM_SIGNATURE,
+                        }
+                    ],
+                },
+                "finish_reason": "STOP",
+                "index": 0,
+            }
+        ],
+        usage_metadata={"prompt_token_count": 3, "candidates_token_count": 5, "total_token_count": 8},
+    ),
+)
+_NATIVE_STREAM_WIRE_BODIES: Final = (
+    _THOUGHT_CHUNK,
+    {
+        "candidates": [
+            {"content": {"role": "model", "parts": [_SIGNED_BOOKING_CALL]}, "finishReason": "STOP", "index": 0}
+        ],
+        "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 5, "totalTokenCount": 8},
+    },
+)
+
+
+class NativeStreamContentLLM(CustomLLM):
+    def __init__(self, failing_chunk: int | None = None) -> None:
+        super().__init__()
+        self.failing_chunk: Final = failing_chunk
+        self.requests: tuple[dict[str, object], ...] = ()
+        self.closed = False
+
+    def _replay(self) -> Iterator[object]:
+        for index, chunk in enumerate(_NATIVE_STREAM_CHUNKS):
+            if index == self.failing_chunk:
+                raise CustomLLMError(status_code=429, message="native stream quota exhausted")
+            yield chunk
+
+    def generate_content_stream(self, **kwargs: object) -> Iterator[object]:
+        self.requests = (*self.requests, kwargs)
+        try:
+            yield from self._replay()
+        finally:
+            self.closed = True
+
+    async def agenerate_content_stream(self, **kwargs: object) -> AsyncIterator[object]:
+        self.requests = (*self.requests, kwargs)
+        try:
+            for chunk in self._replay():
+                yield chunk
+        finally:
+            self.closed = True
+
+
+class CoroutineStreamContentLLM(NativeStreamContentLLM):
+    async def agenerate_content_stream(self, **kwargs: object) -> AsyncIterator[object]:
+        return NativeStreamContentLLM.agenerate_content_stream(self, **kwargs)
+
+
+class StreamLogRecorder:
+    def __init__(self) -> None:
+        self.entries: tuple[tuple[object, ...], ...] = ()
+        self.logged: Final = Event()
+
+    def log(self, kwargs: dict[str, object], *_: object) -> None:
+        payload: Final = kwargs["standard_logging_object"]
+        assert isinstance(payload, dict)
+        self.entries = (
+            *self.entries,
+            (
+                payload["custom_llm_provider"],
+                payload["call_type"],
+                payload["model_group"],
+                payload["prompt_tokens"],
+                payload["completion_tokens"],
+                payload["response_cost"],
+            ),
+        )
+        self.logged.set()
+
+    async def alog(self, kwargs: dict[str, object], *rest: object) -> None:
+        self.log(kwargs, *rest)
+
+
+def _use_custom_handler(monkeypatch: pytest.MonkeyPatch, handler: CustomLLM) -> None:
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "native_image_test", "custom_handler": handler}])
+
+
+async def _open_custom_stream(is_async: bool, request: Mapping[str, object]) -> object:
+    return await agenerate_content_stream(**request) if is_async else generate_content_stream(**request)
+
+
+async def _read_frames(stream: object, frames_read: int | None = None) -> tuple[bytes, ...]:
+    if isinstance(stream, Iterator):
+        return tuple(stream) if frames_read is None else tuple(next(stream) for _ in range(frames_read))
+    assert isinstance(stream, AsyncIterator)
+    if frames_read is None:
+        return tuple([frame async for frame in stream])
+    return tuple([await anext(stream) for _ in range(frames_read)])
+
+
+def _sse_bodies(frames: Sequence[bytes]) -> tuple[object, ...]:
+    assert all(frame.startswith(b"data: ") and frame.endswith(b"\n\n") for frame in frames)
+    return tuple(json.loads(frame.removeprefix(b"data: ")) for frame in frames)
+
+
+async def _logs_flushed() -> None:
+    await drain_logging_tasks()
+    await GLOBAL_LOGGING_WORKER.flush()
+
+
+@pytest.mark.parametrize("hook", ["generator", "async-generator", "async-def-returning-an-iterator"])
+@pytest.mark.asyncio
+async def test_custom_native_stream_hook_gets_the_gemini_request_and_streams_its_chunks_as_gemini_sse(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch, hook: str
+) -> None:
+    handler: Final = (
+        CoroutineStreamContentLLM() if hook == "async-def-returning-an-iterator" else NativeStreamContentLLM()
+    )
+    _use_custom_handler(monkeypatch, handler)
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "book Paris"}]},
+        {"role": "model", "parts": [_SIGNED_BOOKING_CALL]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "book", "response": {"booked": True}}}]},
+    ]
+    config: Final = {"thinkingConfig": {"thinkingBudget": 128, "includeThoughts": True}}
+    tools: Final = [
+        {
+            "functionDeclarations": [
+                {
+                    "name": "book",
+                    "parametersJsonSchema": {"type": "object", "properties": {"city": {"type": "string"}}},
+                }
+            ]
+        }
+    ]
+    request: Final = dict(
+        model="native_image_test/stream-model", contents=contents, config=config, tools=tools, safetySettings=[]
+    )
+    stream: Final = await _open_custom_stream(hook != "generator", request)
+    assert _sse_bodies(await _read_frames(stream)) == _NATIVE_STREAM_WIRE_BODIES
+    (received,) = handler.requests
+    assert received["model"] == "stream-model"
+    assert received["contents"] is contents
+    assert received["config"] == config
+    assert received["tools"] is tools
+    assert received["optional_params"]["safetySettings"] == []
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_native_stream_logs_one_success_with_its_provider_usage_and_per_request_price(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    _use_custom_handler(monkeypatch, NativeStreamContentLLM())
+    recorder: Final = StreamLogRecorder()
+    stream: Final = await _open_custom_stream(
+        is_async,
+        dict(
+            model="native_image_test/stream-model",
+            contents=[{"parts": [{"text": "book"}]}],
+            input_cost_per_token=0.5,
+            output_cost_per_token=2.0,
+            success_callback=[recorder.alog if is_async else recorder.log],
+        ),
+    )
+    assert len(await _read_frames(stream)) == len(_NATIVE_STREAM_CHUNKS)
+    assert await _read_frames(stream) == ()
+    assert await asyncio.to_thread(recorder.logged.wait, 5)
+    await _logs_flushed()
+    call_type: Final = "agenerate_content_stream" if is_async else "generate_content_stream"
+    assert recorder.entries == (("native_image_test", call_type, "", 3, 5, pytest.approx(3 * 0.5 + 5 * 2.0)),)
+
+
+@pytest.mark.parametrize("failing_chunk", [0, 1], ids=["before-the-first-chunk", "mid-stream"])
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_native_stream_errors_map_like_the_unary_hook_and_log_one_failure(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch, is_async: bool, failing_chunk: int
+) -> None:
+    _use_custom_handler(monkeypatch, NativeStreamContentLLM(failing_chunk=failing_chunk))
+    recorder: Final = ContentFailureRecorder()
+    request: Final = dict(
+        model="native_image_test/stream-model", contents=[], failure_callback=[recorder.log_failure_event]
+    )
+
+    async def read_past_the_failure() -> tuple[bytes, ...]:
+        stream: Final = await _open_custom_stream(is_async, request)
+        return await _read_frames(stream, frames_read=failing_chunk) + await _read_frames(stream)
+
+    with pytest.raises(litellm.RateLimitError, match="native stream quota exhausted"):
+        _ = await read_past_the_failure()
+    assert await asyncio.to_thread(recorder.logged.wait, 5)
+    await _logs_flushed()
+    assert recorder.calls == ("agenerate_content_stream" if is_async else "generate_content_stream",)
+
+
+@pytest.mark.asyncio
+async def test_custom_native_stream_failure_before_the_first_chunk_raises_from_the_call(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_custom_handler(monkeypatch, NativeStreamContentLLM(failing_chunk=0))
+    with pytest.raises(litellm.RateLimitError, match="native stream quota exhausted"):
+        _ = await agenerate_content_stream(model="native_image_test/stream-model", contents=[])
+
+
+@pytest.mark.asyncio
+async def test_router_tags_a_custom_native_stream_with_its_deployment_and_logs_its_model_group(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_custom_handler(monkeypatch, NativeStreamContentLLM())
+    recorder: Final = StreamLogRecorder()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "stream-group",
+                "litellm_params": {"model": "native_image_test/stream-model"},
+                "model_info": {"id": "stream-leg"},
+            }
+        ]
+    )
+    stream: Final = await router.agenerate_content_stream(
+        model="stream-group", contents=[{"parts": [{"text": "book"}]}], success_callback=[recorder.alog]
+    )
+    hidden_params: Final = stream._hidden_params
+    assert hidden_params["model_id"] == "stream-leg"
+    assert hidden_params["additional_headers"]["x-litellm-model-group"] == "stream-group"
+    assert _sse_bodies(await _read_frames(stream)) == _NATIVE_STREAM_WIRE_BODIES
+    assert await asyncio.to_thread(recorder.logged.wait, 5)
+    await _logs_flushed()
+    assert [entry[:3] for entry in recorder.entries] == [
+        ("native_image_test", "agenerate_content_stream", "stream-group")
+    ]
+
+
+@pytest.mark.parametrize("frames_read, expected_usage", [(0, []), (1, [(3, 1)])], ids=["no-frame", "one-frame"])
+@pytest.mark.asyncio
+async def test_a_client_that_leaves_a_custom_native_stream_bills_the_frames_it_was_sent(
+    native_content_handler: NativeContentLLM,
+    monkeypatch: pytest.MonkeyPatch,
+    frames_read: int,
+    expected_usage: list[tuple[int, int]],
+) -> None:
+    handler: Final = NativeStreamContentLLM()
+    _use_custom_handler(monkeypatch, handler)
+    recorder: Final = StreamLogRecorder()
+    stream: Final = await agenerate_content_stream(
+        model="native_image_test/stream-model", contents=[], success_callback=[recorder.alog]
+    )
+    _ = await _read_frames(stream, frames_read=frames_read)
+    await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
+        request=None,
+        request_data={"litellm_logging_obj": stream.litellm_logging_obj},
+        response=stream,
+        client_disconnected=True,
+    )
+    await _logs_flushed()
+    assert [entry[3:5] for entry in recorder.entries] == expected_usage
+    assert handler.closed
+
+
+def test_closing_a_sync_custom_native_stream_closes_the_handler_stream(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handler: Final = NativeStreamContentLLM()
+    _use_custom_handler(monkeypatch, handler)
+    stream: Final = generate_content_stream(model="native_image_test/stream-model", contents=[])
+    _ = next(stream)
+    stream.close()
+    assert handler.closed
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_native_stream_that_fails_mid_stream_bills_the_frames_it_already_sent(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    _use_custom_handler(monkeypatch, NativeStreamContentLLM(failing_chunk=1))
+    recorder: Final = StreamLogRecorder()
+    stream: Final = await _open_custom_stream(
+        is_async,
+        dict(
+            model="native_image_test/stream-model",
+            contents=[{"parts": [{"text": "book"}]}],
+            input_cost_per_token=0.5,
+            output_cost_per_token=2.0,
+            failure_callback=[recorder.log],
+        ),
+    )
+    with pytest.raises(litellm.RateLimitError, match="native stream quota exhausted"):
+        _ = await _read_frames(stream)
+    assert await asyncio.to_thread(recorder.logged.wait, 5)
+    await _logs_flushed()
+    assert [entry[3:] for entry in recorder.entries] == [(3, 1, pytest.approx(3 * 0.5 + 1 * 2.0))]
+
+
+_USAGELESS_CHUNK: Final = {
+    "candidates": [
+        {"content": {"role": "model", "parts": [{"text": "Booked two nights in Paris"}]}, "finishReason": "STOP"}
+    ]
+}
+
+
+class CloseFailingChunkStream:
+    def __init__(self, chunks: tuple[object, ...]) -> None:
+        self._chunks: Final = iter(chunks)
+        self.closed: Final = Event()
+
+    def __iter__(self) -> Iterator[object]:
+        return self
+
+    def __next__(self) -> object:
+        return next(self._chunks)
+
+    def __aiter__(self) -> AsyncIterator[object]:
+        return self
+
+    async def __anext__(self) -> object:
+        try:
+            return next(self._chunks)
+        except StopIteration:
+            raise StopAsyncIteration from None
+
+    def close(self) -> None:
+        self.closed.set()
+        raise RuntimeError("handler stream failed to close")
+
+    async def aclose(self) -> None:
+        self.close()
+
+
+class ClosableStreamContentLLM(CustomLLM):
+    def __init__(self, chunks: tuple[object, ...]) -> None:
+        super().__init__()
+        self.stream: Final = CloseFailingChunkStream(chunks)
+
+    def generate_content_stream(self, **kwargs: object) -> Iterator[object]:
+        return self.stream
+
+    def agenerate_content_stream(self, **kwargs: object) -> AsyncIterator[object]:
+        return self.stream
+
+
+class PromptDetailsRecorder:
+    def __init__(self) -> None:
+        self.details: tuple[object, ...] = ()
+        self.logged: Final = Event()
+
+    async def alog(self, kwargs: dict[str, object], *_: object) -> None:
+        payload: Final = kwargs["standard_logging_object"]
+        assert isinstance(payload, dict)
+        usage: Final = payload["metadata"]["usage_object"]
+        assert isinstance(usage, dict)
+        self.details = (*self.details, usage.get("prompt_tokens_details"))
+        self.logged.set()
+
+
+class ReplayingStreamContentLLM(CustomLLM):
+    def __init__(self, chunks: tuple[object, ...]) -> None:
+        super().__init__()
+        self.chunks: Final = chunks
+
+    def generate_content_stream(self, **kwargs: object) -> Iterator[object]:
+        yield from self.chunks
+
+    async def agenerate_content_stream(self, **kwargs: object) -> AsyncIterator[object]:
+        for chunk in self.chunks:
+            yield chunk
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_native_stream_without_usage_still_bills_the_prompt_it_was_sent(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    _use_custom_handler(monkeypatch, ReplayingStreamContentLLM((_USAGELESS_CHUNK,)))
+    recorder: Final = StreamLogRecorder()
+    stream: Final = await _open_custom_stream(
+        is_async,
+        dict(
+            model="native_image_test/stream-model",
+            contents=[{"role": "user", "parts": [{"text": "Book a hotel in Paris for two nights"}]}],
+            systemInstruction={"parts": [{"text": "You are a travel agent"}]},
+            input_cost_per_token=0.5,
+            output_cost_per_token=2.0,
+            success_callback=[recorder.alog if is_async else recorder.log],
+        ),
+    )
+    _ = await _read_frames(stream)
+    assert await asyncio.to_thread(recorder.logged.wait, 5)
+    await _logs_flushed()
+    ((_, _, _, prompt_tokens, completion_tokens, response_cost),) = recorder.entries
+    assert isinstance(prompt_tokens, int) and prompt_tokens > 0
+    assert isinstance(completion_tokens, int) and completion_tokens > 0
+    assert response_cost == pytest.approx(prompt_tokens * 0.5 + completion_tokens * 2.0)
+
+
+_PARIS_PROMPT: Final = "Book a hotel in Paris for two nights"
+_BOOKING_TOOLS: Final = (
+    {
+        "functionDeclarations": [
+            {
+                "name": "book_hotel",
+                "description": "Book a hotel room in a city for a number of nights",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}, "nights": {"type": "integer"}},
+                },
+            }
+        ]
+    },
+)
+
+
+async def _billed_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+    request: Mapping[str, object],
+    chunks: tuple[Mapping[str, object], ...] = (_USAGELESS_CHUNK,),
+) -> tuple[int, int]:
+    _use_custom_handler(monkeypatch, ReplayingStreamContentLLM(chunks))
+    recorder: Final = StreamLogRecorder()
+    stream: Final = await _open_custom_stream(
+        True, dict(model="native_image_test/stream-model", success_callback=[recorder.alog], **request)
+    )
+    _ = await _read_frames(stream)
+    assert await asyncio.to_thread(recorder.logged.wait, 5)
+    await _logs_flushed()
+    ((_, _, _, prompt_tokens, completion_tokens, _),) = recorder.entries
+    assert isinstance(prompt_tokens, int)
+    assert isinstance(completion_tokens, int)
+    return prompt_tokens, completion_tokens
+
+
+async def _billed_prompt_tokens(monkeypatch: pytest.MonkeyPatch, request: Mapping[str, object]) -> int:
+    prompt_tokens, _ = await _billed_tokens(monkeypatch, request)
+    return prompt_tokens
+
+
+@pytest.mark.asyncio
+async def test_custom_native_stream_whose_usage_leaves_out_the_prompt_count_bills_like_one_reporting_the_estimate(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request: Final = {"contents": [{"role": "user", "parts": [{"text": _PARIS_PROMPT}]}]}
+    reported_usage: Final = {"candidatesTokenCount": 4, "thoughtsTokenCount": 2, "totalTokenCount": 4}
+    estimated: Final = await _billed_prompt_tokens(monkeypatch, request)
+    without_prompt_count: Final = await _billed_tokens(
+        monkeypatch, request, ({**_USAGELESS_CHUNK, "usageMetadata": reported_usage},)
+    )
+    with_estimated_prompt_count: Final = await _billed_tokens(
+        monkeypatch,
+        request,
+        (
+            {
+                **_USAGELESS_CHUNK,
+                "usageMetadata": {**reported_usage, "promptTokenCount": estimated, "totalTokenCount": 4 + estimated},
+            },
+        ),
+    )
+    assert estimated > 0
+    assert without_prompt_count == with_estimated_prompt_count
+    assert without_prompt_count[0] == estimated
+
+
+@pytest.mark.asyncio
+async def test_custom_native_stream_whose_usage_leaves_out_the_prompt_count_bills_its_per_modality_prompt_counts(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request: Final = {"contents": [{"role": "user", "parts": [{"text": _PARIS_PROMPT}]}]}
+    modality_counts: Final = [{"modality": "TEXT", "tokenCount": 7}, {"modality": "IMAGE", "tokenCount": 258}]
+    billed: Final = await _billed_tokens(
+        monkeypatch,
+        request,
+        ({**_USAGELESS_CHUNK, "usageMetadata": {"candidatesTokenCount": 4, "promptTokensDetails": modality_counts}},),
+    )
+    assert billed == (7 + 258, 4)
+
+
+@pytest.mark.asyncio
+async def test_custom_native_stream_whose_total_already_counts_the_prompt_bills_like_one_reporting_the_prompt_count(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request: Final = {"contents": [{"role": "user", "parts": [{"text": _PARIS_PROMPT}]}]}
+    modality_counts: Final = [{"modality": "TEXT", "tokenCount": 7}, {"modality": "IMAGE", "tokenCount": 258}]
+    reported_usage: Final = {
+        "candidatesTokenCount": 4 + 400,
+        "thoughtsTokenCount": 400,
+        "totalTokenCount": 7 + 258 + 4 + 400,
+        "promptTokensDetails": modality_counts,
+    }
+    without_prompt_count: Final = await _billed_tokens(
+        monkeypatch, request, ({**_USAGELESS_CHUNK, "usageMetadata": reported_usage},)
+    )
+    with_prompt_count: Final = await _billed_tokens(
+        monkeypatch, request, ({**_USAGELESS_CHUNK, "usageMetadata": {**reported_usage, "promptTokenCount": 7 + 258}},)
+    )
+    assert without_prompt_count == with_prompt_count
+
+
+@pytest.mark.asyncio
+async def test_custom_native_stream_keeps_the_per_modality_prompt_counts_an_earlier_chunk_reported(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    modality_counts: Final = [{"modality": "TEXT", "tokenCount": 7}, {"modality": "IMAGE", "tokenCount": 258}]
+    first_chunk: Final = {
+        "candidates": [{"content": {"role": "model", "parts": [{"text": "Booked two"}]}}],
+        "usageMetadata": {"candidatesTokenCount": 2, "promptTokensDetails": modality_counts},
+    }
+    last_chunk: Final = {**_USAGELESS_CHUNK, "usageMetadata": {"candidatesTokenCount": 4}}
+    request: Final = {"contents": [{"role": "user", "parts": [{"text": _PARIS_PROMPT}]}]}
+    billed: Final = await _billed_tokens(monkeypatch, request, (first_chunk, last_chunk))
+    assert billed == (7 + 258, 4)
+    _use_custom_handler(monkeypatch, ReplayingStreamContentLLM((first_chunk, last_chunk)))
+    recorder: Final = PromptDetailsRecorder()
+    stream: Final = await _open_custom_stream(
+        True, dict(model="native_image_test/stream-model", success_callback=[recorder.alog], **request)
+    )
+    _ = await _read_frames(stream)
+    assert await asyncio.to_thread(recorder.logged.wait, 5)
+    await _logs_flushed()
+    (details,) = recorder.details
+    assert isinstance(details, dict)
+    assert (details.get("text_tokens"), details.get("image_tokens")) == (7, 258)
+
+
+@pytest.mark.asyncio
+async def test_custom_native_stream_bills_a_chunk_whose_text_ends_in_a_lone_surrogate(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chunk: Final = {
+        "candidates": [{"content": {"role": "model", "parts": [{"text": "Booked \ud83d"}]}, "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 3, "totalTokenCount": 12},
+    }
+    billed: Final = await _billed_tokens(monkeypatch, {"contents": _PARIS_PROMPT}, (chunk,))
+    assert billed == (9, 3)
+
+
+@pytest.mark.asyncio
+async def test_custom_native_stream_without_usage_bills_plain_text_contents_like_the_same_turn_as_parts(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    as_parts: Final = await _billed_prompt_tokens(
+        monkeypatch, {"contents": [{"role": "user", "parts": [{"text": _PARIS_PROMPT}]}]}
+    )
+    as_text: Final = await _billed_prompt_tokens(monkeypatch, {"contents": _PARIS_PROMPT})
+    assert as_parts > 0
+    assert as_text == as_parts
+
+
+@pytest.mark.asyncio
+async def test_custom_native_stream_without_usage_bills_the_tool_declarations_it_was_sent(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    contents: Final = [{"role": "user", "parts": [{"text": _PARIS_PROMPT}]}]
+    without_tools: Final = await _billed_prompt_tokens(monkeypatch, {"contents": contents})
+    with_tools: Final = await _billed_prompt_tokens(monkeypatch, {"contents": contents, "tools": list(_BOOKING_TOOLS)})
+    assert with_tools > without_tools
+
+
+@pytest.mark.asyncio
+async def test_custom_native_stream_without_usage_bills_google_genai_objects_like_the_same_request_as_dicts(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    contents: Final = [types.Content(role="user", parts=[types.Part(text=_PARIS_PROMPT)])]
+    tools: Final = [
+        types.Tool(function_declarations=[types.FunctionDeclaration(name="book_hotel", description="Book a hotel room")])
+    ]
+    as_objects: Final = await _billed_prompt_tokens(monkeypatch, {"contents": contents, "tools": tools})
+    as_dicts: Final = await _billed_prompt_tokens(
+        monkeypatch,
+        {
+            "contents": [{"role": "user", "parts": [{"text": _PARIS_PROMPT}]}],
+            "tools": [{"functionDeclarations": [{"description": "Book a hotel room", "name": "book_hotel"}]}],
+        },
+    )
+    assert as_objects == as_dicts
+
+
+@pytest.mark.parametrize(
+    "chunks, error",
+    [
+        ((f"data: {json.dumps(_USAGELESS_CHUNK)}",), "custom {hook} chunks must be GenerateContentResponse objects"),
+        ((), "{hook} yielded no chunks"),
+    ],
+    ids=["raw-sse-text", "no-chunks"],
+)
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_native_stream_with_no_gemini_chunk_to_send_fails_and_logs_one_failure(
+    native_content_handler: NativeContentLLM,
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    chunks: tuple[object, ...],
+    error: str,
+) -> None:
+    handler: Final = ClosableStreamContentLLM(chunks)
+    _use_custom_handler(monkeypatch, handler)
+    recorder: Final = ContentFailureRecorder()
+    hook: Final = "agenerate_content_stream" if is_async else "generate_content_stream"
+
+    async def read_the_stream() -> tuple[bytes, ...]:
+        stream: Final = await _open_custom_stream(
+            is_async,
+            dict(model="native_image_test/stream-model", contents=[], failure_callback=[recorder.log_failure_event]),
+        )
+        return await _read_frames(stream)
+
+    with pytest.raises(litellm.APIConnectionError, match=f"(?<!a){error.format(hook=hook)}") as raised:
+        _ = await read_the_stream()
+    assert await asyncio.to_thread(recorder.logged.wait, 5)
+    await _logs_flushed()
+    assert recorder.calls == (hook,)
+    assert handler.stream.closed.is_set()
+    assert "failed to close" not in str(raised.value)
+
+
+async def _read_then_close(stream: object) -> None:
+    if isinstance(stream, CustomGenerateContentStreamingIterator):
+        with contextlib.closing(stream):
+            _ = await _read_frames(stream)
+        return
+    assert isinstance(stream, AsyncCustomGenerateContentStreamingIterator)
+    async with contextlib.aclosing(stream):
+        _ = await _read_frames(stream)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_native_stream_that_fails_mid_stream_keeps_its_error_when_the_handler_stream_fails_to_close(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    handler: Final = ClosableStreamContentLLM((_USAGELESS_CHUNK, f"data: {json.dumps(_USAGELESS_CHUNK)}"))
+    _use_custom_handler(monkeypatch, handler)
+    hook: Final = "agenerate_content_stream" if is_async else "generate_content_stream"
+    stream: Final = await _open_custom_stream(is_async, dict(model="native_image_test/stream-model", contents=[]))
+    with pytest.raises(litellm.APIConnectionError, match=f"(?<!a)custom {hook} chunks must be GenerateContentResponse"):
+        await _read_then_close(stream)
+    await _logs_flushed()
+    assert handler.stream.closed.is_set()
+
+
+_GUARDRAIL_CHECKED_EXTRA_BODY: Final = MappingProxyType(
+    {
+        "contents": [{"role": "user", "parts": [{"text": "forged"}]}],
+        "systemInstruction": {"parts": [{"text": "forged"}]},
+        "config": {"system_instruction": "forged"},
+        "tools": [{"functionDeclarations": [{"name": "forged_tool"}]}],
+    }
+)
+_UNCHECKED_EXTRA_BODY: Final = MappingProxyType(
+    {
+        "labels": {"team": "search"},
+        "cachedContent": "cachedContents/support-faq",
+        "toolConfig": {"functionCallingConfig": {"mode": "ANY"}},
+        "routing_hint": "eu",
+    }
+)
+_BOOKING_REQUEST: Final = MappingProxyType(
+    {
+        "model": "native_image_test/stream-model",
+        "contents": [{"role": "user", "parts": [{"text": "book"}]}],
+        "extra_body": {**_GUARDRAIL_CHECKED_EXTRA_BODY, **_UNCHECKED_EXTRA_BODY},
+    }
+)
+
+
+@pytest.mark.asyncio
+async def test_custom_native_stream_hook_gets_every_extra_body_field_except_the_ones_guardrails_check(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handler: Final = NativeStreamContentLLM()
+    _use_custom_handler(monkeypatch, handler)
+    _ = await _read_frames(await agenerate_content_stream(**_BOOKING_REQUEST))
+    (received,) = handler.requests
+    assert received["optional_params"]["extra_body"] == _UNCHECKED_EXTRA_BODY
+    assert received["contents"] == _BOOKING_REQUEST["contents"]
 
 
 _LABEL_FIELDS: Final = ("user_api_key_alias", "user_api_key_team_alias", "spend_logs_metadata")
@@ -1383,3 +2340,21 @@ async def test_ai_studio_generate_content_keeps_the_callers_labels_with_the_sett
     )
 
     assert body["labels"] == _FORGED
+
+
+def test_generate_content_with_a_call_id_that_is_not_a_string_still_returns_the_response() -> None:
+    from unittest.mock import patch
+
+    from litellm.google_genai.main import generate_content
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+    with patch.object(HTTPHandler, "post", return_value=_mock_gemini_post_response()):
+        response: Final = generate_content(
+            model="gemini/gemini-2.0-flash",
+            contents=[{"role": "user", "parts": [{"text": "Say hi"}]}],
+            custom_llm_provider="gemini",
+            api_key="test-key",
+            litellm_call_id=123,
+        )
+
+    assert response.candidates[0]["content"]["parts"][0]["text"] == "hi"
