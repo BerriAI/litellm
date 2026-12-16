@@ -137101,5 +137101,25 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true
+    },
+    "proxpod/Qwen4-35B-A3B": {
+        "input_cost_per_token": 6.4398e-08,
+        "litellm_provider": "proxpod",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 3.86388e-07,
+        "source": "https://www.proxpod.io/token-factory#pricing",
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "proxpod/bge-m3": {
+        "input_cost_per_token": 1.0733e-08,
+        "litellm_provider": "proxpod",
+        "max_input_tokens": 8192,
+        "mode": "embedding",
+        "output_cost_per_token": 0.0,
+        "source": "https://www.proxpod.io/token-factory#pricing"
     }
 }
