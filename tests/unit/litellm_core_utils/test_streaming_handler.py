@@ -12648,12 +12648,10 @@ def test_openai_stream_keeps_the_tool_call_of_a_later_choice_packed_behind_a_cho
         ),
     )
 
-    later_choice_tool_calls: Final = tuple(
-        tool_call
-        for choice in chain.from_iterable(chunk.choices for chunk in emitted)
-        if choice.index == 1
-        for tool_call in choice.delta.tool_calls or ()
+    later_choice_deltas: Final = tuple(
+        choice.delta for choice in chain.from_iterable(chunk.choices for chunk in emitted) if choice.index == 1
     )
+    later_choice_tool_calls: Final = tuple(chain.from_iterable(delta.tool_calls or () for delta in later_choice_deltas))
     assert [tool_call.function.name for tool_call in later_choice_tool_calls if tool_call.function.name] == [
         "get_weather"
     ], emitted
