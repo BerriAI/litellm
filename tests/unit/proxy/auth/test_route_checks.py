@@ -928,46 +928,76 @@ _MANAGED_FINE_TUNING_JOB_ID: Final = encode_unified_id(
 def _check_fine_tuning_job_retrieve(
     route: str, valid_token: UserAPIKeyAuth, user_role: LitellmUserRoles | None = None
 ) -> None:
+    request: Final = Request({"type": "http", "method": "GET", "path": route, "query_string": b"", "headers": []})
+    RouteChecks.should_call_route(route=route, valid_token=valid_token, request=request)
     _is_api_route_allowed(
         route=route,
-        request=Request({"type": "http", "method": "GET", "path": route, "query_string": b"", "headers": []}),
+        request=request,
         request_data={},
         valid_token=valid_token,
         user_obj=None if user_role is None else LiteLLM_UserTable(user_id="ft-user", user_role=user_role.value),
     )
 
 
+def _fine_tuning_job_retrieve_refusal_status(
+    route: str, valid_token: UserAPIKeyAuth, user_role: LitellmUserRoles | None
+) -> str:
+    try:
+        _check_fine_tuning_job_retrieve(route, valid_token, user_role)
+    except HTTPException as exc:
+        return str(exc.status_code)
+    except ProxyException as exc:
+        return exc.code
+    pytest.fail(f"caller was not refused on {route}")
+
+
 @pytest.mark.parametrize("prefix", ["", "/v1"])
-def test_a_virtual_key_without_a_role_can_retrieve_its_managed_fine_tuning_job(prefix: str) -> None:
+@pytest.mark.parametrize("allowed_routes", [None, ["openai_routes"], ["llm_api_routes"]])
+def test_a_virtual_key_without_a_role_can_retrieve_its_managed_fine_tuning_job(
+    prefix: str, allowed_routes: list[str] | None
+) -> None:
     route: Final = f"{prefix}/fine_tuning/jobs/{_MANAGED_FINE_TUNING_JOB_ID}"
 
     try:
-        _check_fine_tuning_job_retrieve(route, UserAPIKeyAuth(token="hashed-virtual-key", models=["gpt-4.1-azure"]))
+        _check_fine_tuning_job_retrieve(
+            route,
+            UserAPIKeyAuth(token="hashed-virtual-key", models=["gpt-4.1-azure"], allowed_routes=allowed_routes),
+        )
     except ProxyException as exc:
         pytest.fail(f"virtual key refused on {route}: {exc.message}")
 
 
 @pytest.mark.parametrize("prefix", ["", "/v1"])
 @pytest.mark.parametrize(
-    ("allowed_routes", "user_role"),
+    ("allowed_routes", "user_role", "status_code"),
     [
-        (None, None),
-        (None, LitellmUserRoles.INTERNAL_USER),
-        (["openai_routes"], None),
-        (["llm_api_routes"], None),
-        (["/v1/files"], None),
+        (None, None, "401"),
+        (None, LitellmUserRoles.INTERNAL_USER, "401"),
+        (["openai_routes"], None, "403"),
+        (["llm_api_routes"], None, "403"),
+        (["llm_api_routes_without_mcp"], None, "403"),
+        (["/v1/files"], None, "403"),
     ],
-    ids=["no_role", "internal_user", "openai_routes_group", "llm_api_routes_group", "other_route"],
+    ids=[
+        "no_role",
+        "internal_user",
+        "openai_routes_group",
+        "llm_api_routes_group",
+        "llm_api_routes_without_mcp_group",
+        "other_route",
+    ],
 )
 def test_a_raw_provider_fine_tuning_job_id_stays_closed_to_keys_the_route_was_closed_to(
-    prefix: str, allowed_routes: list[str] | None, user_role: LitellmUserRoles | None
+    prefix: str, allowed_routes: list[str] | None, user_role: LitellmUserRoles | None, status_code: str
 ) -> None:
-    with pytest.raises(ProxyException):
-        _check_fine_tuning_job_retrieve(
+    assert (
+        _fine_tuning_job_retrieve_refusal_status(
             f"{prefix}/fine_tuning/jobs/ftjob-abc123",
             UserAPIKeyAuth(token="hashed-virtual-key", allowed_routes=allowed_routes),
             user_role,
         )
+        == status_code
+    )
 
 
 @pytest.mark.parametrize("prefix", ["", "/v1"])

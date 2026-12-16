@@ -295,15 +295,6 @@ async def test_retrieve__unified_job_id_allowed_when_managed_files_required(seam
 
 
 @pytest.mark.asyncio
-async def test_retrieve__raw_job_id_reaches_the_provider_for_a_caller_without_a_role(seams):
-    with patch.object(litellm, "require_managed_files", False):
-        response: Final = await _retrieve(RAW_JOB_ID)
-
-    assert seams.litellm_calls["aretrieve_fine_tuning_job"].call_count == 1
-    assert response.id == RAW_JOB_ID
-
-
-@pytest.mark.asyncio
 async def test_cancel__raw_job_id_rejected_when_managed_files_required(seams):
     with patch.object(litellm, "require_managed_files", True):
         with pytest.raises(ProxyException) as exc:

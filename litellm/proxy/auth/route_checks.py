@@ -249,7 +249,9 @@ class RouteChecks:
         if any(allowed_route in LiteLLMRoutes._member_names_ for allowed_route in valid_token.allowed_routes):
             for allowed_route in valid_token.allowed_routes:
                 if allowed_route in LiteLLMRoutes._member_names_:
-                    if RouteChecks.check_route_access(
+                    if not RouteChecks.is_raw_provider_fine_tuning_job_route(
+                        route=route
+                    ) and RouteChecks.check_route_access(
                         route=route,
                         allowed_routes=LiteLLMRoutes[allowed_route].value,
                     ):
