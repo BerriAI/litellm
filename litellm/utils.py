@@ -11300,10 +11300,11 @@ class ProviderConfigManager:
 
     @staticmethod
     def get_provider_decisions_config(model: str, provider: LlmProviders) -> BaseDecisionsConfig | None:
-        if provider in (LlmProviders.GEMINI, LlmProviders.PERPLEXITY):
+        if provider in (LlmProviders.GEMINI, LlmProviders.PERPLEXITY, LlmProviders.VERTEX_AI):
             return {
                 LlmProviders.GEMINI: litellm.GeminiDecisionsConfig,
                 LlmProviders.PERPLEXITY: litellm.PerplexityDecisionsConfig,
+                LlmProviders.VERTEX_AI: litellm.VertexAIDecisionsConfig,
             }[provider]()
         if provider == LlmProviders.TYPESAFE:
             return litellm.TypeSafeDecisionsConfig()

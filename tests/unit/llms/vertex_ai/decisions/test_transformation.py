@@ -1,0 +1,192 @@
+import json
+import uuid
+from collections.abc import Mapping
+from datetime import datetime
+from typing import Final, Literal
+
+import pytest
+import respx
+
+import litellm
+from litellm.llms.vertex_ai.decisions.transformation import VertexAIDecisionsConfig
+from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
+
+_ANSWER: Final = {
+    "answers": {"damaged": {"type": "noul", "noul": 0.9, "confidence": 0.9}},
+    "usage": {"total_input_tokens": 200, "total_output_tokens": 0, "total_tokens": 200},
+}
+_QUESTIONS: Final = [{"type": "predicate", "name": "damaged", "instructions": "Damaged?"}]
+
+
+class _StaticVertexAuth(VertexBase):
+    def ensure_access_token(
+        self,
+        credentials: VERTEX_CREDENTIALS_TYPES | None,
+        project_id: str | None,
+        custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+    ) -> tuple[str, str]:
+        return "sync-minted-token", project_id or "credentials-project"
+
+    async def ensure_access_token_async(
+        self,
+        credentials: VERTEX_CREDENTIALS_TYPES | None,
+        project_id: str | None,
+        custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+    ) -> tuple[str, str]:
+        return "async-minted-token", project_id or "credentials-project"
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_vertex_location(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("VERTEXAI_LOCATION", raising=False)
+    monkeypatch.delenv("VERTEX_LOCATION", raising=False)
+    monkeypatch.setattr(litellm, "vertex_location", None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("location", "url"),
+    [
+        (None, "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/decisions"),
+        ("global", "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/decisions"),
+        ("us", "https://aiplatform.us.rep.googleapis.com/v1/projects/my-project/locations/us/decisions"),
+        ("eu", "https://aiplatform.eu.rep.googleapis.com/v1/projects/my-project/locations/eu/decisions"),
+        ("us-central1", "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/decisions"),
+        ("evil.example#", "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/decisions"),
+    ],
+)
+async def test_decisions_go_to_the_project_endpoint_of_a_served_location_with_a_bearer_token(
+    location: str | None, url: str, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(url).respond(json=_ANSWER)
+
+    response: Final = await litellm.adecisions(
+        model="vertex_ai/gemini-decision-2",
+        input="cracked mug",
+        questions=_QUESTIONS,
+        api_key="caller-minted-token",
+        vertex_project="my-project",
+        **({"vertex_location": location} if location is not None else {}),
+    )
+
+    sent: Final = route.calls.last.request
+    assert sent.headers["authorization"] == "Bearer caller-minted-token"
+    assert sent.headers["x-goog-user-project"] == "my-project"
+    assert "x-goog-api-key" not in sent.headers
+    assert json.loads(sent.content)["model"] == "gemini-decision-2"
+    assert response.model == "vertex_ai/gemini-decision-2"
+
+
+@pytest.mark.asyncio
+async def test_systemone_names_the_vertex_model_the_answer_leaves_out(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post("https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/decisions").respond(
+        json=_ANSWER
+    )
+
+    response: Final = await litellm.asystemone(
+        model="vertex_ai/gemini-decision-2",
+        state="cracked mug",
+        questions={"damaged": {"type": "noul", "instructions": "Damaged?"}},
+        api_key="caller-minted-token",
+        vertex_project="my-project",
+    )
+
+    assert response.model == "vertex_ai/gemini-decision-2"
+
+
+@pytest.mark.asyncio
+async def test_a_regional_endpoint_bills_the_row_uplift_over_global(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(url__regex=r"https://aiplatform\..*/decisions").respond(json=_ANSWER)
+
+    async def cost(location: str) -> float:
+        response: Final = await litellm.adecisions(
+            model="vertex_ai/gemini-decision-2",
+            input="cracked mug",
+            questions=_QUESTIONS,
+            api_key="caller-minted-token",
+            vertex_project="my-project",
+            vertex_location=location,
+        )
+        return float(response._hidden_params["response_cost"])
+
+    row: Final = litellm.model_cost["vertex_ai/gemini-decision-2"]
+    global_cost: Final = await cost("global")
+    assert global_cost == pytest.approx(200 * float(row["input_cost_per_token"]))
+    assert await cost("eu") == pytest.approx(global_cost * float(row["regional_endpoint_uplift_multiplier"]))
+
+
+def test_without_a_token_the_project_and_token_come_from_the_vertex_credentials() -> None:
+    config: Final = VertexAIDecisionsConfig(vertex_auth=_StaticVertexAuth())
+    params: Final[Mapping[str, object]] = {"vertex_location": "us"}
+
+    api_base: Final = config.resolve_call_api_base(None, "gemini-decision-2", params)
+
+    assert api_base is not None
+    assert config.get_complete_url(api_base, "gemini-decision-2") == (
+        "https://aiplatform.us.rep.googleapis.com/v1/projects/credentials-project/locations/us/decisions"
+    )
+    headers: Final = config.validate_environment({"Authorization": "Bearer caller"}, "gemini-decision-2", None, params)
+    assert headers["Authorization"] == "Bearer sync-minted-token"
+    assert headers["x-goog-user-project"] == "credentials-project"
+
+
+@pytest.mark.asyncio
+async def test_async_calls_mint_the_token_without_the_sync_path() -> None:
+    headers: Final = await VertexAIDecisionsConfig(vertex_auth=_StaticVertexAuth()).avalidate_environment(
+        {}, "gemini-decision-2", None, {"vertex_project": "my-project"}
+    )
+
+    assert headers["Authorization"] == "Bearer async-minted-token"
+    assert headers["x-goog-user-project"] == "my-project"
+
+
+def test_a_custom_api_base_keeps_the_project_and_location_path() -> None:
+    config: Final = VertexAIDecisionsConfig(vertex_auth=_StaticVertexAuth())
+
+    api_base: Final = config.resolve_call_api_base(
+        "https://psc.example.internal", "gemini-decision-2", {"vertex_project": "my-project"}
+    )
+
+    assert api_base is not None
+    assert config.get_complete_url(api_base, "gemini-decision-2") == (
+        "https://psc.example.internal/v1/projects/my-project/locations/global/decisions"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_proxy_logged_call_bills_the_uplift_of_the_deployment_location(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post("https://aiplatform.eu.rep.googleapis.com/v1/projects/my-project/locations/eu/decisions").respond(
+        json=_ANSWER
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "decision-eu",
+                "litellm_params": {
+                    "model": "vertex_ai/gemini-decision-2",
+                    "api_key": "deployment-minted-token",
+                    "vertex_project": "my-project",
+                    "vertex_location": "eu",
+                },
+            }
+        ]
+    )
+    logging_obj, _ = litellm.utils.function_setup(
+        original_function="adecisions",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime(2026, 1, 1),
+        model="decision-eu",
+        litellm_call_id=str(uuid.uuid4()),
+    )
+
+    response: Final = await router.adecisions(
+        model="decision-eu", input="cracked mug", questions=_QUESTIONS, litellm_logging_obj=logging_obj
+    )
+
+    row: Final = litellm.model_cost["vertex_ai/gemini-decision-2"]
+    assert float(response._hidden_params["response_cost"]) == pytest.approx(
+        200 * float(row["input_cost_per_token"]) * float(row["regional_endpoint_uplift_multiplier"])
+    )

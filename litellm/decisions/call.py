@@ -98,6 +98,7 @@ _SAFETY_IDENTIFIER_ADAPTER: Final[TypeAdapter[str | None]] = TypeAdapter(
     str | None, config=ConfigDict(title="safety_identifier")
 )
 _OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH: Final = 64
+_LOCATION_PRICED_PARAMS: Final = ("vertex_location", "vertex_ai_location")
 _OpenAIPromptCacheKey: TypeAlias = Annotated[str, Field(max_length=_OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH)]
 _PROMPT_CACHE_KEY_ADAPTER: Final[TypeAdapter[str | None]] = TypeAdapter(_OpenAIPromptCacheKey | None)
 _PROMPT_CACHE_OPTIONS_ADAPTER: Final[TypeAdapter[OpenAIDecisionPromptCacheOptionsFields]] = TypeAdapter(
@@ -808,9 +809,10 @@ def prepare_call(
         ) from error
 
     try:
-        resolved_api_base, static_api_key = provider_config.resolve_connection(
+        connection_api_base, static_api_key = provider_config.resolve_connection(
             dynamic_api_base or call_api_base, dynamic_api_key or api_key
         )
+        resolved_api_base: Final = provider_config.resolve_call_api_base(connection_api_base, canonical_model, kwargs)
     except (ValueError, httpx.InvalidURL) as error:
         raise litellm.BadRequestError(message=str(error), model=model, llm_provider=provider) from error
     if resolved_api_base is None:
@@ -875,6 +877,7 @@ def prepare_call(
                 "input_cost_per_query": (
                     kwargs.get("input_cost_per_query") if provider in QUERY_PRICED_DECISIONS_PROVIDERS else None
                 ),
+                **{key: kwargs[key] for key in _LOCATION_PRICED_PARAMS if key in kwargs},
             },
             custom_llm_provider=provider,
         )

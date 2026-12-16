@@ -1,0 +1,121 @@
+import json
+from collections.abc import Mapping
+from typing import Final
+
+from pydantic import JsonValue, TypeAdapter
+
+import litellm
+from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
+from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
+from litellm.llms.gemini.decisions.transformation import GeminiDecisionsConfig, GeminiSystemOneConfig
+from litellm.llms.vertex_ai.common_utils import get_vertex_base_url, validate_vertex_location
+from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+from litellm.secret_managers.main import get_secret_str
+
+_CREDENTIALS: Final[TypeAdapter[str | Mapping[str, JsonValue] | None]] = TypeAdapter(
+    str | Mapping[str, JsonValue] | None
+)
+_OPTIONAL_TEXT: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
+_AUTH: Final = VertexBase()
+_GOOGLE_AUTH_HEADERS: Final = frozenset({"authorization", "x-goog-api-key", "x-goog-user-project", "content-type"})
+
+
+class VertexAIDecisionsConfig(GeminiDecisionsConfig):
+    """Gemini Decisions on Vertex AI: the Gemini wire format, with a Google OAuth token and a project URL."""
+
+    api_key_env = ()
+    api_base_env = ()
+    api_key_required = False
+
+    def __init__(self, vertex_auth: VertexBase | None = None) -> None:
+        self._vertex_auth = vertex_auth or _AUTH
+
+    def systemone_config(self) -> BaseDecisionsConfig:
+        return VertexAISystemOneConfig(self._vertex_auth)
+
+    def get_default_api_base(self) -> str | None:
+        return None
+
+    def validate_client_connection(self, api_base: str | None, api_key: str | None) -> None:
+        return
+
+    def resolve_call_api_base(
+        self, api_base: str | None, model: str, litellm_params: Mapping[str, object]
+    ) -> str | None:
+        location: Final = validate_vertex_location(
+            VertexBase.get_vertex_region(VertexBase.safe_get_vertex_ai_location(litellm_params), model)
+        )
+        project: Final = self._project(litellm_params) or self._access_token(litellm_params)[1]
+        return join_api_base(
+            api_base or get_vertex_base_url(location),
+            f"v1/projects/{encode_url_path_segment(project, field_name='vertex_project')}/locations/{location}",
+        )
+
+    def get_complete_url(self, api_base: str, model: str) -> str:
+        return join_api_base(api_base, "decisions")
+
+    def validate_environment(
+        self,
+        headers: Mapping[str, str],
+        model: str,
+        api_key: str | None,
+        litellm_params: Mapping[str, object],
+    ) -> Mapping[str, str]:
+        if api_key is not None:
+            return self._google_headers(headers, api_key, self._project(litellm_params))
+        token, project = self._access_token(litellm_params)
+        return self._google_headers(headers, token, project)
+
+    async def avalidate_environment(
+        self,
+        headers: Mapping[str, str],
+        model: str,
+        api_key: str | None,
+        litellm_params: Mapping[str, object],
+    ) -> Mapping[str, str]:
+        if api_key is not None:
+            return self._google_headers(headers, api_key, self._project(litellm_params))
+        token, project = await self._vertex_auth.ensure_access_token_async(
+            credentials=self._credentials(litellm_params),
+            project_id=self._project(litellm_params),
+            custom_llm_provider="vertex_ai",
+        )
+        return self._google_headers(headers, token, project)
+
+    @staticmethod
+    def _google_headers(headers: Mapping[str, str], token: str, project: str | None) -> Mapping[str, str]:
+        return {
+            **{key: value for key, value in headers.items() if key.lower() not in _GOOGLE_AUTH_HEADERS},
+            "Authorization": f"Bearer {token}",
+            **({"x-goog-user-project": project} if project else {}),
+            "Content-Type": "application/json",
+        }
+
+    @staticmethod
+    def _project(litellm_params: Mapping[str, object]) -> str | None:
+        return (
+            _OPTIONAL_TEXT.validate_python(litellm_params.get("vertex_project"))
+            or _OPTIONAL_TEXT.validate_python(litellm_params.get("vertex_ai_project"))
+            or litellm.vertex_project
+            or get_secret_str("VERTEXAI_PROJECT")
+        )
+
+    @staticmethod
+    def _credentials(litellm_params: Mapping[str, object]) -> str | None:
+        credentials: Final = (
+            _CREDENTIALS.validate_python(litellm_params.get("vertex_credentials"))
+            or _CREDENTIALS.validate_python(litellm_params.get("vertex_ai_credentials"))
+            or get_secret_str("VERTEXAI_CREDENTIALS")
+        )
+        return json.dumps(dict(credentials)) if isinstance(credentials, Mapping) else credentials
+
+    def _access_token(self, litellm_params: Mapping[str, object]) -> tuple[str, str]:
+        return self._vertex_auth.ensure_access_token(
+            credentials=self._credentials(litellm_params),
+            project_id=self._project(litellm_params),
+            custom_llm_provider="vertex_ai",
+        )
+
+
+class VertexAISystemOneConfig(VertexAIDecisionsConfig, GeminiSystemOneConfig):
+    pass
