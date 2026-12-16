@@ -1305,6 +1305,7 @@ def _upstream_listing_a_ui_tool_for_ui_clients(
     advertised_extensions: list[object],
     called_tools: list[str] | None = None,
     listed_to_plain_clients: Sequence[str] = ("report",),
+    with_ui_metadata: Sequence[str] = ("dashboard",),
 ) -> Callable[[httpx2.Request], httpx2.Response]:
     def respond(request: httpx2.Request) -> httpx2.Response:
         if request.method != "POST":
@@ -1333,7 +1334,7 @@ def _upstream_listing_a_ui_tool_for_ui_clients(
         names: Final = ["report", "dashboard"] if request.headers["mcp-session-id"] == "ui" else listed_to_plain_clients
         tools: Final = [
             {"name": name, "inputSchema": {"type": "object"}}
-            | ({"_meta": {"ui": {"resourceUri": f"ui://upstream/{name}"}}} if name == "dashboard" else {})
+            | ({"_meta": {"ui": {"resourceUri": f"ui://upstream/{name}"}}} if name in with_ui_metadata else {})
             for name in names
         ]
         return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": {"tools": tools}})
@@ -1495,7 +1496,9 @@ async def test_a_plain_tool_is_still_callable_when_the_server_caches_are_invalid
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     called_tools: Final[list[str]] = []
-    upstream: Final = _upstream_listing_a_ui_tool_for_ui_clients([], called_tools)
+    upstream: Final = _upstream_listing_a_ui_tool_for_ui_clients(
+        [], called_tools, with_ui_metadata=("report", "dashboard")
+    )
     invalidations_left: Final = [0]
 
     def upstream_overtaken_by_an_invalidation(request: httpx2.Request) -> httpx2.Response:
@@ -1524,7 +1527,7 @@ async def test_a_plain_tool_is_still_callable_when_the_server_caches_are_invalid
 
     assert isinstance(result, CallToolResult)
     assert result.content[0].text == "ran report"
-    assert called_tools == ["report"]
+    assert (called_tools, invalidations_left) == (["report"], [0])
 
 
 class _ReportHidingGuardrail(CustomGuardrail):
