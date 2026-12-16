@@ -7479,7 +7479,7 @@ def get_response_string(response_obj: ModelResponse | ModelResponseStream) -> st
 
 def _answer_texts(payload: Message | Delta) -> tuple[str, ...]:
     content: Final = () if payload.content is None else (str(payload.content),)
-    refusal: Final = getattr(payload, "refusal", None)
+    refusal: Final = attribute_or_none(payload, "refusal")
     return (*content, refusal) if isinstance(refusal, str) else content
 
 

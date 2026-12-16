@@ -29,12 +29,13 @@ import httpx
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from mcp.client.auth.utils import get_client_metadata_scopes, union_scopes
-from mcp.shared.auth import OAuthMetadata
+from mcp.shared.auth import OAuthMetadata, ProtectedResourceMetadata
 from pydantic import ConfigDict, Field, SecretStr, TypeAdapter, ValidationError
 from typing_extensions import Buffer
 
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.constants import MCP_METADATA_TIMEOUT
 from litellm.litellm_core_utils.core_helpers import SupportsGet, require_get, unpackable_mapping
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
@@ -153,6 +154,7 @@ if TYPE_CHECKING:
 _OAUTH_METADATA_CACHE: Final[dict[tuple[str, str], tuple[float, dict[str, object] | None]]] = {}
 _OAUTH_METADATA_CACHE_TTL_SECONDS: Final = 300
 _OAUTH_METADATA_NEGATIVE_CACHE_TTL_SECONDS: Final = 60
+_CONFIGURED_METADATA_FAILURE_TTL_SECONDS: Final = 30
 _OAUTH_METADATA_CACHE_MAX_SIZE: Final = 128
 # Per-(server_id, resource_url) async locks so concurrent discovery requests
 # coalesce onto a single upstream fetch instead of issuing N parallel calls.
@@ -171,7 +173,7 @@ router: Final = APIRouter(
 )
 
 
-def _prune_oauth_metadata_cache(now: float | None = None) -> None:
+def _prune_oauth_metadata_cache(now: float | None = None, *, keep: tuple[str, str] | None = None) -> None:
     now = now if now is not None else time.time()
     expired_cache_keys: Final = [
         cache_key for cache_key, (expires_at, _payload) in _OAUTH_METADATA_CACHE.items() if expires_at <= now
@@ -183,7 +185,7 @@ def _prune_oauth_metadata_cache(now: float | None = None) -> None:
         overflow: Final = len(_OAUTH_METADATA_CACHE) - _OAUTH_METADATA_CACHE_MAX_SIZE
         cache_keys_by_expiry: Final = sorted(
             _OAUTH_METADATA_CACHE,
-            key=lambda cache_key: _OAUTH_METADATA_CACHE[cache_key][0],
+            key=lambda cache_key: (cache_key == keep, _OAUTH_METADATA_CACHE[cache_key][0]),
         )
         for cache_key in cache_keys_by_expiry[:overflow]:
             _OAUTH_METADATA_CACHE.pop(cache_key, None)
@@ -1126,7 +1128,7 @@ async def _server_with_oauth_endpoints(
         global_mcp_server_manager,
     )
 
-    if needed_endpoint(mcp_server) is None:
+    if needed_endpoint(mcp_server) is None and not mcp_server.upstream_resource_metadata_url:
         return await global_mcp_server_manager.ensure_oauth_metadata_discovered(mcp_server)
     return await global_mcp_server_manager.ensure_oauth_metadata_discovered(mcp_server, needed_endpoint=needed_endpoint)
 
@@ -2473,7 +2475,7 @@ async def mint_ephemeral_dcr_client(request: Request, mcp_server: MCPServer) -> 
     if registration_url is None:
         return None
     request_base_url: Final = get_request_base_url(request)
-    cache_key: Final = f"mcp_ephemeral_dcr_client:{mcp_server.server_id}:{request_base_url}"
+    cache_key: Final = f"mcp_ephemeral_dcr_client:{mcp_server.server_id}:{request_base_url}:{registration_url}"
     cached: Final = _EPHEMERAL_DCR_CLIENT_CACHE.get_cache(cache_key)
     if isinstance(cached, EphemeralDcrClient):
         return cached
@@ -2536,14 +2538,20 @@ async def resolve_ephemeral_dcr_client(
     usable to generate orphan IdP clients)."""
     if not (mcp_server.is_true_passthrough or (mcp_server.is_oauth_delegate and not mcp_server.is_dcr_bridge)):
         return None
-    if mcp_server.effective_authorization_url is None:
+    if mcp_server.upstream_resource_metadata_url or mcp_server.effective_authorization_url is not None:
+        _require_s256_pkce(code_challenge, code_challenge_method)
+        validate_trusted_redirect_uri(request, redirect_uri)
+    resolved: Final = (
+        await _server_with_oauth_endpoints(mcp_server, _register_flow_needed_endpoint)
+        if mcp_server.upstream_resource_metadata_url
+        else mcp_server
+    )
+    if resolved.effective_authorization_url is None:
         raise HTTPException(
             status_code=400,
             detail="MCP server authorization url is not set",
         )
-    _require_s256_pkce(code_challenge, code_challenge_method)
-    validate_trusted_redirect_uri(request, redirect_uri)
-    return await mint_ephemeral_dcr_client(request, mcp_server)
+    return await mint_ephemeral_dcr_client(request, resolved)
 
 
 def _register_flow_needed_endpoint(mcp_server: MCPServer) -> str | None:
@@ -2551,8 +2559,8 @@ def _register_flow_needed_endpoint(mcp_server: MCPServer) -> str | None:
     client can only register callers through the upstream's registration endpoint
     (``oauth_endpoints_unresolved`` keeps its discovery slot armed for exactly this shape), so
     the flow must keep joining discovery while registration is still missing instead of silently
-    degrading to the dummy short-circuit. Every other shape only needs the authorization url."""
-    if mcp_server.is_dcr_bridge and not mcp_server.client_id and mcp_server.effective_registration_url is None:
+    degrading to the dummy short-circuit. Delegated browser sign-in also needs a temporary client."""
+    if mcp_server.needs_registration_discovery:
         return None
     return mcp_server.effective_authorization_url
 
@@ -3305,6 +3313,25 @@ async def callback(
 """
 
 
+async def _fetch_configured_resource_metadata(url: str) -> Mapping[str, object] | None:
+    client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.Oauth2Check)
+    try:
+        response: Final = await client.get_with_response_limit(
+            url,
+            headers=httpx.Headers({"Accept": "application/json"}),
+            follow_redirects=False,
+            timeout=httpx.Timeout(MCP_METADATA_TIMEOUT),
+            max_bytes=1024 * 1024,
+        )
+        if response.status_code != 200:
+            return None
+        document: Final = TypeAdapter(dict[str, object]).validate_json(response.content)
+        ProtectedResourceMetadata.model_validate(document)
+    except (ValueError, httpx.HTTPError):
+        return None
+    return document
+
+
 async def fetch_upstream_oauth_protected_resource(
     mcp_server: MCPServer,
 ) -> dict[str, object] | None:
@@ -3316,20 +3343,18 @@ async def fetch_upstream_oauth_protected_resource(
     cover upstreams that scope metadata per resource path.
 
     Responses are cached in-process for ~5 minutes keyed on
-    ``(server_id, resource_url)`` so we do not hammer the IdP.
+    ``(server_id, discovery_source)`` by default. An explicit URL replaces both probes.
 
     Returns the parsed JSON dict on success, or ``None`` if neither form
     responds with a 2xx JSON payload. Raises on network/connection errors so
     the caller can emit HTTP 502 rather than fabricate a gateway response.
     """
-    if not mcp_server.url:
-        return None
-
-    upstream: Final = urlparse(mcp_server.url)
+    upstream: Final = urlparse(mcp_server.url or "")
     if not upstream.scheme or not upstream.netloc:
         return None
 
-    cache_key: Final = (mcp_server.server_id, mcp_server.url)
+    metadata_url: Final = mcp_server.upstream_resource_metadata_url
+    cache_key: Final = (mcp_server.server_id, f"prm:{metadata_url}" if metadata_url else mcp_server.url or "")
     now = time.time()
     _prune_oauth_metadata_cache(now)
     cached = _OAUTH_METADATA_CACHE.get(cache_key)
@@ -3348,7 +3373,15 @@ async def fetch_upstream_oauth_protected_resource(
                 return
             stored_at: Final = time.time()
             _OAUTH_METADATA_CACHE[cache_key] = (stored_at + ttl_seconds, payload)
-            _prune_oauth_metadata_cache(stored_at)
+            custom: Final = metadata_url is not None or mcp_server.resource_metadata_cache_ttl_seconds is not None
+            _prune_oauth_metadata_cache(stored_at, keep=cache_key if custom else None)
+
+        ttl: Final = mcp_server.resource_metadata_cache_ttl_seconds or _OAUTH_METADATA_CACHE_TTL_SECONDS
+        if metadata_url:
+            configured: Final = await _fetch_configured_resource_metadata(metadata_url)
+            document: Final = dict(configured) if configured is not None else None
+            store(document, ttl if document is not None else min(ttl, _CONFIGURED_METADATA_FAILURE_TTL_SECONDS))
+            return document
 
         host_base: Final = f"{upstream.scheme}://{upstream.netloc}"
         candidates: Final = [f"{host_base}/.well-known/oauth-protected-resource"]
@@ -3390,7 +3423,7 @@ async def fetch_upstream_oauth_protected_resource(
                     )
                     continue
                 if isinstance(payload, dict):
-                    store(payload, _OAUTH_METADATA_CACHE_TTL_SECONDS)
+                    store(payload, ttl)
                     return payload
 
         if len(network_errors) == len(candidates):
@@ -3399,7 +3432,7 @@ async def fetch_upstream_oauth_protected_resource(
         # Negative-result caching: when no candidate yielded a usable payload,
         # remember that for a shorter TTL so we don't re-fetch on every
         # subsequent discovery request (and so the per-key lock can be pruned).
-        store(None, _OAUTH_METADATA_NEGATIVE_CACHE_TTL_SECONDS)
+        store(None, min(ttl, _OAUTH_METADATA_NEGATIVE_CACHE_TTL_SECONDS))
         return None
 
 
@@ -3421,11 +3454,11 @@ async def _build_oauth_protected_resource_response(
     For pass-through MCP servers, the gateway proxies the upstream's own
     ``oauth-protected-resource`` metadata so standards-compliant MCP clients
     discover the **upstream** IdP instead of the gateway. For ``true_passthrough``
-    and ``oauth_delegate`` the metadata is returned verbatim (``resource`` stays
+    and default ``oauth_delegate`` the metadata is returned verbatim (``resource`` stays
     the upstream): the caller's token is forwarded to and validated by the
     upstream, so its audience must be the upstream — rewriting it to the gateway
     would make a strict IdP (e.g. Entra) refuse to mint it or the upstream reject
-    it. Only the legacy ``is_oauth_passthrough`` opt-in rewrites ``resource`` to
+    it. The legacy passthrough and delegated ``use_litellm_resource_url`` opt-ins rewrite ``resource`` to
     the gateway's own URL so clients present the bearer token back to the gateway.
 
     An explicitly named server with gateway-owned sign-in advertises the gateway's own
@@ -3483,7 +3516,7 @@ async def _build_oauth_protected_resource_response(
             verbose_logger.warning(
                 "Failed to fetch upstream oauth-protected-resource metadata for pass-through MCP server %r: %s",
                 mcp_server.name,
-                exc,
+                type(exc).__name__ if mcp_server.upstream_resource_metadata_url else exc,
             )
             raise HTTPException(
                 status_code=502,
@@ -3493,7 +3526,7 @@ async def _build_oauth_protected_resource_response(
             )
 
         if upstream_metadata is not None:
-            if mcp_server.is_client_forwarded_token:
+            if mcp_server.is_client_forwarded_token and not mcp_server.use_litellm_resource_url:
                 return upstream_metadata
             return {**upstream_metadata, "resource": resource_url}
 
