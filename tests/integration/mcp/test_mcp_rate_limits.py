@@ -377,6 +377,7 @@ def _sampling_rig(
     server: Mapping[str, object] = MappingProxyType({}),
     settings: Mapping[str, object] = MappingProxyType({}),
     environment: Mapping[str, str] = MappingProxyType({}),
+    guardrails: tuple[Mapping[str, object], ...] = (),
 ) -> Iterator[SamplingRig]:
     assert os.environ.get("DATABASE_URL"), "This integration case requires disposable-database access"
     provider: Final = SamplingProvider(threading.Event(), threading.Event(), threading.Event())
@@ -406,6 +407,7 @@ def _sampling_rig(
                         }
                     ],
                     "mcp_servers": {"sampler": {**peer.registration(), "allow_sampling": True, **server}},
+                    "guardrails": list(guardrails),
                     "litellm_settings": {"default_mcp_sampling_model": SAMPLING_MODEL, **settings},
                     "general_settings": {
                         "master_key": seed.key,
@@ -521,6 +523,20 @@ def test_sampling_tokens_count_against_the_keys_tpm_limit(sampling_rig: Sampling
 SAMPLING_TOOL_TIMEOUT: Final = 6
 SAMPLING_TOKEN_LIMIT: Final = 50
 CHAT_MAX_TOKENS: Final = 32
+CONFIG_BLOCKED_WORD: Final = "configblockedword"
+RUNTIME_BLOCKED_WORD: Final = "runtimeblockedword"
+
+
+def _blocking_guardrail(name: str, word: str) -> dict[str, object]:
+    return {
+        "guardrail_name": name,
+        "litellm_params": {
+            "guardrail": "litellm_content_filter",
+            "mode": "pre_call",
+            "default_on": True,
+            "blocked_words": [{"keyword": word, "action": "BLOCK"}],
+        },
+    }
 
 
 @pytest.fixture(scope="module")
@@ -540,7 +556,11 @@ def borrowing_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Sampling
             },
         },
         environment={"LITELLM_RATE_LIMIT_WINDOW_SIZE": "600"},
+        guardrails=(_blocking_guardrail("config-blocked-word", CONFIG_BLOCKED_WORD),),
     ) as rig:
+        rig.gateway.post(
+            "/guardrails", {"guardrail": _blocking_guardrail("runtime-blocked-word", RUNTIME_BLOCKED_WORD)}
+        )
         yield rig
 
 
@@ -550,21 +570,38 @@ def borrowing_scenario(borrowing_rig: SamplingRig) -> Iterator[Scenario]:
         yield owned
 
 
+def _model_limited_key(rig: SamplingRig, scenario: Scenario, limit: str, cap: int | None = None) -> str:
+    permission: Final = {"mcp_servers": [rig.server_id]}
+    model_limit: Final = {"model_tpm_limit": {SAMPLING_MODEL: SAMPLING_TOKEN_LIMIT}}
+    caps: Final = {} if cap is None else {"max_parallel_requests": cap}
+    if limit == "team-model-tpm":
+        return scenario.key(
+            team_id=scenario.team(metadata=model_limit, object_permission=permission),
+            object_permission=permission,
+            **caps,
+        )
+    return scenario.key(metadata=model_limit, object_permission=permission, **caps)
+
+
+def _chat_fits_the_limit(rig: SamplingRig, key: str) -> None:
+    chat: Final = rig.gateway.client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {key}"},
+        json={
+            "model": SAMPLING_MODEL,
+            "messages": [{"role": "user", "content": "after the sampling"}],
+            "max_tokens": CHAT_MAX_TOKENS,
+        },
+    )
+    assert chat.status_code == 200, chat.text
+
+
 @pytest.mark.parametrize("entry", ("rest", "mcp"))
 @pytest.mark.parametrize("limit", ("team-model-tpm", "key-model-tpm"))
 def test_sampling_cut_off_by_its_tool_call_timeout_gives_back_its_reserved_tokens(
     borrowing_rig: SamplingRig, borrowing_scenario: Scenario, entry: EntryPoint, limit: str
 ) -> None:
-    permission: Final = {"mcp_servers": [borrowing_rig.server_id]}
-    model_limit: Final = {"model_tpm_limit": {SAMPLING_MODEL: SAMPLING_TOKEN_LIMIT}}
-    key: Final = (
-        borrowing_scenario.key(
-            team_id=borrowing_scenario.team(metadata=model_limit, object_permission=permission),
-            object_permission=permission,
-        )
-        if limit == "team-model-tpm"
-        else borrowing_scenario.key(metadata=model_limit, object_permission=permission)
-    )
+    key: Final = _model_limited_key(borrowing_rig, borrowing_scenario, limit)
     tool: Final = (
         "sample" if entry == "rest" else tool_names(borrowing_rig.gateway, key, borrowing_rig.server_id)["sample"]
     )
@@ -575,17 +612,22 @@ def test_sampling_cut_off_by_its_tool_call_timeout_gives_back_its_reserved_token
     )
     assert "timeout" in (timed_out.error or ""), timed_out.raw
     assert any(prompt.encode() in request.body for request in borrowing_rig.upstream.drain()), timed_out.raw
+    until_asserted(lambda: _chat_fits_the_limit(borrowing_rig, key), seconds=20)
 
-    def chat_fits_the_limit() -> None:
-        chat: Final = borrowing_rig.gateway.client.post(
-            "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {key}"},
-            json={
-                "model": SAMPLING_MODEL,
-                "messages": [{"role": "user", "content": "after the timeout"}],
-                "max_tokens": CHAT_MAX_TOKENS,
-            },
-        )
-        assert chat.status_code == 200, chat.text
 
-    until_asserted(chat_fits_the_limit, seconds=20)
+@pytest.mark.parametrize("cap", (None, 2), ids=("no-cap", "cap-2"))
+@pytest.mark.parametrize(
+    ("limit", "blocked_word"),
+    (("team-model-tpm", CONFIG_BLOCKED_WORD), ("key-model-tpm", RUNTIME_BLOCKED_WORD)),
+    ids=("team-model-tpm", "key-model-tpm"),
+)
+def test_sampling_blocked_by_a_guardrail_gives_back_its_reserved_tokens(
+    borrowing_rig: SamplingRig, borrowing_scenario: Scenario, limit: str, blocked_word: str, cap: int | None
+) -> None:
+    key: Final = _model_limited_key(borrowing_rig, borrowing_scenario, limit, cap)
+    prompt: Final = f"{blocked_word} {limit} {cap}"
+    borrowing_rig.upstream.drain()
+    blocked: Final = borrowing_rig.sample(key, prompt)
+    assert "Content blocked" in blocked.text, blocked.text
+    assert not any(prompt.encode() in request.body for request in borrowing_rig.upstream.drain()), blocked.text
+    until_asserted(lambda: _chat_fits_the_limit(borrowing_rig, key), seconds=20)

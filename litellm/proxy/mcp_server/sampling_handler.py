@@ -1132,7 +1132,16 @@ async def _run_guardrails_and_call_llm(
         return await _AcompletionCall(fn=litellm.acompletion).fn(**completion_kwargs)
 
 
-async def _releasing_holds_if_cancelled(
+async def _release_holds(
+    request_data: Mapping[str, object], failure: Exception, user_api_key_auth: "UserAPIKeyAuth"
+) -> None:
+    from litellm.proxy.common_request_processing import release_pre_call_hold
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    await release_pre_call_hold(proxy_logging_obj, request_data, failure, user_api_key_auth)
+
+
+async def _releasing_holds_on_failure(
     sampling: "Awaitable[ModelResponse | CustomStreamWrapper]",
     request_data: Mapping[str, object],
     user_api_key_auth: "UserAPIKeyAuth",
@@ -1140,16 +1149,15 @@ async def _releasing_holds_if_cancelled(
     try:
         return await sampling
     except asyncio.CancelledError:
-        from litellm.proxy.common_request_processing import release_pre_call_hold
-        from litellm.proxy.proxy_server import proxy_logging_obj
-
         with anyio.CancelScope(shield=True):
-            await release_pre_call_hold(
-                proxy_logging_obj,
+            await _release_holds(
                 request_data,
                 HTTPException(status_code=499, detail="MCP sampling was cancelled before it finished"),
                 user_api_key_auth,
             )
+        raise
+    except Exception as failure:
+        await _release_holds(request_data, failure, user_api_key_auth)
         raise
 
 
@@ -1242,7 +1250,7 @@ async def handle_sampling_create_message(
 
         with borrowing_request_slot(slot_lender):
             response: Final = require_attributes(
-                await _releasing_holds_if_cancelled(
+                await _releasing_holds_on_failure(
                     _run_guardrails_and_call_llm(
                         completion_kwargs=completion_kwargs, user_api_key_auth=user_api_key_auth
                     ),
