@@ -3535,3 +3535,66 @@ def test_url_citation_annotations_keep_provider_keys() -> None:
 )
 def test_json_mode_tool_call_detection_reads_models_and_dicts_alike(tool_calls: list[object], expected: bool) -> None:
     assert should_convert_tool_call_to_json_mode(tool_calls, convert_tool_call_to_json_mode=True) is expected
+
+
+class TestUnparseableSuccessResponse:
+    """A 200 whose body is not a chat completion must surface as a non-retryable, typed error."""
+
+    @staticmethod
+    def _convert(response_object: object) -> None:
+        convert_to_model_response_object(
+            response_object=response_object,  # pyright: ignore[reportArgumentType]  # the bad body is the point
+            model_response_object=ModelResponse(),
+            response_type="completion",
+        )
+
+    def test_html_body_raises_unparseable_response_error(self) -> None:
+        from litellm.exceptions import UnparseableResponseError
+
+        with pytest.raises(UnparseableResponseError) as exc_info:
+            self._convert("<html><body>Bad gateway</body></html>")
+
+        assert exc_info.value.status_code == 200
+        assert "not a JSON object" in exc_info.value.message
+
+    def test_json_without_choices_keeps_status_and_usage(self) -> None:
+        from litellm.exceptions import UnparseableResponseError
+
+        usage: Final = {"prompt_tokens": 10, "completion_tokens": 0, "total_tokens": 10}
+        with pytest.raises(UnparseableResponseError) as exc_info:
+            self._convert({"id": "x", "model": "some-model", "usage": usage})
+
+        assert exc_info.value.status_code == 200
+        assert exc_info.value.usage == usage
+        assert "no 'choices'" in exc_info.value.message
+
+    @pytest.mark.parametrize("response_object", [[{"id": "x"}], 7, 1.5, True], ids=["list", "int", "float", "bool"])
+    def test_non_object_body_raises_unparseable_response_error(self, response_object: object) -> None:
+        from litellm.exceptions import UnparseableResponseError
+
+        with pytest.raises(UnparseableResponseError) as exc_info:
+            self._convert(response_object)
+
+        assert exc_info.value.status_code == 200
+        assert "not a JSON object" in exc_info.value.message
+
+    @pytest.mark.parametrize(
+        "response_object",
+        [
+            "<html>oops</html>",
+            {"id": "x", "usage": {"total_tokens": 1}},
+            [{"id": "x"}],
+            7,
+            1.5,
+            True,
+        ],
+        ids=["html", "no_choices", "list", "int", "float", "bool"],
+    )
+    def test_error_is_not_retried(self, response_object: object) -> None:
+        from litellm.exceptions import UnparseableResponseError
+        from litellm.utils import should_retry
+
+        with pytest.raises(UnparseableResponseError) as exc_info:
+            self._convert(response_object)
+
+        assert not should_retry(exc_info.value.status_code)
