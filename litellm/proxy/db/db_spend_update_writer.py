@@ -910,6 +910,7 @@ class DBSpendUpdateWriter:
         self.session_spend_totals: Final = session_spend_totals
         self.accounting_storage_checks = Cadence(accounting_clock)
         self.accounting_delay_alerts = Cadence(accounting_clock)
+        self.expired_applied_checks = Cadence(accounting_clock)
         self.redis_update_buffer = RedisUpdateBuffer(
             buffer=None if redis_cache is None else TransactionBufferStore(connect(redis_cache).transaction_buffer())
         )

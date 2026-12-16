@@ -83,7 +83,7 @@ class _Ledger:
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if query.startswith("SELECT EXISTS"):
-            return ({"needs_flush": self.pending or self.expired_applied},)
+            return ({"found": self.pending if "'pending'" in query else self.expired_applied},)
         if query.startswith("SELECT delivery_id, attempts"):
             if (
                 not self.pending
@@ -328,10 +328,17 @@ async def test_a_lock_timeout_leaves_the_delivery_for_the_next_flush_instead_of_
 @dataclass
 class _CountedLedger(_Ledger):
     statements: int = 0
+    checks: int = 0
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
         self.statements += 1
+        self.checks += query.startswith("SELECT EXISTS")
         return await super().query(query, *args)
+
+    def contact(self) -> Literal["none", "check", "drain"]:
+        if not self.statements:
+            return "none"
+        return "check" if self.statements == self.checks else "drain"
 
     async def execute(self, query: str, *args: object) -> int:
         self.statements += 1
@@ -867,21 +874,55 @@ async def test_a_flush_only_when_needed_applies_what_is_due_deletes_what_is_past
     )
 
     assert (ledger.pending, ledger.expired_applied, ledger.spend) == (False, False, 0.25 if pending else 0.0)
-    assert (ledger.statements > 1) is (pending or expired_applied), f"sent the database {ledger.statements} statements"
+    assert ledger.contact() == ("drain" if pending or expired_applied else "check")
+
+
+@dataclass
+class _Clock:
+    now: float = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.mark.asyncio
+async def test_a_flush_only_when_needed_looks_for_due_deliveries_each_time_and_for_expired_applied_rows_hourly() -> None:
+    clock: Final = _Clock()
+    writer: Final = DBSpendUpdateWriter(accounting_clock=clock)
+    logger: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+
+    async def flush_at(seconds: float, *, pending: bool, expired_applied: bool) -> _CountedLedger:
+        clock.now = seconds
+        ledger: Final = _CountedLedger(pending=pending, unavailable=False, expired_applied=expired_applied)
+        await flush_accounting_deliveries(writer, _database_over(ledger), logger, only_when_needed=True)
+        return ledger
+
+    first: Final = await flush_at(0, pending=False, expired_applied=True)
+    within_the_hour: Final = await flush_at(3599, pending=False, expired_applied=True)
+    due_within_the_hour: Final = await flush_at(3599, pending=True, expired_applied=False)
+    an_hour_later: Final = await flush_at(3600, pending=False, expired_applied=True)
+
+    assert (first.expired_applied, within_the_hour.expired_applied, an_hour_later.expired_applied) == (
+        False,
+        True,
+        False,
+    ), "applied rows past retention are looked for on the first flush and then once an hour"
+    assert within_the_hour.contact() == "check"
+    assert (due_within_the_hour.pending, due_within_the_hour.spend) == (False, 0.25)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("startup", "live", "on_shutdown", "pending", "applied", "statements"),
+    ("startup", "live", "on_shutdown", "pending", "applied", "contact"),
     [
-        ({}, {}, False, True, True, 2),
-        ({}, {}, True, True, False, 0),
-        ({"use_spend_logs_ledger": True}, {"use_spend_logs_ledger": True}, True, True, True, 2),
-        ({}, {}, False, False, False, 1),
-        ({"use_spend_logs_ledger": False}, {"use_spend_logs_ledger": False}, False, True, False, 0),
-        ({}, {"use_spend_logs_ledger": False}, False, True, False, 0),
-        ({"use_spend_logs_ledger": "false"}, {"use_spend_logs_ledger": "false"}, False, True, False, 0),
-        ({}, {"use_spend_logs_ledger": True}, False, True, True, 2),
+        ({}, {}, False, True, True, "drain"),
+        ({}, {}, True, True, False, "none"),
+        ({"use_spend_logs_ledger": True}, {"use_spend_logs_ledger": True}, True, True, True, "drain"),
+        ({}, {}, False, False, False, "check"),
+        ({"use_spend_logs_ledger": False}, {"use_spend_logs_ledger": False}, False, True, False, "none"),
+        ({}, {"use_spend_logs_ledger": False}, False, True, False, "none"),
+        ({"use_spend_logs_ledger": "false"}, {"use_spend_logs_ledger": "false"}, False, True, False, "none"),
+        ({}, {"use_spend_logs_ledger": True}, False, True, True, "drain"),
     ],
     ids=[
         "unset",
@@ -901,7 +942,7 @@ async def test_a_pod_applies_a_delivery_an_earlier_release_left_unless_the_setti
     on_shutdown: bool,
     pending: bool,
     applied: bool,
-    statements: int,
+    contact: Literal["none", "check", "drain"],
 ) -> None:
     from litellm.proxy import proxy_server
 
@@ -918,10 +959,10 @@ async def test_a_pod_applies_a_delivery_an_earlier_release_left_unless_the_setti
     finally:
         forget_startup_setting()
 
-    assert (ledger.pending, ledger.spend, min(ledger.statements, 2)) == (
+    assert (ledger.pending, ledger.spend, ledger.contact()) == (
         pending and not applied,
         0.25 if applied else 0.0,
-        statements,
+        contact,
     ), f"sent the database {ledger.statements} statements"
 
 

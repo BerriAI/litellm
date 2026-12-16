@@ -3,6 +3,8 @@ from typing import Final
 
 from pydantic import TypeAdapter, ValidationError
 
+from litellm._logging import verbose_proxy_logger
+
 
 class _StartupSetting:
     __slots__ = ("captured", "is_captured")
@@ -21,6 +23,13 @@ def _written_in(settings: Mapping[str, object]) -> bool | None:
 
 
 def capture_spend_logs_ledger_setting(settings: Mapping[str, object]) -> Callable[[], None]:
+    written: Final = settings.get("use_spend_logs_ledger")
+    if written is not None and not isinstance(written, bool):
+        verbose_proxy_logger.warning(
+            "general_settings.use_spend_logs_ledger is %r instead of true or false. It is read as false when it "
+            "parses as false, and as unset otherwise",
+            written,
+        )
     _STARTUP.captured = _written_in(settings)
     _STARTUP.is_captured = True
 

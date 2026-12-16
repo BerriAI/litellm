@@ -145,10 +145,13 @@ FROM "LiteLLM_SpendLogDelivery"
 WHERE state IN ('pending', 'parked')"""
 _EXPIRED_APPLIED: Final = """state = 'applied' AND NOT is_batch
     AND applied_at < (NOW() AT TIME ZONE 'UTC') - make_interval(days => $1::integer)"""
-_NEEDS_FLUSH: Final = f"""SELECT EXISTS (
+_DUE_DELIVERY_EXISTS: Final = """SELECT EXISTS (
     SELECT 1 FROM "LiteLLM_SpendLogDelivery" WHERE state = 'pending' AND next_attempt_at <= (NOW() AT TIME ZONE 'UTC')
-) OR EXISTS (SELECT 1 FROM "LiteLLM_SpendLogDelivery" WHERE {_EXPIRED_APPLIED}) AS needs_flush"""
-_NEEDS_FLUSH_ROWS: Final = TypeAdapter(tuple[dict[str, bool], ...])
+) AS found"""
+_EXPIRED_APPLIED_EXISTS: Final = (
+    f"""SELECT EXISTS (SELECT 1 FROM "LiteLLM_SpendLogDelivery" WHERE {_EXPIRED_APPLIED}) AS found"""
+)
+_EXISTS_ROWS: Final = TypeAdapter(tuple[dict[str, bool], ...])
 _STORAGE: Final = """SELECT (SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery" WHERE is_batch) AS batch_count,
     pg_total_relation_size('"LiteLLM_SpendLogDelivery"') AS table_bytes"""
 _UNDECODABLE: Final = """UPDATE "LiteLLM_SpendLogDelivery"
@@ -345,11 +348,15 @@ class AccountingDeliveryRepository:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             return DeliveryBacklog.model_validate((await transaction.query_raw(_BACKLOG))[0])
 
-    async def needs_flush(self, *, retention_days: int) -> bool:
+    async def has_due_delivery(self) -> bool:
+        return await self._exists(_DUE_DELIVERY_EXISTS)
+
+    async def has_expired_applied(self, *, retention_days: int) -> bool:
+        return await self._exists(_EXPIRED_APPLIED_EXISTS, retention_days)
+
+    async def _exists(self, query: str, *args: object) -> bool:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
-            return _NEEDS_FLUSH_ROWS.validate_python(await transaction.query_raw(_NEEDS_FLUSH, retention_days))[0][
-                "needs_flush"
-            ]
+            return _EXISTS_ROWS.validate_python(await transaction.query_raw(query, *args))[0]["found"]
 
     async def storage(self) -> DeliveryStorage:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:

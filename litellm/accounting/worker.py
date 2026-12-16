@@ -43,6 +43,7 @@ class _AccountingAlerts(Protocol):
 _JOB: Final = "accounting_delivery"
 _RETRY_RESERVE_SECONDS: Final = 5.0
 _HARD_STOP_MARGIN_SECONDS: Final = 5.0
+_EXPIRED_APPLIED_CHECK_SECONDS: Final = 3600.0
 
 
 def _filled(result: DeliveryBatchResult[object], batch_size: int) -> bool:
@@ -68,6 +69,15 @@ def _applies_deliveries() -> bool:
 
 def _retention_days() -> int:
     return int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_RETENTION_DAYS", "1"))
+
+
+async def _needs_flush(writer: "DBSpendUpdateWriter", repository: AccountingDeliveryRepository) -> bool:
+    """A pod that does not drain every flush looks for a due delivery each time, and for applied rows past retention
+    once an hour, since that query reads the whole table until the background index build has run."""
+    return await repository.has_due_delivery() or (
+        writer.expired_applied_checks.due(_EXPIRED_APPLIED_CHECK_SECONDS)
+        and await repository.has_expired_applied(retention_days=_retention_days())
+    )
 
 
 def _drain_seconds() -> float:
@@ -100,7 +110,7 @@ async def flush_accounting_deliveries(
         clock=time.monotonic,
         drain_deadline=deadline,
     )
-    if only_when_needed and not await repository.needs_flush(retention_days=_retention_days()):
+    if only_when_needed and not await _needs_flush(writer, repository):
         return
     try:
         await asyncio.wait_for(
