@@ -579,10 +579,6 @@ impl<'a, C: RouterCache> Health<'a, C> {
             .pod
             .as_deref()
             .filter(|_| !shared_by_every_pod(failure.kind));
-        let live_sibling = match pod {
-            Some(pod) => self.has_live_sibling(pod).await?,
-            None => false,
-        };
         let pod_shape = GroupShape {
             single_deployment: false,
             batch_calls_only: false,
@@ -608,7 +604,7 @@ impl<'a, C: RouterCache> Health<'a, C> {
         let deployment_cools = self
             .rule_cools(&deployment_rule, &deployment.id, fails)
             .await?
-            && !live_sibling;
+            && !self.has_live_sibling(pod, &deployment.id).await?;
         let pod_cools = match (pod, &pod_rule) {
             (Some(pod), Some(rule)) if !deployment_cools => {
                 self.rule_cools(rule, &pod.id, fails).await?
@@ -648,12 +644,30 @@ impl<'a, C: RouterCache> Health<'a, C> {
         })
     }
 
-    async fn has_live_sibling(&self, pod: &FailedPod) -> Result<bool, Error> {
-        if pod.siblings.is_empty() {
+    /// Another pod can still serve the deployment: one not cooling, unless this minute the
+    /// deployment answered nothing and that pod failed too.
+    async fn has_live_sibling(
+        &self,
+        pod: Option<&FailedPod>,
+        deployment_id: &str,
+    ) -> Result<bool, Error> {
+        let Some(pod) = pod.filter(|pod| !pod.siblings.is_empty()) else {
             return Ok(false);
-        }
+        };
         let cooling = self.active_cooldowns(&pod.siblings).await?;
-        Ok(cooling.len() < pod.siblings.len())
+        let mut uncooled = pod
+            .siblings
+            .iter()
+            .filter(|sibling| !cooling.iter().any(|(id, _)| id == *sibling));
+        if self.outcomes_this_minute(deployment_id).await?.successes > 0 {
+            return Ok(uncooled.next().is_some());
+        }
+        for sibling in uncooled {
+            if self.outcomes_this_minute(sibling).await?.fails == 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Count a success, and the tokens and request against the deployment's per-minute usage
@@ -1469,6 +1483,7 @@ mod tests {
         let deployment =
             Deployment::from_spec(deployment("a", serde_json::json!({"allowed_fails": 1})))
                 .unwrap();
+        health.count_success("a").await.unwrap();
         let fail = |failure: AttemptError| {
             let (health, deployment) = (&health, &deployment);
             async move {
@@ -1491,6 +1506,50 @@ mod tests {
                 Some(Cooled::Pod(SIBLING.into(), cooldown)),
                 Some(Cooled::Deployment(cooldown))
             )
+        );
+    }
+
+    const THIRD_POD: &str = "kubernetes_pod:vllm:8000:10.0.0.5";
+
+    #[rstest]
+    #[case::another_pod_not_yet_tried(&[SIBLING], 0, false)]
+    #[case::every_other_pod_failed(&[SIBLING, THIRD_POD], 0, true)]
+    #[case::every_other_pod_failed_but_one_answered_earlier(&[SIBLING, THIRD_POD], 1, false)]
+    #[tokio::test]
+    async fn a_pod_failure_cools_the_deployment_once_every_pod_failed_and_none_answered(
+        #[case] failed_siblings: &[&str],
+        #[case] deployment_successes: u32,
+        #[case] deployment_cooled: bool,
+    ) {
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
+        let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
+        for _ in 0..deployment_successes {
+            health.count_success("a").await.unwrap();
+        }
+        for sibling in failed_siblings {
+            health.count_failure(sibling).await.unwrap();
+        }
+
+        let cooled = health
+            .record_failure(
+                &defaults(),
+                &deployment,
+                AMONG_OTHERS,
+                None,
+                &pod_failure(FailureKind::RateLimit, 429, &[SIBLING, THIRD_POD]),
+            )
+            .await
+            .unwrap();
+
+        let cooldown = defaults().cooldown_time;
+        assert_eq!(
+            cooled,
+            Some(if deployment_cooled {
+                Cooled::Deployment(cooldown)
+            } else {
+                Cooled::Pod(POD.into(), cooldown)
+            })
         );
     }
 
