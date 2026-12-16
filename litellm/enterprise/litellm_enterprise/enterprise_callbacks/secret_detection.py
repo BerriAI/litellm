@@ -68,7 +68,15 @@ _T = TypeVar("_T")
 
 async def _run_scan(scan: Callable[[], _T]) -> _T:
     context: Final = contextvars.copy_context()
-    return await asyncio.get_running_loop().run_in_executor(_scan_executor, context.run, scan)
+    scanning: Final = asyncio.get_running_loop().run_in_executor(_scan_executor, context.run, scan)
+    try:
+        return await asyncio.shield(scanning)
+    except asyncio.CancelledError:
+        # A cancelled request is still logged, so its redaction has to finish before the cancellation surfaces.
+        while not scanning.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                _ = await asyncio.wait((scanning,))
+        raise
 
 
 _custom_plugins_path = "file://" + os.path.join(

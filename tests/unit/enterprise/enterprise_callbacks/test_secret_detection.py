@@ -1308,6 +1308,35 @@ async def test_a_slow_scan_leaves_the_event_loop_free_for_other_requests(
     assert _recorded(data)["masked_entity_count"] == {"AWS Access Key": 1}
 
 
+@pytest.mark.asyncio
+async def test_a_request_cancelled_mid_scan_is_redacted_before_the_cancellation_surfaces(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    scan_started: Final = threading.Event()
+    release_scan: Final = threading.Event()
+
+    def slow_scan(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        scan_started.set()
+        release_scan.wait(timeout=2)
+        return frozenset({(AWS_KEY, "AWS Access Key")})
+
+    monkeypatch.setattr(secret_detection, "_scan_lines", slow_scan)
+    data: Final = {"messages": [{"role": "user", "content": f"my key is {AWS_KEY}"}], "metadata": {}}
+    request: Final = asyncio.create_task(
+        _guardrail().async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type="completion"
+        )
+    )
+    await asyncio.to_thread(scan_started.wait, 2)
+    request.cancel()
+    asyncio.get_running_loop().call_later(0.05, release_scan.set)
+
+    with pytest.raises(asyncio.CancelledError):
+        await request
+
+    assert data["messages"][0]["content"] == "my key is [REDACTED]"
+
+
 def test_proxied_traffic_stays_on_native_hooks():
     """Implementing apply_guardrail must not reroute proxied requests onto the
     unified path: that path skips ``should_run_check`` (per-key opt-out) and
