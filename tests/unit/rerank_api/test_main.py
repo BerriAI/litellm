@@ -18,6 +18,7 @@ from litellm.caching.caching import Cache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.rerank import RerankResponse
+from litellm.utils import ProviderConfigManager
 
 MARKER_QUERY = "MARKER_QUERY_do_not_log_at_info"
 MARKER_DOC = "MARKER_DOC_sensitive_customer_text"
@@ -833,20 +834,25 @@ def test_nvidia_nim_rerank_callbacks_receive_request_params_without_the_provider
     assert recorder.optional_params == {"pre_call": expected_params, event: expected_params}, recorder.optional_params
 
 
+@pytest.mark.parametrize("credentials_param", ["vertex_credentials", "vertex_ai_credentials"])
 def test_vertex_ai_rerank_callbacks_receive_request_params_without_vertex_credentials(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, credentials_param: str
 ) -> None:
-    from litellm.llms.vertex_ai.rerank.transformation import VertexAIRerankConfig
-
     recorder: Final = _RerankCallbackParamsRecorder()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
     credentials_seen_by_google_auth: Final[list[object]] = []
 
-    def google_auth(self: object, credentials: object, project_id: object, custom_llm_provider: str) -> tuple[str, str]:
+    def google_auth(credentials: object, project_id: object, custom_llm_provider: str) -> tuple[str, str]:
         credentials_seen_by_google_auth.append(credentials)
         return "access-token", str(project_id)
 
-    monkeypatch.setattr(VertexAIRerankConfig, "_ensure_access_token", google_auth)
+    vertex_config: Final = ProviderConfigManager.get_provider_rerank_config(
+        model="semantic-ranker-default@latest",
+        provider=litellm.LlmProviders.VERTEX_AI,
+        api_base=None,
+        present_version_params=[],
+    )
+    monkeypatch.setattr(vertex_config, "_ensure_access_token", google_auth)
     respx_mock.post(
         "https://discoveryengine.googleapis.com/v1/projects/rerank-project/locations/global/rankingConfigs/default_ranking_config:rank"
     ).return_value = httpx.Response(500, json={"error": {"message": "provider failed"}})
@@ -858,8 +864,8 @@ def test_vertex_ai_rerank_callbacks_receive_request_params_without_vertex_creden
             query="hello",
             documents=["hello", "world"],
             top_n=1,
-            vertex_credentials=vertex_credentials,
             vertex_project="rerank-project",
+            **{credentials_param: vertex_credentials},
         )
 
     expected_params: Final = {"query": "hello", "documents": ["hello", "world"], "top_n": 1, "return_documents": True}

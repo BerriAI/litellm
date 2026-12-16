@@ -1,6 +1,6 @@
 import asyncio
 import contextvars
-from collections.abc import Awaitable, Coroutine
+from collections.abc import Awaitable, Coroutine, Mapping
 from functools import partial
 from typing import Final, Literal
 
@@ -9,6 +9,7 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of
 from litellm.litellm_core_utils.core_helpers import require_attributes, str_param, unpackable_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
+from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
 from litellm.llms.bedrock.rerank.handler import BedrockRerankHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
@@ -27,7 +28,17 @@ _PROVIDERS_RESOLVING_THEIR_OWN_RERANK_BASE: Final = (
     litellm.LlmProviders.QWEN_AI_PLATFORM,
 )
 
-_PARAMS_KEPT_OUT_OF_LOGGING: Final = frozenset((*all_litellm_params, *GenericLiteLLMParams.model_fields))
+_LITELLM_CALL_SETTINGS: Final = frozenset((*all_litellm_params, *GenericLiteLLMParams.model_fields))
+_CREDENTIAL_NAMES: Final = SensitiveDataMasker()
+
+
+def _params_safe_to_log(optional_rerank_params: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        name: value
+        for name, value in optional_rerank_params.items()
+        if name not in _LITELLM_CALL_SETTINGS and not _CREDENTIAL_NAMES.is_sensitive_key(name)
+    }
+
 
 ####### ENVIRONMENT VARIABLES ###################
 # Initialize any necessary instances or variables here
@@ -202,9 +213,7 @@ def rerank(
             instruction=instruction,
             non_default_params=kwargs,
         )
-        logged_rerank_params: Final = {
-            name: value for name, value in optional_rerank_params.items() if name not in _PARAMS_KEPT_OUT_OF_LOGGING
-        }
+        logged_rerank_params: Final = _params_safe_to_log(optional_rerank_params)
         verbose_logger.debug("optional_rerank_params: %s", logged_rerank_params)
         if isinstance(optional_params.timeout, str):
             optional_params.timeout = float(optional_params.timeout)
@@ -227,7 +236,7 @@ def rerank(
             kwargs=kwargs,
             model=model,
             user=user,
-            optional_params=logged_rerank_params,
+            optional_params=dict(logged_rerank_params),
             litellm_params=dict(rerank_litellm_params),
             custom_llm_provider=_custom_llm_provider,
         )
