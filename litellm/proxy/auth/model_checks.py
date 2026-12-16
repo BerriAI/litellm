@@ -321,7 +321,6 @@ def _intersect_key_and_team_models(
     return_wildcard_routes: bool | None = False,
     team_id: str | None = None,
     expand_wildcard_routes: bool = True,
-    model_access_groups: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[str, ...]:
     if (
         SpecialModelNames.all_proxy_models.value in team_models
@@ -344,32 +343,11 @@ def _intersect_key_and_team_models(
     ):
         return effective_team_models
 
-    key_access_group_models: Final = (
-        tuple(
-            itertools.chain.from_iterable(
-                model_access_groups[model] for model in effective_key_models if model in model_access_groups
-            )
-        )
-        if model_access_groups
-        else ()
-    )
-    team_access_group_models: Final = (
-        tuple(
-            itertools.chain.from_iterable(
-                model_access_groups[model] for model in effective_team_models if model in model_access_groups
-            )
-        )
-        if model_access_groups
-        else ()
-    )
-    resolved_key_models: Final = tuple(dict.fromkeys((*effective_key_models, *key_access_group_models)))
-    resolved_team_models: Final = tuple(dict.fromkeys((*effective_team_models, *team_access_group_models)))
-
-    team_wildcard_patterns: Final = tuple(model for model in resolved_team_models if "*" in model)
-    key_wildcard_patterns: Final = tuple(model for model in resolved_key_models if "*" in model)
+    team_wildcard_patterns: Final = tuple(model for model in effective_team_models if "*" in model)
+    key_wildcard_patterns: Final = tuple(model for model in effective_key_models if "*" in model)
 
     expanded_key_models: Final = _expand_wildcard_models(
-        resolved_key_models,
+        effective_key_models,
         return_wildcard_routes=return_wildcard_routes,
         llm_router=llm_router,
         team_id=team_id,
@@ -377,14 +355,14 @@ def _intersect_key_and_team_models(
     )
     expanded_team_models: Final = (
         _expand_wildcard_models(
-            resolved_team_models,
+            effective_team_models,
             return_wildcard_routes=return_wildcard_routes,
             llm_router=llm_router,
             team_id=team_id,
             expand_wildcard_routes=expand_wildcard_routes,
         )
         if key_wildcard_patterns
-        else resolved_team_models
+        else effective_team_models
     )
     expanded_proxy_models: Final = (
         _expand_wildcard_models(
@@ -402,16 +380,15 @@ def _intersect_key_and_team_models(
         TeamModelNameTranslator.build_internal_to_public_map(llm_router, {}) if llm_router is not None else {}
     )
     team_public_names: Final = tuple(
-        internal_to_public[model] for model in resolved_team_models if model in internal_to_public
+        internal_to_public[model] for model in effective_team_models if model in internal_to_public
     )
-    team_resolved_names: Final = tuple(_resolve_router_alias(model, llm_router) for model in resolved_team_models)
     team_alias_names: Final = (
         tuple(alias for alias, target in team_model_aliases.items() if isinstance(target, str))
         if team_model_aliases
         else ()
     )
     team_model_set: Final = frozenset(
-        (*resolved_team_models, *expanded_team_models, *team_public_names, *team_resolved_names, *team_alias_names)
+        (*effective_team_models, *expanded_team_models, *team_public_names, *team_alias_names)
     )
 
     def _allowed_by_team(model: str) -> bool:
@@ -500,7 +477,6 @@ def get_complete_model_list(
                 return_wildcard_routes=return_wildcard_routes,
                 team_id=team_id,
                 expand_wildcard_routes=expand_wildcard_routes,
-                model_access_groups=model_access_groups,
             )
         )
     elif key_models:

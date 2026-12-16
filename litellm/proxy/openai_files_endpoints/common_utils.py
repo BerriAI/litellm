@@ -1004,12 +1004,13 @@ def _accessible_provider_credentials(
 ) -> Mapping[str, object] | None:
     from litellm.proxy._types import SpecialModelNames
     from litellm.proxy.auth.auth_checks import is_model_allowed_by_pattern
-    from litellm.proxy.auth.model_checks import get_complete_model_list
+    from litellm.proxy.auth.model_checks import get_complete_model_list, get_team_models
 
     team_id: Final = user_api_key_dict.team_id
-    team_models: Final = user_api_key_dict.team_models or []
+    team_models: Final = list(user_api_key_dict.team_models or [])
     registry: Final = llm_router.registry()
     proxy_model_list: Final = registry.names(team_id=team_id)
+    access_groups: Final = registry.access_groups()
 
     # The key's effective allowlist (sentinels and access groups already
     # expanded by get_key_models) wins when set; otherwise the team's allowlist
@@ -1019,7 +1020,16 @@ def _accessible_provider_credentials(
     # restricted allowlist (e.g. anthropic only) therefore never resolves
     # another provider's key.
     grants_all_models: Final = SpecialModelNames.all_proxy_models.value in team_models
-    effective_team_models: Final = [] if grants_all_models else team_models
+    effective_team_models: Final = (
+        []
+        if grants_all_models or not team_models
+        else get_team_models(
+            team_models=team_models,
+            proxy_model_list=proxy_model_list,
+            model_access_groups=access_groups,
+            include_model_access_groups=True,
+        )
+    )
 
     granted_models: Final = get_complete_model_list(
         key_models=list(_key_model_allowlist(llm_router, user_api_key_dict)),
@@ -1029,7 +1039,7 @@ def _accessible_provider_credentials(
         infer_model_from_keys=False,
         return_wildcard_routes=True,
         llm_router=llm_router,
-        model_access_groups=registry.access_groups(),
+        model_access_groups=access_groups,
         include_model_access_groups=True,
         team_id=team_id,
         expand_wildcard_routes=False,

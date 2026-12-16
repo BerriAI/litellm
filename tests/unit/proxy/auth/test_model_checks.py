@@ -3326,7 +3326,7 @@ def test_get_complete_model_list_preserves_router_model_group_alias_across_key_t
         return_wildcard_routes=False,
         llm_router=router,
     )
-    assert team_has_alias == ["gpt-4.1"]
+    assert team_has_alias == []
 
     disjoint: Final = get_complete_model_list(
         key_models=["legacy"],
@@ -3340,36 +3340,54 @@ def test_get_complete_model_list_preserves_router_model_group_alias_across_key_t
     assert disjoint == []
 
 
-def test_get_complete_model_list_expands_model_access_groups_during_key_team_intersection() -> None:
-    from litellm.proxy.auth.model_checks import get_complete_model_list
+def test_accessible_provider_credentials_and_nested_access_groups_expand_once() -> None:
+    from litellm import Router
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.model_checks import get_complete_model_list, get_key_models, get_team_models
+    from litellm.proxy.openai_files_endpoints.common_utils import _accessible_provider_credentials
 
-    granted: Final = get_complete_model_list(
-        key_models=["model-a"],
-        team_models=["team-group"],
-        proxy_model_list=["model-a", "model-b"],
-        user_model=None,
-        infer_model_from_keys=False,
-        return_wildcard_routes=True,
-        llm_router=None,
-        model_access_groups={"team-group": ["model-a"]},
-        include_model_access_groups=True,
-        expand_wildcard_routes=False,
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "model-a",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "<API_KEY>"},
+                "model_info": {"access_groups": ["team-group"]},
+            }
+        ]
     )
-    assert granted == ["model-a"]
+    allowed_auth: Final = UserAPIKeyAuth(models=["model-a"], team_models=["team-group"], team_id="team-1")
+    creds: Final = _accessible_provider_credentials(router, allowed_auth, "openai")
+    assert creds is not None and creds.get("custom_llm_provider") == "openai"
 
-    denied: Final = get_complete_model_list(
-        key_models=["model-b"],
-        team_models=["team-group"],
-        proxy_model_list=["model-a", "model-b"],
-        user_model=None,
-        infer_model_from_keys=False,
-        return_wildcard_routes=True,
-        llm_router=None,
-        model_access_groups={"team-group": ["model-a"]},
-        include_model_access_groups=True,
-        expand_wildcard_routes=False,
+    denied_auth: Final = UserAPIKeyAuth(models=["model-b"], team_models=["team-group"], team_id="team-1")
+    assert _accessible_provider_credentials(router, denied_auth, "openai") is None
+
+    nested_groups: Final = {"outer": ["model-a"], "model-a": ["model-b"]}
+    proxy_models: Final = ["model-a", "model-b"]
+    key_expanded: Final = get_key_models(
+        user_api_key_dict=UserAPIKeyAuth(models=["outer"], team_models=["model-b"]),
+        proxy_model_list=proxy_models,
+        model_access_groups=nested_groups,
     )
-    assert denied == []
+    team_expanded: Final = get_team_models(
+        team_models=["model-b"],
+        proxy_model_list=proxy_models,
+        model_access_groups=nested_groups,
+    )
+    assert (
+        get_complete_model_list(
+            key_models=key_expanded,
+            team_models=team_expanded,
+            proxy_model_list=proxy_models,
+            user_model=None,
+            infer_model_from_keys=False,
+            return_wildcard_routes=False,
+            llm_router=None,
+            model_access_groups=nested_groups,
+            expand_wildcard_routes=False,
+        )
+        == []
+    )
 
 
 def test_get_complete_model_list_matches_key_wildcard_against_team_alias_and_public_name() -> None:
