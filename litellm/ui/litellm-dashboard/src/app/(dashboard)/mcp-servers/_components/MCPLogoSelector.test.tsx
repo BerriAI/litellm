@@ -17,9 +17,14 @@ describe("MCPLogoSelector", () => {
     const drawImage = vi.fn();
     const url = "data:image/png;base64,aWNvbg==";
     vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue(bitmap));
-    const context = { drawImage } as unknown as CanvasRenderingContext2D;
-    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(context);
-    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue(url);
+    const createElement = document.createElement.bind(document);
+    const canvas = Object.assign(createElement("canvas"), {
+      getContext: () => ({ drawImage }),
+      toDataURL: () => url,
+    });
+    vi.spyOn(document, "createElement").mockImplementation((tagName, options) =>
+      tagName === "canvas" ? canvas : createElement(tagName, options),
+    );
     const { rerender } = render(<MCPLogoSelector onChange={onChange} />);
     await user.upload(screen.getByLabelText("Upload image"), new File(["icon"], "icon.jpg", { type: "image/jpeg" }));
     expect(drawImage).toHaveBeenCalledWith(bitmap, 0, 0, 64, 32);
