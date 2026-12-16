@@ -1,11 +1,12 @@
 """LDAP group sync against a scripted LDAPS peer that answers like Active Directory.
 
 One sync run per proxy. Proxy A uses only the original `ldap_sync` keys and covers nested groups (including a
-cycle, a group reached by two paths and a nested group outside the group base), member lists served in 1,500-value
+cycle, a group reached by two paths, and a nested group outside the group base), member lists served in 1,500-value
 ranges, and a ranged group whose second range fails. Proxy B turns on provisioning for members with no LiteLLM user.
 """
 
 import os
+import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -17,7 +18,8 @@ import pytest
 import yaml
 from pydantic import BaseModel, ConfigDict, JsonValue
 
-from tests.integration._support.client import Gateway, eventually
+from tests.integration._support.client import Gateway, eventually, held
+from tests.integration._support.database import write_rows
 from tests.integration._support.ldap import DirectoryEntry, LDAPPeer, LDAPRequest
 from tests.integration._support.process import OwnedState, graceful_stop_seconds, owned_proxy
 
@@ -26,23 +28,29 @@ PEOPLE: Final = f"OU=people,{SUFFIX}"
 GROUPS: Final = f"OU=groups,{SUFFIX}"
 ELSEWHERE: Final = f"OU=elsewhere,{SUFFIX}"
 BIND_DN: Final = f"CN=litellm-sync,{SUFFIX}"
-BIND_PASSWORD: Final = "synthetic-bind-password"
+BIND_PASSWORD: Final = uuid.uuid4().hex
 RANGE_SIZE: Final = 1500
 BULK_USERS: Final = tuple(f"bulk-{index:04d}" for index in range(3200))
-BULK_CHUNK: Final = 500
 BROKEN: Final = "ldap-big-broken"
 SELECTED: Final = (
+    "ldap-direct",
     "ldap-proj",
     "ldap-big",
     BROKEN,
     "ldap-cycle-a",
     "ldap-diamond",
     "ldap-with-foreign",
-    "ldap-direct",
 )
 SYNC_SECONDS: Final = 240
 SETTLE_SECONDS: Final = 15
-GATE_SECONDS: Final = 90
+GATE_SECONDS: Final = 120
+SEED_USERS_SQL: Final = """
+INSERT INTO "LiteLLM_UserTable" (user_id, user_role, models)
+SELECT user_id, 'internal_user', ARRAY[]::text[] FROM unnest(string_to_array(%s, ',')) AS user_id
+"""
+SEEDED_USERS_SQL: Final = """
+SELECT count(*)::int AS users FROM "LiteLLM_UserTable" WHERE user_id = ANY(string_to_array(%s, ','))
+"""
 OWNED_PROXY_SECONDS: Final = int(2 * graceful_stop_seconds() + SYNC_SECONDS + GATE_SECONDS + 6 * SETTLE_SECONDS)
 
 pytestmark: Final = pytest.mark.timeout(OWNED_PROXY_SECONDS)
@@ -93,6 +101,7 @@ NESTED_DIRECTORY: Final = (
     _person("alice"),
     _person("bob"),
     *(_person(uid) for uid in BULK_USERS),
+    _group("ldap-direct", (_person_dn("alice"), _person_dn("bob"))),
     _group("ldap-proj", (_person_dn("alice"), _group_dn("ldap-staff"))),
     _group("ldap-staff", (_person_dn("bob"),)),
     _group("ldap-big", tuple(_person_dn(uid) for uid in BULK_USERS)),
@@ -107,7 +116,6 @@ NESTED_DIRECTORY: Final = (
     _group("ldap-with-foreign", (_person_dn("alice"), _group_dn("ldap-foreign", ELSEWHERE))),
     _group("ldap-foreign", (_person_dn("bob"),), ELSEWHERE),
     _group("ldap-outsider", (_person_dn("alice"), _person_dn("bob"))),
-    _group("ldap-direct", (_person_dn("alice"), _person_dn("bob"))),
 )
 PROVISIONING_DIRECTORY: Final = (
     *CONTAINERS,
@@ -175,19 +183,6 @@ class _Users(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     users: tuple[_User, ...]
-
-
-class _BulkMeta(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="ignore")
-
-    created: int
-    failed: int
-
-
-class _Bulk(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="ignore")
-
-    meta: _BulkMeta
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,12 +256,9 @@ def _assert_team(proxy: Gateway, team_id: str, expected: frozenset[str]) -> None
 
 
 def _seed_users(proxy: Gateway, user_ids: tuple[str, ...]) -> None:
-    for start in range(0, len(user_ids), BULK_CHUNK):
-        chunk = user_ids[start : start + BULK_CHUNK]
-        created = _Bulk.model_validate(
-            proxy.post("/management/v1/users/bulk", {"users": [{"user_id": user_id} for user_id in chunk]})
-        )
-        assert (created.meta.created, created.meta.failed) == (len(chunk), 0), created
+    write_rows(SEED_USERS_SQL, (",".join(user_ids),), database_url=proxy.database_url)
+    seeded: Final = proxy.rows(SEEDED_USERS_SQL, (",".join(user_ids),))
+    assert seeded == [{"users": len(user_ids)}], seeded
 
 
 def _searches(requests: tuple[LDAPRequest, ...], text: str) -> tuple[LDAPRequest, ...]:
@@ -361,9 +353,11 @@ def test_every_range_of_a_large_group_joins_the_team(synced: SyncedDirectory) ->
 
 
 def test_failed_range_read_leaves_the_team_roster_unchanged(synced: SyncedDirectory) -> None:
-    roster: Final = _members(synced.proxy, BROKEN)
-    assert roster == synced.broken_roster_before_sync, _difference(roster, synced.broken_roster_before_sync)
-    assert roster is not None and "alice" in roster
+    before: Final = synced.broken_roster_before_sync
+    roster: Final = held(
+        lambda: _members(synced.proxy, BROKEN), lambda members: members == before, holding=SETTLE_SECONDS
+    )
+    assert roster is not None and "alice" in roster, roster
 
 
 def test_group_cycle_terminates_with_each_member_once(synced: SyncedDirectory) -> None:

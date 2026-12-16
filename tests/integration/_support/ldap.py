@@ -22,21 +22,27 @@ from ldap3.protocol.convert import build_controls_list
 from ldap3.protocol.rfc2696 import RealSearchControlValue, paged_search_control
 from ldap3.protocol.rfc4511 import (
     LDAPDN,
+    And,
     AttributeDescription,
     AttributeValue,
+    Filter,
     LDAPMessage,
     LDAPString,
     MessageID,
+    Not,
+    Or,
     PartialAttribute,
     PartialAttributeList,
     ProtocolOp,
     ResultCode,
+    SearchRequest,
     SearchResultDone,
     SearchResultEntry,
     Vals,
 )
 from ldap3.utils.asn1 import decoder, encode
 from ldap3.utils.dn import parse_dn
+from pyasn1.type.namedtype import NamedType, NamedTypes
 
 from tests.integration._support.async_server import LoopbackServer
 from tests.integration._support.ports import allocate_port
@@ -44,9 +50,38 @@ from tests.integration._support.tls import server_context, write_self_signed_cer
 
 PAGED_RESULTS: Final = "1.2.840.113556.1.4.319"
 SCOPES: Final = MappingProxyType({0: "base", 1: "one", 2: "subtree"})
+FILTER_DEPTH: Final = 8
 
 NormalizedDN: TypeAlias = tuple[tuple[str, str], ...]
 Key = TypeVar("Key")
+
+
+def _replaced(types: NamedTypes, name: str, replacement: object) -> NamedTypes:
+    return NamedTypes(*(NamedType(name, replacement) if named.name == name else named for named in types.namedTypes))
+
+
+# ldap3's Filter holds And()/Or() instances built before their componentType was set, so it cannot decode a nested
+# filter; this rebuilds the recursion to a fixed depth from the same types.
+def _filter_spec(depth: int) -> Filter:
+    if depth == 0:
+        return Filter()
+    inner: Final = _filter_spec(depth - 1)
+    combined: Final = _replaced(
+        _replaced(Filter.componentType, "and", And(componentType=inner)), "or", Or(componentType=inner)
+    )
+    negated: Final = Not(componentType=NamedTypes(NamedType("innerNotFilter", inner)))
+    return Filter(componentType=_replaced(combined, "notFilter", negated))
+
+
+def _request_spec() -> LDAPMessage:
+    search: Final = SearchRequest(
+        componentType=_replaced(SearchRequest.componentType, "filter", _filter_spec(FILTER_DEPTH))
+    )
+    operation: Final = ProtocolOp(componentType=_replaced(ProtocolOp.componentType, "searchRequest", search))
+    return LDAPMessage(componentType=_replaced(LDAPMessage.componentType, "protocolOp", operation))
+
+
+REQUEST_SPEC: Final = _request_spec()
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,8 +332,15 @@ class LDAPPeer:
             self._log.append(request)
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await self._converse(reader, writer)
+        except asyncio.CancelledError:
+            writer.transport.abort()
+            raise
+
+    async def _converse(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         while (data := await _read_message(reader)) is not None:
-            message, _ = decoder.decode(data, asn1Spec=LDAPMessage())
+            message, _ = decoder.decode(data, asn1Spec=REQUEST_SPEC)
             message_id = int(message["messageID"])
             operation = message["protocolOp"].getName()
             component = message["protocolOp"].getComponent()
