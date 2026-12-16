@@ -151,6 +151,16 @@ def send(pipe: TextIO, message: Mapping[str, JsonValue]) -> None:
     pipe.flush()
 
 
+def failure_chain(error: BaseException) -> list[JsonValue]:
+    frames: Final[list[JsonValue]] = [
+        f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}" for frame in extract_tb(error.__traceback__)
+    ]
+    failure: Final[JsonValue] = {"type": type(error).__name__, "frames": frames}
+    if error.__context__ is None:
+        return [failure]
+    return [failure, *failure_chain(error.__context__)]
+
+
 def run(pipe: TextIO) -> None:
     environment: Final = {
         **os.environ,
@@ -196,15 +206,7 @@ def main() -> int:
         try:
             run(pipe)
         except Exception as error:
-            failures: list[JsonValue] = []
-            chain: BaseException | None = error
-            while chain is not None:
-                frames: list[JsonValue] = [
-                    f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"
-                    for frame in extract_tb(chain.__traceback__)
-                ]
-                failures.append({"type": type(chain).__name__, "frames": frames})
-                chain = chain.__context__
+            failures: Final = failure_chain(error)
             send(pipe, {"failure": failures})
             return 1
     return 0
