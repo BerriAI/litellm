@@ -525,8 +525,9 @@ enum Held {
 }
 
 /// A refreshing request reads the stale copy only after its fetch fails, as before the grace existed.
-/// The marker and the copy are read as shared, so a peer serves the keys of the refresh written last, keeps no copy
-/// of the marker past the refresh, and checks refusals against the time the shared copy was taken.
+/// The marker is read as shared, so a peer keeps no copy of it past the refresh. The newer of this process's copy and
+/// the shared one is served, and a refusal ends the grace unless it is older than both, since a refresh that started
+/// earlier but finished later can lower the shared copy time below this process's copy.
 async fn held_copy(
     host: &impl AuthHost,
     cache_key: &str,
@@ -550,9 +551,16 @@ async fn held_copy(
     if !refreshing {
         return Ok(Held::Missing { refreshing });
     }
-    let Some((stale, written_at)) =
-        usable_stale_copy(host, CacheRead::Shared, cache_key, ttl, stale_ttl, now).await?
-    else {
+    let copies = [
+        usable_stale_copy(host, CacheRead::Nearest, cache_key, ttl, stale_ttl, now).await?,
+        usable_stale_copy(host, CacheRead::Shared, cache_key, ttl, stale_ttl, now).await?,
+    ];
+    let newest = copies
+        .iter()
+        .flatten()
+        .max_by(|(_, at), (_, other)| at.total_cmp(other));
+    let oldest_at = copies.iter().flatten().map(|(_, at)| *at).reduce(f64::min);
+    let (Some((stale, _)), Some(copied_at)) = (newest, oldest_at) else {
         return Ok(Held::Missing { refreshing });
     };
     let refused_key = format!("{REFUSED_CACHE_KEY_PREFIX}{cache_key}");
@@ -563,9 +571,9 @@ async fn held_copy(
     if refusals
         .iter()
         .flatten()
-        .all(|at| at.as_f64().is_some_and(|at| at < written_at))
+        .all(|at| at.as_f64().is_some_and(|at| at < copied_at))
     {
-        Ok(Held::Graced(stale))
+        Ok(Held::Graced(stale.clone()))
     } else {
         Ok(Held::Missing { refreshing })
     }
