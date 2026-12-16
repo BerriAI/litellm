@@ -34,7 +34,11 @@ from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
-from litellm.llms.bedrock.common_utils import get_bedrock_base_model, get_bedrock_cross_region_inference_regions
+from litellm.llms.bedrock.common_utils import (
+    get_bedrock_base_model,
+    get_bedrock_cross_region_inference_regions,
+    split_bedrock_region_path,
+)
 from litellm.llms.fireworks_ai.common_utils import get_fireworks_served_model
 from litellm.proxy._types import Litellm_EntityType, UserAPIKeyAuth
 from litellm.proxy.hooks.model_budget_shared_windows import (
@@ -652,8 +656,9 @@ def _bedrock_candidates(model: str) -> tuple[str, ...]:
     of those would produce a garbage candidate.
     """
     base_model: Final = get_bedrock_base_model(model)
+    _, bedrock_model_id = split_bedrock_region_path(model)
     priced_as_bedrock: Final = any(
-        _priced_as_bedrock(_model_cost().get(name)) for name in (base_model, model.split("/")[-1])
+        _priced_as_bedrock(_model_cost().get(name)) for name in (base_model, bedrock_model_id)
     )
     return _bedrock_names(base_model) if priced_as_bedrock else ()
 

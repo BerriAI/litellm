@@ -105,6 +105,7 @@ def test_budget_model_candidates_reach_the_bedrock_family_name(model, expected):
         "gpt-image-1.5",
         "not-a-real-model.with.dots",
         "ft:gpt-4o:acme::abc",
+        "litellm_proxy/us.anthropic.claude-haiku-4-5-20251001-v1:0",
     ],
 )
 def test_budget_model_candidates_never_split_a_non_bedrock_dotted_name(model):
