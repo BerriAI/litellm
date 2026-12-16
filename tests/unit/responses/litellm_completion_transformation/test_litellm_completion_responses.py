@@ -1906,10 +1906,14 @@ class TestToolChoiceTransformation:
             ("any", "auto"),
             ("run_command", "auto"),
             ({"name": "run_command"}, "auto"),
+            (
+                {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "run_command"}]},
+                {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "run_command"}]},
+            ),
         ],
     )
     def test_transform_tool_choice_for_responses_api_response(
-        self, request_tool_choice: object, expected: str | dict[str, str]
+        self, request_tool_choice: object, expected: str | dict[str, object]
     ) -> None:
         result: Final = LiteLLMCompletionResponsesConfig.transform_tool_choice_for_responses_api_response(
             request_tool_choice

@@ -31590,6 +31590,39 @@
           "title": "ResponseToolSearchOutputItem",
           "type": "object"
         },
+        "ResponsesAPIAllowedToolsToolChoice": {
+          "additionalProperties": true,
+          "properties": {
+            "mode": {
+              "enum": [
+                "auto",
+                "required"
+              ],
+              "title": "Mode",
+              "type": "string"
+            },
+            "tools": {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "title": "Tools",
+              "type": "array"
+            },
+            "type": {
+              "const": "allowed_tools",
+              "title": "Type",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "mode",
+            "tools"
+          ],
+          "title": "ResponsesAPIAllowedToolsToolChoice",
+          "type": "object"
+        },
         "ResponsesAPIResponse": {
           "additionalProperties": true,
           "properties": {
@@ -31891,6 +31924,9 @@
             },
             "tool_choice": {
               "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ResponsesAPIAllowedToolsToolChoice"
+                },
                 {
                   "enum": [
                     "none",

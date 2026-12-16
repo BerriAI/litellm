@@ -854,3 +854,20 @@ def test_unknown_openai_types_attribute_raises_attribute_error() -> None:
 
     with pytest.raises(AttributeError, match="not_an_openai_type"):
         getattr(openai_types, "not_an_openai_type")
+
+
+def test_allowed_tools_tool_choice_echo_survives_every_serialization():
+    choice: Final = {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "get_weather"}]}
+    response: Final = ResponsesAPIResponse.model_validate(
+        {
+            "id": "resp_1",
+            "created_at": 1741476542,
+            "object": "response",
+            "status": "completed",
+            "output": [],
+            "tool_choice": choice,
+        }
+    )
+
+    assert [json.loads(response.model_dump_json())["tool_choice"] for _ in range(2)] == [choice, choice]
+    assert json.loads(json.dumps(response.model_dump()))["tool_choice"] == choice
