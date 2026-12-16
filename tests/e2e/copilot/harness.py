@@ -105,6 +105,7 @@ def run_in_own_process_group(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        errors="replace",
         start_new_session=True,
     ) as process:
         try:
@@ -120,7 +121,7 @@ def _kill_group(process: subprocess.Popen[str]) -> None:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         return
-    _ = process.communicate()
+    _ = process.wait()
 
 
 BASE_FLAGS: Final = (
