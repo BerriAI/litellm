@@ -1277,14 +1277,14 @@ def test_guardrail_naming_a_class_its_plugin_file_imports_under_another_name_sca
     assert guardrail.redact_text(f"api_key: {OPENAI_KEY}") == "api_key: [REDACTED]"
 
 
-def test_guardrail_whose_plugin_file_nests_the_bundled_name_in_a_class_scans_with_the_bundled_detector(
+def test_guardrail_whose_plugin_file_defines_the_bundled_name_in_a_function_scans_with_the_bundled_detector(
     tmp_path: Path,
 ) -> None:
     get_mapping_from_secret_type_to_class.cache_clear()
     plugin_file: Final = tmp_path / "nested_plugins.py"
     plugin_file.write_text(
         "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
-        "class Holder:\n"
+        "def make_detector():\n"
         "    class OpenAIApiKeyDetector(RegexBasedDetector):\n"
         "        secret_type = 'Nested'\n"
         "        denylist = [re.compile(r'nst_[0-9]{8}')]\n"
