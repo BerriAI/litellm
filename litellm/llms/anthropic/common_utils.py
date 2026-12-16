@@ -3233,9 +3233,15 @@ def _hosted_web_call_tool_id(item: object) -> str | None:
         return None
 
 
+def _tool_result_tool_use_id(item: object) -> str | None:
+    tool_use_id: Final = message_field(item, "tool_use_id")
+    return tool_use_id if isinstance(tool_use_id, str) else None
+
+
 _HOSTED_CALL_TOOL_IDS: Final = (
     ("web_search_calls", _hosted_web_call_tool_id),
     ("code_interpreter_results", _code_interpreter_call_tool_id),
+    ("tool_results", _tool_result_tool_use_id),
 )
 
 

@@ -1509,6 +1509,17 @@ class TestToolPermissionGuardrail:
             for call_id, command in _SERVER_BASH_COMMANDS
         ]
 
+    @staticmethod
+    def _bash_tool_results() -> list[dict[str, object]]:
+        return [
+            {
+                "type": "bash_code_execution_tool_result",
+                "tool_use_id": call_id,
+                "content": {"type": "bash_code_execution_result", "stdout": "ok\n", "stderr": "", "return_code": 0},
+            }
+            for call_id, _ in _SERVER_BASH_COMMANDS
+        ]
+
     @pytest.mark.asyncio
     async def test_rewrite_mode_removes_the_denied_server_bash_calls_code_interpreter_copy(self):
         response: Final = ModelResponse(
@@ -1520,6 +1531,7 @@ class TestToolPermissionGuardrail:
                         "provider_specific_fields": {
                             "server_tool_calls": self._server_bash_calls(),
                             "code_interpreter_results": self._code_execution_results(),
+                            "tool_results": self._bash_tool_results(),
                         },
                     },
                 )
@@ -1533,18 +1545,20 @@ class TestToolPermissionGuardrail:
         fields: Final = result.choices[0].message.provider_specific_fields
         assert [call["id"] for call in fields["server_tool_calls"]] == ["srvtoolu_01Ls"]
         assert [(result.id, result.code) for result in fields["code_interpreter_results"]] == [("srvtoolu_01Ls", "ls")]
+        assert fields["tool_results"] == self._bash_tool_results()[1:]
 
     @pytest.mark.asyncio
     async def test_rewrite_mode_removes_the_denied_server_bash_calls_code_interpreter_copy_from_a_chat_stream(self):
         cat_call, ls_call = self._server_bash_calls()
         results: Final = self._code_execution_results()
+        tool_results: Final = self._bash_tool_results()
 
         async def _stream() -> AsyncIterator[ModelResponseStream]:
             for fields, finish_reason in (
                 ({"server_tool_calls": [{**cat_call, "index": 0}]}, None),
-                ({"code_interpreter_results": results[:1]}, None),
+                ({"tool_results": tool_results[:1], "code_interpreter_results": results[:1]}, None),
                 ({"server_tool_calls": [{**cat_call, "index": 0}, {**ls_call, "index": 1}]}, None),
-                ({"code_interpreter_results": results}, "stop"),
+                ({"tool_results": tool_results, "code_interpreter_results": results}, "stop"),
             ):
                 yield ModelResponseStream(
                     choices=[
@@ -1569,7 +1583,13 @@ class TestToolPermissionGuardrail:
             if (copy := (chunk.choices[0].delta.provider_specific_fields or {}).get("code_interpreter_results"))
             is not None
         ]
+        streamed_results: Final = [
+            copy
+            for chunk in delivered
+            if (copy := (chunk.choices[0].delta.provider_specific_fields or {}).get("tool_results")) is not None
+        ]
         assert streamed_copies == [["srvtoolu_01Ls"]]
+        assert streamed_results == [tool_results[1:]]
 
     def test_modify_response_with_permission_errors_keeps_custom_tool_call_in_another_choice(self):
         denied_call = ChatCompletionMessageToolCall(
