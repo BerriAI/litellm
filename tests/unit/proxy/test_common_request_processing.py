@@ -8473,13 +8473,35 @@ class TestCancelOnDisconnect:
 
         result = await self._drive_base_process_llm_request(
             monkeypatch,
-            general_settings={},
+            general_settings={"cancel_on_disconnect": False},
             llm_call=llm_call,
             request=self._request([{"type": "http.disconnect"}]),
         )
 
         assert result is model_response
         assert not upstream_cancelled.is_set()
+
+    async def test_disconnect_cancels_upstream_by_default(self, monkeypatch):
+        upstream_cancelled = asyncio.Event()
+
+        async def llm_call():
+            try:
+                await asyncio.sleep(5)
+                return litellm.ModelResponse()
+            except asyncio.CancelledError:
+                upstream_cancelled.set()
+                raise
+
+        with pytest.raises(HTTPException) as exc_info:
+            await self._drive_base_process_llm_request(
+                monkeypatch,
+                general_settings={},
+                llm_call=llm_call,
+                request=self._request([{"type": "http.disconnect"}]),
+            )
+
+        assert exc_info.value.status_code == 499
+        assert upstream_cancelled.is_set()
 
     async def test_disconnect_cancels_upstream_when_flag_enabled(self, monkeypatch):
         upstream_cancelled = asyncio.Event()

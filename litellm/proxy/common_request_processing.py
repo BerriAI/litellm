@@ -3073,6 +3073,10 @@ async def _cancel_llm_call_on_client_disconnect(
         )
 
 
+def cancel_on_disconnect_enabled(general_settings: Mapping[str, object]) -> bool:
+    return general_settings.get("cancel_on_disconnect") is not False
+
+
 async def await_llm_call_cancelling_on_disconnect(
     request: Request,
     llm_api_call: "asyncio.Future[_LlmCallT]",
@@ -4695,8 +4699,8 @@ class ProxyBaseLLMRequestProcessing:
                     try:
                         # The router reads a chat or image stream's first chunk before create_response watches
                         # for a disconnect (#51393).
-                        if (streams and route_type in ("acompletion", "aimage_edit")) or general_settings.get(
-                            "cancel_on_disconnect", False
+                        if (streams and route_type in ("acompletion", "aimage_edit")) or cancel_on_disconnect_enabled(
+                            general_settings
                         ):
                             responses = await await_llm_call_cancelling_on_disconnect(request, llm_responses)
                         else:
@@ -4717,7 +4721,7 @@ class ProxyBaseLLMRequestProcessing:
             del tasks
 
         response = responses[1]
-        reads_on: Final = read_stream_on_after_disconnect and general_settings.get("cancel_on_disconnect") is not True
+        reads_on: Final = read_stream_on_after_disconnect and not cancel_on_disconnect_enabled(general_settings)
         if reads_on and isinstance(responses[1], OutlivesItsConsumer):
             responses[1].outlive_consumer_until_settled()
 
