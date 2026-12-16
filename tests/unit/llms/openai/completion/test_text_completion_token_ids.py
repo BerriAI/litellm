@@ -133,3 +133,10 @@ def test_hosted_vllm_forwards_token_id_prompt_unchanged(token_ids, text_completi
 def test_token_id_prompt_still_rejected_for_chat_only_provider():
     with pytest.raises(litellm.BadRequestError, match="Unmapped prompt format"):
         text_completion(model="anthropic/claude-haiku-4-5", prompt=[151644, 872, 198], max_tokens=5)
+
+
+def test_token_id_prompt_is_a_bad_request_for_together_ai(monkeypatch):
+    monkeypatch.setenv("TOGETHERAI_API_KEY", "test-key")
+
+    with pytest.raises(litellm.BadRequestError, match="does not support integers"):
+        text_completion(model="together_ai/meta-llama/Llama-3.3-70B-Instruct-Turbo", prompt=[151644, 872, 198])
