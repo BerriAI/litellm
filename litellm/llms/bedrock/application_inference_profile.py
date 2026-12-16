@@ -7,9 +7,8 @@ import os
 import re
 import threading
 import time
-import zlib
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import ClassVar, Final, Protocol, TypeAlias
@@ -39,6 +38,7 @@ from litellm.types.llms.bedrock import AwsAuthParams, AwsSessionTag
 
 PROFILE_LOOKUP_TIMEOUT: Final = 5.0
 PROFILE_LOOKUP_CONNECT_TIMEOUT: Final = 1.0
+FIRST_LOOKUP_WAIT_SECONDS: Final = PROFILE_LOOKUP_TIMEOUT + PROFILE_LOOKUP_CONNECT_TIMEOUT
 FAILED_PROFILE_LOOKUP_RETRY_SECONDS: Final = 300
 TRANSIENT_PROFILE_LOOKUP_RETRY_SECONDS: Final = 60
 PROFILE_REFRESH_WORKERS: Final = 2
@@ -53,7 +53,7 @@ _APPLICATION_INFERENCE_PROFILE_ARN: Final = re.compile(
 _FOUNDATION_MODEL_MARKER: Final = ":foundation-model/"
 _REQUEST_IDENTITY_KEYS: Final = frozenset({"metadata", "litellm_metadata"})
 _LOOKUP_TIMEOUTS: Final = httpx.Timeout(PROFILE_LOOKUP_TIMEOUT, connect=PROFILE_LOOKUP_CONNECT_TIMEOUT)
-_LOOKUP_LOCKS: Final = tuple(threading.Lock() for _ in range(64))
+_LOOKUP_CLAIMS: Final = threading.Lock()
 
 
 class _ProfileModel(BaseModel):
@@ -87,6 +87,22 @@ class _CachedFailure:
 
 ProfileLookup: TypeAlias = FoundationModelFound | ProfileLookupFailed
 _CachedLookup: TypeAlias = FoundationModelFound | _CachedFailure
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingLookup:
+    looked_up: Future[_CachedLookup]
+
+
+@dataclass(frozen=True, slots=True)
+class _ClaimedLookup:
+    looked_up: Future[_CachedLookup]
+
+
+_CacheEntry: TypeAlias = _CachedLookup | _PendingLookup
+_UNEXPECTED_LOOKUP_FAILURE: Final = ProfileLookupFailed(
+    reason="the lookup raised an unexpected error", retry_after_seconds=TRANSIENT_PROFILE_LOOKUP_RETRY_SECONDS
+)
 
 
 class ProfileLookupCache(Protocol):
@@ -257,6 +273,7 @@ def foundation_model_behind_profile(
     lookups: ProfileLookupCache = PROFILE_LOOKUPS,
     refreshes: ProfileRefreshes = PROFILE_REFRESHES,
     clock: Callable[[], float] = time.monotonic,
+    first_lookup_wait_seconds: float = FIRST_LOOKUP_WAIT_SECONDS,
 ) -> str | None:
     profile_arn: Final = strip_bedrock_routing_prefix(model)
     arn_match: Final = _APPLICATION_INFERENCE_PROFILE_ARN.fullmatch(profile_arn)
@@ -268,41 +285,65 @@ def foundation_model_behind_profile(
         aws_params,
         client if client is not None else litellm.module_level_client,
     )
-    cached: Final = _cached_lookup(lookups, lookup.cache_key)
-    if _is_due(cached, clock):
+    entry: Final = _cache_entry(lookups, lookup.cache_key)
+    if _is_due(entry, clock):
         _start_refresh(lookup, lookups, refreshes, clock)
-    looked_up: Final = cached if cached is not None else _first_lookup(lookup, lookups, clock)
-    match looked_up:
-        case FoundationModelFound(model_id=model_id):
-            return model_id
-        case _CachedFailure():
-            return None
-
-
-def _cached_lookup(lookups: ProfileLookupCache, cache_key: str) -> _CachedLookup | None:
-    match lookups.get_cache(cache_key):
+    match entry if entry is not None else _claim_first_lookup(lookups, lookup.cache_key):
         case FoundationModelFound() | _CachedFailure() as cached:
-            return cached
+            return _model_id(cached)
+        case _PendingLookup(looked_up=looked_up):
+            return _model_id(_wait_for_owner(looked_up, first_lookup_wait_seconds))
+        case _ClaimedLookup(looked_up=looked_up):
+            return _model_id(_own_first_lookup(lookup, lookups, clock, looked_up))
+
+
+def _model_id(looked_up: _CachedLookup | None) -> str | None:
+    return looked_up.model_id if isinstance(looked_up, FoundationModelFound) else None
+
+
+def _cache_entry(lookups: ProfileLookupCache, cache_key: str) -> _CacheEntry | None:
+    match lookups.get_cache(cache_key):
+        case FoundationModelFound() | _CachedFailure() | _PendingLookup() as entry:
+            return entry
         case _:
             return None
 
 
-def _is_due(cached: _CachedLookup | None, clock: Callable[[], float]) -> bool:
-    return isinstance(cached, _CachedFailure) and cached.retry_at <= clock()
+def _is_due(entry: _CacheEntry | None, clock: Callable[[], float]) -> bool:
+    return isinstance(entry, _CachedFailure) and entry.retry_at <= clock()
 
 
-def _lock_for(cache_key: str) -> threading.Lock:
-    return _LOOKUP_LOCKS[zlib.crc32(cache_key.encode()) % len(_LOOKUP_LOCKS)]
+def _claim_first_lookup(lookups: ProfileLookupCache, cache_key: str) -> _CacheEntry | _ClaimedLookup:
+    with _LOOKUP_CLAIMS:
+        entry: Final = _cache_entry(lookups, cache_key)
+        if entry is not None:
+            return entry
+        pending: Final = _PendingLookup(looked_up=Future())
+        lookups.set_cache(cache_key, pending, ttl=math.inf)
+        return _ClaimedLookup(looked_up=pending.looked_up)
 
 
-def _first_lookup(
-    lookup: ApplicationInferenceProfileLookup, lookups: ProfileLookupCache, clock: Callable[[], float]
+def _wait_for_owner(looked_up: Future[_CachedLookup], wait_seconds: float) -> _CachedLookup | None:
+    finished, _ = wait((looked_up,), timeout=wait_seconds)
+    return looked_up.result() if finished else None
+
+
+def _own_first_lookup(
+    lookup: ApplicationInferenceProfileLookup,
+    lookups: ProfileLookupCache,
+    clock: Callable[[], float],
+    looked_up: Future[_CachedLookup],
 ) -> _CachedLookup:
-    with _lock_for(lookup.cache_key):
-        cached: Final = _cached_lookup(lookups, lookup.cache_key)
-        if cached is not None:
-            return cached
-        return _store(lookup, lookups, clock, lookup.foundation_model(), previous_reason=None)
+    try:
+        return _settle(looked_up, _store(lookup, lookups, clock, lookup.foundation_model(), previous_reason=None))
+    finally:
+        if not looked_up.done():
+            _settle(looked_up, _store(lookup, lookups, clock, _UNEXPECTED_LOOKUP_FAILURE, previous_reason=None))
+
+
+def _settle(looked_up: Future[_CachedLookup], stored: _CachedLookup) -> _CachedLookup:
+    looked_up.set_result(stored)
+    return stored
 
 
 def _start_refresh(
@@ -311,8 +352,8 @@ def _start_refresh(
     refreshes: ProfileRefreshes,
     clock: Callable[[], float],
 ) -> None:
-    with _lock_for(lookup.cache_key):
-        cached: Final = _cached_lookup(lookups, lookup.cache_key)
+    with _LOOKUP_CLAIMS:
+        cached: Final = _cache_entry(lookups, lookup.cache_key)
         if not isinstance(cached, _CachedFailure) or cached.retry_at > clock():
             return
         lookups.set_cache(

@@ -8,8 +8,9 @@ import logging
 import re
 import struct
 import threading
+import zlib
 from collections.abc import Callable, Iterator, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import reduce
@@ -24,6 +25,8 @@ import respx
 import litellm
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.llms.bedrock.application_inference_profile import (
+    FIRST_LOOKUP_WAIT_SECONDS,
+    ApplicationInferenceProfileLookup,
     ProfileLookupCache,
     foundation_model_behind_profile,
     needs_application_profile_lookup,
@@ -336,7 +339,9 @@ class _Worker:
     client: HTTPHandler
     lookups: ProfileLookupCache
 
-    def resolve(self, profile_arn: str = HAIKU_PROFILE_ARN) -> str | None:
+    def resolve(
+        self, profile_arn: str = HAIKU_PROFILE_ARN, first_lookup_wait_seconds: float = FIRST_LOOKUP_WAIT_SECONDS
+    ) -> str | None:
         return foundation_model_behind_profile(
             profile_arn,
             STATIC_KEYS,
@@ -344,6 +349,7 @@ class _Worker:
             lookups=self.lookups,
             refreshes=self.refreshes,
             clock=self.clock,
+            first_lookup_wait_seconds=first_lookup_wait_seconds,
         )
 
     def resolve_at(self, now: float) -> str | None:
@@ -445,6 +451,41 @@ def test_refresh_that_raises_leaves_the_profile_refreshable_after_the_next_wait(
     worker.refreshes.run_pending()
 
     assert (inside_the_next_wait, submitted_inside_the_next_wait, submitted_after_the_next_wait) == (None, 0, 1)
+    assert worker.resolve() == HAIKU_5_5
+
+
+def test_first_lookup_that_raises_answers_its_waiters_and_is_refreshed_once_the_transient_wait_is_up() -> None:
+    in_flight: Final = threading.Event()
+    release: Final = threading.Event()
+
+    def fail_once_released(request: httpx.Request) -> httpx.Response:
+        in_flight.set()
+        release.wait(timeout=10)
+        return _fail_unexpectedly(request)
+
+    worker: Final = _worker(fail_once_released, _control_plane())
+
+    with ThreadPoolExecutor(max_workers=2) as requests:
+        owner: Final = requests.submit(worker.resolve)
+        try:
+            assert in_flight.wait(timeout=10)
+            waiter: Final = requests.submit(worker.resolve, HAIKU_PROFILE_ARN, 30.0)
+            still_waiting_while_the_owner_looks_up: Final = not wait((waiter,), timeout=0.2).done
+        finally:
+            release.set()
+        waiter_answer: Final = waiter.result(timeout=10)
+        with pytest.raises(RuntimeError, match="a bug in the lookup"):
+            owner.result(timeout=10)
+    inside_the_wait: Final = worker.resolve_at(59)
+    submitted_inside_the_wait: Final = len(worker.refreshes.pending)
+    once_due: Final = worker.resolve_at(61)
+    submitted_once_due: Final = len(worker.refreshes.pending)
+    gets_on_request_threads: Final = worker.control_plane.call_count
+    worker.refreshes.run_pending()
+
+    assert (still_waiting_while_the_owner_looks_up, waiter_answer) == (True, None)
+    assert (inside_the_wait, submitted_inside_the_wait, once_due, submitted_once_due) == (None, 0, None, 1)
+    assert gets_on_request_threads == 1
     assert worker.resolve() == HAIKU_5_5
 
 
@@ -596,6 +637,54 @@ def test_concurrent_first_requests_for_a_profile_share_one_lookup() -> None:
     assert control_plane.call_count == 1
 
 
+def test_first_requests_that_both_find_the_profile_uncached_still_make_one_lookup() -> None:
+    worker: Final = _worker(_control_plane(), _control_plane())
+    both_find_it_uncached: Final = replace(worker, lookups=_ReadTogether(worker.lookups, readers=2))
+
+    with ThreadPoolExecutor(max_workers=2) as requests:
+        first_answers: Final = tuple(requests.submit(both_find_it_uncached.resolve) for _ in range(2))
+        answered: Final = tuple(first_answer.result(timeout=10) for first_answer in first_answers)
+
+    assert (answered, worker.control_plane.call_count) == ((HAIKU_5_5, HAIKU_5_5), 1)
+
+
+def test_request_that_outwaits_the_first_lookup_resolves_nothing_and_the_next_gets_the_looked_up_model() -> None:
+    in_flight: Final = threading.Event()
+    release: Final = threading.Event()
+    answer_profile: Final = _control_plane()
+
+    def slow_answer(request: httpx.Request) -> httpx.Response:
+        in_flight.set()
+        release.wait(timeout=10)
+        return answer_profile(request)
+
+    control_plane: Final = Mock(side_effect=slow_answer)
+    client: Final = _client(control_plane)
+    lookups: Final = InMemoryCache()
+
+    def resolve(first_lookup_wait_seconds: float) -> str | None:
+        return foundation_model_behind_profile(
+            HAIKU_PROFILE_ARN,
+            STATIC_KEYS,
+            client=client,
+            lookups=lookups,
+            first_lookup_wait_seconds=first_lookup_wait_seconds,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as requests:
+        owner: Final = requests.submit(resolve, FIRST_LOOKUP_WAIT_SECONDS)
+        try:
+            assert in_flight.wait(timeout=10)
+            outwaited: Final = requests.submit(resolve, 0.0).result(timeout=5)
+        finally:
+            release.set()
+        owner_answer: Final = owner.result(timeout=10)
+
+    assert (outwaited, owner_answer) == (None, HAIKU_5_5)
+    assert resolve(FIRST_LOOKUP_WAIT_SECONDS) == HAIKU_5_5
+    assert control_plane.call_count == 1
+
+
 def test_slow_first_lookup_for_one_profile_does_not_hold_up_another_profile() -> None:
     haiku_in_flight: Final = threading.Event()
     release_haiku: Final = threading.Event()
@@ -622,6 +711,47 @@ def test_slow_first_lookup_for_one_profile_does_not_hold_up_another_profile() ->
             release_haiku.set()
 
     assert (sonnet_while_haiku_waits, haiku.result(timeout=10)) == (SONNET_4_5, HAIKU_5_5)
+
+
+def _crc32_stripe_of_64(profile_arn: str, client: HTTPHandler) -> int:
+    cache_key: Final = ApplicationInferenceProfileLookup(profile_arn, PROFILE_REGION, STATIC_KEYS, client).cache_key
+    return zlib.crc32(cache_key.encode()) % 64
+
+
+def test_slow_first_lookup_does_not_hold_up_a_profile_whose_cache_key_lands_on_the_same_crc32_stripe() -> None:
+    haiku_in_flight: Final = threading.Event()
+    release_haiku: Final = threading.Event()
+    answer_profile: Final = _control_plane()
+
+    def answer_haiku_slowly(request: httpx.Request) -> httpx.Response:
+        if _raw_path(request) != _profile_path(HAIKU_PROFILE_ARN):
+            return httpx.Response(200, json=PROFILES[SONNET_PROFILE_ARN])
+        haiku_in_flight.set()
+        release_haiku.wait(timeout=10)
+        return answer_profile(request)
+
+    client: Final = _client(Mock(side_effect=answer_haiku_slowly))
+    lookups: Final = InMemoryCache()
+    haiku_stripe: Final = _crc32_stripe_of_64(HAIKU_PROFILE_ARN, client)
+    candidates: Final = (
+        f"arn:aws:bedrock:{PROFILE_REGION}:{ACCOUNT}:application-inference-profile/stripe{n:07d}"
+        for n in itertools.count()
+    )
+    same_stripe_arn: Final = next(arn for arn in candidates if _crc32_stripe_of_64(arn, client) == haiku_stripe)
+    assert _crc32_stripe_of_64(same_stripe_arn, client) == _crc32_stripe_of_64(HAIKU_PROFILE_ARN, client)
+
+    def resolve(profile_arn: str) -> str | None:
+        return foundation_model_behind_profile(profile_arn, STATIC_KEYS, client=client, lookups=lookups)
+
+    with ThreadPoolExecutor(max_workers=2) as requests:
+        haiku: Final = requests.submit(resolve, HAIKU_PROFILE_ARN)
+        try:
+            assert haiku_in_flight.wait(timeout=10)
+            same_stripe_while_haiku_waits: Final = requests.submit(resolve, same_stripe_arn).result(timeout=5)
+        finally:
+            release_haiku.set()
+
+    assert (same_stripe_while_haiku_waits, haiku.result(timeout=10)) == (SONNET_4_5, HAIKU_5_5)
 
 
 @pytest.mark.parametrize(
