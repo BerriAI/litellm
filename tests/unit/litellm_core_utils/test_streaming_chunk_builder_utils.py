@@ -1858,6 +1858,26 @@ def test_get_combined_tool_content_keeps_the_last_name_when_an_upstream_reuses_a
     assert [tool_call.custom.name for tool_call in combined[2:]] == ["get_local_time"] * 2
 
 
+def test_get_combined_tool_content_drops_the_caller_when_an_upstream_reuses_an_index_for_another_call() -> None:
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    chunks: Final = [
+        _tool_call_delta_chunk(tool_call)
+        for tool_call in (
+            {
+                "index": 0,
+                "id": "toolu_01Paris",
+                "function": {"name": "get_weather", "arguments": ""},
+                "caller": {"type": "code_execution_20250825", "tool_id": "srvtoolu_01Code"},
+            },
+            {"index": 0, "id": "toolu_02Rome", "function": {"name": "get_local_time", "arguments": "{}"}},
+        )
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [(tool_call.id, getattr(tool_call, "caller", None)) for tool_call in combined] == [("toolu_02Rome", None)]
+
+
 def test_get_combined_tool_content_keeps_the_name_when_a_later_delta_changes_the_id_without_a_name() -> None:
     processor: Final = ChunkProcessor.__new__(ChunkProcessor)
     chunks: Final = [
