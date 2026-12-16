@@ -37,6 +37,7 @@ class TestCopilotMCPTool:
         )
         assert first.exit_code == 0, first
         assert first.session_id is not None, first
+        assert first.tool_calls == first.mcp_calls, first
         assert any(first_marker in call.output for call in first.mcp_calls), first
         assert first_marker in first.answer, first
 
@@ -48,5 +49,6 @@ class TestCopilotMCPTool:
             cwd=workspace,
         )
         assert second.exit_code == 0, second
+        assert second.tool_calls == second.mcp_calls, second
         assert any(second_marker in call.output for call in second.mcp_calls), second
         assert second_marker in second.answer, second
