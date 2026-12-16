@@ -290,6 +290,8 @@ class AnthropicSearchResultParam(TypedDict, total=False):
     source: Required[ReadOnly[str]]
     title: Required[ReadOnly[str]]
     content: Required[ReadOnly[Iterable[AnthropicMessagesTextParam]]]
+    citations: ReadOnly["CitationsObject"]
+    cache_control: ReadOnly[ChatCompletionCachedContent]
 
 
 class AnthropicMessagesToolUseParam(TypedDict, total=False):

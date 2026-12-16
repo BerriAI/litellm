@@ -92,7 +92,10 @@ from litellm.proxy.spend_tracking.compression_savings import (
 )
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
 from litellm.proxy.spend_tracking.customer_cache_cost import recorded_customer_cache_cost
-from litellm.proxy.spend_tracking.customer_cost_margin import customer_margin_share_of_spend
+from litellm.proxy.spend_tracking.customer_cost_margin import (
+    charged_customer_hierarchy,
+    customer_margin_share_of_spend,
+)
 from litellm.proxy.spend_tracking.organization_budget_alerts import record_organization_budget_alerts
 from litellm.proxy.spend_tracking.savings import (
     compute_savings_spend,
@@ -102,8 +105,13 @@ from litellm.proxy.spend_tracking.savings import (
 )
 from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
-from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import (
+    note_spend_logs_delivery_stored,
+    spend_logs_ledger_enabled,
+)
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.redis.stores.connection import connect
+from litellm.redis.stores.transaction_buffer import TransactionBufferStore
 from litellm.repositories.accounting_delivery_repository import GroupLockTimeout
 from litellm.repositories.prisma_protocols import BatchTable
 from litellm.responses.streaming_iterator import spawn_logging_task
@@ -193,6 +201,15 @@ def _org_member_transaction_key(org_id: str, user_id: str) -> str:
 
 
 ACCOUNTING_LEDGER_KWARG: Final = "accounting_ledger"
+
+
+def request_uses_spend_logs_ledger(
+    settings: Mapping[str, object], charged_customers: CustomerHierarchyIds | None
+) -> bool:
+    """Unless `use_spend_logs_ledger` is true, only a request charged to a customer organization stores a delivery."""
+    return spend_logs_ledger_enabled(settings) or (
+        charged_customers is not None and charged_customers.customer_org_id is not None
+    )
 
 
 def _persistable_api_key(token: str | None, logged_api_key: str) -> str | None:
@@ -893,7 +910,10 @@ class DBSpendUpdateWriter:
         self.session_spend_totals: Final = session_spend_totals
         self.accounting_storage_checks = Cadence(accounting_clock)
         self.accounting_delay_alerts = Cadence(accounting_clock)
-        self.redis_update_buffer = RedisUpdateBuffer(redis_cache=self.redis_cache)
+        self.expired_applied_checks = Cadence(accounting_clock)
+        self.redis_update_buffer = RedisUpdateBuffer(
+            buffer=None if redis_cache is None else TransactionBufferStore(connect(redis_cache).transaction_buffer())
+        )
         self.pod_lock_manager = PodLockManager()
         self.spend_update_queue = SpendUpdateQueue()
         self.tool_discovery_queue = ToolDiscoveryQueue()
@@ -942,9 +962,12 @@ class DBSpendUpdateWriter:
         proxy_settings: Final = cast(  # cast-ok: proxy settings use string keys
             Mapping[str, object], general_settings
         )
-        use_ledger: Final = spend_logs_ledger_enabled(proxy_settings)
         request_fields: Final = _SPEND_METADATA_ADAPTER.validate_python(kwargs or {})
         customer_hierarchy: Final = customer_hierarchy_ids_from_request(request_fields)
+        charged_customers: Final = charged_customer_hierarchy(request_fields, customer_hierarchy)
+        use_ledger: Final = request_uses_spend_logs_ledger(proxy_settings, charged_customers)
+        if use_ledger:
+            _ = note_spend_logs_delivery_stored()
         if kwargs is not None:
             kwargs[ACCOUNTING_LEDGER_KWARG] = use_ledger  # rebind-ok: spend counters leave ledger windows to the worker
         try:
@@ -2061,6 +2084,8 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient,
         n_retry_times: int,
         proxy_logging_obj: ProxyLogging,
+        *,
+        on_shutdown: bool = False,
     ):
         """
         Handles commiting update spend transactions to db
@@ -2071,6 +2096,8 @@ class DBSpendUpdateWriter:
             prisma_client: PrismaClient object
             n_retry_times: int, number of retry times
             proxy_logging_obj: ProxyLogging object
+            on_shutdown: the proxy is shutting down, so a pod with no reason to apply deliveries leaves them to the
+                pods that keep running
 
         How this works:
         - Check `general_settings.use_redis_transaction_buffer`
@@ -2079,15 +2106,23 @@ class DBSpendUpdateWriter:
         else:
             - Regular flow of this method
         """
-        from litellm.proxy.spend_tracking.rust_spend_log_rows import uses_spend_logs_ledger
+        from litellm.accounting.worker import flush_accounting_deliveries
+        from litellm.proxy.spend_tracking.rust_spend_log_rows import (
+            drains_spend_logs_ledger,
+            turns_spend_logs_ledger_off,
+        )
 
-        if uses_spend_logs_ledger():
-            from litellm.accounting.worker import flush_accounting_deliveries
-
+        async def flush_deliveries(*, only_when_needed: bool) -> None:
             try:
-                await flush_accounting_deliveries(self, prisma_client, proxy_logging_obj)
+                await flush_accounting_deliveries(
+                    self, prisma_client, proxy_logging_obj, only_when_needed=only_when_needed
+                )
             except Exception:  # noqa: BLE001  # pending deliveries survive outages while legacy queues must still drain
                 verbose_proxy_logger.exception("Accounting delivery flush failed; pending work will retry")
+
+        drains_ledger: Final = drains_spend_logs_ledger()
+        if drains_ledger:
+            await flush_deliveries(only_when_needed=False)
 
         if RedisUpdateBuffer.should_commit_spend_updates_to_redis():
             await self._commit_spend_updates_to_db_with_redis(
@@ -2102,6 +2137,9 @@ class DBSpendUpdateWriter:
                 n_retry_times=n_retry_times,
                 proxy_logging_obj=proxy_logging_obj,
             )
+
+        if not (drains_ledger or on_shutdown or turns_spend_logs_ledger_off()):
+            await flush_deliveries(only_when_needed=True)
 
     async def _commit_spend_updates_to_db_with_redis(
         self,

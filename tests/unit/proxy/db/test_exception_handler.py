@@ -1158,3 +1158,58 @@ def test_lifecycle_error_is_seen_through_a_wrapping_exception() -> None:
     wrapped: Final = RuntimeError("spend flush failed")
     wrapped.__cause__ = _connector_error("the database system is starting up")
     assert PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(wrapped) is True
+
+
+_CLASSIFIERS_FALSE_WITHOUT_PRISMA: Final = (
+    PrismaDBExceptionHandler.is_database_connection_error,
+    PrismaDBExceptionHandler.is_database_infrastructure_error,
+    PrismaDBExceptionHandler.is_database_transport_error,
+    PrismaDBExceptionHandler.is_prisma_data_error,
+    PrismaDBExceptionHandler.is_rejected_row_error,
+    PrismaDBExceptionHandler.is_prisma_error,
+    PrismaDBExceptionHandler.is_deadlock_error,
+    PrismaDBExceptionHandler.is_database_capacity_error,
+    PrismaDBExceptionHandler.is_database_not_accepting_connections_error,
+    PrismaDBExceptionHandler.is_database_lifecycle_error,
+    PrismaDBExceptionHandler.is_lock_timeout_error,
+    PrismaDBExceptionHandler.is_transaction_expired_error,
+    PrismaDBExceptionHandler.is_statement_timeout_error,
+    PrismaDBExceptionHandler.is_read_only_transaction_error,
+    PrismaDBExceptionHandler.is_prisma_engine_internal_error,
+    PrismaDBExceptionHandler.is_database_service_unavailable_error,
+    db_write_never_sent,
+    db_write_refused,
+)
+
+
+@pytest.mark.parametrize("classifier", _CLASSIFIERS_FALSE_WITHOUT_PRISMA, ids=lambda classifier: classifier.__name__)
+def test_non_database_error_is_never_a_database_error_when_prisma_is_not_installed(
+    classifier, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "prisma", None)
+
+    assert classifier(ValueError("not a database error")) is False
+
+
+def test_error_has_no_sqlstate_when_prisma_is_not_installed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "prisma", None)
+
+    assert PrismaDBExceptionHandler.postgres_sqlstate(ValueError("not a database error")) is None
+
+
+@pytest.mark.parametrize(
+    "classifier",
+    [
+        PrismaDBExceptionHandler.is_database_connection_error,
+        PrismaDBExceptionHandler.is_database_infrastructure_error,
+        PrismaDBExceptionHandler.is_database_transport_error,
+        db_write_never_sent,
+    ],
+    ids=lambda classifier: classifier.__name__,
+)
+def test_connect_error_is_still_a_database_outage_when_prisma_is_not_installed(
+    classifier, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "prisma", None)
+
+    assert classifier(httpx.ConnectError("connection refused")) is True

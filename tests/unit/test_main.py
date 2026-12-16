@@ -59,6 +59,7 @@ from litellm.llms.custom_llm import CustomLLM
 from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED_FIELD, ControlOptions
 from litellm.types.llms.openai import AllMessageValues, HttpxBinaryResponseContent, ResponsesAPIResponse
 from litellm.types.prompts.init_prompts import PromptSpec
+from litellm.types.router import ForwardedClientHeaders
 from litellm.types.utils import (
     ChoiceLogprobs,
     Delta,
@@ -8783,6 +8784,60 @@ def test_speech_openai_compatible_sends_the_provider_scoped_key(
 
 
 @pytest.mark.parametrize(
+    ("env", "global_api_key", "global_openai_key", "sent_authorization"),
+    [
+        ({"ARK_API_KEY": "ark-value"}, None, None, "Bearer ark-value"),
+        ({"ARK_API_KEY": "ark-value", "OPENAI_API_KEY": "openai-env-value"}, None, None, "Bearer ark-value"),
+        ({"ARK_API_KEY": "ark-value", "VOLCENGINE_API_KEY": "volcengine-value"}, None, None, "Bearer volcengine-value"),
+        ({"ARK_API_KEY": "ark-value"}, "global-value", None, "Bearer global-value"),
+        ({"ARK_API_KEY": "ark-value"}, None, "global-openai-value", "Bearer global-openai-value"),
+    ],
+    ids=[
+        "ark-key-alone",
+        "ark-key-beats-openai-env-key",
+        "volcengine-key-beats-ark-key",
+        "global-api-key-beats-ark-key",
+        "global-openai-key-beats-ark-key",
+    ],
+)
+def test_volcengine_chat_sends_the_ark_key_validate_environment_accepts(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    global_api_key: str | None,
+    global_openai_key: str | None,
+    sent_authorization: str,
+):
+    _set_or_clear_env(monkeypatch, {"VOLCENGINE_API_KEY": None, "ARK_API_KEY": None, "OPENAI_API_KEY": None} | env)
+    monkeypatch.setattr(litellm, "api_key", global_api_key)
+    monkeypatch.setattr(litellm, "openai_key", global_openai_key)
+    model: Final = "volcengine/doubao-seed-1-6-250615"
+    route: Final = respx_mock.post("https://ark.internal/api/v3/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-ark",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "doubao-seed-1-6-250615",
+                "choices": [
+                    {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "pong"}}
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model=model, messages=[{"role": "user", "content": "ping"}], api_base="https://ark.internal/api/v3"
+    )
+
+    assert litellm.validate_environment(model=model)["keys_in_environment"] is True
+    assert response.choices[0].message.content == "pong"
+    assert route.calls.last.request.headers["authorization"] == sent_authorization
+
+
+@pytest.mark.parametrize(
     ("generic_azure_key", "sent_api_key"),
     [(None, "azure-ai-scoped-key"), ("generic-azure-key", "azure-ai-scoped-key")],
     ids=["provider-key-alone", "provider-key-beats-generic"],
@@ -12937,6 +12992,66 @@ async def test_speech_openai_returns_binary_audio(
     assert route.calls[0].request.headers["authorization"] == "Bearer fake-key"
     assert json.loads(route.calls[0].request.content) == {"model": "tts-1", "input": SPEECH_INPUT, "voice": "alloy"}
     assert isinstance(response, HttpxBinaryResponseContent)
+    assert response.content == b"ID3-fake-mp3"
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_speech_sends_only_the_client_headers_the_proxy_forwarded_to_an_openai_compatible_backend(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://tts.example.internal/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=b"ID3-fake-mp3")
+    )
+    forwarded: Final = {"X-Request-Id": "test-rid", "x-changed": "from-client", "Authorization": "from-client"}
+
+    speech_kwargs: Final = {
+        "model": "openai/my-tts",
+        "input": SPEECH_INPUT,
+        "voice": "alloy",
+        "api_key": "fake-key",
+        "api_base": "https://tts.example.internal/v1",
+        "headers": {**forwarded, "x-changed": "set-later", "x-not-forwarded": "set-later"},
+        "proxy_server_request": {
+            "forwarded_client_headers": ForwardedClientHeaders.of(forwarded, model_group_scoped=True).model_dump()
+        },
+    }
+    response: Final = litellm.speech(**speech_kwargs) if sync_mode else await litellm.aspeech(**speech_kwargs)
+
+    sent: Final = route.calls[0].request.headers
+    assert {
+        name: sent.get_list(name) for name in ("x-request-id", "x-changed", "x-not-forwarded", "authorization")
+    } == {
+        "x-request-id": ["test-rid"],
+        "x-changed": [],
+        "x-not-forwarded": [],
+        "authorization": [f"Bearer {speech_kwargs['api_key']}"],
+    }
+    assert json.loads(route.calls[0].request.content) == {"model": "my-tts", "input": SPEECH_INPUT, "voice": "alloy"}
+    assert response.content == b"ID3-fake-mp3"
+
+
+@pytest.mark.parametrize("headers", [{"x-request-id": "set-by-caller"}, "not-a-mapping"])
+async def test_speech_sends_no_headers_the_proxy_did_not_forward(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, headers: object
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "headers", {"x-global": "set-globally"})
+    route: Final = respx_mock.post("https://tts.example.internal/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=b"ID3-fake-mp3")
+    )
+
+    response: Final = await litellm.aspeech(
+        model="openai/my-tts",
+        input=SPEECH_INPUT,
+        voice="alloy",
+        api_key="fake-key",
+        api_base="https://tts.example.internal/v1",
+        headers=headers,
+    )
+
+    sent: Final = route.calls[0].request.headers
+    assert {name: sent.get_list(name) for name in ("x-request-id", "x-global")} == {"x-request-id": [], "x-global": []}
     assert response.content == b"ID3-fake-mp3"
 
 
