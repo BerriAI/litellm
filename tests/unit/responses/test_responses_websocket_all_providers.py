@@ -1238,13 +1238,13 @@ class TestManagedWebSocketHandlerIntegration:
             (False, 2, [_BASE_INSTRUCTIONS, _USER_TURN]),
             (False, 0, None),
             (True, 2, None),
-            (False, None, [_USER_TURN]),
+            (False, None, None),
         ],
         ids=[
             "newest-warmup-kept",
             "oldest-warmup-forgotten",
             "chain-reaches-a-forgotten-warmup",
-            "warmup-of-another-connection-still-ignored",
+            "warmup-of-another-connection",
         ],
     )
     async def test_connection_past_its_warmup_limit_acknowledges_every_warmup_and_refuses_turns_missing_input(
@@ -1285,8 +1285,8 @@ class TestManagedWebSocketHandlerIntegration:
 
         assert [event["type"] for event in acks] == ["response.created", "response.completed"] * 3
         after_warmups: Final = [json.loads(call.args[0]) for call in websocket.send_text.call_args_list[len(acks) :]]
-        assert [(event["type"], event.get("status")) for event in after_warmups if event["type"] == "error"] == (
-            [("error", 400)] if provider_input is None else []
+        assert [event["error"].get("code") for event in after_warmups if event["type"] == "error"] == (
+            ["previous_response_not_found"] if provider_input is None else []
         )
         assert (aresponses.call_args.kwargs.get("input") if aresponses.called else None) == provider_input
 
@@ -1318,7 +1318,9 @@ class TestManagedWebSocketHandlerIntegration:
 
         assert [event["type"] for event in acks] == ["response.created", "response.completed"] * 2
         after_warmups: Final = [json.loads(call.args[0]) for call in websocket.send_text.call_args_list[len(acks) :]]
-        assert [(event["type"], event.get("status")) for event in after_warmups] == [("error", 400)]
+        assert [(event["type"], event["error"].get("code")) for event in after_warmups] == [
+            ("error", "previous_response_not_found")
+        ]
         assert [call.kwargs.get("input") for call in aresponses.call_args_list] == [[_BASE_INSTRUCTIONS, _USER_TURN]]
 
 

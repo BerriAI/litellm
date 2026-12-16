@@ -3863,7 +3863,7 @@ _MANAGED_WS_SKIP_KWARGS: Final[frozenset[str]] = frozenset(
 
 _WARMUP_RESPONSE_ID_PREFIX: Final = "resp_warmup_"
 # A warmup is answered without a provider call, so no quota or rate limit slows a client that keeps sending them.
-# Past either limit a connection forgets its oldest, and refuses a turn continuing from one it forgot.
+# Past either limit a connection forgets its oldest. A turn continuing from a warmup it does not hold is refused.
 _MAX_RETAINED_WARMUP_FRAME_CHARS: Final = 8_000_000
 _MAX_RETAINED_WARMUPS: Final = 1_000
 
@@ -3872,7 +3872,7 @@ _MAX_RETAINED_WARMUPS: Final = 1_000
 class _WarmupTurn:
     """What a ``generate: false`` frame carried, which the turn continuing from its synthetic response inherits."""
 
-    input: tuple[Mapping[str, object], ...] = ()
+    input_json: str = "null"
     previous_response_id: str | None = None
     frame_chars: int = 0
 
@@ -3960,7 +3960,6 @@ class ManagedResponsesWebSocketHandler:
             OrderedDict()
         )
         self._retained_warmup_frame_chars: int = 0
-        self._own_warmup_id_prefix: Final = f"{_WARMUP_RESPONSE_ID_PREFIX}{uuid.uuid4().hex}"
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -4121,16 +4120,18 @@ class ManagedResponsesWebSocketHandler:
             return nested
         return {k: v for k, v in msg_obj.items() if k != "type"}
 
-    def _warmup_chain(self, response_id: str | None) -> _WarmupTurn:
+    def _warmup_chain(self, response_id: str | None) -> tuple[tuple[Mapping[str, object], ...], str | None]:
         """Everything the warmups ending at *response_id* carried, oldest first, and the response the first of them
         continued from."""
         newest_first: Final = tuple(
             self._warmup_turns.get(warmup_id, _WarmupTurn()) for warmup_id in self._warmup_ids_ending_at(response_id)
         )
-        return _WarmupTurn(
-            input=tuple(chain.from_iterable(warmup.input for warmup in reversed(newest_first))),
-            previous_response_id=newest_first[-1].previous_response_id if newest_first else response_id,
+        carried: Final = tuple(
+            chain.from_iterable(
+                self._input_to_messages(_load_json_value(warmup.input_json)) for warmup in reversed(newest_first)
+            )
         )
+        return carried, newest_first[-1].previous_response_id if newest_first else response_id
 
     def _warmup_ids_ending_at(self, response_id: str | None) -> Iterator[str]:
         link: str | None = response_id  # rebind-ok: walks back one warmup per pass
@@ -4142,8 +4143,7 @@ class ManagedResponsesWebSocketHandler:
     def _continues_a_forgotten_warmup(self, msg_obj: _MutableJsonObject) -> bool:
         previous_response_id: Final = _optional_str(self._warmup_source_params(msg_obj).get("previous_response_id"))
         return any(
-            warmup_id.startswith(self._own_warmup_id_prefix) and warmup_id not in self._warmup_turns
-            for warmup_id in self._warmup_ids_ending_at(previous_response_id)
+            warmup_id not in self._warmup_turns for warmup_id in self._warmup_ids_ending_at(previous_response_id)
         )
 
     def _without_warmup_link(self, msg_obj: _MutableJsonObject) -> _MutableJsonObject:
@@ -4154,18 +4154,18 @@ class ManagedResponsesWebSocketHandler:
         previous_response_id: Final = _optional_str(params.get("previous_response_id"))
         if previous_response_id is None or not self._is_warmup_response_id(previous_response_id):
             return msg_obj
-        warmup: Final = self._warmup_chain(previous_response_id)
+        warmup_input, continued_response_id = self._warmup_chain(previous_response_id)
         served_here: Final = (
-            warmup.previous_response_id is not None
-            and ResponsesAPIRequestUtils.decode_responses_api_response_id(warmup.previous_response_id).get(
-                "response_id", warmup.previous_response_id
+            continued_response_id is not None
+            and ResponsesAPIRequestUtils.decode_responses_api_response_id(continued_response_id).get(
+                "response_id", continued_response_id
             )
             in self._session_history
         )
         turn: Final[Mapping[str, object]] = {
             **{key: value for key, value in params.items() if key != "previous_response_id"},
-            **({"previous_response_id": warmup.previous_response_id} if served_here else {}),
-            **({"input": [*warmup.input, *self._input_to_messages(params.get("input"))]} if warmup.input else {}),
+            **({"previous_response_id": continued_response_id} if served_here else {}),
+            **({"input": [*warmup_input, *self._input_to_messages(params.get("input"))]} if warmup_input else {}),
         }
         spliced: Final[dict[str, object]] = (  # mutable-ok: stands in for the parsed frame, which is a dict
             {**dict(msg_obj.items()), "response": turn}
@@ -4179,7 +4179,7 @@ class ManagedResponsesWebSocketHandler:
         source: Final = self._warmup_source_params(msg_obj)
         wire_model: Final = source.get("model") or self.model_group or self.model
         return {
-            "id": f"{self._own_warmup_id_prefix}{uuid.uuid4().hex}",
+            "id": f"{_WARMUP_RESPONSE_ID_PREFIX}{uuid.uuid4().hex}",
             "object": "response",
             "created_at": int(time.time()),
             "status": "completed",
@@ -4204,7 +4204,7 @@ class ManagedResponsesWebSocketHandler:
         response: Final = self._build_warmup_response(msg_obj)
         source: Final = self._warmup_source_params(msg_obj)
         warmup: Final = _WarmupTurn(
-            input=tuple(self._input_to_messages(source.get("input"))),
+            input_json=json.dumps(source.get("input")),
             previous_response_id=_optional_str(source.get("previous_response_id")),
             frame_chars=frame_chars,
         )
@@ -4477,11 +4477,13 @@ class ManagedResponsesWebSocketHandler:
             return
 
         if self._continues_a_forgotten_warmup(parsed):
-            await self._send_error(
-                400,
-                "This connection no longer holds the generate=false input this turn continues from. "
-                "Send that input again with this turn.",
-                "invalid_request_error",
+            await self._send_frame(
+                responses_ws_error_frame(
+                    400,
+                    "invalid_request_error",
+                    "Previous response was not found on this connection. Send the full request again.",
+                    openai_fields={"code": "previous_response_not_found"},
+                )
             )
             return
 
