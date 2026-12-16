@@ -363,12 +363,12 @@ class TestOllamaChatPenaltyParams:
         ],
     )
     def test_penalties_reach_ollama_under_their_own_names(self, sampling_params: dict[str, float]):
-        optional_params = get_optional_params(
+        optional_params: Final = get_optional_params(
             model="test-model",
             custom_llm_provider="ollama_chat",
             **sampling_params,
         )
-        request = OllamaChatConfig().transform_request(
+        request: Final = OllamaChatConfig().transform_request(
             model="test-model",
             messages=[{"role": "user", "content": "hi"}],
             optional_params=optional_params,
