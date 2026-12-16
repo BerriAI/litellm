@@ -3,7 +3,7 @@
 Azure Text Moderation Native Guardrail Integrationfor LiteLLM
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, cast
 
 from fastapi import HTTPException
@@ -42,8 +42,8 @@ class AzureContentSafetyTextModerationGuardrail(AzureGuardrailBase, CustomGuardr
 
     Configuration:
         guardrail_name: Name of the guardrail instance
-        api_key: Azure Text Moderation API key
-        api_base: Azure Text Moderation API endpoint
+        api_base: Azure Content Safety endpoint
+        api_key: Azure Content Safety API key. Omit it to authenticate with Microsoft Entra ID
         default_on: Whether to enable by default
     """
 
@@ -61,10 +61,11 @@ class AzureContentSafetyTextModerationGuardrail(AzureGuardrailBase, CustomGuardr
     def __init__(
         self,
         guardrail_name: str,
-        api_key: str,
-        api_base: str,
+        api_key: str | None = None,
+        api_base: str | None = None,
         severity_threshold: int | None = None,
         severity_threshold_by_category: dict[str, int] | None = None,
+        entra_token_provider: Callable[[], str] | None = None,
         **kwargs,
     ):
         """Initialize Azure Text Moderation guardrail handler."""
@@ -78,6 +79,7 @@ class AzureContentSafetyTextModerationGuardrail(AzureGuardrailBase, CustomGuardr
         super().__init__(
             api_key=api_key,
             api_base=api_base,
+            entra_token_provider=entra_token_provider,
             guardrail_name=guardrail_name,
             **kwargs,
         )

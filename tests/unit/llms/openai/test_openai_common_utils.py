@@ -564,7 +564,7 @@ def _sdk_api_client(
     from litellm.llms.azure.common_utils import BaseAzureLLM
     from litellm.llms.openai.fine_tuning.handler import OpenAIFineTuningAPI
     from litellm.llms.openai.image_variations.handler import OpenAIImageVariationsHandler
-    from litellm.llms.openai.openai import OpenAIAssistantsAPI, OpenAIBatchesAPI, OpenAIFilesAPI
+    from litellm.llms.openai.openai import OpenAIBatchesAPI, OpenAIFilesAPI
 
     kwargs: Final = {
         "api_key": "transport-only",
@@ -574,13 +574,6 @@ def _sdk_api_client(
         "organization": None,
         "client": client,
     }
-    if api == "assistants":
-        assistant_factory: Final = OpenAIAssistantsAPI()
-        return (
-            assistant_factory.async_get_openai_client(**kwargs)
-            if is_async
-            else assistant_factory.get_openai_client(**kwargs)
-        )
     if api == "image_variations":
         variation_factory: Final = OpenAIImageVariationsHandler()
         return (
@@ -629,7 +622,7 @@ async def _list_model_ids(sdk_client: openai.OpenAI | openai.AsyncOpenAI) -> lis
     return [model.id for model in page.data]
 
 
-@pytest.mark.parametrize("api", ["files", "batches", "assistants", "fine_tuning", "image_variations", "azure_gateway"])
+@pytest.mark.parametrize("api", ["files", "batches", "fine_tuning", "image_variations", "azure_gateway"])
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.asyncio
 async def test_sdk_api_factories_keep_httpx_transport_and_request_timeouts(api: str, is_async: bool) -> None:
@@ -695,7 +688,6 @@ async def test_azure_gateway_and_image_variations_use_the_callers_async_session(
         assert not session.is_closed
 
 
-
 def test_reasoning_drop_warning_caps_a_large_caller_value(caplog: pytest.LogCaptureFixture) -> None:
     error: Final = httpx.HTTPStatusError(
         message="422",
@@ -714,6 +706,36 @@ def test_reasoning_drop_warning_caps_a_large_caller_value(caplog: pytest.LogCapt
     assert len(drop_warnings) == 1
     assert len(drop_warnings[0]) < 300
     assert all(fragment in drop_warnings[0] for fragment in ("reasoning_effort='xxx", "'gpt-6.1-sol'", "422"))
+
+
+def test_drop_params_from_422_warns_on_non_reasoning_params(caplog: pytest.LogCaptureFixture) -> None:
+    error: Final = httpx.HTTPStatusError(
+        message="422",
+        request=httpx.Request("POST", "https://example.invalid/v1/chat/completions"),
+        response=httpx.Response(
+            422,
+            json={
+                "error": {
+                    "message": json.dumps(
+                        {"detail": [{"type": "extra_forbidden", "loc": ["body", "custom_flag"], "msg": "Extra inputs"}]}
+                    )
+                }
+            },
+        ),
+    )
+    data: Final[dict[str, object]] = {"model": "gpt-6.1-sol", "messages": [], "custom_flag": True}
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        retried: Final = drop_params_from_unprocessable_entity_error(
+            error, data, model="gpt-6.1-sol", drop_params_gated=True
+        )
+    drop_warnings: Final = [record.getMessage() for record in caplog.records if "Dropping" in record.getMessage()]
+
+    assert "custom_flag" not in retried
+    assert len(drop_warnings) == 1
+    assert all(
+        fragment in drop_warnings[0] for fragment in ("custom_flag", "'gpt-6.1-sol'", "422", "(drop_params=True)")
+    )
 
 
 @pytest.mark.parametrize("upstream_body", ["upstream is down", "<html>bad gateway</html>", "[1, 2]", "12345"])

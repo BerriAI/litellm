@@ -1,7 +1,7 @@
 import asyncio
 import hashlib
 import sys
-from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Iterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from itertools import chain
@@ -79,14 +79,18 @@ class _SupportsExceptionGroup(Protocol):
     def exceptions(self) -> tuple[BaseException, ...]: ...
 
 
-def _flatten_exceptions(error: BaseException) -> tuple[BaseException, ...]:
-    if has_attributes(error, _SupportsExceptionGroup, "exceptions"):
-        return tuple(chain.from_iterable(_flatten_exceptions(child) for child in error.exceptions))
-    return (error,)
+def _leaf_exceptions(error: BaseException) -> Iterator[BaseException]:
+    stack: Final[list[BaseException]] = [error]  # mutable-ok: explicit stack, recursion is banned in litellm/
+    while stack:
+        match stack.pop():
+            case group if has_attributes(group, _SupportsExceptionGroup, "exceptions"):
+                stack.extend(reversed(group.exceptions))
+            case leaf:
+                yield leaf
 
 
 def _unwrap_startup_error(error: BaseExceptionGroup[BaseException]) -> BaseException:
-    leaves: Final = _flatten_exceptions(error)
+    leaves: Final = tuple(_leaf_exceptions(error))
     if not leaves:
         return error
     if len(leaves) == 1:
@@ -319,7 +323,11 @@ async def _targets(context: OperationContext, *, allow_partial_refusal: bool = T
         )
         if resolutions.left_out:
             raise_unusable_profile(resolutions.left_out[0][1])
-        allowed: Final = resolutions.usable
+        from litellm.proxy.mcp_server.artifact_tools import BuiltinArtifactsServer
+
+        allowed: Final = tuple(
+            server for server in resolutions.usable if not isinstance(server, BuiltinArtifactsServer)
+        )
 
         async def prepare(server: MCPServer) -> SubscriptionTarget | MCPUpstreamAuthError:
             server_auth, extra = operations._prepare_mcp_server_headers(
@@ -575,6 +583,9 @@ class GatewaySubscriptions:
         if ready is not None:
             await ready.wait()
 
+    async def has_targets(self, authorization: SubscriptionAuthorization) -> bool:
+        return bool(await self._resolve_targets(await authorization()))
+
     async def legacy_session(self, ctx: ServerRequestContext, authorization: SubscriptionAuthorization) -> None:
         key: Final = id(ctx.session.client_params)
         if ctx.session.client_params is None or key in self._legacy:
@@ -672,6 +683,8 @@ class GatewaySubscriptions:
         )
         targets: Final = await resolve(context)
         _validate_listen_targets(ctx, params, targets)
+        for target in targets:
+            await admit(context, target.server)
         bus: Final = _ListenerBus()
         handler: Final = ListenHandler(bus, max_subscriptions=1, max_buffered_events=128)
 
@@ -685,8 +698,6 @@ class GatewaySubscriptions:
             return fresh
 
         async def relay(target: SubscriptionTarget, *, task_status: TaskStatus[SubscriptionFilter]) -> None:
-            await admit(context, target.server)
-
             legacy: Final = LegacyNotifications()
 
             async def connected(session: ClientSession) -> None:
@@ -760,7 +771,8 @@ class GatewaySubscriptions:
 
         try:
             async with _listener_admission(targets), anyio.create_task_group() as group:
-                honored: Final = await _start_relays(group, relay, targets)
+                async with operations.global_mcp_server_manager.catalog.operation():
+                    honored: Final = await _start_relays(group, relay, targets)
                 notifications: Final = _merge_honored_filters(honored)
                 group.start_soon(_recheck_authorization, check)
                 try:

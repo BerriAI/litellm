@@ -9540,6 +9540,10 @@ def _prefix_hash_ids(count: int) -> list[str]:
     return [f"hash-{index}" for index in range(count)]
 
 
+def _model_prefix_hashes(block_size: object, count: int) -> dict[str, object]:
+    return {"block_size": block_size, "hash_ids": _prefix_hash_ids(count), "tokenizer_source": "model"}
+
+
 def _prefix_spend_row(
     monkeypatch: pytest.MonkeyPatch,
     spend_logs_metadata: Mapping[str, object],
@@ -9573,20 +9577,20 @@ def _prefix_spend_row(
 @pytest.mark.parametrize(
     ("prompt_tokens", "hashes", "kept"),
     [
-        (511, {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}, True),
-        (512, {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}, True),
-        (513, {"block_size": 512, "hash_ids": _prefix_hash_ids(2)}, True),
-        (1000, {"block_size": 512, "hash_ids": _prefix_hash_ids(2)}, True),
-        (1000, {"block_size": 512, "hash_ids": _prefix_hash_ids(3)}, False),
-        (1000, {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}, False),
-        (516, {"block_size": 512, "hash_ids": _prefix_hash_ids(2)}, True),
-        (516, {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}, False),
-        (1000, {"block_size": 256, "hash_ids": _prefix_hash_ids(4)}, True),
-        (512, {"block_size": "512", "hash_ids": _prefix_hash_ids(1)}, False),
-        (0, {"block_size": 512, "hash_ids": []}, False),
+        (511, _model_prefix_hashes(512, 1), True),
+        (512, _model_prefix_hashes(512, 1), True),
+        (513, _model_prefix_hashes(512, 2), True),
+        (1000, _model_prefix_hashes(512, 2), True),
+        (1000, _model_prefix_hashes(512, 3), False),
+        (1000, _model_prefix_hashes(512, 1), False),
+        (516, _model_prefix_hashes(512, 2), True),
+        (516, _model_prefix_hashes(512, 1), False),
+        (1000, _model_prefix_hashes(256, 4), True),
+        (512, _model_prefix_hashes("512", 1), False),
+        (0, _model_prefix_hashes(512, 0), False),
     ],
 )
-def test_spend_row_keeps_prefix_hashes_only_when_they_match_stored_prompt_tokens(
+def test_spend_row_keeps_model_tokenized_prefix_hashes_only_when_they_match_stored_prompt_tokens(
     monkeypatch: pytest.MonkeyPatch,
     prompt_tokens: int,
     hashes: Mapping[str, object],
@@ -9612,12 +9616,27 @@ def test_spend_row_keeps_prefix_hashes_only_when_they_match_stored_prompt_tokens
     )
 
 
+@pytest.mark.parametrize("tokenizer_source", ({}, {"tokenizer_source": "proxy"}), ids=("default", "proxy-fallback"))
+@pytest.mark.parametrize(("prompt_tokens", "hash_count"), ((1000, 1), (1000, 3), (516, 1), (2400, 4)))
+def test_spend_row_keeps_proxy_tokenized_prefix_hashes_when_provider_usage_spans_other_block_counts(
+    monkeypatch: pytest.MonkeyPatch, tokenizer_source: Mapping[str, str], prompt_tokens: int, hash_count: int
+) -> None:
+    hashes: Final = {"block_size": 512, "hash_ids": _prefix_hash_ids(hash_count), **tokenizer_source}
+    row: Final = _prefix_spend_row(
+        monkeypatch,
+        {"owner": "kept", "prefix_block_hashes": hashes},
+        {"prompt_tokens": prompt_tokens, "completion_tokens": 17, "total_tokens": prompt_tokens + 17},
+    )
+    assert json.loads(row["metadata"])["spend_logs_metadata"] == {"owner": "kept", "prefix_block_hashes": hashes}
+    assert row["prompt_tokens"] == prompt_tokens
+
+
 def test_a_prefix_hash_mismatch_records_status_and_preserves_unrelated_metadata(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     usage: Final = {"prompt_tokens": 1000, "completion_tokens": 17, "total_tokens": 1017}
     plain: Final = {"owner": "kept", "nested": {"plan": "original"}}
-    hashes: Final = {"block_size": 512, "hash_ids": _prefix_hash_ids(3)}
+    hashes: Final = _model_prefix_hashes(512, 3)
     captured: Final = {**plain, "prefix_block_hashes": hashes, "prefix_block_hashes_status": "captured"}
     dropped: Final = _prefix_spend_row(monkeypatch, captured, usage)
     untouched: Final = _prefix_spend_row(monkeypatch, plain, usage)
@@ -9633,7 +9652,7 @@ def test_a_prefix_hash_mismatch_records_status_and_preserves_unrelated_metadata(
 def test_prefix_hashes_follow_response_usage_ahead_of_the_logging_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    hashes: Final = {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}
+    hashes: Final = _model_prefix_hashes(512, 1)
     row: Final = _prefix_spend_row(
         monkeypatch,
         {"owner": "kept", "prefix_block_hashes": hashes},
@@ -9651,7 +9670,7 @@ def test_invalid_prompt_usage_drops_prefix_hashes_without_losing_the_spend_row(
 ) -> None:
     usage: Final = {"prompt_tokens": prompt_tokens, "completion_tokens": 1, "total_tokens": 513}
     plain: Final = {"owner": "kept"}
-    hashes: Final = {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}
+    hashes: Final = _model_prefix_hashes(512, 1)
     original: Final = _prefix_spend_row(monkeypatch, plain, usage)
     row: Final = _prefix_spend_row(monkeypatch, {**plain, "prefix_block_hashes": hashes}, usage)
     assert json.loads(row["metadata"]) == {
