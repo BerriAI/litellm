@@ -29,7 +29,7 @@ from litellm.llms.azure.common_utils import resolve_azure_api_key
 from litellm.llms.azure.fine_tuning.handler import AzureOpenAIFineTuningAPI
 from litellm.llms.openai.fine_tuning.handler import OpenAIFineTuningAPI
 from litellm.llms.vertex_ai.fine_tuning.handler import VertexFineTuningAPI
-from litellm.secret_managers.main import get_secret_str
+from litellm.secret_managers.main import get_secret_str, get_secret_str_with_env_fallback
 from litellm.types.llms.openai import FineTuningJobCreate, Hyperparameters
 from litellm.types.router import *
 from litellm.types.utils import CallTypes, LiteLLMFineTuningJob
@@ -87,13 +87,18 @@ def _prepare_azure_extra_body(
     }
 
 
-def _operator_set_azure_api_version_env() -> str | None:
-    env_version: Final = get_secret_str("AZURE_API_VERSION")
-    return None if env_version == litellm.azure_api_version_proxy_default else env_version
+def _operator_set_azure_api_version() -> str | None:
+    env_version: Final = os.environ.get("AZURE_API_VERSION")
+    operator_env: Final = MappingProxyType(
+        {}
+        if env_version is None or env_version == litellm.azure_api_version_proxy_default
+        else {"AZURE_API_VERSION": env_version}
+    )
+    return get_secret_str_with_env_fallback("AZURE_API_VERSION", env=operator_env)
 
 
 def _azure_fine_tuning_api_version(requested: str | None) -> str:
-    return requested or litellm.api_version or _operator_set_azure_api_version_env() or AZURE_FINE_TUNING_API_VERSION
+    return requested or litellm.api_version or _operator_set_azure_api_version() or AZURE_FINE_TUNING_API_VERSION
 
 
 @client

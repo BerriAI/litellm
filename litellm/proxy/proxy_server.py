@@ -5595,6 +5595,11 @@ def _config_row_revision(row: object) -> int | None:
     return revision if isinstance(revision, int) and not isinstance(revision, bool) else None
 
 
+def _forget_azure_api_version_proxy_default(written_keys: Collection[str]) -> None:
+    if "AZURE_API_VERSION" in written_keys:
+        litellm.azure_api_version_proxy_default = None
+
+
 def _restore_environment(keys: frozenset[str], values: Mapping[str, str]) -> None:
     for key in keys:
         if (value := values.get(key)) is None:
@@ -6746,6 +6751,7 @@ class ProxyConfig:
                 key,
             )
         os.environ[key] = value
+        _forget_azure_api_version_proxy_default((key,))
 
     def _warn_on_misplaced_jwt_keys(self, config: dict) -> tuple[str, ...]:
         misplaced_jwt_keys = tuple(key for key in ("enable_jwt_auth", "litellm_jwtauth") if key in config)
@@ -8761,6 +8767,7 @@ class ProxyConfig:
         )
         applied: Final = {**decrypted, **{key.upper(): decrypted_value for key, decrypted_value in decrypted.items()}}
         os.environ.update(applied)
+        _forget_azure_api_version_proxy_default(applied)
         previous_keys: Final = self._db_environment_keys
         if revision is None or revision == applied_revision:
             self._db_environment_keys = self._db_environment_keys | frozenset(applied)
@@ -10084,8 +10091,11 @@ async def initialize(
         user_api_base = api_base
         dynamic_config[user_model]["api_base"] = api_base
     if api_version:
+        config_set_the_same_api_version: Final = os.environ.get("AZURE_API_VERSION") == api_version
         os.environ["AZURE_API_VERSION"] = api_version  # set this for azure - litellm can read this from the env
-        litellm.azure_api_version_proxy_default = api_version if api_version_is_cli_default is True else None
+        litellm.azure_api_version_proxy_default = (
+            api_version if api_version_is_cli_default is True and not config_set_the_same_api_version else None
+        )
     if max_tokens:  # model-specific param
         dynamic_config[user_model]["max_tokens"] = max_tokens
     if temperature:  # model-specific param
