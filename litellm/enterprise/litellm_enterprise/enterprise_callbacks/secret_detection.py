@@ -11,7 +11,6 @@ import sys
 sys.path.insert(
     0, os.path.abspath("../..")
 )  # Adds the parent directory to the system path
-import ast
 import configparser
 import contextlib
 import hashlib
@@ -24,7 +23,6 @@ from collections import OrderedDict
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from functools import cache, partial
-from pathlib import Path
 from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, Optional
 
@@ -519,31 +517,18 @@ def _plugin_entries(plugins_used: object) -> Mapping[str, Mapping[str, JsonValue
 
 
 def _plugin_class_names(path: str) -> frozenset[str]:
-    """Names of the classes the file at a detect-secrets plugin ``path`` defines or imports outside any class or
-    function, read without running it, so the file is still imported only by detect-secrets; none when it cannot
-    be read."""
-    file: Final = Path(path[len("file://") :])
-    if not file.is_file():
-        return frozenset()
+    """``__name__`` of each plugin class the file at a detect-secrets plugin ``path`` binds, by which detect-secrets
+    finds a plugin, read from the file's module imported once per worker; none when the file cannot be imported,
+    which its first scan then reports as before."""
+    from detect_secrets.core.plugins.util import (
+        get_plugins_from_module,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    )
+
     try:
-        tree: Final = ast.parse(file.read_bytes())
-    except (OSError, SyntaxError, ValueError, RecursionError):
+        module: Final = _plugin_module(os.path.realpath(path[len("file://") :]))
+    except Exception:  # noqa: BLE001  # importing an admin's plugin file runs their code, which can raise anything
         return frozenset()
-    return frozenset(_class_names(tree))
-
-
-def _class_names(tree: ast.Module) -> Iterator[str]:
-    """``__name__`` of the classes ``tree`` defines or imports, in it or in any block of it but not inside a class
-    or function, which is where detect-secrets finds a plugin by that name, walked without recursion so that a
-    file nesting expressions deeper than the recursion limit still reads."""
-    nodes: Final = list[ast.AST]([tree])
-    for node in nodes:
-        if isinstance(node, ast.ClassDef):
-            yield node.name
-        elif isinstance(node, ast.ImportFrom):
-            yield from (alias.name for alias in node.names)
-        elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            nodes.extend(ast.iter_child_nodes(node))  # rebind-ok: the walk queues each node's children on the list it iterates, so it needs no recursion
+    return frozenset(plugin.__name__ for plugin in get_plugins_from_module(module))  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
 
 
 def _with_bundled_paths(plugins: Iterable[Mapping[str, JsonValue]]) -> Sequence[Mapping[str, JsonValue]]:
