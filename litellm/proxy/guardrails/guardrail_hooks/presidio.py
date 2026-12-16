@@ -31,7 +31,7 @@ from datetime import datetime
 from functools import reduce
 from itertools import accumulate, chain, count, groupby, pairwise
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, cast
 
 import aiohttp
 from pydantic import ConfigDict, JsonValue, TypeAdapter, with_config
@@ -191,17 +191,32 @@ def _holds_json_object_frame(frames: bytes) -> bool:
     )
 
 
-def _unfinished_placeholder_length(text: str, pii_tokens: Mapping[str, str]) -> int:
+class _PlaceholderStarts(NamedTuple):
+    """What a stream needs to spot placeholder text in a chunk without walking the whole placeholder map."""
+
+    unfinished: frozenset[str]
+    longest_unfinished: int
+    first_characters: frozenset[str]
+
+
+def _unfinished_starts(token: str) -> Iterator[str]:
+    return (token[:size] for size in range(1, len(token)))
+
+
+def _placeholder_starts(pii_tokens: Mapping[str, str]) -> _PlaceholderStarts:
+    unfinished: Final = frozenset(chain.from_iterable(map(_unfinished_starts, pii_tokens)))
+    return _PlaceholderStarts(
+        unfinished=unfinished,
+        longest_unfinished=max(map(len, unfinished), default=0),
+        first_characters=frozenset(token[:1] for token in pii_tokens),
+    )
+
+
+def _unfinished_placeholder_length(text: str, starts: _PlaceholderStarts) -> int:
     """Length of the longest ending of text that a later chunk could complete into a placeholder."""
-    return max(
-        (
-            next(
-                (size for size in range(min(len(token) - 1, len(text)), 0, -1) if token.startswith(text[-size:])),
-                0,
-            )
-            for token in pii_tokens
-        ),
-        default=0,
+    return next(
+        (size for size in range(min(starts.longest_unfinished, len(text)), 0, -1) if text[-size:] in starts.unfinished),
+        0,
     )
 
 
@@ -2096,6 +2111,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         held_text: Mapping[int, str],
         streamed_tokens: Mapping[int, frozenset[str]],
         pii_tokens: Mapping[str, str],
+        starts: _PlaceholderStarts,
     ) -> tuple[ModelResponseStream, Mapping[int, str], Mapping[int, frozenset[str]]]:
         """Restore the chunk's finished placeholders and hold back an ending that may be the start of one."""
         if not any(choice.delta.content or held_text.get(choice.index) for choice in chunk.choices):
@@ -2111,8 +2127,11 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 choice.delta.content = self._unmask_pii_text(text, dict(last_tokens)) or choice.delta.content
                 still_held[choice.index] = ""
                 continue
-            ready = text[: len(text) - _unfinished_placeholder_length(text, pii_tokens)]
+            ready = text[: len(text) - _unfinished_placeholder_length(text, starts)]
             still_held[choice.index] = text[len(ready) :]
+            choice.delta.content = ready
+            if not any(character in ready for character in starts.first_characters):
+                continue
             now_streamed[choice.index] = streamed | {token for token in pii_tokens if token in ready}
             choice.delta.content = reduce(lambda done, token: done.replace(token, pii_tokens[token]), pii_tokens, ready)
         return unmasked, {**held_text, **still_held}, {**streamed_tokens, **now_streamed}
@@ -2202,6 +2221,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         pii_tokens: Final = _string_pii_tokens(raw_pii_tokens)
 
         remaining_chunks: list[ModelResponseStream] = []
+        starts: Final = _placeholder_starts(pii_tokens)
         held_text: Mapping[int, str] = {}  # rebind-ok: each text chunk hands its unfinished placeholder to the next
         streamed_tokens: Mapping[int, frozenset[str]] = {}  # rebind-ok: grows as each choice streams a placeholder
         last_text_chunk: ModelResponseStream | None = None  # rebind-ok: the latest text chunk shapes a flush chunk
@@ -2216,7 +2236,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     else:
                         last_text_chunk = chunk
                         unmasked_chunk, held_text, streamed_tokens = self._unmasked_text_chunk(
-                            chunk, held_text, streamed_tokens, pii_tokens
+                            chunk, held_text, streamed_tokens, pii_tokens, starts
                         )
                         yield unmasked_chunk
                 elif isinstance(chunk, bytes):
