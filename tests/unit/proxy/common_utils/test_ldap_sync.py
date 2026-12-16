@@ -559,7 +559,7 @@ async def test_read_that_uses_most_of_the_time_budget_leaves_the_team_writes_a_f
 
 
 @pytest.mark.asyncio
-async def test_no_team_write_starts_once_a_roster_transaction_could_outlive_the_job_lock(
+async def test_no_team_write_starts_once_the_last_roster_write_could_outlive_the_job_lock(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
     prisma: Final = _FakePrisma(users=[_user("alice")], teams=[_team()])

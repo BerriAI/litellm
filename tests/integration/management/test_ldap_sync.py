@@ -50,8 +50,6 @@ BUDGET_BIG: Final = "ldap-budget-big"
 BUDGET_SMALL: Final = "ldap-budget-small"
 BUDGET_MEMBERS: Final = tuple(f"budget-{index:02d}" for index in range(60))
 KEEPERS: Final = ("keeper-1", "keeper-2")
-# interval_minutes 5 gives the shortest read budget, (5 * 60 - 1) / 2 = 149.5 s, and a 74 s directory timeout. Eleven
-# range reads of 20 s each stay under the timeout but add up to 220 s, so the big group always outlasts the budget.
 BUDGET_RANGE_SIZE: Final = 5
 SLOW_RANGE_SECONDS: Final = 20.0
 TEAM_KEYS_SQL: Final = """

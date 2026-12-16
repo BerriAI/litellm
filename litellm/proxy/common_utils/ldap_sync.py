@@ -53,7 +53,6 @@ from litellm.types.proxy.management_endpoints.internal_user_endpoints import (
 
 LDAP_SYNC_JOB_ID: Final = "ldap_team_sync"
 _DIRECTORY_READERS: Final = 4
-# One roster transaction plus as much again for team creation, the transaction slot wait, and post-commit work.
 _WRITE_RESERVE_SECONDS: Final = 2 * ROSTER_TX_TIMEOUT.total_seconds()
 _OUT_OF_BUDGET: Final = "LDAP group read did not finish within the sync time budget; retrying next interval"
 _T = TypeVar("_T")
