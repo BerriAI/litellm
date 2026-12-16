@@ -5600,6 +5600,11 @@ def _forget_azure_api_version_proxy_default(written_keys: Collection[str]) -> No
         litellm.azure_api_version_proxy_default = None
 
 
+def _restore_azure_api_version_proxy_default(restored_keys: Collection[str], default_before_db: str | None) -> None:
+    if "AZURE_API_VERSION" in restored_keys:
+        litellm.azure_api_version_proxy_default = default_before_db
+
+
 def _restore_environment(keys: frozenset[str], values: Mapping[str, str]) -> None:
     for key in keys:
         if (value := values.get(key)) is None:
@@ -5891,6 +5896,7 @@ class ProxyConfig:
         self.litellm_settings: Final[SettingsStore] = SettingsStore("litellm_settings")
         self.environment_variables: Final[SettingsStore] = SettingsStore("environment_variables")
         self._environment_before_db: Mapping[str, str] | None = None
+        self._azure_api_version_proxy_default_before_db: str | None = None
         self._db_environment_revision: int | None = None
         self._environment_read_numbers: Final = itertools.count(1)
         self._latest_applied_environment_read: int = 0
@@ -8776,6 +8782,7 @@ class ProxyConfig:
             still_stored: Final = stored | frozenset(key.upper() for key in stored)
             removed: Final = previous_keys - still_stored
             _restore_environment(removed - _SSO_ENVIRONMENT_VARIABLES, environment_before_db)
+            _restore_azure_api_version_proxy_default(removed, self._azure_api_version_proxy_default_before_db)
             self._sso_environment_removals = (
                 self._sso_environment_removals | (removed & _SSO_ENVIRONMENT_VARIABLES)
             ) - still_stored
@@ -8816,6 +8823,7 @@ class ProxyConfig:
     def _captured_environment_before_db(self) -> Mapping[str, str]:
         if self._environment_before_db is None:
             self._environment_before_db = MappingProxyType(dict(os.environ))
+            self._azure_api_version_proxy_default_before_db = litellm.azure_api_version_proxy_default
         return self._environment_before_db
 
     def _apply_litellm_settings_db_values(self, db_values: Mapping[str, SettingsJsonValue]) -> None:

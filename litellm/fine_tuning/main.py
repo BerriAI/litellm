@@ -22,7 +22,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import AZURE_FINE_TUNING_API_VERSION
+from litellm.constants import AZURE_DEFAULT_API_VERSION, AZURE_FINE_TUNING_API_VERSION
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, require_attributes
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.llms.azure.common_utils import resolve_azure_api_key
@@ -65,7 +65,7 @@ def _prepare_azure_extra_body(
     Prepare extra_body for Azure fine-tuning API by combining Azure-specific parameters.
 
     Azure fine-tuning API accepts additional parameters beyond the standard OpenAI spec:
-    - trainingType: Training tier (Standard, GlobalStandard, or Developer)
+    - trainingType: Training tier (Standard, GlobalStandard, DataZoneStandard, or DeveloperTier)
     - prompt_loss_weight: Weight for prompt loss in training
 
     These parameters must be passed in the extra_body field when calling the Azure OpenAI SDK.
@@ -97,8 +97,19 @@ def _operator_set_azure_api_version() -> str | None:
     return get_secret_str_with_env_fallback("AZURE_API_VERSION", env=operator_env)
 
 
+def _user_set_azure_default_api_version() -> str | None:
+    default_version: Final = litellm.AZURE_DEFAULT_API_VERSION
+    return None if default_version == AZURE_DEFAULT_API_VERSION else default_version
+
+
 def _azure_fine_tuning_api_version(requested: str | None) -> str:
-    return requested or litellm.api_version or _operator_set_azure_api_version() or AZURE_FINE_TUNING_API_VERSION
+    return (
+        requested
+        or litellm.api_version
+        or _operator_set_azure_api_version()
+        or _user_set_azure_default_api_version()
+        or AZURE_FINE_TUNING_API_VERSION
+    )
 
 
 @client

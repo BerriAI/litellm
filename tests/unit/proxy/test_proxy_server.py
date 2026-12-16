@@ -5032,6 +5032,29 @@ async def test_azure_fine_tuning_uses_an_azure_api_version_saved_after_proxy_boo
     )
 
 
+async def test_azure_fine_tuning_goes_back_to_its_own_api_version_once_a_saved_azure_api_version_is_deleted(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy_config: Final = ProxyConfig()
+
+    def save_then_delete_api_version() -> None:
+        environment_before_db: Final = proxy_config._captured_environment_before_db()
+        proxy_config._apply_db_environment_variables(
+            {"AZURE_API_VERSION": "2024-10-21"}, revision=1, environment_before_db=environment_before_db, read=1
+        )
+        proxy_config._apply_db_environment_variables({}, revision=2, environment_before_db=environment_before_db, read=2)
+
+    sent_api_version: Final = await _boot_proxy_and_create_azure_fine_tuning_job(
+        True,
+        "https://saved-then-deleted.openai.azure.test",
+        respx_mock,
+        monkeypatch,
+        after_boot=save_then_delete_api_version,
+    )
+
+    assert sent_api_version == "2025-04-01-preview"
+
+
 @pytest.mark.parametrize(
     ("method", "path"),
     [
