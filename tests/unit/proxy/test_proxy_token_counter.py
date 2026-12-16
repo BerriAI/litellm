@@ -10438,8 +10438,9 @@ async def _count_on_one_bedrock_deployment(
     peer_reply: Mapping[str, JsonValue],
     route: str = "messages",
     model_info: Mapping[str, JsonValue] | None = None,
+    peer_status: int = 200,
 ) -> tuple[object, tuple[httpx.Request, ...]]:
-    peer: Final = _CountTokensPeer(peer_reply)
+    peer: Final = _CountTokensPeer(peer_reply, peer_status)
     client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(peer))
     deployment: Final = {
         "model_name": "counted",
@@ -10480,6 +10481,17 @@ async def _count_on_one_bedrock_deployment(
             None,
             _MANTLE_US_EAST_1_COUNT_URL,
             "/us-east-1/bedrock/aws4_request",
+            "anthropic.claude-opus-5-5",
+        ),
+        (
+            {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/anthropic.claude-opus-5-5",
+                "aws_region_name": "us-west-2",
+            },
+            None,
+            "https://bedrock-mantle.us-west-2.api.aws/anthropic/v1/messages/count_tokens",
+            "/us-west-2/bedrock/aws4_request",
             "anthropic.claude-opus-5-5",
         ),
         (
@@ -10547,6 +10559,18 @@ async def _count_on_one_bedrock_deployment(
         ),
         (
             {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/anthropic.claude-opus-5-5",
+                "api_base": "https://mantle.internal.example.com/v1",
+                "aws_region_name": "us-west-2",
+            },
+            None,
+            "https://mantle.internal.example.com/anthropic/v1/messages/count_tokens",
+            "/us-west-2/bedrock/aws4_request",
+            "anthropic.claude-opus-5-5",
+        ),
+        (
+            {
                 "model": "bedrock_mantle/anthropic.claude-opus-5-5",
                 "aws_region_name": "us-east-1",
                 "api_key": "<MANTLE_API_KEY>",
@@ -10567,12 +10591,14 @@ async def _count_on_one_bedrock_deployment(
     ids=[
         "opus-pinned-sigv4",
         "us-opus",
+        "opus-in-its-region",
         "haiku-in-its-region",
         "us-gov-region-prefix",
         "us-gov-region-name",
         "unlisted-claude-public-host-openai-v1",
         "unlisted-claude-public-host-v1",
         "custom-host",
+        "custom-host-in-its-region",
         "api-key",
         "bedrock-mantle-api-key-env",
     ],
@@ -10599,6 +10625,53 @@ async def test_messages_count_on_a_bedrock_mantle_claude_deployment_is_one_count
     )
     assert [str(request.url) for request in sent] == [expected_url]
     assert expected_authorization in sent[0].headers["Authorization"]
+
+
+@pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied_status", [401, 403])
+async def test_a_bedrock_mantle_claude_count_mantle_denies_answers_the_local_estimate_it_answered_before(
+    monkeypatch: pytest.MonkeyPatch, denied_status: int
+) -> None:
+    response, sent = await _count_on_one_bedrock_deployment(
+        monkeypatch,
+        {**_AWS_TEST_CREDENTIALS, "model": "bedrock_mantle/anthropic.claude-opus-5-5", "aws_region_name": "us-east-1"},
+        {"messages": [_PARIS_WEATHER_TURN]},
+        {"message": "User is not authorized to perform: bedrock-mantle:CountTokens"},
+        peer_status=denied_status,
+    )
+
+    assert [str(request.url) for request in sent] == [_MANTLE_US_EAST_1_COUNT_URL]
+    assert isinstance(response, dict)
+    assert response["litellm_count_source"] == "local_estimate"
+    assert response["input_tokens"] > 0
+
+
+@pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_info", "peer_status"),
+    [
+        ({"token_count_model": {"model": "anthropic.claude-opus-5-5", "litellm_provider": "bedrock_mantle"}}, 403),
+        (None, 404),
+    ],
+    ids=["configured-count-model-denied", "model-not-served"],
+)
+async def test_a_bedrock_mantle_claude_count_answers_mantle_failures_the_local_estimate_does_not_stand_in_for(
+    monkeypatch: pytest.MonkeyPatch, model_info: Mapping[str, JsonValue] | None, peer_status: int
+) -> None:
+    response, sent = await _count_on_one_bedrock_deployment(
+        monkeypatch,
+        {**_AWS_TEST_CREDENTIALS, "model": "bedrock_mantle/anthropic.claude-opus-5-5", "aws_region_name": "us-east-1"},
+        {"messages": [_PARIS_WEATHER_TURN]},
+        {"message": "Mantle refused the count"},
+        model_info=model_info,
+        peer_status=peer_status,
+    )
+
+    assert len(sent) == 1
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == peer_status
 
 
 @pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")

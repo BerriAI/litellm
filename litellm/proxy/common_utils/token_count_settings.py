@@ -179,17 +179,16 @@ def _within_deployment_geography(
 
 
 def _resolved_count_model(
-    configured: object, default: object, deployment_region: Callable[[], str]
+    configured: object, default: object, deployment_region: Callable[[], str], counts_in_deployment_region: bool
 ) -> TokenCountModel | None:
     configured_mapping: Final = as_str_mapping(configured)
     if configured_mapping is not None:
         return _count_model(configured_mapping, configured=True)
     default_mapping: Final = as_str_mapping(default)
-    return (
-        None
-        if default_mapping is None
-        else _within_deployment_geography(_count_model(default_mapping, configured=False), deployment_region)
-    )
+    default_model: Final = None if default_mapping is None else _count_model(default_mapping, configured=False)
+    if counts_in_deployment_region and default_model is not None:
+        return replace(default_model, region=None)
+    return _within_deployment_geography(default_model, deployment_region)
 
 
 def _tokenizer(value: object) -> TokenCountTokenizer | None:
@@ -201,12 +200,18 @@ def _tokenizer(value: object) -> TokenCountTokenizer | None:
 
 
 def resolve_token_count_settings(
-    configured: Mapping[str, object], default: Mapping[str, object], deployment_region: Callable[[], str]
+    configured: Mapping[str, object],
+    default: Mapping[str, object],
+    deployment_region: Callable[[], str],
+    counts_in_deployment_region: bool = False,
 ) -> TokenCountSettings:
     return TokenCountSettings(
         framing=_configured_framing(configured, default, "token_count_framing"),
         count_model=_resolved_count_model(
-            configured.get("token_count_model"), default.get("token_count_model"), deployment_region
+            configured.get("token_count_model"),
+            default.get("token_count_model"),
+            deployment_region,
+            counts_in_deployment_region,
         ),
         tokenizer=_tokenizer(default.get("token_count_tokenizer")),
         tool_framing=_configured_framing(configured, default, "token_count_tool_framing"),

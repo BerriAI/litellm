@@ -146,6 +146,7 @@ from litellm.llms.bedrock.count_tokens.kimi_k3 import (
     kimi_k3_template_tokens,
     kimi_k3_tokens,
 )
+from litellm.llms.bedrock_mantle.common_utils import is_bedrock_mantle_deployment
 from litellm.proxy._types import (
     UI_TEAM_ID,
     AwsErrorTypeProxyException,
@@ -15127,6 +15128,7 @@ async def _provider_token_count(
     added_framing: int = 0,
     forwards_request_fields: bool = False,
     estimates_on_any_failure: bool = False,
+    estimates_when_denied: bool = False,
 ) -> Union["TokenCountResponse", ProviderCountFailure, None]:
     """Count with the provider, using the token_count_model in its region when one is set.
 
@@ -15159,14 +15161,28 @@ async def _provider_token_count(
         "If that region is not enabled for the AWS account, enable it or set token_count_model in model_info"
     )
     failure: Final = counted if region_hint is None else counted.with_hint(region_hint)
-    framing_can_stand_in: Final = (count_model is None or not count_model.configured) and (
+    count_model_unconfigured: Final = count_model is None or not count_model.configured
+    framing_can_stand_in: Final = count_model_unconfigured and (
         failure.cannot_count_model
         or (estimates_on_any_failure and not failure.rejected_before_provider_call)
         or (pinned_count_model is not None and failure.denied_in_region)
     )
-    if not (framing_can_stand_in and settings.frames_counts and local_estimate_allowed):
+    estimate_stands_in_for_denial: Final = (
+        estimates_when_denied and count_model_unconfigured and failure.denied_in_region
+    )
+    estimate_stands_in: Final = local_estimate_allowed and (
+        (framing_can_stand_in and settings.frames_counts) or estimate_stands_in_for_denial
+    )
+    if not estimate_stands_in:
         raise failure.to_proxy_exception()
-    if pinned_count_model is not None:
+    if estimate_stands_in_for_denial:
+        verbose_proxy_logger.warning(
+            "Token count for %s answered %s from Bedrock Mantle, so it falls back to the local estimate. "
+            "Allow bedrock-mantle:CountTokens to count on Mantle",
+            request_model,
+            failure.status_code,
+        )
+    elif pinned_count_model is not None:
         verbose_proxy_logger.warning(
             "Token count for %s answered %s from %s in %s, so it falls back to the framed local estimate",
             request_model,
@@ -16280,6 +16296,7 @@ async def _count_request_tokens(
         configured=deployment_view.get("model_info", {}),
         default=cost_map_row,
         deployment_region=partial(_deployment_aws_region, deployment_view),
+        counts_in_deployment_region=is_bedrock_mantle_deployment(deployment_view.get("litellm_params", {})),
     )
 
     # Try provider-specific token counting first - only for non-direct requests (from provider endpoints)
@@ -16495,6 +16512,7 @@ async def _count_request_tokens(
             forwards_request_fields=(context_edits is not None and edited_request is None)
             or bool(forwarded_count_options),
             estimates_on_any_failure=provider_counter.estimates_on_any_failure,
+            estimates_when_denied=is_bedrock_mantle_deployment(count_litellm_params),
         )
     )
     if isinstance(ladder, TokenCountResponse):
