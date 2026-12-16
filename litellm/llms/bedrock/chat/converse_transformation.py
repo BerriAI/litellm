@@ -35,6 +35,7 @@ from litellm.integrations.anthropic_cache_control_hook import (
 )
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     drops_unsupported_params,
     filter_exceptions_from_params,
@@ -613,6 +614,70 @@ def _cache_mark_kept(block: Mapping[str, object], keeps_cache_marks: bool) -> Ma
     return {"cache_control": cache_control} if keeps_cache_marks and cache_control is not None else {}
 
 
+def _normalize_search_result_content(raw_content: object) -> object:
+    items: Final = as_object_list(raw_content)
+    if items is None:
+        return raw_content
+    return [
+        {"type": "text", **parsed}
+        if (parsed := as_str_mapping(block)) is not None and "text" in parsed and "type" not in parsed
+        else block
+        for block in items
+    ]
+
+
+def _has_search_result_text(raw_content: object) -> bool:
+    items: Final = as_object_list(raw_content)
+    if items is None:
+        return False
+    return any((parsed := as_str_mapping(block)) is not None and bool(parsed.get("text")) for block in items)
+
+
+def _search_result_parts(message: AllMessageValues) -> tuple[Mapping[str, object], ...]:
+    search_results: Final = as_object_list(message_field(message, "search_results"))
+    if search_results is None:
+        return ()
+    raw_parts: Final[tuple[Mapping[str, object], ...]] = tuple(
+        {
+            **parsed,
+            "type": "search_result",
+            **({"content": _normalize_search_result_content(parsed["content"])} if "content" in parsed else {}),
+        }
+        for result in search_results
+        if (parsed := as_str_mapping(result)) is not None and _has_search_result_text(parsed.get("content"))
+    )
+    cache_control: Final[object] = message_field(message, "cache_control")
+    if raw_parts and cache_control is not None and "cache_control" not in raw_parts[-1]:
+        last_with_cache: Final[Mapping[str, object]] = {**raw_parts[-1], "cache_control": cache_control}
+        return (*raw_parts[:-1], last_with_cache)
+    return raw_parts
+
+
+def _search_result_part_texts(part: Mapping[str, object]) -> tuple[str, ...]:
+    source_part: Final = (str(part["source"]),) if part.get("source") else ()
+    title_part: Final = (str(part["title"]),) if part.get("title") else ()
+    blocks: Final = as_object_list(part.get("content")) or ()
+    content_parts: Final = tuple(
+        str(parsed["text"]) for block in blocks if (parsed := as_str_mapping(block)) is not None and parsed.get("text")
+    )
+    return (*source_part, *title_part, *content_parts)
+
+
+def _supports_user_search_result_blocks(model: str) -> bool:
+    return "claude" in model.lower()
+
+
+def _search_result_guard_text(parts: Sequence[Mapping[str, object]]) -> str:
+    return "\n".join(chain.from_iterable(map(_search_result_part_texts, parts)))
+
+
+def _has_guardrail_config(chat_params: Mapping[str, object]) -> bool:
+    if chat_params.get("guardrailConfig") is not None:
+        return True
+    extra_body: Final = as_str_mapping(chat_params.get("extra_body"))
+    return extra_body is not None and extra_body.get("guardrailConfig") is not None
+
+
 class AmazonConverseConfig(BaseConfig):
     """
     Reference - https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html
@@ -729,7 +794,11 @@ class AmazonConverseConfig(BaseConfig):
 
     @staticmethod
     def _neutralize_orphaned_tool_blocks(
-        messages: list[AllMessageValues], optional_params: dict[str, object], *, guards_tool_results: bool
+        messages: list[AllMessageValues],
+        optional_params: dict[str, object],
+        *,
+        guards_tool_results: bool,
+        preserves_search_results: bool = False,
     ) -> list[AllMessageValues]:
         if optional_params.get("tools") or not AmazonConverseConfig._has_orphaned_tool_blocks(messages):
             return messages
@@ -739,11 +808,22 @@ class AmazonConverseConfig(BaseConfig):
             "accepts the request without a toolConfig. Non-text tool-result "
             "payloads are dropped. Pass `tools=` to preserve structured tool calling."
         )
-        return list(AmazonConverseConfig._orphaned_tool_blocks_as_text(messages, guards_tool_results))
+        return list(
+            AmazonConverseConfig._orphaned_tool_blocks_as_text(
+                messages,
+                guards_tool_results,
+                has_guardrail="guardrailConfig" in optional_params,
+                preserves_search_results=preserves_search_results,
+            )
+        )
 
     @staticmethod
     def _orphaned_tool_blocks_as_text(
-        messages: Sequence[AllMessageValues], guards_tool_results: bool
+        messages: Sequence[AllMessageValues],
+        guards_tool_results: bool,
+        *,
+        has_guardrail: bool = False,
+        preserves_search_results: bool = False,
     ) -> tuple[AllMessageValues, ...]:
         from litellm.litellm_core_utils.prompt_templates.common_utils import (
             convert_content_list_to_str,
@@ -776,6 +856,21 @@ class AmazonConverseConfig(BaseConfig):
                 text: Final = "\n".join(part for part in (base_text, *call_texts) if part)
                 return ChatCompletionAssistantMessage(role="assistant", content=text)
             if role in ("tool", "function"):
+                search_result_parts: Final = _search_result_parts(message) if preserves_search_results else ()
+                if search_result_parts:
+                    guard_part_type: Final[str | None] = (
+                        "guarded_text" if guards_tool_results else ("text" if has_guardrail else None)
+                    )
+                    guarded_parts: Final[tuple[Mapping[str, object], ...]] = (
+                        (*search_result_parts, {"type": guard_part_type, "text": guarded_text})
+                        if guard_part_type is not None
+                        and (guarded_text := _search_result_guard_text(search_result_parts))
+                        else search_result_parts
+                    )
+                    return cast(  # cast-ok: Bedrock user turns carry search_result parts, which OpenAI content omits
+                        AllMessageValues,
+                        {"role": "user", "content": list(guarded_parts)},
+                    )
                 tool_call_id = message.get("tool_call_id")
                 name = message.get("name")
                 label = f"tool result for {tool_call_id or name or 'unknown'}"
@@ -833,7 +928,14 @@ class AmazonConverseConfig(BaseConfig):
             if not litellm.bedrock_neutralize_orphaned_tool_blocks
             or tools
             or self._response_format_adds_tools(chat_params, model, model_info)
-            else self._orphaned_tool_blocks_as_text(system_placed, guards_tool_results=False)
+            else self._orphaned_tool_blocks_as_text(
+                system_placed,
+                guards_tool_results=False,
+                has_guardrail=_has_guardrail_config(chat_params),
+                preserves_search_results=_supports_user_search_result_blocks(
+                    self._deployment_base_model(litellm_params) or model
+                ),
+            )
         )
         user_continue_message: Final = _deployment_user_continue_message(litellm_params)
         return user_turns_as_converse_sends_them(
@@ -844,11 +946,18 @@ class AmazonConverseConfig(BaseConfig):
 
     @staticmethod
     def _handle_orphaned_tool_blocks(
-        messages: list[AllMessageValues], optional_params: dict[str, object], *, guards_tool_results: bool
+        messages: list[AllMessageValues],
+        optional_params: dict[str, object],
+        *,
+        guards_tool_results: bool,
+        preserves_search_results: bool = False,
     ) -> list[AllMessageValues]:
         if litellm.bedrock_neutralize_orphaned_tool_blocks:
             return AmazonConverseConfig._neutralize_orphaned_tool_blocks(
-                messages, optional_params, guards_tool_results=guards_tool_results
+                messages,
+                optional_params,
+                guards_tool_results=guards_tool_results,
+                preserves_search_results=preserves_search_results,
             )
 
         if optional_params.get("tools") is not None or not has_tool_call_blocks(messages):
@@ -3052,7 +3161,10 @@ class AmazonConverseConfig(BaseConfig):
         )
 
         guard_input: Final = self._handle_orphaned_tool_blocks(
-            messages, request_params, guards_tool_results=guards_user_input
+            messages,
+            request_params,
+            guards_tool_results=guards_user_input,
+            preserves_search_results=_supports_user_search_result_blocks(capability_model),
         )
         messages = (
             guard_input
@@ -3217,7 +3329,10 @@ class AmazonConverseConfig(BaseConfig):
         )
 
         guard_input: Final = self._handle_orphaned_tool_blocks(
-            messages, request_params, guards_tool_results=guards_user_input
+            messages,
+            request_params,
+            guards_tool_results=guards_user_input,
+            preserves_search_results=_supports_user_search_result_blocks(capability_model),
         )
         messages = (
             guard_input
