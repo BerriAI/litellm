@@ -109,11 +109,18 @@ def run_in_own_process_group(
     ) as process:
         try:
             stdout, stderr = process.communicate(timeout=timeout_seconds)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            _ = process.communicate()
+        except BaseException:
+            _kill_group(process)
             raise
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
+def _kill_group(process: subprocess.Popen[str]) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    _ = process.communicate()
 
 
 BASE_FLAGS: Final = (
