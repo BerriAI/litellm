@@ -561,57 +561,81 @@ impl<'a, C: RouterCache> Health<'a, C> {
         failure: &AttemptError,
         cooldown: Duration,
     ) -> Result<Option<Cooled>, Error> {
-        let pod = match &failure.pod {
-            Some(pod) if self.has_live_sibling(pod).await? => Some(&pod.id),
-            _ => None,
+        let pod = failure.pod.as_deref();
+        let live_sibling = match pod {
+            Some(pod) => self.has_live_sibling(pod).await?,
+            None => false,
         };
-        let (counter, shape) = match pod {
-            Some(pod) => (
-                &**pod,
-                GroupShape {
-                    single_deployment: false,
-                    batch_calls_only: false,
-                    ..shape
-                },
-            ),
-            None => (deployment.id.as_str(), shape),
+        let deployment_cools = !live_sibling
+            && self
+                .rule_cools(
+                    settings,
+                    deployment,
+                    shape,
+                    failure,
+                    cooldown,
+                    &deployment.id,
+                )
+                .await?;
+        let pod_shape = GroupShape {
+            single_deployment: false,
+            batch_calls_only: false,
+            ..shape
         };
-        let cools = match cooldown_rule(settings, deployment, shape, failure, cooldown) {
-            CooldownRule::Never => false,
-            CooldownRule::Ratio {
-                status,
-                single_deployment,
-            } => {
-                let outcomes = self.outcomes_this_minute(counter).await?;
-                CooldownRule::ratio_cools(status, single_deployment, outcomes)
+        let pod_cools = match pod {
+            Some(pod) if !deployment_cools && !pod.siblings.is_empty() => {
+                self.rule_cools(settings, deployment, pod_shape, failure, cooldown, &pod.id)
+                    .await?
             }
-            // `should_cooldown_based_on_allowed_fails_policy`: count this failure, then compare.
-            CooldownRule::Counter {
-                allowed,
-                suffix,
-                ttl,
-            } => {
-                let fails = self
-                    .cache
-                    .increment_allowed_fails(counter, suffix.as_deref(), ttl)
-                    .await?;
-                fails > allowed
-            }
+            _ => false,
         };
-        if !cools {
-            return Ok(None);
-        }
         let (id, cooled) = match pod {
-            Some(pod) => (pod.to_string(), Cooled::Pod(pod.clone(), cooldown)),
-            None if shape.batch_calls_only => (
+            Some(pod) if pod_cools => (pod.id.to_string(), Cooled::Pod(pod.id.clone(), cooldown)),
+            _ if !deployment_cools => return Ok(None),
+            _ if shape.batch_calls_only => (
                 batch_cooldown_id(&deployment.id),
                 Cooled::Deployment(cooldown),
             ),
-            None => (deployment.id.clone(), Cooled::Deployment(cooldown)),
+            _ => (deployment.id.clone(), Cooled::Deployment(cooldown)),
         };
         debug!(deployment_id = %deployment.id, cooled = %id, cooldown_seconds = cooldown.as_secs_f64(), "cooling down");
         self.add_cooldown(&id, failure, cooldown).await?;
         Ok(Some(cooled))
+    }
+
+    async fn rule_cools(
+        &self,
+        settings: &Settings,
+        deployment: &Deployment,
+        shape: GroupShape,
+        failure: &AttemptError,
+        cooldown: Duration,
+        counter: &str,
+    ) -> Result<bool, Error> {
+        Ok(
+            match cooldown_rule(settings, deployment, shape, failure, cooldown) {
+                CooldownRule::Never => false,
+                CooldownRule::Ratio {
+                    status,
+                    single_deployment,
+                } => {
+                    let outcomes = self.outcomes_this_minute(counter).await?;
+                    CooldownRule::ratio_cools(status, single_deployment, outcomes)
+                }
+                // `should_cooldown_based_on_allowed_fails_policy`: count this failure, then compare.
+                CooldownRule::Counter {
+                    allowed,
+                    suffix,
+                    ttl,
+                } => {
+                    let fails = self
+                        .cache
+                        .increment_allowed_fails(counter, suffix.as_deref(), ttl)
+                        .await?;
+                    fails > allowed
+                }
+            },
+        )
     }
 
     async fn has_live_sibling(&self, pod: &FailedPod) -> Result<bool, Error> {
@@ -1368,11 +1392,28 @@ mod tests {
         assert!(!cooling.iter().any(|(id, _)| id == POD));
     }
 
+    #[rstest]
+    #[case::no_other_pod(&[], None, &[])]
+    #[case::every_other_pod_cooling(&[SIBLING], Some(POD), &[POD, SIBLING])]
     #[tokio::test]
-    async fn the_last_live_pod_of_a_lone_deployment_keeps_serving_on_a_rate_limit() {
+    async fn a_rate_limit_on_the_last_live_pod_of_a_lone_deployment_never_cools_the_deployment(
+        #[case] siblings: &[&str],
+        #[case] cooled_pod: Option<&str>,
+        #[case] cooling: &[&str],
+    ) {
         let cache = InMemoryRouterCache::default();
         let health = health(&cache);
         let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
+        for sibling in siblings {
+            health
+                .add_cooldown(
+                    sibling,
+                    &failed(FailureKind::RateLimit, 429),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap();
+        }
 
         let cooled = health
             .record_failure(
@@ -1380,15 +1421,24 @@ mod tests {
                 &deployment,
                 ALONE,
                 None,
-                &pod_failure(FailureKind::RateLimit, 429, &[]),
+                &pod_failure(FailureKind::RateLimit, 429, siblings),
             )
             .await
             .unwrap();
 
-        assert_eq!(cooled, None);
         assert_eq!(
-            health.active_cooldowns(&cooling_ids()).await.unwrap(),
-            vec![]
+            cooled,
+            cooled_pod.map(|pod| Cooled::Pod(pod.into(), defaults().cooldown_time))
+        );
+        assert_eq!(
+            health
+                .active_cooldowns(&cooling_ids())
+                .await
+                .unwrap()
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            cooling
         );
     }
 

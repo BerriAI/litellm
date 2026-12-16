@@ -1,4 +1,5 @@
 import asyncio
+import collections
 import contextlib
 import copy
 import hashlib
@@ -51,6 +52,7 @@ from litellm.router import CustomRoutingStrategyBase, Router, router_arguments
 from litellm.router_api import RoutingContext
 from litellm.router_config import build_router_config
 from litellm.router_rust.invoke.streaming import FallbackResponsesStreamWrapper
+from litellm.router_utils import cooldown_callbacks
 from litellm.router_utils.cooldown_handlers import async_get_cooldown_deployments, get_cooldown_deployments
 from litellm.router_utils.kubernetes_pod_discovery import (
     KubernetesPod,
@@ -3499,7 +3501,7 @@ async def test_pod_failing_its_calls_is_taken_out_and_one_failing_half_stays(
         pod_route: Final = respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(
             side_effect=_second_pod_failing_and_third_failing_half(stream)
         )
-        router: Final = Router(model_list=[_deployment()], num_retries=0)
+        router: Final = Router(model_list=[_deployment()], num_retries=0, cooldown_time=600)
 
         await (_read_streams if stream else _send_chats)(
             router, "gpu-model", _REQUESTS_UNTIL_THE_SECOND_POD_COOLS + _REQUESTS_AFTER_IT_COOLS
@@ -3520,7 +3522,7 @@ def test_pod_failing_its_sync_calls_is_taken_out_and_one_failing_half_stays(
         pod_route: Final = respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(
             side_effect=_second_pod_failing_and_third_failing_half(stream)
         )
-        router: Final = Router(model_list=[_deployment()], num_retries=0)
+        router: Final = Router(model_list=[_deployment()], num_retries=0, cooldown_time=600)
 
         (_read_streams_sync if stream else _send_chats_sync)(
             router, "gpu-model", _REQUESTS_UNTIL_THE_SECOND_POD_COOLS + _REQUESTS_AFTER_IT_COOLS
@@ -3861,7 +3863,11 @@ def test_pod_scope_names_only_the_siblings_a_request_can_reach(monkeypatch: pyte
             None,
         ),
         (_deployment(), {"api_base": _SERVICE_URL}, None),
-        (_deployment(), {"api_base": "http://10.0.0.9:8000/v1"}, None),
+        (
+            _deployment(),
+            {"api_base": "http://10.0.0.9:8000/v1"},
+            KubernetesPod(deployment_id="registered-id", service_host=_SERVICE_HOST, port=8000, ip="10.0.0.9"),
+        ),
         (_deployment(kubernetes_pod_discovery=None), {"api_base": "http://10.0.0.2:8000/v1"}, None),
         (_deployment(), {}, None),
         (_deployment(), {"api_base": "http://10.0.0.2:port/v1"}, None),
@@ -3871,7 +3877,7 @@ def test_pod_scope_names_only_the_siblings_a_request_can_reach(monkeypatch: pyte
         "discovered-pod",
         "no-deployment-id",
         "service-url",
-        "unknown-ip",
+        "pod-gone-from-dns",
         "discovery-off",
         "no-api-base",
         "invalid-url",
@@ -3894,18 +3900,134 @@ def test_pod_for_call_names_only_a_discovered_pod_of_a_discovery_deployment(
 
 
 @pytest.mark.asyncio
-async def test_a_pod_429_cools_the_deployment_when_the_assigned_discovery_has_no_shared_cooldown_store(
+async def test_a_429_from_a_pod_that_left_dns_mid_request_keeps_its_deployment_serving(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_async_three_pod_dns(monkeypatch)
+    _clear_proxy_environment(monkeypatch)
+    clock: Final = _ManualClock()
+    discovery: Final = KubernetesPodDiscovery(
+        clock=clock, proxy_environment=_empty_proxy_environment, cooldowns=_shared_cooldowns()
+    )
+
+    def pod_3_leaves_dns_then_answers_429(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "10.0.0.3":
+            _stub_sync_dns(monkeypatch, "10.0.0.1", "10.0.0.2")
+            clock.advance(discovery.refresh_interval_seconds)
+            _ = discovery.resolve_deployment(_deployment_with(_deployment(), "pods"))
+        return _failing_pods(429, "10.0.0.3")(request)
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        pod_route: Final = respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(
+            side_effect=pod_3_leaves_dns_then_answers_429
+        )
+        respx_mock.post(f"{_PLAIN_URL}/chat/completions").mock(return_value=httpx.Response(200, json=_CHAT_RESPONSE))
+        router: Final = _pods_and_plain_router()
+        router.kubernetes_pod_discovery = discovery
+
+        await _send_chats(router, "gpu-model", 5)
+        cooled_deployments: Final = await async_get_cooldown_deployments(RoutingContext(router), parent_otel_span=None)
+
+    hosts: Final = _hosts(pod_route)
+    assert hosts[:3] == ("10.0.0.1", "10.0.0.2", "10.0.0.3")
+    assert tuple(sorted(hosts[3:])) == ("10.0.0.1", "10.0.0.2")
+    assert cooled_deployments == []
+
+
+@pytest.mark.asyncio
+async def test_a_pod_429_cools_only_that_pod_when_the_assigned_discovery_brings_no_cooldown_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _stub_async_three_pod_dns(monkeypatch)
     _clear_proxy_environment(monkeypatch)
     with respx.mock(assert_all_called=False) as respx_mock:
-        respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(side_effect=_failing_pods(429, "10.0.0.3"))
+        pod_route: Final = respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(
+            side_effect=_failing_pods(429, "10.0.0.3")
+        )
         respx_mock.post(f"{_PLAIN_URL}/chat/completions").mock(return_value=httpx.Response(200, json=_CHAT_RESPONSE))
         router: Final = _pods_and_plain_router()
         router.kubernetes_pod_discovery = KubernetesPodDiscovery(proxy_environment=_empty_proxy_environment)
 
-        await _send_chats(router, "gpu-model", 3)
+        await _send_chats(router, "gpu-model", 6)
         cooled_deployments: Final = await async_get_cooldown_deployments(RoutingContext(router), parent_otel_span=None)
 
-    assert cooled_deployments == ["pods"]
+    assert _hosts(pod_route) == ("10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.1", "10.0.0.2", "10.0.0.1")
+    assert cooled_deployments == []
+
+
+@pytest.mark.asyncio
+async def test_every_pod_of_a_single_deployment_group_rate_limiting_keeps_requests_spread_over_all_pods(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_async_three_pod_dns(monkeypatch)
+    _clear_proxy_environment(monkeypatch)
+    with respx.mock(assert_all_called=True) as respx_mock:
+        pod_route: Final = respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(
+            side_effect=_failing_pods(429, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+        )
+        router: Final = Router(model_list=[_deployment()], num_retries=0)
+
+        await _send_chats(router, "gpu-model", 9)
+        cooled_deployments: Final = await async_get_cooldown_deployments(RoutingContext(router), parent_otel_span=None)
+
+    assert collections.Counter(_hosts(pod_route)) == {"10.0.0.1": 3, "10.0.0.2": 3, "10.0.0.3": 3}
+    assert cooled_deployments == []
+
+
+class _CooldownMetrics:
+    def __init__(self) -> None:
+        self.cooled: Final[list[tuple[str, str]]] = []  # mutable-ok: appended as cooldowns are counted
+        self.outages: Final[list[object]] = []  # mutable-ok: same
+
+    def set_deployment_complete_outage(self, **labels: object) -> None:  # kwargs-ok: the metric's labels
+        self.outages.append(labels["model_id"])
+
+    def increment_deployment_cooled_down(self, **labels: object) -> None:  # kwargs-ok: the metric's labels
+        self.cooled.append((str(labels["model_id"]), str(labels["exception_status"])))
+
+
+@pytest.mark.asyncio
+async def test_a_pod_cooldown_counts_under_its_deployments_cooldown_metric_without_marking_it_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_async_three_pod_dns(monkeypatch)
+    _clear_proxy_environment(monkeypatch)
+    metrics: Final = _CooldownMetrics()
+    monkeypatch.setattr(cooldown_callbacks, "get_prometheus_logger_from_callbacks", lambda: metrics)
+    with respx.mock(assert_all_called=False) as respx_mock:
+        respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(side_effect=_failing_pods(429, "10.0.0.3"))
+        respx_mock.post(f"{_PLAIN_URL}/chat/completions").mock(return_value=httpx.Response(200, json=_CHAT_RESPONSE))
+        router: Final = _pods_and_plain_router()
+
+        await _send_chats(router, "gpu-model", 4)
+
+    assert metrics.cooled == [("pods", "429")]
+    assert metrics.outages == []
+
+
+class _BrokenCooldownMetrics:
+    def increment_deployment_cooled_down(self, **labels: object) -> None:  # kwargs-ok: the metric's labels
+        raise RuntimeError("metrics backend down")
+
+
+@pytest.mark.asyncio
+async def test_a_pod_cooldown_metric_that_fails_to_record_still_takes_the_pod_out_and_serves_the_rest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_async_three_pod_dns(monkeypatch)
+    _clear_proxy_environment(monkeypatch)
+    monkeypatch.setattr(cooldown_callbacks, "get_prometheus_logger_from_callbacks", _BrokenCooldownMetrics)
+    with respx.mock(assert_all_called=False) as respx_mock:
+        pod_route: Final = respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(
+            side_effect=_failing_pods(429, "10.0.0.3")
+        )
+        router: Final = Router(model_list=[_deployment()], num_retries=1)
+
+        answers: Final = [
+            (await router.acompletion(model="gpu-model", messages=[{"role": "user", "content": "hello"}])).id
+            for _ in range(6)
+        ]
+        hosts: Final = _hosts(pod_route)
+
+    assert answers == [_CHAT_RESPONSE["id"]] * 6
+    assert hosts.count("10.0.0.3") == 1

@@ -214,7 +214,6 @@ from litellm.router_rust.surface.health import (
     failure_already_logged,
     failure_status,
     first_cooldown,
-    log_pod_cooldown,
     logged_call,
 )
 from litellm.router_rust.surface.health_routing import (
@@ -2409,6 +2408,8 @@ class RustCore(
             elif name == "router_general_settings":
                 self._general_settings = value
             elif name == "kubernetes_pod_discovery":
+                if isinstance(value, KubernetesPodDiscovery):
+                    value.bind_cooldowns(self._cooldowns.cooldown_store)
                 self._pod_discovery = value  # pyright: ignore[reportAttributeAccessIssue]  # stored as given, as the Python core stores it
             else:
                 self._endpoints.assign_setting(name, value)
@@ -5283,7 +5284,12 @@ class _Driver:
                 self._cooldown_set(event)
                 continue
             if event.get("kind") == "pod_cooldown_set":
-                log_pod_cooldown(event.get("deployment_id"), event.get("pod"), event.get("cooldown_time"))
+                self._core.pod_cooled_down(
+                    event.get("deployment_id"),
+                    event.get("pod"),
+                    event.get("cooldown_time"),
+                    getattr(self._last_error, "status_code", ""),
+                )
                 continue
             if event.get("kind") == "selected":
                 self._selected(event)

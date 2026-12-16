@@ -111,19 +111,6 @@ def logged_call(op: str, kwargs: Mapping[str, object], started: datetime | None 
     }
 
 
-def log_pod_cooldown(deployment_id: object, pod: object, seconds: object) -> None:
-    from litellm._logging import verbose_router_logger
-
-    if isinstance(pod, str):
-        verbose_router_logger.info(
-            "Kubernetes pod %s is out of rotation for %ss, its deployment %s stays up", pod, seconds, deployment_id
-        )
-
-
-def _log_reported_pod_cooldown(done: Mapping[str, object], deployment_id: object) -> None:
-    log_pod_cooldown(deployment_id, done.get("cooled_pod"), done.get("cooldown_time"))
-
-
 def _authenticates_per_caller(litellm_params: object) -> bool:
     """``github_copilot_per_user_credential_name`` in ``_should_run_cooldown_logic``. Per-user params
     with no credential raise there, which ends Python's failure callback short of any cooldown."""
@@ -215,6 +202,28 @@ class RustHealthCallbacks:
     def _logged_pod_scope(self, kwargs: Mapping[str, object], *, sync: bool) -> "PodScope":
         return self.pod_scope(
             self.called_pod(_logged_deployment_id(kwargs), kwargs.get("litellm_params"), sync=sync), sync=sync
+        )
+
+    def pod_cooled_down(self, deployment_id: object, pod: object, seconds: object, exception_status: object) -> None:
+        from litellm._logging import verbose_router_logger
+        from litellm.router_utils.cooldown_callbacks import pod_cooldown_event
+
+        if not isinstance(pod, str):
+            return
+        verbose_router_logger.info(
+            "Kubernetes pod %s is out of rotation for %ss, its deployment %s stays up", pod, seconds, deployment_id
+        )
+        deployment: Final = self._deployment_of(deployment_id)
+        if deployment is None:
+            return
+        try:
+            pod_cooldown_event(deployment, exception_status if isinstance(exception_status, str | int) else "")
+        except Exception as e:  # noqa: BLE001  # best effort, as the deployment's cooldown event never fails its request
+            verbose_router_logger.debug("pod cooldown event not recorded: %s", e)
+
+    def _reported_pod_cooldown(self, done: Mapping[str, object], deployment_id: object, error: object) -> None:
+        self.pod_cooled_down(
+            deployment_id, done.get("cooled_pod"), done.get("cooldown_time"), getattr(error, "status_code", "")
         )
 
     def deployment_tracks_usage(self, deployment_id: object, model_group: object) -> bool:
@@ -432,7 +441,7 @@ class RustHealthCallbacks:
             if call is None:
                 return
             done: Final = self._drive_sync_steps(call)
-            _log_reported_pod_cooldown(done, failed_deployment_id)
+            self._reported_pod_cooldown(done, failed_deployment_id, exception)
             _ = self.cooled_down(
                 done,
                 failed_deployment_id,
@@ -524,7 +533,7 @@ class RustHealthCallbacks:
         if call is None:
             return False
         done: Final = self._drive_sync_steps(call)
-        _log_reported_pod_cooldown(done, _logged_deployment_id(kwargs))
+        self._reported_pod_cooldown(done, _logged_deployment_id(kwargs), kwargs.get("exception"))
         return self.cooled_down(
             done,
             _logged_deployment_id(kwargs),
@@ -544,7 +553,9 @@ class RustHealthCallbacks:
         scope: Final = self._logged_pod_scope(kwargs, sync=False)
         call: Final = self._failure_call(kwargs, counts_request=True, callbacks=callbacks, sent=sent, pod_scope=scope)
         if call is not None:
-            _log_reported_pod_cooldown(await self._drive_cache_steps(call), _logged_deployment_id(kwargs))
+            self._reported_pod_cooldown(
+                await self._drive_cache_steps(call), _logged_deployment_id(kwargs), kwargs.get("exception")
+            )
 
     def report_stream_failure_sync(
         self, kwargs: Mapping[str, object], callbacks: Mapping[str, bool] | None = None, *, sent: Mapping[str, object]
@@ -555,7 +566,9 @@ class RustHealthCallbacks:
         scope: Final = self._logged_pod_scope(kwargs, sync=True)
         call: Final = self._failure_call(kwargs, callbacks=callbacks, sent=sent, pod_scope=scope)
         if call is not None:
-            _log_reported_pod_cooldown(self._drive_sync_steps(call), _logged_deployment_id(kwargs))
+            self._reported_pod_cooldown(
+                self._drive_sync_steps(call), _logged_deployment_id(kwargs), kwargs.get("exception")
+            )
 
     def _failure_call(
         self,
@@ -732,7 +745,7 @@ class RustHealthCallbacks:
             if call is None:
                 return
             done: Final = await self._drive_cache_steps(call)
-            _log_reported_pod_cooldown(done, _logged_deployment_id(kwargs))
+            self._reported_pod_cooldown(done, _logged_deployment_id(kwargs), refusal)
             _ = self.cooled_down(
                 done,
                 _logged_deployment_id(kwargs),
@@ -747,6 +760,5 @@ class RustHealthCallbacks:
 __all__ = [
     "RustHealthCallbacks",
     "failure_status",
-    "log_pod_cooldown",
     "logged_call",
 ]

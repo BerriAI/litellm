@@ -155,7 +155,7 @@ class KubernetesPodDiscovery:
         )
         self.proxy_environment = proxy_environment
         self.clock = clock
-        self._cooldowns: Final = cooldowns
+        self._cooldowns: RouterCooldowns | None = cooldowns
         self._cache: Mapping[_CacheKey, _PodSet] = MappingProxyType({})
         self._refreshing: frozenset[_CacheKey] = frozenset()
         self._timed_out: frozenset[_CacheKey] = frozenset()
@@ -163,6 +163,10 @@ class KubernetesPodDiscovery:
         self._proxy_warning_hosts: frozenset[str] = frozenset()
         self._lock = threading.Lock()
         self.pod_sessions: Final = RouterPodSessionStore(clock)
+
+    def bind_cooldowns(self, cooldowns: "RouterCooldowns") -> None:
+        if self._cooldowns is None:
+            self._cooldowns = cooldowns
 
     def _begin_refresh(self, key: _CacheKey, now: float) -> tuple[_PodSet | None, bool]:
         with self._lock:
@@ -283,9 +287,7 @@ class KubernetesPodDiscovery:
             pod_ip: Final = httpx.URL(call_api_base).host
         except httpx.InvalidURL:
             return None
-        with self._lock:
-            cached: Final = self._cache.get((host, port))
-        if deployment_id is None or cached is None or pod_ip not in cached.ips:
+        if deployment_id is None or not self._is_ip_literal(pod_ip):
             return None
         return KubernetesPod(deployment_id=deployment_id, service_host=host, port=port, ip=pod_ip)
 
