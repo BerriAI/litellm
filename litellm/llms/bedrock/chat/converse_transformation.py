@@ -151,6 +151,7 @@ from litellm.types.utils import (
     Message,
     ModelResponse,
     PromptTokensDetailsWrapper,
+    ServerToolUse,
     Usage,
 )
 from litellm.utils import (
@@ -3547,6 +3548,7 @@ class AmazonConverseConfig(BaseConfig):
         reasoning_content: str | None = None,
         thinking_ran: bool = False,
         provider_reasoning_tokens: int | None = None,
+        web_search_requests: int = 0,
     ) -> Usage:
         raw_input_tokens: Final = usage["inputTokens"]
         output_tokens: Final = usage["outputTokens"]
@@ -3588,8 +3590,14 @@ class AmazonConverseConfig(BaseConfig):
             cache_creation_input_tokens=cache_creation_input_tokens,
             cache_read_input_tokens=cache_read_input_tokens,
             completion_tokens_details=completion_tokens_details,
+            server_tool_use=ServerToolUse(web_search_requests=web_search_requests) if web_search_requests else None,
         )
         return openai_usage
+
+    @staticmethod
+    def is_web_grounding_search(tool_use: Mapping[str, object]) -> bool:
+        """A ``toolUse`` block reporting a Nova web grounding search AWS ran and bills, not a call to a caller's tool."""
+        return tool_use.get("type") == "server_tool_use" and tool_use.get("name") == "nova_grounding"
 
     def get_tool_call_names(
         self,
@@ -3981,6 +3989,13 @@ class AmazonConverseConfig(BaseConfig):
             thinking_ran=reasoningContentBlocks is not None,
             provider_reasoning_tokens=self.thinking_tokens_from_additional_fields(
                 completion_response.get("additionalModelResponseFields")
+            ),
+            web_search_requests=0
+            if message is None
+            else sum(
+                1
+                for block in message["content"]
+                if (tool_use := block.get("toolUse")) is not None and self.is_web_grounding_search(tool_use)
             ),
         )
 

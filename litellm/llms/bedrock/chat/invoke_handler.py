@@ -662,6 +662,7 @@ class AWSEventStreamDecoder:
         self.json_mode = json_mode
         self._current_tool_name: str | None = None
         self._thinking_ran = False
+        self._web_search_requests = 0
         self._thinking_block_index = -1
         self._thinking_content_block_index: int | None = None
         self._provider_reasoning_tokens: int | None = None
@@ -765,6 +766,8 @@ class AWSEventStreamDecoder:
             if "toolUse" in start_obj and start_obj["toolUse"] is not None:
                 ## check tool name was formatted by litellm
                 _response_tool_name: Final = start_obj["toolUse"]["name"]
+                if AmazonConverseConfig.is_web_grounding_search(start_obj["toolUse"]):
+                    self._web_search_requests += 1
                 response_tool_name: Final = get_bedrock_tool_name(response_tool_name=_response_tool_name)
                 self._current_tool_name = response_tool_name
 
@@ -938,6 +941,7 @@ class AWSEventStreamDecoder:
                     chunk_data.get("usage", {}),
                     thinking_ran=self._thinking_ran,
                     provider_reasoning_tokens=self._provider_reasoning_tokens,
+                    web_search_requests=self._web_search_requests,
                 )
             if thinking_blocks:
                 self._thinking_ran = True

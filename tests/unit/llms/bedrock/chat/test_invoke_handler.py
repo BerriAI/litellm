@@ -428,6 +428,117 @@ def test_converse_stream_text_less_web_citations_span_the_text_before_them():
     ]
 
 
+def _converse_usage(content: list[dict[str, object]]) -> litellm.Usage:
+    return (
+        litellm.AmazonConverseConfig()
+        ._transform_response(
+            model="bedrock/us.amazon.nova-2-lite-v1:0",
+            response=httpx.Response(
+                200,
+                json={
+                    "output": {"message": {"role": "assistant", "content": content}},
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 140, "outputTokens": 156, "totalTokens": 296},
+                },
+            ),
+            model_response=litellm.ModelResponse(),
+            stream=False,
+            logging_obj=None,
+            optional_params={},
+            api_key=None,
+            data=None,
+            messages=[],
+            encoding=None,
+        )
+        .usage
+    )
+
+
+def _converse_stream_usage(stream_events: list[dict[str, object]]) -> litellm.Usage:
+    decoder: Final = AWSEventStreamDecoder(model="bedrock/us.amazon.nova-2-lite-v1:0")
+    usages: Final = [
+        usage
+        for event in stream_events
+        if (usage := getattr(decoder.converse_chunk_parser(event), "usage", None)) is not None
+    ]
+    assert len(usages) == 1, usages
+    return usages[0]
+
+
+def _web_search_requests(usage: litellm.Usage) -> int | None:
+    server_tool_use: Final = getattr(usage, "server_tool_use", None)
+    return None if server_tool_use is None else server_tool_use.web_search_requests
+
+
+def test_converse_usage_reports_each_nova_web_grounding_search_aws_ran():
+    """AWS bills Nova web grounding per search it ran, and Converse reports each one only as a ``toolUse`` block
+    typed ``server_tool_use``. The usage must carry that count, streamed or not, so the search fee is billed."""
+    first_search: Final = {"toolUseId": "tooluse_1", "name": "nova_grounding", "type": "server_tool_use"}
+    second_search: Final = {"toolUseId": "tooluse_2", "name": "nova_grounding", "type": "server_tool_use"}
+    citation: Final = {"location": {"web": {"url": "https://a.example.com/x", "domain": "a.example.com"}}}
+
+    usage: Final = _converse_usage(
+        [
+            {"toolUse": {**first_search, "input": {"query": "first"}}},
+            {"toolResult": {"toolUseId": "tooluse_1", "type": "nova_grounding_result", "status": "success"}},
+            {"toolUse": {**second_search, "input": {"query": "second"}}},
+            {"toolResult": {"toolUseId": "tooluse_2", "type": "nova_grounding_result", "status": "success"}},
+            {"text": "The answer"},
+            {"citationsContent": {"citations": [citation]}},
+        ]
+    )
+    streamed_usage: Final = _converse_stream_usage(
+        [
+            {"start": {"toolUse": first_search}, "contentBlockIndex": 0},
+            {"delta": {"toolUse": {"input": '{"query":"first"}'}}, "contentBlockIndex": 0},
+            {"contentBlockIndex": 0},
+            {"start": {"toolUse": second_search}, "contentBlockIndex": 2},
+            {"delta": {"toolUse": {"input": '{"query":"second"}'}}, "contentBlockIndex": 2},
+            {"contentBlockIndex": 2},
+            {"delta": {"text": "The answer"}, "contentBlockIndex": 4},
+            {"contentBlockIndex": 4},
+            {"delta": {"citation": citation}, "contentBlockIndex": 5},
+            {"contentBlockIndex": 5},
+            {"stopReason": "end_turn"},
+            {"usage": {"inputTokens": 140, "outputTokens": 156, "totalTokens": 296}},
+        ]
+    )
+
+    assert _web_search_requests(usage) == 2
+    assert _web_search_requests(streamed_usage) == 2
+
+
+def test_converse_usage_reports_no_web_search_for_citations_or_caller_tools():
+    """A cited answer and a call to the caller's own tool are not searches AWS ran, even when that tool shares the
+    grounding tool's name, so neither may put a web search on the usage."""
+    caller_tool: Final = {"toolUseId": "tooluse_1", "name": "nova_grounding"}
+    citation: Final = {"location": {"web": {"url": "https://a.example.com/x", "domain": "a.example.com"}}}
+
+    usage: Final = _converse_usage(
+        [
+            {"text": "The answer"},
+            {"citationsContent": {"citations": [citation]}},
+            {"toolUse": {**caller_tool, "input": {"query": "first"}}},
+        ]
+    )
+    streamed_usage: Final = _converse_stream_usage(
+        [
+            {"delta": {"text": "The answer"}, "contentBlockIndex": 0},
+            {"contentBlockIndex": 0},
+            {"delta": {"citation": citation}, "contentBlockIndex": 1},
+            {"contentBlockIndex": 1},
+            {"start": {"toolUse": caller_tool}, "contentBlockIndex": 2},
+            {"delta": {"toolUse": {"input": '{"query":"first"}'}}, "contentBlockIndex": 2},
+            {"contentBlockIndex": 2},
+            {"stopReason": "tool_use"},
+            {"usage": {"inputTokens": 140, "outputTokens": 156, "totalTokens": 296}},
+        ]
+    )
+
+    assert _web_search_requests(usage) is None
+    assert _web_search_requests(streamed_usage) is None
+
+
 def test_converse_streaming_usage_uses_provider_thinking_tokens():
     """Regression LIT-5714: the messageStop event carries provider thinking tokens
     under ``additionalModelResponseFields``; the usage chunk must report them instead

@@ -1683,3 +1683,44 @@ def test_bedrock_search_result_citations_add_no_web_search_cost(local_model_cost
     ) == pytest.approx(
         litellm.completion_cost(completion_response=cited_response(None), model=model, custom_llm_provider="bedrock")
     )
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "amazon.nova-2-lite-v1:0",
+        "us.amazon.nova-2-lite-v1:0",
+        "global.amazon.nova-2-lite-v1:0",
+        "us.amazon.nova-2-pro-preview-20251202-v1:0",
+        "amazon.nova-premier-v1:0",
+    ],
+)
+def test_bedrock_nova_web_grounding_bills_each_search_on_top_of_tokens(local_model_cost_map, model: str):
+    """AWS charges a per-request fee for Nova web grounding on top of tokens, so a Converse response whose usage
+    reports the searches AWS ran must cost the token price plus the row's search price for each search."""
+    from litellm.types.utils import Choices, Message, ServerToolUse
+
+    def grounded_response(web_search_requests: int | None) -> ModelResponse:
+        response: Final = ModelResponse(
+            choices=[Choices(finish_reason="stop", index=0, message=Message(content="The answer", role="assistant"))],
+            model=model,
+        )
+        response.usage = Usage(
+            prompt_tokens=140,
+            completion_tokens=156,
+            total_tokens=296,
+            server_tool_use=None
+            if web_search_requests is None
+            else ServerToolUse(web_search_requests=web_search_requests),
+        )
+        return response
+
+    def cost(web_search_requests: int | None) -> float:
+        return litellm.completion_cost(
+            completion_response=grounded_response(web_search_requests), model=model, custom_llm_provider="bedrock"
+        )
+
+    price_per_search: Final = litellm.model_cost[model]["search_context_cost_per_query"]["search_context_size_medium"]
+
+    assert price_per_search > 0
+    assert cost(2) == pytest.approx(cost(None) + 2 * price_per_search)
