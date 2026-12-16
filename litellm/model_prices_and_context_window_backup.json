@@ -124108,6 +124108,11 @@
         "output_cost_per_token": 2.75e-06,
         "output_cost_per_token_flex": 1.375e-06,
         "output_cost_per_token_priority": 4.8125e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.03,
+            "search_context_size_low": 0.03,
+            "search_context_size_medium": 0.03
+        },
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/us-east-1/index.json",
         "supports_bedrock_tool_cache_point": false,
         "supports_function_calling": true,
@@ -124192,6 +124197,11 @@
         "output_cost_per_token": 2.75e-06,
         "output_cost_per_token_flex": 1.375e-06,
         "output_cost_per_token_priority": 4.8125e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.03,
+            "search_context_size_low": 0.03,
+            "search_context_size_medium": 0.03
+        },
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/us-east-2/index.json",
         "supports_bedrock_tool_cache_point": false,
         "supports_function_calling": true,
@@ -124276,6 +124286,11 @@
         "output_cost_per_token": 3.351e-06,
         "output_cost_per_token_flex": 1.6755e-06,
         "output_cost_per_token_priority": 5.86425e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.03,
+            "search_context_size_low": 0.03,
+            "search_context_size_medium": 0.03
+        },
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/us-west-1/index.json",
         "supports_bedrock_tool_cache_point": false,
         "supports_function_calling": true,
@@ -124363,6 +124378,11 @@
         "output_cost_per_token": 3.351e-06,
         "output_cost_per_token_flex": 1.6755e-06,
         "output_cost_per_token_priority": 5.86425e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.03,
+            "search_context_size_low": 0.03,
+            "search_context_size_medium": 0.03
+        },
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/us-west-1/index.json",
         "supports_bedrock_tool_cache_point": false,
         "supports_function_calling": true,
@@ -124441,6 +124461,11 @@
         "output_cost_per_token": 2.75e-06,
         "output_cost_per_token_flex": 1.375e-06,
         "output_cost_per_token_priority": 4.8125e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.03,
+            "search_context_size_low": 0.03,
+            "search_context_size_medium": 0.03
+        },
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/us-west-2/index.json",
         "supports_bedrock_tool_cache_point": false,
         "supports_function_calling": true,
