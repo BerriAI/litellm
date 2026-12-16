@@ -3413,7 +3413,11 @@ class PrometheusLogger(CustomLogger):
     ):
         try:
             verbose_logger.debug("setting remaining tokens requests metric")
-            standard_logging_payload: StandardLoggingPayload | None = request_kwargs.get("standard_logging_object")
+            standard_logging_payload: Final = (
+                cast(  # cast-ok: callback kwargs are untyped, but LiteLLM constructs this payload
+                    StandardLoggingPayload | None, request_kwargs.get("standard_logging_object")
+                )
+            )
 
             if standard_logging_payload is None:
                 return
