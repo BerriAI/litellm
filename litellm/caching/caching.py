@@ -191,13 +191,21 @@ _NO_IDS: Final[frozenset[int]] = frozenset()
 _STRUCTURED_CACHE_PARAMS: Final = frozenset(
     {"messages", "input", "system", "tools", "functions", "tool_choice", "function_call", "response_format", "text"}
 )
-_OPAQUE_CONVERSATION_FIELDS: Final = frozenset({"arguments", "input", "output", "schema", "input_schema", "parameters"})
+_ORDERED_WRAPPER_FIELDS: Final = frozenset({"function", "json_schema", "format"})
+_ORDERED_MESSAGE_FIELDS: Final = _ORDERED_WRAPPER_FIELDS | {"content", "tool_calls"}
 _TOOL_RESULT_ROLES: Final = frozenset({"tool", "function"})
 _CACHE_KEY_FIELD_ORDER: Final[Mapping[str, int]] = MappingProxyType({"role": 0, "type": 0, "content": 1, "text": 1})
 
 
 def _cache_key_entry_order(entry: tuple[str, object]) -> tuple[int, str]:
     return _CACHE_KEY_FIELD_ORDER.get(entry[0], 2), entry[0]
+
+
+_CACHE_KEY_PARAM_ORDER: Final[Mapping[str, int]] = MappingProxyType({"model": 0, "messages": 1})
+
+
+def _cache_key_param_order(param: str) -> tuple[int, str]:
+    return _CACHE_KEY_PARAM_ORDER.get(param, 2), param
 
 
 def _container_children(value: object) -> Iterable[object]:
@@ -244,17 +252,15 @@ def _repr_entries_fragments(
         else value.items()
     )
     role: Final = value.get("role")
-    opaque_fields: Final = (
-        _OPAQUE_CONVERSATION_FIELDS | {"content"}
-        if isinstance(role, str) and role in _TOOL_RESULT_ROLES
-        else _OPAQUE_CONVERSATION_FIELDS
+    ordered_fields: Final = (
+        _ORDERED_MESSAGE_FIELDS if isinstance(role, str) and role not in _TOOL_RESULT_ROLES else _ORDERED_WRAPPER_FIELDS
     )
     for index, (key, item) in enumerate(entries):
         if index:
             yield ", "
         yield repr(key)
         yield ": "
-        yield from _repr_fragments(item, walk, seen, depth, order_objects and key not in opaque_fields)
+        yield from _repr_fragments(item, walk, seen, depth, order_objects and key in ordered_fields)
 
 
 def _repr_fragments(
@@ -901,8 +907,7 @@ class Cache:
         scope_excluded_params: Final[frozenset[str]] = (
             self._SEMANTIC_CACHE_SCOPE_EXCLUDED_PARAMS if is_semantic_cache else frozenset()
         )
-        params: Final = sorted(kwargs) if is_semantic_cache else kwargs
-        for param in params:
+        for param in sorted(kwargs, key=_cache_key_param_order):
             if param in scope_excluded_params:
                 continue
             if (
