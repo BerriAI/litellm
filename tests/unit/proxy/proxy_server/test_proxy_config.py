@@ -2419,6 +2419,27 @@ async def test_bucket_config_reload_drops_a_removed_model_group_alias_after_a_db
 
 
 @pytest.mark.asyncio
+async def test_db_model_sync_applies_an_edited_bucket_router_setting_while_bucket_reload_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_RELOAD", "false")
+    bucket: Final = _FakeBucket(_LUNA_V1)
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    sync_db_models: Final = _db_model_sync(monkeypatch, proxy_config)
+    db: Final = MagicMock()
+    db.db.litellm_config.find_first = AsyncMock(return_value=None)
+    monkeypatch.setattr(proxy_server, "prisma_client", db)
+    bucket.config = {**_LUNA_V1, "router_settings": {"model_group_alias": {"luna-latest": "luna-fast"}}}
+
+    await sync_db_models()
+    response: Final = await router.acompletion(model="luna-latest", messages=list(_HI), mock_response="hi")
+
+    assert response.choices[0].message.content == "hi"
+
+
+@pytest.mark.asyncio
 async def test_bucket_config_reload_sends_the_key_of_a_credential_added_or_changed_with_its_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2635,6 +2656,29 @@ async def test_db_model_sync_keeps_a_new_credential_a_partly_refused_upload_put_
     await proxy_config.reload_bucket_config_models()
     await sync_db_models()
     assert _credential_names() == frozenset()
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_serves_what_a_fresh_worker_serves_once_a_refused_upload_is_reverted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    misspelled_provider: Final = {
+        "model_name": "luna-typo",
+        "litellm_params": {"model": "opnai/gpt-6-luna", "api_key": "fake-luna-key"},
+    }
+    bucket: Final = _FakeBucket(_LUNA_V1)
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    bucket.config = _vault_upload(
+        "http://127.0.0.1:9/v1", "luna-vault-key", *_LUNA_V1["model_list"], misspelled_provider
+    )
+    await proxy_config.reload_bucket_config_models()
+
+    bucket.config = _LUNA_V1
+    await proxy_config.reload_bucket_config_models()
+    served: Final = (_model_names(router), _credential_names())
+
+    _, fresh_router = await _boot_from_bucket(monkeypatch, _FakeBucket(_LUNA_V1))
+    assert served == (_model_names(fresh_router), _credential_names())
 
 
 @pytest.mark.asyncio

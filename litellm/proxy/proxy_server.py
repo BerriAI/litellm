@@ -6188,6 +6188,7 @@ class ProxyConfig:
         self._bucket_config_read: Mapping[str, object] = MappingProxyType({})
         self._bucket_config_accepted: Mapping[str, object] = MappingProxyType({})
         self._bucket_credentials_kept_in_use: frozenset[str] = frozenset()
+        self._bucket_upload_refused_since_accept: bool = False
         self._bucket_config_unresolved_warned: Mapping[str, object] = MappingProxyType({})
         self._litellm_setting_defaults: Final = MappingProxyType(
             {key: _litellm_attribute(key) for key in LITELLM_SETTINGS_SAFE_DB_OVERRIDES}
@@ -6884,7 +6885,7 @@ class ProxyConfig:
 
             bucket_config: Final = (
                 copy.deepcopy(dict(self._bucket_config_accepted))
-                if self._bucket_config_accepted
+                if self._bucket_config_accepted and ProxyStartupEvent.bucket_config_reload_enabled()
                 else await self._read_bucket_config(
                     bucket_type=bucket_type,
                     bucket_name=bucket_name,
@@ -9206,7 +9207,7 @@ class ProxyConfig:
         if content is None:
             verbose_proxy_logger.warning(_UNREADABLE_BUCKET_CONFIG, location, "it is missing, empty, or not valid YAML")
             return
-        if all(
+        if not self._bucket_upload_refused_since_accept and all(
             content.get(section) == self._bucket_config_accepted.get(section) for section in _RELOADED_BUCKET_SECTIONS
         ):
             async with DB_RECONCILE_LOCK:
@@ -9349,6 +9350,7 @@ class ProxyConfig:
                 list(needing_restart),
             )
         self._bucket_config_accepted = MappingProxyType(copy.deepcopy(dict(content)))
+        self._bucket_upload_refused_since_accept = False
 
     async def _apply_bucket_config(self, upload: _BucketConfigUpload) -> bool:
         global llm_model_list  # noqa: PLW0603  # other modules import this global at call time to see the models
@@ -9382,7 +9384,7 @@ class ProxyConfig:
                 upload.location,
                 e,
             )
-            self._restore_credentials(credentials_before, llm_router)
+            self._refuse_bucket_upload(credentials_before, llm_router)
             return False
         rejected_ids: Final = frozenset(
             model_id for model_id in upsert_ids if not _router_serves(llm_router, upload.deployments[model_id])
@@ -9409,7 +9411,7 @@ class ProxyConfig:
                 sorted(_config_model_names(upload.models, rejected_ids)),
                 upload.location,
             )
-            self._restore_credentials(credentials_before, llm_router)
+            self._refuse_bucket_upload(credentials_before, llm_router)
             return False
         self._remove_credentials_dropped_by(upload, llm_router)
         await self._reload_bucket_settings(upload, llm_router)
@@ -9428,18 +9430,19 @@ class ProxyConfig:
             )
         return True
 
-    def _restore_credentials(self, before: tuple[CredentialItem, ...], router: Router) -> None:
-        names_before: Final = frozenset(credential.credential_name for credential in before)
+    def _refuse_bucket_upload(self, credentials_before: tuple[CredentialItem, ...], router: Router) -> None:
+        names_before: Final = frozenset(credential.credential_name for credential in credentials_before)
         in_use: Final = _credential_names_used_by(router)
         put_live: Final = tuple(
             credential
             for credential in litellm.credential_list
             if credential.credential_name not in names_before and credential.credential_name in in_use
         )
-        litellm.credential_list[:] = (*before, *put_live)
+        litellm.credential_list[:] = (*credentials_before, *put_live)
         self._bucket_credentials_kept_in_use = self._bucket_credentials_kept_in_use | frozenset(
             credential.credential_name for credential in put_live
         )
+        self._bucket_upload_refused_since_accept = True
 
     def _remove_credentials_dropped_by(self, upload: _BucketConfigUpload, router: Router) -> None:
         dropped: Final = (
