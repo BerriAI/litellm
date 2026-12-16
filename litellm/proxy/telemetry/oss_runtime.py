@@ -129,7 +129,7 @@ def collect_gateway_feature_snapshot(
     router_settings: Mapping[str, object],
     litellm_settings: Mapping[str, object],
     model_list: Sequence[Mapping[str, object]],
-    known_models: Mapping[str, object],
+    known_models: Mapping[str, object] | frozenset[str],
     callbacks: Sequence[object],
     guardrail_names: Sequence[str],
     mcp_transports: Sequence[str],

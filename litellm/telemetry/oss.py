@@ -1,3 +1,4 @@
+import functools
 import json
 import os
 import platform
@@ -5,6 +6,7 @@ import sys
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from importlib.resources import files
 from pathlib import Path
 from typing import Final, Literal, TypeAlias
 
@@ -219,7 +221,19 @@ def canonical_callback_type(name: str) -> str:
     return normalized if normalized in KNOWN_CALLBACK_TYPES else "custom"
 
 
-def canonical_model_name(model: str, known_models: Mapping[str, object]) -> str:
+@functools.cache
+def builtin_known_models() -> frozenset[str]:
+    try:
+        raw: Final = files("litellm").joinpath("model_prices_and_context_window_backup.json").read_bytes()
+        parsed: Final = json.loads(raw)
+    except (OSError, ValueError):
+        return frozenset()
+    if not isinstance(parsed, dict):
+        return frozenset()
+    return frozenset(key for key in parsed if isinstance(key, str) and key != "sample_spec")
+
+
+def canonical_model_name(model: str, known_models: Mapping[str, object] | frozenset[str]) -> str:
     cleaned: Final = model.strip()
     if not cleaned:
         return "custom"

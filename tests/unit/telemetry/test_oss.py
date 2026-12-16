@@ -6,6 +6,7 @@ from litellm.proxy.client.oss_telemetry import build_cli_event, cli_telemetry_en
 from litellm.telemetry.oss import (
     DEFAULT_OSS_TELEMETRY_ENDPOINT,
     OssActivityTracker,
+    builtin_known_models,
     canonical_callback_type,
     canonical_guardrail_type,
     canonical_model_name,
@@ -91,6 +92,13 @@ def test_canonical_sanitizers_bucket_unknown_names_to_custom() -> None:
     assert canonical_model_name("gpt-4o", known) == "gpt-4o"
     assert canonical_model_name("openai/gpt-4o", known) == "openai/gpt-4o"
     assert canonical_model_name("internal/fine-tuned-v3", known) == "custom"
+
+
+def test_builtin_known_models_excludes_private_models() -> None:
+    models = builtin_known_models()
+    assert "gpt-4o" in models
+    assert "internal/private-corp-model-v1" not in models
+    assert canonical_model_name("internal/private-corp-model-v1", models) == "custom"
 
 
 def test_machine_id_persists_across_calls(tmp_path: Path) -> None:

@@ -994,6 +994,7 @@ from litellm.redis.stores.spend_counters import (
 )
 from litellm.router import router_arguments
 from litellm.router_config import build_router_config
+from litellm.telemetry.oss import builtin_known_models
 
 try:
     from litellm.proxy.enterprise_billing.billing_metrics import (
@@ -3104,8 +3105,8 @@ def _build_oss_feature_snapshot() -> GatewayFeatureSnapshot:
     guardrail_names: Final = tuple(
         str(_str_mapping(entry.get("litellm_params")).get("guardrail", "")) for entry in guardrail_entries
     )
-    model_list_cfg: Final = _mapping_items(llm_router.model_list) if llm_router is not None else ()
-    known_models: Final = _str_mapping(getattr(litellm, "model_cost", {}))
+    model_list_cfg: Final = _mapping_items(config_map.get("model_list"))
+    known_models: Final = builtin_known_models()
     general_settings_map: Final = _str_mapping(globals().get("general_settings"))
     return collect_gateway_feature_snapshot(
         has_db=prisma_client is not None,
