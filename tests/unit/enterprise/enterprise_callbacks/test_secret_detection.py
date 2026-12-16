@@ -1387,6 +1387,27 @@ def test_guardrail_whose_plugin_file_exits_on_import_builds_and_fails_its_scan(t
         guardrail.redact_text("nothing sensitive here")
 
 
+def test_guardrail_whose_plugin_file_raises_a_base_exception_on_import_builds_and_fails_its_scan(
+    tmp_path: Path,
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "aborting_plugins.py"
+    plugin_file.write_text(
+        "class PluginAbort(BaseException):\n    pass\n\n\nraise PluginAbort('plugin settings are not set')\n"
+    )
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="aborting-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [{"name": "GitHubTokenCustomDetector", "path": f"file://{plugin_file}"}]
+        },
+    )
+
+    with pytest.raises(BaseException, match="plugin settings are not set"):
+        guardrail.redact_text("nothing sensitive here")
+
+
 def test_guardrail_whose_plugin_path_holds_a_nul_character_builds_and_fails_its_scan(tmp_path: Path) -> None:
     get_mapping_from_secret_type_to_class.cache_clear()
     guardrail: Final = _ENTERPRISE_SecretDetection(

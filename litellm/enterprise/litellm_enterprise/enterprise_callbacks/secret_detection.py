@@ -531,7 +531,7 @@ def _plugin_class_names(path: str) -> frozenset[str] | None:
     try:
         file: Final = os.path.realpath(path[len("file://") :])
         module: Final = _plugin_module(file) if os.path.isfile(file) else None
-    except (Exception, SystemExit):  # noqa: BLE001  # importing an admin's plugin file runs their code, which can raise anything or exit
+    except BaseException:  # noqa: BLE001  # importing an admin's plugin file runs their code, which can raise anything or exit; its scans import it again and raise it
         return None
     if module is None:
         return frozenset()
