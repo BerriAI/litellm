@@ -524,8 +524,9 @@ async def test_aresponses_adds_no_clock_or_deadline_for_a_persistent_deployment_
             {"reasoning": {"effort": "low"}, "previous_response_id": "resp_stored"},
             False,
         ),
+        ({"reasoning_effort": _PERSISTENT_REASONING}, {"extra_body": {"reasoning": {"effort": "low"}}}, False),
     ],
-    ids=["deployment-over-client-effort", "client-reasoning-as-sent", "stored-continuation"],
+    ids=["deployment-over-client-effort", "client-reasoning-as-sent", "stored-continuation", "client-extra-body"],
 )
 async def test_aresponses_adds_a_deadline_to_history_sent_back_without_one_only_for_deployment_persistence(
     monkeypatch: pytest.MonkeyPatch,

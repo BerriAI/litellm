@@ -2174,6 +2174,7 @@ def responses(
             checked_optional_params
             if reasoning_sent_as == "reasoning_effort"
             and previous_response_id is None
+            and "reasoning" not in (checked_extra_body or {})
             and not _ignores_persistent_reasoning(responses_api_provider_config)
             else {}
         )
