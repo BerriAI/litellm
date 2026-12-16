@@ -267,12 +267,12 @@ def test_jwt_request_on_a_peer_during_a_shared_jwks_refresh_is_served_the_stale_
     tmp_path: Path,
 ) -> None:
     private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    token: Final = _admin_jwt(private_key)
     idp: Final = _HeldIdp(*(threading.Event() for _ in range(4)))
     with (
         _peers_sharing_the_auth_cache(tmp_path, _held_idp_respond(private_key, idp)) as (first, peer, jwks, _),
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
+        token: Final = _admin_jwt(private_key)
 
         def models_then_fetches() -> tuple[httpx.Response, int]:
             response: Final = first.request("GET", "/v1/models", key=token)
@@ -338,7 +338,6 @@ def test_jwt_request_on_a_peer_after_a_shared_jwks_refresh_it_saw_running_is_ver
 ) -> None:
     private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     rotated_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    token: Final = _admin_jwt(private_key)
     idp: Final = _RotatingIdp(*(threading.Event() for _ in range(4)))
     with (
         _peers_sharing_the_auth_cache(tmp_path, _rotating_idp_respond(private_key, rotated_key, idp)) as (
@@ -349,6 +348,7 @@ def test_jwt_request_on_a_peer_after_a_shared_jwks_refresh_it_saw_running_is_ver
         ),
         ThreadPoolExecutor(max_workers=2) as pool,
     ):
+        token: Final = _admin_jwt(private_key)
 
         def models_then_fetches() -> tuple[httpx.Response, int]:
             response: Final = first.request("GET", "/v1/models", key=token)
@@ -383,8 +383,6 @@ def test_jwt_request_during_a_peers_jwks_refresh_is_denied_for_a_key_the_newer_s
 ) -> None:
     private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     rotated_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    token: Final = _admin_jwt(private_key)
-    rotated_token: Final = _admin_jwt(rotated_key, _ROTATED_KEY_ID)
     idp: Final = _RotatingIdp(*(threading.Event() for _ in range(4)))
     with (
         _peers_sharing_the_auth_cache(tmp_path, _rotating_idp_respond(private_key, rotated_key, idp)) as (
@@ -395,6 +393,8 @@ def test_jwt_request_during_a_peers_jwks_refresh_is_denied_for_a_key_the_newer_s
         ),
         ThreadPoolExecutor(max_workers=2) as pool,
     ):
+        token: Final = _admin_jwt(private_key)
+        rotated_token: Final = _admin_jwt(rotated_key, _ROTATED_KEY_ID)
         warm: Final = first.request("GET", "/v1/models", key=token)
         assert warm.status_code == 200, warm.text
         idp.rotated.set()
@@ -426,12 +426,12 @@ def test_jwt_request_during_a_peers_jwks_refresh_is_denied_for_a_key_the_newer_s
 
 def test_jwt_request_on_a_peer_after_a_shared_jwks_refresh_was_refused_is_denied(tmp_path: Path) -> None:
     private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    token: Final = _admin_jwt(private_key)
     idp: Final = _HeldIdp(*(threading.Event() for _ in range(4)))
     with (
         _peers_sharing_the_auth_cache(tmp_path, _held_idp_respond(private_key, idp)) as (first, peer, jwks, _),
         ThreadPoolExecutor(max_workers=2) as pool,
     ):
+        token: Final = _admin_jwt(private_key)
 
         def models_then_fetches() -> tuple[httpx.Response, int]:
             response: Final = first.request("GET", "/v1/models", key=token)
@@ -464,12 +464,12 @@ def test_jwt_request_on_a_peer_during_a_shared_jwks_refresh_after_a_refusal_reco
     tmp_path: Path,
 ) -> None:
     private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    token: Final = _admin_jwt(private_key)
     idp: Final = _HeldIdp(*(threading.Event() for _ in range(4)))
     with (
         _peers_sharing_the_auth_cache(tmp_path, _held_idp_respond(private_key, idp)) as (first, peer, jwks, _),
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
+        token: Final = _admin_jwt(private_key)
 
         def models_then_fetches() -> tuple[httpx.Response, int]:
             response: Final = first.request("GET", "/v1/models", key=token)
@@ -554,13 +554,13 @@ def test_jwt_request_on_a_peer_during_a_refresh_is_denied_when_another_proxy_ref
     tmp_path: Path,
 ) -> None:
     private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    token: Final = _admin_jwt(private_key)
     idp: Final = _HeldIdp(*(threading.Event() for _ in range(4)))
     with (
         _peers_sharing_the_auth_cache(tmp_path, _held_idp_respond(private_key, idp)) as (first, peer, jwks, redis),
         Redis(host=redis.host, port=redis.port) as shared,
         ThreadPoolExecutor(max_workers=2) as pool,
     ):
+        token: Final = _admin_jwt(private_key)
 
         def status_then_fetches(gateway: Gateway) -> tuple[int, int]:
             return gateway.request("GET", "/v1/models", key=token).status_code, jwks.received.qsize()
@@ -849,7 +849,6 @@ def test_jwks_outage_fetch_that_outlives_the_stale_copy_answers_503(tmp_path: Pa
 
 def test_jwks_outage_on_a_peer_serves_its_refreshed_stale_copy_after_redis_loses_it(tmp_path: Path) -> None:
     private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    token: Final = _admin_jwt(private_key)
     failing: Final = threading.Event()
     in_memory_backfill_ttl_seconds: Final = 60
     with _peers_sharing_the_auth_cache(tmp_path, _idp_respond(private_key, failing, "/jwks", 500)) as (
@@ -858,6 +857,7 @@ def test_jwks_outage_on_a_peer_serves_its_refreshed_stale_copy_after_redis_loses
         jwks,
         redis,
     ):
+        token: Final = _admin_jwt(private_key)
         warm: Final = first.request("GET", "/v1/models", key=token)
         time.sleep(_REFRESH_WINDOW_TTL_SECONDS + 1)
         fetched: Final = jwks.received.qsize()
