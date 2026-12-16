@@ -56,6 +56,7 @@ CLEAR: Final = "clear-"
 STREAM_END: Final = "stream-end-"
 RETURNED: Final = "returned-"
 BLANK: Final = "blank-"
+RESULT: Final = "result-"
 FAIL_UPSTREAM: Final = "fail-upstream-"
 STALL: Final = "stall-"
 BAD_JSON: Final = "bad-json-"
@@ -154,6 +155,14 @@ class McpDecisionGuardrail(CustomGuardrail):
         if blocked:
             raise HTTPException(status_code=400, detail={{"error": "blocked by the MCP decision guardrail"}})
         return data
+
+
+class McpResultGuardrail(CustomGuardrail):
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        texts = [str(text) for text in inputs.get("texts") or []]
+        if any("{RESULT}" in text or '"artifacts"' in text for text in texts):
+            _spend_logs_metadata(request_data)["post_decision"] = "result-checked"
+        return inputs
 '''
 
 
@@ -302,6 +311,14 @@ def _write_config(directory: Path, sink: str, keys: tuple[str, ...] | None, upst
                 "litellm_params": {
                     "guardrail": f"{module}.McpDecisionGuardrail",
                     "mode": "pre_mcp_call",
+                    "default_on": True,
+                },
+            },
+            {
+                "guardrail_name": "mcp-result-guardrail",
+                "litellm_params": {
+                    "guardrail": f"{module}.McpResultGuardrail",
+                    "mode": "post_mcp_call",
                     "default_on": True,
                 },
             },
@@ -1101,8 +1118,8 @@ def _refusing_tool(params: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
 
 @pytest.mark.parametrize(
     ("tool", "tag_prefix"),
-    [("echo", "tag-"), ("refuse", "tag-"), ("echo", BLOCK), ("echo", RETURNED), ("echo", BLANK)],
-    ids=["echo", "refuse", "blocked", "returned", "blanked"],
+    [("echo", "tag-"), ("refuse", "tag-"), ("echo", BLOCK), ("echo", RETURNED), ("echo", BLANK), ("echo", RESULT)],
+    ids=["echo", "refuse", "blocked", "returned", "blanked", "post-call"],
 )
 def test_mcp_tool_call_stamps_the_values_on_the_post_that_carries_it(rig: Rig, tool: str, tag_prefix: str) -> None:
     alias: Final = "spanmeta" + uuid.uuid4().hex[:8]
@@ -1148,7 +1165,7 @@ def test_mcp_tool_call_stamps_the_values_on_the_post_that_carries_it(rig: Rig, t
         {CALLER_TAG: tag, RULE: "mcp"}
         if tag_prefix == BLANK
         else {CALLER_TAG: tag, DECISION: ("block:" if tag_prefix == BLOCK else "allow:") + tag, RULE: "mcp"}
-    )
+    ) | ({POST_DECISION: "result-checked"} if tag_prefix == RESULT else {})
     stamps: Final = {span["span_id"]: _stamped(span) for span in _server_spans(spans)}
     assert stamps == {span_id: decided if span_id == carrier["span_id"] else {} for span_id in stamps}
 
@@ -1181,7 +1198,9 @@ def test_a_gateway_native_mcp_tool_call_stamps_the_values_the_request_brought(ri
     assert carrier is not None
     stamps: Final = {span["span_id"]: _stamped(span) for span in _server_spans(spans)}
     assert stamps == {
-        span_id: {CALLER_TAG: tag, DECISION: "allow:", RULE: "mcp"} if span_id == carrier["span_id"] else {}
+        span_id: {CALLER_TAG: tag, DECISION: "allow:", RULE: "mcp", POST_DECISION: "result-checked"}
+        if span_id == carrier["span_id"]
+        else {}
         for span_id in stamps
     }
 

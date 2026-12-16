@@ -2969,10 +2969,14 @@ async def _run_post_mcp_call_guardrails(
             if litellm_logging_obj is not None
             else {**request_data, MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails)}
         )
-        return await proxy_logging_obj.post_mcp_call_hook(
-            response=result,
-            request_data=request_data_for_hook,
-            user_api_key_dict=post_auth,
+        return await carrying_guardrail_spend_logs_metadata(
+            request_data_for_hook,
+            litellm_logging_obj,
+            lambda: proxy_logging_obj.post_mcp_call_hook(
+                response=result,
+                request_data=request_data_for_hook,
+                user_api_key_dict=post_auth,
+            ),
         )
     from litellm.proxy.litellm_pre_call_utils import add_guardrails_from_auth_metadata
 
@@ -3041,10 +3045,14 @@ async def _run_post_mcp_call_guardrails(
         },
         MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails),
     }
-    return await proxy_logging_obj.post_mcp_call_hook(
-        response=result,
-        request_data=guardrail_request_data,
-        user_api_key_dict=post_auth,
+    return await carrying_guardrail_spend_logs_metadata(
+        guardrail_request_data,
+        litellm_logging_obj,
+        lambda: proxy_logging_obj.post_mcp_call_hook(
+            response=result,
+            request_data=guardrail_request_data,
+            user_api_key_dict=post_auth,
+        ),
     )
 
 

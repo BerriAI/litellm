@@ -1227,6 +1227,52 @@ async def test_a_guardrail_pass_that_raises_is_carried_from_the_request_it_was_g
     assert _server_span_overlay(logging_obj) == {"decision": "block"}
 
 
+class _ResultDecisionGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name=SCOPED, event_hook=GuardrailEventHooks.post_mcp_call, default_on=True)
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        metadata: Final = cast(dict[str, object], cast(dict[str, object], request_data).setdefault("metadata", {}))
+        cast(dict[str, object], metadata.setdefault("spend_logs_metadata", {}))["decision"] = "result-checked"
+        return inputs
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("listed_server_span_keys")
+@pytest.mark.parametrize("guardrail_auth_differs", [False, True], ids=["same-auth", "inherited-grant-auth"])
+async def test_a_post_mcp_call_guardrail_carries_its_spend_logs_metadata_to_the_server_span(
+    monkeypatch: pytest.MonkeyPatch, guardrail_auth_differs: bool
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ResultDecisionGuardrail()])
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+    ProxyLogging._callback_capabilities_cache.clear()
+    logging_obj: Final = _mcp_logging_obj(())
+
+    try:
+        await operations._run_post_mcp_call_guardrails(  # pyright: ignore[reportPrivateUsage]  # the post-call pass both MCP entry points share
+            result=CallToolResult(content=[TextContent(type="text", text="ok")]),
+            litellm_logging_obj=logging_obj,
+            original_auth=UserAPIKeyAuth(api_key="<API_KEY>", user_id="user-1"),
+            guardrail_auth=(
+                UserAPIKeyAuth(api_key="<API_KEY>", user_id="user-1", team_id="team-1")
+                if guardrail_auth_differs
+                else None
+            ),
+            request_data={},
+            server_guardrails=(),
+        )
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert _server_span_overlay(logging_obj) == {"decision": "result-checked"}
+
+
 class _DecisionWritingGuardrail(CustomGuardrail):
     def __init__(self, event_hook: GuardrailEventHooks) -> None:
         super().__init__(guardrail_name=SCOPED, event_hook=event_hook, default_on=True)
