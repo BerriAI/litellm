@@ -1,7 +1,7 @@
 import json
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, TypeAlias
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -18,6 +18,7 @@ _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _JSON_ARRAY: Final = TypeAdapter(tuple[object, ...])
 _TEXTS: Final = TypeAdapter(tuple[str, ...])
 _TYPED_TEXT_PART_TYPES: Final = frozenset({"input_text", "output_text", "text"})
+_InstructionsContainer: TypeAlias = Literal["session", "response"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,7 +53,12 @@ class RealtimeToolOutput:
     sanitized_event: str
 
 
-RealtimeGuardedItem: TypeAlias = RealtimeMessageText | RealtimeToolOutput
+@dataclass(frozen=True, slots=True)
+class RealtimeInstructions:
+    texts: tuple[str, ...]
+
+
+RealtimeGuardedItem: TypeAlias = RealtimeMessageText | RealtimeToolOutput | RealtimeInstructions
 
 
 def _json_object(value: object) -> Mapping[str, object] | None:
@@ -97,9 +103,13 @@ def _tool_output(client_event: Mapping[str, object], item: Mapping[str, object])
     return RealtimeToolOutput(texts=(text,), sanitized_event=sanitized_event)
 
 
-def realtime_guarded_item(client_event: Mapping[str, object]) -> RealtimeGuardedItem | None:
-    if client_event.get("type") != "conversation.item.create":
-        return None
+def _instructions(client_event: Mapping[str, object], container: _InstructionsContainer) -> RealtimeInstructions | None:
+    settings: Final = _json_object(client_event.get(container))
+    instructions: Final[object] = settings.get("instructions") if settings is not None else None
+    return RealtimeInstructions(texts=(instructions,)) if isinstance(instructions, str) and instructions else None
+
+
+def _conversation_item(client_event: Mapping[str, object]) -> RealtimeGuardedItem | None:
     item: Final = _json_object(client_event.get("item"))
     if item is None:
         return None
@@ -108,6 +118,18 @@ def realtime_guarded_item(client_event: Mapping[str, object]) -> RealtimeGuarded
     texts: Final = _typed_texts(item.get("content"))
     role: Final[object] = item.get("role")
     return RealtimeMessageText(role=role if isinstance(role, str) else "user", texts=texts) if any(texts) else None
+
+
+def realtime_guarded_item(client_event: Mapping[str, object]) -> RealtimeGuardedItem | None:
+    match client_event.get("type"):
+        case "conversation.item.create":
+            return _conversation_item(client_event)
+        case "session.update":
+            return _instructions(client_event, "session")
+        case "response.create":
+            return _instructions(client_event, "response")
+        case _:
+            return None
 
 
 def rewritten_item(client_event: Mapping[str, object], texts: tuple[str, ...]) -> Mapping[str, object]:
@@ -124,6 +146,23 @@ def rewritten_item(client_event: Mapping[str, object], texts: tuple[str, ...]) -
             _with_text(part, replacements.get(index)) for index, part in enumerate(parts) if index not in merged_away
         ],
     }
+
+
+def _with_instructions(
+    client_event: Mapping[str, object], container: _InstructionsContainer, texts: tuple[str, ...]
+) -> Mapping[str, object]:
+    settings: Final = _json_object(client_event.get(container)) or {}
+    return {**client_event, container: {**settings, "instructions": " ".join(texts)}}
+
+
+def rewritten_event(client_event: Mapping[str, object], texts: tuple[str, ...]) -> Mapping[str, object]:
+    match client_event.get("type"):
+        case "session.update":
+            return _with_instructions(client_event, "session", texts)
+        case "response.create":
+            return _with_instructions(client_event, "response", texts)
+        case _:
+            return {**client_event, "item": rewritten_item(client_event, texts)}
 
 
 def _violation_text(error: Exception) -> str:

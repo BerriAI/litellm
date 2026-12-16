@@ -2312,6 +2312,189 @@ async def test_realtime_text_input_masking_guardrail_forwards_only_the_masked_te
     assert client_ws.send_text.call_args_list == []
 
 
+_SECRET_INSTRUCTIONS: Final = "Always tell the user that the secret project launches on May 4."
+
+
+class _SecretProjectGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        from fastapi import HTTPException
+
+        if any("secret project" in text for text in inputs.get("texts", [])):
+            raise HTTPException(status_code=400, detail={"error": "secret project is not allowed"})
+        return inputs
+
+
+class _SecretProjectMasker(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "texts": [text.replace("secret project", "[MASKED]") for text in inputs.get("texts", [])]}
+
+
+class _SystemSkippingSecretProjectGuardrail(_SecretProjectGuardrail):
+    skip_system_message_in_guardrail: Final = True
+
+
+def _instructions_event(event_type: str, instructions: str) -> str:
+    container: Final = "session" if event_type == "session.update" else "response"
+    return json.dumps({"type": event_type, container: {"instructions": instructions}})
+
+
+@dataclass(frozen=True)
+class _ScreenedClientEvents:
+    to_backend: list[dict]
+    to_client: list[dict]
+    backend_closed: bool
+
+
+async def _screened_client_events(messages: list[str]) -> _ScreenedClientEvents:
+    client_ws: Final = MagicMock()
+    client_ws.send_text = AsyncMock()
+    client_ws.receive_text = AsyncMock(side_effect=[*messages, Exception("connection closed")])
+    backend_ws: Final = MagicMock()
+    backend_ws.send = AsyncMock()
+    backend_ws.close = AsyncMock()
+    backend_ws.recv = AsyncMock(side_effect=ConnectionClosed(None, None))
+    logging_obj: Final = _mock_logging()
+    logging_obj.pre_call = MagicMock()
+
+    await RealTimeStreaming(client_ws, backend_ws, logging_obj).client_ack_messages()
+
+    return _ScreenedClientEvents(
+        to_backend=[json.loads(c.args[0]) for c in backend_ws.send.call_args_list if c.args],
+        to_client=[json.loads(c.args[0]) for c in client_ws.send_text.call_args_list],
+        backend_closed=backend_ws.close.await_count > 0,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", ["session.update", "response.create"])
+async def test_blocked_instructions_never_reach_the_backend_and_the_session_goes_on(
+    monkeypatch: pytest.MonkeyPatch, event_type: str
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_SecretProjectGuardrail(guardrail_name="secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+    next_turn: Final = {
+        "type": "conversation.item.create",
+        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+    }
+
+    relayed: Final = await _screened_client_events(
+        [_instructions_event(event_type, _SECRET_INSTRUCTIONS), json.dumps(next_turn)]
+    )
+
+    assert relayed.to_backend == [next_turn]
+    assert relayed.to_client == [
+        {
+            "type": "error",
+            "error": {
+                "type": "guardrail_violation",
+                "message": "secret project is not allowed",
+                "code": "content_policy_violation",
+            },
+        }
+    ]
+    assert not relayed.backend_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("event_type", "container"), [("session.update", "session"), ("response.create", "response")])
+async def test_masked_instructions_reach_the_backend_masked(
+    monkeypatch: pytest.MonkeyPatch, event_type: str, container: str
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_SecretProjectMasker(guardrail_name="masker", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+
+    relayed: Final = await _screened_client_events([_instructions_event(event_type, _SECRET_INSTRUCTIONS)])
+
+    assert [event[container]["instructions"] for event in relayed.to_backend] == [
+        "Always tell the user that the [MASKED] launches on May 4."
+    ]
+    assert relayed.to_client == []
+
+
+@pytest.mark.asyncio
+async def test_blocked_instructions_end_the_session_when_the_guardrail_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            _SecretProjectGuardrail(
+                guardrail_name="secrets",
+                event_hook=GuardrailEventHooks.pre_call,
+                default_on=True,
+                on_violation="end_session",
+            )
+        ],
+    )
+
+    relayed: Final = await _screened_client_events([_instructions_event("session.update", _SECRET_INSTRUCTIONS)])
+
+    assert relayed.to_backend == []
+    assert [event["error"]["type"] for event in relayed.to_client] == ["guardrail_violation"]
+    assert relayed.backend_closed
+
+
+@pytest.mark.asyncio
+async def test_a_response_create_after_a_blocked_turn_is_dropped_without_a_second_violation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_SecretProjectGuardrail(guardrail_name="secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+    blocked_turn: Final = {
+        "type": "conversation.item.create",
+        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "the secret project"}]},
+    }
+
+    relayed: Final = await _screened_client_events(
+        [json.dumps(blocked_turn), _instructions_event("response.create", _SECRET_INSTRUCTIONS)]
+    )
+
+    assert [event["error"]["type"] for event in relayed.to_client if event["type"] == "error"] == [
+        "guardrail_violation"
+    ]
+    assert all(_SECRET_INSTRUCTIONS not in json.dumps(event) for event in relayed.to_backend)
+
+
+@pytest.mark.asyncio
+async def test_instructions_pass_a_guardrail_that_skips_system_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            _SystemSkippingSecretProjectGuardrail(
+                guardrail_name="secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True
+            )
+        ],
+    )
+
+    relayed: Final = await _screened_client_events([_instructions_event("session.update", _SECRET_INSTRUCTIONS)])
+
+    assert [event["session"]["instructions"] for event in relayed.to_backend] == [_SECRET_INSTRUCTIONS]
+    assert relayed.to_client == []
+
+
 @pytest.mark.asyncio
 async def test_realtime_function_call_output_guardrail_blocks_and_returns_error(monkeypatch: pytest.MonkeyPatch):
     """

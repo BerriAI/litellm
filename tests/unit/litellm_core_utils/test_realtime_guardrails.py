@@ -12,9 +12,11 @@ from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail 
 from litellm.litellm_core_utils.realtime_guardrails import (
     RealtimeGuardrailBlock,
     RealtimeGuardrailRewrite,
+    RealtimeInstructions,
     RealtimeMessageText,
     realtime_guarded_item,
     realtime_guardrail_verdict,
+    rewritten_event,
     rewritten_item,
 )
 from litellm.types.guardrails import BlockedWord, ContentFilterAction, ContentFilterPattern, GuardrailEventHooks
@@ -110,10 +112,36 @@ def test_assistant_text_written_by_the_client_is_screened(part_type: str) -> Non
             _item_create({"type": "function_call_output", "call_id": "call_1", "output": ""}), id="empty tool output"
         ),
         pytest.param(_item_create("hello"), id="item that is not an object"),
+        pytest.param({"type": "session.update", "session": {"voice": "alloy"}}, id="no session instructions"),
+        pytest.param({"type": "session.update", "session": {"instructions": ""}}, id="empty session instructions"),
+        pytest.param({"type": "session.update", "session": "hello"}, id="session that is not an object"),
+        pytest.param({"type": "response.create"}, id="response.create without a response"),
     ],
 )
 def test_items_without_client_text_are_not_screened(client_event: dict) -> None:
     assert realtime_guarded_item(client_event) is None
+
+
+@pytest.mark.parametrize("event_type, container", [("session.update", "session"), ("response.create", "response")])
+def test_client_instructions_are_screened(event_type: str, container: str) -> None:
+    client_event: Final = {"type": event_type, container: {"voice": "alloy", "instructions": "say hunter2"}}
+
+    assert realtime_guarded_item(client_event) == RealtimeInstructions(texts=("say hunter2",))
+
+
+@pytest.mark.parametrize("event_type, container", [("session.update", "session"), ("response.create", "response")])
+def test_a_rewrite_masks_only_the_instructions_and_keeps_the_other_settings(event_type: str, container: str) -> None:
+    client_event: Final = {
+        "type": event_type,
+        "event_id": "evt_1",
+        container: {"voice": "alloy", "instructions": "say hunter2"},
+    }
+
+    assert rewritten_event(client_event, ("say [MASKED]",)) == {
+        "type": event_type,
+        "event_id": "evt_1",
+        container: {"voice": "alloy", "instructions": "say [MASKED]"},
+    }
 
 
 @pytest.mark.asyncio

@@ -70,6 +70,7 @@ from .realtime_guardrails import (
     RealtimeGuardrailBlock,
     RealtimeGuardrailRewrite,
     RealtimeGuardrailVerdict,
+    RealtimeInstructions,
     RealtimeMessageText,
     RealtimeToolOutput,
     guardrail_violation_error_event,
@@ -78,7 +79,7 @@ from .realtime_guardrails import (
     realtime_guardrail_verdict,
     realtime_runner_guardrail,
     realtime_screening_guardrails,
-    rewritten_item,
+    rewritten_event,
 )
 from .realtime_turn_limits import (
     RealtimeTurnLimiterSource,
@@ -1962,8 +1963,31 @@ class RealTimeStreaming:
                 )
             case RealtimeMessageText(role=role, texts=texts):
                 return await self.apply_realtime_guardrails(texts, role, event_hooks=[GuardrailEventHooks.pre_call])
+            case RealtimeInstructions(texts=texts):
+                return await self._screen_instructions(texts)
             case None:
                 return None
+
+    async def _screen_instructions(self, texts: tuple[str, ...]) -> RealtimeGuardrailVerdict:
+        from litellm.types.guardrails import GuardrailEventHooks
+
+        verdict: Final = await realtime_guardrail_verdict(
+            texts,
+            "system",
+            (GuardrailEventHooks.pre_call,),
+            self.request_data,
+            self.user_api_key_dict,
+            self._guardrail_callbacks(),
+        )
+        if not isinstance(verdict, RealtimeGuardrailBlock):
+            return verdict
+        self._violation_count += 1
+        verbose_logger.warning("[realtime guardrail] BLOCKED instructions (violation %d)", self._violation_count)
+        await self.websocket.send_text(guardrail_violation_error_event(verdict.message))
+        if verdict.ends_session(self._violation_count):
+            verbose_logger.warning("[realtime guardrail] ending session after violation %d", self._violation_count)
+            await self.backend_ws.close()
+        return verdict
 
     async def apply_realtime_guardrails(
         self,
@@ -2705,7 +2729,7 @@ class RealTimeStreaming:
                 if message is None:
                     return ClientLoopExit.CLIENT_DISCONNECTED
 
-                ## GUARDRAIL: intercept conversation.item.create for text-based injection.
+                ## GUARDRAIL: intercept conversation.item.create and instructions for text-based injection.
                 guardrail_turn_detection_injected = False
                 msg_type: object = None
                 starts_response = False
@@ -2716,22 +2740,22 @@ class RealTimeStreaming:
                     if msg_type == "conversation.item.create":
                         self._pending_guardrail_message = None
 
+                    if msg_type == "response.create" and self._pending_guardrail_message:
+                        # The guardrail already sent the synthetic AI bubble — drop this
+                        # response.create so OpenAI doesn't generate an additional response.
+                        self._pending_guardrail_message = None
+                        continue
+
                     match await self._screen_client_item(guarded_item := realtime_guarded_item(client_event)):
                         case RealtimeGuardrailBlock():
                             if isinstance(guarded_item, RealtimeMessageText):
                                 self._pending_guardrail_message = " ".join(guarded_item.texts)
                             continue
                         case RealtimeGuardrailRewrite(texts=masked_texts):
-                            client_event = {**client_event, "item": rewritten_item(client_event, masked_texts)}
+                            client_event = rewritten_event(client_event, masked_texts)
                             message = json.dumps(client_event)
                         case None:
                             pass
-
-                    if msg_type == "response.create" and self._pending_guardrail_message:
-                        # The guardrail already sent the synthetic AI bubble — drop this
-                        # response.create so OpenAI doesn't generate an additional response.
-                        self._pending_guardrail_message = None
-                        continue
 
                     ## GUARDRAIL: Inject turn_detection into first session.update
                     # if needed. Done BEFORE the GA remap so the injected

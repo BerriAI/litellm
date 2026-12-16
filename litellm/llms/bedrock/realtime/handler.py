@@ -41,12 +41,14 @@ from litellm.litellm_core_utils.realtime_guardrails import (
     RealtimeGuardrailBlock,
     RealtimeGuardrailRewrite,
     RealtimeGuardrailVerdict,
+    RealtimeInstructions,
+    RealtimeMessageText,
     RealtimeToolOutput,
     guardrail_violation_error_event,
     guardrail_voice_prompt_events,
     realtime_guarded_item,
     realtime_guardrail_verdict,
-    rewritten_item,
+    rewritten_event,
 )
 from litellm.litellm_core_utils.realtime_streaming import DefaultLoggedRealTimeEventTypes
 from litellm.litellm_core_utils.realtime_turn_limits import (
@@ -510,9 +512,23 @@ def _registered_callbacks() -> Iterable[object]:
 
 
 class _ClientEventRoute(Enum):
-    FORWARD = auto()
     DROP = auto()
     END_SESSION = auto()
+
+
+@dataclass(frozen=True, slots=True)
+class _ForwardClientEvent:
+    message: str
+
+
+def _screened_role(guarded_item: RealtimeGuardedItem) -> str:
+    match guarded_item:
+        case RealtimeToolOutput():
+            return "tool"
+        case RealtimeInstructions():
+            return "system"
+        case RealtimeMessageText():
+            return "user"
 
 
 class BedrockRealtimeGuardrails:
@@ -557,11 +573,12 @@ class BedrockRealtimeGuardrails:
 
     async def screen_client_event(
         self,
+        message: str,
         client_event: Mapping[str, JsonValue],
         client_ws: RealtimeClientWebSocket,
         forward_to_bedrock: Callable[[str], Awaitable[None]],
         turn_limits: RealtimeTurnLimits | None = None,
-    ) -> _ClientEventRoute:
+    ) -> _ForwardClientEvent | _ClientEventRoute:
         from litellm.types.guardrails import GuardrailEventHooks
 
         event_type: Final = client_event.get("type")
@@ -572,16 +589,14 @@ class BedrockRealtimeGuardrails:
             self._drop_next_response_create = False
         guarded_item: Final = realtime_guarded_item(client_event)
         if guarded_item is None:
-            return _ClientEventRoute.FORWARD
+            return _ForwardClientEvent(message)
         held: Final = json.dumps(client_event)
         client_ws.scope[BEDROCK_REALTIME_PENDING_OPENING_MESSAGE_SCOPE_KEY] = held  # rebind-ok: replayed on fallback
-        role: Final = "tool" if isinstance(guarded_item, RealtimeToolOutput) else "user"
-        match await self._verdict(guarded_item.texts, role, GuardrailEventHooks.pre_call):
+        match await self._verdict(guarded_item.texts, _screened_role(guarded_item), GuardrailEventHooks.pre_call):
             case None:
-                return _ClientEventRoute.FORWARD
+                return _ForwardClientEvent(message)
             case RealtimeGuardrailRewrite(texts=texts):
-                await forward_to_bedrock(json.dumps({**client_event, "item": rewritten_item(client_event, texts)}))
-                return _ClientEventRoute.DROP
+                return _ForwardClientEvent(json.dumps(rewritten_event(client_event, texts)))
             case RealtimeGuardrailBlock() as block:
                 return await self._route_blocked_item(block, guarded_item, client_ws, forward_to_bedrock, turn_limits)
             case _GuardrailUnavailable():
@@ -603,7 +618,7 @@ class BedrockRealtimeGuardrails:
         if self._ends_session(block):
             await _end_guarded_session(client_ws)
             return _ClientEventRoute.END_SESSION
-        if isinstance(guarded_item, RealtimeToolOutput):
+        if not isinstance(guarded_item, RealtimeMessageText):
             return _ClientEventRoute.DROP
         self._drop_next_response_create = True
         if await _refused_turn(turn_limits, client_ws):
@@ -1010,15 +1025,15 @@ class BedrockRealtime(BaseAWSLLM):
                         continue
 
                 match await session_guardrails.screen_client_event(
-                    parsed_client_message, client_ws, forward_to_bedrock, turn_limits
+                    message, parsed_client_message, client_ws, forward_to_bedrock, turn_limits
                 ):
                     case _ClientEventRoute.END_SESSION:
                         break
                     case _ClientEventRoute.DROP:
                         continue
-                    case _ClientEventRoute.FORWARD:
+                    case _ForwardClientEvent(message=forwarded):
                         if not await _refused_response_create(turn_limits, parsed_client_message, client_ws):
-                            await forward_to_bedrock(message)
+                            await forward_to_bedrock(forwarded)
 
                 if is_session_update and not await _ack_session_update(
                     client_ws, transformation_config, model, logging_obj, parsed_client_message
