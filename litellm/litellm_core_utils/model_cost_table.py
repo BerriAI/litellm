@@ -211,10 +211,22 @@ def publish(table: dict[str, object]) -> None:
     _WRITES.record()
 
 
+def _under_every_shared_name(rows: Mapping[str, object], written: Mapping[str, object]) -> dict[str, object]:
+    """``written`` rows keyed by every alias that still shares the row object a written key replaces, which a
+    scheduled price switch may have swapped since the registration read it."""
+    return {
+        name: row
+        for key, row in written.items()
+        if isinstance(row, AliasedCostEntry) and (replaced := rows.get(key)) is not None
+        for name in row.names
+        if rows.get(name) is replaced
+    }
+
+
 def write(rows: dict[str, object], written: Mapping[str, object]) -> None:
     """Writes one registration's rows into ``rows``, the published table."""
     with _ROW_WRITES:
-        rows.update(written)
+        rows.update({**_under_every_shared_name(rows, written), **written})
     _WRITES.record()
 
 
