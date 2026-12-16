@@ -900,6 +900,31 @@ def test_bundled_detector_name_defined_inside_a_block_of_its_own_plugin_file_use
         _assert_redacted(rig, calls, nested.guardrail, {"Own Token": OWN_TOKEN}, exact=True)
 
 
+def test_guardrails_sharing_an_own_plugin_file_that_registers_a_metric_both_redact(tmp_path: Path) -> None:
+    plugin: Final = tmp_path / "metered.py"
+    plugin.write_text(
+        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\nfrom prometheus_client import Counter\n\n"
+        "IMPORTS = Counter('hide_secrets_metered_plugin_imports', 'Imports of this hide-secrets plugin file')\n\n\n"
+        "class MeteredDetector(RegexBasedDetector):\n    secret_type = 'Own Token'\n"
+        "    denylist = (re.compile(r'owntok_[0-9a-f]{20}'),)\n"
+    )
+    metered: Final = {"name": "MeteredDetector", "path": f"file://{plugin}"}
+    github: Final = {"name": "GitHubTokenCustomDetector", "path": f"file://{BUNDLED_PLUGINS / 'github_token.py'}"}
+    github_and_metered: Final = Variant("hs-github-and-metered", {"plugins_used": [github, metered]}, frozenset(TOKENS))
+    metered_only: Final = Variant("hs-metered", {"plugins_used": [metered]}, frozenset(TOKENS))
+    calls: Final = _calls_carrying(metered_only.guardrail, f"github {GITHUB_TOKEN}\nown {OWN_TOKEN}")
+    configure: Final = _configure((_guardrail(github_and_metered, default_on=True), _guardrail(metered_only)))
+    with tool_rig(tmp_path, _peer, configure=configure) as rig:
+        rig.wire.drain()
+        _assert_redacted(
+            rig,
+            calls,
+            github_and_metered.guardrail,
+            {GITHUB_DETECTED_AS: GITHUB_TOKEN, "Own Token": OWN_TOKEN},
+            exact=True,
+        )
+
+
 PLAIN_NAME_PLUGINS: Final = {
     "plugins-used": Variant("hs-plain-names", {"plugins_used": ["AWSKeyDetector"]}, frozenset()),
     "plugins-used-and-removed": Variant(
