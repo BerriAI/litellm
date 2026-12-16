@@ -405,6 +405,15 @@
     },
     "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
   },
+  "stav": {
+    "base_url": "https://api.stav.ai/v1",
+    "api_key_env": "STAV_API_KEY",
+    "api_base_env": "STAV_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true
+    },
+    "supported_endpoints": ["/v1/chat/completions", "/v1/responses"]
+  },
   "vispark": {
     "base_url": "https://api.lab.vispark.in/v1",
     "api_key_env": "VISPARK_LAB_API_KEY",
