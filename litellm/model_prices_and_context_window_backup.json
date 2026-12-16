@@ -136733,6 +136733,14 @@
         "supports_response_schema": true,
         "supports_vision": true
     },
+    "replicate/kwaivgi/kling-v4.5-preview": {
+        "litellm_provider": "replicate",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.197,
+        "output_cost_per_second_1080p": 0.197,
+        "output_cost_per_second_480p": 0.049,
+        "source": "https://replicate.com/kwaivgi/kling-v4.5-preview"
+    },
     "wandb/deepseek-ai/DeepSeek-V4.1-Flash-1214": {
         "cache_read_input_token_cost": 6e-09,
         "input_cost_per_token": 3e-07,
