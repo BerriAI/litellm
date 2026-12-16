@@ -1953,12 +1953,13 @@ class RealTimeStreaming:
         from litellm.types.guardrails import GuardrailEventHooks
 
         match guarded_item:
-            case RealtimeToolOutput(texts=texts, sanitized_event=sanitized_event):
+            case RealtimeToolOutput(texts=texts, sanitized_event=sanitized_event, call_id=call_id):
                 return await self.apply_realtime_guardrails(
                     texts,
                     "tool",
                     pre_block_backend_message=sanitized_event,
                     event_hooks=[GuardrailEventHooks.pre_call],
+                    tool_call_id=call_id,
                 )
             case RealtimeMessageText(role=role, texts=texts):
                 return await self.apply_realtime_guardrails(texts, role, event_hooks=[GuardrailEventHooks.pre_call])
@@ -1972,6 +1973,7 @@ class RealTimeStreaming:
         item_id: str | None = None,
         pre_block_backend_message: str | None = None,
         event_hooks: Sequence["GuardrailEventHooks"] | None = None,
+        tool_call_id: str = "",
     ) -> RealtimeGuardrailVerdict:
         """
         Run registered guardrails on realtime text (transcript, user message, tool output).
@@ -1999,6 +2001,7 @@ class RealTimeStreaming:
             self.request_data,
             self.user_api_key_dict,
             self._guardrail_callbacks(),
+            tool_call_id,
         )
         if not isinstance(block, RealtimeGuardrailBlock):
             return block

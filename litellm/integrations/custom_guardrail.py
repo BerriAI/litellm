@@ -1404,6 +1404,7 @@ class CustomGuardrail(CustomLogger):
         self,
         request_data: Mapping[str, object],
         messages: Sequence[AllMessageValues],
+        user_api_key_dict: "UserAPIKeyAuth | None" = None,
     ) -> tuple[AllMessageValues, ...]:
         from litellm.proxy.guardrails.exception_utils import (
             enrich_http_exception_with_guardrail_context,
@@ -1418,7 +1419,9 @@ class CustomGuardrail(CustomLogger):
         }
         try:
             result: Final = await target.async_pre_call_hook(
-                user_api_key_dict=_user_api_key_auth_from_request(scan_request),
+                user_api_key_dict=(
+                    _user_api_key_auth_from_request(scan_request) if user_api_key_dict is None else user_api_key_dict
+                ),
                 cache=dc,
                 data=scan_request,
                 call_type="acompletion",

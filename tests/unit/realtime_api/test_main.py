@@ -2507,13 +2507,19 @@ class _RecordingClientWebSocket:
         self.close_code = code
 
 
+class _NativeLifecycleGuardrail(CustomGuardrail):
+    use_native_lifecycle_hooks: ClassVar[bool] = True
+
+
 def _block_every_request_with_a_guardrail(
-    monkeypatch: pytest.MonkeyPatch, event_hook: GuardrailEventHooks = GuardrailEventHooks.pre_call
+    monkeypatch: pytest.MonkeyPatch,
+    event_hook: GuardrailEventHooks = GuardrailEventHooks.pre_call,
+    guardrail_type: type[CustomGuardrail] = CustomGuardrail,
 ) -> None:
     monkeypatch.setattr(
         litellm,
         "callbacks",
-        [CustomGuardrail(guardrail_name="translation-blocker", event_hook=event_hook, default_on=True)],
+        [guardrail_type(guardrail_name="translation-blocker", event_hook=event_hook, default_on=True)],
     )
 
 
@@ -2600,11 +2606,15 @@ async def test_translation_http_routes_refuse_a_provider_other_than_openai_and_a
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("event_hook", (GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call))
+@pytest.mark.parametrize(
+    "guardrail_type", (CustomGuardrail, _NativeLifecycleGuardrail), ids=("apply_guardrail", "native lifecycle")
+)
 async def test_translation_websocket_closes_1008_for_a_guarded_request_before_the_upstream_connect(
     monkeypatch: pytest.MonkeyPatch,
     event_hook: GuardrailEventHooks,
+    guardrail_type: type[CustomGuardrail],
 ) -> None:
-    _block_every_request_with_a_guardrail(monkeypatch, event_hook)
+    _block_every_request_with_a_guardrail(monkeypatch, event_hook, guardrail_type)
     websocket: Final = _RecordingClientWebSocket()
     connect: Final = _CapturingConnect()
 
@@ -2681,39 +2691,6 @@ async def test_translation_websocket_refusal_logs_the_session_as_a_failure(monke
     ]
     assert TRANSLATION_GUARDRAILS_UNSUPPORTED_MESSAGE in str(recorder.failures[0])
     assert logging_obj.model_call_details[REALTIME_SESSION_FAILURE_LOGGED_KEY] is True
-
-
-class _NativeLifecycleGuardrail(CustomGuardrail):
-    use_native_lifecycle_hooks: ClassVar[bool] = True
-
-
-@pytest.mark.asyncio
-async def test_translation_websocket_opens_under_a_native_pre_call_guardrail(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        litellm,
-        "callbacks",
-        [
-            _NativeLifecycleGuardrail(
-                guardrail_name="runner-skipped", event_hook=GuardrailEventHooks.pre_call, default_on=True
-            )
-        ],
-    )
-    websocket: Final = _RecordingClientWebSocket()
-    connect: Final = _CapturingConnect()
-
-    with patch("websockets.connect", connect):
-        await realtime_main._arealtime.__wrapped__(
-            model="openai/gpt-realtime-translate",
-            websocket=websocket,
-            api_key="fake-key",
-            realtime_mode="translation",
-            litellm_logging_obj=FakeLogging(),
-        )
-
-    assert connect.url == "wss://api.openai.com/v1/realtime/translations?model=gpt-realtime-translate"
-    assert all(TRANSLATION_GUARDRAILS_UNSUPPORTED_MESSAGE not in event for event in websocket.sent)
 
 
 @pytest.mark.asyncio

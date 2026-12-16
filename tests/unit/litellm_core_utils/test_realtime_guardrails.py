@@ -1,24 +1,29 @@
 import json
 import sys
-from typing import Final, Literal
+from collections.abc import Callable
+from typing import ClassVar, Final, Literal
 
 import pytest
 from fastapi import HTTPException
+from litellm_enterprise.enterprise_callbacks.secret_detection import _ENTERPRISE_SecretDetection
 
+from litellm.caching.caching import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail import CustomCodeGuardrail
 from litellm.litellm_core_utils.realtime_guardrails import (
     RealtimeGuardrailBlock,
     RealtimeGuardrailRewrite,
     RealtimeMessageText,
+    RealtimeToolOutput,
     realtime_guarded_item,
     realtime_guardrail_verdict,
     rewritten_item,
 )
 from litellm.types.guardrails import BlockedWord, ContentFilterAction, ContentFilterPattern, GuardrailEventHooks
-from litellm.types.utils import GenericGuardrailAPIInputs
+from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs
 
 
 class RaisingGuardrail(CustomGuardrail):
@@ -73,8 +78,73 @@ class LastTextRedactingGuardrail(MaskingGuardrail):
         return {**inputs, "texts": [last.replace(self.word, "[MASKED]")]}
 
 
+class KeywordHookGuardrail(CustomGuardrail):
+    def __init__(self, keyword: str) -> None:
+        super().__init__(guardrail_name="keyword-hook", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+        self.keyword = keyword
+        self.seen_messages: list[list[dict]] = []
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> dict:
+        self.seen_messages.append(data["messages"])
+        if any(self.keyword in message["content"] for message in data["messages"]):
+            raise HTTPException(status_code=400, detail=f"blocked by keyword-hook: {self.keyword}")
+        return data
+
+
+class AnsweringHookGuardrail(CustomGuardrail):
+    def __init__(self, answer: Callable[[str], list[dict]]) -> None:
+        super().__init__(guardrail_name="answering-hook", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+        self.answer = answer
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> dict:
+        return {**data, "messages": self.answer(data["messages"][0]["content"])}
+
+
+class CrashingHookGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="crashing-hook", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> None:
+        raise RuntimeError("guardrail backend down")
+
+
+class NativeLifecycleKeywordGuardrail(KeywordHookGuardrail):
+    use_native_lifecycle_hooks: ClassVar[bool] = True
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLogging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return inputs
+
+
+class ApplyAndHookGuardrail(MaskingGuardrail):
+    def __init__(self, word: str) -> None:
+        super().__init__(word)
+        self.hook_calls = 0
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> dict:
+        self.hook_calls += 1
+        return data
+
+
 def _item_create(item: object) -> dict:
     return {"type": "conversation.item.create", "item": item}
+
+
+def _hide_secrets() -> _ENTERPRISE_SecretDetection:
+    return _ENTERPRISE_SecretDetection(guardrail_name="hide-secrets", event_hook="pre_call", default_on=True)
 
 
 @pytest.mark.parametrize("role", ["user", "assistant", "system"])
@@ -114,6 +184,120 @@ def test_assistant_text_written_by_the_client_is_screened(part_type: str) -> Non
 )
 def test_items_without_client_text_are_not_screened(client_event: dict) -> None:
     assert realtime_guarded_item(client_event) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["user", "assistant", "system", "tool"])
+async def test_a_guardrail_that_screens_only_in_its_pre_call_hook_blocks_realtime_text_as_it_blocks_chat(
+    role: str,
+) -> None:
+    guardrail: Final = KeywordHookGuardrail("purple elephant")
+
+    verdict: Final = await realtime_guardrail_verdict(
+        ("tell me about the purple elephant",), role, (GuardrailEventHooks.pre_call,), {}, None, (guardrail,)
+    )
+
+    assert isinstance(verdict, RealtimeGuardrailBlock)
+    assert verdict.message == "blocked by keyword-hook: purple elephant"
+
+
+@pytest.mark.asyncio
+async def test_a_native_lifecycle_guardrail_screens_realtime_text_through_its_own_pre_call_hook() -> None:
+    guardrail: Final = NativeLifecycleKeywordGuardrail("purple elephant")
+
+    verdict: Final = await realtime_guardrail_verdict(
+        ("tell me about the purple elephant",), "user", (GuardrailEventHooks.pre_call,), {}, None, (guardrail,)
+    )
+
+    assert isinstance(verdict, RealtimeGuardrailBlock)
+    assert verdict.message == "blocked by keyword-hook: purple elephant"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        pytest.param(
+            lambda text: [{"role": "user", "content": text.replace("hunter2", "[MASKED]")}],
+            RealtimeGuardrailRewrite(texts=("my code is [MASKED]",)),
+            id="string content",
+        ),
+        pytest.param(
+            lambda text: [{"role": "user", "content": [{"type": "text", "text": text.replace("hunter2", "[MASKED]")}]}],
+            RealtimeGuardrailRewrite(texts=("my code is [MASKED]",)),
+            id="list content",
+        ),
+        pytest.param(lambda text: [], None, id="no message back"),
+    ],
+)
+async def test_a_pre_call_hook_rewrite_comes_back_as_the_text_it_returned(
+    answer: Callable[[str], list[dict]], expected: RealtimeGuardrailRewrite | None
+) -> None:
+    verdict: Final = await realtime_guardrail_verdict(
+        ("my code is hunter2",), "user", (GuardrailEventHooks.pre_call,), {}, None, (AnsweringHookGuardrail(answer),)
+    )
+
+    assert verdict == expected
+
+
+@pytest.mark.asyncio
+async def test_a_tool_output_reaches_a_pre_call_hook_as_a_tool_message_with_the_items_call_id() -> None:
+    guarded_item: Final = realtime_guarded_item(
+        _item_create({"type": "function_call_output", "call_id": "call_weather", "output": "sunny"})
+    )
+    assert isinstance(guarded_item, RealtimeToolOutput)
+    guardrail: Final = KeywordHookGuardrail("purple elephant")
+
+    await realtime_guardrail_verdict(
+        guarded_item.texts,
+        "tool",
+        (GuardrailEventHooks.pre_call,),
+        {},
+        None,
+        (guardrail,),
+        guarded_item.call_id,
+    )
+
+    assert guardrail.seen_messages == [[{"role": "tool", "content": "sunny", "tool_call_id": "call_weather"}]]
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_with_apply_guardrail_keeps_screening_realtime_text_there_and_not_in_its_hook() -> None:
+    guardrail: Final = ApplyAndHookGuardrail("hunter2")
+
+    verdict: Final = await realtime_guardrail_verdict(
+        ("my code is hunter2",), "user", (GuardrailEventHooks.pre_call,), {}, None, (guardrail,)
+    )
+
+    assert verdict == RealtimeGuardrailRewrite(texts=("my code is [MASKED]",))
+    assert guardrail.hook_calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session_key", "expected"),
+    [
+        pytest.param(
+            UserAPIKeyAuth(),
+            RealtimeGuardrailRewrite(texts=("my AWS access key is [REDACTED]",)),
+            id="key with hide-secrets on",
+        ),
+        pytest.param(UserAPIKeyAuth(permissions={"hide_secrets": False}), None, id="key that turns hide-secrets off"),
+    ],
+)
+async def test_hide_secrets_redacts_realtime_text_for_the_sessions_key_as_it_does_on_chat(
+    session_key: UserAPIKeyAuth, expected: RealtimeGuardrailRewrite | None
+) -> None:
+    verdict: Final = await realtime_guardrail_verdict(
+        ("my AWS access key is AKIAIOSFODNN7EXAMPLE",),
+        "user",
+        (GuardrailEventHooks.pre_call,),
+        {"litellm_metadata": {"user_api_key_team_id": "team-a"}},
+        session_key,
+        (_hide_secrets(),),
+    )
+
+    assert verdict == expected
 
 
 @pytest.mark.asyncio
@@ -351,26 +535,50 @@ class GuardrailLogRecordingGuardrail(CustomGuardrail):
         input_type: Literal["request", "response"],
         logging_obj: LiteLLMLogging | None = None,
     ) -> GenericGuardrailAPIInputs:
+        self.record(request_data)
+        return inputs
+
+    def record(self, request_data: dict) -> None:
         self.guardrail_log_lengths.append(
             len(request_data["litellm_metadata"].get("standard_logging_guardrail_information", []))
         )
-        return inputs
 
 
-@pytest.mark.asyncio
-async def test_a_guardrail_sees_only_the_current_turns_guardrail_log_however_long_the_session_runs() -> None:
-    session_request_data: Final = {"litellm_metadata": {"user_api_key_team_id": "team-a"}}
-    content_filter: Final = ContentFilterGuardrail(
+class HookGuardrailLogRecordingGuardrail(GuardrailLogRecordingGuardrail):
+    use_native_lifecycle_hooks: ClassVar[bool] = True
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> None:
+        self.record(data)
+
+
+def _phrase_filter() -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
         guardrail_name="phrase-filter",
         blocked_words=[BlockedWord(keyword="hunter2", action=ContentFilterAction.BLOCK)],
         event_hook=GuardrailEventHooks.pre_call,
         default_on=True,
     )
-    recorder: Final = GuardrailLogRecordingGuardrail()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("logging_guardrail", "recorder_type"),
+    [
+        pytest.param(_phrase_filter, GuardrailLogRecordingGuardrail, id="apply_guardrail"),
+        pytest.param(_hide_secrets, HookGuardrailLogRecordingGuardrail, id="pre_call hook"),
+    ],
+)
+async def test_a_guardrail_sees_only_the_current_turns_guardrail_log_however_long_the_session_runs(
+    logging_guardrail: Callable[[], CustomGuardrail], recorder_type: type[GuardrailLogRecordingGuardrail]
+) -> None:
+    session_request_data: Final = {"litellm_metadata": {"user_api_key_team_id": "team-a"}}
+    guardrails: Final = (logging_guardrail(), recorder := recorder_type())
 
     for turn in ("hello", "how are you", "goodbye"):
         await realtime_guardrail_verdict(
-            (turn,), "user", (GuardrailEventHooks.pre_call,), session_request_data, None, (content_filter, recorder)
+            (turn,), "user", (GuardrailEventHooks.pre_call,), session_request_data, None, guardrails
         )
 
     assert recorder.guardrail_log_lengths == [1, 1, 1]
@@ -444,9 +652,14 @@ def test_a_rewrite_replaces_the_tool_output() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_guardrail_that_crashes_is_not_treated_as_a_block() -> None:
-    guardrail: Final = RaisingGuardrail(RuntimeError("guardrail backend down"))
-
+@pytest.mark.parametrize(
+    "guardrail",
+    [
+        pytest.param(RaisingGuardrail(RuntimeError("guardrail backend down")), id="apply_guardrail"),
+        pytest.param(CrashingHookGuardrail(), id="pre_call hook"),
+    ],
+)
+async def test_a_guardrail_that_crashes_is_not_treated_as_a_block(guardrail: CustomGuardrail) -> None:
     with pytest.raises(RuntimeError, match="guardrail backend down"):
         await realtime_guardrail_verdict(("hello",), "user", (GuardrailEventHooks.pre_call,), {}, None, (guardrail,))
 
