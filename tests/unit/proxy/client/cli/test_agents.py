@@ -2711,6 +2711,9 @@ _LITELLM_CONFIG = MappingProxyType(
 )
 _OPENCODE_ONLY = (0, "opencode/big-pickle\nopencode/deepseek-v4.1-flash-free\n")
 _LIMITED = '{"provider":{"litellm":{"models":{"m":{"name":"m","limit":{"context":%d,"output":4096}}}}}}'
+_LIMITED_PLUS_MODEL = (
+    '{"provider":{"litellm":{"models":{"m":{"name":"m","limit":{"context":%d,"output":4096}},"%s":{"name":"%s"}}}}}'
+)
 
 
 def _launch_recording_order(
@@ -2850,6 +2853,10 @@ class TestOpencodeServiceRestart:
             ["upgrade"],
             ["acp"],
             ["--log-level", "debug", "serve"],
+            ["--port", "4096", "serve"],
+            ["--hostname", "0.0.0.0", "serve"],
+            ["-m", "litellm/m", "acp"],
+            ["--agent", "build", "acp"],
             ["-p", "x", "service", "status"],
             ["--completions", "zsh"],
         ],
@@ -3015,8 +3022,12 @@ class TestOpencodeServiceRestart:
             {"base_url": "http://other-proxy:4000"},
             {"synced": {"OPENCODE_CONFIG_CONTENT": '{"provider":{"litellm":{}}}'}},
             {"synced": {"OPENCODE_CONFIG_CONTENT": _LIMITED % 64000}},
+            *(
+                {"synced": {"OPENCODE_CONFIG_CONTENT": _LIMITED_PLUS_MODEL % (8000, name, name)}}
+                for name in ("reasoning", "reasoning_options", "variants")
+            ),
         ],
-        ids=["key", "base_url", "model_list", "model_limit"],
+        ids=["key", "base_url", "model_list", "model_limit", "model_reasoning", "model_reasoning_options", "model_variants"],
     )
     def test_a_changed_key_proxy_or_model_list_restarts_it(self, changed, fingerprint):
         run = _OpencodeService()
@@ -3113,6 +3124,7 @@ class TestOpencodeServiceRestart:
             events = _launch_recording_order(["opencode", "run", "x"], run, path_of)
             assert run.calls == [_STATUS, _RESTART, _MODELS]
             assert events[-1][:2] == ("launch", ("opencode", "run", "x"))
+            assert any(kind == "warn" and "background server state" in message for kind, message, *_ in events)
 
     @pytest.mark.parametrize("agent", ["claude", "codex", "pi"])
     def test_other_agents_never_restart_it(self, agent, fingerprint):

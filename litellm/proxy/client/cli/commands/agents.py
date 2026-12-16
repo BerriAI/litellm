@@ -1131,8 +1131,11 @@ _OPENCODE_SERVERLESS_FLAGS: Final = frozenset(
 )
 _OPENCODE_SERVERLESS_COMMANDS: Final = frozenset({"acp", "serve", "service", "uninstall", "update", "upgrade"})
 _OPENCODE_PROMPT_FLAGS: Final = frozenset({"--prompt", "-p"})
-_OPENCODE_VALUE_FLAGS: Final = frozenset({*_OPENCODE_PROMPT_FLAGS, "--session", "-s", "--log-level"})
+_OPENCODE_VALUE_FLAGS: Final = frozenset(
+    {*_OPENCODE_PROMPT_FLAGS, "--session", "-s", "--log-level", "--port", "--hostname", "--model", "-m", "--agent"}
+)
 _OPENCODE_MODEL_GROUP_INFO_KEYS: Final = frozenset({"reasoning", "reasoning_options", "variants"})
+_JSON_OBJECT_ADAPTER: Final = TypeAdapter(dict[str, JsonValue])
 
 
 def opencode_service_fingerprint_path() -> Path:
@@ -1146,13 +1149,15 @@ def _read_fingerprint(path_of: Callable[[], Path]) -> str | None:
         return None
 
 
-def _write_fingerprint(path_of: Callable[[], Path], fingerprint: str) -> None:
+def _write_fingerprint(path_of: Callable[[], Path], fingerprint: str, warn: Callable[[str], None]) -> None:
     try:
         path: Final = path_of()
         ensure_private_dir(path.parent)
         _replace_file(path, fingerprint)
-    except (OSError, RuntimeError):
-        return
+    except (OSError, RuntimeError) as error:
+        warn(
+            f"litellm: could not save OpenCode's background server state ({error}), so the next launch checks it again"
+        )
 
 
 def _has_opencode_flag(args: Sequence[str], flags: frozenset[str]) -> bool:
@@ -1185,15 +1190,38 @@ def _served_config(env: Mapping[str, str], args: Sequence[str]) -> str | None:
     return env.get(OPENCODE_CONFIG_CONTENT_ENV) if _uses_opencode_service(args) else None
 
 
-def _without_model_group_info(entries: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+def _json_object(value: JsonValue) -> Mapping[str, JsonValue] | None:
+    try:
+        return _JSON_OBJECT_ADAPTER.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _without_model_group_info(model: JsonValue) -> JsonValue:
+    entries: Final = _json_object(model)
+    if entries is None:
+        return model
     return {key: value for key, value in entries.items() if key not in _OPENCODE_MODEL_GROUP_INFO_KEYS}
+
+
+def _provider_identity(provider: JsonValue) -> JsonValue:
+    entries: Final = _json_object(provider)
+    models: Final = None if entries is None else _json_object(entries.get("models"))
+    if entries is None or models is None:
+        return provider
+    return {**entries, "models": {name: _without_model_group_info(model) for name, model in models.items()}}
 
 
 def _config_identity(text: str) -> str:
     try:
-        return json.dumps(json.loads(text, object_hook=_without_model_group_info), sort_keys=True)
-    except ValueError:
+        config: Final = _JSON_OBJECT_ADAPTER.validate_json(text)
+    except ValidationError:
         return text
+    providers: Final = _json_object(config.get("provider"))
+    if providers is None:
+        return json.dumps(config, sort_keys=True)
+    identity: Final = {**config, "provider": {key: _provider_identity(value) for key, value in providers.items()}}
+    return json.dumps(identity, sort_keys=True)
 
 
 def _opencode_server_fingerprint(env: Mapping[str, str], config: str) -> str:
@@ -1313,7 +1341,7 @@ def restart_opencode_service(
         warn(_restart_failed(status))
         return False
     if status.returncode != 0:
-        _write_fingerprint(fingerprint_path, _no_service_record(fingerprint, installed))
+        _write_fingerprint(fingerprint_path, _no_service_record(fingerprint, installed), warn)
         return False
     stopped: Final = status.stdout.strip() == "stopped"
     action: Final = "start" if stopped else "restart"
@@ -1331,7 +1359,7 @@ def restart_opencode_service(
         )
         warn(f"litellm: could not start OpenCode's background server: {reason}" if stopped else _restart_failed(reason))
         return False
-    _write_fingerprint(fingerprint_path, _served_record(fingerprint, server_id(env)))
+    _write_fingerprint(fingerprint_path, _served_record(fingerprint, server_id(env)), warn)
     return True
 
 
