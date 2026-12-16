@@ -954,6 +954,24 @@ async def test_a_group_with_every_deployment_cooling_down_raises_without_calling
 
 
 @pytest.mark.asyncio
+async def test_a_group_with_every_deployment_cooling_down_says_how_long_is_left_of_the_cooldown(
+    make_core: MakeCore, host: ScriptedHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core: Final = make_core(model_list=two_deployments(), num_retries=0, allowed_fails=0)
+    host.answer("*", fresh(lambda: rate_limited("600")))
+    await attempt(core)
+    await attempt(core)
+    last_cooled_at: Final = max(float(str(entry["timestamp"])) for entry in cooled_down(core, ["a", "b"]).values())
+
+    monkeypatch.setattr(core.health().cooldowns, "_clock", lambda: last_cooled_at + 400.5)
+    error: Final = await attempt(core)
+
+    assert isinstance(error, litellm.RouterRateLimitError)
+    assert error.cooldown_time == 200, str(error)
+    assert "Try again in 200 seconds." in str(error)
+
+
+@pytest.mark.asyncio
 async def test_rate_limit_cools_down_a_deployment_with_siblings_at_once(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:

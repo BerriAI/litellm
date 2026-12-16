@@ -4201,7 +4201,7 @@ class RustCore(
             listed: Final = self._cooldowns.get_active_cooldowns(list(self.registry().names(kind="ids")), None)  # pyright: ignore[reportArgumentType]  # a list of ids
             cooling: Final = [id for id, _ in listed]
             min_cooldown: Final = min(
-                (_seconds(entry.get("cooldown_time"), self._cooldowns.default_cooldown_time) for _, entry in active),
+                (self._cooldowns.seconds_left(entry) for _, entry in active),
                 default=_seconds(None, self._cooldowns.default_cooldown_time),
             )
             return RouterRateLimitError(
