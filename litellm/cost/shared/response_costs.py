@@ -64,8 +64,9 @@ def billed_flat_cost(
     custom_llm_provider: str | None,
     model: str | None,
     litellm_logging_obj: LitellmLoggingObject | None,
+    region_name: str | None = None,
 ) -> float:
-    adjusted: Final = adjusted_cost(base_cost, custom_llm_provider, model)
+    adjusted: Final = adjusted_cost(base_cost, custom_llm_provider, model, region_name)
     _store_cost_breakdown_in_logging_obj(
         litellm_logging_obj=litellm_logging_obj,
         prompt_tokens_cost_usd_dollar=None,
