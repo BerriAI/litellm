@@ -183,6 +183,7 @@ export function TeamVirtualKeysTable({
         enableSorting: true,
         cell: (info) => (
           <IdCell
+            className="max-w-full"
             value={info.getValue() as string | null}
             onClick={() => {
               resetKeyDetailState();

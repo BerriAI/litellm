@@ -1428,6 +1428,50 @@ def test_image_generation_streamed_through_extra_body_is_answered_and_checked_as
     assert recorder.stream_flags.get_nowait() is True
 
 
+@pytest.mark.parametrize("path", ["/v1/images/generations", "/images/generations"])
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [
+        ("application/x-www-form-urlencoded", meteorjson.dumps({"model": "image-model", "prompt": "a cat"})),
+        (
+            "multipart/form-data; boundary=abc",
+            b'--abc\r\nContent-Disposition: form-data; name="prompt"\r\n\r\na cat\r\n--abc--\r\n',
+        ),
+    ],
+)
+def test_a_form_labelled_generation_body_auth_already_read_answers_a_415_naming_the_json_header(
+    monkeypatch: pytest.MonkeyPatch, path: str, content_type: str, body: bytes
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+
+    async def auth_that_reads_the_body(request: Request) -> UserAPIKeyAuth:
+        await read_request_body(request)
+        return UserAPIKeyAuth()
+
+    async def fake_post_call_failure_hook(**_: object) -> None:
+        return None
+
+    monkeypatch.setattr(
+        proxy_server, "proxy_logging_obj", SimpleNamespace(post_call_failure_hook=fake_post_call_failure_hook)
+    )
+    app: Final = FastAPI()
+    app.include_router(endpoints.router)
+    app.add_exception_handler(ProxyException, proxy_server.openai_exception_handler)
+    app.dependency_overrides[user_api_key_auth] = auth_that_reads_the_body
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response: Final = client.post(path, content=body, headers={"content-type": content_type})
+
+    assert response.status_code == 415, response.text
+    assert response.json()["error"] == {
+        "message": "Send the request body as JSON with the header 'Content-Type: application/json'",
+        "type": "invalid_request_error",
+        "param": "content-type",
+        "code": "415",
+    }
+
+
 class _FailureHookReplacement(CustomLogger):
     def __init__(self, replacement: Exception) -> None:
         super().__init__()
