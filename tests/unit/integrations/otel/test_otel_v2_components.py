@@ -452,8 +452,11 @@ def test_genai_mapper_writes_responses_api_input_items_as_semconv_parts():
             {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "need the tool"}]},
             {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city": "Paris"}'},
             {"type": "function_call_output", "call_id": "call_1", "output": "18C"},
-            {"type": "custom_tool_call", "call_id": "call_2", "name": "run_sql", "input": "select 1"},
+            {"type": "custom_tool_call", "id": "call_2", "name": "run_sql", "input": "select 1"},
             {"type": "custom_tool_call_output", "call_id": "call_2", "output": "1"},
+            {"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": "opaque"},
+            {"type": "reasoning", "id": "rs_3", "summary": [], "content": [{"type": "reasoning_text", "text": "raw"}]},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "arguments": "{}", "output": "found"},
         ),
     )
     attrs: Final = GenAIMapper(semconv_message_parts=True).map(data)
@@ -470,6 +473,12 @@ def test_genai_mapper_writes_responses_api_input_items_as_semconv_parts():
             "parts": [{"type": "tool_call", "id": "call_2", "name": "run_sql", "arguments": "select 1"}],
         },
         {"role": "tool", "parts": [{"type": "tool_call_response", "id": "call_2", "response": "1"}]},
+        {"role": "user", "parts": [{"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": "opaque"}]},
+        {"role": "assistant", "parts": [{"type": "reasoning", "content": "raw"}]},
+        {
+            "role": "user",
+            "parts": [{"type": "mcp_call", "id": "mcp_1", "name": "search", "arguments": "{}", "output": "found"}],
+        },
     ]
 
 

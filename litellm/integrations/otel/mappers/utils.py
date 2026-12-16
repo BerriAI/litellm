@@ -183,13 +183,21 @@ def _finish_reason(choice: Mapping[str, object]) -> Mapping[str, object]:
 
 def _semconv_message(message: Mapping[str, object], default_role: str) -> Mapping[str, object]:
     chat_message: Final = _responses_item_as_chat_message(message)
-    return _semconv_chat_message(chat_message if chat_message is not None else message, default_role)
+    if chat_message is not None:
+        return _semconv_chat_message(chat_message, default_role)
+    if message.get("role") is None and isinstance(message.get("type"), str):
+        return {"role": default_role, "parts": (message,)}
+    return _semconv_chat_message(message, default_role)
 
 
 def _responses_item_as_chat_message(item: Mapping[str, object]) -> Mapping[str, object] | None:
-    """A role-less Responses API ``input`` item (tool call, tool output, reasoning) as its chat-message equivalent."""
+    """A Responses API ``input`` item (tool call, tool output, reasoning summary) as its chat-message equivalent.
+
+    Other role-less items (computer, MCP, shell calls and the like) have no semconv kind, so the caller
+    keeps each whole as a generic part.
+    """
     kind: Final = item.get("type")
-    call_id: Final = item.get("call_id")
+    call_id: Final = item.get("call_id") or item.get("id")
     if kind == "function_call":
         function: Final = {"name": item.get("name"), "arguments": item.get("arguments")}
         return {"role": "assistant", "tool_calls": ({"id": call_id, "type": "function", "function": function},)}
@@ -198,8 +206,9 @@ def _responses_item_as_chat_message(item: Mapping[str, object]) -> Mapping[str, 
         return {"role": "assistant", "tool_calls": ({"id": call_id, "type": "custom", "custom": custom},)}
     if kind in ("function_call_output", "custom_tool_call_output"):
         return {"role": "tool", "tool_call_id": call_id, "content": item.get("output")}
-    if kind == "reasoning":
-        return {"role": "assistant", "content": item.get("summary")}
+    reasoning: Final = (*parts_of(item.get("summary")), *parts_of(item.get("content")))
+    if kind == "reasoning" and reasoning:
+        return {"role": "assistant", "content": reasoning}
     return None
 
 
@@ -267,7 +276,7 @@ def _semconv_content_part(part: object) -> object:
     text: Final = fields.get("text")
     if kind in ("text", "input_text", "output_text") and isinstance(text, str):
         return {"type": "text", "content": text}
-    if kind == "summary_text" and isinstance(text, str):
+    if kind in ("summary_text", "reasoning_text") and isinstance(text, str):
         return {"type": "reasoning", "content": text}
     if kind == "thinking":
         return {"type": "reasoning", "content": fields.get("thinking")}
