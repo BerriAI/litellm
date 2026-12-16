@@ -13,7 +13,11 @@ import tomlkit
 from click.testing import CliRunner
 
 from litellm.litellm_core_utils.cli_token_utils import CliTokenRecord, save_cli_token
-from litellm.proxy.client.cli.commands.claude_settings import ApiKeyHelper, ClaudeSettingsError
+from litellm.proxy.client.cli.commands.claude_settings import (
+    ApiKeyHelper,
+    ClaudeSettingsError,
+    lite_api_key_helper,
+)
 from litellm.proxy.client.cli.commands.codex_settings import CodexSettingsError
 from litellm.proxy.client.cli.commands.configure_mcp import codex_login_refusal, configure_mcp_servers
 from litellm.proxy.client.cli.commands.configure_profiles import setup_locks
@@ -244,17 +248,31 @@ def test_a_key_refresh_keeps_the_users_own_settings_and_headers_and_drops_only_t
     assert VIRTUAL_KEY not in tools.claude.read_text() and VIRTUAL_KEY not in tools.codex.read_text()
 
 
+def _written_by_lite(platform: str, lite_path: str) -> str:
+    helper: Final = lite_api_key_helper(GATEWAY, platform=platform, which=lambda _name: lite_path)
+    assert helper is not None
+    return f"{helper.command} --mcp-headers"
+
+
+@pytest.mark.parametrize(
+    ("platform", "old_lite"),
+    [
+        ("linux", "/old/venv/bin/lite"),
+        ("darwin", "/Users/me/My Tools/bin/lite"),
+        ("win32", r"C:\Users\me\AppData\Roaming\Python\Scripts\lite.exe"),
+    ],
+)
 def test_a_login_refresh_keeps_the_users_own_settings_and_headers_and_replaces_only_the_old_helper(
-    tools: _Tools,
+    tools: _Tools, platform: str, old_lite: str
 ) -> None:
     url: Final = f"{GATEWAY}/github/mcp"
-    old_helper: Final = "/old/lite auth print-token --mcp-headers"
+    old_helper: Final = _written_by_lite(platform, old_lite)
     claude_entry: Final = {"type": "http", "url": url, "headersHelper": old_helper, "headers": _BYOK, "timeout": 30}
     tools.claude.write_text(json.dumps({"mcpServers": {"github": claude_entry}}))
     tools.codex.parent.mkdir()
     tools.codex.write_text(
         f'[mcp_servers.github]\nurl = "{url}"\nenabled = false\ntool_timeout_sec = 99\n'
-        f'http_headers_helper = "{old_helper}"\n'
+        f"http_headers_helper = {json.dumps(old_helper)}\n"
         f'http_headers = {{ x-mcp-github-authorization = "{_BYOK["x-mcp-github-authorization"]}" }}\n'
     )
 
@@ -322,6 +340,69 @@ def test_a_login_rerun_keeps_an_entry_holding_a_static_key_and_says_how_to_chang
     kept: Final = "since your entry holds a static key: github. Remove the entry, or rerun with --api-key, to change it"
     assert output.count(kept) == 2, output
     assert "refreshed" not in output
+
+
+_THEIR_HELPERS: Final = (
+    "my-sso-minter --short-lived",
+    "/home/me/my-own-vault-helper.sh",
+    "my-sso-minter 'unterminated",
+    ["my-sso-minter"],
+    f"/opt/sso/bin/minter --base-url {GATEWAY} auth print-token --mcp-headers",
+    f"{LITE} --api-key team-key-under-test auth print-token --mcp-headers",
+    f"{LITE} --base-url {GATEWAY} auth print-token --otel-headers",
+)
+
+
+def _run(tools: _Tools, credential: str, *names: str) -> None:
+    connection: Final = {"api_key": VIRTUAL_KEY} if credential == "key" else {"base_url_explicit": False}
+    configure_mcp_servers(
+        _context(**connection),
+        FakeSecretVault() if credential == "key" else _logged_in(),
+        get=_serving(*names),
+        helper=_lite_helper,
+        codex_version=_codex_with_helpers,
+        codex_login=_login_readable,
+    )
+
+
+@pytest.mark.parametrize("credential", ["login", "key"])
+@pytest.mark.parametrize("their_helper", _THEIR_HELPERS)
+def test_an_entry_running_a_headers_helper_lite_did_not_write_is_kept_on_every_run_and_named(
+    tools: _Tools, capsys: pytest.CaptureFixture[str], credential: str, their_helper: str | list[str]
+) -> None:
+    url: Final = f"{GATEWAY}/github/mcp"
+    claude_entry: Final = {"type": "http", "url": url, "headersHelper": their_helper, "headers": _BYOK}
+    tools.claude.write_text(json.dumps({"mcpServers": {"github": claude_entry}}))
+    tools.codex.parent.mkdir()
+    codex_entry: Final = f'[mcp_servers.github]\nurl = "{url}"\nhttp_headers_helper = {json.dumps(their_helper)}\n'
+    tools.codex.write_text(codex_entry)
+
+    _run(tools, credential, "github", "jira")
+
+    assert tools.claude_servers()["github"] == claude_entry
+    assert tools.codex.read_text().startswith(codex_entry)
+    assert set(tools.claude_servers()) == set(tools.codex_servers()) == {"github", "jira"}
+    output: Final = capsys.readouterr().out
+    assert output.count("since your entry runs its own headers helper: github. Remove the entry to change it") == 2
+    assert "refreshed" not in output
+
+
+def test_an_entry_with_its_own_helper_and_a_static_key_is_named_once_for_its_helper(
+    tools: _Tools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    url: Final = f"{GATEWAY}/github/mcp"
+    claude_entry: Final = {"type": "http", "url": url, "headersHelper": "my-sso-minter", "headers": {HEADER: "x"}}
+    tools.claude.write_text(json.dumps({"mcpServers": {"github": claude_entry}}))
+    tools.codex.parent.mkdir()
+    tools.codex.write_text(
+        f'[mcp_servers.github]\nurl = "{url}"\nhttp_headers_helper = "my-sso-minter"\nbearer_token_env_var = "K"\n'
+    )
+
+    _run(tools, "login", "github")
+
+    output: Final = capsys.readouterr().out
+    assert output.count("runs its own headers helper: github") == 2
+    assert "static key" not in output
 
 
 def test_a_rerun_never_removes_a_server_the_gateway_stopped_listing(tools: _Tools) -> None:
