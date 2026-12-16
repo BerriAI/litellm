@@ -9,6 +9,7 @@ from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.prompt_templates.factory import resolve_structured_messages
+from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.llms.openai.decisions.guardrail_translation.handler import DecisionsHandler
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
 from litellm.types.decisions import DecisionsResponse
@@ -312,6 +313,24 @@ def test_message_based_routers_still_see_the_decision_request_text(
     assert messages == [{"role": "user", "content": _THREAT}]
 
 
-@pytest.mark.parametrize("request_body", ({"model": "embedder", "input": "hello"}, {"state": "hello"}))
-def test_a_request_without_questions_is_not_claimed_as_a_decision_request(request_body: dict[str, object]) -> None:
-    assert DecisionsHandler().get_structured_messages(request_body) is None
+def test_a_state_request_without_questions_is_not_claimed_as_a_decision_request() -> None:
+    assert DecisionsHandler().get_structured_messages({"state": "hello"}) is None
+
+
+@pytest.mark.parametrize(
+    "decision_input",
+    (
+        "",
+        [{"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}]}],
+        [{"role": "system", "content": "be terse"}, {"role": "user", "content": "hello"}],
+    ),
+)
+def test_decisions_input_resolves_to_the_same_router_messages_as_responses_input(decision_input: object) -> None:
+    request_body: Final = {**_DECISIONS_REQUEST, "input": decision_input}
+
+    messages: Final = resolve_structured_messages(
+        None, {**request_body, "litellm_metadata": {"user_api_key_request_route": "/v1/decisions"}}
+    )
+
+    assert messages is not None
+    assert messages == OpenAIResponsesHandler().get_structured_messages(request_body)

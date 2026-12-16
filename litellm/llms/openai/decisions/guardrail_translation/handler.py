@@ -7,6 +7,7 @@ from fastapi import HTTPException
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
+from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy.mcp_server.utils import (
     JSONLeafPath,
     json_string_leaves,
@@ -175,12 +176,14 @@ class DecisionsHandler(BaseTranslation):
         *,
         keep_tool_errors: bool = False,
     ) -> list[AllMessageValues] | None:  # mutable-ok: BaseTranslation.get_structured_messages returns a list
+        if "input" in data:
+            return OpenAIResponsesHandler().get_structured_messages(data, keep_tool_errors=keep_tool_errors)
         if not data.get("questions"):
             return None
-        scan: Final = _merged((_free_form_scan(data.get("state"), ("state",)), _input_scan(data.get("input"))))
-        if not scan.leaves:
+        state_texts: Final = [text for _, text in _free_form_scan(data.get("state"), ("state",)).leaves]
+        if not state_texts:
             return None
-        return [ChatCompletionUserMessage(role="user", content="\n".join(text for _, text in scan.leaves))]
+        return [ChatCompletionUserMessage(role="user", content="\n".join(state_texts))]
 
     async def process_input_messages(
         self,
