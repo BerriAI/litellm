@@ -370,6 +370,13 @@ def _mantle_error(status_code: int, error_type: str, message: str) -> BedrockAns
 
 RUNTIME_BODY_REJECTION: Final = (400, {"message": "tools.0.custom.eager_input_streaming: Extra inputs are not permitted"})
 RUNTIME_INVALID_MODEL_ID: Final = (400, {"message": "The provided model identifier is invalid."})
+RUNTIME_MODEL_RETIRED: Final = (
+    404,
+    {
+        "message": "This model version has reached the end of its life. "
+        "Please refer to the AWS documentation for more details."
+    },
+)
 MANTLE_NOT_FOUND: Final = _mantle_error(404, "not_found_error", "The model 'anthropic.claude-sonnet-4-6' does not exist")
 MANTLE_BODY_REJECTION: Final = _mantle_error(400, "invalid_request_error", "tools.0.custom: Extra inputs are not allowed")
 MANTLE_DENIED: Final = _mantle_error(403, "permission_error", "Not authorized to perform bedrock-mantle:CountTokens")
@@ -388,6 +395,7 @@ MANTLE_UNREACHABLE: Final = httpx.ConnectError("bedrock-mantle is not served in 
         (RUNTIME_BODY_REJECTION, MANTLE_UNAVAILABLE, "runtime"),
         (RUNTIME_BODY_REJECTION, MANTLE_UNREACHABLE, "runtime"),
         (RUNTIME_INVALID_MODEL_ID, MANTLE_NOT_FOUND, "runtime"),
+        (RUNTIME_MODEL_RETIRED, MANTLE_NOT_FOUND, "runtime"),
         ((400, UNSUPPORTED), MANTLE_NOT_FOUND, "runtime"),
         ((404, UNSUPPORTED), MANTLE_NOT_FOUND, "runtime"),
         ((400, UNSUPPORTED), MANTLE_BODY_REJECTION, "mantle"),
@@ -395,6 +403,7 @@ MANTLE_UNREACHABLE: Final = httpx.ConnectError("bedrock-mantle is not served in 
         ((400, UNSUPPORTED), MANTLE_THROTTLED, "mantle"),
         ((400, UNSUPPORTED), MANTLE_UNAVAILABLE, "mantle"),
         ((404, UNSUPPORTED), MANTLE_BODY_REJECTION, "mantle"),
+        (RUNTIME_MODEL_RETIRED, MANTLE_DENIED, "mantle"),
     ),
 )
 async def test_failed_mantle_retry_reports_the_runtime_error_unless_only_mantle_could_count_the_model(
@@ -421,7 +430,11 @@ async def test_failed_mantle_retry_reports_the_runtime_error_unless_only_mantle_
     assert result is not None
     assert (result.error, result.status_code, result.tokenizer_type) == (True, reported_status, reported_tokenizer)
     assert _JSON_BODY.validate_json(result.error_message or "") == reported_body
-    assert bedrock.posted_hosts()[:2] == (RUNTIME_HOST, MANTLE_HOST)
+    assert bedrock.posted_hosts() == (
+        (RUNTIME_HOST, MANTLE_HOST, MANTLE_HOST)
+        if isinstance(mantle, httpx.ConnectError)
+        else (RUNTIME_HOST, MANTLE_HOST)
+    )
     assert [(record.levelno, record.getMessage()) for record in _count_failure_warnings(caplog)] == [
         (
             logging.WARNING,
