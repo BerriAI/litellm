@@ -8,7 +8,7 @@ types under ``litellm/ui/litellm-dashboard/src/lib/http/``, so real team emails,
 numbers, and realistic keys do not re-enter API docstrings or generated types. Other files
 under ``litellm/`` never feed the API reference, so they are not checked. The rules follow
 the litellm-docs example-pii check, including its JWT, Bearer, Basic auth, connection-string
-and private key rules, plus Slack webhook URLs, this repo's public inboxes, ``%40`` decoding, more key prefixes,
+and private key rules, plus Slack and Discord webhook URLs, this repo's public inboxes, ``%40`` decoding, more key prefixes,
 a randomness test so placeholder keys, tokens and passwords pass, and a lower entropy floor
 for hex keys. Each line the same diff removes from a checked file lets one added copy of its
 exact text count as moved, not added. There is no per-line opt-out, because the line that
@@ -67,7 +67,7 @@ EXAMPLE_PHONE_RE: Final = re.compile(
 EXAMPLE_KEY_RE: Final = re.compile(
     rf"(?:(?<![\w-])|{ESCAPE_BOUNDARY})"
     r"(?:(?:sk-|sk_live_|rk_live_|gh[pousr]_|github_pat_|AIza|hf_|gsk_|pplx-|r8_|xai-|glpat-)([A-Za-z0-9_-]{16,})"
-    r"|xox[abprs]-([A-Za-z0-9-]{16,})"
+    r"|(?:xox[abprs]|xapp)-([A-Za-z0-9-]{16,})"
     r"|(?:AKIA|ASIA)([A-Z0-9]{16})(?![\w-])"
     r"|pypi-AgEIcHlwaS5vcmc([A-Za-z0-9_-]{30,})"
     r"|SG\.([A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43})(?![\w-]))"
@@ -93,6 +93,7 @@ PLACEHOLDER_PASSWORD_RE: Final = re.compile(
     re.IGNORECASE,
 )
 SLACK_WEBHOOK_RE: Final = re.compile(r"hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/([A-Za-z0-9]{20,})")
+DISCORD_WEBHOOK_RE: Final = re.compile(r"discord(?:app)?\.com/api/webhooks/\d+/([A-Za-z0-9_-]{60,})")
 PEM_PRIVATE_KEY_RE: Final = re.compile(r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----(?:\\n|\r?\n)[ \t]*[A-Za-z0-9+/=]{16,}")
 URL_USERINFO_RE: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*\Z")
 PLACEHOLDER_KEY_RE: Final = re.compile(r"your|example|placeholder|test", re.IGNORECASE)
@@ -220,6 +221,7 @@ def credential_count(line: str, next_line: str) -> int:
         + sum(is_real_basic(match) for match in BASIC_RE.finditer(line))
         + sum(is_real_password(match.group(1)) for match in CONNECTION_STRING_RE.finditer(line))
         + sum(is_real_key(match.group(1)) for match in SLACK_WEBHOOK_RE.finditer(line))
+        + sum(is_real_key(match.group(1)) for match in DISCORD_WEBHOOK_RE.finditer(line))
         + len(PEM_PRIVATE_KEY_RE.findall(f"{line}\n{next_line}"))
     )
 

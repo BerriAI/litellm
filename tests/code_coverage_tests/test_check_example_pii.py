@@ -126,6 +126,7 @@ def test_random_looking_keys_are_flagged_and_placeholders_pass() -> None:
         "SG." + "Q7vZ2mK9pW4xR8nB3hT6yU" + "." + "1oL5zC0dE9fA2sWqJ7vZ2mK9pW4xR8nB3hT6yU1oL5z",
         "xai-" + "Q7vZ2mK9pW4xR8nB3hT6yU1oL5zC0dE9fA2sWqJ7vZ2mK9pW4xR8nB3hT6yU1oL5zC0dE9fA2sWqJ7vZ2mK9",
         "glpat-" + "Q7vZ2mK9pW4xR8nB3hT6",
+        "xapp-" + "1-A06K9PW4XR8-6947581293047-" + "e3b9a1f07c2d48b5a6e1f9d03c7b2a84f5e6d1c09b3a7f2e48d5c1b06a9e3f72",
     ],
     ids=[
         "google",
@@ -143,6 +144,7 @@ def test_random_looking_keys_are_flagged_and_placeholders_pass() -> None:
         "sendgrid",
         "xai",
         "gitlab",
+        "slack_app",
     ],
 )
 def test_common_non_sk_key_formats_are_flagged(key: str) -> None:
@@ -158,8 +160,19 @@ def test_common_non_sk_key_formats_are_flagged(key: str) -> None:
         "postgresql://admin:" + "Zk9pW4xR8nB3" + "@db.corp.io:5432/litellm",
         "-----BEGIN PRIVATE KEY-----" + "\\n" + "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
         "url: https://hooks.slack.com/services/" + "T04Q7VZ2M" + "/B06K9PW4X" + "/fHOzP9UIfyzuNPxdOvYpEAlH",
+        "url: https://discord.com/api/webhooks/"
+        + "1184729305618273940/"
+        + "Zk9pW4xR8nB3hT6yU1oL5zC0dE9f-A2sWqJ7vQ2mK9pW4xR8nB3_hT6yU1oL5zC0dE9fA2sW",
     ],
-    ids=["jwt", "bearer", "basic", "connection_string_password", "escaped_private_key", "slack_webhook"],
+    ids=[
+        "jwt",
+        "bearer",
+        "basic",
+        "connection_string_password",
+        "escaped_private_key",
+        "slack_webhook",
+        "discord_webhook",
+    ],
 )
 def test_credential_shaped_values_are_flagged(line: str) -> None:
     assert checks.example_pii_kinds(line) == ("credential",)
@@ -193,6 +206,13 @@ def test_a_private_key_block_split_across_lines_is_flagged() -> None:
         "api_key=" + "pypi-" + "AgEIcHlwaS5vcmc" + "your-pypi-token-goes-here-000000",
         "url: https://hooks.slack.com/services/" + "T00000000" + "/B00000000" + "/XXXXXXXXXXXXXXXXXXXXXXXX",
         "api_key=" + "SG." + "your_sendgrid_key_id00" + "." + "your_sendgrid_secret_goes_here_000000000000",
+        "url: https://discord.com/api/webhooks/"
+        + "000000000000000000/"
+        + "your_discord_webhook_token_goes_here_000000000000000000000000000000000",
+        "token="
+        + "xapp-"
+        + "1-A00000000-0000000000000-"
+        + "0000000000000000000000000000000000000000000000000000000000000000",
     ],
     ids=[
         "bearer_angle",
@@ -213,6 +233,8 @@ def test_a_private_key_block_split_across_lines_is_flagged() -> None:
         "pypi_placeholder",
         "slack_webhook_placeholder",
         "sendgrid_placeholder",
+        "discord_webhook_placeholder",
+        "slack_app_placeholder",
     ],
 )
 def test_credential_placeholders_pass(line: str) -> None:
