@@ -85,7 +85,6 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
 from litellm.llms.base_llm.guardrail_translation.utils import (
     blocked_responses_stream_usage,
     effective_scan_only_tool_results_for_guardrail,
-    effective_scan_tool_calls_as_text_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
     list_field,
@@ -96,6 +95,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     stream_item_field,
     stream_item_fingerprint,
     stream_item_items,
+    tool_calls_in_guardrail_scope,
     unappliable_request_rewrite,
     with_web_search_call_arguments,
 )
@@ -1434,12 +1434,12 @@ class OpenAIResponsesHandler(BaseTranslation):
         )
         history_tool_call_items: Final = (
             tuple((item_idx, item) for item_idx, item in enumerate(input_data) if _is_tool_call_input_item(item))
-            if effective_scan_tool_calls_as_text_for_guardrail(guardrail_to_apply) and not isinstance(input_data, str)
+            if tool_calls_in_guardrail_scope(guardrail_to_apply) and not isinstance(input_data, str)
             else ()
         )
         history_tool_calls: Final = [_scanned_tool_call(item, item_idx) for item_idx, item in history_tool_call_items]
         if history_tool_calls:
-            extracted.inputs["tool_calls"] = history_tool_calls
+            extracted.inputs["tool_calls"] = copy.deepcopy(history_tool_calls)
         if not extracted.inputs.get("texts") and not extracted.inputs.get("tool_calls"):
             return data
         if scoped_structured_messages:
