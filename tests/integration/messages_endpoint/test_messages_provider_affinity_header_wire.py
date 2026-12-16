@@ -344,8 +344,10 @@ def test_messages_sends_the_affinity_header_from_body_metadata_session_id(rig: _
     assert _header_values(sent, AFFINITY_HEADER) == [session], sent.header_lines
 
 
-@pytest.mark.parametrize("control", ["\r\nx-injected: 1", "\nx-injected: 1"], ids=["crlf", "lf"])
-def test_messages_rejects_a_session_id_with_header_control_characters(rig: _Rig, control: str) -> None:
+@pytest.mark.parametrize(
+    "control", ["\r\nx-injected: 1", "\nx-injected: 1", "-\u00e9"], ids=["crlf", "lf", "non_ascii"]
+)
+def test_messages_rejects_a_session_id_the_affinity_header_cannot_carry(rig: _Rig, control: str) -> None:
     rejected: Final = rig.proxy.request(
         "POST",
         "/v1/messages",

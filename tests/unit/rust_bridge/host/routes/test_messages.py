@@ -1204,11 +1204,11 @@ def test_settings_add_only_the_affinity_header_the_caller_did_not_send(
 @pytest.mark.parametrize(
     "target", [{"provider_affinity_header": "x-session-affinity"}, {"api_base": _OPENCODE}], ids=["configured", "default"]
 )
-@pytest.mark.parametrize("control", ["\r\nx-injected: 1", "\nx-injected: 1", "\0"], ids=["crlf", "lf", "nul"])
-def test_settings_reject_a_session_id_that_would_split_the_affinity_header(
-    target: dict[str, object], control: str
-) -> None:
-    with pytest.raises(litellm.BadRequestError, match="session_id cannot contain HTTP header control characters"):
+@pytest.mark.parametrize(
+    "control", ["\r\nx-injected: 1", "\nx-injected: 1", "\0", "\u00e9"], ids=["crlf", "lf", "nul", "non_ascii"]
+)
+def test_settings_reject_a_session_id_the_affinity_header_cannot_carry(target: dict[str, object], control: str) -> None:
+    with pytest.raises(litellm.BadRequestError, match=r"session_id (cannot contain HTTP header control|must be ASCII)"):
         messages_host.settings({}, {**_CALL, "model": "anthropic/claude-sonnet-4-5", "session_id": f"s{control}", **target})
 
 

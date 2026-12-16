@@ -103,6 +103,18 @@ def test_add_provider_affinity_header_rejects_control_characters(session_id: str
         )
 
 
+@pytest.mark.parametrize("session_id", ["sess-\u00e9", "sess-\u4e2d"])
+def test_add_provider_affinity_header_rejects_a_session_id_an_http_header_cannot_carry(session_id: str):
+    with pytest.raises(ValueError, match="session_id must be ASCII to be sent as a provider affinity header"):
+        add_provider_affinity_header(
+            headers={},
+            litellm_params={
+                "litellm_session_id": session_id,
+                "provider_affinity_header": "X-Conversation-Id",
+            },
+        )
+
+
 def test_add_provider_affinity_header_does_nothing_without_config_or_session():
     assert add_provider_affinity_header({}, {"litellm_session_id": "session-123"}) == {}
     assert (

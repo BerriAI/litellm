@@ -150,4 +150,6 @@ def add_provider_affinity_header(
         return dict(headers)
     if any(character in session_id for character in ("\r", "\n", "\0")):
         raise ValueError("session_id cannot contain HTTP header control characters")
+    if not session_id.isascii():
+        raise ValueError("session_id must be ASCII to be sent as a provider affinity header")
     return {**headers, header_name: session_id}
